@@ -23,6 +23,9 @@ const URL_TRAILING = '.,;:!)'
 // One word character: "a", "_" and "1" match; "-" and " " do not.
 // https://regex101.com/?flavor=javascript&regex=%5Cw&flags=g&testString=a_1%20-
 const WORD = /\w/
+// WORD per ASCII code, read by index: a regex test per character was most of the scan's time in the plugin sandbox.
+const ASCII = 128
+const WORD_CODES = Uint8Array.from({ length: ASCII }, (_, code) => (WORD.test(String.fromCharCode(code)) ? 1 : 0))
 
 export function unquoted(text: string): string {
   const n = text.length
@@ -57,6 +60,13 @@ export function unquoted(text: string): string {
     }
   }
   // Index scans over the run tables: a pipeline would allocate per character and lose the linear bound this exists for.
+  const isWord = (j: number) => {
+    const code = text.charCodeAt(j)
+    return code < ASCII && WORD_CODES[code] === 1
+  }
+  const isWordStart = (p: number) => isWord(p) && (p === 0 || !isWord(p - 1))
+  // Only these places can open a quote: every other character steps on by one, with nothing built for it.
+  const mayOpen = (p: number) => text[p] === '`' || isWordStart(p) || fenceAt(p, tildes) >= FENCE_MIN
   const stepFrom = (p: number): Step => {
     if (text[p] === '`') {
       const r = ticks[p]!, after = p + r
@@ -77,9 +87,9 @@ export function unquoted(text: string): string {
         return { to: close + spaces[close]! + tildes[close + spaces[close]!]!, quoted: true }
       }
     }
-    if (WORD.test(text[p]!) && (p === 0 || !WORD.test(text[p - 1]!))) {
+    if (isWordStart(p)) {
       let word = p
-      while (word < n && WORD.test(text[word]!)) word++
+      while (word < n && isWord(word)) word++
       // A word that names no scheme is passed over whole, so its tail is never read as a word start.
       if (!text.startsWith(URL_SCHEME_END, word)) return { to: word, quoted: false }
       const start = word + URL_SCHEME_END.length
@@ -96,6 +106,10 @@ export function unquoted(text: string): string {
   }
   let out = '', last = 0
   for (let p = 0; p < n;) {
+    if (!mayOpen(p)) {
+      p++
+      continue
+    }
     const { to, quoted } = stepFrom(p)
     if (quoted) {
       out += `${text.slice(last, p)} `
