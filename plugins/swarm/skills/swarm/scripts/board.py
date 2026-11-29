@@ -152,11 +152,24 @@ def unquoted(text):
                 ticks_later[j] = ticks[at]
             if tildes[at] > tildes_later[j] and bare_tail[at + tildes[at]]:
                 tildes_later[j] = tildes[at]
-        if text[j] == "\n":
+        # A span ends with its line, whatever ends the line: \r and \r\n as \n. `a\rb` was once read as one span.
+        if text[j] in breaks:
             same_length = {}
         if run:
             span[j] = same_length.get(run, -1)
             same_length[run] = j
+
+    def opens(p, after):  # a run of backticks that opens a fence: it starts its line, and no backtick follows on it
+        start = p
+        while start > 0 and p - start <= 3 and text[start - 1] == " ":
+            start -= 1
+        if p - start > 3 or (start > 0 and text[start - 1] not in breaks):
+            return False
+        while after < n and text[after] not in breaks:
+            if text[after] == "`":
+                return False
+            after += 1
+        return True
 
     wordch = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
 
@@ -167,7 +180,9 @@ def unquoted(text):
         if text[p] == "`":
             r = ticks[p]
             after = p + r
-            if r >= 3 and ticks_later[after] >= r:
+            # A run that opens no fence is a span when one closes on its line: `x ```a``` y` leaves a later fence alone.
+            # With neither, it is still closed as a fence, as before: text that may be code stays hidden.
+            if r >= 3 and ticks_later[after] >= r and (span[p] < 0 or opens(p, after)):
                 close = after
                 while closer_at(close, ticks) < r:
                     close += 1
@@ -190,7 +205,10 @@ def unquoted(text):
             start = stop = stop + 3
             while stop < n and not _BLANK.match(text, stop):
                 stop += 1
-            kept = stop - (text[stop - 1] == "?")
+            kept = stop
+            while kept > start and text[kept - 1] in "!)":  # "https://a.b?!" asks, as "https://a.b?" does; "?." does not
+                kept -= 1
+            kept = kept - 1 if kept > start and text[kept - 1] == "?" else stop
             while kept > start and text[kept - 1] in ".,;:!)":
                 kept -= 1
             if stop > start:
@@ -1254,13 +1272,14 @@ def runnable(name, members, posts, ready):
 def rework(state, posts):
     """The NOT PASSED posts each worker has received in a row, one for each candidate it failed in: a second
     verdict on the same candidate, such as test results added to a source review, is the same failure. A verifier's
-    VERIFIED covers every worker and starts the count again, as does an accepted candidate."""
+    VERIFIED covers every worker and starts the count again, as does an accepted candidate. A replacement carries its
+    predecessor's count: the piece failed, whoever held it, so replacing a worker never buys three more cycles."""
     members, failed, latest = state["members"], {}, {}
     for post in posts:
         if post.get("kind") == "ready":
             # New work: a verdict on it is a new failure, whatever candidate is on the table. A confirmed finding is
             # posted by the coordinator about its investigator.
-            latest.pop(post.get("subject", post["agent"]), None)
+            latest.pop(successor(post.get("subject", post["agent"]), members), None)
         word = REPORT_WORD.match(post["text"])
         # What the post records makes it a verifier's, whatever its author's role is now; an older post records
         # nothing, and goes by the role.
@@ -1269,17 +1288,55 @@ def rework(state, posts):
             continue
         if word[1] == "VERIFIED" and post.get("partial"):  # a partial pass clears only the workers it held
             for name in post.get("members", []):
-                failed.pop(name, None)
-                latest.pop(name, None)
+                failed.pop(successor(name, members), None)
+                latest.pop(successor(name, members), None)
         elif word[1] == "VERIFIED":
             failed, latest = {}, {}
         elif word[1] == "NOT PASSED":
-            for name in rejected(post, members):
+            for name in dict.fromkeys(successor(name, members) for name in rejected(post, members)):
                 # A verdict made with no candidate on the table is counted on its own.
                 if post.get("candidate") is None or latest.get(name) != post["candidate"]:
                     failed.setdefault(name, []).append(post["seq"])
                 latest[name] = post.get("candidate")
     return failed
+
+
+def repeated(state, posts, found=None):
+    """rework(), each worker's failures counted from the oldest defect still open against it: a verdict that closes
+    every earlier defect and raises a new one starts the count again, since nothing has failed twice. A verifier that
+    rewords a defect closes nothing by it, so its verdicts go on counting. With no open defect on record, every
+    failure counts."""
+    found = ledger(state, posts) if found is None else found
+    counted = {}
+    for name, seqs in rework(state, posts).items():
+        since = min((f["seq"] for f in found.values() if f["open"] and name in f["owners"]), default=0)
+        counted[name] = [seq for seq in seqs if seq >= since] or seqs
+    return counted
+
+
+def stronger(state, name):
+    """The model family one step above NAME's, when a worker that keeps failing may be replaced on it once: a worker
+    below Opus whose piece has not been moved to a stronger model before, where the run's limits allow workers that
+    family. "" otherwise. A replacement on the same model, such as one for an unreachable worker, used nothing up."""
+    members = state["members"]
+    member, limits = members[name], state.get("limits", {})
+    own = family(model_of(member))
+    if kind_of(member) != "worker" or own not in ("haiku", "sonnet"):
+        return ""
+    held, seen = name, set()
+    while held not in seen:  # back through the members that held the piece before
+        seen.add(held)
+        before = next((n for n, m in members.items() if m.get("replaced_by") == held), None)
+        if before is None:
+            break
+        ranks = [FAMILIES.index(family(model_of(members[n]))) if family(model_of(members[n])) in FAMILIES else -1
+                 for n in (before, held)]
+        if ranks[0] < ranks[1]:
+            return ""
+        held = before
+    step = FAMILIES[FAMILIES.index(own) + 1]
+    # A limit that names this member allows the family to it alone, not to the new name its replacement takes.
+    return step if step not in limits or "worker" in limits[step].split(",") else ""
 
 
 # The finding ledger. Every defect a verifier's NOT PASSED raises gets an id from the board, the worker answers each id
@@ -1546,12 +1603,20 @@ def attention(state, posts, d=None):
             if name in team and post.get("kind") == "finding":
                 items.append({"kind": "review", "member": name, "seq": post["seq"],
                               "text": "@%s's finding needs the coordinator to review the evidence" % name})
-    for name, failed in rework(state, posts).items():
-        if name in team and len(failed) >= REWORK_WARNING:
+    found = ledger(state, posts)
+    for name, failed in repeated(state, posts, found).items():
+        # A replacement that has not failed yet carries its predecessor's count and nothing to act on.
+        own = any(p["seq"] == failed[-1] and name in rejected(p, members) for p in posts)
+        if name in team and own and len(failed) >= REWORK_WARNING:
+            step = stronger(state, name)
             items.append({"kind": "rework", "member": name, "seq": failed[-1],
-                          "text": "@%s failed verification %d times in a row. Stop the rework and ask the user how to go on"
-                                  % (name, len(failed))})
-    for finding in disputes(ledger(state, posts)):
+                          "text": "@%s failed verification %d times in a row. " % (name, len(failed)) + (
+                              "Replace it once on %s without asking the user: stop its agent, run `replace %s <new name> "
+                              "model=%s`, resume if the run is paused (a paused run starts no member), then spawn the "
+                              "successor. The count carries over, so the successor's next NOT PASSED pauses the run"
+                              % (step.capitalize(), name, step)
+                              if step else "Stop the rework and ask the user how to go on")})
+    for finding in disputes(found):
         owners = [name for name in disputers(finding) if name in team]
         if owners:
             verifier_name = successor(finding["by"], members)
@@ -2997,6 +3062,8 @@ def main(argv):
             if members[old].get("sized"):  # an effort its size gave it: the successor takes its own from the size
                 entry.pop("effort", None)
             given = assignments(args[2:], MEMBER_FIELDS - {"killed", "backend"})
+            if members[old].get("budget"):  # a cap named for the piece stays on it: the default would be a raise nobody gave
+                entry["budget"] = members[old]["budget"]
             entry.update(given)
             if members[old].get("profile") in READ_ONLY and "profile" in given and given["profile"] not in READ_ONLY and "writes" not in given:
                 entry.pop("writes", None)  # as in `member`: a specialist turned worker or designer writes again unless told otherwise
@@ -3236,7 +3303,7 @@ def main(argv):
                 # board will count it once posted: a second verdict on one candidate is no new failure.
                 seq = len(posts) + 1
                 after = posts + [{"seq": seq, "agent": sender, "text": text, "to": recipients, **verdict}]
-                failed = rework(state, after)
+                failed = repeated(state, after)
                 stuck = next(("@%s failed verification %d times in a row" % (name, len(seqs)) for name, seqs in failed.items()
                               if seqs[-1] == seq and len(seqs) >= REWORK_PAUSE), "")
                 # A worker that disputed a finding and a verifier that keeps it open will not settle it between them:

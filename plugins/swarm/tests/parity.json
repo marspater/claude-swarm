@@ -1429,7 +1429,7 @@
   },
   {
    "text": "`a\rb` c",
-   "expect": "  c"
+   "expect": "`a\rb` c"
   },
   {
    "text": "see http://x?. ok",
@@ -1478,6 +1478,58 @@
   {
    "text": "   ```\nx\n  ```  \n@y",
    "expect": "      \n@y"
+  },
+  {
+   "text": "Can you open https://example.com?!",
+   "expect": "Can you open  ?!"
+  },
+  {
+   "text": "see https://a.b/c?x=1&y=2.",
+   "expect": "see  ."
+  },
+  {
+   "text": "`example\r@parser?\r`",
+   "expect": "`example\r@parser?\r`"
+  },
+  {
+   "text": "`a\u2028` b `c`",
+   "expect": "`a\u2028 c`"
+  },
+  {
+   "text": "Use ```code``` then ask @parser?\n```\nblock\n```\nend",
+   "expect": "Use   then ask @parser?\n \nend"
+  },
+  {
+   "text": "x ```\ny\n```\n@p?",
+   "expect": "x  \n@p?"
+  },
+  {
+   "text": "```js `x`\n@p?\n```",
+   "expect": " "
+  },
+  {
+   "text": "`a\nb` c",
+   "expect": "`a\nb` c"
+  },
+  {
+   "text": "`a\r\nb` c",
+   "expect": "`a\r\nb` c"
+  },
+  {
+   "text": "`a b` c\r\n`d` e\rsee `f?`",
+   "expect": "  c\r\n  e\rsee  "
+  },
+  {
+   "text": "x `@p?\n` y",
+   "expect": "x `@p?\n` y"
+  },
+  {
+   "text": "x `@p?\r\n` y",
+   "expect": "x `@p?\r\n` y"
+  },
+  {
+   "text": "x `@p?\r` y",
+   "expect": "x `@p?\r` y"
   }
  ],
  "question": [

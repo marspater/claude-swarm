@@ -20,6 +20,7 @@ const LINE_BREAKS = '\n\r\u2028\u2029'
 const BLANKS = ' \t'
 const URL_SCHEME_END = '://'
 const URL_TRAILING = '.,;:!)'
+const URL_ASKED_BEFORE = '!)'
 // One word character: "a", "_" and "1" match; "-" and " " do not.
 // https://regex101.com/?flavor=javascript&regex=%5Cw&flags=g&testString=a_1%20-
 const WORD = /\w/
@@ -53,7 +54,8 @@ export function unquoted(text: string): string {
     const run = j === 0 || text[j - 1] !== '`' ? ticks[j]! : 0
     ticksLater[j] = Math.max(closerAt(j, ticks), ticksLater[j + 1]!)
     tildesLater[j] = Math.max(closerAt(j, tildes), tildesLater[j + 1]!)
-    if (text[j] === '\n') sameLength = new Map()
+    // A span ends with its line, whatever ends the line: \r and \r\n as \n. `a\rb` was once read as one span.
+    if (LINE_BREAKS.includes(text[j]!)) sameLength = new Map()
     if (run) {
       span[j] = sameLength.get(run) ?? -1
       sameLength.set(run, j)
@@ -67,10 +69,20 @@ export function unquoted(text: string): string {
   const isWordStart = (p: number) => isWord(p) && (p === 0 || !isWord(p - 1))
   // Only these places can open a quote: every other character steps on by one, with nothing built for it.
   const mayOpen = (p: number) => text[p] === '`' || isWordStart(p) || fenceAt(p, tildes) >= FENCE_MIN
+  // A run of backticks that opens a fence: it starts its line, and no backtick follows on it.
+  const opensFence = (p: number, after: number) => {
+    let start = p
+    while (start > 0 && p - start <= FENCE_INDENT_MAX && text[start - 1] === ' ') start--
+    if (p - start > FENCE_INDENT_MAX || !lineStart(start)) return false
+    for (let j = after; j < n && !LINE_BREAKS.includes(text[j]!); j++) if (text[j] === '`') return false
+    return true
+  }
   const stepFrom = (p: number): Step => {
     if (text[p] === '`') {
       const r = ticks[p]!, after = p + r
-      if (r >= FENCE_MIN && ticksLater[after]! >= r) {
+      // A run that opens no fence is a span when one closes on its line: "x ```a``` y" leaves a later fence alone.
+      // With neither, it is still closed as a fence, as before: text that may be code stays hidden.
+      if (r >= FENCE_MIN && ticksLater[after]! >= r && (span[p]! < 0 || opensFence(p, after))) {
         let close = after
         while (closerAt(close, ticks) < r) close++
         return { to: close + spaces[close]! + ticks[close + spaces[close]!]!, quoted: true }
@@ -98,7 +110,9 @@ export function unquoted(text: string): string {
       // https://regex101.com/?flavor=javascript&regex=%5Cs&flags=g&testString=a.b%20c
       while (stop < n && !/\s/.test(text[stop]!)) stop++
       let kept = stop
-      if (text[kept - 1] === '?') kept--
+      // "https://a.b?!" asks, as "https://a.b?" does: the mark is looked for behind a closing "!" or ")". "?." does not.
+      while (kept > start && URL_ASKED_BEFORE.includes(text[kept - 1]!)) kept--
+      kept = kept > start && text[kept - 1] === '?' ? kept - 1 : stop
       while (kept > start && URL_TRAILING.includes(text[kept - 1]!)) kept--
       if (stop > start) return { to: Math.max(kept, start + 1), quoted: true }
     }

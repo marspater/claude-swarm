@@ -1416,6 +1416,79 @@ class BoardRegressions(unittest.TestCase):
         items = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "rework"]
         assert [i["member"] for i in items] == ["w1"]
 
+    def test_a_failing_worker_is_escalated_once_and_its_count_follows_the_piece(self):
+        def rework(d):
+            return [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "rework"]
+
+        d = self.init_run()
+        run(d, "member", "w1")
+        run(d, "member", "v", "role=verifier")
+        for i in range(2):
+            run(d, "post", "v", f"@w1 NOT PASSED: failure {i}")
+        [item] = rework(d)
+        assert "Replace it once on Opus" in item["text"] and "replace w1 <new name> model=opus" in item["text"]
+        run(d, "limit", "opus=architect")  # the run keeps Opus from workers: nothing to escalate to
+        assert rework(d)[0]["text"].endswith("Stop the rework and ask the user how to go on")
+        run(d, "limit", "opus=")
+        run(d, "replace", "w1", "w2", "model=opus")
+        assert rework(d) == []  # the successor has not failed: the count it carries asks nothing yet
+        assert "paused: @w2 failed verification 3 times in a row" in run(d, "post", "v", "@w2 NOT PASSED: failure 2")
+        [item] = rework(d)  # a replacement is not replaced again, on Opus or below it
+        assert item["member"] == "w2" and item["text"].endswith("Stop the rework and ask the user how to go on")
+
+        # A paused run starts no member, so the item names resume before the spawn.
+        d = self.init_run()
+        run(d, "member", "w1", "budget=100000")
+        run(d, "member", "v", "role=verifier")
+        run(d, "replace", "w1", "w2")  # for an unreachable worker, say: the same model, so no escalation is used up
+        assert saved(d)["members"]["w2"]["budget"] == "100000"  # the cap named for the piece stays on it
+        for i in range(2):
+            run(d, "post", "v", f"@w2 NOT PASSED: failure {i}")
+        [item] = rework(d)
+        assert "replace w2 <new name> model=opus" in item["text"]
+        assert item["text"].index("resume if the run is paused") < item["text"].index("spawn the successor")
+        run(d, "replace", "w2", "w3", "model=opus")
+        assert saved(d)["members"]["w3"]["budget"] == "100000"
+
+        # The one escalation belongs to the piece: a same-model replacement after it brings none back.
+        d = self.init_run()
+        run(d, "member", "w1", "model=haiku")
+        run(d, "member", "v", "role=verifier")
+        run(d, "replace", "w1", "w2", "model=sonnet")
+        run(d, "replace", "w2", "w3")
+        assert saved(d)["members"]["w3"]["model"] == "sonnet"
+        for i in range(2):
+            run(d, "post", "v", f"@w3 NOT PASSED: failure {i}")
+        [item] = rework(d)
+        assert item["member"] == "w3" and item["text"].endswith("Stop the rework and ask the user how to go on")
+
+    def test_rework_counts_a_defect_that_failed_twice_not_two_defects(self):
+        def rework(d):
+            return [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "rework"]
+
+        d = self.init_run()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "post", "v", stdin="@w NOT PASSED\n- the parser drops the last row")
+        run(d, "post", "v", stdin="@w NOT PASSED\nF1: resolved\n- the header is read twice")
+        assert rework(d) == []  # F1 was fixed and F2 is new: nothing has failed twice
+        run(d, "post", "v", stdin="@w NOT PASSED\n- F2: the header is still read twice")
+        assert [i["member"] for i in rework(d)] == ["w"] and "2 times in a row" in rework(d)[0]["text"]
+        assert "paused" not in saved(d)
+        # A verifier that rewords the defect closes nothing by it: every verdict goes on counting.
+        assert "paused: @w failed verification 3 times in a row" in run(d, "post", "v", "@w NOT PASSED: the header, again")
+
+        # Several defects open at once: the count runs from the oldest still open, and starts again once all are closed.
+        d = self.init_run()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "post", "v", stdin="@w NOT PASSED\n- the parser drops the last row\n- the header is read twice")
+        run(d, "post", "v", stdin="@w NOT PASSED\nF1: resolved\n- F2: the header is still read twice\n- the footer is lost")
+        [item] = rework(d)  # F1 is closed and F3 is new, but F2 failed twice
+        assert item["member"] == "w" and "2 times in a row" in item["text"]
+        run(d, "post", "v", stdin="@w NOT PASSED\nF2: resolved\nF3: resolved\n- the totals are off by one")
+        assert rework(d) == [] and "paused" not in saved(d)  # a third verdict, and nothing in it failed before
+
     def test_fable_investigator_validation_bypass_closed(self):
         d = self.init_run()
         run(d, "member", "inv", "profile=investigator")
