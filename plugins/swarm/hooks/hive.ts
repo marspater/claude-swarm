@@ -31,15 +31,19 @@ export function toolSummary(uses: readonly { tool: string; input?: Record<string
   for (const { tool, input } of uses) {
     const command = tool === 'Bash' ? String(input?.command ?? '') : ''
     const mood = toolMood(tool, command)
-    const what = tool === 'Read' ? 'read|file'
-      : tool === 'Grep' || tool === 'Glob' ? 'searched code|'
-      : tool === 'mcp__swarm__board' || (command && boardAction(command)) ? 'used the board|'
-      : mood === 'verify' ? 'ran|check'
-      : tool === 'Bash' ? 'ran|command'
-      : mood === 'build' ? 'edited|file'
-      : tool === 'Agent' ? 'started|agent'
-      : mood === 'relay' ? 'sent|message'
-      : mood === 'inspect' ? 'made|lookup' : 'made|other call'
+    // First match wins: a board command is "used the board" before the shell or its mood names it.
+    const ladder = [
+      [tool === 'Read', 'read|file'],
+      [tool === 'Grep' || tool === 'Glob', 'searched code|'],
+      [tool === 'mcp__swarm__board' || Boolean(command && boardAction(command)), 'used the board|'],
+      [mood === 'verify', 'ran|check'],
+      [tool === 'Bash', 'ran|command'],
+      [mood === 'build', 'edited|file'],
+      [tool === 'Agent', 'started|agent'],
+      [mood === 'relay', 'sent|message'],
+      [mood === 'inspect', 'made|lookup'],
+    ] as const satisfies readonly (readonly [boolean, string])[]
+    const what = ladder.find(([matches]) => matches)?.[1] ?? 'made|other call'
     counts.set(what, (counts.get(what) ?? 0) + 1)
   }
   const parts = [...counts].map(([what, n]) => {

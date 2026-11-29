@@ -5,6 +5,10 @@
 // is only ever half of an escape, so no input can be matched two ways. An assignment's value holds no `(`:
 // `R=$(board.py … init …)` is a call inside a substitution, whose output the shell keeps, not one this pattern reads.
 export const BOARD_CALL = /^(?:[A-Za-z_]\w*=(?:"[^"\n]*"|'[^'\n]*'|[^\s"'<>;()`]*)\s+)*(?:(?:\S*\/)?python(?:\d+(?:\.\d+)*)?\s+(?:-(?:(?:[XWQ]|-check-hash-based-pycs)\s+\S+|(?![cm](?:\s|$))[^\s"'<>;|&]+)\s+)*)?(?:"(?:[^"\n]*\/)?board\.py"|'(?:[^'\n]*\/)?board\.py'|(?:(?:\\.|[^\s"'<>;\\])*\/)?board\.py)\s+(?:"([^"\n]+)"|'([^'\n]+)'|((?:\\.|[^\s"'<>;\\])+))\s+([a-z]+(?:-[a-z]+)*)(?=$|[\s<>;|&)])/
+// Trailing slashes, all but a lone root one kept apart by the lookbehind: "a/b//" → "a/b", "/" → "", "a/b" is unchanged.
+// The lookbehind starts a match only at the first slash of the run, so the scan stays linear (S5852).
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5C%2F%29%5C%2F%2B%24&flags=gm&testString=a%2Fb%2F%2F%0A%2F%0Aa%2Fb
+export const TRAILING_SLASHES = /(?<!\/)\/+$/
 export const RUN = /(?:^|\/)\.swarm\/[\w.-]+-\d{8}-\d{6}x*$/
 // `read coordinator`, with the read's flags on either side of the name, which the board also takes as `@coordinator`.
 // Only read off a BOARD_CALL whose subcommand is `read`: alone it also matches a commit message.
@@ -501,8 +505,10 @@ export function scanShell(command: string): Statement[] {
     const kase = groups.at(-1)?.kind === 'case' ? groups.at(-1) : undefined
     if (/[a-z]/.test(ch) && startsWord(command, i, 0, /[\s;&|()]/)) {
       const word = /^[a-z]+(?=$|[\s;&|()<>])/.exec(command.slice(i, i + 8))?.[0]
-      // A keyword only where a command starts: `echo done | head` closes nothing.
-      const atCommand = word !== undefined && /^(?:[\s({!]+|(?:then|do|else|elif|if|while|until|time)\b)*$/.test(command.slice(Math.max(start, commandStart), i).replace(/\\\n/g, ''))
+      // A keyword only where a command starts: `echo done | head` closes nothing. The text before the word holds only blanks,
+      // `(`, `{`, `!` and keywords that open a command: matches "then ( ", rejects "echo done | ".
+      // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5B%5Cs%28%7B%21%5D%7C%28%3F%3Athen%7Cdo%7Celse%7Celif%7Cif%7Cwhile%7Cuntil%7Ctime%29%5Cb%29%2A%24&flags=gm&testString=then%20%28%20%0Aecho%20done%20%7C%20
+      const atCommand = word !== undefined && /^(?:[\s({!]|(?:then|do|else|elif|if|while|until|time)\b)*$/.test(command.slice(Math.max(start, commandStart), i).replace(/\\\n/g, ''))
       if (word === 'in' && kase?.state === 'word') kase.state = 'pattern'
       else if (word === 'esac' && kase && (kase.state === 'pattern' || atCommand)) close('case')
       else if (atCommand && word === 'case') groups.push({ at: segments.length, kind: 'case', state: 'word' })
@@ -712,7 +718,7 @@ export function boardCalls(command: string): ParsedBoardCall[] {
     if (first >= 0 && PYTHON.test(words[first]!.replace(/^.*\//, '')) &&
         pythonRuns(words.slice(first + 1), 'board.py', '', true) !== 'script') continue
     const rawDir = match[1] ?? match[2] ?? match[3]?.replace(/\\(.)/g, '$1') ?? ''
-    const dir = rawDir.replace(/\/+$/, '')
+    const dir = rawDir.replace(TRAILING_SLASHES, '')
     const action = match[4]!
     const rest = segment.slice(match[0].length - action.length)
     const argument = /^[a-z]+[ \t]+(?:"@?([\w-]+)"|'@?([\w-]+)'|@?([\w-]+))(?=\s|$)/.exec(rest)
@@ -913,41 +919,74 @@ export function shellLaunch(args: readonly string[]): { code?: string; operands:
   return isStdin || operands.length === 0 ? { operands, stdin: true, ...extra } : { operands, file: operands[0], stdin: false, ...extra }
 }
 
+// How deep scriptsRun reads scripts inside scripts.
+const SCRIPT_DEPTH = 6
+// How much script text scriptsRun reads, every eval suffix counted, before it stops: 800 evals took seconds, and a
+// guard the host times out lets the call through.
+const SCRIPT_BUDGET = 1_000_000
 /**
  * Every script a command line runs, itself first: its substitutions, and what it hands to `sh -c`, a here-string
- * shell, `eval`, `watch` or `env -S`, at any depth.
+ * shell, `eval`, `watch` or `env -S`, at any depth. Each script is listed once: every `eval` word hands on the words
+ * after it, so `eval eval … eval x` names the same suffixes again and again, and listing each per path grew as the
+ * words to the power of the depth (thirty evals: seconds, then a stack overflow that let the guards' call through).
+ * Past SCRIPT_BUDGET characters the list ends in UNREAD, a script that stands for whatever was left unread: every
+ * guard refuses a command whose list holds it.
  */
-export function scriptsRun(command: string, depth = 0): string[] {
-  const found = [command]
-  if (depth > 6) return found
-  for (const statement of scanShell(command)) {
-    for (const body of statement.inner ?? []) found.push(...scriptsRun(body, depth + 1))
-    const words = shellWords(unwrap(statement.text).text)
-    words.forEach((word, k) => {
-      const name = word.replace(/^.*\//, '')
-      const after = words.slice(k + 1)
-      if (SHELLS.test(name)) {
-        const shell = shellLaunch(after)
-        // The program, and the operands after it, which it may run as `$1`.
-        if (shell.code !== undefined) for (const script of [shell.code, ...shell.operands]) found.push(...scriptsRun(script, depth + 1))
-        else if (shell.stdin && shell.fed !== undefined) found.push(...scriptsRun(shell.fed, depth + 1))
-      } else if (name === 'eval' || name === 'watch') found.push(...scriptsRun(after.join(' '), depth + 1))
-    })
-    // env -S splits its value into the command it runs: read off the words before the wrappers come off.
-    const raw = shellWords(statement.text)
-    raw.forEach((word, k) => {
-      if (word.replace(/^.*\//, '') !== 'env') return
-      for (let j = k + 1; j < raw.length && raw[j]!.startsWith('-'); j++) {
-        const split = /^(?:-[^-S]*S|--split-string=?)([\s\S]*)$/.exec(raw[j]!)
-        if (split) found.push(...scriptsRun(split[1] || raw[j + 1] || '', depth + 1))
-        // Another option's value is no option: `env -u FOO -S '…'` still splits.
-        else if (/^(?:-[^-uCP]*[uCP]|--(?:unset|chdir))$/.test(raw[j]!)) j++
-      }
-    })
+export function scriptsRun(command: string): string[] {
+  const found: string[] = []
+  // The shallowest depth each script was read at: one met again shallower is read again, deeper as before it is not.
+  const readAt = new Map<string, number>()
+  let budget = SCRIPT_BUDGET
+  const walk = (script: string, depth: number): void => {
+    budget -= script.length
+    if (budget < 0) return
+    const seen = readAt.get(script)
+    if (seen !== undefined && seen <= depth) return
+    if (seen === undefined) found.push(script)
+    readAt.set(script, depth)
+    if (depth > SCRIPT_DEPTH) return
+    for (const statement of scanShell(script)) {
+      // Spent: what is left is UNREAD, so no suffix is built only to be dropped.
+      if (budget < 0) return
+      for (const body of statement.inner ?? []) walk(body, depth + 1)
+      const words = shellWords(unwrap(statement.text).text)
+      words.forEach((word, k) => {
+        if (budget < 0) return
+        const name = word.replace(/^.*\//, '')
+        const isShell = SHELLS.test(name)
+        if (!isShell && name !== 'eval' && name !== 'watch') return
+        // The words after a launcher, copied only for a launcher and charged to the budget: copied for every word,
+        // thirty thousand inert words made hundreds of millions of entries the budget never saw.
+        budget -= words.length - k
+        if (budget < 0) return
+        const after = words.slice(k + 1)
+        if (isShell) {
+          const shell = shellLaunch(after)
+          // The program, and the operands after it, which it may run as `$1`.
+          if (shell.code !== undefined) for (const code of [shell.code, ...shell.operands]) walk(code, depth + 1)
+          else if (shell.stdin && shell.fed !== undefined) walk(shell.fed, depth + 1)
+        } else if (name === 'eval' || name === 'watch') walk(after.join(' '), depth + 1)
+      })
+      // env -S splits its value into the command it runs: read off the words before the wrappers come off.
+      const raw = shellWords(statement.text)
+      raw.forEach((word, k) => {
+        if (word.replace(/^.*\//, '') !== 'env') return
+        for (let j = k + 1; j < raw.length && raw[j]!.startsWith('-'); j++) {
+          // env's split option and the command in it: "-vS'git commit'" → ("'git commit'"), "--split-string=x" → ("x"); "-u" is none.
+          // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5B%5E-S%5D%2AS%7C--split-string%3D%3F%29%28%5B%5Cs%5CS%5D%2A%29%24&flags=gm&testString=-vS%27git%20commit%27%0A--split-string%3Dx%0A-u
+          const split = /^(?:-[^-S]*S|--split-string=?)([\s\S]*)$/.exec(raw[j]!)
+          if (split) walk(split[1] || raw[j + 1] || '', depth + 1)
+          // Another option's value is no option: `env -u FOO -S '…'` still splits.
+          // An option whose value is the next word: "-u", "-iC", "--unset"; "-i" and "--unset=FOO" are not.
+          // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5B%5E-uCP%5D%2A%5BuCP%5D%7C--%28%3F%3Aunset%7Cchdir%29%29%24&flags=gm&testString=-u%0A-iC%0A--unset%0A-i%0A--unset%3DFOO
+          else if (/^(?:-[^-uCP]*[uCP]|--(?:unset|chdir))$/.test(raw[j]!)) j++
+        }
+      })
+    }
   }
-  return found
+  walk(command, 0)
+  return budget < 0 ? [...found, UNREAD] : found
 }
-
 // Commands that run the rest of their words as a command: a script named after one of these is run.
 export const RUNNERS = new Set(['env', 'nohup', 'time', 'command', 'builtin', 'exec', 'sudo', 'doas', 'timeout', 'nice', 'xargs', 'watch', 'stdbuf',
   'caffeinate', 'xcrun', 'flock', 'parallel', 'ionice', 'taskset', 'setsid', 'chronic', 'unbuffer'])

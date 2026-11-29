@@ -37,7 +37,7 @@ usage: board.py DIR init TITLE                    prints the run folder it creat
        board.py DIR kill [REASON]                 end the run now, whatever its state: retire every member, close it, post SHUTDOWN
        board.py DIR account TURN_HASH ACTOR_KEY TOKENS  record a completed turn once
        board.py DIR status                        members, unread counts, who mentioned whom
-       board.py DIR export [--out=PATH]           write a Markdown report of the run (default DIR/summary.md) and print its path
+       board.py DIR export [--out=PATH]           write a Markdown report of the run (default DIR/summary.md; PATH stays inside the project or run) and print its path
        board.py .swarm prune [--days=N] [--dry-run]  remove integration checkouts no candidate needs, archive closed runs idle for N days (default 14)
        board.py DIR tail [BYTES]                  the newest whole posts of board.jsonl within BYTES (default 3000000), raw
 
@@ -71,10 +71,11 @@ sys.dont_write_bytecode = True
 
 # @name at a word start; an email or a path (a@b.com, pkg/@scope) is not a mention
 MENTION = re.compile(r"(?<![A-Za-z0-9_.@/])@([A-Za-z][A-Za-z0-9_-]*)")
-# A post's author named as its source: a citing word, the name, then the post's number. Mirrored in hooks/roster.ts.
+# A post's author named as its source: a citing word, the name, then the post's number. Mirrored in hooks/text.ts, whose
+# `\b` and case folding are ASCII: so are these ("éper @a #5" cites, "ſee @a #5" does not).
 # "and" or a comma only carries a citation on ("per @a #5 and @b #6"): between two addressees it cites nothing.
 _CITE = r"@[A-Za-z][A-Za-z0-9_-]*(?:['’]s)?[ \t]*\(?(?:(?:posts?|in)[ \t]+)?#[0-9]+\)?"
-CITED = re.compile(r"(?:\b(?:from|per|see|by|in|of|via|cf\.?)[ \t]+|\()%s(?:[ \t]*(?:,|and|&)[ \t]*%s)*" % (_CITE, _CITE), re.IGNORECASE)
+CITED = re.compile(r"(?:\b(?:from|per|see|by|in|of|via|cf\.?)[ \t]+|\()%s(?:[ \t]*(?:,|and|&)[ \t]*%s)*" % (_CITE, _CITE), re.IGNORECASE | re.ASCII)
 NAME = re.compile(r"[a-z](?:[a-z0-9_-]*[a-z0-9])?")  # ends in a letter or digit: "@name-" in prose is @name
 COORDINATOR = "coordinator"
 WAKE_LEASE_SECONDS = 15
@@ -98,18 +99,98 @@ BIND_KEY = re.compile(r"[a-f0-9]{64}")
 # ASCII word characters, as in MENTION and the pane's mirror: "@José READY" is no report to either.
 REPORT_WORD = re.compile(r"^(?:@[\w-]+[ \t,:]*)*(READY|REVISE|BRIEF|SHUTDOWN|FINDING|VERIFIED|NOT (?:PASSED|VERIFIED))\b", re.ASCII)
 # Code spans and URLs carry question marks that ask nothing, as do `name?: type` and `a?.b` left outside a span.
-# A fence closes on a run at least as long as the one that opened it, and the whole run goes with it, so a longer
-# fence can quote a shorter one.
 # What is taken out leaves a space: with nothing there, the words on either side would join into one.
-# A URL's scheme starts where its word does: tried from every letter, one long unbroken token (a hash, base64, a
-# minified line) costs the square of its length each time a post is read for questions.
 # Blanks and line starts are JavaScript's, as the pane reads them: its \s has U+FEFF and lacks U+001C-U+001F and U+0085,
 # and its ^ also follows a CR, U+2028 or U+2029.
-_BLANK = "\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
-_LINE = "(?:^|(?<=[\r\u2028\u2029]))"
-QUOTED = re.compile(r"(?P<f>`{3,}).*?(?P=f)`*|%s {0,3}(?P<t>~{3,}).*?%s {0,3}(?P=t)~*|(?P<s>`+)[^\n]*?(?P=s)"
-                    r"|(?<![A-Za-z0-9_])[A-Za-z0-9_]+://[^%s]+?(?=[.,;:!)]*(?:\?(?=[%s]|$))?(?:[%s]|$))"
-                    % (_LINE, _LINE, _BLANK, _BLANK, _BLANK), re.DOTALL | re.MULTILINE)
+_BLANK = re.compile("[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]")
+
+
+def unquoted(text):
+    """TEXT with code and URLs, where an @name or a ? is no mention and no question, each replaced by a space so the
+    words on either side stay apart, as the pane's unquoted() does: a fence, a run of three or more backticks closed by
+    a later run at least as long that stands alone on its line (indented three spaces at most, only blanks after it, as
+    CommonMark closes one), or the same of tildes opening a line; a code span,
+    closed by the next run of exactly its length on its line; a URL up to its trailing punctuation. A run nothing
+    closes is plain text. One pass: the pattern this replaced rescanned the rest of the text per opener, seconds on one
+    long run of backticks or tildes (S5852)."""
+    n = len(text)
+
+    def runs(ch):
+        length = [0] * (n + 1)
+        for j in range(n - 1, -1, -1):
+            length[j] = length[j + 1] + 1 if text[j] == ch else 0
+        return length
+    ticks, tildes, spaces = runs("`"), runs("~"), runs(" ")
+
+    bare_tail = [True] * (n + 1)  # only blanks follow each place on its line
+    for j in range(n - 1, -1, -1):
+        bare_tail[j] = text[j] in "\n\r  " or (text[j] in " \t" and bare_tail[j + 1])
+
+    def fence_at(j, marks):  # the run of MARKS opening the line at j
+        line_start = j == 0 or text[j - 1] in "\n\r  "
+        return marks[j + spaces[j]] if line_start and spaces[j] <= 3 else 0
+
+    def closer_at(j, marks):  # that run when it may close a fence: `~~~ x` opens one, never closes it
+        length = fence_at(j, marks)
+        return length if length and bare_tail[j + spaces[j] + length] else 0
+    # The longest closing run of ticks and of tildes at or after each place. And where the next run of each length starts
+    # on the same line: a span closes only on a run of exactly its own length.
+    ticks_later, tildes_later, span, same_length = [0] * (n + 1), [0] * (n + 1), [-1] * n, {}
+    for j in range(n - 1, -1, -1):
+        run = ticks[j] if j == 0 or text[j - 1] != "`" else 0
+        ticks_later[j] = max(closer_at(j, ticks), ticks_later[j + 1])
+        tildes_later[j] = max(closer_at(j, tildes), tildes_later[j + 1])
+        if text[j] == "\n":
+            same_length = {}
+        if run:
+            span[j] = same_length.get(run, -1)
+            same_length[run] = j
+
+    def word(c):
+        return c.isascii() and (c.isalnum() or c == "_")
+
+    def end_of(p):  # where the quote starting at P ends; -1, or -2 - the place to go on from
+        if text[p] == "`":
+            r = ticks[p]
+            after = p + r
+            if r >= 3 and ticks_later[after] >= r:
+                close = after
+                while closer_at(close, ticks) < r:
+                    close += 1
+                return close + spaces[close] + ticks[close + spaces[close]]
+            return span[p] + r if span[p] >= 0 else -2 - after
+        opener = fence_at(p, tildes)
+        if opener >= 3:
+            after = p + spaces[p] + opener
+            if tildes_later[after] >= opener:
+                close = after
+                while closer_at(close, tildes) < opener:
+                    close += 1
+                return close + spaces[close] + tildes[close + spaces[close]]
+        if word(text[p]) and (p == 0 or not word(text[p - 1])):
+            stop = p
+            while stop < n and word(text[stop]):
+                stop += 1
+            if not text.startswith("://", stop):
+                return -2 - stop
+            start = stop = stop + 3
+            while stop < n and not _BLANK.match(text, stop):
+                stop += 1
+            kept = stop - (text[stop - 1] == "?")
+            while kept > start and text[kept - 1] in ".,;:!)":
+                kept -= 1
+            if stop > start:
+                return max(kept, start + 1)
+        return -1
+    out, last, p = [], 0, 0
+    while p < n:
+        end = end_of(p)
+        if end < 0:
+            p = p + 1 if end == -1 else -2 - end
+            continue
+        out += [text[last:p], " "]
+        p = last = end
+    return "".join(out) + text[last:]
 # `c ? a : b` asks nothing, and neither does `a ?? b`; "sure??" and "A? (Option A : yes)" do.
 # One blank after the mark and one before the colon are enough to look for: the class between them takes any more,
 # and a quantifier on each blank would backtrack cubically on a long run of spaces.
@@ -151,7 +232,7 @@ SPOKEN = re.compile(r'"[^"\n]*"')
 def asks(text):
     """Whether TEXT asks something. Quotes go first: an optional type inside a code span is already gone."""
     # Whole spans are taken in order, so a closing quote never opens the next one.
-    text = SPOKEN.sub(lambda span: " " if "?" in span[0] else span[0], QUOTED.sub(" ", text))
+    text = SPOKEN.sub(lambda span: " " if "?" in span[0] else span[0], unquoted(text))
     scanned, start = 0, 0
 
     def optional(m):
@@ -1101,7 +1182,7 @@ def unanswered(members, posts):
         text = post["text"]
         report = post.get("kind") or REPORT_WORD.match(text)
         asking = not report and asks(text)
-        text = QUOTED.sub(" ", text)  # `re #99` in a code span cites nothing
+        text = unquoted(text)  # `re #99` in a code span cites nothing
         sender = post["agent"]
         responder = successor(sender, members)
         # "re #4" or "re: #4", and every number of "re #4, #7 and #9" or "re #4 #7 #9"
@@ -1988,7 +2069,7 @@ def mentions(text):
     """The names TEXT mentions outside code. The name as written also reaches a roster made before names had to end
     in a letter or digit. A name that only says whose post is cited ("per @lead #5", "from @novelty (post #6)")
     addresses nobody: seen live, a note to one member that named two others as its sources woke both for nothing."""
-    return {form for m in MENTION.findall(CITED.sub(" ", QUOTED.sub(" ", text))) for form in (m.lower(), m.lower().rstrip("-_"))}
+    return {form for m in MENTION.findall(CITED.sub(" ", unquoted(text))) for form in (m.lower(), m.lower().rstrip("-_"))}
 
 
 def targets(text, members, *, include_killed=False, sender=None):
@@ -3915,6 +3996,14 @@ def main(argv):
             if len(outs) != len(args) or (outs and not outs[0]):
                 sys.exit("export accepts only --out=PATH")
             path = os.path.abspath(outs[0] if outs else os.path.join(d, "summary.md"))
+            # The board tool writes past the Write tool's permission prompt: keep the report in the project or the run.
+            # PROJECT/.swarm/RUN, or PROJECT/.swarm/archive/RUN once prune has moved it: the project is above `.swarm`.
+            swarm = os.path.dirname(os.path.abspath(d))
+            if os.path.basename(swarm) == "archive" and os.path.basename(os.path.dirname(swarm)) == ".swarm":
+                swarm = os.path.dirname(swarm)
+            real, project = os.path.realpath(path), os.path.dirname(swarm)
+            if not any(os.path.commonpath([real, base]) == base for base in map(os.path.realpath, (project, d))):
+                sys.exit("export writes only inside the project or the run folder")
             ready, tokens = readiness(members, posts), state.get("usage", {}).get("tokens", {})
 
             def cell(value):

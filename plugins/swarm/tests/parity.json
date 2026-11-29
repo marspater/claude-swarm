@@ -1256,12 +1256,44 @@
     "parser",
     "api"
    ]
+  },
+  {
+   "text": "\u00e9per @lead #5",
+   "members": {"coordinator": {"role": "coordinator"}, "lead": {"role": "worker"}},
+   "sender": "coordinator",
+   "expect": []
+  },
+  {
+   "text": "\u017fee @lead #5",
+   "members": {"coordinator": {"role": "coordinator"}, "lead": {"role": "worker"}},
+   "sender": "coordinator",
+   "expect": ["lead"]
   }
  ],
  "quoted": [
   {
    "text": "plain text",
    "expect": "plain text"
+  },
+  {
+   "text": "```text\n```not-a-close\n@worker inspect this?\n```\nafter",
+   "expect": " \nafter"
+  },
+  {
+   "text": "~~~\n~~~ not a close\n@worker?\n~~~\nafter",
+   "expect": " \nafter"
+  },
+  {
+   "text": "```\ncode\n   ```  \t\n@x?",
+   "expect": "   \t\n@x?"
+  },
+  {
+   "text": "```\ncode\n    ```\n@x?",
+   "expect": "```\ncode\n    ```\n@x?"
+  },
+  {
+   "text": "a ```b``` c",
+   "expect": "a   c"
   },
   {
    "text": "see `a?.b` here",
@@ -1313,7 +1345,7 @@
   },
   {
    "text": "```\nunclosed fence",
-   "expect": " `\nunclosed fence"
+   "expect": "```\nunclosed fence"
   },
   {
    "text": "~~~\ntilde\n~~~~\nout",
@@ -1344,8 +1376,8 @@
    "expect": "go  ? now"
   },
   {
-   "text": "a\u2028~~~\nq?\u2028~~~ b",
-   "expect": "a\u2028  b"
+   "text": "a\u2028~~~\nq?\u2028~~~\u2028b",
+   "expect": "a\u2028 \u2028b"
   },
   {
    "text": "xhttp://a.b/c?d=1 rest",
@@ -1370,6 +1402,82 @@
   {
    "text": "http://a.b://c?d e",
    "expect": "  e"
+  },
+  {
+   "text": "`a``b c",
+   "expect": "`a``b c"
+  },
+  {
+   "text": "a `````` b",
+   "expect": "a `````` b"
+  },
+  {
+   "text": "````a``` b",
+   "expect": "````a``` b"
+  },
+  {
+   "text": "~~~~\nx\n~~~\ny",
+   "expect": "~~~~\nx\n~~~\ny"
+  },
+  {
+   "text": "    ~~~\nx\n~~~",
+   "expect": "    ~~~\nx\n~~~"
+  },
+  {
+   "text": "\r~~~\nx\r~~~\ry",
+   "expect": "\r \ry"
+  },
+  {
+   "text": "`a\rb` c",
+   "expect": "  c"
+  },
+  {
+   "text": "see http://x?. ok",
+   "expect": "see  . ok"
+  },
+  {
+   "text": "http://x... ok",
+   "expect": " ... ok"
+  },
+  {
+   "text": "http://x?? ok",
+   "expect": " ? ok"
+  },
+  {
+   "text": "http://?",
+   "expect": " "
+  },
+  {
+   "text": "a ```` b ``` c",
+   "expect": "a ```` b ``` c"
+  },
+  {
+   "text": "``a`b`` c",
+   "expect": "  c"
+  },
+  {
+   "text": "`a\nb@x?` c",
+   "expect": "`a\nb@x?` c"
+  },
+  {
+   "text": "`a\n\nb@x?` c",
+   "expect": "`a\n\nb@x?` c"
+  },
+  {
+   "text": "```\nx?\n````\ny?",
+   "expect": " \ny?"
+  },
+  {
+   "text": "use ```foo?``` here?",
+   "expect": "use   here?"
+  },
+  {
+   "text": "~~~\n@x\n~~~~\nafter",
+   "expect": " \nafter"
+  },
+  {
+   "text": "   ```\nx\n  ```  \n@y",
+   "expect": "      \n@y"
   }
  ],
  "question": [

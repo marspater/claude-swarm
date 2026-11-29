@@ -2469,8 +2469,26 @@ class BoardRegressions(unittest.TestCase):
         out = os.path.join(self.root, "elsewhere.md")
         assert run(d, "export", "--out=" + out).strip() == out and os.path.isfile(out)
         run(d, "export", "--bogus", ok=False)
+        outside = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, outside, True)
+        for escape in (os.path.join(outside, "x.md"), os.path.join(d, "..", "..", "..", "x.md")):
+            run(d, "export", "--out=" + escape, ok=False)
+            assert not os.path.exists(escape), escape
         with open(os.path.join(d, "members.json"), "rb") as f:
             assert f.read() == before
+
+    def test_an_archived_run_still_exports_into_its_project(self):
+        # prune moves a run to PROJECT/.swarm/archive/RUN: the project once read as PROJECT/.swarm, refusing PROJECT/x.md.
+        d = self.init_run()
+        archived = os.path.join(os.path.dirname(os.path.abspath(d)), "archive", os.path.basename(d))
+        os.renames(d, archived)
+        project = os.path.dirname(os.path.dirname(os.path.dirname(archived)))
+        out = os.path.join(project, "report.md")
+        assert run(archived, "export", "--out=" + out).strip() == out and os.path.isfile(out)
+        assert run(archived, "export").strip() == os.path.join(archived, "summary.md")
+        escape = os.path.join(project, "..", "x.md")
+        run(archived, "export", "--out=" + escape, ok=False)
+        assert not os.path.exists(escape)
 
     def test_a_verdict_still_wakes_a_worker_whose_readiness_it_withdraws(self):
         d = self.init_run()
@@ -2907,12 +2925,26 @@ class BoardRegressions(unittest.TestCase):
         assert "v " not in run(d, "wake")
         assert "was retired" not in run(d, "read", "v")
 
+    def test_long_runs_of_backticks_tildes_and_url_punctuation_are_unquoted_in_linear_time(self):
+        # Seconds each before the scanner: the pattern rescanned the rest of the text for every shorter opener (S5852).
+        sys.path.insert(0, os.path.dirname(BOARD))
+        import board  # noqa: E402
+        started = time.monotonic()
+        assert board.unquoted("x " + "`" * 8000 + " is it?") == "x " + "`" * 8000 + " is it?"
+        assert board.unquoted("`" * 8000 + "\n@x?\n" + "`" * 7999) == "`" * 8000 + "\n@x?\n" + "`" * 7999
+        assert board.unquoted("`" * 8000 + "\n@x?\n" + "`" * 8001 + " y") == "`" * 8000 + "\n@x?\n" + "`" * 8001 + " y"
+        assert board.unquoted("`" * 8000 + "\n@x?\n" + "`" * 8001 + "\ny") == " \ny"
+        assert board.unquoted("x " + "` " * 20000 + "?") == "x " + " " * 20000 + "?"
+        assert board.unquoted("~" * 25000) == "~" * 25000
+        assert board.unquoted("see http://a" + "." * 20000 + " ok") == "see  " + "." * 20000 + " ok"
+        assert time.monotonic() - started < 2
+
     def test_a_long_unbroken_token_is_read_for_questions_in_linear_time(self):
         # Quadratic before: 12,000 characters took 0.1 s, so this took most of a minute.
         sys.path.insert(0, os.path.dirname(BOARD))
         import board  # noqa: E402
         started = time.monotonic()
-        assert board.QUOTED.sub(" ", "x" * 300_000 + " is that so?").endswith(" is that so?")
+        assert board.unquoted("x" * 300_000 + " is that so?").endswith(" is that so?")
         assert board.asks("x" * 300_000 + " is that so?")
         assert time.monotonic() - started < 2
 
@@ -2966,7 +2998,7 @@ class BoardRegressions(unittest.TestCase):
         for case in vectors["targets"]:
             assert board.targets(case["text"], case["members"], sender=case["sender"]) == case["expect"], case
         for case in vectors["quoted"]:
-            assert board.QUOTED.sub(" ", case["text"]) == case["expect"], case
+            assert board.unquoted(case["text"]) == case["expect"], case
         for case in vectors["question"]:
             assert board.asks(case["text"]) == case["expect"], case
         for case in vectors["kind"]:

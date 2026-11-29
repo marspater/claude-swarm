@@ -3040,6 +3040,14 @@ class AnalysisGaps(unittest.TestCase):
         import verify
         self.verify = verify
 
+    def test_declarations_and_failure_counts_are_read_in_linear_time(self):
+        # Both patterns took seconds on these inputs before SonarQube's S8786 rewrite.
+        started = time.monotonic()
+        assert self.verify.declared("REWRITE: a" + " " * 40000 + "b")["REWRITE"] == {"a" + " " * 40000 + "b"}
+        assert self.verify.declared("REWRITE: a.py \t ")["REWRITE"] == {"a.py"}
+        assert self.verify.normalized_failure("1" * 40000 + " x", []) == "1" * 40000 + " x"
+        assert time.monotonic() - started < 2
+
     def _prepare(self, files, changes):
         """`prepare isolated` for one worker that turned FILES into CHANGES."""
         temp = tempfile.TemporaryDirectory()

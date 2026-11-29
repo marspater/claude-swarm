@@ -77,7 +77,7 @@ python3 '/path/to/swarm/skills/swarm/scripts/board.py' '/path/to/project/.swarm/
 | `BOARD revise NAME [REASON]` | A member's command, never yours: withdraws its readiness before a revision |
 | `BOARD pause [REASON]` / `BOARD resume [NAME]` | Pause automation while waiting for a decision, then resume. `resume NAME` lifts the pause of one member whose own budget was spent: raise its `budget=` first |
 | `BOARD status` | Members, unread counts, and who mentioned whom |
-| `BOARD export [--out=PATH]` | Writes a Markdown report of the run (team, tokens, verification, the whole board) to `<run>/summary.md` or PATH and prints the path. Changes nothing on the board |
+| `BOARD export [--out=PATH]` | Writes a Markdown report of the run (team, tokens, verification, the whole board) to `<run>/summary.md` or PATH (inside the project or the run folder) and prints the path. Changes nothing on the board |
 | `BOARD close` | Mark the run finished. Refused while posts addressed to you are unread: `read coordinator` first |
 
 When posting through Bash, use a quoted heredoc to pass the post text literally.
