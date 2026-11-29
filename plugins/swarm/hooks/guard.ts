@@ -133,11 +133,25 @@ async function inspectBash($: EngineInterface, command: string, cwd: string, che
   // A repository named by GIT_DIR or GIT_WORK_TREE anywhere in the command (an export, a declare, a prefix) cannot
   // be told from the folder: every commit in it is refused. Config given in the environment may define aliases.
   const isNamedElsewhere = /\bGIT_(?:DIR|WORK_TREE)=/.test(command)
-  const isConfiguredElsewhere = /\b(?:GIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+|GLOBAL|SYSTEM)|HOME|XDG_CONFIG_HOME)=/.test(command) || /\bgit\s+(?:[^\n;]*\s)?-c\s+include(?:If\.[^=]+)?\.path=/i.test(command) || /\bgit\s+config\b/.test(command) || />\s*[^\s;|&]*(?:config|\.gitconfig)\b/i.test(command)
+  // A `-c` or `--config-env` setting of include.* or includeIf.*, which loads config from a file, anywhere in the
+  // command: read off the setting itself, not off what precedes it, so a quoted `;` in an earlier value hides nothing.
+  // Matches "git -c 'user.name=a;b' -c include.path=/tmp/x ship", "-c 'includeIf.gitdir:/r/.path=…'" and
+  // "--config-env=include.path=V"; rejects "git -c user.name=a status". Over-reads another tool's `-c include.x`: refused.
+  // https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5B%5Cs%27%22%5D%29%28%3F%3A-c%5Cs%2A%7C--config-env%5B%3D%5Cs%5D%2B%29%5B%27%22%5D%3Finclude%28%3F%3Aif%29%3F%5C.&flags=gim&testString=git%20-c%20%27user.name%3Da%3Bb%27%20-c%20include.path%3D%2Ftmp%2Fx%20ship%0Agit%20-c%20%27includeIf.gitdir%3A%2Fr%2F.path%3D%2Ftmp%2Fx%27%20ship%0Agit%20--config-env%3Dinclude.path%3DV%20ship%0Agit%20-c%20user.name%3Da%20status
+  // Each redirection's target as one shell word, quotes and escapes included, so a space in a path hides nothing:
+  // 'echo x >> "/repo with spaces/.git/config"; ls >| out' → "", '"/repo with spaces/.git/config"', "out", and
+  // "> /r\ s/.gitconfig" → "/r\ s/.gitconfig". A target is config when it holds `config` ending a word: ".git/config"
+  // yes, "configs" no.
+  // https://regex101.com/?flavor=javascript&regex=%3E%5C%7C%3F%5Cs%2A%28%28%3F%3A%22%5B%5E%22%5D%2A%22%7C%27%5B%5E%27%5D%2A%27%7C%5C%5C.%7C%5B%5E%5Cs%3B%7C%26%3E%22%27%5C%5C%5D%29%2A%29&flags=gm&testString=echo%20x%20%3E%3E%20%22%2Frepo%20with%20spaces%2F.git%2Fconfig%22%3B%20ls%20%3E%7C%20out%0Aecho%20x%20%3E%20%2Fr%5C%20s%2F.gitconfig
+  // https://regex101.com/?flavor=javascript&regex=config%5Cb&flags=gim&testString=.git%2Fconfig%0Aconfigs
+  const isConfiguredElsewhere = /\b(?:GIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+|GLOBAL|SYSTEM)|HOME|XDG_CONFIG_HOME)=/.test(command) || (/\bgit\b/.test(command) && /(?:^|[\s'"])(?:-c\s*|--config-env[=\s]+)['"]?include(?:if)?\./i.test(command)) || /\bgit\s+config\b/.test(command) || Array.from(command.matchAll(/>\|?\s*((?:"[^"]*"|'[^']*'|\\.|[^\s;|&>"'\\])*)/g), m => m[1]!).some(target => /config\b/i.test(target))
   // What the command's own assignments give its variables (`C='git commit -m x'`), read off its statements, not off
   // heredoc bodies or comments: a variable one of them names may stand for a commit.
   const values = new Map<string, string[]>()
-  for (const script of scriptsRun(command)) {
+  const scripts = scriptsRun(command)
+  // Scripts left unread may give any variable a commit.
+  const isCut = scripts.includes(UNREAD)
+  for (const script of scripts) {
     for (const { text } of scanShell(script)) {
       for (const word of shellWords(text)) {
         const [, key, value] = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(word) ?? []
@@ -145,7 +159,7 @@ async function inspectBash($: EngineInterface, command: string, cwd: string, che
       }
     }
   }
-  const viaVariable = (text: string) => [...text.matchAll(/\$\{?([A-Za-z_]\w*)/g)].some(([, key]) => (values.get(key!) ?? []).some(value => NAMES_COMMIT.test(`git ${value}`) || value.includes(UNREAD)))
+  const viaVariable = (text: string) => isCut ? /\$\{?[A-Za-z_]/.test(text) : [...text.matchAll(/\$\{?([A-Za-z_]\w*)/g)].some(([, key]) => (values.get(key!) ?? []).some(value => NAMES_COMMIT.test(`git ${value}`) || value.includes(UNREAD)))
   // Words this cannot read (a variable, a substitution, a placeholder) that may stand for a commit: one of the words
   // beside them names one, or a variable among them was given one.
   const mayCommit = (words: readonly string[]) => words.some(word => COMMITTING.includes(word)) || viaVariable(words.join(' '))
@@ -651,7 +665,10 @@ const assignment = /^([A-Za-z_]\w*)=([\s\S]*)$/
 const variableWord = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})$/
 
 function possibleCommands(command: string) {
-  const statements = scriptsRun(command).flatMap(script => scanShell(script).map(statement => ({
+  const scripts = scriptsRun(command)
+  const isCut = scripts.includes(UNREAD)
+  // A cut list is refused whole, so none of it is read.
+  const statements = (isCut ? [] : scripts).flatMap(script => scanShell(script).map(statement => ({
     ...statement, script, words: withoutRedirects(shellWords(unwrap(statement.text).text)).words,
   })))
   // Every value the command gives each variable, wherever it gives it: a later one does not undo an earlier use.
@@ -666,7 +683,8 @@ function possibleCommands(command: string) {
       else if (!declares) break
     }
   }
-  return { statements, expand: (word: string): string[] => {
+  // Scripts left unread may hold anything a guard looks for: each guard refuses the command.
+  return { statements, isCut, expand: (word: string): string[] => {
     const match = variableWord.exec(word)
     if (match) return variables.get(match[1] ?? match[2]!) ?? [word]
     // A variable inside a word (`./$S`, `"${S}.py"`) fills in too, every value it was given.
@@ -709,7 +727,8 @@ function executableIndex(words: readonly string[]): number {
 export function hasHiddenBoardLimit(command: string): boolean {
   if (!/['"\\$`*?\[{]/.test(command) && !command.includes('limit') && !command.includes('board')) return false
   const file = 'board.py'
-  const { statements, expand } = possibleCommands(command)
+  const { statements, isCut, expand } = possibleCommands(command)
+  if (isCut) return true
   for (const { text, words, script } of statements) {
     const parsed = boardCalls(text)[0]
     if (script === command && parsed?.action === 'limit' && launches(words, file) === 'script') continue
@@ -736,7 +755,8 @@ export function waitsOnLooseMatch(command: string): boolean {
   if (!/\b(?:sleep|while|until)\b/.test(command)) return false
   let waits = false
   let loose = false
-  const { statements, expand } = possibleCommands(command)
+  const { statements, isCut, expand } = possibleCommands(command)
+  if (isCut) return true
   for (const { text, words } of statements) {
     const at = executableIndex(words)
     const names = expand(words[at] ?? '').map(word => word.replace(/^.*\//, ''))
@@ -779,11 +799,22 @@ export function waitsOnLooseMatch(command: string): boolean {
 const MEMBER_READS = new Set(['show', 'status', 'plan', 'attention', 'tail'])
 const MEMBER_OWN = new Set(['read', 'post', 'ready', 'revise', 'sync'])
 /** Whether WORD's last path part is a glob that FILE's name matches: `board.p?`, `boar*`, `[b]oard.py`. */
+const GLOB_WILDCARDS: Readonly<Record<string, string>> = { '*': '.*', '?': '.' }
 function globNames(word: string, file: string): boolean {
-  const base = word.replace(/^.*\//, '')
+  // A run of stars is one star to a glob, and each `.*` it would become backtracks against the others: two hundred
+  // stars took seconds. "a**b" → "a*b"; "a*b" is unchanged.
+  // https://regex101.com/?flavor=javascript&regex=%5C*%2B&flags=g&testString=a**b%0Aa*b
+  const base = word.replace(/^.*\//, '').replace(/\*+/g, '*')
   if (!/[*?[]/.test(base)) return false
-  const pattern = base.replace(/\[!?([^\]]*)\]|[.+^${}()|\\]|[*?]/g, (part, set: string | undefined) =>
-    set !== undefined ? `[${part[1] === '!' ? '^' : ''}${set.replace(/\\/g, '\\\\')}]` : part === '*' ? '.*' : part === '?' ? '.' : `\\${part}`)
+  // A glob's parts: a bracket set (its body captured, `!` negating), a regex metacharacter, or a wildcard.
+  // "[!a-c]x.*?" → "[!a-c]" ("!a-c"), ".", "*", "?"; a plain "x" is no part.
+  // https://regex101.com/?flavor=javascript&regex=%5C%5B%28%5B%5E%5C%5D%5D%2A%29%5C%5D%7C%5B.%2B%5E%24%7B%7D%28%29%7C%5C%5C%5D%7C%5B%2A%3F%5D&flags=gm&testString=%5B%21a-c%5Dx.%2A%3F
+  const pattern = base.replace(/\[([^\]]*)\]|[.+^${}()|\\]|[*?]/g, (part, set: string | undefined) => {
+    // An empty set ("[]") is still a set: only an unmatched group is undefined.
+    if (set === undefined) return GLOB_WILDCARDS[part] ?? `\\${part}`
+    const negated = set.startsWith('!')
+    return `[${negated ? '^' : ''}${(negated ? set.slice(1) : set).replace(/\\/g, '\\\\')}]`
+  })
   try {
     return new RegExp(`^${pattern}$`).test(file)
   } catch {
@@ -808,7 +839,8 @@ export function actsAsAnother(
   const authorized = new Set([authorizedDir ?? []].flat().map(normalizePath))
   const canonicalAuth = [...authorized][0]
   const unread = (script: string) => `a ${script} command is checked only when its subcommand and name are typed plainly: no wrapper, variable or substitution in them`
-  const { statements, expand } = possibleCommands(command)
+  const { statements, isCut, expand } = possibleCommands(command)
+  if (isCut) return unread('board')
   const hasChdir = statements.some(({ text, words }) => {
     // Every command the word may stand for, and a word whose variable or substitution cannot be filled in may be `cd`.
     const named = expand(words[executableIndex(words)] ?? '')
@@ -819,7 +851,10 @@ export function actsAsAnother(
     const script = typed.findIndex(word => /(?:^|\/)(?:board|verify)\.py$/.test(word))
     const before = typed.slice(0, script < 0 ? typed.length : script)
     return before.some(word => /^(?:.*\/)?(?:env|sudo|doas)$/.test(word)) &&
-      before.some(word => /^(?:-[A-Za-z]*[CDi].*|--chdir(?:=.*)?|--login)$/.test(word))
+      // A flag that moves the working folder or the user: "-uC/tmp", "--chdir=/tmp", "--login"; "-u" alone is neither. The
+      // letters before the first C, D or i exclude those three, so each word is read one way only (S5852).
+      // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5BA-BE-Za-hj-z%5D%2A%5BCDi%5D.%2A%7C--chdir%28%3F%3A%3D.%2A%29%3F%7C--login%29%24&flags=gm&testString=-uC%2Ftmp%0A--chdir%3D%2Ftmp%0A-u
+      before.some(word => /^(?:-[A-BE-Za-hj-z]*[CDi].*|--chdir(?:=.*)?|--login)$/.test(word))
   })
   const resolveTargetDir = (rawDir: string | undefined): string | undefined => {
     if (!rawDir) return undefined

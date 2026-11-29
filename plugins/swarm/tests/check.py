@@ -13,12 +13,15 @@ is bound by process starts, not by any one test. A test that fails under that lo
 before it counts as failed. An edit inside one test of a test file runs that test alone.
 """
 import ast
+import contextlib
 import glob
+import io
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -50,8 +53,9 @@ def git(*args):
 
 def changed(base):
     """Paths under the plugin that differ from BASE (HEAD when none), untracked files included."""
-    names = git("diff", "--name-only", "--relative", base or "HEAD", "--", ".").split("\n")
-    names += git("ls-files", "--others", "--exclude-standard", "--", ".").split("\n")
+    # -z: a name git would quote arrives as it is. --no-renames: a moved file's old path still picks its checks.
+    names = git("diff", "--name-only", "--no-renames", "-z", "--relative", base or "HEAD", "--", ".").split("\0")
+    names += git("ls-files", "--others", "--exclude-standard", "-z", "--", ".").split("\0")
     return sorted({name for name in names if name})
 
 
@@ -176,6 +180,35 @@ def selector():
             wrong.append("python_tests(strict=True) masked first-attempt failure")
     finally:
         globals()["command"] = orig_cmd
+    # --only names a side: alone it is a mistake, not "both".
+    if subprocess.run([sys.executable, "-B", os.path.abspath(__file__), "--all", "--list", "--only"], cwd=ROOT, capture_output=True).returncode == 0:
+        wrong.append("--only without a value was accepted")
+    held = {name: globals()[name] for name in ("changed", "touched_tests", "ROOT")}
+    try:
+        # A board edit narrowed to one test does not hold the parity test: the vectors' own check still runs.
+        globals()["changed"] = lambda base: ["tests/parity.json", "tests/test_board.py"]
+        globals()["touched_tests"] = lambda path, base: ["tests.test_board.BoardRegressions.test_one"]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            main(["--list", "--only", "py"])
+        if out.getvalue().split("\n")[1:3] != ["parity", "board: 1 tests"]:
+            wrong.append("a narrowed board edit beside parity.json listed %r" % out.getvalue())
+        # A rename keeps its old path, and a name git would quote arrives as it is on disk.
+        globals()["changed"] = held["changed"]
+        with tempfile.TemporaryDirectory() as repo:
+            globals()["ROOT"] = repo
+            for name in ("skills/swarm/scripts", "docs", "hooks"):
+                os.makedirs(os.path.join(repo, name))
+            open(os.path.join(repo, "skills/swarm/scripts/board.py"), "w").write("print('the engine')\n" * 5)
+            git("init", "-q")
+            git("add", ".")
+            git("-c", "user.name=x", "-c", "user.email=x@x", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "one")
+            git("mv", "skills/swarm/scripts/board.py", "docs/board.txt")
+            open(os.path.join(repo, 'hooks/a"b.ts'), "w").close()
+            missing = {"skills/swarm/scripts/board.py", 'hooks/a"b.ts'} - set(changed(None))
+        if missing:
+            wrong.append("changed() left out %s" % sorted(missing))
+    finally:
+        globals().update(held)
     return not wrong, "\n".join(wrong), time.time() - started
 
 
@@ -185,7 +218,7 @@ def main(argv):
     base = argv[argv.index("--base") + 1] if "--base" in argv and argv.index("--base") + 1 < len(argv) else None
     only = argv[argv.index("--only") + 1] if "--only" in argv and argv.index("--only") + 1 < len(argv) else None
     rest = [arg for i, arg in enumerate(argv) if arg not in flags and arg not in ("--base", "--only") and (i == 0 or argv[i - 1] not in ("--base", "--only"))]
-    if rest or ("--base" in argv and base is None) or only not in (None, "py", "ts"):
+    if rest or ("--base" in argv and base is None) or ("--only" in argv and only is None) or only not in (None, "py", "ts"):
         sys.exit(__doc__)
     picked, narrowed, whole = set(), {}, set()
     if "--all" in argv:
@@ -204,8 +237,8 @@ def main(argv):
                 whole.update(check for check in checks if check in ("board", "verify"))
             else:
                 narrowed[checks[0]] = named
-    if picked & {"board"}:
-        picked.discard("parity")  # the module holds it
+    if "board" in whole:
+        picked.discard("parity")  # the whole module holds it; a board edit narrowed to single tests does not
     picked = [check for check in ORDER if check in picked and only in (None, SIDE[check])]
     binary = claude() if {"host", "validate"} & set(picked) else None
     ids = {check: test_ids("test_" + check) if check in whole or "--all" in argv else narrowed[check] for check in picked if check in ("board", "verify")}

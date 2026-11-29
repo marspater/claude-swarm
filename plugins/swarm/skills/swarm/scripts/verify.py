@@ -454,7 +454,7 @@ REWRITE_MIN_LINES = 20  # a shorter file may be rewritten freely: rewriting 15 l
 REWRITE_MAX_DELETED_RATIO = 0.3  # above the floor, losing more than this share of a file's lines is a rewrite
 MAX_REFERENCE_HITS = 2000  # more references than this to removed symbols is refused, never guessed at
 # A worker's own word that a case is meant, one line for each path or symbol, so that it cannot be a blanket one.
-DECLARED = re.compile(r"^[ \t>*`-]*(REWRITE|REFORMAT|REMOVED|NEWLINE):[ \t]*(\S.*?)[ \t]*$", re.M)
+DECLARED = re.compile(r"^[ \t>*`-]*(REWRITE|REFORMAT|REMOVED|NEWLINE):[ \t]*(\S(?:.*[^ \t\n])?)[ \t]*$", re.M)
 # Leading whitespace is meaning in these, so `git diff -w` cannot tell a re-indent from a change of logic there.
 INDENT_SENSITIVE = re.compile(r"(\.(py|pyi|ya?ml|mk|mdx?|coffee|haml|pug|slim)$)|(^|/)(GNUm|m|M)akefile$")
 # Lockfiles and build output are written by tools: never a worker's choice of formatting.
@@ -1424,12 +1424,12 @@ def normalized_failure(output, roots):
     colours, durations, how many tests passed or were skipped, progress lines, and the order in which parallel
     workers finished. What names the failure stays, so a second failure or a changed assertion still differs."""
     def totals(counts):  # `failed` and `error` counts stay
-        return re.sub(r"\d+ (passed|skipped|deselected|xfailed|xpassed|warnings?)", r"<N> \1", counts)
+        return re.sub(r"(?<!\d)\d+ (passed|skipped|deselected|xfailed|xpassed|warnings?)", r"<N> \1", counts)
 
     for root in sorted(filter(None, roots), key=len, reverse=True):  # a nested path before the one that holds it
         output = output.replace(root, "<ROOT>")
     output = re.sub(r"\x1b\[[0-9;]*m", "", output)
-    output = re.sub(r"(=+ .*? in )\d+(?:\.\d+)?s( =+)", lambda m: totals(m[1]) + "<DURATION>" + m[2], output)
+    output = re.sub(r"(?<!=)(=+ .*? in )\d+(?:\.\d+)?s( =+)", lambda m: totals(m[1]) + "<DURATION>" + m[2], output)
     output = re.sub(r"^(\d+ [a-z]+(?:, \d+ [a-z]+)* in )\d+(?:\.\d+)?s(?: \(\d+:\d{2}:\d{2}\))?$",
                     lambda m: totals(m[1]) + "<DURATION>", output, flags=re.M)
     output = re.sub(r"^[.sxXFEP]+ *\[ *\d+%\]\n?", "", output, flags=re.M)
@@ -1446,7 +1446,7 @@ def normalized_failure(output, roots):
         return text[:found.end()] + split(text[found.end():end]) + text[end:]
 
     output = ordered(output, r"^={3,} FAILURES ={3,}\n", r"^={3,} .* ={3,}$",
-                     lambda body: "".join(sorted(filter(None, re.split(r"(?=^_{8,}.*$)", body, flags=re.M)))))
+                     lambda body: "".join(sorted(filter(None, re.split(r"(?=^_{8})", body, flags=re.M)))))
     return ordered(output, r"^={3,} short test summary info ={3,}\n", r"^={3,} .* ={3,}$",
                    lambda body: "".join(line + "\n" for line in sorted(filter(None, body.split("\n")))))
 

@@ -3,7 +3,7 @@ import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolCallResult } from 'claude-code'
 
 import type { Member, Post, Swarm, Tab } from '../types'
-import { COORDINATOR_READ, RUN, boardCalls, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, substitutions, unwrap, wakeMessage, wakeSequence, withoutRedirects } from './command'
+import { COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, substitutions, unwrap, wakeMessage, wakeSequence, withoutRedirects } from './command'
 import { actsAsAnother, blocksRelativeBoardLimit, commitsInSharedCheckout, hasHiddenBoardLimit, normalizePath, resolveRealPath, waitsOnLooseMatch } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
@@ -568,7 +568,7 @@ const WATCHER_BG_RE = /\b(sleep|watch|tail\s+-f|while|until|pgrep|lsof)\b|\bboar
 function parsePaths(raw?: string): string[] {
   return (raw ?? '')
     .split(',')
-    .map(p => p.trim().replace(/\/+$/, ''))
+    .map(p => p.trim().replace(TRAILING_SLASHES, ''))
     .filter(Boolean)
 }
 
@@ -919,7 +919,7 @@ function openBoard($: EngineInterface) {
 
 
 async function resolveRunDir($: EngineInterface, dir: string): Promise<string> {
-  const cleanDir = dir.replace(/\/+$/, '')
+  const cleanDir = dir.replace(TRAILING_SLASHES, '')
   if (cleanDir.startsWith('/')) return normalizePath(cleanDir)
   const cwd = await $.session.cwd()
   return normalizePath(`${cwd}/${cleanDir}`)
@@ -971,7 +971,9 @@ async function leftRunning($: EngineInterface, id: string, listing: string): Pro
   if (pids.length === 0) return []
   const named = await $.process.run(['ps', '-o', 'pid=,comm=', '-p', [...new Set(pids)].join(',')]).catch(() => undefined)
   return (named?.stdout ?? '').split('\n').flatMap(line => {
-    const match = /^\s*(\d+)\s+(.+)$/.exec(line)
+    // A `ps` line's pid and command: " 4242 /usr/bin/python3" → ("4242", "/usr/bin/python3"); " 4242 " has no command.
+    // https://regex101.com/?flavor=javascript&regex=%5E%5Cs%2A%28%5Cd%2B%29%5Cs%2B%28%5CS.%2A%29%24&flags=gm&testString=%204242%20%2Fusr%2Fbin%2Fpython3%0A%204242%20
+    const match = /^\s*(\d+)\s+(\S.*)$/.exec(line)
     return match ? [{ pid: match[1]!, command: clean(match[2]!.split('/').pop() ?? '').slice(0, 40) }] : []
   }).slice(0, 12)
 }
@@ -1283,7 +1285,9 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
         }
         if (rel === undefined) {
           const link = await $.fs.read(`${normCwd}/.git`).catch(() => '')
-          const main = /^gitdir:\s*(.+)\/\.git\/worktrees\/[^/]+$/.exec(link.trim())?.[1]
+          // A linked worktree's main checkout: "gitdir: /src/app/.git/worktrees/w1" → "/src/app"; "gitdir: /src/app/.git" is none.
+          // https://regex101.com/?flavor=javascript&regex=%5Egitdir%3A%5Cs%2A%28%5CS.%2A%29%5C%2F%5C.git%5C%2Fworktrees%5C%2F%5B%5E%2F%5D%2B%24&flags=gm&testString=gitdir%3A%20%2Fsrc%2Fapp%2F.git%2Fworktrees%2Fw1%0Agitdir%3A%20%2Fsrc%2Fapp%2F.git
+          const main = /^gitdir:\s*(\S.*)\/\.git\/worktrees\/[^/]+$/.exec(link.trim())?.[1]
           const absMain = main ? (main.startsWith('/') ? normalizePath(main) : normalizePath(`${normCwd}/${main}`)) : undefined
           const realMain = absMain ? await resolveRealPath($, absMain) : undefined
           if (realMain && (realTarget === realMain || realTarget.startsWith(`${realMain}/`))) {
@@ -2013,7 +2017,11 @@ function senderOf(e: { text: string; origin: { kind: string } }): string | undef
  */
 const HANDBACK_MIN = 400
 const HANDBACK_PART = 11_000
-const HANDBACK = /<agent-message from="([^"]+)">\s*\[Subagent hand-back\]\s*([\s\S]*?)\s*<\/agent-message>/
+// A hand-back's sender and body, the body untrimmed (callers trim it: a `\s*` on each side of a lazy group backtracks
+// quadratically on a long blank run, S8786). Matches '<agent-message from="w1"> [Subagent hand-back] done </agent-message>'
+// → ("w1", " done "); rejects a message with no hand-back marker.
+// https://regex101.com/?flavor=javascript&regex=%3Cagent-message%20from%3D%22%28%5B%5E%22%5D%2B%29%22%3E%5Cs%2A%5C%5BSubagent%20hand-back%5C%5D%28%5B%5Cs%5CS%5D%2A%3F%29%3C%5C%2Fagent-message%3E&flags=gm&testString=%3Cagent-message%20from%3D%22w1%22%3E%20%5BSubagent%20hand-back%5D%20done%20%3C%2Fagent-message%3E%0A%3Cagent-message%20from%3D%22w1%22%3Edone%3C%2Fagent-message%3E
+const HANDBACK = /<agent-message from="([^"]+)">\s*\[Subagent hand-back\]([\s\S]*?)<\/agent-message>/
 const HANDBACK_FRAME = /^The text below is the final report of a subagent[\s\S]*?The report follows:[ \t]*\n?/
 // The host frames every hand-back with a note of its own: what the member said is measured and compared without it.
 const unframed = (body: string) => body.replace(HANDBACK_FRAME, '').trim()
@@ -2029,7 +2037,7 @@ async function mirrorHandback($: EngineInterface, e: { text: string; origin: { k
   const roster = ownedRoster
   if (e.origin.kind !== 'peer' || !roster || roster.closed) return undefined
   const found = HANDBACK.exec(e.text)
-  const body = found?.[2] ?? ''
+  const body = found?.[2]?.trim() ?? ''
   if (!found) return undefined
   const from = found[1]!
   const owner = generation
@@ -2130,7 +2138,7 @@ async function repeatsBoard($: EngineInterface, e: { text: string; origin: { kin
   // Only what the member's posts since its wake already say: a hand-back with news is heard, whatever came before it.
   // Seen live: a READY, then a hand-back with a new build failure, dropped because the READY was there.
   const handedBack = HANDBACK.exec(e.text)
-  if (kind === 'peer' && (!handedBack || !(pointsAt(since, unframed(handedBack[2]!)) || repeatsPosts(since.map(post => post.text), unframed(handedBack[2]!))))) return false
+  if (kind === 'peer' && (!handedBack || !(pointsAt(since, unframed(handedBack[2]!.trim())) || repeatsPosts(since.map(post => post.text), unframed(handedBack[2]!.trim()))))) return false
   const key = `${roster.dir}\n${name}`
   const used = boardDrops.get(key)
   // Only a post newer than its last wake, and one turn's end per post: a member that read its wake and posted
@@ -2929,7 +2937,9 @@ async function reloadBrowsed($: EngineInterface): Promise<void> {
 const runName = (dir: string) => dir.slice(dir.lastIndexOf('/') + 1)
 /** The project's run folders, newest first as the board orders them: `archive` and stray folders carry no run's name. */
 async function runNames($: EngineInterface, root: string): Promise<string[]> {
-  const stamp = (name: string) => name.replace(/x*$/, '').slice(-15)
+  // A run name's stamp without its collision suffix: "20261129-101500xx" → "20261129-101500"; a name without one is unchanged.
+  // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21x%29x%2A%24&flags=gm&testString=20261129-101500xx%0A20261129-101500
+  const stamp = (name: string) => name.replace(/(?<!x)x*$/, '').slice(-15)
   return (await $.fs.list(root))
     .filter(entry => entry.kind === 'dir' && RUN.test(`/.swarm/${entry.name}`)).map(entry => entry.name)
     .sort((a, b) => stamp(b).localeCompare(stamp(a)) || b.localeCompare(a))
@@ -3344,9 +3354,9 @@ async function exportRun($: EngineInterface, dir: string): Promise<void> {
   }
 }
 
-// Swarm's row while its pane is in view: nothing to see, but a row. Crab Buddy draws its own row taller when it is
-// alone in the band (seen 2026-11-26), so the band would grow each time the pane opened.
-const BAND_HELD = 'swarm-board-held'
+// While its pane is in view Swarm has no row in the band. An empty row kept the band's height (Crab Buddy draws itself
+// taller alone), but beside any row Crab Buddy drops its own ground, and the ground laid for it here reached sideways
+// and never up or down: the app's gray card showed above and below the crab (seen 2026-11-29). Alone it draws its own.
 // The app can close the pane with no word to the plugin, and lists it as shown for a moment after one it does tell of:
 // while the button is left out, the panes are asked about until the pane is gone, and the band is drawn again.
 let isBandWatched = false
@@ -5000,8 +5010,7 @@ export const register: Register = on => {
     if (!(await read($, run)) && (e.surface !== 'desktop' || !hadRun)) return next(e)
     if (e.surface === 'desktop' && (await $.ui.panes().catch(() => [])).some(p => p.id === PANE && p.isShown && p.isPlaced)) {
       watchBand($)
-      const { Box } = $.ui.resolve(e)
-      return <Box key={BAND_HELD} />
+      return next(e)
     }
     const shown = await read($, swarm)
     const offset = e.surface !== 'terminal' ? phase(`${e.surface}:shortcut`, shown.dir, emblemStateOf(shown), await $.clock.now().catch(() => 0)) : 0
@@ -5029,20 +5038,16 @@ export const register: Register = on => {
   on('ui.render', { component: 'AbovePromptList' }, async ($, e, next) => {
     const isOwn = (row: { plugin: string }) => row.plugin === $.plugin.name
     const peers = e.props.rows.filter(row => !isOwn(row))
-    const isHeld = e.props.rows.some(row => isOwn(row) && findKey(row.tree, BAND_HELD))
     // When Crab Buddy renders last its finished tree is available only here.
     // Keep its row intact so the host retains its animation and event handlers.
     const isCrabOnly = e.surface === 'desktop' && !e.props.hasSurvey && peers.length === 1 && !!findKey(peers[0]?.tree, 'crab-fill')
-    // The row held while the pane is in view is drawn by nobody: the others' rows go on as they came.
-    if (isHeld && !isCrabOnly) return next({ ...e, props: { ...e.props, rows: peers } })
     if (!isCrabOnly || !e.props.rows.some(isOwn)) return next(e)
     const { Box } = $.ui.resolve(e)
     const crab = await next({ ...e, props: { ...e.props, rows: peers } })
-    // Beside Swarm's row, held or drawn, Crab Buddy lays no ground of its own and stood on the app's gray card (seen
+    // Beside Swarm's row Crab Buddy lays no ground of its own and stood on the app's gray card (seen
     // 2026-11-26): the ground it lays when alone is laid here, with its reach into the card's padding. Over a
     // backdrop the card is glass, and nothing is laid on it.
     const ground = { backgroundColor: isFrosted ? undefined : 'userMessageBackground', marginTop: -2, paddingTop: 2, marginBottom: -1.16, paddingBottom: 1.16, marginRight: -2, paddingRight: 2 } as const
-    if (isHeld) return <Box flexDirection="column" {...ground} marginLeft={-2} paddingLeft={2}>{crab}</Box>
     const shown = await read($, swarm)
     const offset = phase(`${e.surface}:shortcut`, shown.dir, emblemStateOf(shown), await $.clock.now().catch(() => 0))
     // 1.25 cells sits the caption about 6 px nearer the button than 2 did; the crab's ground reaches back over them.
@@ -5338,7 +5343,10 @@ export const register: Register = on => {
                 to: (parsed.to ?? targets(String(parsed.text), roster, String(parsed.agent)).filter(n => n !== parsed.agent)).map(name => clean(String(name))),
               }
             } else if (rawOut) {
-              const m = /^#(\d+)\s+(\d{2}:\d{2}:\d{2})\s+@(\S+)\s+->\s+([^\n]*)(?:\n([\s\S]*))?$/.exec(rawOut)
+              // A printed post: "#12 10:15:00 @w1 -> @lead\n  READY" → ("12", "10:15:00", "w1", "@lead", "  READY"); a stamp
+              // without seconds ("#12 10:15 @w1 -> @lead") is no post.
+              // https://regex101.com/?flavor=javascript&regex=%5E%23%28%5Cd%2B%29%5Cs%2B%28%5Cd%7B2%7D%3A%5Cd%7B2%7D%3A%5Cd%7B2%7D%29%5Cs%2B%40%28%5CS%2B%29%5Cs%2B-%3E%5Cs%2B%28%5CS%5B%5E%5Cn%5D%2A%7C%29%28%3F%3A%5Cn%28%5B%5Cs%5CS%5D%2A%29%29%3F%24&flags=gm&testString=%2312%2010%3A15%3A00%20%40w1%20-%3E%20%40lead%0A%2312%2010%3A15%20%40w1%20-%3E%20%40lead
+              const m = /^#(\d+)\s+(\d{2}:\d{2}:\d{2})\s+@(\S+)\s+->\s+(\S[^\n]*|)(?:\n([\s\S]*))?$/.exec(rawOut)
               if (m) {
                 const body = clean((m[5] ?? '').split('\n').map(l => l.startsWith('  ') ? l.slice(2) : l).join('\n').trimEnd())
                 const toRaw = (m[4] ?? '').trim()
@@ -5368,13 +5376,23 @@ export const register: Register = on => {
       await stop($)
       await stopLive($)
       if (navigation !== boardNavigation) return
-      if ((await read($, inspected)) !== (older ?? null)) await update($, inspected, () => older ?? null)
-      await update($, history, () => null)
-      if ((await read($, query)) !== '') await update($, query, () => '')  // a filter left on the Board would hide the post
-      if (await read($, latestOnly)) await update($, latestOnly, () => false)
-      if ((await read($, earlier)) !== 0) await update($, earlier, () => 0)
-      if ((await read($, expanded)) !== seq) await update($, expanded, () => seq)
-      if ((await read($, tab)) !== 'board') await update($, tab, () => 'board')
+      // Every step awaits: a tab change or another open started meanwhile keeps what it set, and this one stops there.
+      // Each step names its value at the call: the host lists what a module reads off those calls, so no helper takes one.
+      const isCurrent = () => navigation === boardNavigation
+      const steps = [
+        async () => (await read($, inspected)) !== (older ?? null) && isCurrent() && update($, inspected, was => isCurrent() ? older ?? null : was),
+        async () => (await read($, history)) !== null && isCurrent() && update($, history, was => isCurrent() ? null : was),
+        // A filter left on the Board would hide the post.
+        async () => (await read($, query)) !== '' && isCurrent() && update($, query, was => isCurrent() ? '' : was),
+        async () => (await read($, latestOnly)) && isCurrent() && update($, latestOnly, was => isCurrent() ? false : was),
+        async () => (await read($, earlier)) !== 0 && isCurrent() && update($, earlier, was => isCurrent() ? 0 : was),
+        async () => (await read($, expanded)) !== seq && isCurrent() && update($, expanded, was => isCurrent() ? seq : was),
+        async () => (await read($, tab)) !== 'board' && isCurrent() && update($, tab, was => isCurrent() ? 'board' : was),
+      ]
+      for (const step of steps) {
+        await step()
+        if (!isCurrent()) return
+      }
       void $.ui.scroll({ to: { key: `post-${seq}` }, in: PANE, block: 'nearest' }).catch(() => undefined)
     }
 

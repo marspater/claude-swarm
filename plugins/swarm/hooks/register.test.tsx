@@ -585,9 +585,10 @@ test('the shortcut leads crab-buddy\'s row and Swarm\'s own row goes', async ($,
   }
   shown = true
   const visible = await $.ui.mount({ component: 'AbovePrompt', plugin: 'swarm', surface: 'desktop', props })
+  // With the pane in view Swarm has no row: Crab Buddy is alone and draws its own ground. A ground laid for it here
+  // reached sideways only, and the app's gray card showed above and below the crab (seen 2026-11-29).
   expect(keys(await visible.drawn() as Tree)).toEqual(['crab-band', 'crab-fill', 'crab-text', 'crab-buddy'])
-  // Seen live (2026-11-26): with the pane in view the crab stood alone on the gray card.
-  expect(await grounds(visible)).toEqual(['userMessageBackground'])
+  expect(await grounds(visible)).toEqual([])
   // The app closes the pane and tells the plugin nothing: the button is back within a second, not at the next redraw.
   shown = false
   await clock.advance(1000)
@@ -1407,6 +1408,52 @@ test('concurrent starts reserve a member once and a recorded agent is resumed ra
   expect(addresses).toEqual(['worker-address'])
   expect((await $.agent.spawn({ ...spawn, tool_use_id: 'third-call' })).deny).toContain('already has an agent')
   expect((await $.agent.spawn({ ...spawn, description: '@constructor: unregistered' })).deny).toContain('Register the member')
+})
+
+test('a tab chosen while a post is still opening stays chosen', async ($, on) => {
+  const run = '/project/.swarm/opening-20261129-101010'
+  const board = JSON.stringify({ seq: 1, text: 'Open question?', agent: 'worker', time: '', to: ['coordinator'] })
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/project' }))
+  on('session.id', () => ({ value: 'fixture-conversation' }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('agent.list', () => ({ value: [] }))
+  on('fs.exists', () => ({ value: true }))
+  on('fs.read', (_, e) => ({ value: e.path.endsWith('/current') ? 'opening-20261129-101010' : e.path === `${run}/board.jsonl` ? board : ROSTER }))
+  on('process.run', (_, e) => ({ value: {
+    exitCode: 0, stderr: '', isStdoutTruncated: false, isStderrTruncated: false,
+    stdout: e.argv[3] === 'attention' ? JSON.stringify({ items: [{ kind: 'question', member: 'coordinator', seq: 1, text: 'Open question' }], members: {} }) : '',
+  } }))
+  // The open's own steps read one value after another: one held, the user picks another tab meanwhile.
+  let opening: ReturnType<typeof gate> | undefined
+  on('state.get', async (_, e, next) => {
+    const held = opening
+    if (held && e.key === 'expanded') {
+      opening = undefined
+      await held.wait()
+    }
+    return next(e)
+  })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-attention' })
+  const hold = gate()
+  opening = hold
+  const pending = ui.press({ key: 'attention-open-question-coordinator-1' })
+  await hold.held
+  await ui.press({ key: 'tab-graph' })
+  hold.open()
+  await pending
+  // The open used to finish its steps regardless and put the Board back over the tab just chosen.
+  expect(await ui.find({ key: 'board-search' })).toBeUndefined()
+  await ui.press({ key: 'tab-attention' })
+  await ui.press({ key: 'attention-open-question-coordinator-1' })
+  expect(await ui.find({ key: 'board-search' })).toBeDefined()
+  await ui.unmount()
 })
 
 test('Attention opens a post outside the recent window and a missing board clears the preview', async ($, on) => {
@@ -6573,6 +6620,8 @@ test('a hand-back that carries news after a READY is heard while others work, an
   expect((await handBack('Parser done: the tokenizer handles nested quotes.\nThe build now fails after the merge: TypeError in src/lexer.ts line 40.')).drop).toBeUndefined()
   // closing words the READY holds are dropped, the host's frame aside
   expect((await handBack('Parser done. The tokenizer handles nested quotes.')).drop).toBeDefined()
+  // a frame left open over a long blank run is read in linear time: the old pattern took seconds on it (S8786)
+  expect((await $.prompt.submit({ text: `<agent-message from="a1">\n[Subagent hand-back]${' '.repeat(8000)}`, origin: { kind: 'peer' }, wait: false })).drop).toBeUndefined()
 })
 
 for (const hasAgent of [true, false]) test(`the last worker's READY is held while a verifier ${hasAgent ? 'with an agent reviews it' : 'with no agent yet would not'}`, async ($, on) => {

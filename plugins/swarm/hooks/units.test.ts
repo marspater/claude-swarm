@@ -694,7 +694,8 @@ test('F23: a question mark before a long run of blanks is read in linear time', 
   const typed = Date.now()
   expect(hasQuestion('it takes Date? and '.repeat(30_000))).toBe(false)
   expect(hasQuestion('may I keep ' + 'Date? and '.repeat(30_000))).toBe(true)
-  expect(Date.now() - typed).toBeLessThan(500)
+  // CI's plugin sandbox reads this in about half a second; a search per clause took far longer.
+  expect(Date.now() - typed).toBeLessThan(2000)
 })
 
 test('F24: a heredoc or a case inside a substitution keeps it whole, and its commands are listed', () => {
@@ -1447,6 +1448,16 @@ test('guard handles ambiguous commands, parent repositories and arithmetic shift
     'GIT_CONFIG_GLOBAL=/tmp/config git publish',
     'git -c include.path=/tmp/config publish',
     'printf config > /tmp/gitconfig; git publish',
+    // A space in a quoted or escaped target once cut it short ("/repo), so the alias it installs went unseen.
+    `printf '[alias]\\n ship = commit\\n' >> "/repo with spaces/.git/config"; git ship -m x`,
+    "printf x >> '/repo with spaces/.git/config'; git ship -m x",
+    'printf x >> /repo\\ with\\ spaces/.git/config; git ship -m x',
+    'printf x >| /repo/.git/config; git ship -m x',
+    // A quoted `;` in an earlier -c value once ended the search before the include that defines the alias.
+    "git -c 'user.name=a;b' -c include.path=/tmp/swarm-aliases ship -m x",
+    "git -c 'include.path=/tmp/swarm-aliases' ship -m x",
+    "git -c 'includeIf.gitdir:/repo/.path=/tmp/swarm-aliases' ship -m x",
+    'git --config-env=include.path=ALIASES ship -m x',
     'echo $[1<<2]\ngit commit -m x',
   ]) expect(await commitsInSharedCheckout($, command, '/project/sub'), command).toBe(true)
   const member = { role: 'worker' as const, last_read_seq: 0 }
@@ -1945,4 +1956,74 @@ test('advisor limits remove active and deferred declarations while preserving me
   expect(JSON.parse(filterAdvisor(deferred, ['fable'])).messages).toEqual([
     { role: 'system', content: [text] }, { role: 'user', content: [text, kept] },
   ])
+})
+
+test('clip and scanShell stay linear on input built to backtrack', () => {
+  // Each took seconds under the nested quantifiers SonarQube flagged (S5852); both run on every board text and Bash call.
+  const quoted = `a${'\n>  \t '.repeat(20)}xyz ${'b'.repeat(200)}`
+  let at = performance.now()
+  expect(clip(quoted, quoted.length - 150)).toBe(`${quoted.slice(0, quoted.indexOf('xyz') + 3)} …`)
+  expect(performance.now() - at).toBeLessThan(200)
+  at = performance.now()
+  expect(scanShell(`${' '.repeat(28)}a done`).length).toBeGreaterThan(0)
+  expect(performance.now() - at).toBeLessThan(200)
+})
+
+test('long runs of backticks, tildes and URL punctuation are unquoted in linear time', () => {
+  // Seconds each before the scanner: the pattern rescanned the rest of the text for every shorter opener (S5852).
+  const at = performance.now()
+  expect(unquoted(`x ${'`'.repeat(200_000)} is it?`)).toBe(`x ${'`'.repeat(200_000)} is it?`)
+  expect(unquoted(`${'`'.repeat(100_000)}\n@x?\n${'`'.repeat(99_999)}`)).toBe(`${'`'.repeat(100_000)}\n@x?\n${'`'.repeat(99_999)}`)
+  expect(unquoted(`${'`'.repeat(100_000)}\n@x?\n${'`'.repeat(100_001)} y`)).toBe(`${'`'.repeat(100_000)}\n@x?\n${'`'.repeat(100_001)} y`)
+  expect(unquoted(`${'`'.repeat(100_000)}\n@x?\n${'`'.repeat(100_001)}\ny`)).toBe(' \ny')
+  expect(unquoted(`x ${'` '.repeat(100_000)}?`)).toBe(`x ${' '.repeat(100_000)}?`)
+  expect(unquoted('~'.repeat(100_000))).toBe('~'.repeat(100_000))
+  expect(unquoted(`see http://a${'.'.repeat(50_000)} ok`)).toBe(`see  ${'.'.repeat(50_000)} ok`)
+  expect(performance.now() - at).toBeLessThan(2000)
+})
+
+test('a command of many evals lists each script once, and a glob of many stars is read in linear time', () => {
+  // Each eval word hands on the words after it: listed per path, thirty evals took seconds and overflowed the stack.
+  let at = performance.now()
+  const scripts = scriptsRun(`${'eval '.repeat(40)}git commit -m x`)
+  expect(scripts).toContain('git commit -m x')
+  expect(scripts.length).toBe(41)
+  expect(hasHiddenBoardLimit(`B=board.py; ${'eval '.repeat(40)}python3 $B .swarm/x limit budget=1`)).toBe(true)
+  expect(performance.now() - at).toBeLessThan(500)
+  // Each star became a `.*` that backtracked against the others.
+  at = performance.now()
+  expect(hasHiddenBoardLimit(`python3 .swarm/x/b${'*'.repeat(300)}.py .swarm/x limit budget=1`)).toBe(true)
+  expect(hasHiddenBoardLimit(`${'*'.repeat(60)}x`)).toBe(false)
+  expect(performance.now() - at).toBeLessThan(500)
+})
+
+test('a command too long to read whole is refused by every guard, and quickly', async () => {
+  // Each eval word hands on every word after it: 800 of them took seconds, and a guard the host times out lets the
+  // coordinator's call through. Past the budget the list ends in UNREAD and each guard refuses instead.
+  const evals = 'eval '.repeat(800)
+  const at = performance.now()
+  expect(scriptsRun(`${evals}ls`).at(-1)).toBe(UNREAD)
+  // Each guard's quick test passes over a command without its words (`board`, `sleep`): these carry them.
+  expect(hasHiddenBoardLimit(`${evals}python3 /p/board.py DIR status`)).toBe(true)
+  expect(waitsOnLooseMatch(`sleep 1; ${evals}ls`)).toBe(true)
+  expect(actsAsAnother(`${evals}python3 /p/board.py DIR read parser`, 'parser', { role: 'worker', last_read_seq: 0 })).toBeDefined()
+  expect(await commitsInSharedCheckout(mockGuardEngine(), `${evals}C=x; $C`, '/project/sub')).toBe(true)
+  expect(performance.now() - at).toBeLessThan(3000)
+  // Below the budget nothing changes: forty evals are read whole.
+  expect(scriptsRun(`${'eval '.repeat(40)}ls`)).not.toContain(UNREAD)
+})
+
+test('inert words before a command cost the guards nothing, and a board limit after them is still found', () => {
+  // The words after every word were copied, launcher or not: thirty thousand made hundreds of millions of entries, past
+  // the guard's time, with the budget untouched. Only a launcher's words are copied now, and charged. The limits leave
+  // CI's slower plugin sandbox room; the old copies took seconds.
+  const inert = `: ${'x '.repeat(40_000)}`
+  let at = performance.now()
+  expect(scriptsRun(inert)).toEqual([inert])
+  expect(hasHiddenBoardLimit(`${inert}; B=board.py; python3 $B .swarm/x limit budget=1`)).toBe(true)
+  expect(performance.now() - at).toBeLessThan(3000)
+  // Every word a launcher: its copies are charged, so the list is cut and the guard refuses.
+  at = performance.now()
+  expect(scriptsRun(`${'sh '.repeat(30_000)}x`).at(-1)).toBe(UNREAD)
+  expect(performance.now() - at).toBeLessThan(3000)
 })

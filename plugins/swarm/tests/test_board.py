@@ -1416,6 +1416,79 @@ class BoardRegressions(unittest.TestCase):
         items = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "rework"]
         assert [i["member"] for i in items] == ["w1"]
 
+    def test_a_failing_worker_is_escalated_once_and_its_count_follows_the_piece(self):
+        def rework(d):
+            return [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "rework"]
+
+        d = self.init_run()
+        run(d, "member", "w1")
+        run(d, "member", "v", "role=verifier")
+        for i in range(2):
+            run(d, "post", "v", f"@w1 NOT PASSED: failure {i}")
+        [item] = rework(d)
+        assert "Replace it once on Opus" in item["text"] and "replace w1 <new name> model=opus" in item["text"]
+        run(d, "limit", "opus=architect")  # the run keeps Opus from workers: nothing to escalate to
+        assert rework(d)[0]["text"].endswith("Stop the rework and ask the user how to go on")
+        run(d, "limit", "opus=")
+        run(d, "replace", "w1", "w2", "model=opus")
+        assert rework(d) == []  # the successor has not failed: the count it carries asks nothing yet
+        assert "paused: @w2 failed verification 3 times in a row" in run(d, "post", "v", "@w2 NOT PASSED: failure 2")
+        [item] = rework(d)  # a replacement is not replaced again, on Opus or below it
+        assert item["member"] == "w2" and item["text"].endswith("Stop the rework and ask the user how to go on")
+
+        # A paused run starts no member, so the item names resume before the spawn.
+        d = self.init_run()
+        run(d, "member", "w1", "budget=100000")
+        run(d, "member", "v", "role=verifier")
+        run(d, "replace", "w1", "w2")  # for an unreachable worker, say: the same model, so no escalation is used up
+        assert saved(d)["members"]["w2"]["budget"] == "100000"  # the cap named for the piece stays on it
+        for i in range(2):
+            run(d, "post", "v", f"@w2 NOT PASSED: failure {i}")
+        [item] = rework(d)
+        assert "replace w2 <new name> model=opus" in item["text"]
+        assert item["text"].index("resume if the run is paused") < item["text"].index("spawn the successor")
+        run(d, "replace", "w2", "w3", "model=opus")
+        assert saved(d)["members"]["w3"]["budget"] == "100000"
+
+        # The one escalation belongs to the piece: a same-model replacement after it brings none back.
+        d = self.init_run()
+        run(d, "member", "w1", "model=haiku")
+        run(d, "member", "v", "role=verifier")
+        run(d, "replace", "w1", "w2", "model=sonnet")
+        run(d, "replace", "w2", "w3")
+        assert saved(d)["members"]["w3"]["model"] == "sonnet"
+        for i in range(2):
+            run(d, "post", "v", f"@w3 NOT PASSED: failure {i}")
+        [item] = rework(d)
+        assert item["member"] == "w3" and item["text"].endswith("Stop the rework and ask the user how to go on")
+
+    def test_rework_counts_a_defect_that_failed_twice_not_two_defects(self):
+        def rework(d):
+            return [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "rework"]
+
+        d = self.init_run()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "post", "v", stdin="@w NOT PASSED\n- the parser drops the last row")
+        run(d, "post", "v", stdin="@w NOT PASSED\nF1: resolved\n- the header is read twice")
+        assert rework(d) == []  # F1 was fixed and F2 is new: nothing has failed twice
+        run(d, "post", "v", stdin="@w NOT PASSED\n- F2: the header is still read twice")
+        assert [i["member"] for i in rework(d)] == ["w"] and "2 times in a row" in rework(d)[0]["text"]
+        assert "paused" not in saved(d)
+        # A verifier that rewords the defect closes nothing by it: every verdict goes on counting.
+        assert "paused: @w failed verification 3 times in a row" in run(d, "post", "v", "@w NOT PASSED: the header, again")
+
+        # Several defects open at once: the count runs from the oldest still open, and starts again once all are closed.
+        d = self.init_run()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "post", "v", stdin="@w NOT PASSED\n- the parser drops the last row\n- the header is read twice")
+        run(d, "post", "v", stdin="@w NOT PASSED\nF1: resolved\n- F2: the header is still read twice\n- the footer is lost")
+        [item] = rework(d)  # F1 is closed and F3 is new, but F2 failed twice
+        assert item["member"] == "w" and "2 times in a row" in item["text"]
+        run(d, "post", "v", stdin="@w NOT PASSED\nF2: resolved\nF3: resolved\n- the totals are off by one")
+        assert rework(d) == [] and "paused" not in saved(d)  # a third verdict, and nothing in it failed before
+
     def test_fable_investigator_validation_bypass_closed(self):
         d = self.init_run()
         run(d, "member", "inv", "profile=investigator")
@@ -2469,8 +2542,26 @@ class BoardRegressions(unittest.TestCase):
         out = os.path.join(self.root, "elsewhere.md")
         assert run(d, "export", "--out=" + out).strip() == out and os.path.isfile(out)
         run(d, "export", "--bogus", ok=False)
+        outside = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, outside, True)
+        for escape in (os.path.join(outside, "x.md"), os.path.join(d, "..", "..", "..", "x.md")):
+            run(d, "export", "--out=" + escape, ok=False)
+            assert not os.path.exists(escape), escape
         with open(os.path.join(d, "members.json"), "rb") as f:
             assert f.read() == before
+
+    def test_an_archived_run_still_exports_into_its_project(self):
+        # prune moves a run to PROJECT/.swarm/archive/RUN: the project once read as PROJECT/.swarm, refusing PROJECT/x.md.
+        d = self.init_run()
+        archived = os.path.join(os.path.dirname(os.path.abspath(d)), "archive", os.path.basename(d))
+        os.renames(d, archived)
+        project = os.path.dirname(os.path.dirname(os.path.dirname(archived)))
+        out = os.path.join(project, "report.md")
+        assert run(archived, "export", "--out=" + out).strip() == out and os.path.isfile(out)
+        assert run(archived, "export").strip() == os.path.join(archived, "summary.md")
+        escape = os.path.join(project, "..", "x.md")
+        run(archived, "export", "--out=" + escape, ok=False)
+        assert not os.path.exists(escape)
 
     def test_a_verdict_still_wakes_a_worker_whose_readiness_it_withdraws(self):
         d = self.init_run()
@@ -2907,12 +2998,26 @@ class BoardRegressions(unittest.TestCase):
         assert "v " not in run(d, "wake")
         assert "was retired" not in run(d, "read", "v")
 
+    def test_long_runs_of_backticks_tildes_and_url_punctuation_are_unquoted_in_linear_time(self):
+        # Seconds each before the scanner: the pattern rescanned the rest of the text for every shorter opener (S5852).
+        sys.path.insert(0, os.path.dirname(BOARD))
+        import board  # noqa: E402
+        started = time.monotonic()
+        assert board.unquoted("x " + "`" * 8000 + " is it?") == "x " + "`" * 8000 + " is it?"
+        assert board.unquoted("`" * 8000 + "\n@x?\n" + "`" * 7999) == "`" * 8000 + "\n@x?\n" + "`" * 7999
+        assert board.unquoted("`" * 8000 + "\n@x?\n" + "`" * 8001 + " y") == "`" * 8000 + "\n@x?\n" + "`" * 8001 + " y"
+        assert board.unquoted("`" * 8000 + "\n@x?\n" + "`" * 8001 + "\ny") == " \ny"
+        assert board.unquoted("x " + "` " * 20000 + "?") == "x " + " " * 20000 + "?"
+        assert board.unquoted("~" * 25000) == "~" * 25000
+        assert board.unquoted("see http://a" + "." * 20000 + " ok") == "see  " + "." * 20000 + " ok"
+        assert time.monotonic() - started < 2
+
     def test_a_long_unbroken_token_is_read_for_questions_in_linear_time(self):
         # Quadratic before: 12,000 characters took 0.1 s, so this took most of a minute.
         sys.path.insert(0, os.path.dirname(BOARD))
         import board  # noqa: E402
         started = time.monotonic()
-        assert board.QUOTED.sub(" ", "x" * 300_000 + " is that so?").endswith(" is that so?")
+        assert board.unquoted("x" * 300_000 + " is that so?").endswith(" is that so?")
         assert board.asks("x" * 300_000 + " is that so?")
         assert time.monotonic() - started < 2
 
@@ -2966,7 +3071,7 @@ class BoardRegressions(unittest.TestCase):
         for case in vectors["targets"]:
             assert board.targets(case["text"], case["members"], sender=case["sender"]) == case["expect"], case
         for case in vectors["quoted"]:
-            assert board.QUOTED.sub(" ", case["text"]) == case["expect"], case
+            assert board.unquoted(case["text"]) == case["expect"], case
         for case in vectors["question"]:
             assert board.asks(case["text"]) == case["expect"], case
         for case in vectors["kind"]:

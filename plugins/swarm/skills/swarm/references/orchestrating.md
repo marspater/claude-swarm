@@ -51,6 +51,7 @@ The writers are the smaller of what the table gives and what step 3 counted. A v
 4. **Prefer no order.** A dependency makes a member wait. Use one only when the later piece cannot be written without the earlier result.
 5. **One worker for sequential work of one type.** When the later piece needs the same agent type and model as the earlier one, give both to one worker rather than chaining two (`B depends=A` with B as A's only dependent). A second worker pays a cold start of about 65,000 tokens (measured on a live run) and reads the same files again, while the first already holds them. Chain two workers of one type only when the first piece is long enough that carrying its conversation through the second would cost more than that cold start. Keep `depends=` for a change of agent type or model (an explorer's map for a worker, a designer's spec for its builders) and for fan-out and fan-in.
 6. **As few as the task divides into.** At most eight unless the user asked for more.
+7. **Small edits of one kind are one piece.** The same one-line fix, renamed constant or added field across many files goes to one worker with one brief that lists every file and its change, whatever the number of files. A worker per file pays a cold start each for work that needs no judgment of its own.
 
 ## Patterns
 

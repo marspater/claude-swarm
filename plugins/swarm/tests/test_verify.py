@@ -3040,6 +3040,14 @@ class AnalysisGaps(unittest.TestCase):
         import verify
         self.verify = verify
 
+    def test_declarations_and_failure_counts_are_read_in_linear_time(self):
+        # Both patterns took seconds on these inputs before SonarQube's S8786 rewrite.
+        started = time.monotonic()
+        assert self.verify.declared("REWRITE: a" + " " * 40000 + "b")["REWRITE"] == {"a" + " " * 40000 + "b"}
+        assert self.verify.declared("REWRITE: a.py \t ")["REWRITE"] == {"a.py"}
+        assert self.verify.normalized_failure("1" * 40000 + " x", []) == "1" * 40000 + " x"
+        assert time.monotonic() - started < 2
+
     def _prepare(self, files, changes):
         """`prepare isolated` for one worker that turned FILES into CHANGES."""
         temp = tempfile.TemporaryDirectory()
@@ -4043,12 +4051,15 @@ class LandingDataLoss(unittest.TestCase):
             for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 self.addCleanup(signal.signal, number, signal.getsignal(number))
             err = io.StringIO()
-            with (mock.patch.object(verify, "descendant_snapshot", return_value=({10, 11, 12}, {10, 11})),
-                  mock.patch.object(verify.os, "kill", side_effect=fake_kill),
-                  mock.patch.object(verify.os, "killpg", side_effect=fake_killpg),
-                  mock.patch.object(verify.time, "monotonic", side_effect=lambda: clock[0]),
-                  mock.patch.object(verify.time, "sleep", side_effect=fake_sleep),
-                  mock.patch.object(verify.sys, "stderr", err)):
+            # ExitStack, not a parenthesized `with`: CI still runs Python 3.8, which reads that as a tuple.
+            with contextlib.ExitStack() as patches:
+                for patch in (mock.patch.object(verify, "descendant_snapshot", return_value=({10, 11, 12}, {10, 11})),
+                              mock.patch.object(verify.os, "kill", side_effect=fake_kill),
+                              mock.patch.object(verify.os, "killpg", side_effect=fake_killpg),
+                              mock.patch.object(verify.time, "monotonic", side_effect=lambda: clock[0]),
+                              mock.patch.object(verify.time, "sleep", side_effect=fake_sleep),
+                              mock.patch.object(verify.sys, "stderr", err)):
+                    patches.enter_context(patch)
                 verify.cleanup(proc)
             assert (12, signal.SIGTERM) in killed_pids and (12, signal.SIGKILL) in killed_pids, killed_pids
             assert (11, signal.SIGTERM) in killed_pgs, killed_pgs
