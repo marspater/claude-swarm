@@ -4051,12 +4051,15 @@ class LandingDataLoss(unittest.TestCase):
             for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 self.addCleanup(signal.signal, number, signal.getsignal(number))
             err = io.StringIO()
-            with (mock.patch.object(verify, "descendant_snapshot", return_value=({10, 11, 12}, {10, 11})),
-                  mock.patch.object(verify.os, "kill", side_effect=fake_kill),
-                  mock.patch.object(verify.os, "killpg", side_effect=fake_killpg),
-                  mock.patch.object(verify.time, "monotonic", side_effect=lambda: clock[0]),
-                  mock.patch.object(verify.time, "sleep", side_effect=fake_sleep),
-                  mock.patch.object(verify.sys, "stderr", err)):
+            # ExitStack, not a parenthesized `with`: CI still runs Python 3.8, which reads that as a tuple.
+            with contextlib.ExitStack() as patches:
+                for patch in (mock.patch.object(verify, "descendant_snapshot", return_value=({10, 11, 12}, {10, 11})),
+                              mock.patch.object(verify.os, "kill", side_effect=fake_kill),
+                              mock.patch.object(verify.os, "killpg", side_effect=fake_killpg),
+                              mock.patch.object(verify.time, "monotonic", side_effect=lambda: clock[0]),
+                              mock.patch.object(verify.time, "sleep", side_effect=fake_sleep),
+                              mock.patch.object(verify.sys, "stderr", err)):
+                    patches.enter_context(patch)
                 verify.cleanup(proc)
             assert (12, signal.SIGTERM) in killed_pids and (12, signal.SIGKILL) in killed_pids, killed_pids
             assert (11, signal.SIGTERM) in killed_pgs, killed_pgs

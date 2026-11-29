@@ -105,6 +105,11 @@ REPORT_WORD = re.compile(r"^(?:@[\w-]+[ \t,:]*)*(READY|REVISE|BRIEF|SHUTDOWN|FIN
 _BLANK = re.compile("[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]")
 
 
+# Every place unquoted() may act on: a backtick, a line's first character when it is a blank or a tilde (a fence,
+# indented or not), and a word that runs into "://". The scan jumps between them, so plain text costs no Python step.
+_QUOTE_START = re.compile("`|(?:^|(?<=[\n\r\u2028\u2029]))[ ~]|(?<![A-Za-z0-9_])[A-Za-z0-9_]+://")
+
+
 def unquoted(text):
     """TEXT with code and URLs, where an @name or a ? is no mention and no question, each replaced by a space so the
     words on either side stay apart, as the pane's unquoted() does: a fence, a run of three or more backticks closed by
@@ -122,12 +127,13 @@ def unquoted(text):
         return length
     ticks, tildes, spaces = runs("`"), runs("~"), runs(" ")
 
+    breaks = "\n\r  "
     bare_tail = [True] * (n + 1)  # only blanks follow each place on its line
     for j in range(n - 1, -1, -1):
-        bare_tail[j] = text[j] in "\n\r  " or (text[j] in " \t" and bare_tail[j + 1])
+        bare_tail[j] = text[j] in breaks or (text[j] in " \t" and bare_tail[j + 1])
 
     def fence_at(j, marks):  # the run of MARKS opening the line at j
-        line_start = j == 0 or text[j - 1] in "\n\r  "
+        line_start = j == 0 or text[j - 1] in breaks
         return marks[j + spaces[j]] if line_start and spaces[j] <= 3 else 0
 
     def closer_at(j, marks):  # that run when it may close a fence: `~~~ x` opens one, never closes it
@@ -138,16 +144,24 @@ def unquoted(text):
     ticks_later, tildes_later, span, same_length = [0] * (n + 1), [0] * (n + 1), [-1] * n, {}
     for j in range(n - 1, -1, -1):
         run = ticks[j] if j == 0 or text[j - 1] != "`" else 0
-        ticks_later[j] = max(closer_at(j, ticks), ticks_later[j + 1])
-        tildes_later[j] = max(closer_at(j, tildes), tildes_later[j + 1])
+        ticks_later[j], tildes_later[j] = ticks_later[j + 1], tildes_later[j + 1]
+        # closer_at inlined: a call per place was most of the scan on Python 3.8, and only a line's start can close.
+        if (j == 0 or text[j - 1] in breaks) and spaces[j] <= 3:
+            at = j + spaces[j]
+            if ticks[at] > ticks_later[j] and bare_tail[at + ticks[at]]:
+                ticks_later[j] = ticks[at]
+            if tildes[at] > tildes_later[j] and bare_tail[at + tildes[at]]:
+                tildes_later[j] = tildes[at]
         if text[j] == "\n":
             same_length = {}
         if run:
             span[j] = same_length.get(run, -1)
             same_length[run] = j
 
+    wordch = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+
     def word(c):
-        return c.isascii() and (c.isalnum() or c == "_")
+        return c in wordch
 
     def end_of(p):  # where the quote starting at P ends; -1, or -2 - the place to go on from
         if text[p] == "`":
@@ -184,6 +198,10 @@ def unquoted(text):
         return -1
     out, last, p = [], 0, 0
     while p < n:
+        found = _QUOTE_START.search(text, p)
+        if not found:
+            break
+        p = found.start()
         end = end_of(p)
         if end < 0:
             p = p + 1 if end == -1 else -2 - end
