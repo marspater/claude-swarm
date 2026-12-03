@@ -193,27 +193,8 @@ function sleepMarks(elapsed: number, moodPhase: number): { style: string; art: s
 
 export const MEMBER_BEE_SIZE = { width: 24, height: 16 } as const
 
-type BeeStatus =
-  | 'working'
-  | 'coordinating'
-  | 'waiting'
-  | 'not started'
-  | 'paused'
-  | 'closed'
-  | 'killed'
-  | 'stopped'
-  | 'failed'
-  | 'unreachable'
-
-type WingPose = 'spread' | 'folded' | 'drooped'
-type EyePose = 'open' | 'sleep' | 'calm' | 'flat' | 'wince' | 'search' | 'retired'
-
-const KNOWN_STATUSES = new Set<BeeStatus>([
-  'working', 'coordinating', 'waiting', 'not started', 'paused',
-  'closed', 'killed', 'stopped', 'failed', 'unreachable',
-])
-
-const VARIANT_COUNTS: Record<BeeStatus, number> = {
+// The one list of statuses a member bee draws: BeeStatus and its guard derive from these keys.
+const VARIANT_COUNTS = {
   working: 4,
   coordinating: 3,
   waiting: 4,
@@ -224,7 +205,46 @@ const VARIANT_COUNTS: Record<BeeStatus, number> = {
   stopped: 3,
   failed: 3,
   unreachable: 3,
-}
+} as const satisfies Record<string, number>
+
+type BeeStatus = keyof typeof VARIANT_COUNTS
+type WingPose = 'spread' | 'folded' | 'drooped'
+type EyePose = 'open' | 'sleep' | 'calm' | 'flat' | 'wince' | 'search' | 'retired'
+
+const isBeeStatus = (status: string): status is BeeStatus => Object.hasOwn(VARIANT_COUNTS, status)
+
+// Kept through a pause, as the status dot and the graph keep them: a member the run lost contact with is still lost,
+// and one never started has no work for the pause to stop.
+const KEPT_THROUGH_PAUSE: readonly BeeStatus[] = ['killed', 'closed', 'failed', 'stopped', 'unreachable', 'not started']
+
+const WING_POSES = {
+  working: 'spread',
+  coordinating: 'spread',
+  failed: 'spread',
+  unreachable: 'spread',
+  stopped: 'drooped',
+  killed: 'drooped',
+  waiting: 'folded',
+  'not started': 'folded',
+  paused: 'folded',
+  closed: 'folded',
+} as const satisfies Record<BeeStatus, WingPose>
+
+// Base loop length (ms) of each waiting variant, by variant index.
+const WAITING_DURATIONS = [2000, 2000, 1600, 2200] as const
+
+const EYE_POSES = {
+  working: 'open',
+  coordinating: 'open',
+  waiting: 'sleep',
+  closed: 'sleep',
+  'not started': 'calm',
+  paused: 'calm',
+  stopped: 'flat',
+  failed: 'wince',
+  unreachable: 'search',
+  killed: 'retired',
+} as const satisfies Record<BeeStatus, EyePose>
 
 // Crisp 24x16 pixel-art geometry on a uniform 2-unit grid inside viewBox="0 0 48 32" (same 2 CSS px/art-pixel scale as hiveArt).
 // Seamless merged polygons + integer-pixel stepped animations guarantee razor-sharp pixel edges on every frame.
@@ -324,15 +344,8 @@ const CRADLE_CLOSED =
  * Deterministically picks one of 3–4 pixel-stepped motion variants per status from `seed` and honors reduced motion.
  */
 export function memberBee(accent: `#${string}`, status: string, elapsed = 0, seed = '', isPaused = false, isCoordinator = false): string {
-  // Kept through a pause, as the status dot and the graph keep them: a member the run lost contact with is still lost,
-  // and one never started has no work for the pause to stop.
-  const terminalOrBroken = status === 'killed' || status === 'closed' || status === 'failed' || status === 'stopped' || status === 'unreachable' || status === 'not started'
-  const effective: BeeStatus =
-    status === 'paused' || (isPaused && !terminalOrBroken)
-      ? 'paused'
-      : KNOWN_STATUSES.has(status as BeeStatus)
-        ? (status as BeeStatus)
-        : 'waiting'
+  const known: BeeStatus = isBeeStatus(status) ? status : 'waiting'
+  const effective: BeeStatus = isPaused && !KEPT_THROUGH_PAUSE.includes(known) ? 'paused' : known
 
   const who = seed || accent
   const variant = pickVariant(who, VARIANT_COUNTS[effective])
@@ -340,21 +353,8 @@ export function memberBee(accent: `#${string}`, status: string, elapsed = 0, see
   const delay = (dur: number, salt: string | number, extraOffset = 0) =>
     loopDelay(elapsed, dur, seededPhase(who, salt, dur) + extraOffset)
 
-  const wingPose: WingPose =
-    effective === 'working' || effective === 'coordinating' || effective === 'failed' || effective === 'unreachable'
-      ? 'spread'
-      : effective === 'stopped' || effective === 'killed'
-        ? 'drooped'
-        : 'folded'
-
-  const eyePose: EyePose =
-    effective === 'working' || effective === 'coordinating' ? 'open'
-      : effective === 'waiting' || effective === 'closed' ? 'sleep'
-        : effective === 'not started' || effective === 'paused' ? 'calm'
-          : effective === 'stopped' ? 'flat'
-            : effective === 'failed' ? 'wince'
-              : effective === 'unreachable' ? 'search'
-                : 'retired'
+  const wingPose = WING_POSES[effective]
+  const eyePose = EYE_POSES[effective]
 
   // Keep the status-based crown fallback through a pause: a paused coordinator still wears its crown.
   const hasCrown = isCoordinator || status === 'coordinating'
@@ -526,7 +526,7 @@ export function memberBee(accent: `#${string}`, status: string, elapsed = 0, see
         '<path class="bee-fx beacon" fill="var(--spark)" d="M4 10h2v2H4zM40 10h2v2h-2zM6 26h2v2H6zM38 26h2v2h-2z"/>'
     }
   } else if (effective === 'waiting') {
-    const dur = jitter(variant === 2 ? 1600 : variant === 3 ? 2200 : 2000)
+    const dur = jitter(WAITING_DURATIONS[variant] ?? WAITING_DURATIONS[0])
     const bob = '@keyframes w-bob{0%{transform:translateY(1px)}25%{transform:translateY(0)}50%{transform:translateY(-1px)}75%{transform:translateY(0)}}'
     if (variant === 0) {
       motionStyle =

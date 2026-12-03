@@ -1736,11 +1736,22 @@ test('a not-started bee keeps its pips and its antenna inside the icon at the pe
   const peek = seeds.find(svg => svg.includes('n-perk'))!
   // scaled about the icon's origin, the last pip left the 48-unit frame at its peak
   expect(pips).toContain('.q-pip{transform-box:fill-box;transform-origin:center}')
-  // Read the emitted antenna top directly from the generated path, then add the peak hop and perk offsets
+  // Read the emitted antenna top directly from the generated path, then add the peak hop and perk offsets.
+  // The antennae group's first path data: '<g class="bee-antennae"><path fill="var(--antennae)" d="M10 8h2v4h-2z"/>' → "M10 8h2v4h-2z";
+  // rejects '<g class="bee-eyes"><path fill="var(--ink)" d="M12 16h4v4h-4z"/>'.
+  // https://regex101.com/?flavor=javascript&regex=%3Cg%20class%3D%22bee-antennae%22%5B%5E%3E%5D%2A%3E%3Cpath%5B%5E%3E%5D%2A%20d%3D%22%28%5B%5E%22%5D%2B%29%22&flags=gm&testString=%3Cg%20class%3D%22bee-antennae%22%3E%3Cpath%20fill%3D%22var%28--antennae%29%22%20d%3D%22M10%208h2v4h-2z%22%2F%3E%3C%2Fg%3E%0A%3Cg%20class%3D%22bee-eyes%22%3E%3Cpath%20fill%3D%22var%28--ink%29%22%20d%3D%22M12%2016h4v4h-4z%22%2F%3E%3C%2Fg%3E
   const antPath = /<g class="bee-antennae"[^>]*><path[^>]* d="([^"]+)"/.exec(peek)![1]!
+  // The y of every move-to: "M10 8h2v4h-2zM14 8h2v2h-2z" → "8", "8"; "h2v4h-2z" has no move-to and yields nothing.
+  // https://regex101.com/?flavor=javascript&regex=M%5B%5Cd.%5D%2B%20%28%5B%5Cd.%5D%2B%29&flags=gm&testString=M10%208h2v4h-2zM14%208h2v2h-2z%0Ah2v4h-2z
   const antYs = [...antPath.matchAll(/M[\d.]+ ([\d.]+)/g)].map(m => Number(m[1]))
   expect(antYs.length).toBeGreaterThan(0)
+  // The 55% offset inside n-hop: "@keyframes n-hop{0%{transform:translateY(1px)}55%{transform:translateY(-2px)}}" → "-2";
+  // rejects "@keyframes n-perk{55%{transform:translateY(-2px)}}".
+  // https://regex101.com/?flavor=javascript&regex=n-hop%5C%7B.%2A%3F55%25%5C%7Btransform%3AtranslateY%5C%28%28-%3F%5B%5Cd.%5D%2B%29px%5C%29&flags=gm&testString=%40keyframes%20n-hop%7B0%25%7Btransform%3AtranslateY%281px%29%7D55%25%7Btransform%3AtranslateY%28-2px%29%7D%7D%0A%40keyframes%20n-perk%7B55%25%7Btransform%3AtranslateY%28-2px%29%7D%7D
   const hop = Number(/n-hop\{.*?55%\{transform:translateY\((-?[\d.]+)px\)/.exec(peek)![1])
+  // The 55% offset inside n-perk: "@keyframes n-perk{0%{transform:translateY(0)}55%{transform:translateY(-2px)}}" → "-2";
+  // rejects "@keyframes n-hop{55%{transform:translateY(-2px)}}".
+  // https://regex101.com/?flavor=javascript&regex=n-perk%5C%7B.%2A%3F55%25%5C%7Btransform%3AtranslateY%5C%28%28-%3F%5B%5Cd.%5D%2B%29px%5C%29&flags=gm&testString=%40keyframes%20n-perk%7B0%25%7Btransform%3AtranslateY%280%29%7D55%25%7Btransform%3AtranslateY%28-2px%29%7D%7D%0A%40keyframes%20n-hop%7B55%25%7Btransform%3AtranslateY%28-2px%29%7D%7D
   const perk = Number(/n-perk\{.*?55%\{transform:translateY\((-?[\d.]+)px\)/.exec(peek)![1])
   expect(Math.min(...antYs) + hop + perk).toBeGreaterThanOrEqual(0)
   // pixel-perfect motion across all statuses: no blurry rotate() transforms on the pixel sprite
