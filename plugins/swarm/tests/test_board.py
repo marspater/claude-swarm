@@ -2758,7 +2758,9 @@ class BoardRegressions(unittest.TestCase):
                                ("@probe BRIEF\nOwns: code changed since 8 Nov: `git log --since=2026-11-08 --name-only`.", "git log"),
                                ("@probe BRIEF\nRead the changes with `git diff`.", "git diff")):  # no arguments after "with"
             refused = subprocess.run([sys.executable, BOARD, d, "post", "coordinator"], input=brief, capture_output=True, text=True)
-            assert refused.returncode != 0 and "@probe has no shell" in refused.stderr and command in refused.stderr, (brief, refused.stderr)
+            assert refused.returncode != 0, (brief, refused.stderr)
+            assert "@probe has no shell" in refused.stderr, (brief, refused.stderr)
+            assert command in refused.stderr, (brief, refused.stderr)
         run(d, "post", "coordinator", stdin="@w BRIEF\nRun `git diff` first.")  # a worker has a shell
         for rule in ("Do not use `git stash` in this checkout.", "Never `git push`.", "Owns: why `git worktree add` fails in verify.py.",
                      "Shared folder: `git commit` is refused for writers."):  # a rule or a subject orders nothing
