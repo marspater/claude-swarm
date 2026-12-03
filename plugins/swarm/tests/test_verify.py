@@ -526,9 +526,12 @@ class VerifyRegressions(unittest.TestCase):
             said = run(*gate, "prepare", "shared", "--check", "true", "--quick-check", lint, "--quick-check", "true", "--when-ready")
             head = subprocess.run(["git", "-C", str(proj), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
             assert "START CHECK FAILS: `%s` exits 3 on the starting commit %s" % (lint, head[:12]) in said, said
-            assert "START CHECK passes: `true`" in said and said.count("START CHECK") == 2, said
+            assert "START CHECK passes: `true`" in said, said
+            assert said.count("START CHECK") == 2, said
             record = json.loads((board / "start-checks.json").read_text())
-            assert record["head"] == head and record["checks"][lint]["exit"] == 3 and record["checks"]["true"]["exit"] == 0, record
+            assert record["head"] == head, record
+            assert record["checks"][lint]["exit"] == 3, record
+            assert record["checks"]["true"]["exit"] == 0, record
             assert "old defect" in Path(record["checks"][lint]["log"]).read_text()
             # once per commit and command: the plan recorded again reads the record
             Path(record["checks"][lint]["log"]).write_text("kept")
@@ -547,8 +550,10 @@ class VerifyRegressions(unittest.TestCase):
             assert candidate["checks"] == [lint, "true"], candidate["checks"]
             tested = subprocess.run([*gate, "test", candidate["candidate"], "v"], capture_output=True, text=True)
             # it still fails the candidate, and is named as the repository's own, with the log of the start
-            assert tested.returncode != 0 and "already failing on the starting commit" in tested.stderr, tested.stderr
-            assert "Failed before the run began too" in tested.stdout and record["checks"][lint]["log"] in tested.stdout, tested.stdout
+            assert tested.returncode != 0, tested.stderr
+            assert "already failing on the starting commit" in tested.stderr, tested.stderr
+            assert "Failed before the run began too" in tested.stdout, tested.stdout
+            assert record["checks"][lint]["log"] in tested.stdout, tested.stdout
             # a folder already edited is no starting commit: nothing is measured, and the reason is recorded
             other = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "late", "init", "Late").strip())
             run(sys.executable, SCRIPTS / "board.py", other, "member", "w")
@@ -572,7 +577,8 @@ class VerifyRegressions(unittest.TestCase):
             assert "START CHECK not run: `true`: the project has no starting commit" in said, said
             # a check is named once, and a plan needs a command or --no-checks, never both
             both = subprocess.run([*gate, "prepare", "shared", "--quick-check", "true", "--no-checks"], capture_output=True, text=True)
-            assert both.returncode != 0 and "not both" in both.stderr, both.stderr
+            assert both.returncode != 0, both.stderr
+            assert "not both" in both.stderr, both.stderr
 
     def test_a_read_only_member_nothing_waits_for_cannot_void_the_candidate(self):
         with tempfile.TemporaryDirectory() as t:
@@ -591,7 +597,8 @@ class VerifyRegressions(unittest.TestCase):
                 run(*post, "confirm", name, str(seq))
             # a new candidate waits for every worker, the observer too
             waiting = subprocess.run([*gate, "prepare", "shared", "--check", "true"], capture_output=True, text=True)
-            assert waiting.returncode != 0 and "waiting for READY from @w" in waiting.stderr, waiting.stderr
+            assert waiting.returncode != 0, waiting.stderr
+            assert "waiting for READY from @w" in waiting.stderr, waiting.stderr
             run(*post, "ready", "w", text="done")
             (proj / "file.txt").write_text("v2")
             cand = json.loads(run(*gate, "prepare", "shared", "--check", "true"))["candidate"]
@@ -607,13 +614,15 @@ class VerifyRegressions(unittest.TestCase):
             old_shape["inputs"]["sweep"], old_shape["members"] = [1, None], sorted([*old_shape["members"], "sweep"])
             saved.write_text(json.dumps(old_shape))
             refused = subprocess.run([*gate, "accept", cand], capture_output=True, text=True)
-            assert refused.returncode != 0 and "readiness changed" in refused.stderr, refused.stderr
+            assert refused.returncode != 0, refused.stderr
+            assert "readiness changed" in refused.stderr, refused.stderr
             saved.write_text(json.dumps(new_shape))
             # the member the writer waits for can still void it: its replacement has reported nothing
             run(*gate, "accept", cand)
             run(*post, "replace", "cause", "cause-2", "profile=investigator", "writes=0")
             voided = subprocess.run([*gate, "commit", cand, "-m", "land"], capture_output=True, text=True)
-            assert voided.returncode != 0 and "@w" in voided.stderr, (voided.stdout, voided.stderr)
+            assert voided.returncode != 0, (voided.stdout, voided.stderr)
+            assert "@w" in voided.stderr, (voided.stdout, voided.stderr)
 
     def test_a_worker_outside_a_partial_candidate_keeps_no_observer_in_it(self):
         with tempfile.TemporaryDirectory() as t:

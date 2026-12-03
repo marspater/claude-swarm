@@ -2218,6 +2218,12 @@ function logCompaction($: EngineInterface, dir: string | undefined, line: Compac
 const UNDER_THRESHOLD = 'the conversation is under the threshold'
 const NO_FIGURE = 'the host named no context figure'
 const USAGE_UNREAD = 'the usage could not be read'
+
+/** Why a reading under the threshold owes no compaction: unread (undefined) and no figure (0) stay two reasons. */
+function shortOfThreshold(held: number | undefined): string {
+  if (held === undefined) return USAGE_UNREAD
+  return held ? UNDER_THRESHOLD : NO_FIGURE
+}
 let failedCompaction = ''
 let toldFailedCompaction = ''
 // The token figures the user has written in this conversation: the only budgets the coordinator may set above the
@@ -2335,8 +2341,7 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
     return false
   }
   if (held === undefined || held < least) {
-    const why = held === undefined ? USAGE_UNREAD : held ? UNDER_THRESHOLD : NO_FIGURE
-    decided({ stage: Stage.notOwed, why, held, least })
+    decided({ stage: Stage.notOwed, why: shortOfThreshold(held), held, least })
     return false
   }
   compactedRun = dir
@@ -3442,41 +3447,46 @@ function watchBand($: EngineInterface): void {
 }
 
 // The band's button that opens the pane.
-function shortcut($: EngineInterface, e: AnyRenderEvent, singleCaption = false, shown?: Swarm, emblemOffset = 0, besidePeer = false) {
-  const { Box, Text, Button } = $.ui.resolve(e)
-  const isLive = shown !== undefined && shown.dir !== '' && !shown.isClosed
-  const working = isLive ? shown.members.filter(m => m.status === 'working').length : 0
-  const coordinating = isLive ? shown.members.filter(m => m.status === 'coordinating').length : 0
-  const attentionCount = isLive ? shown.attention.length : 0
-  const isPrimary = isLive && (!shown.isPaused || attentionCount > 0)
-  const badgeParts: string[] = []
-  if (isLive) {
-    if (shown.isPaused) badgeParts.push('paused')
-    else if (working > 0) badgeParts.push(`${working} working`)
-    else if (coordinating > 0) badgeParts.push(`${coordinating} coordinating`)
-    if (attentionCount > 0) badgeParts.push(`${attentionCount} attention`)
-  }
-  const badgeText = badgeParts.join(' · ')
-  const badgeColor = shown?.isPaused || attentionCount > 0 ? 'warning' : working > 0 ? 'success' : 'claude'
-  const showBadge = badgeText !== '' && !singleCaption
-  const button = showBadge ? (
-    <Button
-      key={SHORTCUT}
-      variant={isPrimary ? 'primary' : 'secondary'}
-      label={`Swarm Board · ${badgeText}`}
-      onPress={() => void openBoard($).catch(() => undefined)}
-    >
+interface ShortcutBadge {
+  readonly text: string
+  readonly color: 'warning' | 'success' | 'claude'
+  readonly isPrimary: boolean
+}
+
+/** The Swarm Board shortcut's badge: what a live run is doing (paused, working, coordinating) and its attention count. */
+function shortcutBadge(shown: Swarm | undefined): ShortcutBadge {
+  if (shown === undefined || shown.dir === '' || shown.isClosed) return { text: '', color: 'claude', isPrimary: false }
+  const working = shown.members.filter(m => m.status === 'working').length
+  const coordinating = shown.members.filter(m => m.status === 'coordinating').length
+  const attention = shown.attention.length
+  // First that holds names the run: a pause outranks the members' own work.
+  const activity = ([
+    [shown.isPaused, 'paused'],
+    [working > 0, `${working} working`],
+    [coordinating > 0, `${coordinating} coordinating`],
+  ] as const).find(([holds]) => holds)?.[1]
+  const text = [activity, attention > 0 ? `${attention} attention` : undefined].filter(Boolean).join(' · ')
+  const calm = working > 0 ? 'success' : 'claude'
+  return { text, color: shown.isPaused || attention > 0 ? 'warning' : calm, isPrimary: !shown.isPaused || attention > 0 }
+}
+
+function shortcutButton($: EngineInterface, e: AnyRenderEvent, badge: ShortcutBadge, showBadge: boolean) {
+  const { Text, Button } = $.ui.resolve(e)
+  const variant = badge.isPrimary ? 'primary' : 'secondary'
+  const onPress = () => void openBoard($).catch(() => undefined)
+  if (!showBadge) return <Button key={SHORTCUT} variant={variant} label="Swarm Board" onPress={onPress} />
+  return (
+    <Button key={SHORTCUT} variant={variant} label={`Swarm Board · ${badge.text}`} onPress={onPress}>
       Swarm Board
-      <Text size="caption" weight="medium" color={isPrimary ? undefined : badgeColor} tabular>{` · ${badgeText}`}</Text>
+      <Text size="caption" weight="medium" color={badge.isPrimary ? undefined : badge.color} tabular>{` · ${badge.text}`}</Text>
     </Button>
-  ) : (
-    <Button
-      key={SHORTCUT}
-      variant={isPrimary ? 'primary' : 'secondary'}
-      label="Swarm Board"
-      onPress={() => void openBoard($).catch(() => undefined)}
-    />
   )
+}
+
+function shortcut($: EngineInterface, e: AnyRenderEvent, singleCaption = false, shown?: Swarm, emblemOffset = 0, besidePeer = false) {
+  const { Box } = $.ui.resolve(e)
+  const badge = shortcutBadge(shown)
+  const button = shortcutButton($, e, badge, badge.text !== '' && !singleCaption)
   if (e.surface === 'terminal') return button
   const { Svg } = $.ui.resolve(e)
   const state = shown ? emblemStateOf(shown) : 'idle'
