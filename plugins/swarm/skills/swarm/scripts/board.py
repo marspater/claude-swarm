@@ -2,7 +2,7 @@
 """Shared message board for a swarm: numbered posts, @mentions, unread cursors.
 
 usage: board.py DIR init TITLE                    prints the run folder it created; use that as DIR from then on
-       board.py DIR member NAME [key=value ...]   add or update (role= profile= writes= consult= group= depends= after= owns= paths= model= effort= size=<s|m|l> id= backend= isolated= budget=<tokens> killed=1)
+       board.py DIR member NAME [key=value ...]   add or update (role= profile= writes= consult= group= depends= after= owns= paths= model= effort= size=<s|m|l> id= backend= isolated= budget=<tokens> killed=1 why=<reason it was retired>)
        board.py DIR limit [--raise] [key=value ...]  set run limits (--raise to raise or lift the budget): max_workers= max_members= budget=<tokens> member_budget=<tokens> <model>=<types>
        board.py DIR event KIND [JSON]                   add a line to the run's debug log, events.jsonl (the hooks' own)
        board.py DIR plan                          the team as a table: type, model, effort, dependencies, ownership
@@ -33,7 +33,7 @@ usage: board.py DIR init TITLE                    prints the run folder it creat
        board.py .swarm locate KEY NAME [HINT]      find the one open run that has member NAME without binding it
        board.py .swarm agent-run KEY ID [ADDRESS]  find the run owning agent ID, or the address it was started under
        board.py DIR started NAME ID EXPECTED [isolated=0|1]  record a started agent's ID if it matches EXPECTED
-       board.py DIR close                         mark the run finished
+       board.py DIR close [--partial=REASON]      mark the run finished; --partial ends it with a scope left unfinished at the context ceiling
        board.py DIR kill [REASON]                 end the run now, whatever its state: retire every member, close it, post SHUTDOWN
        board.py DIR account TURN_HASH ACTOR_KEY TOKENS  record a completed turn once
        board.py DIR status                        members, unread counts, who mentioned whom
@@ -47,7 +47,10 @@ per line (a coordinator's BRIEF adds "addressed", whom its first line assigned w
 last_read_seq,last_nudged_seq,wake_claim,told,killed,replaced_by,retired_at,stood,after,budget,paused,synced_deps,start,tested,
 delivered,clipped}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
-`read` has shown it in full ("clipped" those it could show only in part). A run's "killed" is the reason `kill` closed it. A READY with a commit records "revision",
+`read` has shown it in full ("clipped" those it could show only in part); "ceiling" marks a read-only member whose context
+reached CONTEXT_STOP, and "why" says why a member was retired. A run's "killed" is the reason `kill` closed it, and
+"partial" {"reason","gaps":[[name,seq]]} what `close --partial` closed it with. A verifier's NOT PASSED records "survived"
+[[id,owner]], the ids its owner answered fixed that it keeps open, and "paused_run" when it paused the run. A READY with a commit records "revision",
 and "base" and "except" when it can: the reporter's own work is `git log --first-parent --no-merges REVISION --not
 BASE EXCEPT...`.
 """
@@ -291,7 +294,7 @@ ARG_COUNTS = {
     "replace": (2, None), "post": (1, None), "ready": (1, 2), "revise": (1, None),
     "confirm": (2, 2), "read": (1, 4), "show": (0, 2), "wake": (0, 0),
     "claim": (3, 3), "unclaim": (3, 3), "woke": (3, 3), "rearm": (2, None), "bind": (1, 1),
-    "pause": (0, None), "resume": (0, 1), "close": (0, 0), "kill": (0, None), "status": (0, 0), "account": (3, 6), "tail": (0, 1),
+    "pause": (0, None), "resume": (0, 1), "close": (0, 1), "kill": (0, None), "status": (0, 0), "account": (3, 6), "tail": (0, 1),
     "event": (1, 2),
     "prune": (0, 2), "sync": (1, 2), "export": (0, 1),
 }
@@ -714,7 +717,7 @@ PROFILES = {*READ_ONLY, "designer"}
 FAMILIES = ("haiku", "sonnet", "opus", "fable")
 LIMITS = {"max_effort", "advisor", "max_workers", "max_members", "budget", "member_budget", *FAMILIES}
 INHERITED = ("role", "group", "profile", "writes", "depends", "after", "owns", "paths", "model", "effort", "consult", "size", "reviews")
-MEMBER_FIELDS = {*INHERITED, "backend", "id", "killed", "isolated", "budget"}
+MEMBER_FIELDS = {*INHERITED, "backend", "id", "killed", "isolated", "budget", "why"}  # why: the reason it was retired
 # The budget a run gets from its planned team, in charged tokens, until the user names one. A piece costs what its
 # type usually spends, times the size the coordinator read from the task and the effort it runs at.
 # Measured: a worker's piece 0.4-1.1M, a verifier 0.3-1.3M, the coordinator about 0.3M in a fresh conversation, an
@@ -1901,6 +1904,85 @@ def heavy(name, member, posts):
     on the board. With no report it is woken once more, to write one: its tools are stopped, its work is not lost."""
     return (kind_of(member) in READ_ONLY and not member.get("killed") and int(member.get("held", 0)) >= CONTEXT_STOP
             and (name in latest_reports(posts) or any(p["agent"] == name and HANDBACK in p["text"][:80] for p in posts)))
+
+
+# A report's line on what it left out, as the hooks ask a member stopped at the ceiling to end with it: "NOT covered: x".
+NOT_COVERED = re.compile(r"^[ \t]*not covered[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE)
+
+
+def own_report(name, posts):
+    """NAME's last report in its own words: its latest FINDING, READY or REVISE, else its hand-back, else None. A
+    coordinator's confirmation is filed under the member too, but holds none of what the member covered."""
+    mine = [post for post in posts if post["agent"] == name]
+    return (next((post for post in reversed(mine) if post.get("kind") in {"finding", "ready", "revise"}), None)
+            or next((post for post in reversed(mine) if HANDBACK in post["text"][:80]), None))
+
+
+def open_gaps(members, posts):
+    """[(name, its report's number or None)] for each member stopped at the context ceiling, live or retired, whose
+    scope nobody finished: its report lists something not covered and no successor has reported since."""
+    latest = latest_reports(posts)
+
+    def finished(name):
+        report = own_report(name, posts)
+        said = [line.strip().rstrip(".").lower() for line in NOT_COVERED.findall(report["text"])] if report else []
+        return bool(said) and all(line == "none" for line in said)
+
+    def is_gap(name, seen):
+        if not members.get(name, {}).get("ceiling") or finished(name):
+            return False
+        later = members[name].get("replaced_by")
+        while later and later not in seen:
+            seen = seen | {later}
+            # A successor's REVISE leaves the scope open: only its FINDING or READY covers it.
+            if latest.get(later, {}).get("kind") in {"finding", "ready"} and not is_gap(later, seen):
+                return False
+            later = members.get(later, {}).get("replaced_by")
+        return True
+    return [(name, (own_report(name, posts) or {}).get("seq")) for name in members if is_gap(name, {name})]
+
+
+def closeout(state, posts):
+    """The summary's `Run closeout` section: at most three lines, each only when the run holds its evidence. Read from
+    the posts and the roster as recorded, so an accepted candidate or a resumed run erases none of it."""
+    members, lines = state["members"], []
+
+    def one_line(text):
+        return " ".join(str(text).split())
+    survived = ["%s (@%s): reported fixed, kept open by @%s in #%d" % (name, owner, post["agent"], post["seq"])
+                for post in posts if isinstance(post.get("survived"), list)
+                for name, owner in (pair for pair in post["survived"] if isinstance(pair, list) and len(pair) == 2)]
+    if survived:
+        lines.append("- What survived a fix: %s." % "; ".join(survived))
+    partial = state.get("partial") if isinstance(state.get("partial"), dict) else {}
+    pause = next((post for post in reversed(posts) if post.get("paused_run")), None)
+    unstarted = [name for name, member in members.items() if name != COORDINATOR and member.get("killed")
+                 and not member.get("replaced_by") and not member.get("id") and not any(p["agent"] == name for p in posts)]
+    if partial.get("gaps"):
+        lines.append("- Closed with work left undone (%s): %s stopped at the context ceiling with scope not covered." % (
+            one_line(partial.get("reason", "")), " and ".join(
+                "@%s (report #%s)" % (name, seq) if seq else "@%s (no report)" % name for name, seq in partial["gaps"])))
+    elif pause:
+        lines.append("- The board paused the run at #%d: %s." % (pause["seq"], one_line(pause["paused_run"])))
+    elif unstarted:
+        lines.append("- Retired before starting: %s." % ", ".join("@" + name for name in unstarted))
+    tokens = state.get("usage", {}).get("tokens", {})
+    names = {COORDINATOR if name == COORDINATOR else usage_key(member): name for name, member in members.items()
+             if name == COORDINATOR or member.get("id")}
+    by_name = {names[key]: count for key, count in tokens.items() if key in names and type(count) is int}
+    total = sum(count for count in tokens.values() if type(count) is int)
+    if by_name and total:
+        top = max(by_name, key=by_name.get)
+        line = "- Where the budget went: @%s, %s of %s tokens (%d%%)" % (
+            top, f"{by_name[top]:,}", f"{total:,}", round(100 * by_name[top] / total))
+        wakes = state["usage"].get("charged", {}).get(COORDINATOR if top == COORDINATOR else usage_key(members[top]), {})
+        # Only a member counted this way from its first report: a partial record would name the wrong share.
+        if (isinstance(wakes, dict) and wakes and all(type(n) is int for n in wakes.values())
+                and sum(wakes.values()) == by_name[top]):
+            wake = max(wakes, key=wakes.get)
+            line += ", most of it on `%s` wakes (%s)" % (wake, f"{wakes[wake]:,}")
+        lines.append(line + ".")
+    return ["## Run closeout", "", *lines, ""] if lines else []
 DETAIL_COLUMNS = ("Steps", "Fresh input", "Cache writes", "Cache reads", "Output")
 
 
@@ -1948,6 +2030,9 @@ def account(d, args):
                 for member in state["members"].values():
                     if member.get("id") and usage_key(member) == actor:
                         member["held"] = int(detail[6])
+                        if kind_of(member) in READ_ONLY and member["held"] >= CONTEXT_STOP:
+                            # The assignment's, not the agent's: it outlasts retirement and passes to no successor.
+                            member["ceiling"] = "1"
         if model:
             # What each actor really ran on, counted in reports: the roster names a family, and the coordinator none.
             ran = usage.setdefault("models", {}).setdefault(actor, {})
@@ -2799,7 +2884,7 @@ def main(argv):
             if created and "killed" in changes:
                 sys.exit("@%s is not on the roster, so there is nobody to retire. Nothing was changed" % name)
             # A retired member's record is history: its role still says whose verdicts and reports its posts were.
-            if previous.get("killed") and changes.keys() - {"killed"}:
+            if previous.get("killed") and changes.keys() - {"killed", "why"}:
                 sys.exit("@%s has been retired, so its assignment no longer changes. To put a member in its place: replace %s NEW"
                          % (name, name))
             if "id" in changes and changes["id"] != member.get("id"):
@@ -2829,7 +2914,7 @@ def main(argv):
                 member.pop("group", None)
             if "role" in changes or "consult" in changes:
                 stranded(name, members)
-            if (changes.keys() != {"killed"} and kind_of(member) == "investigator"
+            if (changes.keys() - {"killed", "why"} and kind_of(member) == "investigator"
                     and family(model_of(member)) == "fable"):
                 if not was_fable_inv:
                     sys.exit("an investigator starts on Opus. Fable is the escalation after an Opus investigator fails: "
@@ -3061,7 +3146,7 @@ def main(argv):
             entry = {key: value for key, value in members[old].items() if key in INHERITED}
             if members[old].get("sized"):  # an effort its size gave it: the successor takes its own from the size
                 entry.pop("effort", None)
-            given = assignments(args[2:], MEMBER_FIELDS - {"killed", "backend"})
+            given = assignments(args[2:], MEMBER_FIELDS - {"killed", "backend", "why"})
             if members[old].get("budget"):  # a cap named for the piece stays on it: the default would be a raise nobody gave
                 entry["budget"] = members[old]["budget"]
             entry.update(given)
@@ -3298,6 +3383,16 @@ def main(argv):
                                                   if owners & set(finding["owners"])}, number, members=members)
                 if given:
                     verdict["findings"] = given
+                # What a fix did not settle, kept on the post: the ledger forgets it at the next accepted candidate.
+                seq = len(posts) + 1
+                was = ledger(state, posts)
+                now = ledger(state, posts + [{"seq": seq, "agent": sender, "text": text, "to": recipients, **verdict}])
+                survived = [[name, owner] for name, finding in was.items() if finding["open"]
+                            for owner, (kind, _, at) in finding["answers"].items()
+                            if kind == "fixed" and at > finding["judged"].get(owner, 0)
+                            and now.get(name, {}).get("open") and now[name]["judged"].get(owner) == seq]
+                if survived:
+                    verdict["survived"] = survived
             if word == "NOT PASSED" and members[sender].get("role") == "verifier" and not state.get("paused"):
                 # Paused by the verdict itself, so a resumed run is stopped again only by a further one. Counted as the
                 # board will count it once posted: a second verdict on one candidate is no new failure.
@@ -3315,6 +3410,7 @@ def main(argv):
                         ", ".join(finding["id"] for finding in kept), sender)
                 if stuck:
                     state["paused"] = stuck
+                    verdict["paused_run"] = stuck  # on the post too: `resume` and `close` clear the state's
             post = post_message(sender, text, recipients, save_roster=bool(stuck) or done or should_void,
                                 void_rejects=verdict.get("rejects", ()) if should_void else None, **verdict)
             # An answer that cites nothing closes nothing: said now, it is corrected in the same step.
@@ -4061,6 +4157,22 @@ def main(argv):
             if owed:
                 sys.exit("@coordinator has not read %d post(s) addressed to it, from #%d on. Run: read coordinator, then close"
                          % (len(owed), owed[0]))
+            reasons = [a.partition("=")[2].strip() for a in args if a.startswith("--partial=")]
+            if len(reasons) != len(args) or len(args) > 1 or (reasons and not reasons[0]):
+                sys.exit("close accepts only --partial=REASON, with the reason the run ends with work left undone")
+            gaps = open_gaps(members, posts)
+            if gaps and not reasons:
+                sys.exit("not closed: %s at the context ceiling with scope not covered. Either give the rest to a fresh "
+                         "member, briefed on what the report lists as not covered (%s), or end the run without it: "
+                         "close --partial=REASON" % (
+                             " and ".join("@%s stopped (%s)" % (name, "report #%d" % seq if seq else "no report")
+                                          for name, seq in gaps),
+                             "; ".join("replace %s <new>" % name for name, _ in gaps)))
+            if reasons and not gaps:
+                sys.exit("--partial is for a run that ends with a scope left unfinished at the context ceiling, and none "
+                         "is. Run: close")
+            if reasons:
+                state["partial"] = {"reason": reasons[0], "gaps": [[name, seq] for name, seq in gaps]}
             candidate, stale = judge_last_pass()
             state["closed"] = True
             state.pop("paused", None)
@@ -4095,8 +4207,10 @@ def main(argv):
                 return str(value).replace("|", "\\|").replace("\n", " ") or "-"
 
             lines = ["# " + state["title"], "",
-                     "Status: %s. %d posts." % ("closed" if state.get("closed") else "paused: " + state["paused"]
-                                                if state.get("paused") else "open", len(posts)), "", "## Team", "",
+                     "Status: %s. %d posts." % (
+                         ("closed, partial: " + cell(state["partial"].get("reason", "")) if isinstance(state.get("partial"), dict)
+                          else "closed") if state.get("closed") else "paused: " + state["paused"]
+                         if state.get("paused") else "open", len(posts)), ""] + closeout(state, posts) + ["## Team", "",
                      "| Member | Type | Model | Effort | Owns | Ready | Tokens |", "| --- | --- | --- | --- | --- | --- | --- |"]
             authors = {post["agent"] for post in posts}
             usage = state.get("usage", {})
@@ -4113,7 +4227,9 @@ def main(argv):
                         "@" + name + (" (retired)" if member.get("killed") else " (paused)" if member.get("paused") else ""),
                         kind_of(member), model_of(member), effort_of(member), member.get("owns") or member.get("paths", ""),
                         # A verifier reports no READY: its verdict is under Verification.
-                        "yes" if name in ready else "not started" if not (member.get("id") or name in authors)
+                        "yes" if name in ready else "not started" + (
+                            " (retired: %s)" % member["why"] if member.get("killed") and member.get("why") else "")
+                        if not (member.get("id") or name in authors)
                         else "" if member.get("role") == "verifier" else "no",
                         f"{tokens.get(usage_key(member), 0):,}")))
             lines += ["", "Tokens: %s in all%s, %s of them the coordinator's." % (

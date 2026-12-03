@@ -33,7 +33,7 @@ The writers are the smaller of what the table gives and what step 3 counted. A v
 | What is known | Team | Size and effort |
 | --- | --- | --- |
 | Nothing is known to be broken, over a wide area: a sweep, a review "for bugs" | One or two read-only members that triage by search, and no verifier until something is changed | `size=s`, the profile's default effort |
-| Nothing is known to be broken, and the user wants a named core read in full | Read-only members by the measure in question 4, and at most one member with a shell to reproduce the findings rated medium or higher | `size=m`, the profile's default effort |
+| Nothing is known to be broken, and the user wants a named core read in full | Read-only members by the measure in question 4, and at most one member with a shell to reproduce the findings rated medium or higher, briefed to end its report with one tally line it recounted from its own list and to name each reproducing test's path and the command that runs it | `size=m`, the profile's default effort |
 | One symptom, cause unknown | One investigator. Writers only after the cause is confirmed | `size=m`; `effort=high` only on a narrow scope |
 | Known changes in separate places | One worker per place that really changes, and one verifier | `size=s` or `size=m` per piece |
 | Known changes across sub-systems, with seams between them | The full shape: workers, a verifier, a specialist where one has a distinct assignment | As each piece needs |
@@ -102,7 +102,7 @@ A log, export or codebase too large for one context. Partition the data, give ev
 A member starts with nothing but its brief and the first two lines (`@name BRIEF` and `Owns: ...`) of other briefs, so put full neighbour details in `Must not touch:`. Check each one:
 
 - **Owns:** exact paths, or the exact question.
-- **Must not touch:** everything else, and who owns the neighbouring pieces.
+- **Must not touch:** everything else, and who owns the neighbouring pieces, named without `@`: a mention delivers the whole brief to that member too, for nothing it must do.
 - **Depends on:** the members whose `READY` it must wait for, or `nothing`.
 - **Seams:** any contract it shares with another piece. When two or more members share one, post it once, before anyone is started and before the individual briefs: a post whose first line addresses those members and the verifier and ends in BRIEF (`@parser @currency @verifier BRIEF`), then a `Seams:` block. The individual briefs then do not repeat it, and each still writes only its own member's name with `@`. The shared post goes first because a mention wakes a started member; `BOARD replace` copies it into a successor's brief.
 - **Done when:** a check the member can run and see pass. "Works correctly" is not a check.
