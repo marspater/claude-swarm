@@ -10,7 +10,7 @@ import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advis
 import { CONTEXT_EARLY, CONTEXT_STOP, END, KEPT, advisorSpent, budgetOf, contextState, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, owedOf, parse, parsePosts, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster } from './roster'
 import { CLIP, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, hasQuestion, head, kindOf, openedText, pointsAt, repeatsPosts, verdictOf, type Fence } from './text'
 import { hexDivider, liveIndicator, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type EmblemState, type StatusToken } from './palette'
-import { MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary, type Mood } from './hive'
+import { MEMBER_BEE_SIZE, hiveArt, keptThroughPause, memberBee, toolMood, toolSummary, type Mood } from './hive'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, graphHeight, graphWidth, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 
 const PANE = 'swarm'
@@ -137,7 +137,7 @@ function attentionIconOf(kind: string, tone: string | undefined): 'warn' | 'erro
 const formatAttentionKind = (kind: string) => String(kind || 'note').replace(/[_-]+/g, ' ').toUpperCase()
 
 function terminalStatusGlyph(status: string, isPaused = false): string {
-  if (isPaused && !['killed', 'closed', 'failed', 'unreachable', 'stopped'].includes(status)) return '‖'
+  if (isPaused && !keptThroughPause(status)) return '‖'
   if (status === 'coordinating') return '◆'
   if (status === 'working') return '●'
   if (status === 'failed') return '✕'
@@ -6126,7 +6126,7 @@ export const register: Register = on => {
         const motionOffset = memberOffset + (memberOrder.get(member.name) ?? 0) * 173
         const memberPaused = !shown.isClosed && (shown.isPaused === true || isMemberBudgetPaused(member))
         const isBroken = ['failed', 'unreachable', 'stopped'].includes(member.status)
-        const effectiveStatus = memberPaused && !isBroken && member.status !== 'killed' && member.status !== 'closed' ? 'paused' : member.status
+        const effectiveStatus = memberPaused && !keptThroughPause(member.status) ? 'paused' : member.status
         const statusColor = statusInk(effectiveStatus)
         const plan = [
           member.owns === '' ? '' : `owns ${member.owns}`,
@@ -6199,7 +6199,7 @@ export const register: Register = on => {
                 </Box>
                 <Box key={`bee-${member.name}`} flexShrink={0} paddingTop="xs" paddingRight="sm">
                   <HeaderArt
-                    source={memberBee(accent, member.status, motionOffset, member.name, memberPaused)}
+                    source={memberBee(accent, member.status, motionOffset, member.name, memberPaused, member.role === 'coordinator')}
                     alt={`Bee for ${member.name}`}
                     width={beeWidth}
                     height={beeHeight}

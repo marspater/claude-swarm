@@ -148,7 +148,10 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
         if (surface === 'desktop') expect(art?.props).toMatchObject({ paddingTop: 'xs', paddingRight: 'sm' })
         expect(art?.children?.[0]?.type).toBe('Svg')
         expect(art?.children?.[0]?.props).toMatchObject({ alt: `Bee for ${card.key}`, width: 48, height: 32 })
-        expect(String(art?.children?.[0]?.props.source)).toContain(`class="bee-body" fill="${card.props.borderColor}"`)
+        const beeSource = art?.children?.[0]?.props.source
+        expect(typeof beeSource).toBe('string')
+        expect(beeSource as string).toContain(`class="bee-body" fill="${card.props.borderColor}"`)
+        expect((beeSource as string).includes('<g class="bee-crown">')).toBe(card.key === 'coordinator')
       }
     }
     if (surface === 'desktop') {
@@ -9393,4 +9396,75 @@ test('F04: a project below its repository root keeps paths= relative to the proj
   expect((await edit(`${mine}/services/service-b/x.ts`, 'dave-1'))[2]).toContain('claimed paths')
   expect((await edit(`${SVC_A}/pkg/x.ts`, 'dave-1'))[2]).toContain('isolated to its own worktree')
   expect((await edit(`${mine}/services/service-a/pkg/x.ts`, 'alice-1'))[2]).toContain('worktree')
+})
+
+test('the Members tab renders a coordinator and 12 visible working members within host limits, crowning only the coordinator', async ($, on) => {
+  const workers = Array.from({ length: 12 }, (_, i) => `worker-${i + 1}`)
+  const members: Record<string, Record<string, unknown>> = {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+  }
+  for (const [i, name] of workers.entries()) {
+    members[name] = { role: 'worker', id: `w-${i + 1}`, last_read_seq: 1 }
+  }
+  const roster = JSON.stringify({ title: 'Large team', members })
+  const board = posts({ agent: 'coordinator', to: workers, text: `${workers.map(w => `@${w}`).join(' ')} BRIEF` })
+  const { answer, board: boardCall } = owning(on, { board: () => board, roster: () => roster })
+  on('process.run', (_, e) => answer(boardCall(e)))
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({
+    value: workers.map((name, i) => ({
+      id: `w-${i + 1}`,
+      description: `@${name}`,
+      type: 'swarm:worker',
+      status: 'running',
+    })) as never,
+  }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await clock.advance(2000)
+  await ui.press({ key: 'tab-members' })
+
+  const bees = (await ui.findAll({ type: 'Svg' })).filter(svg => String(svg.props.alt).startsWith('Bee for '))
+  expect(bees.map(bee => bee.props.alt).sort()).toEqual(['Bee for coordinator', ...workers.map(name => `Bee for ${name}`)].sort())
+  let totalBytes = 0
+  for (const bee of bees) {
+    expect(bee.props).toMatchObject({ width: 48, height: 32 })
+    expect(typeof bee.props.source).toBe('string')
+    const source = bee.props.source as string
+    totalBytes += new TextEncoder().encode(source).length
+    expect(source.includes('<g class="bee-crown">')).toBe(bee.props.alt === 'Bee for coordinator')
+  }
+  expect(totalBytes).toBeLessThan(131_072)
+  await ui.unmount()
+})
+
+test('a paused run keeps an unstarted member "not started" on its card, as its bee and the graph do', async ($, on) => {
+  const roster = JSON.stringify({
+    title: 'Paused team',
+    paused: 'paused by the user',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 },
+      bob: { role: 'worker', last_read_seq: 0 },
+    },
+  })
+  const board = posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' })
+  const { answer, board: boardCall } = owning(on, { board: () => board, roster: () => roster })
+  on('process.run', (_, e) => answer(boardCall(e)))
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await clock.advance(2000)
+  await ui.press({ key: 'tab-members' })
+
+  // A card's status dot is labelled with the status the card shows; before the shared rule it said "paused" here.
+  const dots = (await ui.findAll({ type: 'Svg' })).map(svg => String(svg.props.alt)).filter(alt => !alt.startsWith('Bee for '))
+  expect(dots).toContain('not started')
+  expect(dots).toContain('paused')
+  await ui.unmount()
 })
