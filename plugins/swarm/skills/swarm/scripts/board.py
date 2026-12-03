@@ -263,6 +263,15 @@ SHELL_ORDER = re.compile(
     r"(?:run|execute)[ \t]+(?:the[ \t]+)?(?:`([^`\n]+)`|([\w./-]+(?:[ \t]+[\w./-]+){0,2}[ \t]+--?[A-Za-z][\w-]*))"
     r"|(?:read|start with|use|call|check with)[ \t]+(?:the[ \t]+)?"
     r"`((?:git|python3?|bunx?|npm|npx|pnpm|yarn|pytest|make|cargo|go|xcodebuild|swift|sh|bash|zsh|\./)\b[^`\n]*)`)", re.I)
+# A `gh` or `git` command in a code span after "with", "via" or "using" is an order, as only a shell gives its output:
+# "read it with `gh issue view 1454`", "read the changes with `git diff`". After an opening bracket or a colon it must
+# carry arguments, as a bare one there is as often a subject: "first (`gh issue list --state open`)" and "since 8 Nov:
+# `git log --since=2026-11-08`" match, "Shared folder: `git commit` is refused" does not. Nor does a rule or a subject
+# under another verb: "Do not use `git stash`", "Never `git push`", "why `git worktree add` fails". Seen live: three
+# investigators briefed in those words reported "no shell" and skipped the duplicate check.
+# Each blank run ends where a class that cannot be blank begins, so no long unclosed span is read twice.
+SHELL_WITH = re.compile(r"\b(?:with|via|using)[ \t]+`((?:gh|git)[ \t]+[a-z][\w-]*(?:[ \t]+[^`\s][^`\n]*)?)`", re.I)
+SHELL_SPAN = re.compile(r"(?:\([ \t]*|:[ \t]+)`((?:gh|git)[ \t]+[a-z][\w-]*[ \t]+[^`\s][^`\n]*)`", re.I)
 # A question quoted whole on one line is somebody else's, told as part of a report: `the verifier posts "@w does it
 # parse CRLF?"` asks nothing. Seen live: a finding's scenario quoted one, and the coordinator paid a turn to say so.
 SPOKEN = re.compile(r'"[^"\n]*"')
@@ -2625,9 +2634,13 @@ def main(argv):
                 held_in = standing_table.get("inputs") if isinstance(standing_table.get("inputs"), dict) else {}
                 # `stands` reads the accepted candidate's own workers alone: a worker registered since, or a
                 # report or withdrawal posted since, is new work it does not see.
+                # An observer the candidate left out, by verify.observers' own rule, is no worker registered since.
+                left_out = [name for name, entry in team_of(members).items()
+                            if entry.get("role") == "worker" and entry.get("consult") != "1" and name not in held_in]
+                owing = {owner for found in ledger(state, posts).values() if found["open"] for owner in found["owners"]}
+                watching = verify.observers(members, [*(n for n in held_in if n in members), *left_out], owing)
                 is_new = (any(p["seq"] > state.get("accepted_seq", 0) and p.get("kind") in {"ready", "revise"} for p in posts)
-                          or any(entry.get("role") == "worker" and entry.get("consult") != "1" and name not in held_in
-                                 for name, entry in team_of(members).items()))
+                          or any(name not in watching for name in left_out))
                 try:
                     # A plan recorded since asks for other checks, and those have not run.
                     is_new = is_new or not (verify.same_plan(plan, standing_table)
@@ -3315,7 +3328,7 @@ def main(argv):
                          "Wait for the candidate; report anything else as NOT VERIFIED or as a note. "
                          "A pass a later NOT PASSED or NOT VERIFIED withdrew is restored only by running the test again.")
             recipients = [name for name in targets(text, members, sender=sender) if name != sender]
-            if sender == COORDINATOR and word == "BRIEF" and (order := SHELL_ORDER.search(text)):
+            if sender == COORDINATOR and word == "BRIEF" and (order := SHELL_ORDER.search(text) or SHELL_WITH.search(text) or SHELL_SPAN.search(text)):
                 # Refused, the brief is corrected in the same step. Seen live: three investigators told to read
                 # `git diff` rebuilt it by comparing two copies of a 5,000-line file.
                 # Whom the first line assigns, as `addressed` records: a member the text only refers to runs nothing.

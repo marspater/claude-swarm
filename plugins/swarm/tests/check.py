@@ -107,6 +107,26 @@ def claude():
     return max(copies, key=os.path.getmtime) if copies else None
 
 
+def host_drift(binary):
+    """What the host's API was checked against that is not the host itself: '' when all of it is this binary's.
+    The engine stamps the declarations it writes (`// Written by Claude Code X.`) and CI pins the one it installs;
+    `tsc` against another version's declarations passes or fails for that version, not for the one that runs the plugin."""
+    host = re.search(r"\d+\.\d+\.\d+\S*", subprocess.run([binary, "--version"], capture_output=True, text=True).stdout)
+    host = host[0] if host else "unknown"
+    try:
+        with open(os.path.join(ROOT, ".claude-plugin/types/claude-code/index.d.ts"), encoding="utf-8") as file:
+            stamp = re.match(r"// Written by Claude Code (\S+?)\.?\s*$", file.readline())
+    except OSError:
+        stamp = None
+    try:
+        with open(os.path.join(ROOT, "../../.github/workflows/swarm-checks.yml"), encoding="utf-8") as file:
+            pin = re.search(r"@anthropic-ai/claude-code@(\S+)", file.read())
+    except OSError:
+        pin = None
+    stale = "" if stamp and stamp[1] == host else "the declarations in .claude-plugin/types are from Claude Code %s and the host is %s" % (stamp[1] if stamp else "no stamped version", host)
+    return host, stale, "" if not pin or pin[1] == host else "CI validates against %s" % pin[1]
+
+
 def command(args):
     started = time.time()
     done = subprocess.run(args, cwd=ROOT, capture_output=True, text=True)
@@ -240,7 +260,13 @@ def main(argv):
     if "board" in whole:
         picked.discard("parity")  # the whole module holds it; a board edit narrowed to single tests does not
     picked = [check for check in ORDER if check in picked and only in (None, SIDE[check])]
-    binary = claude() if {"host", "validate"} & set(picked) else None
+    binary = claude() if {"host", "validate", "types"} & set(picked) else None
+    # Declarations of another version are no check of this host: `tsc` still reads the test files against them, under
+    # that label, and `validate`, which type-checks the hooks against the declarations the binary itself carries, runs
+    # with it whatever was picked.
+    drift = host_drift(binary) if binary and "types" in picked else ("", "", "")
+    if drift[1]:
+        picked = [check for check in ORDER if check in {*picked, "validate"}]
     ids = {check: test_ids("test_" + check) if check in whole or "--all" in argv else narrowed[check] for check in picked if check in ("board", "verify")}
     if "--list" in argv:
         for check in picked:
@@ -260,6 +286,8 @@ def main(argv):
             passed, output, took = command([sys.executable, "-B", "-m", "unittest", PARITY])
         elif check == "types":
             passed, output, took = command(["bunx", "tsc", "--noEmit"])
+            note = "; ".join(part for part in (drift[1] and "NOT the host's API: %s, so only validate checks the hooks against the host" % drift[1],
+                                               drift[2]) if part)
         elif check == "units":
             passed, output, took = command(["bun", "test", "hooks/units.test.ts", "hooks/graph.test.tsx"])
         elif binary is None:
@@ -269,7 +297,8 @@ def main(argv):
             output = "\n".join(line for line in output.split("\n") if not line.startswith("(pass)"))
         else:
             passed, output, took = command([binary, "plugin", "validate", "."])
-            passed = passed and "not type-checked" not in output.lower()
+            # A type error against the host's current API is printed as a warning and still exits 0 (CI runs --strict).
+            passed = passed and "not type-checked" not in output.lower() and "error TS" not in output
         failures += not passed
         print("%s %-8s %5.1fs%s" % ("ok  " if passed else "FAIL", check, took, "  " + note if note else ""), flush=True)
         if not passed:

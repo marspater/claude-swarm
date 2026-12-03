@@ -108,7 +108,7 @@ A member starts with nothing but its brief and the first two lines (`@name BRIEF
 - **Done when:** a check the member can run and see pass. "Works correctly" is not a check.
 - **Repository rules:** the user's standing instructions that apply, such as commit-message rules. State the few rules that apply in the seam post. Do not send every member to read the project's guides (`AGENTS.md`, an architecture document): each member pays for the same files again. When several members need the same background (a protocol, an interface map, where things are), have one read-only member distil it first: the board keeps an explorer's or architect's `READY` report as `<run>/context/<name>.md`, and each brief names that file in place of the sources.
 - **How to report:** `BOARD ready <name>`, or the board tool's `ready` action for a specialist. A verifier reports with a post: the board refuses it `ready`.
-- **Only what its tools can do.** An explorer, an investigator and an architect have no shell: they read and search. Do not tell one to run a command (`git diff`, a test, a script); the board refuses such a brief. Run the command yourself, write its output to a file outside the project, and name the file in the brief.
+- **Only what its tools can do.** An explorer, an investigator and an architect have no shell: they read and search. Do not tell one to run a command (`git diff`, a test, a script), nor to read something "with" a `gh` or `git` command; the board refuses such a brief. Run the command yourself, write its output to a file outside the project, and name the file in the brief.
 
 ## Cost
 

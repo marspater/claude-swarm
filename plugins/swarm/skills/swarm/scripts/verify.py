@@ -24,7 +24,7 @@ import time
 import uuid
 
 sys.dont_write_bytecode = True
-from board import REPORT_WORD, atomic_write, latest_reports, ledger, load, load_state, private, readiness, save, shown, unfenced, withdrawn_in
+from board import REPORT_WORD, atomic_write, dependencies, latest_reports, ledger, load, load_state, private, readiness, save, shown, unfenced, withdrawn_in
 
 GIT_ENV_STRIP = {
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
@@ -328,6 +328,21 @@ def verification_lock(directory, wait=0):
         yield
 
 
+def observers(members, workers, owing):
+    """The WORKERS whose report cannot change the candidate: one that writes nothing, that no member the candidate
+    does hold waits for (`dependencies`, the relation readiness itself reads), and that owes no open finding. Read off
+    the roster and the ledger, never off what a report says. Seen live: a sweep investigator nobody depended on was
+    replaced three seconds after the candidate was prepared, which voided it and woke the verifier twice for nothing."""
+    watching = {name for name in workers if members[name].get("writes") == "0" and name not in owing}
+    while True:
+        # Only a worker the candidate records: one left out of a partial candidate, or registered after it, keeps no
+        # observer in it that the candidate's own workers do not wait for.
+        needed = {dep for name in workers if name not in watching for dep in dependencies(members[name])}
+        if not watching & needed:
+            return watching
+        watching -= needed
+
+
 def inputs(run, mode, subset=None, *, allow_closed=False, among=None):
     """The READY post and commit of every contributing worker, or of the workers SUBSET names for a partial candidate.
     AMONG, for a candidate already prepared, is the workers it holds."""
@@ -365,6 +380,12 @@ def inputs(run, mode, subset=None, *, allow_closed=False, among=None):
         result[name] = [post["seq"], revision]
     if not result:
         raise ValueError("there are no active workers")
+    if among is None:
+        # A new candidate waits for every worker's READY, as above, and records the ones that can change it. From then
+        # on the names are the candidate's own (AMONG), so one prepared before this rule keeps every worker it recorded.
+        # A run of observers alone has their reports for its product: all of them are recorded.
+        held = {name: report for name, report in result.items() if name not in observers(members, result, owing)}
+        return held or result
     return result
 
 
@@ -884,14 +905,14 @@ def check_current(run, candidate, *, allow_closed=False):
 
 def same_plan(plan, candidate):
     """Whether PLAN, the `prepare` arguments `--when-ready` recorded, asks for the candidate CANDIDATE was prepared as."""
-    given, flags, rest = {"--check": [], "--base": [], "--allow": []}, set(), list(plan[1:])
+    given, flags, rest = {"--check": [], "--quick-check": [], "--base": [], "--allow": []}, set(), list(plan[1:])
     while rest:
         key, equals, value = rest.pop(0).partition("=")
         if key in given:
             given[key].append(value if equals else rest.pop(0) if rest else "")
         else:
             flags.add(key)
-    return (plan[0] == candidate.get("mode") and given["--check"] == (candidate.get("checks") or [])
+    return (plan[0] == candidate.get("mode") and given["--quick-check"] + given["--check"] == (candidate.get("checks") or [])
             and ("--no-checks" in flags) == bool(candidate.get("no_checks"))
             and (given["--base"] or [None])[-1] == candidate.get("onto")
             and list(allowances(given["--allow"] or None)) == list(candidate.get("allowed") or [])
@@ -1574,6 +1595,89 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
     return verdicts
 
 
+START_FILE = "start-checks.json"  # how each quick check ended on the commit the run started from
+QUICK_TIMEOUT = 120  # a quick check is one the coordinator's own call can wait for
+
+
+def start_commit(project, onto=None):
+    """(the commit PROJECT's folder holds, or "", and why no quick check can be measured there, or ""). ONTO is the
+    plan's `--base`: the folder is that commit's files only when its HEAD is that commit."""
+    found = git(project, "rev-parse", "--verify", "-q", "HEAD^{commit}", optional=True)
+    if not found:
+        return "", "the project has no starting commit (no repository, or no commit yet)"
+    head = found.decode().strip()
+    if not onto:
+        return head, ""
+    wanted = git(project, "rev-parse", "--verify", "-q", onto + "^{commit}", optional=True)
+    if wanted is None or wanted.decode().strip() != head:
+        return head, "the plan's --base %s is not the commit the folder holds (%s)" % (onto, head[:12])
+    return head, ""
+
+
+def start_check(project, command, log, output_dir):
+    """How COMMAND ended in PROJECT as its commit holds it: {"exit": code, "log": LOG}, or {"skipped": why} when the
+    folder is already edited or the check is no quick one; "changed" names files it left changed."""
+    # Only the commit's own files are the start: a folder already edited would be measured as the run's work is.
+    edited = pending_changes(project)
+    if edited:
+        return {"skipped": "the folder already differs from its commit in %s"
+                % ", ".join(shown(os.fsdecode(name)) for name in edited[:5])}
+    with log.open("wb") as output:
+        try:
+            entry = {"exit": run_check(command, project, QUICK_TIMEOUT, output, output_dir=output_dir), "log": str(log)}
+        except subprocess.TimeoutExpired:
+            entry = {"skipped": "it did not end within %d seconds, so it is no quick check" % QUICK_TIMEOUT, "log": str(log)}
+        except CheckOutputLimit as error:
+            entry = {"skipped": str(error), "log": str(log)}
+    left = pending_changes(project)
+    if left:  # said, never undone: the files are the user's
+        entry["changed"] = [shown(os.fsdecode(name)) for name in left[:8]]
+    return entry
+
+
+def start_checks(run, project, commands, onto=None):
+    """Each quick check, run once in PROJECT on the commit the run starts from, before any member's work: {command:
+    {"exit": code, "log": path} or {"skipped": why}} under that commit's id. A failure found here is the repository's,
+    not the run's, and is known before a worker spends a cycle on it. Seen live: a format check already failing on
+    main cost a whole verification cycle, and a worker was given a file outside its piece to get past it.
+    One run per commit and command: a plan recorded again on the same commit reads the record."""
+    head, why = start_commit(project, onto)
+    if why:  # nothing measured stands for the base: not recorded under it, and asked again by the next plan
+        return {"head": head, "checks": {command: {"skipped": why} for command in commands}}
+    path = run / START_FILE
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        record = {}
+    if not isinstance(record, dict) or record.get("head") != head or not isinstance(record.get("checks"), dict):
+        record = {"head": head, "checks": {}}
+    logs = run / "checks"
+    logs.mkdir(exist_ok=True)
+    # One output folder for the sequence, as `test` gives a candidate's checks one: what a check leaves there for the
+    # next is there on both sides.
+    with tempfile.TemporaryDirectory(dir=run, prefix="start-output-") as output_dir:
+        for command in commands:
+            if command not in record["checks"]:
+                log = logs / ("start-%s-check%02d.log" % (head[:12], len(record["checks"]) + 1))
+                record["checks"][command] = start_check(project, command, log, output_dir)
+    atomic_write(path, json.dumps(record, indent=2))
+    return record
+
+
+def started_failing(run, candidate, project):
+    """{command: log} of the quick checks that already failed on the commit CANDIDATE is built on. Nothing when no
+    start was recorded, when it was another commit's, or when the project is no repository to name one."""
+    try:
+        record = json.loads((run / START_FILE).read_text(encoding="utf-8"))
+        failing = {command: entry.get("log") for command, entry in record["checks"].items() if entry.get("exit")}
+        if not failing:
+            return {}
+        base = candidate.get("base") or git(project, "rev-parse", "HEAD").decode().strip()
+        return failing if record.get("head") == base else {}
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return {}
+
+
 def positive_timeout(raw, name):
     try:
         timeout = float(raw)
@@ -1684,9 +1788,16 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
     # check reads outside the checkout. Once for the attempt, however many checks failed.
     verdicts = (same_on_base(run, project, candidate, ran, timeout, deadline, output_dir)
                 if candidate.get("baseline") else {})
+    # A quick check that failed before the run began fails here for the repository's reason, perhaps with one of the
+    # candidate's on top: named apart, by the record of the commit this candidate is built on, and never waived by it.
+    before = started_failing(run, candidate, project)
     for index, (command, returncode, log) in enumerate(ran):
         if index in aborted:
             failed.append(f"{command} ({aborted[index]})")
+        elif returncode and command in before and not verdicts.get(index, (False,))[0]:
+            print("$ %s\nFailed before the run began too, on the commit this candidate is built on (log: %s): compare that "
+                  "log with this one, and reject a worker only for what is new here" % (command, before[command]), flush=True)
+            failed.append(f"{command} (already failing on the starting commit: {before[command]})")
         elif index in verdicts:
             same, why = verdicts[index]
             print("$ %s\n%s: %s" % (command, "Waived, as no failure of the candidate's" if same else "Not waived", why),
@@ -2307,9 +2418,11 @@ def main():
     actions = parser.add_subparsers(dest="action", required=True)
     prep = actions.add_parser("prepare", allow_abbrev=False)
     prep.add_argument("mode", choices=("shared", "isolated"))
-    checks = prep.add_mutually_exclusive_group(required=True)
-    checks.add_argument("--check", action="append")
-    checks.add_argument("--no-checks", action="store_true")
+    prep.add_argument("--check", action="append")
+    prep.add_argument("--quick-check", action="append", metavar="COMMAND",
+                      help="a check of seconds (a formatter, a linter): run before the other checks, and with --when-ready "
+                           "once at once on the commit the run starts from, so a failure already there is known as such")
+    prep.add_argument("--no-checks", action="store_true")
     prep.add_argument("--base", help="build an isolated candidate on this ref instead of the checkout's HEAD")
     prep.add_argument("--allow", action="append", metavar="KIND:TARGET",
                       help="let one case past the diff guards: rewrite:<path>, reformat:<path>, newline:<path> or removed:<symbol>")
@@ -2339,6 +2452,11 @@ def main():
     planned = False
     with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT if args.action == "test" else 0):
         if args.action == "prepare":
+            quick = list(dict.fromkeys(args.quick_check or []))
+            # Quick ones first: the cheapest failure is found first, and one list is what a candidate records.
+            args.check = [*quick, *(check for check in args.check or [] if check not in quick)] or None
+            if bool(args.check) == args.no_checks:
+                raise ValueError("prepare takes --check or --quick-check commands, or --no-checks, and not both")
             if any(not check.strip() for check in args.check or []):
                 raise ValueError("each verification check must be a nonempty command")
             if args.base is not None and args.mode != "isolated":
@@ -2364,7 +2482,8 @@ def main():
                 # The command as given, for `ready` to run again: every later READY that completes the team makes a
                 # candidate from it, so no turn of the coordinator's is spent on a step the board's state decides.
                 plan = [args.mode]
-                plan.extend("--check=" + check for check in args.check or [])
+                plan.extend("--quick-check=" + check for check in quick)
+                plan.extend("--check=" + check for check in args.check or [] if check not in quick)
                 if args.no_checks:
                     plan.append("--no-checks")
                 if args.base is not None:
@@ -2375,6 +2494,20 @@ def main():
                     plan.append("--baseline-diff")
                 atomic_write(run / PLAN_FILE, json.dumps(plan))
                 planned = True
+                record = start_checks(run, project, quick, args.base) if quick else {"checks": {}}
+                for command in quick:
+                    entry = record["checks"][command]
+                    if "skipped" in entry:
+                        print("START CHECK not run: `%s`: %s" % (command, entry["skipped"]))
+                    elif entry["exit"]:
+                        print("START CHECK FAILS: `%s` exits %d on the starting commit %s, before any member's work (log: %s). "
+                              "It will fail for every candidate until that is fixed: give the files it names to a worker in "
+                              "the briefs now, or tell the user and plan without it"
+                              % (command, entry["exit"], record["head"][:12], entry["log"]))
+                    else:
+                        print("START CHECK passes: `%s` on the starting commit %s" % (command, record["head"][:12]))
+                    if entry.get("changed"):
+                        print("START CHECK `%s` left files changed in the folder: %s" % (command, ", ".join(entry["changed"])))
             if not planned:
                 prepare(run, project, args.mode, None if args.no_checks else args.check, args.base, subset,
                         args.baseline_diff, allowed, args.keep_standing)

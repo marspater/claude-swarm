@@ -1,6 +1,6 @@
 // The Swarm pane and its session hooks. board.py owns the board files.
 import { atom, read, update } from 'claude-code'
-import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolCallResult } from 'claude-code'
+import type { AgentInfo, EngineInterface, Register, ResolveInput, SessionMessage, Timer, ToolCallResult } from 'claude-code'
 
 import type { Member, Post, Swarm, Tab } from '../types'
 import { COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, substitutions, unwrap, wakeMessage, wakeSequence, withoutRedirects } from './command'
@@ -794,7 +794,7 @@ function resetMonitoring(): void {
   appliedRev = 0
   syncedRev = 0
   stepped.unbind()
-  seen = seenBoard = seenRoster = activity = stalled = compactedRun = bgWarnedRun = ''
+  seen = seenBoard = seenRoster = activity = stalled = compactedRun = bgWarnedRun = compactionDecision = ''
   boardStat = undefined
   snapshot = undefined
   lastReport = undefined
@@ -2026,7 +2026,7 @@ const HANDBACK_FRAME = /^The text below is the final report of a subagent[\s\S]*
 // The host frames every hand-back with a note of its own: what the member said is measured and compared without it.
 const unframed = (body: string) => body.replace(HANDBACK_FRAME, '').trim()
 const HANDBACK_POST = '@coordinator HAND-BACK'
-const REPORT_LABELS: readonly string[] = ['READY', 'FINDING', 'VERIFIED', 'NOT PASSED']
+const REPORT_LABELS: readonly string[] = ['READY', 'FINDING', 'VERIFIED', 'NOT PASSED', 'NOT VERIFIED']
 // A figure with the word it counts, when one follows: "10 reproduced, 1 refuted, 2.5 s" → "10 reproduced", "1 refuted",
 // "2.5 s"; "no figures here" has none. A bare figure would let "10 reproduced" pass after a READY that cites "#10".
 // https://regex101.com/?flavor=javascript&regex=%5Cd%2B%28%3F%3A%5B.%2C%5D%5Cd%2B%29%2A%28%3F%3A%5B%20%5Ct%5D%2B%5Ba-z%5D%2B%29%3F&flags=gi&testString=10%20reproduced%2C%201%20refuted%2C%202.5%20s%0Ano%20figures%20here
@@ -2203,6 +2203,21 @@ const runCompact = (dir: string, title: string, root: string) =>
   'again before the next step whose rules are no longer in view.'
 let compactedRun = ''
 let compactedAt = -1
+// The run's compaction in its debug log, by stage: not-owed (with the reason), owed, done, skipped, failed.
+const COMPACTION = 'compaction'
+const Stage = { notOwed: 'not-owed', owed: 'owed', done: 'done', skipped: 'skipped', failed: 'failed' } as const
+type Stage = (typeof Stage)[keyof typeof Stage]
+type CompactionLine = { readonly stage: Stage; readonly why?: string; readonly held?: number; readonly least?: number }
+// The last decision logged, so a reason asked many times a minute is one line. Cleared by each outcome and by a new
+// run: the next decision after either is news even when it repeats the one before.
+let compactionDecision = ''
+function logCompaction($: EngineInterface, dir: string | undefined, line: CompactionLine): void {
+  compactionDecision = line.stage === Stage.notOwed || line.stage === Stage.owed ? `${dir}\n${line.stage}\n${line.why ?? ''}` : ''
+  logEvent($, dir, COMPACTION, line)
+}
+const UNDER_THRESHOLD = 'the conversation is under the threshold'
+const NO_FIGURE = 'the host named no context figure'
+const USAGE_UNREAD = 'the usage could not be read'
 let failedCompaction = ''
 let toldFailedCompaction = ''
 // The token figures the user has written in this conversation: the only budgets the coordinator may set above the
@@ -2287,17 +2302,47 @@ async function bashLimitDenial($: EngineInterface, command: string, calls: Parse
  */
 async function owesRunCompaction($: EngineInterface, dir: string): Promise<boolean> {
   const epoch = sessionEpoch
-  // Read again after the usage: the run may have changed hands meanwhile, and its address is no other run's instructions.
-  const fits = () => epoch === sessionEpoch && !isEnding && !isCoordinatorBusy && !owedCompaction && !halted && dir !== '' &&
-    ownedRoster?.dir === dir && !ownedRoster.closed && owed.count === 0 && specialistWakes.length === 0 &&
-    Object.entries(ownedRoster.members).some(([name, member]) => name !== 'coordinator' && Boolean(member.id))
-  // One compaction per idle stretch: a conversation that stays long after it is not compacted again at every poll.
-  if (!fits() || compactedAt === coordinatorTurnsEnded) return false
-  const held = await $.session.usage().then(usage => usage.context.tokens ?? 0).catch(() => 0)
-  if (!fits() || held < (compactedRun === dir ? HEAVY_CONVERSATION : LONG_CONVERSATION)) return false
+  // Why no compaction is owed now, or '' when one may be. Asked again after the usage is read: the run may have
+  // changed hands meanwhile, and its address is no other run's instructions.
+  const blocked = (): string => {
+    if (epoch !== sessionEpoch || isEnding || dir === '' || ownedRoster?.dir !== dir || ownedRoster.closed) return 'not this conversation\'s open run'
+    if (isCoordinatorBusy) return 'the coordinator\'s turn is running'
+    if (owedCompaction) return 'one is owed already'
+    if (halted) return 'the run is paused'
+    if (owed.count) return 'posts wait unread'
+    if (specialistWakes.length) return 'a wake waits to be relayed'
+    if (!Object.entries(ownedRoster.members).some(([name, member]) => name !== 'coordinator' && Boolean(member.id))) return 'no member has started'
+    // One compaction per idle stretch: a conversation that stays long after it is not compacted again at every poll.
+    return compactedAt === coordinatorTurnsEnded ? 'one was asked for since the coordinator\'s last turn' : ''
+  }
+  // Every decision is in the run's debug log with its reason, once per change of it: asked many times a minute, the
+  // same answer is one line. Seen live: 137k to 192k over 39 steps and no line, so nothing said whether the host
+  // named too little or a condition never held.
+  const decided = (line: CompactionLine): void => {
+    if (`${dir}\n${line.stage}\n${line.why ?? ''}` !== compactionDecision && ownedRoster?.dir === dir) logCompaction($, dir, line)
+  }
+  const early = blocked()
+  if (early) {
+    decided({ stage: Stage.notOwed, why: early })
+    return false
+  }
+  // undefined when the host could not be asked, 0 when it answered with no figure: two reasons, never one.
+  const held = await $.session.usage().then(usage => usage.context.tokens ?? 0, () => undefined)
+  const late = blocked()
+  const least = compactedRun === dir ? HEAVY_CONVERSATION : LONG_CONVERSATION
+  if (late) {
+    decided({ stage: Stage.notOwed, why: late })
+    return false
+  }
+  if (held === undefined || held < least) {
+    const why = held === undefined ? USAGE_UNREAD : held ? UNDER_THRESHOLD : NO_FIGURE
+    decided({ stage: Stage.notOwed, why, held, least })
+    return false
+  }
   compactedRun = dir
   compactedAt = coordinatorTurnsEnded
-  owedCompaction = { epoch: sessionEpoch, tries: 0, isAsked: false, instructions: runCompact(dir, snapshot?.title ?? '', $.plugin.root) }
+  decided({ stage: Stage.owed, held, least })
+  owedCompaction = { epoch: sessionEpoch, tries: 0, isAsked: false, run: dir, instructions: runCompact(dir, snapshot?.title ?? '', $.plugin.root) }
   $.ui.toast(`Swarm: compacting the coordinator's conversation (about ${compact(held)} tokens). The team is deployed and the board holds the briefs, so every later wake reads less.`)
   return true
 }
@@ -2383,7 +2428,9 @@ async function killRun($: EngineInterface, reason: string): Promise<{ text: stri
 
 // The compaction a kill owes, to the session that asked, between its turns only. The host refuses one while a turn
 // runs, so a refused one is asked again twice at most. A new run, bound or started, cancels it.
-let owedCompaction: { epoch: number; tries: number; isAsked: boolean; instructions?: string } | undefined
+// RUN is the run whose compaction it is, set for a run's own and never for a kill's: its outcome is logged there even
+// once the conversation has let go of that run.
+let owedCompaction: { epoch: number; tries: number; isAsked: boolean; run?: string; instructions?: string } | undefined
 const COMPACTION_RETRY_MS = 1000
 /** Owes the compaction to this session; it runs once no coordinator turn is running, or at the end of the one that is. */
 function compactAfterKill($: EngineInterface): void {
@@ -2400,6 +2447,7 @@ function compactOwed($: EngineInterface): void {
       // Only a kill's compaction ends the run's hold on the conversation: one made mid-run keeps coordinating.
       if (done.skip === undefined && owed.epoch === sessionEpoch && owed.instructions === undefined) sawSwarmCommand = false
       // A hook's veto is final.
+      logCompaction($, owed.run, done.skip === undefined ? { stage: Stage.done } : { stage: Stage.skipped, why: done.skip })
       if (done.skip !== undefined) $.ui.toast(`Swarm: the compaction was skipped (${done.skip}). Run /compact to drop the run from the context.`)
     },
     (error: unknown) => {
@@ -2411,6 +2459,7 @@ function compactOwed($: EngineInterface): void {
         // A run's own compaction is tried again at the next idle point after a turn of the coordinator's: said once
         // per run, with the host's reason, and never as the kill's advice to drop a run that still goes on.
         if (owed.instructions === undefined) return $.ui.toast('Swarm: the conversation could not be compacted. Run /compact to drop the run from the context.')
+        logCompaction($, owed.run, { stage: Stage.failed, why: clip(why, 300) })
         if (compactedRun !== '') failedCompaction = compactedRun
         compactedRun = ''
         if (failedCompaction !== toldFailedCompaction) {
@@ -3393,7 +3442,7 @@ function watchBand($: EngineInterface): void {
 }
 
 // The band's button that opens the pane.
-function shortcut($: EngineInterface, e: Parameters<EngineInterface['ui']['resolve']>[0], singleCaption = false, shown?: Swarm, emblemOffset = 0, besidePeer = false) {
+function shortcut($: EngineInterface, e: AnyRenderEvent, singleCaption = false, shown?: Swarm, emblemOffset = 0, besidePeer = false) {
   const { Box, Text, Button } = $.ui.resolve(e)
   const isLive = shown !== undefined && shown.dir !== '' && !shown.isClosed
   const working = isLive ? shown.members.filter(m => m.status === 'working').length : 0
@@ -3467,8 +3516,10 @@ function shortcut($: EngineInterface, e: Parameters<EngineInterface['ui']['resol
   )
 }
 
-type RichRenderEvent = Extract<Parameters<EngineInterface['ui']['resolve']>[0], { surface: 'desktop' | 'vscode' | 'mobile' }>
-type AnyRenderEvent = Parameters<EngineInterface['ui']['resolve']>[0]
+type RichRenderEvent = Extract<AnyRenderEvent, { surface: 'desktop' | 'vscode' | 'mobile' }>
+// The host's own render events, one literal surface each: `$.ui.resolve` also takes a plugin's component now, whose
+// surface is no literal, and with it in the union `e.surface !== 'terminal'` no longer narrows the table to one with Svg.
+type AnyRenderEvent = ResolveInput
 
 function GraphControls(
   $: EngineInterface,
