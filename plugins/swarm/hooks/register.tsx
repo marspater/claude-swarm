@@ -6189,7 +6189,7 @@ export const register: Register = on => {
                 </Box>
                 <Box key={`bee-${member.name}`} flexShrink={0} paddingTop="xs" paddingRight="sm">
                   <HeaderArt
-                    source={memberBee(accent, member.status, motionOffset, member.name, memberPaused)}
+                    source={memberBee(accent, member.status, motionOffset, member.name, memberPaused, member.role === 'coordinator')}
                     alt={`Bee for ${member.name}`}
                     width={beeWidth}
                     height={beeHeight}
