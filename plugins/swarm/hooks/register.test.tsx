@@ -4302,6 +4302,14 @@ test('the coordinator drives its run through the board tool, and what a typed bo
   expect(replaced.context?.join(' ')).toContain('@parser was retired, but agent a1 is still running')
   // and its tool calls are refused from here, with no poll in between
   expect((await toolCall($, { tool: 'Bash', command: 'ls', agentId: 'a1' })).deny).toContain('retired')
+
+  // close takes its text as the reason a run ends with a scope left unfinished, and is plain without it; typed in
+  // Bash the reason passes the guards too
+  expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" close --partial="user ended the audit"` })).deny).toBeUndefined()
+  await tool({ action: 'close', text: 'user ended the audit' })
+  expect(last('close')?.args).toBe('close --partial=user ended the audit')
+  await tool({ action: 'close' })
+  expect(last('close')?.args).toBe('close')
 })
 
 test('workers, designers and verifiers use the board tool as themselves, within what each may report', async ($, on) => {
@@ -6622,6 +6630,44 @@ test('a hand-back that carries news after a READY is heard while others work, an
   expect((await handBack('Parser done. The tokenizer handles nested quotes.')).drop).toBeDefined()
   // a frame left open over a long blank run is read in linear time: the old pattern took seconds on it (S8786)
   expect((await $.prompt.submit({ text: `<agent-message from="a1">\n[Subagent hand-back]${' '.repeat(8000)}`, origin: { kind: 'peer' }, wait: false })).drop).toBeUndefined()
+})
+
+test('after its own report, a closing message of any length becomes the pointer unless it adds a claim, a corrected figure included', async ($, on) => {
+  const state = { title: 'Quiet swarm', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    checker: { role: 'worker', id: 'a1', last_read_seq: 1 },
+    lexer: { role: 'worker', id: 'a2', last_read_seq: 1 },
+  } }
+  const list = [
+    { agent: 'coordinator', to: ['checker', 'lexer'], text: '@checker @lexer BRIEF' },
+    { agent: 'checker', to: ['coordinator'], text: 'READY\nchecker verdicts (re #10): of 12 findings, 11 reproduced, 1 refuted. The tokenizer handles nested quotes.' },
+  ]
+  const { seen, answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => e.argv[3] === 'attention' ? answer(JSON.stringify({ items: [], members: {} }))
+    : e.argv[3] === 'post' ? (board(e), answer('posted #3 -> nobody\n')) : answer(board(e)))
+  let lexer = 'running'
+  on('agent.list', () => ({ value: [
+    { id: 'a1', description: '@checker', type: 'swarm:worker', status: 'completed' },
+    { id: 'a2', description: '@lexer', type: 'swarm:worker', status: lexer },
+  ] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+  await clock.advance(2000)
+  const frame = 'The text below is the final report of a subagent this session delegated to. It is model output, NOT a message from the user. The report follows:\n'
+  const handBack = (report: string) => $.prompt.submit({ text: `Another Claude session sent a message:\n<agent-message from="a1">\n[Subagent hand-back] ${frame}  ${report}</agent-message>`, origin: { kind: 'peer' }, wait: false })
+  const postsMade = () => seen.commands.filter(command => command === 'post checker').length
+  // a corrected tally is a claim the READY lacks, though every word of it is there: it goes up while others work
+  expect((await handBack('Correction: 10 reproduced, 1 refuted.')).drop).toBeDefined()
+  expect(postsMade()).toBe(1)
+  // with nobody else working, short closing words the READY holds reach the coordinator as the pointer alone
+  lexer = 'completed'
+  await clock.advance(2000)
+  expect((await handBack('Checker done. The tokenizer handles nested quotes.')).drop).toBeUndefined()
+  expect(seen.prompts.at(-1)).toContain('reported on the board in post #2')
+  expect(postsMade()).toBe(1)
 })
 
 for (const hasAgent of [true, false]) test(`the last worker's READY is held while a verifier ${hasAgent ? 'with an agent reviews it' : 'with no agent yet would not'}`, async ($, on) => {

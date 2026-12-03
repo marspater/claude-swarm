@@ -438,7 +438,7 @@ function contextCeiling(agentId: string, tool: string): string | undefined {
     contextTold.set(agentId, 'stop')
     notesOwed.push(`@${found[0]} reached the context ceiling (${compact(held)} tokens, re-read at every step) and was told to report. Its report is partial: start a fresh member for what it lists as not covered, on a narrower scope.`)
   }
-  return `Your context holds about ${compact(held)} tokens, past the ceiling of ${compact(CONTEXT_STOP)}: every further step reads all of it again, so this tool call was not run. Report now with the board tool: your findings, what you covered and what you did not cover. Then end your turn. The coordinator starts a fresh member for the rest.`
+  return `Your context holds about ${compact(held)} tokens, past the ceiling of ${compact(CONTEXT_STOP)}: every further step reads all of it again, so this tool call was not run. Report now with the board tool: your findings, what you covered and what you did not cover, ending the report with a line "Not covered: <what you did not reach>", or "Not covered: none" if you finished your scope. Then end your turn. The coordinator starts a fresh member for the rest.`
 }
 /** What a member is told once with a tool result: its context is getting dear, or the run is near its budget. */
 function spendNotes(agentId: string): string[] {
@@ -2026,6 +2026,19 @@ const HANDBACK_FRAME = /^The text below is the final report of a subagent[\s\S]*
 // The host frames every hand-back with a note of its own: what the member said is measured and compared without it.
 const unframed = (body: string) => body.replace(HANDBACK_FRAME, '').trim()
 const HANDBACK_POST = '@coordinator HAND-BACK'
+const REPORT_LABELS: readonly string[] = ['READY', 'FINDING', 'VERIFIED', 'NOT PASSED']
+// A figure with the word it counts, when one follows: "10 reproduced, 1 refuted, 2.5 s" → "10 reproduced", "1 refuted",
+// "2.5 s"; "no figures here" has none. A bare figure would let "10 reproduced" pass after a READY that cites "#10".
+// https://regex101.com/?flavor=javascript&regex=%5Cd%2B%28%3F%3A%5B.%2C%5D%5Cd%2B%29%2A%28%3F%3A%5B%20%5Ct%5D%2B%5Ba-z%5D%2B%29%3F&flags=gi&testString=10%20reproduced%2C%201%20refuted%2C%202.5%20s%0Ano%20figures%20here
+const FIGURE = /\d+(?:[.,]\d+)*(?:[ \t]+[a-z]+)?/gi
+// Spaces or tabs between a figure and its word become one space: "10\t reproduced" → "10 reproduced"; "10" is unchanged.
+// https://regex101.com/?flavor=javascript&regex=%5B%20%5Ct%5D%2B&flags=g&testString=10%09%20reproduced%0A10
+const figuresOf = (text: string): string[] => Array.from(text.matchAll(FIGURE), found => found[0].toLowerCase().replace(/[ \t]+/, ' '))
+/** Whether REPORT names a figure none of its member's own POSTS does, their numbers aside: repeatsPosts reads words. */
+const newFigures = (posts: readonly { readonly seq: number; readonly text: string }[], report: string): boolean => {
+  const said = new Set(posts.flatMap(post => [String(post.seq), ...figuresOf(post.text)]))
+  return figuresOf(report).some(figure => !said.has(figure))
+}
 /**
  * `quiet` when the hand-back need start no turn of the coordinator's: other members still work, the report asks
  * nothing, and what it says is on the board now, where the next wake reads it. Seen live: in 150 seconds ten
@@ -2068,12 +2081,18 @@ async function mirrorHandback($: EngineInterface, e: { text: string; origin: { k
     }
     // A last line that only points at that post is no report of its own, however short: nothing of it goes up.
     if (pointsAt([newest], report)) return { quiet, text: e.text.replace(body, () => `@${name} reported on the board in post #${newest.seq}.`) }
-    // A turn that ended on its own report has said it, even once the member read that post back: closing words that
-    // repeat the report are not posted again. Seen live: a READY read back after an UNREAD note went up a second time
-    // as a hand-back. Words the report does not hold are news (work done after it), and are posted as before.
-    // A replacer function: the report's own `$&` or `$'` must reach the notice as typed.
-    if (report.length >= HANDBACK_MIN && ['READY', 'FINDING', 'VERIFIED', 'NOT PASSED'].includes(kindOf(newest.text)?.label ?? '') && repeatsPosts([newest.text], report)) {
-      return { quiet, text: e.text.replace(body, () => `@${name} reported on the board in post #${newest.seq}. Its closing words began: ${clip(compactBody, 300)}`) }
+    // A turn that ended on its own report has said it, even once the member read that post back: closing words of any
+    // length that repeat the report are not posted again. Seen live: a READY read back after an UNREAD note went up a
+    // second time as a hand-back. Words or figures the report does not hold are news (a corrected tally, work done
+    // after it), and are posted as before: repeatsPosts reads words of four letters, so "10 reproduced" after "11" is
+    // only seen by its figure. A replacer function: the report's own `$&` or `$'` must reach the notice as typed.
+    // One turn's end per post, as repeatsBoard counts them: a member that ran again and posted nothing new did not
+    // end that turn on its report.
+    const answered = boardDrops.get(`${roster.dir}\n${name}`)
+    if (REPORT_LABELS.includes(kindOf(newest.text)?.label ?? '') && repeatsPosts([newest.text], report) && !newFigures([newest], report) &&
+      !(answered?.seq === newest.seq && answered.kinds.has(e.origin.kind))) {
+      // Dropped only as repeatsBoard drops: a report that waits on the coordinator, unread, is worth its turn.
+      return { quiet: quiet && (!owed.count || isOwedRoutine), text: e.text.replace(body, () => `@${name} reported on the board in post #${newest.seq}. Its closing words began: ${clip(compactBody, 300)}`) }
     }
     // Said to the coordinator as it is, unless that would start a turn others' work does not need: then it is posted.
     if (newest.seq > member.last_read_seq && !quiet) return undefined
@@ -2138,7 +2157,8 @@ async function repeatsBoard($: EngineInterface, e: { text: string; origin: { kin
   // Only what the member's posts since its wake already say: a hand-back with news is heard, whatever came before it.
   // Seen live: a READY, then a hand-back with a new build failure, dropped because the READY was there.
   const handedBack = HANDBACK.exec(e.text)
-  if (kind === 'peer' && (!handedBack || !(pointsAt(since, unframed(handedBack[2]!.trim())) || repeatsPosts(since.map(post => post.text), unframed(handedBack[2]!.trim()))))) return false
+  const closing = handedBack ? unframed(handedBack[2]!.trim()) : ''
+  if (kind === 'peer' && (!handedBack || !(pointsAt(since, closing) || (repeatsPosts(since.map(post => post.text), closing) && !newFigures(since, closing))))) return false
   const key = `${roster.dir}\n${name}`
   const used = boardDrops.get(key)
   // Only a post newer than its last wake, and one turn's end per post: a member that read its wake and posted
@@ -3181,7 +3201,7 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
 const COORDINATOR_TAKES: Record<string, [needs: string[], may: string[]]> = {
   init: [['name', 'title'], []], member: [['name'], ['options']], limit: [[], ['options']], dispatch: [[], []], plan: [[], []], attention: [[], []],
   post: [['text'], []], read: [[], []], show: [[], ['member', 'seq']], confirm: [['name', 'seq'], []], retry: [['name'], []],
-  replace: [['name', 'newName'], ['options']], pause: [[], ['text']], resume: [[], ['name']], status: [[], []], close: [[], []],
+  replace: [['name', 'newName'], ['options']], pause: [[], ['text']], resume: [[], ['name']], status: [[], []], close: [[], ['text']],
   export: [[], ['out']],
 }
 // The coordinator drives the run this conversation owns, or makes one with init.
@@ -3240,6 +3260,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
     : action === 'confirm' ? [action, name, String(e.seq)]
     : action === 'replace' ? [action, name, newName, ...options]
     : action === 'pause' ? [action, ...(text ? [text] : [])]
+    : action === 'close' ? [action, ...(text ? [`--partial=${text}`] : [])]
     : action === 'resume' ? [action, ...(name ? [name] : [])]
     : action === 'export' ? [action, ...(e.out ? [`--out=${e.out.trim()}`] : [])]
     : [action]
@@ -3828,7 +3849,7 @@ export const register: Register = on => {
             action: { enum: ['read', 'show', 'post', 'ready', 'revise', 'status', 'init', 'member', 'limit', 'dispatch', 'plan', 'attention', 'confirm', 'retry', 'replace', 'pause', 'resume', 'close', 'export'] },
             member: { type: 'string', description: 'show: member filter.' },
             seq: { type: 'integer', minimum: 1, description: 'Post # (show, confirm).' },
-            text: { type: 'string', maxLength: TEXT_LIMIT, description: 'Message/reason (post, ready, revise, pause).' },
+            text: { type: 'string', maxLength: TEXT_LIMIT, description: 'Message/reason (post, ready, revise, pause); close: the reason the run ends with a scope left unfinished.' },
             commit: { type: 'string', description: 'ready: full 40/64-char commit SHA (not HEAD).' },
             title: { type: 'string', description: 'init: run title.' },
             name: { type: 'string', description: 'init: folder name; member/retry/replace/confirm/resume: member.' },

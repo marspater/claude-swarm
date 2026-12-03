@@ -2489,6 +2489,84 @@ class BoardRegressions(unittest.TestCase):
         run(d, "post", "coordinator", "@scout thanks, one more")
         assert "@scout" not in run(d, "wake") and "heavy" in run(d, "attention")
 
+    def _past_ceiling(self, d, name, report):
+        """NAME, an investigator whose step read past the context ceiling, then reported REPORT; its report's number."""
+        run(d, "member", name, "profile=investigator", "writes=0", "owns=" + name, "id=%s-address" % name)
+        self.turns = getattr(self, "turns", 0) + 1
+        key = hashlib.sha256(("swarm-agent:%s-address" % name).encode()).hexdigest()
+        run(d, "account", "%064x" % self.turns, key, "30", "start:2,1000,291000,50,292002")
+        run(d, "ready", name, stdin=report)
+        with open(os.path.join(d, "board.jsonl"), encoding="utf-8") as f:
+            return len(f.readlines())
+
+    def test_close_refuses_while_a_scope_stopped_at_the_context_ceiling_is_unresolved(self):
+        def close(d, *args):
+            run(d, "read", "coordinator")
+            return engine.board(d, "close", *args)
+        d = self.init_run()
+        run(d, "member", "engines", "profile=investigator", "writes=0", "owns=engines")
+        run(d, "member", "engines", "killed=1", "why=user chose a team of five")
+        state = self._past_ceiling(d, "state", "FINDING state-1 stale controller\nNOT covered: the settings sheet")
+        platform = self._past_ceiling(d, "platform", "FINDING platform-1 the ~ path\nNot covered: GlassSurfaceView.swift")
+        run(d, "member", "checker", "writes=0", "owns=reproduce")
+        run(d, "ready", "checker", stdin="10 reproduced, 1 refuted")
+        run(d, "confirm", "state", str(state))  # filed under @state, but the gap is in @state's own words
+        assert saved(d)["members"]["state"]["ceiling"] == "1" and "ceiling" not in saved(d)["members"]["checker"]
+        # 1. Two scopes left at the ceiling: both named, each with its own report and the way on.
+        code, _, err = close(d)
+        assert code == 1 and "@state stopped (report #%d)" % state in err and "@platform stopped (report #%d)" % platform in err, err
+        assert "replace state <new>" in err and "close --partial=REASON" in err and not saved(d).get("closed"), err
+        # 2. Retiring the member with no successor leaves its scope as unread as before.
+        run(d, "member", "state", "killed=1")
+        code, _, err = close(d)
+        assert code == 1 and "@state stopped (report #%d)" % state in err, err
+        # 3. A successor's REVISE leaves the scope open; its report covers it.
+        run(d, "replace", "platform", "platform-2")
+        assert "ceiling" not in saved(d)["members"]["platform-2"]
+        run(d, "revise", "platform-2", "starting over on the uncovered files")
+        assert "@platform stopped" in close(d)[2]
+        run(d, "ready", "platform-2", stdin="FINDING none in GlassSurfaceView.swift")
+        code, _, err = close(d)
+        assert code == 1 and "@platform" not in err and "@state" in err, err
+        # 6. Closing anyway takes a reason, and records it with the scopes left open.
+        assert close(d, "--partial=")[0] == 1
+        code, _, err = close(d, "--partial=user ended the audit")
+        assert code == 0 and saved(d)["closed"], err
+        assert saved(d)["partial"] == {"reason": "user ended the audit", "gaps": [["state", state]]}
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            summary = f.read()
+        assert "Status: closed, partial: user ended the audit." in summary, summary
+        # The gap and the spend: a retirement before starting is in the Team table, not the closeout.
+        lines = summary.split("## Run closeout\n\n", 1)[1].split("\n\n", 1)[0].split("\n")
+        assert len(lines) == 2 and "@state (report #%d) stopped at the context ceiling" % state in lines[0], lines
+        assert lines[1].startswith("- Where the budget went: @") and "(retired: user chose a team of five)" in summary, summary
+        # 4. A member that finished its scope despite the ceiling leaves no gap.
+        d = self.init_run()
+        self._past_ceiling(d, "scout", "FINDING the retry never resets\nNot covered: none.")
+        assert close(d)[0] == 0
+        # 5. A replaced verifier is no gap, and --partial with nothing unfinished is refused.
+        d = self.init_run()
+        run(d, "member", "v", "role=verifier", "id=v-address")
+        run(d, "replace", "v", "v2")
+        run(d, "post", "v2", "@coordinator no change since the last review")
+        code, _, err = close(d, "--partial=no reason")
+        assert code == 1 and "none is" in err, err
+        assert close(d)[0] == 0
+
+    def test_why_a_member_was_retired_before_starting_is_in_the_summary(self):
+        d = self.init_run()
+        run(d, "member", "engines", "profile=investigator", "writes=0", "owns=engines")
+        run(d, "member", "engines", "killed=1", "why=user chose a team of five")
+        run(d, "member", "late", "owns=x")
+        run(d, "member", "late", "killed=1")
+        run(d, "member", "late", "why=out of scope")  # a retired record takes its reason afterwards too
+        run(d, "member", "late", "owns=y", ok=False)  # and nothing else
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            summary = f.read()
+        assert "| not started (retired: user chose a team of five) |" in summary, summary
+        assert "| not started (retired: out of scope) |" in summary, summary
+        assert "- Retired before starting: @engines, @late." in summary, summary
+
     def test_effort_follows_the_size_of_the_piece_and_a_start_records_what_ran(self):
         d = self.init_run()
 
@@ -3795,6 +3873,42 @@ class FindingLedger(unittest.TestCase):
         assert "paused: @w disputes F1 and @v keeps it open" in out, out
         item = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
         assert [i["member"] for i in item] == ["w"] and "tell @w to fix it" in item[0]["text"], item
+
+    def _closeout(self, d):
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            summary = f.read()
+        return summary.split("## Run closeout\n\n", 1)[1].split("\n\n", 1)[0].split("\n") if "## Run closeout" in summary else []
+
+    def test_the_closeout_keeps_a_fix_the_verifier_kept_open_past_acceptance(self):
+        d = self._run()
+        run(d, "post", "v", "@w NOT PASSED. The handler swallows the error.")
+        run(d, "ready", "w", stdin="F1: fixed — handler.py:30 re-raises")
+        run(d, "post", "v", "@w NOT PASSED [F1]. Still swallowed on the retry path.")
+        assert self._post(d, 4)["survived"] == [["F1", "w"]]
+        run(d, "ready", "w", stdin="F1: fixed — the retry path re-raises too")
+        run(d, "post", "v", "@w F1: resolved")
+        state = saved(d)
+        state["accepted_seq"] = 6  # what verify.py records on acceptance: the ledger forgets everything before it
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        assert self._closeout(d)[0] == "- What survived a fix: F1 (@w): reported fixed, kept open by @v in #4.", self._closeout(d)
+        # A verdict on a disputed id, or one that rules on nothing the worker fixed, records nothing.
+        d = self._run()
+        run(d, "post", "v", "@w NOT PASSED. The handler swallows the error.")
+        run(d, "ready", "w", stdin="F1: disputed — handler.py:30 re-raises")
+        run(d, "post", "v", "@w NOT PASSED [F1]. Still swallowed.")
+        assert "survived" not in self._post(d, 4)
+
+    def test_the_closeout_names_the_pause_the_board_set_after_resume_and_close(self):
+        d = self._run()
+        run(d, "post", "v", "@w NOT PASSED. The handler swallows the error.")
+        run(d, "ready", "w", stdin="F1: disputed — handler.py:30 logs and re-raises it")
+        run(d, "post", "v", "@w NOT PASSED [F1]. It is swallowed on the retry path, handler.py:52.")
+        run(d, "resume")
+        run(d, "read", "coordinator")
+        run(d, "close")
+        assert "paused" not in saved(d)
+        assert "- The board paused the run at #4: @w disputes F1 and @v keeps it open." in self._closeout(d), self._closeout(d)
 
     def test_a_dispute_stays_listed_through_a_review_the_worker_has_not_answered(self):
         d = self._run()
