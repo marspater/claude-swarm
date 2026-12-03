@@ -4677,7 +4677,8 @@ class EngineRegressions(unittest.TestCase):
         assert json.loads(run(d, "attention", "--json"))["members"]["w"]["ready"]
         # A consultant is no worker a verdict rejects, and a worker the note only mentions keeps its READY.
         code, _, err = engine.board(d, "verdict", "v", stdin=json.dumps({"outcome": "fail", "rejects": ["adv"], "note": "See @w"}))
-        assert code and "@adv is no worker" in err, err
+        assert code, err
+        assert "@adv is no worker" in err, err
         verdict(d, "v", "blocked", note="@adv revisit design. See @w for context")
         assert json.loads(run(d, "attention", "--json"))["members"]["w"]["ready"]
         # The worker it names in rejects loses its READY.
