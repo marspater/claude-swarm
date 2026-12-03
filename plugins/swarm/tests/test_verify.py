@@ -23,8 +23,20 @@ import engine  # noqa: E402
 
 # A fixture's Git commands reach the temporary repository, whatever repository a hook that runs the tests is in.
 NO_GIT_ENV = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-# A report after a NOT PASSED answers each finding the board numbered.
-ANSWERS = "\n".join("F%d: fixed — the change holds it" % n for n in range(1, 6))
+# A READY after a fail answers each finding the board numbered: answers to ids it does not owe are not read.
+ANSWERS = "--answers=" + json.dumps({"F%d" % n: {"status": "fixed", "evidence": "the change holds it"} for n in range(1, 6)})
+
+
+def verdict(outcome, candidate=None, rejects=(), *defects, **fields):
+    """The verdict action's input: OUTCOME on CANDIDATE, rejecting REJECTS, each defect in DEFECTS a new finding."""
+    return json.dumps({"outcome": outcome, **({"candidate": candidate} if candidate else {}),
+                       **({"rejects": list(rejects)} if rejects else {}),
+                       **({"findings": [{"evidence": one} for one in defects]} if defects else {}), **fields})
+
+
+def passing(line):
+    """The verdict that passes the candidate `verify.py test` printed LINE for: VERIFIED <candidate> <commit|digest>."""
+    return verdict("pass", line.split()[1])
 
 
 def run(*args, cwd=None, text=None, ok=True, env=None):
@@ -96,7 +108,7 @@ def scenario():
         assert onto.returncode == 0, onto.stderr
         assert "@right did not branch from the candidate's base" in onto.stderr and "@left" not in onto.stderr
         elsewhere = json.loads(onto.stdout)
-        post("post", "verifier", "@coordinator " + gate("test", elsewhere["candidate"], "verifier").splitlines()[-1])
+        post("verdict", "verifier", text=passing(gate("test", elsewhere["candidate"], "verifier").splitlines()[-1]))
         refused = subprocess.run([sys.executable, SCRIPTS / "verify.py", board, project, "accept", elsewhere["candidate"]],
                                  capture_output=True, text=True)
         assert refused.returncode != 0 and "was built on left-work, not on the checkout" in refused.stderr, refused.stderr
@@ -109,11 +121,13 @@ def scenario():
         good = json.loads(gate("prepare", "isolated", "--check", check))
         # The integration merges are the repository's own commits: its identity, never one of Swarm's.
         assert git("log", "-1", "--format=%an <%ae>", good["commit"]) == "Swarm Test <swarm@example.invalid>"
-        # the board takes the line the checks printed, here naming the candidate's commit, and no other
+        # the checks print the line naming the candidate's commit; the pass names the candidate, and the board its commit
         line = gate("test", good["candidate"], "verifier").splitlines()[-1]
         assert line == "VERIFIED %s %s" % (good["candidate"], good["commit"]) and len(good["commit"]) == 40
-        post("post", "verifier", "@coordinator VERIFIED %s %s" % (good["candidate"], good["digest"]), ok=False)
-        post("post", "verifier", "@coordinator " + line)
+        post("verdict", "verifier", text=passing(line))
+        passed = json.loads(post("show", "--post=%d" % (len(Path(board, "board.jsonl").read_text().splitlines())), "--json"))
+        assert (passed["outcome"], passed["candidate"], passed["digest"]) == ("pass", good["candidate"], good["commit"]), passed
+        assert passed["text"].startswith("@coordinator VERIFIED %s %s" % (good["candidate"], good["commit"])), passed
         git("switch", "-c", "same-head")
         gate("accept", good["candidate"], ok=False)
         assert git("rev-parse", "HEAD") == base
@@ -148,12 +162,12 @@ def scenario():
         gate("test", good["candidate"], "verifier", ok=False)
         gate("accept", good["candidate"])
         # an accepted pass is still rechecked when its line is posted
-        post("post", "verifier", "@coordinator " + line)
+        post("verdict", "verifier", text=passing(line))
         (project / "left").write_text("9")
-        assert "void" in subprocess.run([sys.executable, SCRIPTS / "board.py", board, "post", "verifier", "@coordinator " + line],
-                                        capture_output=True, text=True).stderr
+        assert "void" in subprocess.run([sys.executable, SCRIPTS / "board.py", board, "verdict", "verifier"],
+                                        input=passing(line), capture_output=True, text=True).stderr
         git("checkout", "--", "left")
-        post("post", "verifier", "@coordinator " + line)
+        post("verdict", "verifier", text=passing(line))
 
         # a .swarm folder that is not the project's own is source: it is fingerprinted and blocks acceptance
         fixture = project / "fixtures" / ".swarm" / "sample"
@@ -176,7 +190,7 @@ def scenario():
         nested = json.loads(run(*nested_gate, "prepare", "isolated", "--check", 'test "$(cat flag)" = yes'))
         assert Path(nested["path"]).name == "package"
         line = run(*nested_gate, "test", nested["candidate"], "verifier").splitlines()[-1]
-        run(sys.executable, SCRIPTS / "board.py", nested_run, "post", "verifier", "@coordinator " + line)
+        run(sys.executable, SCRIPTS / "board.py", nested_run, "verdict", "verifier", text=passing(line))
         run(*nested_gate, "accept", nested["candidate"])
         assert (package / "flag").read_text() == "yes"
 
@@ -191,10 +205,10 @@ def scenario():
         # a shared candidate has no commit: its line names the source digest
         line = gate("test", shared["candidate"], "verifier").splitlines()[-1]
         (project / "new-input").write_text("changed after the pass")  # the pass no longer describes the sources
-        assert "void" in subprocess.run([sys.executable, SCRIPTS / "board.py", board, "post", "verifier", "@coordinator " + line],
-                                        capture_output=True, text=True).stderr
+        assert "void" in subprocess.run([sys.executable, SCRIPTS / "board.py", board, "verdict", "verifier"],
+                                        input=passing(line), capture_output=True, text=True).stderr
         (project / "new-input").write_text("after")
-        post("post", "verifier", "@coordinator " + line)
+        post("verdict", "verifier", text=passing(line))
         post("revise", "left", "another pass")
         assert "[stale]" in post("attention")  # a change reported after VERIFIED is flagged with the VERIFIED post
         gate("accept", shared["candidate"], ok=False)
@@ -209,7 +223,7 @@ def scenario():
         post("confirm", "investigator", finding)
         reviewed = json.loads(gate("prepare", "shared", "--check", check))
         line = gate("test", reviewed["candidate"], "verifier").splitlines()[-1]
-        post("post", "verifier", "@coordinator " + line)
+        post("verdict", "verifier", text=passing(line))
         # a consultant asked mid-verification neither blocks nor voids the candidate
         post("member", "advisor", "profile=architect", "writes=0", "consult=1")
         gate("accept", reviewed["candidate"])
@@ -258,7 +272,7 @@ def scenario():
             run(sys.executable, SCRIPTS / "board.py", board, "ready", "w", *([change] if mode == "isolated" else []), text="done")
             candidate = json.loads(run(*gate, "prepare", mode, "--check", "test -s value"))
             line = run(*gate, "test", candidate["candidate"], "verifier").splitlines()[-1]
-            run(sys.executable, SCRIPTS / "board.py", board, "post", "verifier", "@coordinator " + line)
+            run(sys.executable, SCRIPTS / "board.py", board, "verdict", "verifier", text=passing(line))
             run(*gate, "accept", candidate["candidate"])
             git("switch", "main")
             git("merge", "--ff-only", "work")
@@ -275,7 +289,7 @@ def scenario():
         env = dict(os.environ, PATH="")
         candidate = json.loads(run(*gate, "prepare", "shared", "--check", "test -s input", env=env))
         line = run(*gate, "test", candidate["candidate"], "verifier", env=env).splitlines()[-1]
-        run(*post, "post", "verifier", "@coordinator " + line, env=env)
+        run(*post, "verdict", "verifier", text=passing(line), env=env)
         run(*gate, "accept", candidate["candidate"], env=env)
         # A run with nothing a command could test says so. An empty list it did not ask for is still refused.
         run(*gate, "prepare", "shared", ok=False)
@@ -286,7 +300,7 @@ def scenario():
         run(*post, "ready", "worker", text="design checked")
         bare = json.loads(run(*gate, "prepare", "shared", "--no-checks", env=env))
         assert run(*gate, "test", bare["candidate"], "verifier", env=env) == "VERIFIED %s %s" % (bare["candidate"], bare["digest"])
-        run(*post, "post", "verifier", "@coordinator VERIFIED %s %s" % (bare["candidate"], bare["digest"]), env=env)
+        run(*post, "verdict", "verifier", text=passing("VERIFIED %s %s" % (bare["candidate"], bare["digest"])), env=env)
         record = Path(board) / "verification.json"
         passed = record.read_text()
         record.write_text(json.dumps(dict(json.loads(passed), no_checks=False)))
@@ -371,7 +385,7 @@ def scenario():
         assert not Path(superseded["path"]).exists() and Path(candidate["path"]).exists()
         assert superseded["candidate"] not in git("worktree", "list")
         line = run(*gate, "test", candidate["candidate"], "verifier").splitlines()[-1]
-        run(*board, "post", "verifier", "@coordinator " + line)
+        run(*board, "verdict", "verifier", text=passing(line))
         (project / "vendor" / "lib" / "stray").write_text("local edit")  # a dirty submodule is still a difference
         dirty = verify.source_digest(project)
         run(*gate, "accept", candidate["candidate"], ok=False)
@@ -485,7 +499,7 @@ class VerifyRegressions(unittest.TestCase):
             line = run(*gate, "test", cand["candidate"], "@V").splitlines()[-1]
             # Without VERIFIED post on board.jsonl, accept must fail
             run(*gate, "accept", cand["candidate"], ok=False)
-            run(*post, "post", "v", "@coordinator " + line)
+            run(*post, "verdict", "v", text=passing(line))
             run(*gate, "accept", cand["candidate"])
 
     def test_a_worker_registered_after_prepare_holds_up_neither_accept_nor_commit(self):
@@ -500,7 +514,7 @@ class VerifyRegressions(unittest.TestCase):
             run(*post, "ready", "w", text="done")
             (proj / "file.txt").write_text("v2")
             cand = json.loads(run(*gate, "prepare", "shared", "--check", "true"))["candidate"]
-            run(*post, "post", "v", "@coordinator " + run(*gate, "test", cand, "v").splitlines()[-1])
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", cand, "v").splitlines()[-1]))
             # Seen live: a worker for follow-up work, registered after the pass, refused both with "waiting for READY".
             run(*post, "member", "late")
             run(*gate, "accept", cand)
@@ -607,7 +621,7 @@ class VerifyRegressions(unittest.TestCase):
             assert sorted(json.loads(saved.read_text())["inputs"]) == ["cause", "w"], saved.read_text()
             # Seen live: the sweep investigator was replaced right after the candidate was prepared, and voided it.
             run(*post, "replace", "sweep", "sweep-2", "profile=investigator", "writes=0")
-            run(*post, "post", "v", "@coordinator " + run(*gate, "test", cand, "v").splitlines()[-1])
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", cand, "v").splitlines()[-1]))
             # a candidate prepared before this rule recorded every worker, and still answers for each of them
             new_shape = json.loads(saved.read_text())
             old_shape = json.loads(saved.read_text())
@@ -666,7 +680,7 @@ class VerifyRegressions(unittest.TestCase):
             run(*post, "ready", "w", text="done")
             cand = json.loads((board / "verification.json").read_text())["candidate"]
             assert sorted(json.loads((board / "verification.json").read_text())["inputs"]) == ["w"]
-            run(*post, "post", "v", "@coordinator " + run(*gate, "test", cand, "v").splitlines()[-1])
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", cand, "v").splitlines()[-1]))
             run(*gate, "accept", cand)
             # the scout it left out is no worker registered since: dispatch prepares nothing new
             said = run(*post, "dispatch")
@@ -760,7 +774,7 @@ class VerifyRegressions(unittest.TestCase):
                 env = dict(os.environ, SWARM_VERIFY_TIMEOUT=bad_timeout)
                 res = subprocess.run([*gate, "test", cand["candidate"], "v"], capture_output=True, text=True, env=env)
                 assert res.returncode != 0 and "SWARM_VERIFY_TIMEOUT must be a positive number" in res.stderr
-            run(*post, "post", "v", "@coordinator " + passed)
+            run(*post, "verdict", "v", text=passing(passed))
             run(*gate, "accept", cand["candidate"])
             members_path = Path(board) / "members.json"
             state = json.loads(members_path.read_text())
@@ -779,7 +793,7 @@ class VerifyRegressions(unittest.TestCase):
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
             run(*post, "member", "v", "role=verifier")
-            run(*post, "ready", "w", text="done" + "\n" + ANSWERS)
+            run(*post, "ready", "w", ANSWERS, text="done")
             cand = json.loads(run(*gate, "prepare", "shared", "--check", "false", "--check", "echo second-ran", "--check", "test -e missing"))
             res = subprocess.run([*gate, "test", cand["candidate"], "v"], capture_output=True, text=True)
             # a failing first check does not hide what the others would have said
@@ -787,20 +801,20 @@ class VerifyRegressions(unittest.TestCase):
             assert "verification failed: false; test -e missing" in res.stderr, res.stderr
             # a source review and the test results that follow it are one failed cycle for the worker
             members_path = Path(board) / "members.json"
-            run(*post, "post", "v", "@w NOT PASSED: source review")
-            run(*post, "post", "v", "@w NOT PASSED: and the test results (adds to the above)")
-            run(*post, "post", "v", "@w NOT PASSED: one more note on the same candidate")
+            run(*post, "verdict", "v", text=verdict("fail", None, ["w"], "source review"))
+            run(*post, "verdict", "v", text=verdict("fail", None, ["w"], "and the test results (adds to the above)"))
+            run(*post, "verdict", "v", text=verdict("fail", None, ["w"], "one more note on the same candidate"))
             assert "paused" not in json.loads(members_path.read_text())
             # new work reviewed before the next candidate exists is a new cycle too, though the old candidate is on the table
             run(*post, "revise", "w", "fixing")
-            run(*post, "ready", "w", text="done again\n" + ANSWERS)
-            run(*post, "post", "v", "@w NOT PASSED: the fix is wrong, seen in review")
+            run(*post, "ready", "w", ANSWERS, text="done again")
+            run(*post, "verdict", "v", text=verdict("fail", None, ["w"], "the fix is wrong, seen in review"))
             assert "paused" not in json.loads(members_path.read_text())
             # a new candidate that fails is a new cycle
             run(*post, "revise", "w", "fixing")
-            run(*post, "ready", "w", text="done a third time" + "\n" + ANSWERS)
+            run(*post, "ready", "w", ANSWERS, text="done a third time")
             run(*gate, "prepare", "shared", "--check", "false")
-            run(*post, "post", "v", "@w NOT PASSED: still failing")
+            run(*post, "verdict", "v", text=verdict("fail", None, ["w"], "still failing"))
             assert json.loads(members_path.read_text())["paused"] == "@w failed verification 3 times in a row"
 
     def test_negative_verdict_voids_the_pass_until_a_fresh_test(self):
@@ -813,11 +827,12 @@ class VerifyRegressions(unittest.TestCase):
             run(*post, "member", "w")
             run(*post, "member", "v", "role=verifier")
             run(*post, "member", "v2", "role=verifier")
-            run(*post, "ready", "w", text="done" + "\n" + ANSWERS)
+            run(*post, "ready", "w", ANSWERS, text="done")
             cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))
             line = run(*gate, "test", cand["candidate"], "v").splitlines()[-1]
             # A rejection delivered during the check invalidates that attempt too.
-            reject = shlex.join([str(arg) for arg in [*post, "post", "v2", "@w NOT PASSED reviewed during test"]])
+            reject = "printf %%s %s | %s" % (shlex.quote(verdict("fail", None, ["w"], "reviewed during test")),
+                                             shlex.join([str(arg) for arg in [*post, "verdict", "v2"]]))
             interrupted = json.loads(run(*gate, "prepare", "shared", "--check", reject))
             run(*gate, "test", interrupted["candidate"], "v", ok=False)
             assert "verified_by" not in json.loads((Path(board) / "verification.json").read_text())
@@ -826,26 +841,26 @@ class VerifyRegressions(unittest.TestCase):
             assert refused.returncode != 0 and "waiting for READY from @w: its last one no longer counts" in refused.stderr
             run(*post, "post", "w", "@v fixed it, have a look")  # a plain reply is no report
             run(*gate, "prepare", "shared", "--check", "test -s app.txt", ok=False)
-            run(*post, "ready", "w", text="fixed\n" + ANSWERS)
+            run(*post, "ready", "w", ANSWERS, text="fixed")
             cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))
             line = run(*gate, "test", cand["candidate"], "v").splitlines()[-1]
-            # A rejection that quotes the pass line is no pass.
-            run(*post, "post", "v", "@coordinator NOT " + line)
+            # A blocked verdict on the candidate is no pass.
+            run(*post, "verdict", "v", text=verdict("blocked", cand["candidate"]))
             run(*gate, "accept", cand["candidate"], ok=False)
             line = run(*gate, "test", cand["candidate"], "v").splitlines()[-1]
-            run(*post, "post", "v", "@coordinator " + line)
+            run(*post, "verdict", "v", text=passing(line))
             # Any active verifier's later rejection voids the pass, and posting the old line again does not restore it.
-            run(*post, "post", "v2", "@w @coordinator NOT PASSED regression identified; reject this candidate")
+            run(*post, "verdict", "v2", text=verdict("fail", None, ["w"], "regression identified; reject this candidate"))
             run(*gate, "accept", cand["candidate"], ok=False)
-            run(*post, "post", "v", "@coordinator " + line, ok=False)
+            run(*post, "verdict", "v", text=passing(line), ok=False)
             run(*gate, "accept", cand["candidate"], ok=False)
             # The candidate rests on the refused report, so it cannot be tested again either: the worker reports, and a
             # new candidate is prepared.
             run(*gate, "test", cand["candidate"], "v", ok=False)
-            run(*post, "ready", "w", text="regression fixed" + "\n" + ANSWERS)
+            run(*post, "ready", "w", ANSWERS, text="regression fixed")
             cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))
             line = run(*gate, "test", cand["candidate"], "v").splitlines()[-1]
-            run(*post, "post", "v", "@coordinator " + line)
+            run(*post, "verdict", "v", text=passing(line))
             run(*gate, "accept", cand["candidate"])
 
     def test_timed_out_check_leaves_no_descendant_running(self):
@@ -901,7 +916,7 @@ class VerifyRegressions(unittest.TestCase):
             run(*post, "member", "v", "role=verifier")
             run(*post, "ready", "w", commit, text="done")
             cand = json.loads(run(*gate, "prepare", "isolated", "--check", "true"))
-            run(*post, "post", "v", "@coordinator " + run(*gate, "test", cand["candidate"], "v").splitlines()[-1])
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", cand["candidate"], "v").splitlines()[-1]))
             res = subprocess.run([*gate, "accept", cand["candidate"]], capture_output=True, text=True)
             assert res.returncode != 0 and "local.cfg" in res.stderr and "dir.cfg" in res.stderr, res.stderr
             assert (proj / "local.cfg").read_text() == "X" and (proj / "dir.cfg").read_text() == "D"
@@ -1000,12 +1015,12 @@ class VerifyRegressions(unittest.TestCase):
             run(*post, "ready", "w", text="done")
             cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))
             line = run(*gate, "test", cand["candidate"], "v").splitlines()[-1]
-            run(*post, "post", "v", "@coordinator " + line)
-            run(*post, "post", "v", "@coordinator NOT VERIFIED: recheck needed")
+            run(*post, "verdict", "v", text=passing(line))
+            run(*post, "verdict", "v", text=verdict("blocked", note="recheck needed"))
             # Re-running test restores verified_by, but accept must still require a new VERIFIED post after the rejection.
             line2 = run(*gate, "test", cand["candidate"], "v").splitlines()[-1]
             run(*gate, "accept", cand["candidate"], ok=False)
-            run(*post, "post", "v", "@coordinator " + line2)
+            run(*post, "verdict", "v", text=passing(line2))
             run(*gate, "accept", cand["candidate"])
 
             # --timeout overrides SWARM_VERIFY_TIMEOUT and validates finite positive numbers
@@ -1128,7 +1143,7 @@ class VerifyRegressions(unittest.TestCase):
                 g("add", "file.txt")
             g, base, board, post, gate = self._isolated_candidate(proj, change)
             cand = json.loads(run(*gate, "prepare", "isolated", "--check", "true"))
-            run(*post, "post", "v", "@coordinator " + run(*gate, "test", cand["candidate"], "v").splitlines()[-1])
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", cand["candidate"], "v").splitlines()[-1]))
             sys.path.insert(0, str(SCRIPTS))
             try:
                 import verify
@@ -1162,7 +1177,7 @@ class VerifyRegressions(unittest.TestCase):
             record = json.loads((Path(board) / "verification.json").read_text())
             assert cand["partial"] and record["partial"] and record["members"] == ["w"] and list(record["inputs"]) == ["w"]
             line = run(*gate, "test", cand["candidate"], "v").splitlines()[-1]
-            assert "note: this pass is of a partial candidate holding @w" in run(*post, "post", "v", "@coordinator " + line)
+            assert "note: this pass is of a partial candidate holding @w" in run(*post, "verdict", "v", text=passing(line))
             with open(Path(board) / "board.jsonl", encoding="utf-8") as f:
                 assert json.loads(f.read().splitlines()[-1])["partial"] is True
             refused = subprocess.run([*gate, "accept", cand["candidate"]], capture_output=True, text=True)
@@ -1170,11 +1185,11 @@ class VerifyRegressions(unittest.TestCase):
             assert g("rev-parse", "HEAD") == base
             # a worker outside it reporting leaves the partial pass standing, and no stale verification is claimed
             run(*post, "ready", "other", text="done")
-            run(*post, "post", "v", "@coordinator " + line)
+            run(*post, "verdict", "v", text=passing(line))
             kinds = [item["kind"] for item in json.loads(run(*post, "attention", "--json"))["items"]]
             assert "stale" not in kinds, kinds
             run(*post, "revise", "w", "one more thing")
-            run(*post, "post", "v", "@coordinator " + line, ok=False)
+            run(*post, "verdict", "v", text=passing(line), ok=False)
             run(*post, "read", "coordinator")
             assert "passed earlier, now stale: waiting for READY from @w" in run(*post, "close")
 
@@ -1241,16 +1256,16 @@ class VerifyRegressions(unittest.TestCase):
             assert "needs no word to the coordinator" in last_post()["text"]
             run(*post, "read", "v")
             # Rejected on review, before any test: no `attempt` and no `verified_by` is on the candidate yet.
-            said = run(*post, "post", "v", "@b NOT PASSED %s\n- b.txt: wrong\n@a: reviewed, your fix passes." % first)
-            verdict = last_post()
-            assert verdict["rejects"] == ["b"] and verdict["to"] == ["b"], verdict
+            said = run(*post, "verdict", "v", text=verdict("fail", first, ["b"], "b.txt: wrong", note="@a: reviewed, your fix passes."))
+            given = last_post()
+            assert given["rejects"] == ["b"] and given["to"] == ["b"], given
             assert "@a is not woken" in said, said
             # The verdict killed the candidate, and its author knows: the REVISE that answers it wakes nobody.
-            assert run(*post, "revise", "b", "fixing F1").startswith("posted #%d -> nobody" % (verdict["seq"] + 1))
+            assert run(*post, "revise", "b", "fixing F1").startswith("posted #%d -> nobody" % (given["seq"] + 1))
             # A worker the verdict did not reject still withdraws work the candidate holds: the verifier hears.
             assert "@v" in run(*post, "revise", "a", "one more thing")
             # And once the rejected worker has reported again, its next withdrawal is news to the verifier again.
-            run(*post, "ready", "b", text="F1: fixed \u2014 b.txt, checked by hand")
+            run(*post, "ready", "b", ANSWERS, text="b.txt, checked by hand")
             assert "@v" in run(*post, "revise", "b", "a second flaw")
 
     def test_a_planned_candidate_is_prepared_by_the_ready_that_completes_the_team(self):
@@ -1291,7 +1306,7 @@ class VerifyRegressions(unittest.TestCase):
             assert first in run(*post, "ready", "arch", text="advice only")
             assert candidate() == first
             # A NOT PASSED against the follow-up worker holds the candidate up: a pass would close its finding unseen.
-            run(*post, "post", "v", "@late NOT PASSED: F1 the triage missed a thread")
+            run(*post, "verdict", "v", text=verdict("fail", None, ["late"], "F1 the triage missed a thread"))
             def held():
                 done = subprocess.run(command, shell=True, capture_output=True, text=True, cwd=proj)
                 return done.returncode and done.stderr
@@ -1303,18 +1318,18 @@ class VerifyRegressions(unittest.TestCase):
             # Retiring the last worker that is not ready completes the team: the plan runs then too.
             assert first in run(*post, "member", "late2", "killed=1")
             # After a rework the next READY prepares the next one, again with no word from the coordinator.
-            run(*post, "post", "v", "@a NOT PASSED: F2 the file is missing a line")
+            run(*post, "verdict", "v", text=verdict("fail", None, ["a"], "F2 the file is missing a line"))
             assert candidate() == first
             (proj / "added.txt").write_text("the missing work\n")
-            assert "candidate" in run(*post, "ready", "a", text="F2: fixed — added the line, test -d .git passes")
+            assert "candidate" in run(*post, "ready", "a", ANSWERS, text="added the line, test -d .git passes")
             assert candidate() != first and candidate() in last_post()["text"]
             assert f"Compared with {first}, 1 changed source path: added.txt" in last_post()["text"]
             # The fingerprints the comparison reads are kept apart: each verifier attempt rewrites the record, not them.
             assert "source_entries" not in json.loads((board / "verification.json").read_text())
             # A plan that cannot be prepared is the coordinator's to hear of, from the member whose READY met it.
             (board / "verification-plan.json").write_text(json.dumps(["shared", "--check", "true", "--base", "main"]))
-            run(*post, "post", "v", "@b NOT PASSED: F3 one more")
-            run(*post, "ready", "b", text="F3: fixed — done")
+            run(*post, "verdict", "v", text=verdict("fail", None, ["b"], "F3 one more"))
+            run(*post, "ready", "b", ANSWERS, text="done")
             failed = last_post()
             assert failed["agent"] == "b" and failed["to"] == ["coordinator"] and "--base is for an isolated candidate" in failed["text"], failed
             # Planned again with everyone ready: prepared at once, and the request goes to every verifier in one post.
@@ -1806,7 +1821,7 @@ class VerifyRegressions(unittest.TestCase):
                 run(*post, "member", "v", "role=verifier")
                 run(*post, "ready", "w", text="done")
                 cand = json.loads(run(*gate, "prepare", "shared", "--check", check))["candidate"]
-                run(*post, "post", "v", "@coordinator " + run(*gate, "test", cand, "v").splitlines()[-1])
+                run(*post, "verdict", "v", text=passing(run(*gate, "test", cand, "v").splitlines()[-1]))
                 return gate, cand
 
             def landed(gate, cand):
@@ -1928,7 +1943,7 @@ class VerifyRegressions(unittest.TestCase):
                     run(*post, "member", "v", "role=verifier")
                     run(*post, "ready", "w", text="done")
                     cand = json.loads(run(*gate, "prepare", "shared", "--check", check))["candidate"]
-                    run(*post, "post", "v", "@coordinator " + run(*gate, "test", cand, "v").splitlines()[-1])
+                    run(*post, "verdict", "v", text=passing(run(*gate, "test", cand, "v").splitlines()[-1]))
                     return cand
 
                 def accepted(cand):
@@ -1977,7 +1992,7 @@ class VerifyRegressions(unittest.TestCase):
         run(*post, "member", "v", "role=verifier")
         run(*post, "ready", "w", text="done")
         cand = json.loads(run(*gate, "prepare", "shared", "--check", check))["candidate"]
-        run(*post, "post", "v", "@coordinator " + run(*gate, "test", cand, "v").splitlines()[-1])
+        run(*post, "verdict", "v", text=passing(run(*gate, "test", cand, "v").splitlines()[-1]))
         return gate, cand, Path(board)
 
     def test_shared_commit_round_trips_even_files_that_clean_to_the_parent_blob(self):
@@ -2273,9 +2288,9 @@ class VerifyRegressions(unittest.TestCase):
             b = json.loads(run(*gate, "prepare", "shared", "--check", "true"))["candidate"]
             run(*post, "post", "coordinator", "@v please test candidate %s" % b)
             run(*post, "read", "v")  # it has read B's request
-            run(*post, "post", "v2", "@coordinator " + run(*gate, "test", b, "v2").splitlines()[-1])
+            run(*post, "verdict", "v2", text=passing(run(*gate, "test", b, "v2").splitlines()[-1]))
             # v's verdict on A, the candidate it tested, arrives after B replaced it
-            out = run(*post, "post", "v", "@coordinator @w NOT PASSED: tabs are dropped")
+            out = run(*post, "verdict", "v", text=verdict("fail", None, ["w"], "tabs are dropped"))
             assert "answering candidate %s" % a in out, out
             late = last()
             assert late["candidate"] == a and late["rejects"] == [], late  # w's newer READY, the one B holds, stands
@@ -2286,12 +2301,12 @@ class VerifyRegressions(unittest.TestCase):
             assert "@v " in last()["text"] and "v" in last()["to"], last()
             # a verdict on the candidate on the table still ends its review and withdraws its pass
             run(*post, "read", "v")
-            run(*post, "post", "v", "@coordinator NOT VERIFIED: the check skips the tab case")
+            run(*post, "verdict", "v", text=verdict("blocked", note="the check skips the tab case"))
             assert last()["candidate"] == b and "verified_by" not in table()
             run(*gate, "accept", b, ok=False)
-            run(*post, "post", "v2", "@coordinator " + run(*gate, "test", b, "v2").splitlines()[-1])
+            run(*post, "verdict", "v2", text=passing(run(*gate, "test", b, "v2").splitlines()[-1]))
             # one naming a superseded candidate leaves the table alone, and so does acceptance
-            run(*post, "post", "v", "@coordinator NOT VERIFIED %s: never mind" % a)
+            run(*post, "verdict", "v", text=verdict("blocked", a, note="never mind"))
             assert last()["candidate"] == a and table()["verified_by"] == "v2"
             assert "ACCEPTED" in run(*gate, "accept", b)
 
@@ -2308,23 +2323,23 @@ class VerifyRegressions(unittest.TestCase):
             def last():
                 return json.loads(run(*post, "tail").splitlines()[-1])
 
-            run(*post, "ready", "w", text="done" + "\n" + ANSWERS)
+            run(*post, "ready", "w", ANSWERS, text="done")
             a = json.loads(run(*gate, "prepare", "shared", "--check", "true"))["candidate"]
             run(*post, "post", "coordinator", "@v please test candidate %s" % a)
             run(*post, "read", "v")
-            run(*post, "post", "v", "@coordinator NOT VERIFIED %s: the check cannot run" % a)
-            run(*post, "ready", "w", text="fixed" + "\n" + ANSWERS)
+            run(*post, "verdict", "v", text=verdict("blocked", a, note="the check cannot run"))
+            run(*post, "ready", "w", ANSWERS, text="fixed")
             run(*post, "read", "v")  # v has read w's new READY
             json.loads(run(*gate, "prepare", "shared", "--check", "true"))
             run(*post, "post", "coordinator", "@v please test the next candidate")  # not read yet
             # the request v read last names A, yet the NOT PASSED answers the READY it reviewed, which B holds
-            run(*post, "post", "v", "@w NOT PASSED: still drops tabs")
+            run(*post, "verdict", "v", text=verdict("fail", None, ["w"], "still drops tabs"))
             assert last()["candidate"] == a and last()["rejects"] == ["w"], last()
             run(*gate, "prepare", "shared", "--check", "true", ok=False)  # w is no longer ready
             # a READY v has not read is no work its verdict saw
-            run(*post, "ready", "w", text="fixed again\n" + ANSWERS)
+            run(*post, "ready", "w", ANSWERS, text="fixed again")
             json.loads(run(*gate, "prepare", "shared", "--check", "true"))
-            run(*post, "post", "v", "@w NOT PASSED: the old build also leaked")
+            run(*post, "verdict", "v", text=verdict("fail", None, ["w"], "the old build also leaked"))
             assert last()["candidate"] == a and last()["rejects"] == [], last()
             json.loads(run(*gate, "prepare", "shared", "--check", "true"))  # w is still ready
 
@@ -2352,22 +2367,22 @@ class VerifyRegressions(unittest.TestCase):
             run(*post, "read", "v")
             run(*post, "ready", "w", text="again")
             b = json.loads(run(*gate, "prepare", "shared", "--check", "true"))["candidate"]
-            run(*post, "post", "v", "@coordinator NOT VERIFIED: the suite cannot start")
+            run(*post, "verdict", "v", text=verdict("blocked", note="the suite cannot start"))
             assert last()["candidate"] == b, last()
             # v tests B; C replaces it; v2 passes C. v's rejection that names C leaves v's own test of B open
             run(*gate, "test", b, "v")
             assert tested("v") == b
             run(*post, "ready", "w", text="third")
             c = json.loads(run(*gate, "prepare", "shared", "--check", "true"))["candidate"]
-            run(*post, "post", "v", "@coordinator NOT VERIFIED %s: named on purpose" % c)
+            run(*post, "verdict", "v", text=verdict("blocked", c, note="named on purpose"))
             assert last()["candidate"] == c and tested("v") == b, (last(), tested("v"))
-            run(*post, "post", "v2", "@coordinator " + run(*gate, "test", c, "v2").splitlines()[-1])
+            run(*post, "verdict", "v2", text=passing(run(*gate, "test", c, "v2").splitlines()[-1]))
             # the verdict that names none answers B, the one v tested, and v2's pass of C stands
-            run(*post, "post", "v", "@coordinator NOT VERIFIED: what I tested never built")
+            run(*post, "verdict", "v", text=verdict("blocked", note="what I tested never built"))
             assert last()["candidate"] == b and tested("v") is None, (last(), tested("v"))
             assert "ACCEPTED" in run(*gate, "accept", c)
             # once C is accepted, a verdict on B still answers B, and withdraws nothing C was made of
-            run(*post, "post", "v", "@w NOT PASSED %s: the old build leaked" % b)
+            run(*post, "verdict", "v", text=verdict("fail", b, ["w"], "the old build leaked"))
             assert last()["candidate"] == b and last()["rejects"] == [], last()
             assert "Already accepted" in run(*gate, "accept", c)
 
@@ -2637,7 +2652,7 @@ class VerifyRegressions(unittest.TestCase):
                 f"{cand['candidate']}-attempt01-check01.log", f"{cand['candidate']}-attempt02-check01.log"]
             # outside the fingerprint and out of the commit, even with nothing ignoring run data
             (proj / ".swarm" / ".gitignore").unlink()
-            run(*post, "post", "v", "@coordinator " + again.splitlines()[-1])
+            run(*post, "verdict", "v", text=passing(again.splitlines()[-1]))
             line = next(line for line in run(*gate, "accept", cand["candidate"]).splitlines() if line.startswith("Commit with: "))
             out = subprocess.run(line[len("Commit with: "):].replace("<message>", "land"), shell=True, cwd=proj,
                                  check=True, capture_output=True, text=True).stdout
@@ -2668,7 +2683,7 @@ class VerifyRegressions(unittest.TestCase):
             line = run(*gate, "test", cand["candidate"], "v").splitlines()[-1]
             assert line == f"VERIFIED {cand['candidate']} {cand['commit']}"
             assert (Path(board) / "checks" / f"{cand['candidate']}-attempt01-check01.log").read_text() == "v2"
-            run(*post, "post", "v", "@coordinator " + line)
+            run(*post, "verdict", "v", text=passing(line))
             assert "ACCEPTED " in run(*gate, "accept", cand["candidate"])
 
 
@@ -2677,9 +2692,9 @@ class DiffHygiene(unittest.TestCase):
 
     BIG = "".join(f"line {n}\n" for n in range(30))
 
-    def _prepare(self, files, changes, report="done", mode="isolated", flags=(), keep=None):
+    def _prepare(self, files, changes, report="done", mode="isolated", flags=(), keep=None, declares=()):
         """The result of `prepare MODE FLAGS` for one worker that turned FILES into CHANGES (None deletes) and reported
-        REPORT. The project is made in KEEP, when given, and left there."""
+        REPORT, declaring DECLARES (`kind:target`). The project is made in KEEP, when given, and left there."""
         with tempfile.TemporaryDirectory() as t:
             proj = Path(keep or t).resolve()
 
@@ -2708,7 +2723,7 @@ class DiffHygiene(unittest.TestCase):
                 g("commit", "-q", "-m", "work")
                 commit = [g("rev-parse", "HEAD")]
                 g("switch", "-q", "main")
-            run(*post, "ready", "w", *commit, text=report)
+            run(*post, "ready", "w", *commit, *("--declare=" + one for one in declares), text=report)
             return subprocess.run([sys.executable, SCRIPTS / "verify.py", board, proj, "prepare", mode, "--check", "true", *flags],
                                   capture_output=True, text=True)
 
@@ -2717,10 +2732,10 @@ class DiffHygiene(unittest.TestCase):
         for mode in ("isolated", "shared"):
             refused = self._prepare({"big.txt": self.BIG}, {"big.txt": rewritten}, mode=mode)
             assert refused.returncode and "big.txt lost 15 of its 30 lines (50%)" in refused.stderr, (mode, refused.stderr)
-            declared = self._prepare({"big.txt": self.BIG}, {"big.txt": rewritten}, "done\nREWRITE: ./big.txt", mode)
+            declared = self._prepare({"big.txt": self.BIG}, {"big.txt": rewritten}, mode=mode, declares=["rewrite:./big.txt"])
             assert declared.returncode == 0, (mode, declared.stderr)
         # Another file's declaration is no blanket one, a small edit is no rewrite, and neither is a short file.
-        other = self._prepare({"big.txt": self.BIG}, {"big.txt": rewritten}, "REWRITE: small.txt")
+        other = self._prepare({"big.txt": self.BIG}, {"big.txt": rewritten}, declares=["rewrite:small.txt"])
         assert other.returncode and "big.txt" in other.stderr, other.stderr
         edit = self._prepare({"big.txt": self.BIG}, {"big.txt": self.BIG.replace("line 3\n", "three\n")})
         assert edit.returncode == 0, edit.stderr
@@ -2736,15 +2751,17 @@ class DiffHygiene(unittest.TestCase):
         for mode in ("isolated", "shared"):
             refused = self._prepare({"a.txt": "one\ntwo\n"}, {"a.txt": "one\ntwo\nthree"}, mode=mode)
             assert refused.returncode and "a.txt lost the newline at its end" in refused.stderr, (mode, refused.stderr)
-        for report, flags in (("NEWLINE: a.txt", ()), ("done", ("--allow", "newline:a.txt"))):  # meant, and said so
-            assert self._prepare({"a.txt": "one\ntwo\n"}, {"a.txt": "one\ntwo\nthree"}, report, flags=flags).returncode == 0
+        for declares, flags in ((["newline:a.txt"], ()), ((), ("--allow", "newline:a.txt"))):  # meant, and said so
+            assert self._prepare({"a.txt": "one\ntwo\n"}, {"a.txt": "one\ntwo\nthree"}, flags=flags, declares=declares).returncode == 0
         # A path with a space in it is declared and allowed whole; a declaration quoted in a pasted log is none.
         spaced = ({"with space.txt": "one\n"}, {"with space.txt": "one\ntwo"})
-        assert self._prepare(*spaced, "NEWLINE: with space.txt").returncode == 0
+        assert self._prepare(*spaced, declares=["newline:with space.txt"]).returncode == 0
         assert self._prepare(*spaced, flags=("--allow", "newline:with space.txt")).returncode == 0
-        assert self._prepare(*spaced, "NEWLINE: with").returncode
-        quoted = self._prepare({"a.txt": "one\n"}, {"a.txt": "one\ntwo"}, "the log:\n```\nNEWLINE: a.txt\n```")
-        assert quoted.returncode and "a.txt lost the newline" in quoted.stderr, quoted.stderr
+        assert self._prepare(*spaced, declares=["newline:with"]).returncode
+        # A READY's words declare nothing, in a pasted log or not: only its declares field does.
+        for report in ("the log:\n```\nNEWLINE: a.txt\n```", "NEWLINE: a.txt"):
+            said = self._prepare({"a.txt": "one\n"}, {"a.txt": "one\ntwo"}, report)
+            assert said.returncode and "a.txt lost the newline" in said.stderr, said.stderr
         kept = self._prepare({"a.txt": "one\ntwo"}, {"a.txt": "one\ntwo\nthree"})  # it never had one
         assert kept.returncode == 0, kept.stderr
         # A new file, a deleted one and a binary one have no newline to lose.
@@ -2754,7 +2771,7 @@ class DiffHygiene(unittest.TestCase):
 
     def test_a_declaration_means_one_file_and_each_report_is_read_alone(self):
         files = {"cfg": "a\n", "cfg test.txt": "a\n"}
-        refused = self._prepare(files, {"cfg": "b", "cfg test.txt": "b"}, "NEWLINE: cfg test.txt")
+        refused = self._prepare(files, {"cfg": "b", "cfg test.txt": "b"}, declares=["newline:cfg test.txt"])
         assert refused.returncode and "cfg lost the newline" in refused.stderr and "cfg test.txt lost" not in refused.stderr, refused.stderr
         # A code fence the worker left open hides nothing of the coordinator's.
         allowed = self._prepare(files, {"cfg": "b"}, "done\n```\na log", flags=("--allow", "newline:cfg"))
@@ -2767,7 +2784,7 @@ class DiffHygiene(unittest.TestCase):
             refused = self._prepare(files, {"a.ts": spaced, "b.ts": "let n = 2\n"}, mode=mode)
             assert refused.returncode and "a.ts changed in whitespace only" in refused.stderr and "b.ts" in refused.stderr, \
                 (mode, refused.stderr)
-        assert self._prepare(files, {"a.ts": spaced, "b.ts": "let n = 2\n"}, "REFORMAT: a.ts").returncode == 0
+        assert self._prepare(files, {"a.ts": spaced, "b.ts": "let n = 2\n"}, declares=["reformat:a.ts"]).returncode == 0
         assert self._prepare(files, {"a.ts": spaced}).returncode == 0  # formatting alone is one kind of change
         # A new file is a real change; indentation is meaning in Python, so a re-indent there is no formatting.
         new = self._prepare(files, {"a.ts": spaced, "new.ts": "let m = 1\n"}, mode="shared")
@@ -2780,7 +2797,7 @@ class DiffHygiene(unittest.TestCase):
         for mode in ("isolated", "shared"):
             refused = self._prepare(py, gone, mode=mode)
             assert refused.returncode and 'app.py:1 still refers to "helper"' in refused.stderr, (mode, refused.stderr)
-        assert self._prepare(py, gone, "REMOVED: helper").returncode == 0
+        assert self._prepare(py, gone, declares=["removed:helper"]).returncode == 0
         spaced = self._prepare({"mod dir/lib.py": py["lib.py"], "mod dir/app.py": py["app.py"]},
                                {"mod dir/lib.py": gone["lib.py"]}, mode="shared")
         assert spaced.returncode and 'mod dir/app.py:1 still refers to "helper"' in spaced.stderr, spaced.stderr
@@ -2912,11 +2929,17 @@ class DiffHygiene(unittest.TestCase):
                 "REWRITE": {"a/b.py"}, "REFORMAT": {"c.ts"}, "REMOVED": {"Thing"}, "NEWLINE": set()}
             assert verify.declared("REMOVED: helper: unused\nREMOVED: `other`: legacy") == {
                 "REWRITE": set(), "REFORMAT": set(), "REMOVED": {"helper", "other"}, "NEWLINE": set()}
+            # A READY with the ready action's fields declares its declares alone, whatever its text says; an older
+            # READY, which has no answers field, still declares by its lines.
+            fields = {"text": "READY\nREWRITE: words.py", "answers": {}, "declares": ["REMOVED: helper", "NEWLINE: ./cfg"]}
+            older = {"text": "READY\nREWRITE: old.py"}
+            assert verify.declared(fields, older) == {
+                "REWRITE": {"old.py"}, "REFORMAT": set(), "REMOVED": {"helper"}, "NEWLINE": {"cfg"}}
         finally:
             sys.path.remove(str(SCRIPTS))
 
     def test_removed_from_index_or_init_with_namesake_and_colon_reason_declared(self):
-        def prepare_nested(files, changes, report="done"):
+        def prepare_nested(files, changes, declare=""):
             with tempfile.TemporaryDirectory() as t:
                 proj = Path(t).resolve()
                 g = lambda *a: subprocess.run(["git", "-C", str(proj), *a], check=True, capture_output=True, text=True,
@@ -2940,7 +2963,7 @@ class DiffHygiene(unittest.TestCase):
                 g("commit", "-q", "-m", "work")
                 commit = g("rev-parse", "HEAD")
                 g("switch", "-q", "main")
-                run(*post, "ready", "w", commit, text=report)
+                run(*post, "ready", "w", commit, *(["--declare=" + declare] if declare else []), text="done")
                 return subprocess.run([sys.executable, SCRIPTS / "verify.py", board, proj, "prepare", "isolated", "--check", "true"],
                                       capture_output=True, text=True)
 
@@ -2951,7 +2974,7 @@ class DiffHygiene(unittest.TestCase):
         }
         refused = prepare_nested(ts, {"src/auth/index.ts": "export const kept = 1\n"})
         assert refused.returncode and 'app.ts:1 still refers to "login"' in refused.stderr, refused.stderr
-        assert prepare_nested(ts, {"src/auth/index.ts": "export const kept = 1\n"}, "REMOVED: login: replaced").returncode == 0
+        assert prepare_nested(ts, {"src/auth/index.ts": "export const kept = 1\n"}, "removed:login").returncode == 0
         py = {
             "pkg/__init__.py": "def setup():\n    return 1\n\ndef kept():\n    return 2\n",
             "other.py": "def setup():\n    return 3\n",
@@ -2959,7 +2982,7 @@ class DiffHygiene(unittest.TestCase):
         }
         refused_py = prepare_nested(py, {"pkg/__init__.py": "def kept():\n    return 2\n"})
         assert refused_py.returncode and 'app.py:1 still refers to "setup"' in refused_py.stderr, refused_py.stderr
-        assert prepare_nested(py, {"pkg/__init__.py": "def kept():\n    return 2\n"}, "REMOVED: setup: removed").returncode == 0
+        assert prepare_nested(py, {"pkg/__init__.py": "def kept():\n    return 2\n"}, "removed:setup").returncode == 0
         # Removing formatLabel from old/api/index.ts must not flag a client importing from new/api/index.ts.
         sibling = {
             "old/api/index.ts": "export function formatLabel() { return 'old' }\nexport const kept = 1\n",
@@ -3387,7 +3410,7 @@ class LandingDataLoss(unittest.TestCase):
             (proj / "file.txt").write_text("v2")
             run(*post, "ready", "w", text="done")
             cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -x runner.sh"))["candidate"]
-            run(*post, "post", "v", "@coordinator " + run(*gate, "test", cand, "v").splitlines()[-1])
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", cand, "v").splitlines()[-1]))
             run(*gate, "accept", cand)
             base = g("rev-parse", "HEAD")
             refused = subprocess.run([*gate, "commit", cand, "-m", "land"], capture_output=True, text=True)
@@ -3419,7 +3442,7 @@ class LandingDataLoss(unittest.TestCase):
             (proj / "file.txt").write_text("v2")
             run(*post, "ready", "w", text="done")
             cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -x runner.sh"))["candidate"]
-            run(*post, "post", "v", "@coordinator " + run(*gate, "test", cand, "v").splitlines()[-1])
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", cand, "v").splitlines()[-1]))
             run(*gate, "accept", cand)
             refused = subprocess.run([*gate, "commit", cand, "-m", "land"], capture_output=True, text=True)
             assert refused.returncode and "runner.sh" in refused.stderr and "could not record" in refused.stderr, refused.stderr
@@ -3446,7 +3469,7 @@ class LandingDataLoss(unittest.TestCase):
             (proj / "file.txt").write_text("v2")
             run(*post, "ready", "w", text="done")
             cand = json.loads(run(*gate, "prepare", "shared", "--check", "test ! -x runner.sh"))["candidate"]
-            run(*post, "post", "v", "@coordinator " + run(*gate, "test", cand, "v").splitlines()[-1])
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", cand, "v").splitlines()[-1]))
             run(*gate, "accept", cand)
             refused = subprocess.run([*gate, "commit", cand, "-m", "land"], capture_output=True, text=True)
             assert refused.returncode and "runner.sh" in refused.stderr and "--chmod=-x" in refused.stderr, refused.stderr
@@ -3537,7 +3560,7 @@ class LandingDataLoss(unittest.TestCase):
             # Planned after the READY: the plan's first dispatch prepares it, and each later one builds the merge anew.
             run(*gate, "prepare", "isolated", "--check", "grep -qx v2 file.txt", "--when-ready")
             first = json.loads((Path(board) / "verification.json").read_text())
-            run(*post, "post", "v", "@coordinator " + run(*gate, "test", first["candidate"], "v").splitlines()[-1])
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", first["candidate"], "v").splitlines()[-1]))
             time.sleep(1.1)  # a merge made again a second later is another commit of the same tree
             said = run(*post, "dispatch")
             assert "already holds these files and reports" in said, said
@@ -3567,7 +3590,7 @@ class LandingDataLoss(unittest.TestCase):
             # It waited its turn, and by then the candidate had passed: it runs nothing, so the pass stays the first one's.
             assert second.returncode == 0 and "post no verdict" in told and "already passed" in waited, (waited, told)
             assert "VERIFIED " + cand not in waited
-            run(*post, "post", "v", "@coordinator " + out.splitlines()[-1])  # posted only after the second one ended
+            run(*post, "verdict", "v", text=passing(out.splitlines()[-1]))  # posted only after the second one ended
             assert "ACCEPTED" in run(*gate, "accept", cand)
             # A prepare still hears at once that the checkout is busy: its dispatch is owed to a waiter instead.
             with (proj / ".git" / ".verification.lock").open("a") as held:
@@ -3754,7 +3777,7 @@ class LandingDataLoss(unittest.TestCase):
             g("commit", "-q", "-m", "b")
             downstream = g("rev-parse", "HEAD")
             g("switch", "-q", "main")
-            run(*post, "ready", "a", upstream, text="done\nNEWLINE: notes.txt")
+            run(*post, "ready", "a", upstream, "--declare=newline:notes.txt", text="done")
             run(*post, "ready", "b", downstream, text="done")
             assert json.loads(run(*gate, "prepare", "isolated", "--check", "true", "--members", "a,b"))["partial"]
             assert json.loads(run(*gate, "prepare", "isolated", "--check", "true", "--members", "b"))["partial"]
@@ -3772,7 +3795,7 @@ class LandingDataLoss(unittest.TestCase):
             run(*post, "ready", "w", text="done")
             first = json.loads(run(*gate, "prepare", "shared", "--check", "true"))
             line = run(*gate, "test", first["candidate"], "v").splitlines()[-1]
-            run(*post, "post", "v", "@coordinator " + line)
+            run(*post, "verdict", "v", text=passing(line))
             run(*gate, "accept", first["candidate"])
             # Accepted candidate must never be returned as standing to test again.
             reprepared = json.loads(run(*gate, "prepare", "shared", "--check", "true", "--keep-standing"))
@@ -3785,7 +3808,7 @@ class LandingDataLoss(unittest.TestCase):
                 import board as board_module
                 from unittest import mock
                 line2 = run(*gate, "test", reprepared["candidate"], "v").splitlines()[-1]
-                run(*post, "post", "v", "@coordinator " + line2)
+                run(*post, "verdict", "v", text=passing(line2))
                 run(*gate, "accept", reprepared["candidate"])
                 (board / "verification-plan.json").write_text(json.dumps(["shared", "--check", "true"]))
                 real = subprocess.run
@@ -3815,7 +3838,7 @@ class LandingDataLoss(unittest.TestCase):
             (proj / "file.txt").write_text("v2\n")
             run(*post, "ready", "w", text="done")
             first = json.loads(run(*gate, "prepare", "shared", "--check", "true"))
-            run(*post, "post", "v", "@coordinator " + run(*gate, "test", first["candidate"], "v").splitlines()[-1])
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", first["candidate"], "v").splitlines()[-1]))
             run(*gate, "accept", first["candidate"])
             assert "COMMITTED" in run(*gate, "commit", first["candidate"], "-m", "land")
             # The accepted record stays on the table after its commit: the next round's READY still prepares the plan.
@@ -3837,7 +3860,7 @@ class LandingDataLoss(unittest.TestCase):
                 g("add", "file.txt")
             g, _, board, post, gate = self._isolated_candidate(proj, change)
             first = json.loads(run(*gate, "prepare", "isolated", "--check", "true"))
-            run(*post, "post", "v", "@coordinator " + run(*gate, "test", first["candidate"], "v").splitlines()[-1])
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", first["candidate"], "v").splitlines()[-1]))
             assert "ACCEPTED" in run(*gate, "accept", first["candidate"])
             # A second worker's commit moves neither the project nor the accepted candidate's own reports.
             run(*post, "member", "w2")
@@ -3863,7 +3886,7 @@ class LandingDataLoss(unittest.TestCase):
         (proj / "file.txt").write_text("v2\n")
         run(*post, "ready", "w", text="done")
         first = json.loads(run(*gate, "prepare", "shared", "--check", check))
-        run(*post, "post", "v", "@coordinator " + run(*gate, "test", first["candidate"], "v").splitlines()[-1])
+        run(*post, "verdict", "v", text=passing(run(*gate, "test", first["candidate"], "v").splitlines()[-1]))
         run(*gate, "accept", first["candidate"])
         return g, board, post, gate, first
 
@@ -3929,7 +3952,7 @@ class LandingDataLoss(unittest.TestCase):
             (proj / "file.txt").write_text("v2\n")
             run(*post, "ready", "w", text="done")
             made = json.loads(run(*gate, "prepare", "shared", "--check", 'test "$(readlink alias)" = new.txt'))
-            run(*post, "post", "v", "@coordinator " + run(*gate, "test", made["candidate"], "v").splitlines()[-1])
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", made["candidate"], "v").splitlines()[-1]))
             run(*gate, "accept", made["candidate"])
             landed = subprocess.run([*gate, "commit", made["candidate"], "-m", "land"], capture_output=True, text=True)
             assert landed.returncode and "alias" in landed.stderr, landed.stdout + landed.stderr
@@ -3950,7 +3973,7 @@ class LandingDataLoss(unittest.TestCase):
             os.remove(proj / ".gitmodules")
             run(*post, "ready", "w", text="done")
             made = json.loads(run(*gate, "prepare", "shared", "--check", "test -f vendor/lib/file.txt"))
-            run(*post, "post", "v", "@coordinator " + run(*gate, "test", made["candidate"], "v").splitlines()[-1])
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", made["candidate"], "v").splitlines()[-1]))
             # The guards of the landing run at `accept`: the commit would hold the pointer and no way to fetch it.
             refused = subprocess.run([*gate, "accept", made["candidate"]], capture_output=True, text=True)
             assert refused.returncode and "vendor/lib" in refused.stderr and ".gitmodules" in refused.stderr, refused.stdout + refused.stderr
@@ -4004,7 +4027,7 @@ class LandingDataLoss(unittest.TestCase):
             (proj / "file.txt").write_text("v2\n")
             run(*post, "ready", "w", text="done")
             made = json.loads(run(*gate, "prepare", "shared", "--check", "test ! -L alias"))
-            run(*post, "post", "v", "@coordinator " + run(*gate, "test", made["candidate"], "v").splitlines()[-1])
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", made["candidate"], "v").splitlines()[-1]))
             run(*gate, "accept", made["candidate"])
             landed = subprocess.run([*gate, "commit", made["candidate"], "-m", "land"], capture_output=True, text=True)
             assert landed.returncode and "alias" in landed.stderr, landed.stdout + landed.stderr
@@ -4024,7 +4047,7 @@ class LandingDataLoss(unittest.TestCase):
             g("config", "-f", ".gitmodules", "--unset", "submodule.vendor/lib.url")
             run(*post, "ready", "w", text="done")
             made = json.loads(run(*gate, "prepare", "shared", "--check", "test -f vendor/lib/file.txt"))
-            run(*post, "post", "v", "@coordinator " + run(*gate, "test", made["candidate"], "v").splitlines()[-1])
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", made["candidate"], "v").splitlines()[-1]))
             refused = subprocess.run([*gate, "accept", made["candidate"]], capture_output=True, text=True)
             assert refused.returncode and "vendor/lib" in refused.stderr and ".gitmodules" in refused.stderr, refused.stdout + refused.stderr
 
@@ -4051,7 +4074,7 @@ class LandingDataLoss(unittest.TestCase):
             (proj / "file.txt").write_text("v2\n")
             run(*post, "ready", "w", text="done")
             made = json.loads(run(*gate, "prepare", "shared", "--check", "true"))
-            run(*post, "post", "v", "@coordinator " + run(*gate, "test", made["candidate"], "v").splitlines()[-1])
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", made["candidate"], "v").splitlines()[-1]))
             journal = board / "board.jsonl"
             with journal.open("ab") as f:
                 f.write(b'{"seq":')  # a record its writer is still appending
@@ -4082,7 +4105,7 @@ class LandingDataLoss(unittest.TestCase):
             g("config", "-f", ".gitmodules", "submodule.vendor/lib.branch", "main")
             run(*post, "ready", "w", text="done")
             made = json.loads(run(*gate, "prepare", "shared", "--check", "true"))
-            run(*post, "post", "v", "@coordinator " + run(*gate, "test", made["candidate"], "v").splitlines()[-1])
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", made["candidate"], "v").splitlines()[-1]))
             assert "ACCEPTED" in run(*gate, "accept", made["candidate"])
 
     def test_a_commit_that_landed_is_reported_though_its_record_could_not_be_saved(self):
@@ -4138,7 +4161,7 @@ class LandingDataLoss(unittest.TestCase):
             after = json.loads((board / "verification.json").read_text())
             assert after == before
             # Acceptance reads every file too: the pass was earned on a checkout that is no longer the one there.
-            run(*post, "post", "v", "@coordinator " + line)
+            run(*post, "verdict", "v", text=passing(line))
             unaccepted = subprocess.run([*gate, "accept", made["candidate"]], capture_output=True, text=True)
             assert unaccepted.returncode and "changed since it was prepared" in unaccepted.stderr, unaccepted.stderr
             # Nor is it kept as the standing candidate: `test` refuses it, so a dispatch that kept it would ask for nothing.

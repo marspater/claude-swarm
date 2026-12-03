@@ -1,5 +1,5 @@
 // How board text is shown: cleaned of what a drawing refuses, labelled by its first line, cut to a size.
-import type { Post } from '../types'
+import type { FindingAnswer, Post, Ruling, VerdictOutcome } from '../types'
 
 export const compact = (tokens: number) =>
   tokens >= 999_500 ? `${(tokens / 1e6).toFixed(1)}M` : tokens >= 1000 ? `${Math.round(tokens / 1000)}k` : String(tokens)
@@ -195,11 +195,18 @@ export function kindOf(text: string): { label: string; color: 'suggestion' | 'su
   return undefined
 }
 
-// What a post is, as the feed labels it: kindOf, save that a pass of a partial candidate says so and names the
-// workers it covered, in a tone of its own, since it is not the run's pass.
+// A verdict action's outcome as the word its post is labelled with, a verifier's rulings on a finding and a worker's
+// answers to one: board.py's OUTCOMES, RULINGS and ANSWERS, kept equal by tests/parity.json.
+export const OUTCOME_WORDS = Object.freeze({ pass: 'VERIFIED', fail: 'NOT PASSED', blocked: 'NOT VERIFIED' } as const satisfies Record<VerdictOutcome, string>)
+export const RULINGS = Object.freeze(['resolved', 'open'] as const satisfies readonly Ruling[])
+export const ANSWER_STATUSES = Object.freeze(['fixed', 'disputed'] as const satisfies readonly FindingAnswer['status'][])
+
+// What a post is, as the feed labels it: a verdict action's post by its recorded outcome, any other by kindOf, save
+// that a pass of a partial candidate says so and names the workers it covered, in a tone of its own, since it is not
+// the run's pass.
 export function verdictOf(post: Post):
   (NonNullable<ReturnType<typeof kindOf>> & { covered?: string[] }) | undefined {
-  const kind = kindOf(post.text)
+  const kind = kindOf(post.outcome ? OUTCOME_WORDS[post.outcome] : post.text)
   if (kind?.label !== 'VERIFIED' || post.partial !== true) return kind
   const covered = post.members ?? []
   return { label: 'PARTIAL PASS', color: 'warning', covered }
@@ -323,48 +330,6 @@ export function clipPlain(text: string, length = CLIP): string {
 export function fenced(text: string): string {
   const fence = '~'.repeat(Math.max(3, ...Array.from(text.matchAll(/~+/g), run => run[0].length + 1)))
   return `${fence}\n${text}\n${fence}`
-}
-
-// The share of a sentence's words the posts must hold for that sentence to count as said already, and the fewest
-// words the posts lack that make a sentence news: a heading or a sign-off ("Summary", "Done.") is none.
-const REPEATS = 0.8
-const NEWS_WORDS = 2
-const wordsOf = (text: string) => text.toLowerCase().match(/[a-z0-9_]{4,}/g) ?? []
-const statusOf = (text: string) => text.toLowerCase().match(/\b(?:not|no|never|\w+n['’]t|fail(?:s|ed|ing|ure)?|broke|broken|errors?|pass(?:es|ed|ing)?)\b/g) ?? []
-/**
- * Whether REPORT says nothing the POSTS do not: each of its lines and sentences has its words, nearly all, in them.
- * Judged a sentence at a time, so a long recap that ends on one new failure is news. Seen live: a hand-back that
- * carried a new build failure after a READY was dropped as a repeat because the READY existed.
- * ponytail: words of four letters or more, so a one-word sentence ("Blocked.") is no news; only the negations and
- * status words in statusOf count however short; compare phrases if a short report that differs otherwise is dropped.
- */
-/**
- * Whether REPORT is only a pointer at one of the member's OWN posts since its wake: one line that opens `posted #N`,
- * asks nothing, and uses no negation or status word that post lacks. A member's last line is such a pointer by its
- * own instructions, and its words (the post's number, who it waits on) are in no post, so repeatsPosts calls it
- * news. Seen live: 5 of a run's 17 posts were these lines, put on the board as hand-backs.
- */
-export function pointsAt(own: readonly { seq: number; text: string }[], report: string): boolean {
-  const line = report.trim()
-  const at = /^posted #(\d+)\b/i.exec(line)
-  const post = at && own.find(one => one.seq === Number(at[1]))
-  // shortcut: one sentence, so "Posted #17. The migration needs a restart." is news; an instruction folded into the
-  // pointer's own sentence still passes. Match a fixed pointer grammar if members start writing those.
-  if (!post || line.includes('\n') || line.length > 400 || line.includes('?') || /[.!]\s+\S/.test(line.replace(/\([^()]*\)/g, ''))) return false
-  const said = new Set(statusOf(post.text))
-  return statusOf(line).every(word => said.has(word))
-}
-
-export function repeatsPosts(posts: string[], report: string): boolean {
-  const said = new Set(posts.flatMap(wordsOf))
-  const statusSaid = new Set(posts.flatMap(statusOf))
-  return report.split(/\n|(?<=[.!?;])\s+/).every(sentence => {
-    // A negation or a status word the posts never used flips what they said: "Build failed" after "Build passed".
-    if (statusOf(sentence).some(word => !statusSaid.has(word))) return false
-    const words = [...new Set(wordsOf(sentence))]
-    const unsaid = words.filter(word => !said.has(word)).length
-    return unsaid < NEWS_WORDS || words.length - unsaid >= words.length * REPEATS
-  })
 }
 
 /**

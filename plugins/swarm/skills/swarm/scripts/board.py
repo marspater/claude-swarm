@@ -16,7 +16,8 @@ usage: board.py DIR init TITLE                    prints the run folder it creat
        board.py DIR read ME --max-bytes=N          page the unread output without consuming the next unread post; a post longer than a page is cut and names the show command that prints it whole
        board.py DIR read coordinator --attention  the same, then what attention prints once nothing unread is left
        board.py DIR show [NAME | --post=N [--json]]  print history, optionally for one member or post; marks nothing
-       board.py DIR ready NAME [COMMIT|HEAD]      record readiness and tell the coordinator, the dependents it lets start, and the verifiers once every worker is ready; HEAD is the checkout's own commit
+       board.py DIR verdict NAME                  a verifier's verdict, a JSON object on stdin: {"outcome": "pass"|"fail"|"blocked", "candidate": ID, "rejects": [worker...], "findings": [{"id", "revision", "status": "open"|"resolved", "evidence"}], "rulings": {"F1": "resolved"|"open"}, "note": TEXT}; a finding with no id is new and the board numbers it
+       board.py DIR ready NAME [COMMIT|HEAD] [--answers=JSON] [--declare=KIND:TARGET ...]  record readiness and tell the coordinator, the dependents it lets start, and the verifiers once every worker is ready; HEAD is the checkout's own commit. --answers answers each open finding, {"F1": {"status": "fixed"|"disputed", "evidence": TEXT}}; --declare takes rewrite:<path>, reformat:<path>, newline:<path> or removed:<symbol>, as prepare's --allow
        board.py DIR sync NAME [--check-only]      from NAME's checkout, merge the READY commits of its dependencies that HEAD lacks; --check-only lists them
        board.py DIR confirm NAME SEQ              accept an investigator finding and release its dependents
        board.py DIR revise NAME [REASON]           withdraw readiness before starting a fix
@@ -49,8 +50,10 @@ delivered,clipped}}}; a retired member's "stood" is the commit that counted as R
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
 `read` has shown it in full ("clipped" those it could show only in part); "ceiling" marks a read-only member whose context
 reached CONTEXT_STOP, and "why" says why a member was retired. A run's "killed" is the reason `kill` closed it, and
-"partial" {"reason","gaps":[[name,seq]]} what `close --partial` closed it with. A verifier's NOT PASSED records "survived"
-[[id,owner]], the ids its owner answered fixed that it keeps open, and "paused_run" when it paused the run. A READY with a commit records "revision",
+"partial" {"reason","gaps":[[name,seq]]} what `close --partial` closed it with. A verdict records "outcome", "candidate",
+"rejects", "raised" [{id,evidence,revision}], "rulings" {id: resolved|open}, "findings" (the ids it gave), and a fail "survived"
+[[id,owner]], the ids its owner answered fixed that it keeps open, and "paused_run" when it paused the run. A READY records
+"answers" {id: {status, evidence}} and "declares" ["KIND: target"]; one with a commit records "revision",
 and "base" and "except" when it can: the reporter's own work is `git log --first-parent --no-merges REVISION --not
 BASE EXCEPT...`.
 """
@@ -300,7 +303,7 @@ ARG_COUNTS = {
     "init": (1, None), "restore": (1, 1), "adopt": (2, None), "locate": (2, None),
     "agent-run": (2, 3), "started": (3, 4), "member": (1, None),
     "limit": (0, None), "dispatch": (0, 1), "plan": (0, 0), "attention": (0, 1), "retry": (1, 1),
-    "replace": (2, None), "post": (1, None), "ready": (1, 2), "revise": (1, None),
+    "replace": (2, None), "post": (1, None), "verdict": (1, 1), "ready": (1, None), "revise": (1, None),
     "confirm": (2, 2), "read": (1, 4), "show": (0, 2), "wake": (0, 0),
     "claim": (3, 3), "unclaim": (3, 3), "woke": (3, 3), "rearm": (2, None), "bind": (1, 1),
     "pause": (0, None), "resume": (0, 1), "close": (0, 1), "kill": (0, None), "status": (0, 0), "account": (3, 6), "tail": (0, 1),
@@ -678,6 +681,8 @@ def rejected(post, members):
     recorded = post.get("rejects")
     if isinstance(recorded, list) and all(isinstance(name, str) for name in recorded):
         return recorded
+    if "outcome" in post:  # a verdict action's post records whom it rejects, or rejects nobody
+        return []
     word = REPORT_WORD.match(post["text"])
     if not word or word[1] != "NOT PASSED" or members.get(post["agent"], {}).get("role") != "verifier":
         return []
@@ -987,8 +992,8 @@ def ignored(name, members, posts):
     return bool(unread_of(name, members, posts)) and members[name].get("told", {}).get("times", 0) >= WAKE_ATTEMPTS
 
 
-def verified_line(d, verifier, first):
-    """The current candidate when FIRST carries the line verify.py printed for it, passed by this verifier; else False."""
+def verified_pass(d, verifier, named):
+    """The current candidate when NAMED is its id and this verifier passed it; else False."""
     try:
         with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
             candidate = json.load(f)
@@ -996,12 +1001,11 @@ def verified_line(d, verifier, first):
         return False
     if not isinstance(candidate, dict):
         return False
-    line = "VERIFIED %s %s" % (candidate.get("candidate"), candidate.get("commit") or candidate.get("digest"))
-    if candidate.get("verified_by") != verifier or re.search(r"(?<!\w)%s(?!\w)" % re.escape(line), first) is None:
+    if candidate.get("verified_by") != verifier or candidate.get("candidate") != named:
         return False
     stale = stale_pass(d, candidate)
     if stale:
-        sys.exit("that VERIFIED is void: %s. Post NOT VERIFIED or a note, and wait for a new candidate." % stale)
+        sys.exit("that pass is void: %s. Give the verdict blocked, or post a note, and wait for a new candidate." % stale)
     return candidate
 
 
@@ -1076,9 +1080,9 @@ def void_pass(d, members, rejected_names=()):
 REQUEST = re.compile(r"\b(?:re-?)?(?:test|verify|review|run|check)\b", re.I)
 
 
-def answered(d, sender, first, members, posts):
+def answered(d, sender, named, members, posts):
     """The candidate VERIFIER SENDER's verdict answers, as (its id, the reports it held, why, the id on the table,
-    sure): the one FIRST (the verdict's first line) names; else the one the verifier is testing and has given no
+    sure): NAMED, the verdict's candidate, which must be one on record; else the one the verifier is testing and has given no
     verdict on, as verify.py records it; else the one the newest request it has read names, which is not sure; else
     the one on the table. A verdict written while a replacement was prepared answers the candidate it was about, not
     whatever is on the table by the time it is posted. All None when no candidate is being verified."""
@@ -1088,6 +1092,8 @@ def answered(d, sender, first, members, posts):
     except (FileNotFoundError, ValueError):
         candidate = None
     if not isinstance(candidate, dict) or not isinstance(candidate.get("candidate"), str):
+        if named is not None:  # a verdict on a candidate that is not on record is a mistyped id, never a verdict on none
+            sys.exit("no candidate %s is open to a verdict: none is, so leave candidate out. Nothing was posted" % named)
         return None, None, None, None, False
     # An accepted candidate is past any verdict: only the ones it replaced can still be answered, and such a verdict
     # holds no report (None), so it withdraws nothing the accepted one was made of.
@@ -1098,17 +1104,20 @@ def answered(d, sender, first, members, posts):
     if not accepted:
         known[current] = candidate.get("inputs")
 
-    def named(text):  # the newest known candidate TEXT names, the one on the table first
+    def cited(text):  # the newest known candidate TEXT names, the one on the table first
         found = [name for name in known if re.search(r"(?<![0-9A-Za-z])%s(?![0-9A-Za-z])" % re.escape(name), text)]
         return current if current in found else found[-1] if found else None
 
     def requested(text):  # only a request to test it: a post that merely mentions a candidate asks for nothing
-        return named(text) if REQUEST.search(text) else None
+        return cited(text) if REQUEST.search(text) else None
 
     reader = members.get(sender, {})
     asked = next((hit for p in reversed(posts) if p["seq"] <= reader.get("last_read_seq", 0) and p["agent"] != sender
                   and sender in p["to"] and (hit := requested(p["text"]))), None)
-    for answer, why, sure in ((named(first), "which its first line names", True),
+    if named is not None and named not in known:
+        sys.exit("no candidate %s is open to a verdict: give the id `prepare` printed (%s), or leave candidate out. "
+                 "Nothing was posted" % (named, ", ".join(sorted(known)) or "none is"))
+    for answer, why, sure in ((named, "which it names", True),
                               (reader.get("tested") if reader.get("tested") in known else None, "the one you tested last", True),
                               (asked, "the one the latest request you read names", False), (current, "", True)):
         if answer:
@@ -1228,7 +1237,7 @@ def unanswered(members, posts):
     pending = {}
     for post in posts:
         text = post["text"]
-        report = post.get("kind") or REPORT_WORD.match(text)
+        report = post.get("kind") or "outcome" in post or REPORT_WORD.match(text)
         asking = not report and asks(text)
         text = unquoted(text)  # `re #99` in a code span cites nothing
         sender = post["agent"]
@@ -1292,19 +1301,18 @@ def rework(state, posts):
             # New work: a verdict on it is a new failure, whatever candidate is on the table. A confirmed finding is
             # posted by the coordinator about its investigator.
             latest.pop(successor(post.get("subject", post["agent"]), members), None)
-        word = REPORT_WORD.match(post["text"])
         # What the post records makes it a verifier's, whatever its author's role is now; an older post records
         # nothing, and goes by the role.
-        if post["seq"] <= state.get("accepted_seq", 0) or not word or not (
-                "rejects" in post or post.get("rules") or members.get(post["agent"], {}).get("role") == "verifier"):
+        word = verdict_word(post, members)
+        if post["seq"] <= state.get("accepted_seq", 0) or not word:
             continue
-        if word[1] == "VERIFIED" and post.get("partial"):  # a partial pass clears only the workers it held
+        if word == "VERIFIED" and post.get("partial"):  # a partial pass clears only the workers it held
             for name in post.get("members", []):
                 failed.pop(successor(name, members), None)
                 latest.pop(successor(name, members), None)
-        elif word[1] == "VERIFIED":
+        elif word == "VERIFIED":
             failed, latest = {}, {}
-        elif word[1] == "NOT PASSED":
+        elif word == "NOT PASSED":
             for name in dict.fromkeys(successor(name, members) for name in rejected(post, members)):
                 # A verdict made with no candidate on the table is counted on its own.
                 if post.get("candidate") is None or latest.get(name) != post["candidate"]:
@@ -1373,6 +1381,154 @@ RESPONSE_LINE = re.compile(
     r"\[?%s\]?[ \t]*[:\-—–][ \t]*(fixed|disputed)\b[ \t]*(?:[:\-—–][ \t]*)?([^\n]*?)"
     r"(?=[ \t]+(?:[-*][ \t]*)?\[?F\d+\]?[ \t]*[:\-—–][ \t]*(?:fixed|disputed)\b|[ \t]*$)" % FINDING_ID, re.I | re.M | re.A)
 DISPUTE_PAUSE = 1  # reviews in a row that keep open what the worker disputed, before the run is paused
+# A verifier's verdict is the `verdict` action's fields; the first word of its text is written from them. An older post
+# carries no `outcome` and is read by that word, as it was written.
+OUTCOMES = {"pass": "VERIFIED", "fail": "NOT PASSED", "blocked": "NOT VERIFIED"}
+RULINGS, ANSWERS = ("resolved", "open"), ("fixed", "disputed")
+ID = re.compile(r"F[1-9]\d*")
+
+
+def verdict_word(post, members):
+    """VERIFIED, NOT PASSED or NOT VERIFIED when POST is a verifier's verdict, else None: the `outcome` the verdict
+    action records. An older post goes by its first word, when it records a verifier's verdict or its author is one."""
+    if "outcome" in post:
+        return OUTCOMES.get(post["outcome"])
+    word = REPORT_WORD.match(post["text"])
+    if word and word[1] in OUTCOMES.values() and (
+            "rejects" in post or post.get("rules") or members.get(post["agent"], {}).get("role") == "verifier"):
+        return word[1]
+    return None
+
+
+def one_of(value, allowed, what):
+    if value not in allowed:
+        raise ValueError("%s is one of %s, not %r" % (what, ", ".join(allowed), value))
+    return value
+
+
+# A verdict's or a READY's text fields are kept twice, in its text and its fields: bounded, so one record stays a
+# small part of what `tail` returns, and a defect's evidence points to a log rather than holding it.
+EVIDENCE_MAX, NOTE_MAX, FINDINGS_MAX = 4_000, 12_000, 40
+
+
+def plain(text, what, limit):
+    """TEXT when every reader can take it: UTF-8 can carry it (JSON can escape a lone surrogate, which no read could
+    print), and it is at most LIMIT characters. Raises ValueError otherwise."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("%s holds a character UTF-8 cannot carry, such as a lone surrogate" % what) from None
+    if len(text) > limit:
+        raise ValueError("%s is %d characters, over %d: put the rest in a file and name its path" % (what, len(text), limit))
+    return text
+
+
+def evidence(value, what):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("%s needs evidence: where, and the check that shows it" % what)
+    return plain(value.strip(), what + "'s evidence", EVIDENCE_MAX)
+
+
+def finding_id(value, what):
+    if not isinstance(value, str) or not ID.fullmatch(value.upper()):
+        raise ValueError("%s is a finding id the board gave, such as F1, not %r" % (what, value))
+    return value.upper()
+
+
+def verdict_fields(raw):
+    """The verdict action's input, a JSON object, checked for shape: {"outcome", "candidate", "rejects", "findings",
+    "rulings", "note"}. Raises ValueError with what is wrong. Whether the ids, workers and candidate are this run's is
+    the caller's to check, under the lock."""
+    try:
+        given = json.loads(raw)
+    except ValueError:
+        raise ValueError("a verdict is a JSON object") from None
+    if not isinstance(given, dict):
+        raise ValueError("a verdict is a JSON object")
+    extra = set(given) - {"outcome", "candidate", "rejects", "findings", "rulings", "note"}
+    if extra:
+        raise ValueError("a verdict takes outcome, candidate, rejects, findings, rulings and note, not %s" % ", ".join(sorted(extra)))
+    outcome = one_of(given.get("outcome"), tuple(OUTCOMES), "outcome")
+    candidate = given.get("candidate")
+    if candidate is not None and (not isinstance(candidate, str) or not re.fullmatch(r"[\w.-]{1,100}", candidate)):
+        raise ValueError("candidate is the id `prepare` printed")
+    rejects = given.get("rejects", [])
+    if not isinstance(rejects, list) or not all(isinstance(name, str) and name.strip() for name in rejects):
+        raise ValueError("rejects is a list of worker names")
+    rejects = list(dict.fromkeys(name.strip().lstrip("@").lower() for name in rejects))
+    if (outcome == "fail") != bool(rejects):
+        raise ValueError("a fail names the workers it rejects, and only a fail does" if outcome == "fail" or not rejects
+                         else "only a fail rejects workers")
+    findings, rulings = given.get("findings", []), given.get("rulings", {})
+    if not isinstance(findings, list) or not all(isinstance(entry, dict) for entry in findings):
+        raise ValueError("findings is a list of objects: id (none for a new one), revision, status, evidence")
+    if len(findings) > FINDINGS_MAX:
+        raise ValueError("a verdict holds at most %d findings: name the rest in one that points to a file" % FINDINGS_MAX)
+    if not isinstance(rulings, dict):
+        raise ValueError('rulings is an object such as {"F1": "resolved"}')
+    raised, ruled = [], {}
+    for name, ruling in rulings.items():
+        ruled[finding_id(name, "a ruling's key")] = (one_of(ruling, RULINGS, "a ruling"), "")
+    for index, entry in enumerate(findings, 1):
+        what = "finding %d" % index
+        extra = set(entry) - {"id", "revision", "status", "evidence"}
+        if extra:
+            raise ValueError("%s takes id, revision, status and evidence, not %s" % (what, ", ".join(sorted(extra))))
+        status = one_of(entry.get("status", "open"), RULINGS, what + "'s status")
+        record = {"evidence": evidence(entry.get("evidence"), what)}
+        if entry.get("id") is not None:
+            record["id"] = finding_id(entry["id"], what + "'s id")
+        if entry.get("revision") is not None:
+            if not isinstance(entry["revision"], str) or not COMMIT.fullmatch(entry["revision"].lower()):
+                raise ValueError("%s's revision is the full commit id it was judged on" % what)
+            record["revision"] = entry["revision"].lower()
+        if status == "resolved":
+            if "id" not in record:
+                raise ValueError("%s is resolved, so it names the id it closes" % what)
+            if ruled.get(record["id"], ("resolved",))[0] != "resolved":
+                raise ValueError("%s is both resolved and open" % record["id"])
+            ruled[record["id"]] = ("resolved", record["evidence"])
+        else:
+            raised.append(record)
+    if outcome != "fail" and raised:
+        raise ValueError("only a fail raises findings; rule on an id with rulings")
+    # A pass closes every finding it covers, whatever its rulings say: one it keeps open would read as a contradiction.
+    kept = sorted(name for name, (ruling, _) in ruled.items() if ruling == "open")
+    if outcome == "pass" and kept:
+        raise ValueError("a pass closes the findings it covers, so it keeps none open (%s): give a fail to keep one" % kept[0])
+    again = [entry["id"] for entry in raised if "id" in entry]
+    clash = sorted(set(again) & {name for name, (ruling, _) in ruled.items() if ruling == "resolved"}) or sorted(
+        {name for name in again if again.count(name) > 1})
+    if clash:
+        raise ValueError("%s is raised twice, or raised and resolved at once" % clash[0])
+    note = given.get("note", "")
+    if not isinstance(note, str):
+        raise ValueError("note is text")
+    note = plain(note.strip(), "note", NOTE_MAX)
+    return {"outcome": outcome, "candidate": candidate, "rejects": rejects, "raised": raised, "ruled": ruled,
+            "note": note}
+
+
+def verdict_text(given, candidate, line=""):
+    """The text every reader sees of a verdict, written from its fields: who it addresses and its word, each defect as
+    a bullet with its id, each ruling on a line of its own, then the note. LINE follows a pass's candidate id."""
+    head = " ".join("@" + name for name in given["rejects"]) or "@" + COORDINATOR
+    lines = [" ".join(part for part in (head, OUTCOMES[given["outcome"]], candidate, line) if part)]
+    for entry in given["raised"]:
+        body = entry["evidence"].replace("\n", "\n  ")
+        lines.append("- %s%s%s" % (entry["id"] + ": " if "id" in entry else "", body,
+                                   " (at %s)" % entry["revision"][:12] if "revision" in entry else ""))
+    lines += ["%s: %s%s" % (name, ruling, " — " + why.replace("\n", " ") if why else "")
+              for name, (ruling, why) in given["ruled"].items()]
+    return "\n".join(lines + (["", given["note"]] if given["note"] else []))
+
+
+def answers_of(post, known):
+    """{id: (fixed or disputed, the evidence)} for the ids in KNOWN that a READY answers: its `answers` field; an older
+    READY, which has none, by its lines."""
+    if "answers" not in post:
+        return answers_in(post["text"], known)
+    return {name: (answer["status"], answer["evidence"]) for name, answer in post["answers"].items() if name in known}
 
 
 def fenced(lines):
@@ -1453,55 +1609,6 @@ def tagged(text):
     return found
 
 
-def tag_findings(text, known, number, members=None):
-    """(TEXT with an id on each defect a NOT PASSED raises, the ids given), counting on from NUMBER. A defect is a
-    bullet at the start of a line; a verdict with none is one defect in prose, unless it only rules on ids in KNOWN.
-    A bullet that carries a known id raises that defect again, and an id the board never gave is replaced."""
-    lines, given = text.split("\n"), []
-
-    def fresh():
-        given.append("F%d" % (number + len(given)))
-        return given[-1]
-    bullets, quoted = False, quoted_code(lines)
-    for index, line in enumerate(lines):
-        mark = BULLET.match(line)
-        if not mark or index in quoted:
-            continue
-        if RULING_LINE.fullmatch(line):
-            continue
-        bullets = True
-        tag = ID_TAG.match(line, mark.end())
-        if tag and (tag[1] or tag[2]).upper() in known:
-            continue
-        lines[index] = "%s%s: %s" % (line[:mark.end()], fresh(), line[tag.end() if tag else mark.end():])
-    word = REPORT_WORD.match(lines[0])
-    if not bullets and word:
-        rest = lines[0][word.end():]
-        whole = re.match(r"[ \t]*\[(F\d+)\]", rest, re.I | re.A)
-        about = {name.upper() for name in re.findall(FINDING_ID + r"\]?[ \t]*[:\-—–\]]", unfenced(text, include_indented=True), re.I | re.A)} & known
-        if whole and whole[1].upper() not in known:
-            rest = rest[whole.end():]  # an id the board never gave
-        # A verdict that only closes known ids says what is wrong in its prose: that is a new defect.
-        rulings = rulings_in(text)
-        routing = RESERVED | (
-            set(members) | {entry["group"] for entry in members.values() if entry.get("group")}
-            if members else set()
-        )
-        def strip_routing(line):
-            return MENTION.sub(
-                lambda m: "" if m[1].lower() in routing or m[1].lower().rstrip("-_") in routing else m[0],
-                line,
-            ).strip(" \t.:,;—–-")
-
-        has_prose = bool(strip_routing(rest)) or any(
-            index not in quoted and not RULING_LINE.fullmatch(line) and bool(strip_routing(line))
-            for index, line in enumerate(lines[1:], start=1)
-        )
-        if has_prose and not any(rulings.get(name) != "resolved" for name in about):
-            lines[0] = "%s [%s]%s" % (lines[0][:word.end()], fresh(), rest)
-    return "\n".join(lines), given
-
-
 def ledger(state, posts):
     """{id: finding} for every defect raised since the last accepted candidate, in the order raised. A finding holds
     its owners, text, the post that raised it, whether it is open, the reviews in a row that kept it
@@ -1514,16 +1621,18 @@ def ledger(state, posts):
             worker = successor(post.get("subject", post["agent"]), members)
             latest.pop(worker, None)
             owed = {name: f for name, f in found.items() if f["open"] and worker in f["owners"]}
-            answers = answers_in(post["text"], owed.keys())
+            answers = answers_of(post, owed.keys())
             for name, finding in owed.items():  # an open id the report leaves out, or answers with no evidence, is unanswered
                 finding["answers"][worker] = (*answers.get(name, ("missing", "")), post["seq"])
             continue
         # Only what the post itself records makes it a verifier's verdict or ruling: its author's role may have changed
-        # since, and a later change neither erases a defect nor turns a worker's word into a ruling.
-        if "rejects" not in post and not post.get("rules"):
+        # since, and a later change neither erases a defect nor turns a worker's word into a ruling. A verdict action's
+        # post is read by its fields alone; an older one by its text.
+        fields = "outcome" in post
+        if not fields and "rejects" not in post and not post.get("rules"):
             continue
-        word = REPORT_WORD.match(post["text"])
-        if word and word[1] == "VERIFIED":  # a pass closes what it covers: the verifier saw every open id and passed
+        word = OUTCOMES.get(post["outcome"]) if fields else (w := REPORT_WORD.match(post["text"])) and w[1]
+        if word == "VERIFIED":  # a pass closes what it covers: the verifier saw every open id and passed
             for finding in found.values():
                 # Owners are their successors' (as a NOT PASSED's are below), so the workers a pass covered are too.
                 if not post.get("partial") or set(finding["owners"]) <= {successor(m, members) for m in post.get("members", [])}:
@@ -1531,11 +1640,10 @@ def ledger(state, posts):
                     finding["streak"] = 0
                     finding["answers"] = {}
             continue
-        rulings = rulings_in(post["text"])
+        rulings = post.get("rulings", {}) if fields else rulings_in(post["text"])
         # A replaced worker's findings are its successor's: the defects are still in the work it took over.
-        names = ([successor(name, members) for name in rejected(post, members)]
-                 if word and word[1] == "NOT PASSED" else [])
-        if not names and word and word[1] == "NOT PASSED":
+        names = [successor(name, members) for name in rejected(post, members)] if word == "NOT PASSED" else []
+        if not names and word == "NOT PASSED":
             continue  # a verdict on a candidate since replaced reviewed none of the standing work: it rules on nothing
         if not names:  # any other post of a verifier's can close an id, and nothing more
             for name, ruling in rulings.items():
@@ -1544,11 +1652,15 @@ def ledger(state, posts):
                     found[name]["streak"] = 0
                     found[name]["answers"] = {}
             continue
-        raised = dict(tagged(post["text"]))
+        raised = ({entry["id"]: entry["evidence"] for entry in post.get("raised", [])} if fields
+                  else dict(tagged(post["text"])))
         # A second verdict on one candidate, such as test results added to a source review, is the same review.
         again = post.get("candidate") is not None and all(latest.get(name) == post["candidate"] for name in names)
         for name, finding in found.items():
             if not set(finding["owners"]) & set(names):
+                # A verdict action's post closes an id it resolves, whoever owns it, as a verifier's other posts do.
+                if fields and finding["open"] and rulings.get(name) == "resolved":
+                    finding.update(open=False, streak=0, answers={})
                 continue
             if not finding["open"] and name not in raised:  # raising a closed id again reopens it; a bare ruling does not
                 continue
@@ -1571,10 +1683,11 @@ def ledger(state, posts):
                 for owner in names:  # a verdict about one owner leaves another's answer still to be judged
                     if owner in finding["owners"]:
                         finding["judged"][owner] = post["seq"]
+        commits = {entry["id"]: entry["revision"] for entry in post.get("raised", []) if entry.get("revision")}
         for name in post.get("findings", []):
             found[name] = {"id": name, "owners": names, "text": raised.get(name, ""), "seq": post["seq"], "open": True,
                            "streak": 0, "judged": dict.fromkeys(names, post["seq"]), "answers": {},
-                           "by": post["agent"]}
+                           "by": post["agent"], **({"revision": commits[name]} if name in commits else {})}
         for name in names:
             latest[name] = post.get("candidate")
     # A member retired with no successor takes its findings with it: nobody is left to answer them.
@@ -1634,7 +1747,7 @@ def attention(state, posts, d=None):
             verifier_name = successor(finding["by"], members)
             items.append({"kind": "dispute", "member": owners[0], "seq": max(finding["judged"].values()),
                           "text": "@%s disputes %s and @%s keeps it open: %s. Settle it: decide, or give a consultant the "
-                                  "finding and both positions. Then resume, and have @%s post `%s: resolved` or tell @%s to fix it"
+                                  "finding and both positions. Then resume, and have @%s rule {\"%s\": \"resolved\"} in a verdict or tell @%s to fix it"
                                   % (owners[0], finding["id"], verifier_name, finding["text"][:160] or "see the post",
                                      verifier_name, finding["id"], owners[0])})
     usage = state.get("usage", {})
@@ -1703,11 +1816,7 @@ def attention(state, posts, d=None):
                 items.append({"kind": "blocked", "member": name, "seq": last[-1] if last else 0,
                               "text": "@%s waits for @%s, which %s" % (name, dep, why)})
     def passed(post):  # a partial candidate's pass is not the run's
-        protocol = REPORT_WORD.match(post["text"])
-        return ((members.get(post["agent"], {}).get("role") == "verifier"
-                 or "rejects" in post or bool(post.get("rules")))
-                and protocol and protocol[1] == "VERIFIED"
-                and not post.get("partial"))
+        return verdict_word(post, members) == "VERIFIED" and not post.get("partial")
 
     verified = [p for p in posts if passed(p)]
     candidate = None
@@ -1774,9 +1883,10 @@ def journal_view(posts):
     whole journal, and the post they are counted through, so the pane joins them only to the tail that ends there."""
     reported = {}
     for post in posts:
-        word = REPORT_WORD.match(post["text"])
-        if word and word[1] != "BRIEF":  # each member's last report, for a closed run's roster
-            reported[post["agent"]] = {"seq": post["seq"], "word": word[1], "partial": bool(post.get("partial")),
+        # a verdict action's post by its recorded outcome, an older one by its first word
+        word = OUTCOMES.get(post.get("outcome")) or (w := REPORT_WORD.match(post["text"])) and w[1]
+        if word and word != "BRIEF":  # each member's last report, for a closed run's roster
+            reported[post["agent"]] = {"seq": post["seq"], "word": word, "partial": bool(post.get("partial")),
                                        "members": post.get("members", [])}
     routes = edges(posts)
     # The pane reads at most 4 MiB of a command's output, and a report cut short is no report: its attention items
@@ -2485,7 +2595,7 @@ def main(argv):
         members = state["members"]
         budget, total = budget_usage(state)
         over_budget = bool(budget and total >= budget)
-        if state.get("closed") and cmd in {"member", "started", "replace", "post", "limit", "retry", "pause", "resume"}:
+        if state.get("closed") and cmd in {"member", "started", "replace", "post", "verdict", "limit", "retry", "pause", "resume"}:
             sys.exit("the run is closed")
 
         def unread(name):
@@ -2542,8 +2652,8 @@ def main(argv):
                 save(d, state)
             print("posted #%d -> %s" % (post["seq"], " ".join("@" + t for t in recipients) or "nobody"))
             event(d, "post", seq=post["seq"], sender=sender, to=recipients,
-                  word=(REPORT_WORD.match(text) or [None, post.get("kind", "")])[1],
-                  **{key: post[key] for key in ("rejects", "candidate", "requests", "findings") if post.get(key)})
+                  word=OUTCOMES.get(post.get("outcome")) or (REPORT_WORD.match(text) or [None, post.get("kind", "")])[1],
+                  **{key: post[key] for key in ("outcome", "rejects", "candidate", "requests", "findings", "rulings") if post.get(key)})
             # Only to whoever ran the command. Seen live: a worker's `ready` posted the planned candidate in the
             # coordinator's name, printed the coordinator's backlog, and the worker read the board again at 150k tokens.
             owed = unread(sender) if told else []
@@ -3262,8 +3372,8 @@ def main(argv):
                          "Read them before you start, with the show command for %s, and do not redo what they report as done.%s%s"
                          % (new, old, body, old, history, old,
                             " It left these posts addressed to it unread or unanswered, which are now yours to answer: %s." % owed if owed else "",
-                            "\nThe verifier's open findings on this work are yours. Answer each in your READY, as `F1: fixed — "
-                            "<evidence>` or `F1: disputed — <evidence>`:\n- " + "\n- ".join(inherited) if inherited else ""),
+                            "\nThe verifier's open findings on this work are yours. Answer each in your READY's answers, "
+                            "{\"F1\": {\"status\": \"fixed\" or \"disputed\", \"evidence\": \"...\"}}:\n- " + "\n- ".join(inherited) if inherited else ""),
                          [new], save_roster=True)
             print("spawn @%s as swarm:%s, then record its id" % (new, kind_of(entry)))
             try:
@@ -3277,17 +3387,19 @@ def main(argv):
                 # accepted candidate asks for no test.
                 run_plan(COORDINATOR)
 
-        elif cmd == "post":
+        elif cmd in {"post", "verdict"}:
             sender = known(args[0])
             if members[sender].get("killed"):
                 sys.exit(f"@{sender} has been retired")
+            if cmd == "verdict" and members[sender].get("role") != "verifier":
+                sys.exit("only a verifier gives a verdict")
             text = " ".join(args[1:]).strip()
             if not text:
                 sender_id = members[sender].get("id")
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 text = sys.stdin.read().strip()
                 if not text:
-                    sys.exit("empty post")
+                    sys.exit("a verdict is a JSON object on stdin" if cmd == "verdict" else "empty post")
                 state, posts = relocked()
                 members = state["members"]
                 if state.get("closed"):
@@ -3299,6 +3411,18 @@ def main(argv):
             # The command as typed, before a verdict's defects are numbered: the same one typed again after it was cut
             # short is the post a load has since recovered, and adds no second one.
             submitted = hashlib.sha256(json.dumps([sender, text]).encode()).hexdigest()
+            given = None
+            if cmd == "verdict":
+                try:
+                    given = verdict_fields(text)
+                except ValueError as error:
+                    sys.exit("%s. Nothing was posted" % error)
+                if members[sender].get("role") != "verifier":
+                    sys.exit("only a verifier gives a verdict")
+                for name in given["rejects"]:  # named by the verifier, so an investigator's work is rejectable too
+                    entry = members.get(name)
+                    if not entry or entry.get("role") != "worker" or entry.get("consult") == "1":
+                        sys.exit("@%s is no worker whose work a verdict rejects. Nothing was posted" % name)
             # Kept until its sender types again, however many posts others add meanwhile: by its saved number, not by
             # being the newest. Typed again it is acknowledged, once; anything else from that sender ends the wait.
             recovered = state.get("recovered_post")
@@ -3310,23 +3434,31 @@ def main(argv):
                     print("posted #%d -> %s" % (at, " ".join("@" + t for t in posts[at - 1]["to"]) or "nobody"))
                     return
             # A report typed as a post records no readiness: verification would wait for it forever.
-            protocol = REPORT_WORD.match(text)
-            word = protocol[1] if protocol else ""
+            protocol = None if given else REPORT_WORD.match(text)
+            word = OUTCOMES[given["outcome"]] if given else protocol[1] if protocol else ""
+            if not given and members[sender].get("role") == "verifier" and word in OUTCOMES.values():
+                sys.exit("%s is a verdict, and a verdict is the verdict action: outcome pass, fail or blocked, with its "
+                         "candidate, the workers it rejects, its findings and its rulings. Nothing was posted" % word)
+            if not given and members[sender].get("role") == "verifier" and rulings_in(text):
+                sys.exit("a ruling on a finding is a verdict's rulings field, such as {\"F1\": \"resolved\"}: in a post it "
+                         "closes nothing. Nothing was posted")
             if sender != COORDINATOR and (word in {"READY", "REVISE"} or (word == "FINDING" and kind_of(members[sender]) == "investigator")):
                 if members[sender].get("role") != "worker":
                     sys.exit("%s is a worker's report and records nothing from a verifier, whose verdict is VERIFIED, "
                              "NOT PASSED or NOT VERIFIED. Start the post with another word" % word)
                 how = "ready %s (report on stdin)" % sender if word in {"READY", "FINDING"} else "revise %s <reason>" % sender
                 sys.exit("this is a plain post, so it records no readiness. Use: board.py DIR %s" % how)
-            # VERIFIED counts only as the line verify.py returns for a candidate it tested.
-            first = text.split("\n")[0]
-            if word == "VERIFIED" and members[sender].get("role") != "verifier":
-                sys.exit("only a verifier can post VERIFIED")
-            passed = word == "VERIFIED" and verified_line(d, sender, first)
+            # A pass counts only for the candidate verify.py tested and recorded as this verifier's pass.
+            if word == "VERIFIED" and not given:
+                sys.exit("only a verifier's verdict action can pass a candidate")
+            passed = word == "VERIFIED" and verified_pass(d, sender, given["candidate"])
             if word == "VERIFIED" and not passed:
-                sys.exit("VERIFIED must be the line the coordinator's verify command returns: VERIFIED <candidate> <digest>. "
-                         "Wait for the candidate; report anything else as NOT VERIFIED or as a note. "
-                         "A pass a later NOT PASSED or NOT VERIFIED withdrew is restored only by running the test again.")
+                sys.exit("a pass names the candidate `verify.py test` passed for you. Wait for the candidate; report anything "
+                         "else as blocked or as a note. A pass a later fail or blocked verdict withdrew is restored only by "
+                         "running the test again.")
+            if given:
+                text = verdict_text(given, given["candidate"], passed and (passed.get("commit") or passed.get("digest")) or "")
+            first = text.split("\n")[0]
             recipients = [name for name in targets(text, members, sender=sender) if name != sender]
             if sender == COORDINATOR and word == "BRIEF" and (order := SHELL_ORDER.search(text) or SHELL_WITH.search(text) or SHELL_SPAN.search(text)):
                 # Refused, the brief is corrected in the same step. Seen live: three investigators told to read
@@ -3340,14 +3472,18 @@ def main(argv):
                                 ", ".join(sorted({kind_of(members[name]) + "s" for name in without})),
                                 "it" if len(without) == 1 else "them", next(part for part in order.groups() if part).strip()))
             stuck, verdict = "", {}
+            if given:  # read by the board from these fields alone; the text is written from them
+                verdict = {"outcome": given["outcome"], "rulings": {name: ruling for name, (ruling, _) in given["ruled"].items()}}
+                if passed:
+                    verdict.update(candidate=passed["candidate"], digest=passed.get("commit") or passed.get("digest"))
             if passed and passed.get("partial"):  # a pass of some workers' pieces, never the run's
-                verdict = {"partial": True, "members": passed.get("members", [])}
-            if word == "NOT PASSED" and members[sender].get("role") == "verifier":
-                verdict["rejects"] = rejected({"agent": sender, "text": text, "to": recipients}, members)
+                verdict.update(partial=True, members=passed.get("members", []))
+            if word == "NOT PASSED" and given:
+                verdict["rejects"] = list(given["rejects"])
             answer = why = current = None
             should_void = False
-            if word in {"NOT PASSED", "NOT VERIFIED"} and members[sender].get("role") == "verifier":
-                answer, held, why, current, sure = answered(d, sender, first, members, posts)
+            if word in {"NOT PASSED", "NOT VERIFIED"} and given:
+                answer, held, why, current, sure = answered(d, sender, given["candidate"], members, posts)
                 if answer:  # the candidate a verdict answers, so `resume` knows whose review is finished
                     verdict["candidate"] = answer
                 if answer and current is None:
@@ -3382,20 +3518,31 @@ def main(argv):
             done = bool(done) and done in (answer, passed and passed.get("candidate"))
             if done:
                 del members[sender]["tested"]
-            if members[sender].get("role") == "verifier" and (word == "VERIFIED" or rulings_in(text)):
-                verdict["rules"] = True  # a verifier's when written: a later change of its role undoes no ruling
-            given = []
-            if word == "NOT PASSED" and verdict.get("rejects"):
-                # Each defect gets its id here, in the text every reader sees: the worker answers by id, and the next
-                # verdict rules by id.
+            new = []
+            if given:
+                standing = ledger(state, posts)
+                unknown = sorted(set(given["ruled"]) - set(standing), key=lambda name: int(name[1:]))
+                if unknown:
+                    sys.exit("%s is no finding of this run since the last accepted candidate. Nothing was posted" % unknown[0])
+            if given and word == "NOT PASSED" and verdict.get("rejects"):
+                # Each new defect gets its id here: the worker answers by id, and the next verdict rules by id. Ids come
+                # from the board alone; one raised again must be an id of a worker this verdict rejects.
                 number = 1 + max((int(name[1:]) for entry in posts for name in entry.get("findings", [])), default=0)
-                # Only a defect of the workers this verdict rejects is raised again by its id: another worker's id on a
-                # bullet here is a new defect, which the rejected worker has to answer.
                 owners = {successor(name, members) for name in verdict["rejects"]}
-                text, given = tag_findings(text, {name for name, finding in ledger(state, posts).items()
-                                                  if owners & set(finding["owners"])}, number, members=members)
-                if given:
-                    verdict["findings"] = given
+                for entry in given["raised"]:
+                    if "id" not in entry:
+                        entry["id"] = "F%d" % (number + len(new))
+                        new.append(entry["id"])
+                    elif not owners & set(standing.get(entry["id"], {}).get("owners", ())):
+                        sys.exit("%s is no finding of %s: give a new defect no id, and the board numbers it. Nothing was "
+                                 "posted" % (entry["id"], ", ".join("@" + name for name in sorted(owners))))
+                if new:
+                    verdict["findings"] = new
+            if given:
+                verdict["raised"] = given["raised"]
+                text = verdict_text(given, answer or given["candidate"],
+                                    passed and (passed.get("commit") or passed.get("digest")) or "")
+            if word == "NOT PASSED" and verdict.get("rejects"):
                 # What a fix did not settle, kept on the post: the ledger forgets it at the next accepted candidate.
                 seq = len(posts) + 1
                 was = ledger(state, posts)
@@ -3444,9 +3591,9 @@ def main(argv):
                       "stands, post to it apart from the verdict" % (
                           " and ".join("@" + name for name in spared) + (" is" if len(spared) == 1 else " are"),
                           ", ".join("@" + name for name in verdict["rejects"])))
-            if given:
-                print("recorded: %s. The worker answers each id in its next READY; `%s: resolved` on a line of a post "
-                      "of yours closes one" % (", ".join(given), given[0]))
+            if new:
+                print("recorded: %s. The worker answers each id in its next READY; a verdict's rulings close one, "
+                      "such as {\"%s\": \"resolved\"}" % (", ".join(new), new[0]))
             if stuck:
                 print("paused: %s. The coordinator asks the user how to go on" % stuck)
 
@@ -3456,11 +3603,42 @@ def main(argv):
             if state.get("closed") or member.get("role") != "worker" or member.get("killed"):
                 sys.exit("only an active worker of an open run can " + cmd)
             if cmd == "ready":
+                answers, declares, rest = {}, [], []
+                for arg in args[1:]:
+                    if arg.startswith("--answers="):
+                        try:
+                            raw = json.loads(arg[len("--answers="):])
+                        except ValueError:
+                            raw = None
+                        if not isinstance(raw, dict) or not all(isinstance(one, dict) and set(one) <= {"status", "evidence"}
+                                                                for one in raw.values()):
+                            sys.exit('--answers is a JSON object, {"F1": {"status": "fixed" or "disputed", "evidence": '
+                                     '"<where, and the check that shows it>"}}. Nothing was posted')
+                        try:
+                            answers.update({finding_id(name, "an answer's key"): {
+                                "status": one_of(one.get("status"), ANSWERS, name + "'s status"),
+                                "evidence": evidence(one.get("evidence"), "the answer to " + name)} for name, one in raw.items()})
+                        except ValueError as error:
+                            sys.exit("%s. Nothing was posted" % error)
+                    elif arg.startswith("--declare="):
+                        declares.append(arg[len("--declare="):])
+                    elif arg.startswith("--"):
+                        sys.exit("ready takes --answers=JSON and --declare=KIND:TARGET, not %s" % arg.split("=")[0])
+                    else:
+                        rest.append(arg)
+                if len(rest) > 1:
+                    sys.exit("ready takes one commit")
+                if declares:
+                    import verify  # late: verify.py imports this module
+                    try:
+                        declares = verify.allowances(declares)
+                    except ValueError as error:
+                        sys.exit(str(error).replace("--allow", "--declare") + ". Nothing was posted")
                 through = readiness(members, posts)
                 blocked = unmet(member, members, through)
                 if blocked:
                     sys.exit("waiting for " + ", ".join(blocked))
-                revision = args[1] if len(args) > 1 else None
+                revision = rest[0] if rest else None
                 if revision is not None and (member.get("writes") == "0" or kind_of(member) in READ_ONLY):
                     sys.exit("a read-only report cannot include a commit")
                 if revision not in (None, "HEAD"):
@@ -3583,12 +3761,13 @@ def main(argv):
                 owed = {name: finding for name, finding in ledger(state, posts).items()
                         if finding["open"] and sender in finding["owners"]
                         and kind_of(member) != "investigator" and member.get("consult") != "1"}
-                silent = sorted(owed.keys() - answers_in(report, owed.keys()).keys(), key=lambda name: int(name[1:]))
+                silent = sorted(owed.keys() - answers.keys(), key=lambda name: int(name[1:]))
                 if silent:
-                    sys.exit("the report leaves open findings unanswered: %s. Give each a line: `%s: fixed — <where, and "
-                             "the check that shows it>`, or `%s: disputed — <the evidence that it is no defect>`. Nothing "
+                    sys.exit("the report leaves open findings unanswered: %s. Answer each in answers (the board tool's "
+                             "field, or --answers=JSON): {\"%s\": {\"status\": \"fixed\", \"evidence\": \"<where, and the check "
+                             "that shows it>\"}}, or status \"disputed\" with the evidence that it is no defect. Nothing "
                              "was posted" % ("; ".join("%s (%s)" % (name, owed[name]["text"][:120] or "post #%d" % owed[name]["seq"])
-                                                       for name in silent), silent[0], silent[0]))
+                                                       for name in silent), silent[0]))
                 if kind_of(member) == "investigator":
                     # A new finding withdraws the one the coordinator confirmed: whoever built on that one hears,
                     # as it would of a `revise`.
@@ -3599,9 +3778,13 @@ def main(argv):
                             "coordinator confirms this one.\n" if confirmed else "")
                     post_message(sender, "FINDING awaiting coordinator review\n" + note + report, told, kind="finding")
                     return
-                text = "READY" + (" " + revision if revision else "") + "\n" + report
+                # The answers and declarations are fields the board reads; the lines are for the reader.
+                text = "\n".join(["READY" + (" " + revision if revision else ""), report]
+                                 + ["%s: %s — %s" % (name, one["status"], one["evidence"].replace("\n", " "))
+                                    for name, one in answers.items()] + declares)
+                fields = {"answers": answers, **({"declares": declares} if declares else {})}
             else:
-                revision, conflicts, base, exclude, start = None, {}, None, [], None
+                revision, conflicts, base, exclude, start, fields = None, {}, None, [], None, {}
                 text = ("REVISE " + " ".join(args[1:])).strip()
             # An investigator withdrawing a finding nobody confirmed changes nothing for anyone but the coordinator.
             notify = kind_of(member) != "investigator" or sender in readiness(members, posts)
@@ -3618,7 +3801,7 @@ def main(argv):
                               or (name == COORDINATOR and kind_of(member) == "investigator")]
             if cmd == "ready" and kind_of(member) != "investigator" and not is_consultant:
                 recipients.extend(name for name in targets(report, members, sender=sender) if name != sender and name not in recipients)
-            post_message(sender, text, recipients, kind=cmd, revision=revision, **({"conflicts": conflicts} if conflicts else {}),
+            post_message(sender, text, recipients, kind=cmd, revision=revision, **fields, **({"conflicts": conflicts} if conflicts else {}),
                          **({"base": base} if base else {}), **({"except": exclude} if exclude else {}))
             if start:
                 save(d, state)
@@ -4079,10 +4262,8 @@ def main(argv):
                 # confirmation or an answer, or already owed a wake needs no turn.
                 ready, reports = readiness(members, posts), latest_reports(posts)
                 asking = {asker for _, asker, _ in unanswered(members, posts)}
-                verified_seq = max((p["seq"] for p in posts if (members.get(p["agent"], {}).get("role") == "verifier"
-                                                                or "rejects" in p or bool(p.get("rules")))
-                                    and (w := REPORT_WORD.match(p["text"])) and w[1] in {"VERIFIED", "NOT PASSED", "NOT VERIFIED"}
-                                    and not (w[1] == "VERIFIED" and p.get("partial"))), default=0)  # a partial pass is not the run's
+                verified_seq = max((p["seq"] for p in posts if (w := verdict_word(p, members))
+                                    and not (w == "VERIFIED" and p.get("partial"))), default=0)  # a partial pass is not the run's
                 # A verifier is told of the work once every worker is ready (see `ready`): before that it was not
                 # reviewing anything a pause could have stopped.
                 unverified = any(p["seq"] > verified_seq for n, p in ready.items() if members.get(n, {}).get("consult") != "1") and all(
@@ -4104,9 +4285,8 @@ def main(argv):
                     asked = max((p["seq"] for p in posts if tested and name in p["to"] and tested in p["text"]
                                  and REQUEST.search(p["text"])), default=0)
                     return bool(asked) and not any(
-                        p["seq"] > asked and p["agent"] == name and (w := REPORT_WORD.match(p["text"]))
-                        and w[1] in {"VERIFIED", "NOT PASSED", "NOT VERIFIED"}
-                        and (p.get("candidate") == tested or tested in p["text"].split("\n")[0])
+                        p["seq"] > asked and p["agent"] == name and verdict_word(p, members)
+                        and (p.get("candidate") == tested or ("outcome" not in p and tested in p["text"].split("\n")[0]))
                         # a NOT PASSED of workers this candidate does not hold leaves its review unfinished
                         and (not p.get("rejects") or set(p["rejects"]) & set(candidate["inputs"])) for p in posts)
 

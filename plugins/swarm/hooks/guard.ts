@@ -797,7 +797,11 @@ export function waitsOnLooseMatch(command: string): boolean {
 // The board commands a member may type in Bash: reading, and its own posts and reports, as the board tool takes
 // them. Those that name a member name itself.
 const MEMBER_READS = new Set(['show', 'status', 'plan', 'attention', 'tail'])
-const MEMBER_OWN = new Set(['read', 'post', 'ready', 'revise', 'sync'])
+const MEMBER_OWN = new Set(['read', 'post', 'verdict', 'ready', 'revise', 'sync'])
+// A verifier's own board writes, its posts and its verdicts, and the one of them no other member gives: readiness is
+// a worker's, a verdict a verifier's alone.
+const VERIFIER_ONLY = new Set(['verdict'])
+const VERIFIER_OWN = new Set(['read', 'post', ...VERIFIER_ONLY])
 /** Whether WORD's last path part is a glob that FILE's name matches: `board.p?`, `boar*`, `[b]oard.py`. */
 const GLOB_WILDCARDS: Readonly<Record<string, string>> = { '*': '.*', '?': '.' }
 function globNames(word: string, file: string): boolean {
@@ -898,9 +902,10 @@ export function actsAsAnother(
         return `the board's ${call.action} targets "${call.dir}", and @${name} may only access its own run, typed as its absolute path (${canonicalAuth})`
       }
       if (MEMBER_READS.has(call.action)) continue
-      const own = MEMBER_OWN.has(call.action) && !(isVerifier && call.action !== 'read' && call.action !== 'post')
+      const own = isVerifier ? VERIFIER_OWN.has(call.action) : MEMBER_OWN.has(call.action) && !VERIFIER_ONLY.has(call.action)
       const named = withoutRedirects(shellWords(call.rest)).words.slice(1).find(word => !word.startsWith('-'))?.replace(/^@/, '').toLowerCase()
-      if (!own) return `the board's ${call.action} is the coordinator's${isVerifier && MEMBER_OWN.has(call.action) ? ', and a verifier reports with post' : ''}`
+      if (!own && VERIFIER_ONLY.has(call.action)) return `the board's ${call.action} is a verifier's alone`
+      if (!own) return `the board's ${call.action} is the coordinator's${isVerifier && MEMBER_OWN.has(call.action) ? ', and a verifier reports with verdict' : ''}`
       if (named !== name) return `the board's ${call.action} names @${named ?? '?'}, and @${name} acts only as itself`
     } else if (launches(words, 'board.py', command)) return unread('board')
     const verify = launches(words, 'verify.py', command)

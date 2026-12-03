@@ -24,7 +24,7 @@ import time
 import uuid
 
 sys.dont_write_bytecode = True
-from board import REPORT_WORD, atomic_write, dependencies, latest_reports, ledger, load, load_state, private, readiness, save, shown, unfenced, withdrawn_in
+from board import atomic_write, verdict_word, dependencies, latest_reports, ledger, load, load_state, private, readiness, save, shown, unfenced, withdrawn_in
 
 GIT_ENV_STRIP = {
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
@@ -494,11 +494,21 @@ TS_EXPORT = re.compile(r"\s*export\s+(?:(?:default|declare|async|abstract)\s+)*(
 NAME = r"[A-Za-z_$][\w$]*"
 
 
-def declared(*texts):
-    """{REWRITE, REFORMAT, REMOVED, NEWLINE: what TEXTS declare}: the symbol for REMOVED; for the others the rest of
-    the line, which may go on to say why, a leading ./ and the punctuation around it dropped. Each text is read by
-    itself, so a code fence one report leaves open hides nothing in the next."""
+def declared(*sources):
+    """{REWRITE, REFORMAT, REMOVED, NEWLINE: what SOURCES declare}. A READY posted with the ready action's fields declares
+    its `declares` alone, each `KIND: target` as `allowances` writes them. A text, an older READY's or the coordinator's
+    allowances, declares by its lines: the symbol for REMOVED; for the others the rest of the line, which may go on to
+    say why, a leading ./ and the punctuation around it dropped. Each text is read by itself, so a code fence one report
+    leaves open hides nothing in the next."""
     found = {"REWRITE": set(), "REFORMAT": set(), "REMOVED": set(), "NEWLINE": set()}
+    texts = []
+    for source in sources:
+        if isinstance(source, dict) and "answers" in source:
+            for line in source.get("declares", []):
+                kind, _, value = line.partition(": ")
+                found[kind].add(value[2:] if value.startswith("./") else value)
+        else:
+            texts.append(source["text"] if isinstance(source, dict) else source)
 
     def bare(value):
         value = value.strip("`'\"")
@@ -791,8 +801,8 @@ def caller_issues(root, revisions, excluded, allowed):
 def hygiene_issues(root, base, commit, reports, skip):
     """What is wrong with the shape of the candidate's change against BASE, one line for each defect: a file rewritten
     whole, a trailing newline lost, formatting mixed with real changes, a removed public symbol something still
-    imports. COMMIT is the candidate's, or None when the candidate is the checkout's own files. REPORTS are the texts of
-    the READY reports and the coordinator's allowances, whose REWRITE:, REFORMAT: and REMOVED: lines declare a case as meant. SKIP is what `not_source`
+    imports. COMMIT is the candidate's, or None when the candidate is the checkout's own files. REPORTS are the READY
+    posts and the coordinator's allowances, which declare a case as meant (see `declared`). SKIP is what `not_source`
     returns."""
     revisions = [base, commit] if commit else [base]
     excluded = [":(top,literal,exclude)" + os.fsdecode(b"/".join(path)) for path in skip]
@@ -878,8 +888,8 @@ def check_hygiene(run, root, base, commit, recorded, skip, allowed=()):
                     if name not in recorded and post.get("revision")
                     and git(root, "merge-base", "--is-ancestor", post["revision"], commit, optional=True) is not None
                     and git(root, "merge-base", "--is-ancestor", post["revision"], base, optional=True) is None}
-    texts = [*(post["text"] for post in posts if post["seq"] in reports), "\n".join(allowed)]
-    issues = hygiene_issues(root, base, commit, texts, skip)
+    sources = [*(post for post in posts if post["seq"] in reports), "\n".join(allowed)]
+    issues = hygiene_issues(root, base, commit, sources, skip)
     if issues:
         raise ValueError("the candidate is not ready for a verifier:\n- %s\nSend each to its worker; a new READY and a new "
                          "`prepare` follow the fix. One you have checked yourself, such as a caller a passing type check "
@@ -2344,19 +2354,19 @@ def accept(run, project, identifier):
             (
                 p["seq"]
                 for p in posts
-                if state["members"].get(p["agent"], {}).get("role") == "verifier"
-                and (word := REPORT_WORD.match(p["text"]))
-                and word[1] in {"NOT PASSED", "NOT VERIFIED"}
+                if verdict_word(p, state["members"]) in {"NOT PASSED", "NOT VERIFIED"}
                 and p.get("candidate") in (None, identifier)  # a late verdict on a candidate this one replaced
             ),
             default=0,
         )
         cutoff_seq = max(latest_input_seq, latest_rejection_seq)
+        # A verdict action's pass records the candidate and its commit or digest; an older post carried them as its line.
         if not any(
             p["seq"] > cutoff_seq
             and p["agent"] == verifier
-            and (word := REPORT_WORD.match(p["text"])) and word[1] == "VERIFIED"  # `NOT VERIFIED <the line>` is no pass
-            and re.search(rf"(?<!\w){re.escape(expected_line)}(?!\w)", p["text"].split("\n")[0])
+            and verdict_word(p, state["members"]) == "VERIFIED"
+            and ((p.get("candidate"), p.get("digest")) == (identifier, candidate.get("commit") or candidate.get("digest"))
+                 if "outcome" in p else re.search(rf"(?<!\w){re.escape(expected_line)}(?!\w)", p["text"].split("\n")[0]))
             for p in posts
         ):
             raise ValueError(f"@{verifier} has not posted {expected_line} on the board")

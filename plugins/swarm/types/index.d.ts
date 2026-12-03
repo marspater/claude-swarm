@@ -1,3 +1,12 @@
+/** A verdict action's outcome: pass (VERIFIED), fail (NOT PASSED) or blocked (NOT VERIFIED). */
+export type VerdictOutcome = 'pass' | 'fail' | 'blocked'
+/** A verifier's ruling on a finding: closed, or kept open. */
+export type Ruling = 'resolved' | 'open'
+/** A worker's answer, in its READY, to one open finding of its own. */
+export interface FindingAnswer { status: 'fixed' | 'disputed'; evidence: string }
+/** One defect a verdict raises (no id: a new one, which the board numbers) or resolves. */
+export interface VerdictFinding { id?: string; revision?: string; status?: Ruling; evidence: string }
+
 export type Post = {
   seq: number
   agent: string
@@ -17,6 +26,14 @@ export type Post = {
   /** The workers a verifier's NOT PASSED rejects, and the candidate a verifier's verdict answers. */
   rejects?: string[]
   candidate?: string
+  /** A verdict action's post: pass (VERIFIED), fail (NOT PASSED) or blocked (NOT VERIFIED). Older verdicts have none. */
+  outcome?: VerdictOutcome
+  /** A verdict's defects, each with the id the board gave it, and its rulings on earlier ids. */
+  raised?: (Pick<VerdictFinding, 'evidence' | 'revision'> & { id: string })[]
+  rulings?: Record<string, Ruling>
+  /** A READY's answers to the open findings of its worker, and the hygiene cases it declares (`KIND: target`). */
+  answers?: Record<string, FindingAnswer>
+  declares?: string[]
 }
 
 export type MemberStatus =
@@ -88,13 +105,22 @@ declare module 'claude-code' {
   interface McpToolInputs {
     mcp__swarm__board: {
       /** A member's actions, then the coordinator's. */
-      action: 'read' | 'show' | 'post' | 'ready' | 'revise' | 'status' |
+      action: 'read' | 'show' | 'post' | 'verdict' | 'ready' | 'revise' | 'status' |
         'init' | 'member' | 'limit' | 'dispatch' | 'plan' | 'attention' | 'confirm' | 'retry' | 'replace' | 'pause' | 'resume' | 'close' | 'export'
       member?: string
       seq?: number
       text?: string
       /** ready: the full commit id the report covers. */
       commit?: string
+      /** verdict: the outcome, the candidate it answers, the workers a fail rejects, its defects and its rulings. */
+      outcome?: VerdictOutcome
+      candidate?: string
+      rejects?: string[]
+      findings?: VerdictFinding[]
+      rulings?: Record<string, Ruling>
+      /** ready: an answer to each open finding, and the hygiene cases the report declares (as prepare's --allow). */
+      answers?: Record<string, FindingAnswer>
+      declares?: string[]
       title?: string
       name?: string
       newName?: string
