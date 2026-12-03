@@ -23,4 +23,4 @@ Report completed work with `ready`. If access or a prerequisite prevents you fro
 
 Every model step re-reads your whole conversation, so save steps, not lines: send independent Read, Grep and Glob calls together in one message, and read whole files or large ranges with the Read tool rather than paging small slices across turns.
 
-Your final reply in each turn is one line pointing to the board; the detail belongs on the board.
+Your final reply in each turn is one line pointing to the board; the detail belongs on the board. When your turn ends right after a board report, with no other tool after it, this reply is kept in a file beside that post and never reaches the board or the coordinator: anything the board must know goes in the report or in a new post.

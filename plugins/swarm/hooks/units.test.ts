@@ -9,7 +9,7 @@ import { DEFAULT_EFFORT, DEFAULT_MODEL, SWARM_AGENTS, advisorBarred, familyOf, l
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, hairlineDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
 import { END, advisorSpent, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, postFields, statusOf, targets, tokensUsed } from './roster'
-import { asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, hasQuestion, head, kindOf, openedText, pointsAt, repeatsPosts, stripKind, unquoted, verdictOf } from './text'
+import { asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, hasQuestion, head, kindOf, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, time: '2026-11-16T14:03:22+0100' })
 
@@ -164,6 +164,9 @@ test('multi-segment board calls, wakeSequence bounds, and roster status/closed-r
   expect(ended.posts.map(post => (post as { base?: string }).base)).toEqual(['b'.repeat(40), undefined, undefined])
   expect(verdictOf(ended.posts[1]!)).toEqual({ label: 'PARTIAL PASS', color: 'warning', covered: ['constructor', 'x'] })
   expect(verdictOf({ ...ended.posts[1]!, partial: false } as never)?.label).toBe('VERIFIED')
+  // a verdict action's post is labelled by its recorded outcome, not by the words its text begins with
+  const given = { ...ended.posts[1]!, partial: undefined, text: '@coordinator VERIFIED c1' }
+  expect([verdictOf({ ...given, outcome: 'fail' })?.label, verdictOf({ ...given, outcome: 'blocked' })?.label, verdictOf({ ...given, outcome: 'pass' })?.label]).toEqual(['NOT PASSED', 'NOT VERIFIED', 'VERIFIED'])
 })
 
 test('wave 1/2 design, text, hive and palette helpers', async () => {
@@ -180,16 +183,6 @@ test('wave 1/2 design, text, hive and palette helpers', async () => {
   // a first cluster longer than the cut leaves nothing, never half of it
   expect(head('👨‍👩‍👧‍👦abc', 3)).toBe('')
 
-  // a report repeats the posts only when each of its sentences does: one new line among old ones is news
-  const said = ['READY\nThree findings: ST1 restoreBackup loses the edition when the tension write throws.']
-  expect(repeatsPosts(said, `Three findings. ${'ST1 restoreBackup loses the edition when the tension write throws. '.repeat(8)}`)).toBe(true)
-  expect(repeatsPosts(said, `Three findings. ${'ST1 restoreBackup loses the edition when the tension write throws. '.repeat(8)}\nThe build now fails: TypeError in src/lexer.ts`)).toBe(false)
-  expect([repeatsPosts(['READY\nparser done'], 'done'), repeatsPosts(['READY\nparser done'], 'ok.'), repeatsPosts(['READY\nparser done'], 'Build broke.')]).toEqual([true, true, false])
-  // a sentence that flips the status the posts gave is news, short as it is
-  const passed = ['READY\nBuild passed and the migration is safe to run.']
-  expect([repeatsPosts(passed, 'Build passed.'), repeatsPosts(passed, 'Build failed.'), repeatsPosts(passed, 'The migration is not safe to run.'), repeatsPosts(passed, "The migration isn't safe.")]).toEqual([true, false, false, false])
-  // a heading, a sign-off or a pointer to the post adds no news
-  expect([repeatsPosts(said, `Summary\n${said[0]!.slice(6)}\nDone.`), repeatsPosts(said, 'Done. READY is on the board as #2.')]).toEqual([true, true])
   expect(clean('hi\u001b]0;title\u0007\u202e\u2066there\u2069')).toBe('hithere')
 
   const fenced = clip(`\`\`\`ts\n${'x'.repeat(480)}\n\`\`\``)
@@ -623,6 +616,9 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     defaults?: Record<string, [string, string]>
     effort?: [string, string, string][]
     edges?: { posts: { agent: string; to: string[]; text: string }[]; expect: Record<string, number> }[]
+    outcomes?: Record<string, string>
+    rulings?: string[]
+    answers?: string[]
   }
   const bun = (globalThis as { Bun?: { file: (path: string) => { exists: () => Promise<boolean>; json: () => Promise<unknown> } } }).Bun
   if (bun === undefined) return
@@ -630,7 +626,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   if (!(await file.exists())) return
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
-  expect(Object.keys(parity).filter(kind => !['targets', 'quoted', 'question', 'kind', 'actions', 'defaults', 'effort', 'edges'].includes(kind))).toEqual([])
+  expect(Object.keys(parity).filter(kind => !['targets', 'quoted', 'question', 'kind', 'actions', 'defaults', 'effort', 'edges', 'outcomes', 'rulings', 'answers'].includes(kind))).toEqual([])
   for (const [kind, size, expected] of parity.effort ?? []) expect([kind, size, sizedEffort(kind, size || undefined)]).toEqual([kind, size, expected])
   if (parity.actions) expect([...BOARD_ACTIONS].sort()).toEqual(parity.actions)
   for (const [type, [family, effort]] of Object.entries(parity.defaults ?? {})) {
@@ -643,6 +639,9 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   for (const one of parity.quoted ?? []) expect([one.text, unquoted(one.text)]).toEqual([one.text, one.expect])
   for (const one of parity.question ?? []) expect([one.text, hasQuestion(one.text)]).toEqual([one.text, one.expect])
   for (const one of parity.kind ?? []) expect([one.text, kindOf(one.text)?.label ?? '']).toEqual([one.text, one.expect])
+  if (parity.outcomes) expect(OUTCOME_WORDS).toEqual(parity.outcomes)
+  if (parity.rulings) expect([...RULINGS]).toEqual(parity.rulings)
+  if (parity.answers) expect([...ANSWER_STATUSES]).toEqual(parity.answers)
   for (const one of parity.edges ?? []) {
     const posts = one.posts.map((post, index) => ({ seq: index + 1, time: '', ...post }) as Post)
     expect([one.posts, edgesOf(posts)]).toEqual([one.posts, one.expect])
@@ -1685,23 +1684,7 @@ test('Bug 10: liveIndicator uses 2.4s breath with 1.2s stagger, opt-out reduced 
   expect(svg).toContain('svg[data-mode=dark]')
 })
 
-// Seen live (2026-11-25): 5 of a run's 17 posts were a member's last line, put on the board as a hand-back.
-test('a last line that only points at the member\'s own post is no report, and one with news still is', async () => {
-  const ready = { seq: 14, text: 'READY\nF1: fixed. Build exit 0. No tests run, no new test.' }
-  const verdict = { seq: 9, text: '@download NOT PASSED 3b6c\n- F1: not fixed.\n@core: both fixes pass diff review.' }
-  expect(pointsAt([ready], 'posted #14 (READY revision, F1 fixed, Debug arm64 build exit 0, no tests run); candidate posted to @verifier (#15).')).toBe(true)
-  expect(pointsAt([verdict], 'posted #9 (download NOT PASSED, F1 still open; core fixes pass review; candidate not test-run), waiting on @download.')).toBe(true)
-  expect(repeatsPosts([ready.text], 'posted #14 (READY revision), waiting on @verifier.')).toBe(false)  // why the rule exists
-  expect([
-    pointsAt([ready], 'posted #14 (READY revision); afterwards the Debug build failed with 2 errors'),  // a status word the post lacks
-    pointsAt([ready], 'posted #14. Should I also run the hosted tests?'),
-    pointsAt([ready], 'posted #7 (READY), waiting'),  // not a post of its own since the wake
-    pointsAt([ready], 'Posted #14. The migration also needs a manual restart.'),  // a second sentence is a report
-    pointsAt([ready], 'posted #14, waiting.\nThen I found a second race in DownloadManager.'),
-    pointsAt([ready], `posted #14 ${'and then more '.repeat(40)}`),
-    pointsAt([], 'posted #14, waiting on @verifier'),
-  ]).toEqual([false, false, false, false, false, false, false])
-  // an indented `+` is code, not an empty list item: the clip keeps it
+test('an indented `+` is code, not an empty list item: the clip keeps it', () => {
   expect(clip('intro\n\n    value\n    +\n    next', 23)).toContain('+')
 })
 

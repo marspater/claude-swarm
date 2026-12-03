@@ -8,7 +8,7 @@ import { actsAsAnother, blocksRelativeBoardLimit, commitsInSharedCheckout, hasHi
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { CONTEXT_EARLY, CONTEXT_STOP, END, KEPT, advisorSpent, budgetOf, contextState, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, owedOf, parse, parsePosts, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster } from './roster'
-import { CLIP, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, hasQuestion, head, kindOf, openedText, pointsAt, repeatsPosts, verdictOf, type Fence } from './text'
+import { ANSWER_STATUSES, CLIP, OUTCOME_WORDS, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, hasQuestion, head, kindOf, openedText, verdictOf, type Fence } from './text'
 import { hexDivider, liveIndicator, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type EmblemState, type StatusToken } from './palette'
 import { MEMBER_BEE_SIZE, hiveArt, keptThroughPause, memberBee, toolMood, toolSummary, type Mood } from './hive'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, graphHeight, graphWidth, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
@@ -1151,7 +1151,17 @@ async function initNotes($: EngineInterface): Promise<string[]> {
   return notes
 }
 
-const SAFE_MEMBER_BOARD_ACTIONS = new Set(['read', 'show', 'status', 'post', 'ready', 'revise'])
+// The board actions open to every member, and each role's own reports: a verdict is a verifier's, readiness a worker's.
+const MEMBER_BOARD_ACTIONS: readonly string[] = ['read', 'show', 'status', 'post']
+type ReportingRole = 'verifier' | 'worker'
+// Typed wide: matched against the action a member's tool call named, a string nothing has checked yet.
+const ROLE_REPORTS: Readonly<Record<ReportingRole, readonly string[]>> = { verifier: ['verdict'], worker: ['ready', 'revise'] }
+// What a member that asks for the other role's report is told.
+const ROLE_REFUSAL: Readonly<Record<ReportingRole, string>> = {
+  verifier: 'A verifier reports with action "verdict": outcome pass, fail or blocked.',
+  worker: 'Only a verifier gives a verdict.',
+}
+const SAFE_MEMBER_BOARD_ACTIONS = new Set([...MEMBER_BOARD_ACTIONS, ...ROLE_REPORTS.verifier, ...ROLE_REPORTS.worker])
 /** True when a shell segment contains any unquoted output redirection other than pure fd duplication (e.g. `2>&1`). */
 function hasOutputRedirect(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
@@ -1997,12 +2007,14 @@ async function refresh($: EngineInterface): Promise<void> {
   }
 }
 
+/** A notification the host delivers into the conversation: a hand-back, a task notification or a message. */
+interface Delivery { readonly text: string; readonly origin: { readonly kind: string } }
 /**
  * The agent that sent a notification, read off its envelope alone: a peer message's first `<agent-message from>`
  * frame, a task notification's opening `<task-id>`, a SendMessage delivery's `Message from ID:`. The text inside may
  * name any agent; a format not known here names none.
  */
-function senderOf(e: { text: string; origin: { kind: string } }): string | undefined {
+function senderOf(e: Delivery): string | undefined {
   const envelope = e.origin.kind === 'peer' ? /<agent-message from="([^"]+)">/
     : e.origin.kind === 'task-notification' ? /^\s*<task-notification>\s*<task-id>([^<]+)<\/task-id>/
     : e.origin.kind === 'peer-send-message' ? /^Message from ([^\s:]+):/ : undefined
@@ -2013,7 +2025,7 @@ function senderOf(e: { text: string; origin: { kind: string } }): string | undef
  * its place: on the board a replacement, a dependent and the verifier can read it, and the member need not be woken,
  * at the price of its whole context, to copy it over. Seen live: three investigators stopped by a pause held their
  * findings only in a hand-back, and were woken at 290k tokens each to post them. Only a report of some length from a
- * live member that posted nothing since it was last woken: a turn that ended on its own READY already said it.
+ * live member; closing words after the member's own report are kept apart (see `closingWrite`).
  */
 const HANDBACK_MIN = 400
 const HANDBACK_PART = 11_000
@@ -2023,97 +2035,178 @@ const HANDBACK_PART = 11_000
 // https://regex101.com/?flavor=javascript&regex=%3Cagent-message%20from%3D%22%28%5B%5E%22%5D%2B%29%22%3E%5Cs%2A%5C%5BSubagent%20hand-back%5C%5D%28%5B%5Cs%5CS%5D%2A%3F%29%3C%5C%2Fagent-message%3E&flags=gm&testString=%3Cagent-message%20from%3D%22w1%22%3E%20%5BSubagent%20hand-back%5D%20done%20%3C%2Fagent-message%3E%0A%3Cagent-message%20from%3D%22w1%22%3Edone%3C%2Fagent-message%3E
 const HANDBACK = /<agent-message from="([^"]+)">\s*\[Subagent hand-back\]([\s\S]*?)<\/agent-message>/
 const HANDBACK_FRAME = /^The text below is the final report of a subagent[\s\S]*?The report follows:[ \t]*\n?/
-// The host frames every hand-back with a note of its own: what the member said is measured and compared without it.
+// The host frames every hand-back with a note of its own: what the member said is measured and posted without it.
 const unframed = (body: string) => body.replace(HANDBACK_FRAME, '').trim()
 const HANDBACK_POST = '@coordinator HAND-BACK'
-const REPORT_LABELS: readonly string[] = ['READY', 'FINDING', 'VERIFIED', 'NOT PASSED', 'NOT VERIFIED']
-// A figure with the word it counts, when one follows: "10 reproduced, 1 refuted, 2.5 s" → "10 reproduced", "1 refuted",
-// "2.5 s"; "no figures here" has none. A bare figure would let "10 reproduced" pass after a READY that cites "#10".
-// https://regex101.com/?flavor=javascript&regex=%5Cd%2B%28%3F%3A%5B.%2C%5D%5Cd%2B%29%2A%28%3F%3A%5B%20%5Ct%5D%2B%5Ba-z%5D%2B%29%3F&flags=gi&testString=10%20reproduced%2C%201%20refuted%2C%202.5%20s%0Ano%20figures%20here
-const FIGURE = /\d+(?:[.,]\d+)*(?:[ \t]+[a-z]+)?/gi
-// Spaces or tabs between a figure and its word become one space: "10\t reproduced" → "10 reproduced"; "10" is unchanged.
-// https://regex101.com/?flavor=javascript&regex=%5B%20%5Ct%5D%2B&flags=g&testString=10%09%20reproduced%0A10
-const figuresOf = (text: string): string[] => Array.from(text.matchAll(FIGURE), found => found[0].toLowerCase().replace(/[ \t]+/, ' '))
-/** Whether REPORT names a figure none of its member's own POSTS does, their numbers aside: repeatsPosts reads words. */
-const newFigures = (posts: readonly { readonly seq: number; readonly text: string }[], report: string): boolean => {
-  const said = new Set(posts.flatMap(post => [String(post.seq), ...figuresOf(post.text)]))
-  return figuresOf(report).some(figure => !said.has(figure))
+// Versions of one turn end's closing words kept beside one post before they are said to the coordinator instead.
+const HANDBACK_COPIES = 20
+
+/**
+ * Per member agent, its last board write (post, ready, revise or verdict: the number the board gave it) and whether a
+ * tool other than the board ran after it. Read off the order of its tool calls, never off what it wrote: a member
+ * rewords its report as it hands back, and no comparison of words told a repeat from news. Seen live (2026-12-03): 10
+ * of 47 posts were hand-backs repeating a READY in other words. Kept in memory: after a reload nothing is known, and
+ * a turn's end is mirrored as it was before this rule.
+ */
+interface BoardWrite { readonly seq: number; readonly isWorkAfter: boolean }
+const boardWrites = new Map<string, BoardWrite>()
+// The post number the board's answer gives: "posted #12 -> @coordinator" → "12"; "refused" has none.
+// https://regex101.com/?flavor=javascript&regex=%5Cbposted%20%23%28%5Cd%2B%29&flags=gm&testString=posted%20%2312%20-%3E%20%40coordinator%0Arefused
+const POSTED = /\bposted #(\d+)/
+/** Records a board write the board took: PRINTED is its answer, which names the post. Unnamed, it counts as work. */
+function wroteBoard(agentId: string | undefined, printed: string): void {
+  if (agentId === undefined) return
+  const seq = Number(POSTED.exec(printed)?.[1] ?? 0)
+  boardWrites.set(agentId, seq ? { seq, isWorkAfter: false } : { seq: 0, isWorkAfter: true })
+}
+/** A member's tool call after its write: what it ends its turn with may be news the board lacks. */
+function workedAfter(agentId: string): void {
+  const write = boardWrites.get(agentId)
+  if (write) boardWrites.set(agentId, { ...write, isWorkAfter: true })
 }
 /**
- * `quiet` when the hand-back need start no turn of the coordinator's: other members still work, the report asks
- * nothing, and what it says is on the board now, where the next wake reads it. Seen live: in 150 seconds ten
- * hand-backs and notifications each started a coordinator turn at 180k tokens, and five were answered "nothing new".
- * A member rewords its report as it hands back, so no comparison of words tells a repeat from news: the board keeps
- * both, and neither is worth a turn of its own.
+ * A coordinator's message resumes the member it reaches for a turn of its own, which the board's wake count does not
+ * see: the write before it closes no part of that turn, so the turn's end is mirrored as one with no write.
  */
-async function mirrorHandback($: EngineInterface, e: { text: string; origin: { kind: string } }): Promise<{ text: string; quiet: boolean } | undefined> {
+function forgetWrites(to: string): void {
+  ;[...boardWrites.keys()].filter(agentId => agentId === to || teammates.get(agentId) === to).forEach(agentId => boardWrites.delete(agentId))
+}
+/** The member's write its turn closed on: one since its wake, with no tool but the board's after it; else undefined. */
+const closingWrite = (end: TurnEnd): BoardWrite | undefined => {
+  const write = boardWrites.get(end.from)
+  return write && !write.isWorkAfter && write.seq > Number(end.member.last_nudged_seq ?? 0) ? write : undefined
+}
+
+/** A member's turn end, read once for both checks below: the run's roster and board as they are now. */
+interface TurnEnd {
+  readonly dir: string
+  readonly owner: number
+  readonly from: string
+  readonly name: string
+  readonly member: Roster[string]
+  readonly posts: readonly Post[]
+}
+async function turnEnd($: EngineInterface, e: Delivery): Promise<TurnEnd | undefined> {
   const roster = ownedRoster
-  if (e.origin.kind !== 'peer' || !roster || roster.closed) return undefined
-  const found = HANDBACK.exec(e.text)
-  const body = found?.[2]?.trim() ?? ''
-  if (!found) return undefined
-  const from = found[1]!
+  if (!roster || roster.closed || (e.origin.kind !== 'peer' && e.origin.kind !== 'task-notification')) return undefined
+  const from = senderOf(e)
+  if (!from) return undefined
   const owner = generation
   if (roster.dir !== await read($, run)) return undefined
+  // The roster and the board as they are now: since the last poll the board may have woken the member again, and a
+  // turn that ended on that wake with nothing posted is a silent exit.
   const [fresh, board] = await Promise.all([
     $.fs.read(`${roster.dir}/members.json`).then(text => JSON.parse(text) as { closed?: boolean; members?: Roster }),
     readBoard($, roster.dir),
   ])
-  if (!fresh.members || fresh.closed || owner !== generation || isEnding) return undefined
+  if (!fresh.members || fresh.closed) return undefined
   const address = teammates.get(from)
-  const entry = Object.entries(fresh.members).find(([name, m]) => name !== 'coordinator' && m.id && m.killed !== '1' && (m.id === from || m.id === address))
-  if (!entry) return undefined
-  const [name, member] = entry
-  // The host frames every hand-back with a note of its own, longer than the least report worth a post: measured
-  // and posted without it. Seen live: a one-line status was mirrored because its frame alone passed the minimum.
-  const report = unframed(body)
+  const found = Object.entries(fresh.members).find(([name, m]) => name !== 'coordinator' && m.id && m.killed !== '1' && (m.id === from || m.id === address))
+  if (!found) return undefined
+  return { dir: roster.dir, owner, from, name: found[0], member: found[1], posts: parsePosts(board, fresh.members) }
+}
+
+/**
+ * Keeps a member's closing words whole in `<run>/handbacks/<name>-<seq>.md`, SEQ its post they followed, and gives
+ * the path; undefined when it could not. A file that holds other words is never written over: the next free name is.
+ */
+async function keepClosing($: EngineInterface, end: TurnEnd, seq: number, words: string): Promise<string | undefined> {
+  for (let copy = 1; copy <= HANDBACK_COPIES; copy++) {
+    const copySuffix = copy > 1 ? `-${copy}` : ''
+    const path = `${end.dir}/handbacks/${end.name}-${seq}${copySuffix}.md`
+    if (await $.fs.exists(path)) {
+      if (await $.fs.read(path) === words) return path
+      continue
+    }
+    await $.fs.write(path, words)
+    return path
+  }
+  return undefined
+}
+
+/** A hand-back rewritten for the coordinator: QUIET when it starts no turn, KEPT the file its closing words went to. */
+interface Mirrored { readonly text: string; readonly quiet: boolean; readonly kept?: string }
+/** A member's hand-back as read off the host's message: its BODY there, the REPORT without the host's frame. */
+interface HandBack { readonly e: Delivery; readonly end: TurnEnd; readonly body: string; readonly report: string; readonly others: boolean }
+
+/**
+ * `quiet` when the hand-back need start no turn of the coordinator's: other members still work, nothing waits on the
+ * coordinator, and what it says is kept where the next wake reads it. Seen live: in 150 seconds ten hand-backs and
+ * notifications each started a coordinator turn at 180k tokens, and five were answered "nothing new".
+ * A turn that closed on the member's own board write said its report there: its closing words are kept in a file,
+ * never put on the board, and the coordinator gets the post's number only when no other member works. A turn with
+ * work after its last write, or no write since its wake, is posted on the board or said to the coordinator.
+ */
+async function mirrorHandback($: EngineInterface, e: Delivery, end: TurnEnd): Promise<Mirrored | undefined> {
+  const found = e.origin.kind === 'peer' ? HANDBACK.exec(e.text) : null
+  if (!found) return undefined
+  const body = found[2]?.trim() ?? ''
+  if (end.owner !== generation || isEnding) return undefined
   const shown = snapshot
+  const others = shown?.dir === end.dir && shown.members.some(m => m.role !== 'coordinator' && m.name !== end.name && m.status === 'working')
+  const back = { e, end, body, report: unframed(body), others }
+  const write = closingWrite(end)
+  return write ? keepHandback($, back, write) : postHandback($, back)
+}
+
+/** The closing words of a turn that ended on the member's own WRITE: kept in a file, the coordinator told the post. */
+async function keepHandback($: EngineInterface, back: HandBack, write: BoardWrite): Promise<Mirrored | undefined> {
+  const { e, end, body, report, others } = back
+  const kept = await keepClosing($, end, write.seq, report).catch(() => undefined)
+  if (!kept) return undefined  // said whole: words that could not be kept must not be lost
+  // One turn's end per post, as for a task notification: a member that ended on it again tells the coordinator.
+  const key = `${end.dir}\n${end.name}`
+  const used = boardDrops.get(key)
+  const quiet = !halted && others && (!owed.count || isOwedRoutine) && !(used?.seq === write.seq && used.kinds.has('peer'))
+  const pointer = `@${end.name} reported on the board in post #${write.seq}. Its closing words are kept whole in ${kept}, not on the board: read them there only if that post leaves something open.`
+  if (quiet) {
+    if (used?.seq === write.seq) used.kinds.add('peer')
+    else boardDrops.set(key, { seq: write.seq, kinds: new Set(['peer']) })
+    // No turn of the coordinator's starts for it, but its next tool call learns where the words are.
+    notesOwed.push(pointer)
+  }
+  return { quiet, kept, text: e.text.replace(body, () => pointer) }
+}
+
+/** A turn with no write of its own to end on: its report goes on the board, or to the coordinator as it is. */
+async function postHandback($: EngineInterface, back: HandBack): Promise<Mirrored | undefined> {
+  const { e, end, body, report, others } = back
+  const { name, member } = end
   // Nor when a post the coordinator must read is unread and not yet told: the "Unread board mentions" notice starts its
   // turn within seconds anyway. Seen live: a verifier's "No change" hand-back right after a worker's READY, two turns.
-  const quiet = !halted && shown?.dir === roster.dir && member.consult !== '1' && !hasQuestion(report) &&
-    (shown.members.some(m => m.role !== 'coordinator' && m.name !== name && m.status === 'working') ||
-      (owed.count !== 0 && !isOwedRoutine && owed.last > prompted))
-  const newest = parsePosts(board, fresh.members).findLast(post => post.agent === name)
-  if (newest && newest.seq > Number(member.last_nudged_seq ?? 0)) {
-    const compactBody = report.replace(/\s+/g, ' ').trim()
-    if (compactBody && report.length >= HANDBACK_MIN && newest.text.replace(/\s+/g, ' ').includes(compactBody)) {
-      return { quiet, text: e.text.replace(body, () => `@${name} reported on the board in post #${newest.seq}.`) }
-    }
-    // A last line that only points at that post is no report of its own, however short: nothing of it goes up.
-    if (pointsAt([newest], report)) return { quiet, text: e.text.replace(body, () => `@${name} reported on the board in post #${newest.seq}.`) }
-    // A turn that ended on its own report has said it, even once the member read that post back: closing words of any
-    // length that repeat the report are not posted again. Seen live: a READY read back after an UNREAD note went up a
-    // second time as a hand-back. Words or figures the report does not hold are news (a corrected tally, work done
-    // after it), and are posted as before: repeatsPosts reads words of four letters, so "10 reproduced" after "11" is
-    // only seen by its figure. A replacer function: the report's own `$&` or `$'` must reach the notice as typed.
-    // One turn's end per post, as repeatsBoard counts them: a member that ran again and posted nothing new did not
-    // end that turn on its report.
-    const answered = boardDrops.get(`${roster.dir}\n${name}`)
-    if (REPORT_LABELS.includes(kindOf(newest.text)?.label ?? '') && repeatsPosts([newest.text], report) && !newFigures([newest], report) &&
-      !(answered?.seq === newest.seq && answered.kinds.has(e.origin.kind))) {
-      // Dropped only as repeatsBoard drops: a report that waits on the coordinator, unread, is worth its turn.
-      return { quiet: quiet && (!owed.count || isOwedRoutine), text: e.text.replace(body, () => `@${name} reported on the board in post #${newest.seq}. Its closing words began: ${clip(compactBody, 300)}`) }
-    }
-    // Said to the coordinator as it is, unless that would start a turn others' work does not need: then it is posted.
-    if (newest.seq > member.last_read_seq && !quiet) return undefined
-  }
+  const quiet = !halted && snapshot?.dir === end.dir && member.consult !== '1' && !hasQuestion(report) &&
+    (others || (!!owed.count && !isOwedRoutine && owed.last > prompted))
+  const newest = end.posts.findLast(post => post.agent === name)
+  // Said to the coordinator as it is, unless that would start a turn others' work does not need: then it is posted.
+  if (newest && newest.seq > Number(member.last_nudged_seq ?? 0) && newest.seq > member.last_read_seq && !quiet) return undefined
   // Held, even a line is posted: dropped unposted it would be lost, and said to the coordinator it costs a turn.
   if (report.length < (quiet ? 1 : HANDBACK_MIN)) return undefined
-  // A post holds 12,000 characters: a longer report goes up in parts, and the pointer replaces it only once every
-  // part is saved. A part the board did not take leaves the coordinator the report itself.
+  const seqs = await postParts($, end, report)
+  if (!seqs) return undefined
+  $.clock.after(0, () => void refresh($))
+  const where = seqs.map(seq => `#${seq}`).join(', ')
+  const posts = seqs.length > 1 ? 'posts' : 'post'
+  return { quiet, text: e.text.replace(body, () => `@${name}'s final report is on the board, whole, in ${posts} ${where}: read it there with the board's show action. It is not repeated here.`) }
+}
+
+/**
+ * Posts REPORT in the member's name and gives the posts' numbers. A post holds 12,000 characters: a longer report goes
+ * up in parts, and the pointer replaces it only once every part is saved. A part the board did not take leaves the
+ * coordinator the report itself (undefined).
+ */
+async function postParts($: EngineInterface, end: TurnEnd, report: string): Promise<string[] | undefined> {
   const parts = Math.ceil(report.length / HANDBACK_PART)
   const seqs: string[] = []
   for (let part = 0; part < parts; part++) {
-    if (owner !== generation || isEnding) return undefined
-    const posted = await boardCommand($, roster.dir, ['post', name],
-      `${HANDBACK_POST}${parts > 1 ? ` (part ${part + 1} of ${parts})` : ''}: @${name}'s turn ended with this report in no board post, so Swarm put it here.\n${fenced(report.slice(part * HANDBACK_PART, (part + 1) * HANDBACK_PART))}`)
-    const seq = /posted #(\d+)/.exec(posted.stdout)?.[1]
+    if (end.owner !== generation || isEnding) return undefined
+    const label = parts > 1 ? ` (part ${part + 1} of ${parts})` : ''
+    const posted = await boardCommand($, end.dir, ['post', end.name],
+      `${HANDBACK_POST}${label}: @${end.name}'s turn ended with this report in no board post, so Swarm put it here.\n${fenced(report.slice(part * HANDBACK_PART, (part + 1) * HANDBACK_PART))}`)
+    const seq = POSTED.exec(posted.stdout)?.[1]
     if (posted.exitCode !== 0 || !seq) return undefined
     seqs.push(seq)
   }
-  $.clock.after(0, () => void refresh($))
-  const where = seqs.map(seq => `#${seq}`).join(', ')
-  return { quiet, text: e.text.replace(body, () => `@${name}'s final report is on the board, whole, in post${seqs.length > 1 ? 's' : ''} ${where}: read it there with the board's show action. It is not repeated here.`) }
+  return seqs
 }
 
 // Per member of a run, the newest post that let one of its turn ends be dropped, and the kinds of wake dropped for it:
@@ -2121,53 +2214,30 @@ async function mirrorHandback($: EngineInterface, e: { text: string; origin: { k
 const boardDrops = new Map<string, { seq: number; kinds: Set<string> }>()
 
 /**
- * Whether a member's hand-back or task notification would only repeat the board: it would start a turn of its own
- * while other members still work, the member posted on the board since it was last woken, and nothing the
- * coordinator must act on is unread. The board's own paths still wake the coordinator: an urgent mention, a silent
- * exit, the last member stopping. Anything in doubt goes through.
+ * Whether a member's task notification would only repeat the board: it would start a turn of its own while other
+ * members still work, the member posted on the board since it was last woken, and nothing the coordinator must act
+ * on is unread. Its hand-back is settled by `mirrorHandback`. The board's own paths still wake the coordinator: an
+ * urgent mention, a silent exit, the last member stopping. Anything in doubt goes through.
  */
-async function repeatsBoard($: EngineInterface, e: { text: string; origin: { kind: string }; turnId?: string }): Promise<boolean> {
-  const roster = ownedRoster
+function repeatsBoard(e: Delivery & { readonly turnId?: string }, end: TurnEnd): boolean {
   const shown = snapshot
-  if (e.turnId !== undefined || !roster || roster.closed || halted || !shown || shown.dir !== roster.dir) return false
-  const kind = e.origin.kind
-  if (kind !== 'peer' && kind !== 'task-notification') return false
-  // A failure, or a stop, is news the board does not hold.
-  if (kind === 'task-notification' && /<status>([^<]*)<\/status>/.exec(e.text)?.[1]?.trim() !== 'completed') return false
-  const from = senderOf(e)
-  if (!from) return false
-  // A peer message is dropped only as a turn's end; one a member sends about something new goes through.
-  if (kind === 'peer' && !/<agent-message from="[^"]+">\s*\[Subagent hand-back\]/.test(e.text)) return false
-  if (roster.dir !== await read($, run)) return false
-  // The roster and the board as they are now: since the last poll the board may have woken the member again, and a
-  // turn that ended on that wake with nothing posted is a silent exit. Either unread, the prompt goes through.
-  const [fresh, board] = await Promise.all([
-    $.fs.read(`${roster.dir}/members.json`).then(text => JSON.parse(text) as { closed?: boolean; members?: Roster }),
-    readBoard($, roster.dir),
-  ]).catch(() => [undefined, ''] as const)
-  if (!fresh?.members || fresh.closed) return false
-  const address = teammates.get(from)
-  const found = Object.entries(fresh.members).find(([name, m]) => name !== 'coordinator' && m.id && m.killed !== '1' &&
-    (m.id === from || m.id === address))
-  if (!found) return false
-  const [name, member] = found
+  if (e.turnId !== undefined || halted || shown?.dir !== end.dir || e.origin.kind !== 'task-notification') return false
+  // A failure, or a stop, is news the board does not hold. The notification's status: "<status>completed</status>" →
+  // "completed"; "<status></status>" → "".
+  // https://regex101.com/?flavor=javascript&regex=%3Cstatus%3E%28%5B%5E%3C%5D%2A%29%3C%5C%2Fstatus%3E&flags=gm&testString=%3Cstatus%3Ecompleted%3C%2Fstatus%3E%0A%3Cstatus%3E%3C%2Fstatus%3E%0Ano%20status
+  if (/<status>([^<]*)<\/status>/.exec(e.text)?.[1]?.trim() !== 'completed') return false
+  const { name, member } = end
   const woken = Number(member.last_nudged_seq ?? 0)
-  const since = parsePosts(board, fresh.members).filter(post => post.agent === name && post.seq > woken)
-  const newest = since.reduce((seq, post) => post.seq > seq ? post.seq : seq, 0)
-  // Only what the member's posts since its wake already say: a hand-back with news is heard, whatever came before it.
-  // Seen live: a READY, then a hand-back with a new build failure, dropped because the READY was there.
-  const handedBack = HANDBACK.exec(e.text)
-  const closing = handedBack ? unframed(handedBack[2]!.trim()) : ''
-  if (kind === 'peer' && (!handedBack || !(pointsAt(since, closing) || (repeatsPosts(since.map(post => post.text), closing) && !newFigures(since, closing))))) return false
-  const key = `${roster.dir}\n${name}`
+  const newest = end.posts.filter(post => post.agent === name && post.seq > woken).reduce((seq, post) => Math.max(seq, post.seq), 0)
+  const key = `${end.dir}\n${name}`
   const used = boardDrops.get(key)
   // Only a post newer than its last wake, and one turn's end per post: a member that read its wake and posted
   // nothing exited silently, and one that ran again and posted nothing new left no news on the board.
-  if (newest <= woken || (used?.seq === newest && used.kinds.has(kind))) return false
+  if (newest <= woken || (used?.seq === newest && used.kinds.has(e.origin.kind))) return false
   const othersWork = shown.members.some(m => m.role !== 'coordinator' && m.name !== name && m.status === 'working')
   if (!othersWork || (owed.count !== 0 && !isOwedRoutine)) return false
-  if (used?.seq === newest) used.kinds.add(kind)
-  else boardDrops.set(key, { seq: newest, kinds: new Set([kind]) })
+  if (used?.seq === newest) used.kinds.add(e.origin.kind)
+  else boardDrops.set(key, { seq: newest, kinds: new Set([e.origin.kind]) })
   return true
 }
 
@@ -2706,7 +2776,7 @@ function stoppedMember(agentId: string, reporting = false): string | undefined {
 function reportsOnly(e: { agentId?: string; tool: string; command?: unknown }): boolean {
   const said = e.agentId !== undefined && e.tool === 'Bash' ? String(e.command) : ''
   const reports = boardCalls(said)
-  return reports.length > 0 && reports.every(c => (c.action === 'ready' || c.action === 'post') && !c.piped) &&
+  return !!reports.length && reports.every(c => PAUSE_REPORTS.has(c.action) && !c.piped) &&
     splitShellSegments(said).length === reports.length && substitutions(said).length === 0 && !writesFile(said)
 }
 /** True when a command, outside its quotes, opens a file to write: any `>` but a descriptor copy such as `2>&1`, or `<>`. */
@@ -3129,8 +3199,27 @@ type BoardInput = {
   newName?: string
   options?: string[]
   out?: string
+  outcome?: string
+  candidate?: string
+  rejects?: unknown
+  findings?: unknown
+  rulings?: unknown
+  answers?: unknown
+  declares?: unknown
 }
-const BOARD_FIELDS = ['member', 'seq', 'text', 'commit', 'title', 'name', 'newName', 'options', 'out'] as const
+const BOARD_FIELDS = ['member', 'seq', 'text', 'commit', 'title', 'name', 'newName', 'options', 'out', 'outcome', 'candidate', 'rejects', 'findings', 'rulings', 'answers', 'declares'] as const
+// A verdict's fields, and a READY's, each to the one action that takes it: the board reads these, never the words of the text.
+const FIELD_ACTION = {
+  outcome: 'verdict', candidate: 'verdict', rejects: 'verdict', findings: 'verdict', rulings: 'verdict', answers: 'ready', declares: 'ready',
+} as const satisfies Partial<Record<keyof BoardInput, 'verdict' | 'ready'>>
+type ActionField = keyof typeof FIELD_ACTION
+// Object.keys types its keys as string[]; these are FIELD_ACTION's own, so they are its key type.
+const ACTION_FIELDS = Object.keys(FIELD_ACTION) as ActionField[]
+const VERDICT_FIELDS = ACTION_FIELDS.filter(field => FIELD_ACTION[field] === 'verdict')
+// The board writes that end a member's report: what its turn may close on (see `closingWrite`).
+const REPORT_ACTIONS: ReadonlySet<string> = new Set(['post', 'ready', 'revise', 'verdict'])
+// A member's reports, the board actions a pause or a member's own budget pause still lets through: nothing else saves them.
+const PAUSE_REPORTS: ReadonlySet<string> = new Set(['ready', 'post', 'verdict'])
 // What answers without changing the board: the hive shows its caller inspecting.
 const BOARD_READS = ['read', 'show', 'status', 'plan', 'attention']
 const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
@@ -3222,18 +3311,23 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
     const why = paused ? `paused (${paused})` : 'over its token budget'
     if (dir === await read($, run)) halted = { dir, why }
     // The one action a pause leaves open: the report of what the member found, which nothing else saves.
-    if (e.action !== 'ready' && e.action !== 'post') return { deny: `This Swarm run is ${why}, so this tool call was not run. ${HAND_BACK} The coordinator decides what happens when the run resumes.` }
+    if (!PAUSE_REPORTS.has(e.action)) return { deny: `This Swarm run is ${why}, so this tool call was not run. ${HAND_BACK} The coordinator decides what happens when the run resumes.` }
   }
-  if (!closed && member.paused && e.action !== 'ready' && e.action !== 'post') return { deny: MEMBER_PAUSED }
+  if (!closed && member.paused && !PAUSE_REPORTS.has(e.action)) return { deny: MEMBER_PAUSED }
   const { action } = e
   const setup = (['title', 'name', 'newName', 'options', 'out'] as const).filter(field => e[field] !== undefined)
   if (setup.length > 0) return { deny: `${setup.join(', ')} ${setup.length === 1 ? 'belongs' : 'belong'} to the coordinator's actions: a member acts as itself, on its own posts.` }
   const shown = showArgs(e)
   if ('deny' in shown) return shown
-  // A verifier's verdict is a post: readiness is a worker's to record and withdraw.
-  if (!['read', 'show', 'status', 'post', ...(member.role === 'verifier' ? [] : ['ready', 'revise'])].includes(action)) {
-    return { deny: member.role === 'verifier' && (action === 'ready' || action === 'revise') ? 'A verifier reports with action "post": VERIFIED, NOT PASSED or NOT VERIFIED.' : 'Unknown board action.' }
+  // A verifier's verdict is its own action: readiness is a worker's to record and withdraw.
+  const role: ReportingRole = member.role === 'verifier' ? 'verifier' : 'worker'
+  if (![...MEMBER_BOARD_ACTIONS, ...ROLE_REPORTS[role]].includes(action)) {
+    // A member's report the other role gives says which one this member has; any other action is unknown.
+    return { deny: SAFE_MEMBER_BOARD_ACTIONS.has(action) ? ROLE_REFUSAL[role] : 'Unknown board action.' }
   }
+  const misplaced = ACTION_FIELDS.filter(field => FIELD_ACTION[field] !== action && e[field] !== undefined)
+  const [first] = misplaced
+  if (first) return { deny: `${misplaced.join(', ')} ${misplaced.length === 1 ? 'belongs' : 'belong'} to the ${FIELD_ACTION[first]} action.` }
   // The board resolves HEAD in the checkout it runs in, which is not the member's own: only a full id is taken here.
   if (e.commit !== undefined && (action !== 'ready' || !COMMIT_ID.test(e.commit))) {
     return { deny: action === 'ready' ? 'commit is a full 40- or 64-character commit id. HEAD is read only by the board command run from your own checkout: BOARD ready <your name> HEAD' : 'A commit is only valid for ready.' }
@@ -3244,11 +3338,27 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
   if (writesPost && (closed || !text || text.length > TEXT_LIMIT)) {
     return { deny: 'Use a nonempty report of at most 12,000 characters on an open run.' }
   }
+  if (action === 'verdict' && (closed || text.length > TEXT_LIMIT)) return { deny: `A verdict's note is at most ${TEXT_LIMIT.toLocaleString('en-US')} characters, on an open run.` }
   const args = action === 'show' ? shown : action === 'status' ? [action] : [action, name]
   if (action === 'read') args.push(`--max-bytes=${PAGE}`)
   if (action === 'revise') args.push(text)
   if (action === 'ready' && e.commit) args.push(e.commit)
-  return boardAnswer($, dir, args, action === 'post' || action === 'ready' ? text : undefined, e)
+  // The board checks every field; JSON carries them whole, whatever their text holds.
+  if (action === 'ready' && e.answers !== undefined) args.push(`--answers=${JSON.stringify(e.answers)}`)
+  if (action === 'ready' && e.declares !== undefined) {
+    if (!Array.isArray(e.declares) || e.declares.some(one => typeof one !== 'string')) return { deny: 'declares is a list such as ["rewrite:src/a.ts", "removed:oldName"].' }
+    args.push(...e.declares.map(one => `--declare=${one}`))
+  }
+  // What each writing action reads on stdin: a verdict its fields as one JSON object, a post or a READY its text.
+  const STDIN_OF: Readonly<Record<string, () => string>> = {
+    verdict: () => JSON.stringify({ ...Object.fromEntries(VERDICT_FIELDS.filter(field => e[field] !== undefined).map(field => [field, e[field]])), ...(text && { note: text }) }),
+    post: () => text,
+    ready: () => text,
+  }
+  const stdin = STDIN_OF[action]?.()
+  const answer = await boardAnswer($, dir, args, stdin, e)
+  if ('result' in answer && REPORT_ACTIONS.has(action)) wroteBoard(e.agentId, answer.result)
+  return answer
 }
 
 // What each of the coordinator's actions needs and may take, beside its action; board.py checks the values.
@@ -3901,17 +4011,24 @@ export const register: Register = on => {
       })
       await $.tool.register({
         name: 'board',
-        description: 'Swarm board (/swarm:swarm runs only). Members: read, show, post, status (+ ready, revise). Coordinator: all actions.',
+        description: 'Swarm board (/swarm:swarm runs only). Members: read, show, post, status (+ ready, revise; verifier: verdict). Coordinator: all actions.',
         isDeferred: false,
         inputSchema: {
           type: 'object',
           additionalProperties: false,
           properties: {
-            action: { enum: ['read', 'show', 'post', 'ready', 'revise', 'status', 'init', 'member', 'limit', 'dispatch', 'plan', 'attention', 'confirm', 'retry', 'replace', 'pause', 'resume', 'close', 'export'] },
+            action: { enum: ['read', 'show', 'post', 'verdict', 'ready', 'revise', 'status', 'init', 'member', 'limit', 'dispatch', 'plan', 'attention', 'confirm', 'retry', 'replace', 'pause', 'resume', 'close', 'export'] },
             member: { type: 'string', description: 'show: member filter.' },
             seq: { type: 'integer', minimum: 1, description: 'Post # (show, confirm).' },
-            text: { type: 'string', maxLength: TEXT_LIMIT, description: 'Message/reason (post, ready, revise, pause); close: the reason the run ends with a scope left unfinished.' },
+            text: { type: 'string', maxLength: TEXT_LIMIT, description: 'Message/reason (post, ready, revise, pause, verdict); close: the reason the run ends with a scope left unfinished.' },
             commit: { type: 'string', description: 'ready: full 40/64-char commit SHA (not HEAD).' },
+            outcome: { enum: Object.keys(OUTCOME_WORDS) },
+            candidate: { type: 'string' },
+            rejects: { type: 'array', items: { type: 'string' } },
+            findings: { type: 'array', items: { type: 'object', additionalProperties: false, properties: { id: { type: 'string' }, revision: { type: 'string' }, status: { enum: [...RULINGS] }, evidence: { type: 'string' } }, required: ['evidence'] } },
+            rulings: { type: 'object', additionalProperties: { enum: [...RULINGS] } },
+            answers: { type: 'object', additionalProperties: { type: 'object', additionalProperties: false, properties: { status: { enum: [...ANSWER_STATUSES] }, evidence: { type: 'string' } }, required: ['status', 'evidence'] } },
+            declares: { type: 'array', items: { type: 'string' } },
             title: { type: 'string', description: 'init: run title.' },
             name: { type: 'string', description: 'init: folder name; member/retry/replace/confirm/resume: member.' },
             newName: { type: 'string', description: 'replace: successor name.' },
@@ -3944,7 +4061,7 @@ export const register: Register = on => {
     moods.delete(actor)
     moods.set(actor, BOARD_READS.includes(e.action) ? 'inspect' : 'relay')
     try {
-      const stopped = await refusal($, e.agentId, e.agentId !== undefined && (e.action === 'ready' || e.action === 'post'))
+      const stopped = await refusal($, e.agentId, e.agentId !== undefined && PAUSE_REPORTS.has(e.action))
       if (stopped) return { deny: stopped }
       return e.agentId === undefined ? await coordinatorBoard($, e) : await memberBoard($, { ...e, agentId: e.agentId })
     } catch (error) {
@@ -4102,6 +4219,20 @@ export const register: Register = on => {
       }
     })
     let result = raw
+    // A Bash result carries its output as `stdout`; the host types every tool's result as unknown, so this is read
+    // as optional and as text.
+    const stdout = (raw.result as { stdout?: unknown } | undefined)?.stdout
+    const printedOut = typeof stdout === 'string' ? stdout : ''
+    if (e.agentId !== undefined && raw.deny === undefined && e.tool !== BOARD_TOOL) {
+      // The order of a member's tool calls says whether its turn closed on its own report (see `closingWrite`). A
+      // command that is nothing but board commands is a write when one of them writes, and no work when all of them
+      // only read; any other call, a command that mixes the board with anything else included, is work.
+      const writes = calls.filter(c => REPORT_ACTIONS.has(c.action))
+      const boardOnly = !!calls.length && calls.every(c => !c.piped) && splitShellSegments(command).length === calls.length &&
+        !substitutions(command).length && !writesFile(command)
+      if (boardOnly && writes.length && !raw.isError) wroteBoard(e.agentId, printedOut)
+      else if (!boardOnly) workedAfter(e.agentId)
+    }
     if (e.agentId !== undefined && result.deny === undefined) {
       const spend = spendNotes(e.agentId)
       if (spend.length > 0) result = { ...result, context: [...(result.context ?? []), ...spend] }
@@ -4136,7 +4267,7 @@ export const register: Register = on => {
         const root = `${await $.session.cwd()}/.swarm`
         const name = (await $.fs.read(`${root}/current`)).trim()
         const made = pointed !== undefined && name !== pointed && /^[\w.-]+$/.test(name) && RUN.test(`${root}/${name}`) ? `${root}/${name}` : ''
-        const printed = String((raw.result as { stdout?: unknown } | undefined)?.stdout ?? '').split('\n').map(line => line.trim())
+        const printed = printedOut.split('\n').map(line => line.trim())
         // By its name: the folder is printed as the command spelled it, which a symlink or the letter case can vary.
         isMade = made !== '' && (isHiddenInit || printed.some(line => line.endsWith(`/.swarm/${name}`)))
         const ownedNow = await read($, run)
@@ -4148,9 +4279,10 @@ export const register: Register = on => {
       const notes = isMade ? await initNotes($).catch(() => []) : []
       if (notes.length > 0 && result.deny === undefined && result.isError === undefined) result = { ...result, context: [...(result.context ?? []), ...notes] }
     }
-    if (e.tool === 'Bash') result = await boardCallsRan($, e.agentId, calls, String((raw.result as { stdout?: unknown } | undefined)?.stdout ?? ''), result)
+    if (e.tool === 'Bash') result = await boardCallsRan($, e.agentId, calls, printedOut, result)
     // After the board commands took effect: a new run's bind leaves nothing of the old one's owed, and a resume or
     // replace drops the pause notices it settled.
+    if (e.agentId === undefined && e.tool === 'SendMessage' && raw.deny === undefined) forgetWrites(String(e.to))
     if (e.agentId !== undefined) return result
     return coordinatorNotes($, calls, e.tool === 'SendMessage' && Number.isSafeInteger(wakeSequence(String(e.message))), raw, result)
   }).catch((_, e, next) => {
@@ -5006,13 +5138,18 @@ export const register: Register = on => {
     }
     const sender = senderOf(e)
     const handing = { member: sender ? memberOfAgent(sender)?.[0] ?? sender : '', origin: e.origin.kind }
-    if (await repeatsBoard($, e).catch(() => false)) {
+    // The roster and the board are read once for both checks.
+    const end = await turnEnd($, e).catch(() => undefined)
+    if (end && repeatsBoard(e, end)) {
       logEvent($, ownedRoster?.dir, 'turn-end', { ...handing, outcome: 'dropped: the board holds what it said' })
       return { drop: 'Swarm: a member handed back while others still work; the board holds what it left.' }
     }
-    const mirrored = await mirrorHandback($, e).catch(() => undefined)
+    const mirrored = end ? await mirrorHandback($, e, end).catch(() => undefined) : undefined
     if (sender && ownedRoster && !ownedRoster.closed) {
-      logEvent($, ownedRoster.dir, 'turn-end', { ...handing, outcome: mirrored?.quiet ? 'dropped: no turn of the coordinator\'s needed' : mirrored ? 'passed to the coordinator as a pointer' : 'passed to the coordinator' })
+      // The first that holds: dropped, passed on as a pointer, or passed on as the member said it.
+      const outcome = ([[mirrored?.quiet, 'dropped: no turn of the coordinator\'s needed'], [mirrored, 'passed to the coordinator as a pointer']] as const)
+        .find(([holds]) => holds)?.[1] ?? 'passed to the coordinator'
+      logEvent($, ownedRoster.dir, 'turn-end', { ...handing, outcome, ...(mirrored?.kept && { kept: mirrored.kept }) })
     }
     if (mirrored?.quiet) return { drop: 'Swarm: a member handed back while others still work; its report is on the board.' }
     if (mirrored) e = { ...e, text: mirrored.text }

@@ -34,8 +34,28 @@ def run(d, *args, stdin=None, ok=True):
     return out
 
 
+# A fail of @w on candidate c1, as the verdict action takes it on stdin.
+BROKEN = json.dumps({"outcome": "fail", "candidate": "c1", "rejects": ["w"], "findings": [{"evidence": "broken"}]})
+
+
 def woken(d):
     return [line.split()[0] for line in run(d, "wake").splitlines()]
+
+
+def verdict(d, name, outcome, ok=True, **fields):
+    """A verifier's verdict, as the verdict action takes it."""
+    return run(d, "verdict", name, stdin=json.dumps({"outcome": outcome, **fields}), ok=ok)
+
+
+def fail(d, name, rejects, *defects, ok=True, **fields):
+    """A fail of REJECTS raising DEFECTS: a string is a new defect, (id, evidence) raises one again."""
+    findings = [{"evidence": one} if isinstance(one, str) else {"id": one[0], "evidence": one[1]} for one in defects]
+    return verdict(d, name, "fail", ok=ok, rejects=list(rejects), **({"findings": findings} if findings else {}), **fields)
+
+
+def answers(**given):
+    """`ready`'s --answers flag: F1=("fixed", "a.py:1")."""
+    return "--answers=" + json.dumps({name: {"status": status, "evidence": why} for name, (status, why) in given.items()})
 
 
 def scenario():
@@ -173,13 +193,15 @@ def scenario():
         assert 0 < len(cut) <= 600 and whole.endswith(cut) and whole[len(whole) - len(cut) - 1:len(whole) - len(cut)] == b"\n"
         json.loads(cut.split(b"\n")[0])
         run(d, "tail", "many", ok=False)
-        # a verification file that is not a candidate is refused, not a traceback
+        # a verification file that is not a candidate holds none: a verdict naming one is refused, not a traceback
         run(d, "member", "judge", "role=verifier")
         for junk in ("null", "[]", '"text"'):
             with open(os.path.join(d, "verification.json"), "w", encoding="utf-8") as f:
                 f.write(junk)
-            refused = subprocess.run([sys.executable, BOARD, d, "post", "judge", "@coordinator VERIFIED abc def"], capture_output=True, text=True)
-            assert refused.returncode != 0 and "Traceback" not in refused.stderr, refused.stderr
+            refused = subprocess.run([sys.executable, BOARD, d, "verdict", "judge"], input=json.dumps({"outcome": "blocked", "candidate": "abc"}),
+                                     capture_output=True, text=True)
+            assert refused.returncode, refused.stderr
+            assert "no candidate abc is open to a verdict: none is" in refused.stderr, refused.stderr
         os.unlink(os.path.join(d, "verification.json"))
         run(d, "member", "judge", "killed=1")
         run(d, "member", "art", "killed=1")
@@ -200,26 +222,26 @@ def scenario():
 
         # stale verification: a change reported after VERIFIED is flagged with the VERIFIED post
         run(d, "member", "verifier", "role=verifier")
-        run(d, "post", "verifier", "@parser NOT VERIFIED: one test fails")
+        verdict(d, "verifier", "blocked", note="@parser one test fails")
         assert not [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "stale"]
-        run(d, "post", "verifier", "@coordinator VERIFIED, I ran the suite myself", ok=False)  # no candidate behind it
-        # ... and a line that merely looks right is not one: it must be the current candidate's, passed by the sender
-        line = "VERIFIED %s %s" % ("a" * 16, "b" * 64)
-        run(d, "post", "verifier", "@coordinator " + line, ok=False)
+        verdict(d, "verifier", "pass", ok=False, note="I ran the suite myself")  # no candidate behind it
+        run(d, "post", "verifier", "@coordinator VERIFIED, I ran the suite myself", ok=False)  # nor are words a pass
+        # ... and a candidate named is not enough: it must be the current one, passed by the sender
+        line = "a" * 16
+        verdict(d, "verifier", "pass", candidate=line, ok=False)
         candidate = {"candidate": "a" * 16, "commit": None, "digest": "b" * 64}
         def verification(**extra):
             with open(os.path.join(d, "verification.json"), "w") as f:
                 json.dump({**candidate, **extra}, f)
         verification()  # prepared, not passed
-        run(d, "post", "verifier", "@coordinator " + line, ok=False)
+        verdict(d, "verifier", "pass", candidate=line, ok=False)
         verification(verified_by="parser")  # passed by someone else
-        run(d, "post", "verifier", "@coordinator " + line, ok=False)
+        verdict(d, "verifier", "pass", candidate=line, ok=False)
         # a record with no sources to compare cannot be shown current, accepted or not;
         # test_verify.py posts the lines of real candidates and covers the stale item
         for extra in ({}, {"accepted": True}, {"accepted": True, "commit": "c" * 40}):
             verification(verified_by="verifier", **extra)
-            run(d, "post", "verifier", "@coordinator " + line, ok=False)
-            run(d, "post", "verifier", "@coordinator VERIFIED %s %s" % ("a" * 16, "c" * 40), ok=False)
+            verdict(d, "verifier", "pass", candidate=line, ok=False)
         os.remove(os.path.join(d, "verification.json"))
         run(d, "ready", "parser", stdin="changed again")
 
@@ -828,17 +850,17 @@ def audit(name):
     loop = fresh("Rework")
     run(loop, "member", "a", "id=agent-a")
     run(loop, "member", "v", "role=verifier")
-    run(loop, "post", "v", "@a NOT PASSED: the test fails")
+    fail(loop, "v", ["a"], "the test fails")
     assert "rework" not in kinds(loop)
-    run(loop, "post", "v", "@a NOT PASSED: it still fails")
+    fail(loop, "v", ["a"], "it still fails")
     again = [item for item in json.loads(run(loop, "attention", "--json"))["items"] if item["kind"] == "rework"]
     assert [(item["member"], item["seq"]) for item in again] == [("a", 2)] and "paused" not in saved(loop)
-    assert "paused: @a failed verification 3 times in a row" in run(loop, "post", "v", "@a NOT PASSED: and again")
+    assert "paused: @a failed verification 3 times in a row" in fail(loop, "v", ["a"], "and again")
     assert saved(loop)["paused"] == "@a failed verification 3 times in a row" and woken(loop) == []
     run(loop, "resume")
     run(loop, "post", "coordinator", "@a try the other approach")
     assert "paused" not in saved(loop) and woken(loop) == ["@a"]  # the same count does not pause it again
-    run(loop, "post", "v", "@a NOT PASSED: no better")
+    fail(loop, "v", ["a"], "no better")
     assert saved(loop)["paused"] == "@a failed verification 4 times in a row"
     state = saved(loop)
     state["accepted_seq"] = 5  # what verify.py records on acceptance
@@ -1377,7 +1399,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "ready", "w", stdin="done")
         run(d, "ready", "w2", stdin="done")
         for _ in range(3):
-            run(d, "post", "v", "@w NOT PASSED: fails")
+            fail(d, "v", ["w"], "fails")
         assert saved(d).get("paused")
         # Both w and w2 are ready (with seq < verified_seq of NOT PASSED), so resuming after NOT PASSED must not wake v
         out1 = run(d, "resume")
@@ -1411,7 +1433,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "des", "profile=designer")
         run(d, "member", "v", "role=verifier")
         for i in range(3):
-            out = run(d, "post", "v", stdin=f"@w1 NOT PASSED: failure {i}\nCompared against @des spec")
+            out = fail(d, "v", ["w1"], f"failure {i}", note="Compared against @des spec")
         assert saved(d).get("paused") == "@w1 failed verification 3 times in a row"
         items = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "rework"]
         assert [i["member"] for i in items] == ["w1"]
@@ -1424,7 +1446,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "w1")
         run(d, "member", "v", "role=verifier")
         for i in range(2):
-            run(d, "post", "v", f"@w1 NOT PASSED: failure {i}")
+            fail(d, "v", ["w1"], f"failure {i}")
         [item] = rework(d)
         assert "Replace it once on Opus" in item["text"] and "replace w1 <new name> model=opus" in item["text"]
         run(d, "limit", "opus=architect")  # the run keeps Opus from workers: nothing to escalate to
@@ -1432,7 +1454,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "limit", "opus=")
         run(d, "replace", "w1", "w2", "model=opus")
         assert rework(d) == []  # the successor has not failed: the count it carries asks nothing yet
-        assert "paused: @w2 failed verification 3 times in a row" in run(d, "post", "v", "@w2 NOT PASSED: failure 2")
+        assert "paused: @w2 failed verification 3 times in a row" in fail(d, "v", ["w2"], "failure 2")
         [item] = rework(d)  # a replacement is not replaced again, on Opus or below it
         assert item["member"] == "w2" and item["text"].endswith("Stop the rework and ask the user how to go on")
 
@@ -1443,7 +1465,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "replace", "w1", "w2")  # for an unreachable worker, say: the same model, so no escalation is used up
         assert saved(d)["members"]["w2"]["budget"] == "100000"  # the cap named for the piece stays on it
         for i in range(2):
-            run(d, "post", "v", f"@w2 NOT PASSED: failure {i}")
+            fail(d, "v", ["w2"], f"failure {i}")
         [item] = rework(d)
         assert "replace w2 <new name> model=opus" in item["text"]
         assert item["text"].index("resume if the run is paused") < item["text"].index("spawn the successor")
@@ -1458,7 +1480,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "replace", "w2", "w3")
         assert saved(d)["members"]["w3"]["model"] == "sonnet"
         for i in range(2):
-            run(d, "post", "v", f"@w3 NOT PASSED: failure {i}")
+            fail(d, "v", ["w3"], f"failure {i}")
         [item] = rework(d)
         assert item["member"] == "w3" and item["text"].endswith("Stop the rework and ask the user how to go on")
 
@@ -1469,24 +1491,24 @@ class BoardRegressions(unittest.TestCase):
         d = self.init_run()
         run(d, "member", "w")
         run(d, "member", "v", "role=verifier")
-        run(d, "post", "v", stdin="@w NOT PASSED\n- the parser drops the last row")
-        run(d, "post", "v", stdin="@w NOT PASSED\nF1: resolved\n- the header is read twice")
+        fail(d, "v", ["w"], "the parser drops the last row")
+        fail(d, "v", ["w"], "the header is read twice", rulings={"F1": "resolved"})
         assert rework(d) == []  # F1 was fixed and F2 is new: nothing has failed twice
-        run(d, "post", "v", stdin="@w NOT PASSED\n- F2: the header is still read twice")
+        fail(d, "v", ["w"], ("F2", "the header is still read twice"))
         assert [i["member"] for i in rework(d)] == ["w"] and "2 times in a row" in rework(d)[0]["text"]
         assert "paused" not in saved(d)
         # A verifier that rewords the defect closes nothing by it: every verdict goes on counting.
-        assert "paused: @w failed verification 3 times in a row" in run(d, "post", "v", "@w NOT PASSED: the header, again")
+        assert "paused: @w failed verification 3 times in a row" in fail(d, "v", ["w"], "the header, again")
 
         # Several defects open at once: the count runs from the oldest still open, and starts again once all are closed.
         d = self.init_run()
         run(d, "member", "w")
         run(d, "member", "v", "role=verifier")
-        run(d, "post", "v", stdin="@w NOT PASSED\n- the parser drops the last row\n- the header is read twice")
-        run(d, "post", "v", stdin="@w NOT PASSED\nF1: resolved\n- F2: the header is still read twice\n- the footer is lost")
+        fail(d, "v", ["w"], "the parser drops the last row", "the header is read twice")
+        fail(d, "v", ["w"], ("F2", "the header is still read twice"), "the footer is lost", rulings={"F1": "resolved"})
         [item] = rework(d)  # F1 is closed and F3 is new, but F2 failed twice
         assert item["member"] == "w" and "2 times in a row" in item["text"]
-        run(d, "post", "v", stdin="@w NOT PASSED\nF2: resolved\nF3: resolved\n- the totals are off by one")
+        fail(d, "v", ["w"], "the totals are off by one", rulings={"F2": "resolved", "F3": "resolved"})
         assert rework(d) == [] and "paused" not in saved(d)  # a third verdict, and nothing in it failed before
 
     def test_fable_investigator_validation_bypass_closed(self):
@@ -1987,7 +2009,7 @@ class BoardRegressions(unittest.TestCase):
             run(d, "member", "des", "profile=designer")
             run(d, "member", "v", "role=verifier")
             for i in range(3):
-                run(d, "post", "v", stdin=f"@w1c NOT PASSED: fail {i}\nSee @des")
+                fail(d, "v", ["w1c"], f"fail {i}", note="See @des")
             run(d, "member", "w1c", "killed=1")
             att2 = json.loads(run(d, "attention", "--json"))
             assert not [i for i in att2["items"] if i["kind"] == "rework" and i["member"] == "des"]
@@ -2022,7 +2044,7 @@ class BoardRegressions(unittest.TestCase):
         for _ in range(2):
             finding = run(d, "ready", "inv", stdin="observed").split()[1][1:]
             run(d, "confirm", "inv", finding)
-            run(d, "post", "v", "@inv NOT PASSED: the finding does not hold")
+            fail(d, "v", ["inv"], "the finding does not hold")
         assert [item["member"] for item in self.items(d, "rework")] == ["inv"]
 
     def test_an_after_is_added_to_a_member_that_waits_for_one_retired_since(self):
@@ -2047,7 +2069,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "w", "role=worker", "depends=base")
         run(d, "member", "ghost", "killed=1", ok=False)
         assert "ghost" not in saved(d)["members"]
-        run(d, "post", "v", "@base NOT PASSED: no")
+        fail(d, "v", ["base"], "no")
         assert not self.items(d, "rework") and len(json.loads(run(d, "attention", "--json"))["members"]) == 3
         run(d, "member", "v", "killed=1")
         run(d, "member", "v", "killed=1")  # said twice changes nothing
@@ -2649,7 +2671,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "v", "role=verifier")
         for name in ("a", "b", "c"):
             run(d, "ready", name, stdin="done")
-        said = run(d, "post", "v", "@b NOT PASSED: the parser drops zeros\n@a @c: reviewed, both fine.")
+        said = fail(d, "v", ["b"], "the parser drops zeros", note="@a @c: reviewed, both fine.")
         with open(os.path.join(d, "board.jsonl"), encoding="utf-8") as f:
             verdict = json.loads(f.read().splitlines()[-1])
         # @c built on @b, so the verdict makes it unready and it hears; @a's report stands, so it sleeps on.
@@ -2852,7 +2874,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "ready", "a", stdin="a is done")
         run(d, "ready", "b", stdin="b is done")
         run(d, "ready", "c", stdin="c is done")
-        run(d, "post", "v", "@a NOT PASSED: the test fails")
+        fail(d, "v", ["a"], "the test fails")
         run(d, "member", "b", "killed=1")
         run(d, "member", "v2", "role=verifier")  # registered after them: each is replayed if it counts
         out = run(d, "read", "v2")
@@ -2975,10 +2997,10 @@ class BoardRegressions(unittest.TestCase):
         path = os.path.join(d, "verification.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump({"candidate": "cand", "inputs": {"b": [1, None]}, "partial": True, "members": ["b"], "verified_by": "v"}, f)
-        run(d, "post", "v", "@a NOT PASSED: the parser drops zeros")
+        fail(d, "v", ["a"], "the parser drops zeros")
         with open(path, encoding="utf-8") as f:
             assert json.load(f)["verified_by"] == "v"
-        run(d, "post", "v", "@b NOT PASSED: the printer drops them too")
+        fail(d, "v", ["b"], "the printer drops them too")
         with open(path, encoding="utf-8") as f:
             assert "verified_by" not in json.load(f)
 
@@ -3152,7 +3174,11 @@ class BoardRegressions(unittest.TestCase):
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "parity.json"), encoding="utf-8") as f:
             vectors = json.load(f)
         # A kind of vector added to the file and checked here by nobody would let drift through unseen.
-        assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges"}, sorted(vectors)
+        assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes",
+                                "rulings", "answers"}, sorted(vectors)
+        assert vectors["outcomes"] == board.OUTCOMES  # the pane labels a verdict action's post by it (verdictOf)
+        # The board tool's schema offers these values (hooks/text.ts), and the board takes no other
+        assert (vectors["rulings"], vectors["answers"]) == (list(board.RULINGS), list(board.ANSWERS))
         for case in vectors["edges"]:  # the pane's graph (edgesOf) counts what attention's report counts
             assert board.edges(case["posts"]) == case["expect"], case
         for kind, size, expect in vectors["effort"]:
@@ -3191,7 +3217,7 @@ class BoardRegressions(unittest.TestCase):
         # A finished review is no stopped one.
         run(d, "read", "v")
         run(d, "read", "ongoing")
-        run(d, "post", "v", "@coordinator NOT VERIFIED: the check cannot run here")
+        verdict(d, "v", "blocked", note="the check cannot run here")
         assert json.loads(run(d, "show", "--post=4", "--json"))["candidate"] == "c1aaaaaaaaaaaaaa"
         run(d, "pause", "hold")
         out = run(d, "resume")
@@ -3227,14 +3253,14 @@ class BoardRegressions(unittest.TestCase):
         run(d, "post", "coordinator", "@v Please test partial candidate c1aaaaaaaaaaaaaa")
         run(d, "read", "v")
         # A NOT PASSED of a worker the candidate does not hold leaves its review unfinished.
-        run(d, "post", "v", "@coordinator NOT PASSED @ongoing: its piece breaks the build")
+        fail(d, "v", ["ongoing"], "its piece breaks the build")
         assert json.loads(run(d, "show", "--post=3", "--json"))["rejects"] == ["ongoing"]
         run(d, "read", "ongoing")
         run(d, "pause", "hold")
         assert "@v" in run(d, "resume")
         # One of a worker it holds finishes it.
         run(d, "read", "v")
-        run(d, "post", "v", "@coordinator NOT PASSED @done: the parser test fails")
+        fail(d, "v", ["done"], "the parser test fails")
         run(d, "read", "done")
         run(d, "pause", "hold")
         assert "@v" not in run(d, "resume")
@@ -3275,7 +3301,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "pause", "hold")
         assert "@v" in run(d, "resume")
         run(d, "read", "v")
-        run(d, "post", "v", "@coordinator " + gate("test", cand, "v").splitlines()[-1])
+        verdict(d, "v", "pass", candidate=gate("test", cand, "v").splitlines()[-1].split()[1])
         run(d, "pause", "hold")
         assert "@v" not in run(d, "resume")
         # A partial pass that still holds at the close is named as one, with the workers it held.
@@ -3302,12 +3328,13 @@ class BoardRegressions(unittest.TestCase):
 
         cand = json.loads(gate("prepare", "shared", "--check", "true"))["candidate"]
         line = gate("test", cand, "v").splitlines()[-1]
-        run(d, "post", "v", "@coordinator " + line)
+        verdict(d, "v", "pass", candidate=line.split()[1])
         assert "passed, verified by @v" in verification()
         run(d, "revise", "w", "one more fix")
         stale = verification()
         assert "passed earlier, now stale: waiting for READY from @w" in stale and "passed, verified" not in stale, stale
-        refused = subprocess.run([sys.executable, BOARD, d, "post", "v", "@coordinator " + line], capture_output=True, text=True)
+        refused = subprocess.run([sys.executable, BOARD, d, "verdict", "v"], input=json.dumps({"outcome": "pass", "candidate": line.split()[1]}),
+                                 capture_output=True, text=True)
         assert refused.returncode and "waiting for READY from @w" in refused.stderr, refused.stderr
         run(d, "read", "coordinator")
         assert "passed earlier, now stale: waiting for READY from @w" in run(d, "close")
@@ -3318,7 +3345,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "v", "role=verifier")
         run(d, "ready", "w", stdin="done")
         cand = json.loads(gate("prepare", "shared", "--check", "true"))["candidate"]
-        run(d, "post", "v", "@coordinator " + gate("test", cand, "v").splitlines()[-1])
+        verdict(d, "v", "pass", candidate=gate("test", cand, "v").splitlines()[-1].split()[1])
         run(d, "read", "coordinator")
         assert "passed verification and was never accepted" in run(d, "close")
         assert "passed, verified by @v" in verification()
@@ -3330,7 +3357,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "v", "role=verifier")
         run(d, "ready", "first", stdin="First piece")
         run(d, "ready", "second", stdin="Second piece")
-        run(d, "post", "v", stdin="NOT PASSED @platform\n@second for awareness only")
+        fail(d, "v", ["first"], "the platform piece fails", note="@second for awareness only")
         assert json.loads(run(d, "show", "--post=3", "--json"))["rejects"] == ["first"]
 
         def ready():
@@ -3601,8 +3628,8 @@ class BoardRegressions(unittest.TestCase):
             run(d, "member", who, *extra)
 
         def ready(who, revision, cwd=None):
-            report = "done\n" + "\n".join("F%d: fixed — the commit holds it" % n for n in range(1, 9))
-            r = subprocess.run([sys.executable, BOARD, d, "ready", who, revision], input=report, capture_output=True,
+            held = answers(**{"F%d" % n: ("fixed", "the commit holds it") for n in range(1, 9)})
+            r = subprocess.run([sys.executable, BOARD, d, "ready", who, revision, held], input="done", capture_output=True,
                                text=True, cwd=cwd)
             assert r.returncode == 0 and r.stdout.startswith("posted #"), r.stderr
             return int(r.stdout.split()[1][1:])
@@ -3629,7 +3656,7 @@ class BoardRegressions(unittest.TestCase):
         assert json.loads(run(d, "show", "--post=%d" % seq, "--json"))["base"] == git("rev-parse", "develop")
         assert own(seq) == {"w1.txt", "w2.txt"}
         # rejected, fixed and reported again: the whole branch is still the work
-        run(d, "post", "v", "@w NOT PASSED: w2 is wrong")
+        fail(d, "v", ["w"], "w2 is wrong")
         fixed = commit("w", "w", "w3.txt", "3\n")
         git("switch", "-q", "main")
         again = ready("w", fixed)
@@ -3777,7 +3804,8 @@ class BoardRegressions(unittest.TestCase):
 
 
 class FindingLedger(unittest.TestCase):
-    """A verifier's defects get ids from the board, the worker answers each, and only the verifier closes one."""
+    """A verifier's defects get ids from the board, the worker answers each, and only the verifier's verdict closes one.
+    Every decision reads the verdict's and the READY's fields; an older run's prose posts stay readable."""
 
     def _run(self):
         temp = tempfile.TemporaryDirectory()
@@ -3791,116 +3819,181 @@ class FindingLedger(unittest.TestCase):
     def _post(self, d, seq):
         return json.loads(run(d, "show", "--post=%d" % seq, "--json"))
 
-    def test_indented_code_neither_resolves_nor_answers_a_finding(self):
-        d = self._run()
-        run(d, "post", "v", stdin="@w NOT PASSED. First defect.")
-        run(d, "ready", "w", stdin="F1: fixed — save.py:7")
-        out = run(d, "post", "v", stdin="@w NOT PASSED\n\n    F1: resolved\n\n- A second defect")
-        assert "recorded: F2" in out, out
-        run(d, "ready", "w", stdin="F2: fixed — save.py:12", ok=False)
-        run(d, "ready", "w", stdin="    F1: fixed — this is pasted output\nF2: fixed — save.py:12", ok=False)
-        run(d, "ready", "w", stdin="F1: fixed — save.py:7\nF2: fixed — save.py:12")
+    def _refused(self, d, *args, stdin="done"):
+        code, _, err = engine.board(d, *args, stdin=stdin)
+        assert code, (args, err)
+        return err
 
-    def test_each_defect_gets_an_id_and_the_worker_must_answer_it(self):
-        d = self._run()
-        out = run(d, "post", "v", stdin="@w NOT PASSED\n- the retry sends two fetches\n  - seen in the retry test\n"
-                                        "- F9: the key is not normalised\n")
-        assert "recorded: F1, F2" in out, out
-        post = self._post(d, 2)
-        assert post["findings"] == ["F1", "F2"] and post["text"].split("\n")[1:] == [
-            "- F1: the retry sends two fetches", "  - seen in the retry test", "- F2: the key is not normalised"], post
-        # A report that passes over an open id, or answers one with no evidence, is refused in the same step.
-        for report in ("fixed both", "F1: fixed — src/retry.py:4, the retry test passes", "F1: fixed — a.py:1\nF2: disputed"):
-            refused = subprocess.run([sys.executable, BOARD, d, "ready", "w"], input=report, capture_output=True, text=True)
-            assert refused.returncode and "F2" in refused.stderr and "Nothing was posted" in refused.stderr, refused.stderr
-        run(d, "ready", "w", stdin="F1: fixed — src/retry.py:4, the retry test passes\nF2: disputed — api.py:42 normalises it")
-        # The next verdict rules by id: one closed, one raised again, one new. Only the open ones are owed an answer.
-        out = run(d, "post", "v", stdin="@w NOT PASSED\n- F1: resolved\n- F2: the job path skips api.py:42\n- a third defect\n")
-        assert "recorded: F3" in out, out
-        refused = subprocess.run([sys.executable, BOARD, d, "ready", "w"], input="F3: fixed — c.py:9", capture_output=True, text=True)
-        assert refused.returncode and "unanswered: F2 (the job path skips api.py:42)." in refused.stderr, refused.stderr
-
-    def test_a_verdict_in_prose_is_one_finding_and_a_pass_closes_all(self):
-        d = self._run()
-        assert "recorded: F1" in run(d, "post", "v", "@w NOT PASSED. In src/jobs.py:67 the retry passes a raw key.")
-        assert self._post(d, 2)["text"] == "@w NOT PASSED [F1]. In src/jobs.py:67 the retry passes a raw key."
-        run(d, "ready", "w", stdin="F1: fixed — src/jobs.py:67 now calls canonical()")
-        # A verdict that only rules on a known id raises nothing new, and "fixed" is the worker's word: it closes nothing.
-        out = run(d, "post", "v", "@w NOT PASSED. F1: not fixed — the retry test still sees two fetches")
-        assert "recorded" not in out and "findings" not in self._post(d, 4), out
-        run(d, "post", "v", "@coordinator the worker says F1: fixed")
-        refused = subprocess.run([sys.executable, BOARD, d, "ready", "w"], input="again", capture_output=True, text=True)
-        assert refused.returncode and "F1" in refused.stderr
-        run(d, "post", "v", "@w checked again\nF1: resolved — the retry test passes now")  # any post of the verifier's closes
-        run(d, "ready", "w", stdin="nothing left")
-        # A verdict that closes an old id and says what else is wrong raises that as a new one.
-        out = run(d, "post", "v", stdin="@w NOT PASSED: the save now loses data\nF1: resolved")
-        assert "recorded: F2" in out, out
-        # An answer quoted in a pasted log is no answer.
-        quoted = "see the log\n```\nF2: fixed — old run passed\n```"
-        refused = subprocess.run([sys.executable, BOARD, d, "ready", "w"], input=quoted, capture_output=True, text=True)
-        assert refused.returncode and "F2 (the save now loses data)" in refused.stderr, refused.stderr
-
-    def test_a_dispute_the_verifier_keeps_open_pauses_the_run(self):
-        d = self._run()
-        run(d, "post", "v", "@w NOT PASSED. The handler swallows the error.")
-        run(d, "ready", "w", stdin="F1: disputed — handler.py:30 logs and re-raises it")
-        out = run(d, "post", "v", "@w NOT PASSED [F1]. It is swallowed on the retry path, handler.py:52.")
-        assert "paused: @w disputes F1 and @v keeps it open" in out and saved(d)["paused"] == "@w disputes F1 and @v keeps it open", out
-        item = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
-        assert len(item) == 1 and item[0]["member"] == "w" and "F1" in item[0]["text"] and "consultant" in item[0]["text"], item
-        # Settled by the verifier's ruling, the dispute is gone; a fix kept open is rework, no dispute.
-        run(d, "resume")
-        # Once the worker gives in and fixes it, nobody disputes anything: the next review says where it stands.
-        run(d, "ready", "w", stdin="F1: fixed — handler.py:52 re-raises on the retry path too")
-        assert not [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
-        run(d, "ready", "w", stdin="F1: disputed — on second thought it re-raises already, handler.py:52")
-        assert not [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
-        # A third NOT PASSED in a row pauses for that reason, as before; the dispute it also keeps open is listed.
-        assert "paused: @w failed verification 3 times in a row" in run(d, "post", "v", "@w NOT PASSED [F1]. Swallowed: see the log.")
-        run(d, "resume")
-        run(d, "post", "v", "@w F1: resolved — a ruling shares its line with nothing")
-        assert [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
-        run(d, "post", "v", "@w settled\nF1: resolved — the coordinator showed the retry path re-raises")
-        assert not [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
-        d = self._run()
-        run(d, "post", "v", "@w NOT PASSED. The handler swallows the error.")
-        run(d, "ready", "w", stdin="F1: fixed — handler.py:30 re-raises")
-        assert "paused" not in run(d, "post", "v", "@w NOT PASSED [F1]. Still swallowed on the retry path.")
-        # Silence is no ruling: a verdict that raises only something else keeps no dispute open.
-        d = self._run()
-        run(d, "post", "v", "@w NOT PASSED. The handler swallows the error.")
-        run(d, "ready", "w", stdin="F1: disputed — handler.py:30 logs and re-raises it")
-        out = run(d, "post", "v", stdin="@w NOT PASSED\n- the retry path leaks a handle")
-        assert "recorded: F2" in out and "paused" not in out, out
-        assert not [i for i in self._items(d) if i["kind"] != "rework"], self._items(d)
-        # Two owners of one finding answer each for itself: one that fixed its part settles no dispute of the other's.
-        d = self._run()
-        run(d, "member", "x")
-        run(d, "ready", "x", stdin="done")
-        run(d, "post", "v", "@w @x NOT PASSED. The seam between them drops the key.")
-        run(d, "ready", "w", stdin="F1: disputed — w.py:9 passes the key on")
-        run(d, "ready", "x", stdin="F1: fixed — x.py:3 reads it now")
-        # A verdict about one owner leaves the other's answer to be judged, and names who disputes.
-        assert "paused" not in run(d, "post", "v", "@x NOT PASSED [F1]. x.py:3 reads the wrong key.")
-        out = run(d, "post", "v", "@w NOT PASSED [F1]. w.py:9 passes None.")
-        assert "paused: @w disputes F1 and @v keeps it open" in out, out
-        item = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
-        assert [i["member"] for i in item] == ["w"] and "tell @w to fix it" in item[0]["text"], item
+    def _items(self, d):
+        return [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] in ("dispute", "rework", "paused")]
 
     def _closeout(self, d):
         with open(run(d, "export").strip(), encoding="utf-8") as f:
             summary = f.read()
         return summary.split("## Run closeout\n\n", 1)[1].split("\n\n", 1)[0].split("\n") if "## Run closeout" in summary else []
 
+    def test_a_verdict_is_checked_for_shape_and_prose_is_no_verdict(self):
+        d = self._run()
+        for given, why in (({"outcome": "maybe"}, "outcome is one of"), ({"outcome": "fail"}, "names the workers it rejects"),
+                           ({"outcome": "blocked", "rejects": ["w"]}, "only a fail rejects"),
+                           ({"outcome": "fail", "rejects": ["w"], "findings": [{"status": "resolved", "evidence": "x"}]}, "names the id"),
+                           ({"outcome": "fail", "rejects": ["w"], "findings": [{"evidence": " "}]}, "needs evidence"),
+                           ({"outcome": "fail", "rejects": ["w"], "findings": [{"evidence": "x", "revision": "HEAD"}]}, "full commit id"),
+                           ({"outcome": "fail", "rejects": ["v"]}, "@v is no worker"),
+                           ({"outcome": "blocked", "findings": [{"evidence": "x"}]}, "only a fail raises"),
+                           ({"outcome": "blocked", "rulings": {"F1": "resolved"}}, "F1 is no finding"),
+                           ({"outcome": "blocked", "verdict": "x"}, "not verdict"),
+                           # with no candidate on record, a named one is a mistyped id, never a verdict on none
+                           ({"outcome": "fail", "rejects": ["w"], "candidate": "typo", "findings": [{"evidence": "x"}]}, "no candidate typo"),
+                           ({"outcome": "pass", "rulings": {"F1": "open"}}, "keeps none open (F1)"),
+                           # bounded, and only what UTF-8 can carry: JSON escapes a lone surrogate no read could print
+                           ({"outcome": "fail", "rejects": ["w"], "findings": [{"evidence": "x"}] * 41}, "at most 40 findings"),
+                           ({"outcome": "fail", "rejects": ["w"], "findings": [{"evidence": "x" * 4001}]}, "over 4000"),
+                           ({"outcome": "blocked", "note": "x" * 12001}, "over 12000"),
+                           ({"outcome": "blocked", "note": "\ud800"}, "UTF-8 cannot carry")):
+            assert why in self._refused(d, "verdict", "v", stdin=json.dumps(given)), given
+        assert "only a verifier" in self._refused(d, "verdict", "w", stdin=json.dumps({"outcome": "blocked"}))
+        # A verifier's words are no verdict and no ruling: the post that carries them is refused, and says how.
+        assert "the verdict action" in self._refused(d, "post", "v", stdin="@w NOT PASSED: the handler swallows it")
+        assert "rulings field" in self._refused(d, "post", "v", stdin="@w checked\nF1: resolved")
+        assert len(self._read(d)) == 1, self._read(d)  # every refusal posted nothing
+
+    def _read(self, d):
+        with open(os.path.join(d, "board.jsonl"), encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def test_a_fail_of_one_worker_resolves_another_workers_id(self):
+        d = self._run()
+        run(d, "member", "x")
+        run(d, "ready", "x", stdin="done")
+        fail(d, "v", ["w"], "the retry sends two fetches")
+        run(d, "ready", "w", answers(F1=("fixed", "retry.py:4 now dedupes")), stdin="fixed")
+        # the ruling is the verdict's own field, so it closes F1 though the fail rejects only @x
+        fail(d, "v", ["x"], "the key is dropped", rulings={"F1": "resolved"})
+        run(d, "ready", "w", stdin="nothing is owed")
+
+    def test_each_defect_gets_an_id_and_the_worker_must_answer_it(self):
+        d = self._run()
+        out = fail(d, "v", ["w"], "the retry sends two fetches", "the key is not normalised")
+        assert "recorded: F1, F2" in out, out
+        post = self._post(d, 2)
+        assert post["findings"] == ["F1", "F2"], post
+        assert post["outcome"] == "fail", post
+        assert post["rejects"] == ["w"], post
+        assert [entry["id"] for entry in post["raised"]] == ["F1", "F2"], post
+        assert post["text"].split("\n") == ["@w NOT PASSED", "- F1: the retry sends two fetches", "- F2: the key is not normalised"], post
+        # A READY that passes over an open id is refused, and so is one whose words alone answer it.
+        assert "unanswered: F1 (the retry sends two fetches); F2" in self._refused(d, "ready", "w")
+        said = self._refused(d, "ready", "w", stdin="F1: fixed — src/retry.py:4\nF2: fixed — api.py:42")
+        assert "unanswered: F1" in said, said
+        assert "answers" in said, said
+        assert "Nothing was posted" in said, said
+        assert "F2 (the key" in self._refused(d, "ready", "w", answers(F1=("fixed", "src/retry.py:4")))
+        assert "needs evidence" in self._refused(d, "ready", "w", answers(F1=("fixed", "a.py:1"), F2=("disputed", "")))
+        assert "is one of fixed, disputed" in self._refused(d, "ready", "w", answers(F1=("done", "a.py:1"), F2=("fixed", "b")))
+        run(d, "ready", "w", answers(F1=("fixed", "src/retry.py:4, the retry test passes"), F2=("disputed", "api.py:42 normalises it")),
+            stdin="both answered")
+        ready = self._post(d, 3)
+        assert ready["answers"]["F2"] == {"status": "disputed", "evidence": "api.py:42 normalises it"}, ready
+        assert ready["text"].endswith("F2: disputed — api.py:42 normalises it"), ready
+        # The next verdict rules by id: one closed, one raised again, one new. Only the open ones are owed an answer.
+        out = fail(d, "v", ["w"], ("F2", "the job path skips api.py:42"), "a third defect", rulings={"F1": "resolved"})
+        assert "recorded: F3" in out, out
+        assert "unanswered: F2 (the job path skips api.py:42)." in self._refused(d, "ready", "w", answers(F3=("fixed", "c.py:9")))
+        # A raised id must be one of the rejected worker's; another's, or one never given, is refused, not renumbered.
+        assert "F9 is no finding of @w" in self._refused(d, "verdict", "v", stdin=json.dumps(
+            {"outcome": "fail", "rejects": ["w"], "findings": [{"id": "F9", "evidence": "made up"}]}))
+
+    def test_a_ruling_closes_a_note_raises_nothing_and_a_pass_closes_all(self):
+        d = self._run()
+        out = verdict(d, "v", "fail", rejects=["w"], findings=[{"evidence": "src/jobs.py:67 passes a raw key", "revision": "a" * 40}])
+        assert "recorded: F1" in out, out
+        assert self._post(d, 2)["raised"][0]["revision"] == "a" * 40, out
+        run(d, "ready", "w", answers(F1=("fixed", "src/jobs.py:67 now calls canonical()")), stdin="fixed")
+        # A fail that only keeps an id open raises nothing new, however long its note.
+        out = fail(d, "v", ["w"], rulings={"F1": "open"}, note="F1: resolved, or so the worker says. The retry test still sees two fetches.")
+        assert "recorded" not in out and "findings" not in self._post(d, 4), out
+        # Nobody but a verifier's verdict rules: the coordinator's words and a worker's close nothing.
+        run(d, "post", "coordinator", "@v the worker says F1: resolved")
+        run(d, "post", "w", "@v F1: resolved")
+        assert "F1" in self._refused(d, "ready", "w", stdin="again")
+        # Nor does a verdict's note, a ruling's very line included: only its rulings field rules.
+        verdict(d, "v", "blocked", note="F1: resolved")
+        assert "F1" in self._refused(d, "ready", "w", stdin="again")
+        # A blocked verdict that rules closes, as any verdict of the verifier's does.
+        verdict(d, "v", "blocked", rulings={"F1": "resolved"}, note="the retry test passes now")
+        run(d, "ready", "w", stdin="nothing left")
+        # A pass closes whatever it covers, without a word about it.
+        posts = [{"seq": 1, "agent": "v", "text": "@w NOT PASSED c1\n- F1: x", "to": ["w"], "outcome": "fail", "rejects": ["w"],
+                  "findings": ["F1"], "raised": [{"id": "F1", "evidence": "x"}], "rulings": {}, "candidate": "c1"},
+                 {"seq": 2, "agent": "v", "text": "@coordinator VERIFIED c2 abc", "to": ["coordinator"], "outcome": "pass",
+                  "rulings": {}, "candidate": "c2"}]
+        members = {"coordinator": {"role": "coordinator"}, "w": {"role": "worker"}, "v": {"role": "verifier"}}
+        assert not self._board().ledger({"members": members}, posts)["F1"]["open"]
+        assert self._board().ledger({"members": members}, posts[:1])["F1"]["open"]
+
+    def _board(self):
+        sys.path.insert(0, os.path.dirname(BOARD))
+        try:
+            import board  # noqa: E402
+        finally:
+            sys.path.remove(os.path.dirname(BOARD))
+        return board
+
+    def test_a_dispute_the_verifier_keeps_open_pauses_the_run(self):
+        d = self._run()
+        fail(d, "v", ["w"], "The handler swallows the error.")
+        run(d, "ready", "w", answers(F1=("disputed", "handler.py:30 logs and re-raises it")), stdin="disputed")
+        out = fail(d, "v", ["w"], ("F1", "It is swallowed on the retry path, handler.py:52."))
+        assert "paused: @w disputes F1 and @v keeps it open" in out and saved(d)["paused"] == "@w disputes F1 and @v keeps it open", out
+        item = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
+        assert len(item) == 1 and item[0]["member"] == "w" and "F1" in item[0]["text"] and "consultant" in item[0]["text"], item
+        assert '{"F1": "resolved"} in a verdict' in item[0]["text"], item
+        run(d, "resume")
+        # Once the worker gives in and fixes it, nobody disputes anything: the next review says where it stands.
+        run(d, "ready", "w", answers(F1=("fixed", "handler.py:52 re-raises on the retry path too")), stdin="fixed")
+        assert not [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
+        run(d, "ready", "w", answers(F1=("disputed", "on second thought it re-raises already, handler.py:52")), stdin="no")
+        assert not [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
+        # A third fail in a row pauses for that reason, as before; the dispute it also keeps open is listed.
+        assert "paused: @w failed verification 3 times in a row" in fail(d, "v", ["w"], ("F1", "Swallowed: see the log."))
+        run(d, "resume")
+        assert [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
+        verdict(d, "v", "blocked", findings=[{"id": "F1", "status": "resolved", "evidence": "the coordinator showed the retry path re-raises"}])
+        assert not [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
+        assert "F1: resolved — the coordinator showed" in self._read(d)[-1]["text"]
+        d = self._run()
+        fail(d, "v", ["w"], "The handler swallows the error.")
+        run(d, "ready", "w", answers(F1=("fixed", "handler.py:30 re-raises")), stdin="fixed")
+        assert "paused" not in fail(d, "v", ["w"], ("F1", "Still swallowed on the retry path."))
+        # Silence is no ruling: a verdict that raises only something else keeps no dispute open.
+        d = self._run()
+        fail(d, "v", ["w"], "The handler swallows the error.")
+        run(d, "ready", "w", answers(F1=("disputed", "handler.py:30 logs and re-raises it")), stdin="disputed")
+        out = fail(d, "v", ["w"], "the retry path leaks a handle")
+        assert "recorded: F2" in out and "paused" not in out, out
+        assert not [i for i in self._items(d) if i["kind"] != "rework"], self._items(d)
+        # Two owners of one finding answer each for itself: one that fixed its part settles no dispute of the other's.
+        d = self._run()
+        run(d, "member", "x")
+        run(d, "ready", "x", stdin="done")
+        fail(d, "v", ["w", "x"], "The seam between them drops the key.")
+        run(d, "ready", "w", answers(F1=("disputed", "w.py:9 passes the key on")), stdin="disputed")
+        run(d, "ready", "x", answers(F1=("fixed", "x.py:3 reads it now")), stdin="fixed")
+        assert "paused" not in fail(d, "v", ["x"], ("F1", "x.py:3 reads the wrong key."))
+        out = fail(d, "v", ["w"], ("F1", "w.py:9 passes None."))
+        assert "paused: @w disputes F1 and @v keeps it open" in out, out
+        item = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
+        assert [i["member"] for i in item] == ["w"] and "tell @w to fix it" in item[0]["text"], item
+
     def test_the_closeout_keeps_a_fix_the_verifier_kept_open_past_acceptance(self):
         d = self._run()
-        run(d, "post", "v", "@w NOT PASSED. The handler swallows the error.")
-        run(d, "ready", "w", stdin="F1: fixed — handler.py:30 re-raises")
-        run(d, "post", "v", "@w NOT PASSED [F1]. Still swallowed on the retry path.")
+        fail(d, "v", ["w"], "The handler swallows the error.")
+        run(d, "ready", "w", answers(F1=("fixed", "handler.py:30 re-raises")), stdin="fixed")
+        fail(d, "v", ["w"], ("F1", "Still swallowed on the retry path."))
         assert self._post(d, 4)["survived"] == [["F1", "w"]]
-        run(d, "ready", "w", stdin="F1: fixed — the retry path re-raises too")
-        run(d, "post", "v", "@w F1: resolved")
+        run(d, "ready", "w", answers(F1=("fixed", "the retry path re-raises too")), stdin="fixed")
+        verdict(d, "v", "blocked", rulings={"F1": "resolved"})
         state = saved(d)
         state["accepted_seq"] = 6  # what verify.py records on acceptance: the ledger forgets everything before it
         with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
@@ -3908,16 +4001,16 @@ class FindingLedger(unittest.TestCase):
         assert self._closeout(d)[0] == "- What survived a fix: F1 (@w): reported fixed, kept open by @v in #4.", self._closeout(d)
         # A verdict on a disputed id, or one that rules on nothing the worker fixed, records nothing.
         d = self._run()
-        run(d, "post", "v", "@w NOT PASSED. The handler swallows the error.")
-        run(d, "ready", "w", stdin="F1: disputed — handler.py:30 re-raises")
-        run(d, "post", "v", "@w NOT PASSED [F1]. Still swallowed.")
+        fail(d, "v", ["w"], "The handler swallows the error.")
+        run(d, "ready", "w", answers(F1=("disputed", "handler.py:30 re-raises")), stdin="disputed")
+        fail(d, "v", ["w"], ("F1", "Still swallowed."))
         assert "survived" not in self._post(d, 4)
 
     def test_the_closeout_names_the_pause_the_board_set_after_resume_and_close(self):
         d = self._run()
-        run(d, "post", "v", "@w NOT PASSED. The handler swallows the error.")
-        run(d, "ready", "w", stdin="F1: disputed — handler.py:30 logs and re-raises it")
-        run(d, "post", "v", "@w NOT PASSED [F1]. It is swallowed on the retry path, handler.py:52.")
+        fail(d, "v", ["w"], "The handler swallows the error.")
+        run(d, "ready", "w", answers(F1=("disputed", "handler.py:30 logs and re-raises it")), stdin="disputed")
+        fail(d, "v", ["w"], ("F1", "It is swallowed on the retry path, handler.py:52."))
         run(d, "resume")
         run(d, "read", "coordinator")
         run(d, "close")
@@ -3926,49 +4019,40 @@ class FindingLedger(unittest.TestCase):
 
     def test_a_dispute_stays_listed_through_a_review_the_worker_has_not_answered(self):
         d = self._run()
-        run(d, "post", "v", "@w NOT PASSED. The handler swallows the error.")
-        run(d, "ready", "w", stdin="F1: disputed — handler.py:30 logs and re-raises it")
-        run(d, "post", "v", "@w NOT PASSED [F1]. It is swallowed on the retry path, handler.py:52.")
+        fail(d, "v", ["w"], "The handler swallows the error.")
+        run(d, "ready", "w", answers(F1=("disputed", "handler.py:30 logs and re-raises it")), stdin="disputed")
+        fail(d, "v", ["w"], ("F1", "It is swallowed on the retry path, handler.py:52."))
         run(d, "resume")
         # Another review keeps it open before the worker says anything new: the dispute it judged still stands.
-        run(d, "post", "v", "@w NOT PASSED [F1]. Still swallowed on the retry path.")
+        fail(d, "v", ["w"], ("F1", "Still swallowed on the retry path."))
         item = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
         assert [i["member"] for i in item] == ["w"], item
 
     def test_a_partial_pass_still_covers_the_findings_its_worker_hands_to_a_successor(self):
-        sys.path.insert(0, os.path.dirname(BOARD))
-        try:
-            import board  # noqa: E402
-        finally:
-            sys.path.remove(os.path.dirname(BOARD))
         members = {"coordinator": {"role": "coordinator"}, "w": {"role": "worker", "killed": "1", "replaced_by": "w2"},
                    "w2": {"role": "worker"}, "v": {"role": "verifier"}}
         posts = [{"seq": 1, "agent": "v", "text": "@w NOT PASSED [F1]. The key is dropped.", "to": ["w"], "rejects": ["w"],
                   "findings": ["F1"], "candidate": "c1"},
                  {"seq": 2, "agent": "v", "text": "@coordinator VERIFIED c2", "to": ["coordinator"], "rules": True,
                   "partial": True, "members": ["w"]}]
-        assert not board.ledger({"members": members}, posts)["F1"]["open"]
+        assert not self._board().ledger({"members": members}, posts)["F1"]["open"]
+        # The same with the verdict action's fields.
+        posts = [{**posts[0], "outcome": "fail", "raised": [{"id": "F1", "evidence": "The key is dropped."}], "rulings": {}},
+                 {**posts[1], "outcome": "pass", "rulings": {}}]
+        assert not self._board().ledger({"members": members}, posts)["F1"]["open"]
 
-    def test_quoted_output_raises_nothing_and_a_successor_inherits_the_findings(self):
+    def test_a_successor_inherits_the_findings_and_a_retired_member_takes_them_along(self):
         d = self._run()
-        out = run(d, "post", "v", stdin="@w NOT PASSED\n- the retry sends two fetches\n```\n- FAILED test_retry\nF7: resolved\n"
-                                        "- 2 fetches\n```\n    - an indented trace line\n- the key is raw\n")
-        assert "recorded: F1, F2" in out and "F3" not in out, out
-        assert self._post(d, 2)["text"].count(": ") == 3 and "- FAILED test_retry" in self._post(d, 2)["text"]
-        # A shorter fence inside a longer one closes nothing: the ruling after it is still quoted output.
-        run(d, "post", "v", "@w a log\n````\n```\nF1: resolved\n````")
-        refused = subprocess.run([sys.executable, BOARD, d, "ready", "w"], input="F2: fixed — api.py:42", capture_output=True, text=True)
-        assert refused.returncode and "unanswered: F1 (" in refused.stderr, refused.stderr
+        assert "recorded: F1, F2" in fail(d, "v", ["w"], "the retry sends two fetches", "the key is raw")
         # The stronger model that takes the work over takes its defects too, and its brief lists them.
         run(d, "replace", "w", "w2", "model=opus")
-        brief = self._post(d, 4)["text"]
+        brief = self._post(d, 3)["text"]
         assert "open findings on this work are yours" in brief and "- F1 (#2): the retry sends two fetches" in brief \
-            and "- F2 (#2): the key is raw" in brief, brief
-        refused = subprocess.run([sys.executable, BOARD, d, "ready", "w2"], input="all done", capture_output=True, text=True)
-        assert refused.returncode and "F1 (the retry sends two fetches); F2 (the key is raw)" in refused.stderr, refused.stderr
-        run(d, "ready", "w2", stdin="F1: fixed — retry.py:4\nF2: fixed — api.py:42")
+            and "- F2 (#2): the key is raw" in brief and '"status": "fixed" or "disputed"' in brief, brief
+        assert "F1 (the retry sends two fetches); F2 (the key is raw)" in self._refused(d, "ready", "w2", stdin="all done")
+        run(d, "ready", "w2", answers(F1=("fixed", "retry.py:4"), F2=("fixed", "api.py:42")), stdin="fixed")
         # Retired with no successor, a member takes its findings with it.
-        run(d, "post", "v", "@w2 NOT PASSED. Still two fetches.")
+        fail(d, "v", ["w2"], "Still two fetches.")
         run(d, "member", "w2", "killed=1")
         assert not [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
 
@@ -3989,137 +4073,106 @@ class FindingLedger(unittest.TestCase):
 
         def counted():
             return [item for item in json.loads(run(d, "attention", "--json"))["items"] if item["kind"] == "rework"]
-        run(d, "post", "v", "@w NOT PASSED. The handler swallows the error.")
-        run(d, "ready", "w", stdin="F1: fixed — handler.py:30")
-        run(d, "post", "v", "@w NOT PASSED. F1: handler.py:30 still swallows it")
+        fail(d, "v", ["w"], "The handler swallows the error.")
+        run(d, "ready", "w", answers(F1=("fixed", "handler.py:30")), stdin="fixed")
+        fail(d, "v", ["w"], ("F1", "handler.py:30 still swallows it"))
         before = counted()
         assert before, run(d, "attention", "--json")
         run(d, "member", "v", "role=worker")
         assert counted() == before
 
-    def test_another_workers_id_on_a_bullet_is_a_new_defect(self):
+    def test_another_workers_id_is_refused_not_renumbered(self):
         d = self._run()
         run(d, "member", "b")
         run(d, "ready", "b", stdin="done")
-        assert "recorded: F1" in run(d, "post", "v", "@w NOT PASSED. The handler swallows the error.")
-        out = run(d, "post", "v", stdin="@b NOT PASSED\n- F1: src/b.py still fails\n")
-        assert "recorded: F2" in out, out
-        refused = subprocess.run([sys.executable, BOARD, d, "ready", "b"], input="done", capture_output=True, text=True)
-        assert refused.returncode and "unanswered: F2 (src/b.py still fails)" in refused.stderr, refused.stderr
+        assert "recorded: F1" in fail(d, "v", ["w"], "The handler swallows the error.")
+        assert "F1 is no finding of @b" in self._refused(d, "verdict", "v", stdin=json.dumps(
+            {"outcome": "fail", "rejects": ["b"], "findings": [{"id": "F1", "evidence": "src/b.py still fails"}]}))
+        assert "recorded: F2" in fail(d, "v", ["b"], "src/b.py still fails")
+        assert "unanswered: F2 (src/b.py still fails)" in self._refused(d, "ready", "b")
 
     def test_a_role_change_erases_no_finding_and_a_second_verdict_can_rule_first(self):
         d = self._run()
-        run(d, "post", "v", "@w NOT PASSED. The handler swallows the error.")
+        fail(d, "v", ["w"], "The handler swallows the error.")
         run(d, "member", "v", "role=worker")  # the verdict was a verifier's when it was written
-        refused = subprocess.run([sys.executable, BOARD, d, "ready", "w"], input="done", capture_output=True, text=True)
-        assert refused.returncode and "unanswered: F1 (" in refused.stderr, refused.stderr
-        # Its ruling stays a verifier's too, and a worker's own closes nothing.
-        d = self._run()
-        run(d, "post", "v", "@w NOT PASSED. The handler swallows the error.")
-        run(d, "post", "w", "@v it is fine\nF1: resolved")
-        run(d, "member", "x")
-        run(d, "post", "x", "@v agreed\nF1: resolved")
-        run(d, "member", "x", "role=verifier")  # what it wrote as a worker is no ruling now either
-        refused = subprocess.run([sys.executable, BOARD, d, "ready", "w"], input="done", capture_output=True, text=True)
-        assert refused.returncode and "unanswered: F1 (" in refused.stderr, refused.stderr
-        run(d, "post", "v", "@w checked\nF1: resolved")
-        run(d, "member", "v", "role=worker")
-        run(d, "ready", "w", stdin="done")
+        assert "unanswered: F1 (" in self._refused(d, "ready", "w")
         # Two verdicts on one candidate are one review, but the first of them to rule on an answer is the ruling on it.
         d = self._run()
-        run(d, "post", "v", "@w NOT PASSED. The handler swallows the error.")
-        run(d, "ready", "w", stdin="F1: disputed — handler.py:30 logs and re-raises it")
+        fail(d, "v", ["w"], "The handler swallows the error.")
+        run(d, "ready", "w", answers(F1=("disputed", "handler.py:30 logs and re-raises it")), stdin="disputed")
         with open(os.path.join(d, "verification.json"), "w") as f:
             json.dump({"candidate": "c" * 16, "inputs": {"w": [3, None]}}, f)
-        out = run(d, "post", "v", stdin="@w NOT PASSED\n- the retry path leaks a handle")
+        out = fail(d, "v", ["w"], "the retry path leaks a handle")
         assert "recorded: F2" in out and "paused" not in out, out
-        out = run(d, "post", "v", "@w NOT PASSED [F1]. It is swallowed on the retry path, handler.py:52.")
+        out = fail(d, "v", ["w"], ("F1", "It is swallowed on the retry path, handler.py:52."))
         assert "paused: @w disputes F1 and @v keeps it open" in out and self._post(d, 5)["candidate"] == self._post(d, 4)["candidate"], out
 
     def test_a_late_verdict_on_a_replaced_candidate_rules_on_nothing(self):
         d = self._run()
-        run(d, "post", "v", "@w NOT PASSED. The handler swallows the error.")
-        run(d, "ready", "w", stdin="F1: fixed — handler.py:30 re-raises")
+        fail(d, "v", ["w"], "The handler swallows the error.")
+        run(d, "ready", "w", answers(F1=("fixed", "handler.py:30 re-raises")), stdin="fixed")
         old, new = "a" * 16, "c" * 16
         with open(os.path.join(d, "verification.json"), "w") as f:
             json.dump({"candidate": new, "inputs": {"w": [3, None]},
                        "superseded": [{"candidate": old, "inputs": {"w": [1, None]}}]}, f)
         # It reviewed the report the new candidate replaced: it raises no finding, closes none and pauses nothing.
-        out = run(d, "post", "v", stdin="@w NOT PASSED %s\n- a defect of the old work\nF1: resolved" % old)
+        out = fail(d, "v", ["w"], "a defect of the old work", candidate=old, rulings={"F1": "resolved"})
         post = self._post(d, 4)
         assert "recorded:" not in out and "paused" not in out and post["rejects"] == [] and "findings" not in post, (out, post)
-        assert "- a defect of the old work" in post["text"] and not self._items(d)
-        refused = subprocess.run([sys.executable, BOARD, d, "ready", "w"], input="more", capture_output=True, text=True)
-        assert refused.returncode and "unanswered: F1 (" in refused.stderr and "F2" not in refused.stderr, refused.stderr
+        assert "- a defect of the old work" in post["text"], post["text"]
+        assert post["text"].startswith("@w NOT PASSED " + old), post["text"]
+        assert not self._items(d)
+        said = self._refused(d, "ready", "w", stdin="more")
+        assert "unanswered: F1 (" in said, said
+        assert "F2" not in said, said
+        # A candidate nobody prepared is refused outright.
+        assert "no candidate" in self._refused(d, "verdict", "v", stdin=json.dumps({"outcome": "blocked", "candidate": "nope"}))
 
-    def _items(self, d):
-        return [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] in ("dispute", "rework", "paused")]
+    def test_an_older_runs_prose_verdicts_and_answers_stay_readable(self):
+        """Posts written before the verdict action carry no outcome and no answers: the ledger reads them as written,
+        and a new verdict and READY take them up by id."""
+        d = self._run()
+        legacy = [{"seq": 2, "agent": "v", "text": "@w NOT PASSED\n- F1: the retry sends two fetches\n- F2: the key is raw",
+                   "time": "2026-01-01T00:00:00+0000", "to": ["w"], "rejects": ["w"], "findings": ["F1", "F2"]},
+                  {"seq": 3, "agent": "w", "text": "READY\nF1: fixed — retry.py:4\nF2: disputed — api.py:42", "kind": "ready",
+                   "time": "2026-01-01T00:00:00+0000", "to": ["coordinator", "v"]},
+                  {"seq": 4, "agent": "v", "text": "@w NOT PASSED [F2]. The job path skips api.py:42.\nF1: resolved",
+                   "time": "2026-01-01T00:00:00+0000", "to": ["w"], "rejects": ["w"], "rules": True}]
+        with open(os.path.join(d, "board.jsonl"), "a", encoding="utf-8") as f:
+            f.write("".join(json.dumps(post) + "\n" for post in legacy))
+        found = self._board().ledger(saved(d), self._read(d))
+        assert (found["F1"]["open"], found["F2"]["open"], found["F2"]["text"]) == (False, True, "The job path skips api.py:42."), found
+        assert [i["member"] for i in self._items(d) if i["kind"] == "dispute"] == ["w"], self._items(d)
+        # The new forms take the old ids up: a READY answers F2 by its field, and a verdict closes it.
+        assert "unanswered: F2 (The job path skips api.py:42.)" in self._refused(d, "ready", "w")
+        run(d, "ready", "w", answers(F2=("fixed", "jobs.py:9 normalises too")), stdin="fixed")
+        assert "recorded" not in verdict(d, "v", "blocked", rulings={"F2": "resolved"})
+        assert not [f for f in self._board().ledger(saved(d), self._read(d)).values() if f["open"]]
 
     def test_the_answer_and_ruling_rules_read_the_shapes_they_were_written_for(self):
-        sys.path.insert(0, os.path.dirname(BOARD))
-        try:
-            import board
-            assert board.rulings_in("F9999: resolved\nF10000: open") == {"F9999": "resolved", "F10000": "open"}
-            assert board.answers_in("F10000: fixed — a.py:1", {"F10000"}) == {"F10000": ("fixed", "a.py:1")}
-            assert board.tag_findings("@w NOT PASSED\n- F10000: again\n- new", {"F10000"}, 10001)[1] == ["F10001"]
-            assert board.rulings_in("F1: resolved\n- [F2] closed — test passes\nF3: verified the bug still reproduces\n"
-                                    "F4: resolved\nwe think F4: still open\nF5 score is low\nprev-F6: resolved") == {
-                "F1": "resolved", "F2": "resolved", "F4": "open"}
-            assert board.answers_in("F1: fixed — a.py:3 F2: disputed - t.py:9 asserts it\n[F3] — fixed\nF4: fixed: b.py\n"
-                                    "F4: disputed: no\nF7: fixed — x", {"F1", "F2", "F3", "F4"}) == {
-                "F1": ("fixed", "a.py:3"), "F2": ("disputed", "t.py:9 asserts it")}
-        finally:
-            sys.path.remove(os.path.dirname(BOARD))
-
-    def test_prose_defect_alongside_bulleted_ruling_and_empty_rest(self):
-        d = self._run()
-        run(d, "post", "v", "@w NOT PASSED. First defect.")
-        run(d, "ready", "w", stdin="F1: fixed — a.py:1")
-        # Prose defect on line 0 with a bulleted ruling still gets tagged as F2.
-        out = run(d, "post", "v", stdin="@w NOT PASSED: the save now loses data\n- F1: resolved")
-        assert "recorded: F2" in out, out
-        refused = subprocess.run([sys.executable, BOARD, d, "ready", "w"], input="ok", capture_output=True, text=True)
-        assert refused.returncode and "F2 (the save now loses data)" in refused.stderr, refused.stderr
-        run(d, "ready", "w", stdin="F2: fixed — save.py:10")
-        # Closing a finding with a bulleted ruling and no line-0 prose (even with trailing punctuation) creates no empty finding.
-        out = run(d, "post", "v", stdin="@w NOT PASSED\n- F2: resolved")
-        assert "recorded:" not in out and "findings" not in self._post(d, 6), (out, self._post(d, 6))
-        run(d, "ready", "w", stdin="all clear")
-        run(d, "post", "v", "@w NOT PASSED. Another defect.")
-        run(d, "ready", "w", stdin="F3: fixed — save.py:12")
-        out = run(d, "post", "v", stdin="@w NOT PASSED:\n- F3: resolved")
-        assert "recorded:" not in out and "findings" not in self._post(d, int(out.split()[1][1:])), out
-        run(d, "ready", "w", stdin="all clear")
-        # Trailing routing mention after NOT PASSED with no defect prose creates no finding, while defect text after it does.
-        run(d, "post", "v", "@w NOT PASSED. Open defect.")
-        run(d, "ready", "w", stdin="F4: fixed — save.py:15")
-        out = run(d, "post", "v", stdin="NOT PASSED @w\n- F4: resolved")
-        assert "recorded:" not in out and "findings" not in self._post(d, int(out.split()[1][1:])), out
-        run(d, "ready", "w", stdin="clear")
-        run(d, "post", "v", "@w NOT PASSED. Another defect.")
-        run(d, "ready", "w", stdin="F5: fixed — save.py:20")
-        out = run(d, "post", "v", stdin="NOT PASSED @w: the save loses data\n- F5: resolved")
-        assert "recorded: F6" in out, out
-        refused = subprocess.run([sys.executable, BOARD, d, "ready", "w"], input="ok", capture_output=True, text=True)
-        assert refused.returncode and "F6" in refused.stderr and "the save loses data" in refused.stderr, refused.stderr
-        run(d, "ready", "w", stdin="F6: fixed — save.py:25")
+        board = self._board()
+        assert board.rulings_in("F9999: resolved\nF10000: open") == {"F9999": "resolved", "F10000": "open"}
+        assert board.answers_in("F10000: fixed — a.py:1", {"F10000"}) == {"F10000": ("fixed", "a.py:1")}
+        assert board.rulings_in("F1: resolved\n- [F2] closed — test passes\nF3: verified the bug still reproduces\n"
+                                "F4: resolved\nwe think F4: still open\nF5 score is low\nprev-F6: resolved") == {
+            "F1": "resolved", "F2": "resolved", "F4": "open"}
+        assert board.answers_in("F1: fixed — a.py:3 F2: disputed - t.py:9 asserts it\n[F3] — fixed\nF4: fixed: b.py\n"
+                                "F4: disputed: no\nF7: fixed — x", {"F1", "F2", "F3", "F4"}) == {
+            "F1": ("fixed", "a.py:3"), "F2": ("disputed", "t.py:9 asserts it")}
+        # A READY with the answers field is read by it alone; one without, as it was written.
+        fields = {"text": "READY\nF1: disputed — words", "answers": {"F1": {"status": "fixed", "evidence": "a.py:1"}}}
+        assert board.answers_of(fields, {"F1"}) == {"F1": ("fixed", "a.py:1")}
+        assert board.answers_of({"text": "READY\nF1: disputed — words"}, {"F1"}) == {"F1": ("disputed", "words")}
+        assert board.verdict_word({"text": "@w NOT PASSED", "outcome": "pass"}, {}) == "VERIFIED"
+        assert board.verdict_word({"agent": "v", "text": "@w NOT PASSED"}, {"v": {"role": "verifier"}}) == "NOT PASSED"
+        assert board.verdict_word({"agent": "c", "text": "@w NOT PASSED"}, {"c": {"role": "coordinator"}}) is None
 
     def test_fenced_ignores_single_line_backtick_spans_and_deep_indents(self):
-        sys.path.insert(0, os.path.dirname(BOARD))
-        try:
-            import board
-            assert board.fenced(["```foo()``` failed", "- real defect", "F1: resolved"]) == set()
-            assert board.fenced(["    ```", "four spaces is code block", "    ```"]) == set()
-            assert board.fenced(["\t```", "tab is code block", "\t```"]) == set()
-            assert board.fenced(["   ```", "three spaces is a fence", "   ```"]) == {0, 1, 2}
-        finally:
-            sys.path.remove(os.path.dirname(BOARD))
-        d = self._run()
-        run(d, "post", "v", "@w NOT PASSED. First defect.")
-        run(d, "ready", "w", stdin="F1: fixed — a.py:1")
-        out = run(d, "post", "v", stdin="@w NOT PASSED\n```foo()``` failed\n- real defect\nF1: resolved")
-        assert "recorded: F2" in out, out
-        run(d, "ready", "w", stdin="F2: fixed — b.py:2")
+        board = self._board()
+        assert board.fenced(["```foo()``` failed", "- real defect", "F1: resolved"]) == set()
+        assert board.fenced(["    ```", "four spaces is code block", "    ```"]) == set()
+        assert board.fenced(["\t```", "tab is code block", "\t```"]) == set()
+        assert board.fenced(["   ```", "three spaces is a fence", "   ```"]) == {0, 1, 2}
 
 
 class SoftDependencies(unittest.TestCase):
@@ -4172,7 +4225,7 @@ class SoftDependencies(unittest.TestCase):
             assert ready("a", first).returncode == 0
             built = commit("b", "a", "b.txt")  # on top of a's work
             assert ready("b", built).returncode == 0
-            run(d, "post", "v", "@a NOT PASSED. a.txt is wrong.")
+            fail(d, "v", ["a"], "a.txt is wrong.")
             run(d, "member", "a", "killed=1")
             refused = ready("b", built)
             assert refused.returncode and "still holds @a's commit %s" % first[:12] in refused.stderr, refused.stderr
@@ -4196,7 +4249,7 @@ class SoftDependencies(unittest.TestCase):
             assert ready("x", left).returncode == 0
             on_x = commit("y", "x", "y.txt")
             assert ready("y", on_x).returncode == 0
-            run(d, "post", "v", "@x NOT PASSED. x.txt is wrong.")
+            fail(d, "v", ["x"], "x.txt is wrong.")
             run(d, "member", "x", "killed=1")
             tree = os.path.join(project, "z-tree")
             git("worktree", "add", "-q", "--detach", tree, "main")
@@ -4213,7 +4266,7 @@ class SoftDependencies(unittest.TestCase):
             assert ready("b1", commit("b1", "u", "b1.txt")).returncode == 0
             below = commit("c1", "b1", "c1.txt")
             assert ready("c1", below).returncode == 0
-            run(d, "post", "v", "@u NOT PASSED. u.txt is wrong.")
+            fail(d, "v", ["u"], "u.txt is wrong.")
             run(d, "member", "u", "killed=1")
             clean = commit("b1-clean", "main", "b1.txt")
             assert ready("b1", clean).returncode == 0
@@ -4234,12 +4287,12 @@ class SoftDependencies(unittest.TestCase):
             assert ready("m", rejected).returncode == 0
             on_m = commit("n", "m", "n.txt")
             assert ready("n", on_m).returncode == 0
-            raised = re.search(r"recorded: (F\d+)", run(d, "post", "v", "@m NOT PASSED. m.txt is wrong."))[1]
+            raised = re.search(r"recorded: (F\d+)", fail(d, "v", ["m"], "m.txt is wrong."))[1]
             run(d, "replace", "m", "m2")
-            answer = raised + ": fixed — m.txt:1"
+            answer = answers(**{raised: ("fixed", "m.txt:1")})
 
             def report(revision):
-                return subprocess.run([sys.executable, BOARD, d, "ready", "m2", revision], input=answer, capture_output=True, text=True)
+                return subprocess.run([sys.executable, BOARD, d, "ready", "m2", revision, answer], input="fixed", capture_output=True, text=True)
             anew = commit("m2", "main", "m2.txt")  # the successor began again, without the rejected commit
             assert report(anew).returncode == 0, report(anew).stderr
             git("switch", "-q", "-C", "n-both", on_m)
@@ -4293,7 +4346,7 @@ class SoftDependencies(unittest.TestCase):
             assert ready("q", middle).returncode == 0
             top = commit("r", "q", "r.txt")
             assert ready("r", top).returncode == 0
-            run(d, "post", "v", "@p NOT PASSED. p.txt is wrong.")
+            fail(d, "v", ["p"], "p.txt is wrong.")
             run(d, "member", "q", "killed=1")
             refused = ready("r", top)
             assert refused.returncode and "still holds @q's commit %s" % middle[:12] in refused.stderr, refused.stderr
@@ -4379,7 +4432,11 @@ class EngineRegressions(unittest.TestCase):
         run(d, "member", "v", "role=verifier")
         run(d, "ready", "w", stdin="done")
         run(d, "ready", "adv", stdin="advice")
-        out = run(d, "post", "v", stdin="@all NOT PASSED\n- broken")
+        # A verdict names the workers it rejects: a consultant and an investigator are no such worker by default.
+        code, _, err = engine.board(d, "verdict", "v", stdin=json.dumps({"outcome": "fail", "rejects": ["adv"]}))
+        assert code, err
+        assert "@adv is no worker whose work a verdict rejects" in err, err
+        out = fail(d, "v", ["w"], "broken", note="@all")
         assert "recorded: F1" in out, out
         post = json.loads(run(d, "show", "--post=3", "--json"))
         assert post["rejects"] == ["w"], post
@@ -4422,7 +4479,7 @@ class EngineRegressions(unittest.TestCase):
         with open(os.path.join(d, "verification.json"), "w", encoding="utf-8") as f:
             json.dump({"candidate": "newcand1111111111", "accepted": True, "inputs": {"w": [1, None]},
                        "superseded": [{"candidate": "oldcand0000000000", "inputs": {"w": [1, None]}}]}, f)
-        out = run(d, "post", "v", "@w NOT VERIFIED oldcand0000000000: late note")
+        out = verdict(d, "v", "blocked", candidate="oldcand0000000000", note="late note")
         assert "candidate None" not in out, out
 
     def test_carried_matches_prepare_when_project_head_holds_retired_commit(self):
@@ -4453,7 +4510,7 @@ class EngineRegressions(unittest.TestCase):
         first = commit("a", "main", "a.txt")
         run(d, "ready", "a", first, stdin="a done")
         built = commit("b", "a", "b.txt")
-        run(d, "post", "v", "@a NOT PASSED. a.txt is wrong.")
+        fail(d, "v", ["a"], "a.txt is wrong.")
         run(d, "member", "a", "killed=1")
         tree = os.path.join(project, "b-tree")
         git("worktree", "add", "-q", "--detach", tree, built)
@@ -4579,14 +4636,14 @@ class EngineRegressions(unittest.TestCase):
         run(d, "member", "w")
         run(d, "member", "v", "role=verifier")
         run(d, "ready", "w", stdin="initial work")
-        run(d, "post", "v", stdin="@w NOT PASSED\n- the retry leaks a handle")
-        report = "F1: fixed — the retry closes the handle\n"
-        run(d, "ready", "w", stdin=report)
-        proc = subprocess.Popen([sys.executable, BOARD, d, "ready", "w"], stdin=subprocess.PIPE,
+        fail(d, "v", ["w"], "the retry leaks a handle")
+        report, answer = "fixed\n", answers(F1=("fixed", "the retry closes the handle"))
+        run(d, "ready", "w", answer, stdin=report)
+        proc = subprocess.Popen([sys.executable, BOARD, d, "ready", "w", answer], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             time.sleep(0.3)
-            run(d, "post", "v", stdin="@w NOT PASSED\n- F1: the retry still leaks a handle")
+            fail(d, "v", ["w"], ("F1", "the retry still leaks a handle"))
             out, err = proc.communicate(report, timeout=10)
             assert proc.returncode != 0 and "rejected while reading stdin" in err, (out, err)
         finally:
@@ -4594,20 +4651,19 @@ class EngineRegressions(unittest.TestCase):
                 proc.kill()
                 proc.wait()
         assert not json.loads(run(d, "attention", "--json"))["members"]["w"]["ready"]
-        run(d, "ready", "w", stdin="F1: fixed — both retry branches now close the handle")
+        run(d, "ready", "w", answers(F1=("fixed", "both retry branches now close the handle")), stdin="fixed")
 
-    def test_multiline_prose_not_passed_creates_finding(self):
+    def test_a_new_defect_beside_a_ruling_gets_the_next_id(self):
         d, _ = self._fresh()
         run(d, "member", "w")
         run(d, "member", "v", "role=verifier")
         run(d, "ready", "w", stdin="initial work")
-        out = run(d, "post", "v", stdin="@w NOT PASSED\nThe save loses data.")
+        out = fail(d, "v", ["w"], "The save loses data.")
         assert "recorded: F1" in out, out
         blocked = subprocess.run([sys.executable, BOARD, d, "ready", "w"], input="done again", capture_output=True, text=True)
         assert blocked.returncode != 0 and "F1" in blocked.stderr and "The save loses data." in blocked.stderr, blocked.stderr
-        run(d, "ready", "w", stdin="F1: fixed save — added flush test")
-        # Multiline prose defect alongside a resolved bullet ruling allocates F2 and preserves line-1 summary (not @w).
-        out2 = run(d, "post", "v", stdin="NOT PASSED @w\nThe retry drops headers.\n- F1: resolved")
+        run(d, "ready", "w", answers(F1=("fixed", "added flush test")), stdin="fixed")
+        out2 = fail(d, "v", ["w"], "The retry drops headers.", rulings={"F1": "resolved"})
         assert "recorded: F2" in out2, out2
         blocked2 = subprocess.run([sys.executable, BOARD, d, "ready", "w"], input="done again", capture_output=True, text=True)
         assert blocked2.returncode != 0 and "F2" in blocked2.stderr and "The retry drops headers." in blocked2.stderr and "(@w)" not in blocked2.stderr, blocked2.stderr
@@ -4619,11 +4675,14 @@ class EngineRegressions(unittest.TestCase):
         run(d, "member", "v", "role=verifier")
         run(d, "ready", "w", stdin="worker ready")
         assert json.loads(run(d, "attention", "--json"))["members"]["w"]["ready"]
-        # Explicitly addressing consultant @adv on line 1 while mentioning @w in body must not withdraw @w's READY.
-        run(d, "post", "v", stdin="@adv NOT PASSED: revisit design\nSee @w for context")
+        # A consultant is no worker a verdict rejects, and a worker the note only mentions keeps its READY.
+        code, _, err = engine.board(d, "verdict", "v", stdin=json.dumps({"outcome": "fail", "rejects": ["adv"], "note": "See @w"}))
+        assert code, err
+        assert "@adv is no worker" in err, err
+        verdict(d, "v", "blocked", note="@adv revisit design. See @w for context")
         assert json.loads(run(d, "attention", "--json"))["members"]["w"]["ready"]
-        # Addressing @coordinator on line 1 with no worker target still falls back to body worker @w.
-        run(d, "post", "v", stdin="@coordinator NOT PASSED\n@w broke the build")
+        # The worker it names in rejects loses its READY.
+        fail(d, "v", ["w"], "broke the build")
         assert not json.loads(run(d, "attention", "--json"))["members"]["w"]["ready"]
 
     def _read_posts(self, d):
@@ -4637,10 +4696,10 @@ class EngineRegressions(unittest.TestCase):
             run(d, "member", "w")
             run(d, "member", "v", "role=verifier")
             run(d, "ready", "w", stdin="done")
-            run(d, "post", "v", stdin="@w NOT PASSED. The handler swallows the error.")
-            run(d, "ready", "w", stdin="F1: disputed — handler.py:30 logs and re-raises it")
+            fail(d, "v", ["w"], "The handler swallows the error.")
+            run(d, "ready", "w", answers(F1=("disputed", "handler.py:30 logs and re-raises it")), stdin="disputed")
             if close_via == "resolved":
-                run(d, "post", "v", stdin="@w\nF1: resolved")
+                verdict(d, "v", "blocked", rulings={"F1": "resolved"})
             else:
                 cand = json.loads(subprocess.run(
                     [sys.executable, verify_script, d, proj, "prepare", "shared", "--check", "true"],
@@ -4648,9 +4707,9 @@ class EngineRegressions(unittest.TestCase):
                 line = subprocess.run(
                     [sys.executable, verify_script, d, proj, "test", cand, "v"],
                     check=True, capture_output=True, text=True).stdout.splitlines()[-1]
-                run(d, "post", "v", stdin="@coordinator " + line)
+                verdict(d, "v", "pass", candidate=line.split()[1])
             # Reopening F1 later must start clean with no false dispute pause.
-            out = run(d, "post", "v", stdin="@w NOT PASSED\n- F1: the retry path swallows it again")
+            out = fail(d, "v", ["w"], ("F1", "the retry path swallows it again"))
             assert "paused:" not in out and not saved(d).get("paused"), (close_via, out)
             assert not [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
 
@@ -4659,22 +4718,23 @@ class EngineRegressions(unittest.TestCase):
         run(d, "member", "w1")
         run(d, "member", "v1", "role=verifier")
         run(d, "ready", "w1", stdin="done")
-        run(d, "post", "v1", stdin="@w1 NOT PASSED. The handler swallows the error.")
-        run(d, "ready", "w1", stdin="F1: disputed — handler.py:30 logs and re-raises it")
+        fail(d, "v1", ["w1"], "The handler swallows the error.")
+        run(d, "ready", "w1", answers(F1=("disputed", "handler.py:30 logs and re-raises it")), stdin="disputed")
         run(d, "replace", "w1", "w2")
         run(d, "replace", "v1", "v2")
-        out = run(d, "post", "v2", stdin="@w2 NOT PASSED [F1]. Still swallowed on retry.")
+        out = fail(d, "v2", ["w2"], ("F1", "Still swallowed on retry."))
         assert "paused:" in out, out
         dispute = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
         assert len(dispute) == 1 and dispute[0]["member"] == "w2", dispute
-        assert "have @v2 post `F1: resolved`" in dispute[0]["text"] and "@v1" not in dispute[0]["text"], dispute[0]["text"]
+        assert 'have @v2 rule {"F1": "resolved"} in a verdict' in dispute[0]["text"], dispute[0]["text"]
+        assert "@v1" not in dispute[0]["text"], dispute[0]["text"]
         # Also verify an earlier READY from w1 clears latest[w2] and records answers under w2.
         d2, _ = self._fresh("d2")
         run(d2, "member", "w1")
         run(d2, "member", "v", "role=verifier")
         run(d2, "ready", "w1", stdin="initial")
-        run(d2, "post", "v", stdin="@w1 NOT PASSED. Missing check.")
-        run(d2, "ready", "w1", stdin="F1: fixed — added check")
+        fail(d2, "v", ["w1"], "Missing check.")
+        run(d2, "ready", "w1", answers(F1=("fixed", "added check")), stdin="fixed")
         run(d2, "replace", "w1", "w2")
         sys.path.insert(0, os.path.dirname(BOARD))
         try:
@@ -4777,7 +4837,7 @@ class EngineRegressions(unittest.TestCase):
         line = subprocess.run(
             [sys.executable, verify_script, d, proj, "test", cand, "v"],
             check=True, capture_output=True, text=True).stdout.splitlines()[-1]
-        run(d, "post", "v", "@coordinator " + line)
+        verdict(d, "v", "pass", candidate=line.split()[1])
         os.remove(os.path.join(d, "verification.json"))
         # Verifier later changes role to worker (or is replaced and changed role).
         run(d, "member", "v", "role=worker")
@@ -4799,7 +4859,7 @@ class EngineRegressions(unittest.TestCase):
         line2 = subprocess.run(
             [sys.executable, verify_script, d2, proj2, "test", cand2, "v_old"],
             check=True, capture_output=True, text=True).stdout.splitlines()[-1]
-        run(d2, "post", "v_old", "@coordinator " + line2)
+        verdict(d2, "v_old", "pass", candidate=line2.split()[1])
         run(d2, "member", "v_old", "role=worker", "profile=architect", "consult=1")
         run(d2, "read", "v2")
         run(d2, "pause", "stop")
@@ -4855,9 +4915,9 @@ class EngineRegressions(unittest.TestCase):
             def fail_append(*_a, **_kw):
                 raise OSError("disk full")
 
-            with mock.patch.object(board, "append_post", fail_append):
+            with mock.patch.object(board, "append_post", fail_append), mock.patch.object(sys, "stdin", io.StringIO(BROKEN)):
                 with self.assertRaises(OSError):
-                    board.main(["board.py", d, "post", "v", "NOT PASSED c1\n- @w: broken"])
+                    board.main(["board.py", d, "verdict", "v"])
         finally:
             sys.path.remove(os.path.dirname(BOARD))
         # Interruption before journal append must leave verification.json intact.
@@ -4867,15 +4927,15 @@ class EngineRegressions(unittest.TestCase):
         # Another member's post completes the verdict first and adds its own; typed again, the verdict is still that
         # one post, which a second would not be: it would withdraw whatever was reported ready since.
         run(d, "post", "w", "@coordinator a note")
-        assert "posted #2" in run(d, "post", "v", "NOT PASSED c1\n- @w: broken")
+        assert "posted #2" in run(d, "verdict", "v", stdin=BROKEN)
         with open(vpath, encoding="utf-8") as f:
             after = json.load(f)
         assert "verified_by" not in after and "attempt" not in after, after
         verdicts = [post for post in self._read_posts(d) if "NOT PASSED c1" in post["text"]]
         assert len(verdicts) == 1, verdicts
         # Typed a third time it is a new verdict, and so is one that says something else.
-        run(d, "post", "v", "NOT PASSED c1\n- @w: broken")
-        run(d, "post", "v", "NOT PASSED c1\n- @w: still broken")
+        run(d, "verdict", "v", stdin=BROKEN)
+        run(d, "verdict", "v", stdin=BROKEN.replace('"broken"', '"still broken"'))
         assert len([post for post in self._read_posts(d) if "NOT PASSED c1" in post["text"]]) == 3
 
     def test_a_verdict_cut_short_after_its_post_still_voids_the_pass(self):
@@ -4899,9 +4959,9 @@ class EngineRegressions(unittest.TestCase):
                 return real(run_dir, kind, **fields)
 
             # The post is in the journal and the roster saved: what follows (the printed line, the event) is cut.
-            with mock.patch.object(board, "event", cut):
+            with mock.patch.object(board, "event", cut), mock.patch.object(sys, "stdin", io.StringIO(BROKEN)):
                 with self.assertRaises(BrokenPipeError):
-                    board.main(["board.py", d, "post", "v", "NOT PASSED c1\n- @w: broken"])
+                    board.main(["board.py", d, "verdict", "v"])
         finally:
             sys.path.remove(os.path.dirname(BOARD))
         assert "NOT PASSED c1" in self._read_posts(d)[-1]["text"]
