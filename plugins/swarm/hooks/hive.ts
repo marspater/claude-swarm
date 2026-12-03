@@ -202,6 +202,8 @@ const isBeeStatus = (status: string): status is BeeStatus => Object.hasOwn(BEE_V
 // Kept through a pause, as the status dot and the graph keep them: a member the run lost contact with is still lost,
 // and one never started has no work for the pause to stop.
 const KEPT_THROUGH_PAUSE: ReadonlySet<BeeStatus> = new Set(['killed', 'closed', 'failed', 'stopped', 'unreachable', 'not started'])
+/** Whether a run's pause leaves this status as it is: the bee, the member card and its status dot all ask this one rule. */
+export const keptThroughPause = (status: string): boolean => isBeeStatus(status) && KEPT_THROUGH_PAUSE.has(status)
 
 const WING_POSES = {
   working: 'spread',
@@ -909,7 +911,7 @@ const REDUCED_MOTION =
  */
 export function memberBee(accent: `#${string}`, status: string, elapsed = 0, seed = '', isPaused = false, isCoordinator = false): string {
   const known: BeeStatus = isBeeStatus(status) ? status : 'waiting'
-  const effective: BeeStatus = isPaused && !KEPT_THROUGH_PAUSE.has(known) ? 'paused' : known
+  const effective: BeeStatus = isPaused && !keptThroughPause(known) ? 'paused' : known
   const who = seed || accent
   const variants: BeeVariants = BEE_VARIANTS[effective]
   const build = variants[pickVariant(who, variants.length)] ?? variants[0]

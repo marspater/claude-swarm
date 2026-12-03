@@ -9439,3 +9439,32 @@ test('the Members tab renders a coordinator and 12 visible working members withi
   expect(totalBytes).toBeLessThan(131_072)
   await ui.unmount()
 })
+
+test('a paused run keeps an unstarted member "not started" on its card, as its bee and the graph do', async ($, on) => {
+  const roster = JSON.stringify({
+    title: 'Paused team',
+    paused: 'paused by the user',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 },
+      bob: { role: 'worker', last_read_seq: 0 },
+    },
+  })
+  const board = posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' })
+  const { answer, board: boardCall } = owning(on, { board: () => board, roster: () => roster })
+  on('process.run', (_, e) => answer(boardCall(e)))
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await clock.advance(2000)
+  await ui.press({ key: 'tab-members' })
+
+  // A card's status dot is labelled with the status the card shows; before the shared rule it said "paused" here.
+  const dots = (await ui.findAll({ type: 'Svg' })).map(svg => String(svg.props.alt)).filter(alt => !alt.startsWith('Bee for '))
+  expect(dots).toContain('not started')
+  expect(dots).toContain('paused')
+  await ui.unmount()
+})
