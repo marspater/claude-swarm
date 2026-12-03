@@ -512,6 +512,127 @@ class VerifyRegressions(unittest.TestCase):
             refused = subprocess.run([*gate, "accept", cand], capture_output=True, text=True)
             assert refused.returncode != 0 and "@w" in refused.stderr and "@late" not in refused.stderr, refused.stderr
 
+    def test_a_quick_check_runs_on_the_starting_commit_and_its_failure_there_is_named_apart(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "start", "init", "Start").strip())
+            post = [sys.executable, SCRIPTS / "board.py", board]
+            gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+            run(*post, "member", "w")
+            run(*post, "member", "v", "role=verifier")
+            lint = "test ! -e file.txt || { echo 'file.txt:1: error: old defect'; exit 3; }"
+            # Seen live: a format check that already failed on main cost a full cycle before anyone knew it was not the run's.
+            said = run(*gate, "prepare", "shared", "--check", "true", "--quick-check", lint, "--quick-check", "true", "--when-ready")
+            head = subprocess.run(["git", "-C", str(proj), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+            assert "START CHECK FAILS: `%s` exits 3 on the starting commit %s" % (lint, head[:12]) in said, said
+            assert "START CHECK passes: `true`" in said and said.count("START CHECK") == 2, said
+            record = json.loads((board / "start-checks.json").read_text())
+            assert record["head"] == head and record["checks"][lint]["exit"] == 3 and record["checks"]["true"]["exit"] == 0, record
+            assert "old defect" in Path(record["checks"][lint]["log"]).read_text()
+            # once per commit and command: the plan recorded again reads the record
+            Path(record["checks"][lint]["log"]).write_text("kept")
+            run(*gate, "prepare", "shared", "--check", "true", "--quick-check", lint, "--quick-check", "true", "--when-ready")
+            assert Path(record["checks"][lint]["log"]).read_text() == "kept"
+            # the quick checks run first, and the planned candidate holds them in that order
+            (proj / "new.txt").write_text("work\n")
+            run(*post, "ready", "w", text="done")
+            candidate = json.loads((board / "verification.json").read_text())
+            assert candidate["checks"] == [lint, "true"], candidate["checks"]
+            tested = subprocess.run([*gate, "test", candidate["candidate"], "v"], capture_output=True, text=True)
+            # it still fails the candidate, and is named as the repository's own, with the log of the start
+            assert tested.returncode != 0 and "already failing on the starting commit" in tested.stderr, tested.stderr
+            assert "Failed before the run began too" in tested.stdout and record["checks"][lint]["log"] in tested.stdout, tested.stdout
+            # a folder already edited is no starting commit: nothing is measured, and the reason is recorded
+            other = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "late", "init", "Late").strip())
+            run(sys.executable, SCRIPTS / "board.py", other, "member", "w")
+            said = run(sys.executable, SCRIPTS / "verify.py", other, proj, "prepare", "shared", "--quick-check", "true", "--when-ready")
+            assert "START CHECK not run: `true`: the folder already differs from its commit in new.txt" in said, said
+            # a plan on a base the folder does not hold measures nothing, and says why
+            base = subprocess.run(["git", "-C", str(proj), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+            (proj / "new.txt").unlink()
+            subprocess.run(["git", "-C", str(proj), "commit", "-q", "--allow-empty", "-m", "moved on"], check=True)
+            kept = (other / "start-checks.json").read_text()
+            said = run(sys.executable, SCRIPTS / "verify.py", other, proj, "prepare", "isolated", "--base", base, "--quick-check", "true", "--when-ready")
+            assert "START CHECK not run: `true`: the plan's --base %s is not the commit the folder holds" % base in said, said
+            assert (other / "start-checks.json").read_text() == kept  # nothing is recorded under that base
+            # a project with no commit yet has no start: nothing runs, nothing fails
+            bare = proj / "bare"
+            bare.mkdir()
+            subprocess.run(["git", "-C", str(bare), "init", "-q"], check=True)
+            fresh = Path(run(sys.executable, SCRIPTS / "board.py", bare / ".swarm" / "fresh", "init", "Fresh").strip())
+            run(sys.executable, SCRIPTS / "board.py", fresh, "member", "w")
+            said = run(sys.executable, SCRIPTS / "verify.py", fresh, bare, "prepare", "shared", "--quick-check", "true", "--when-ready")
+            assert "START CHECK not run: `true`: the project has no starting commit" in said, said
+            # a check is named once, and a plan needs a command or --no-checks, never both
+            both = subprocess.run([*gate, "prepare", "shared", "--quick-check", "true", "--no-checks"], capture_output=True, text=True)
+            assert both.returncode != 0 and "not both" in both.stderr, both.stderr
+
+    def test_a_read_only_member_nothing_waits_for_cannot_void_the_candidate(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Observers")
+            post = [sys.executable, SCRIPTS / "board.py", board]
+            gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+            run(*post, "member", "cause", "profile=investigator", "writes=0")
+            run(*post, "member", "sweep", "profile=investigator", "writes=0")
+            run(*post, "member", "w", "depends=cause")
+            run(*post, "member", "v", "role=verifier")
+            for name in ("cause", "sweep"):
+                run(*post, "ready", name, text="found it")
+                seq = max(post_["seq"] for post_ in map(json.loads, filter(None, (Path(board) / "board.jsonl").read_text().split("\n"))))
+                run(*post, "confirm", name, str(seq))
+            # a new candidate waits for every worker, the observer too
+            waiting = subprocess.run([*gate, "prepare", "shared", "--check", "true"], capture_output=True, text=True)
+            assert waiting.returncode != 0 and "waiting for READY from @w" in waiting.stderr, waiting.stderr
+            run(*post, "ready", "w", text="done")
+            (proj / "file.txt").write_text("v2")
+            cand = json.loads(run(*gate, "prepare", "shared", "--check", "true"))["candidate"]
+            saved = Path(board) / "verification.json"
+            # it records the writer and the investigator the writer waits for, not the one nothing waits for
+            assert sorted(json.loads(saved.read_text())["inputs"]) == ["cause", "w"], saved.read_text()
+            # Seen live: the sweep investigator was replaced right after the candidate was prepared, and voided it.
+            run(*post, "replace", "sweep", "sweep-2", "profile=investigator", "writes=0")
+            run(*post, "post", "v", "@coordinator " + run(*gate, "test", cand, "v").splitlines()[-1])
+            # a candidate prepared before this rule recorded every worker, and still answers for each of them
+            new_shape = json.loads(saved.read_text())
+            old_shape = json.loads(saved.read_text())
+            old_shape["inputs"]["sweep"], old_shape["members"] = [1, None], sorted([*old_shape["members"], "sweep"])
+            saved.write_text(json.dumps(old_shape))
+            refused = subprocess.run([*gate, "accept", cand], capture_output=True, text=True)
+            assert refused.returncode != 0 and "readiness changed" in refused.stderr, refused.stderr
+            saved.write_text(json.dumps(new_shape))
+            # the member the writer waits for can still void it: its replacement has reported nothing
+            run(*gate, "accept", cand)
+            run(*post, "replace", "cause", "cause-2", "profile=investigator", "writes=0")
+            voided = subprocess.run([*gate, "commit", cand, "-m", "land"], capture_output=True, text=True)
+            assert voided.returncode != 0 and "@w" in voided.stderr, (voided.stdout, voided.stderr)
+
+    def test_a_worker_outside_a_partial_candidate_keeps_no_observer_in_it(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            g = self._init_git(proj)
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Partial")
+            post = [sys.executable, SCRIPTS / "board.py", board]
+            gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+            run(*post, "member", "scout", "profile=investigator", "writes=0")
+            run(*post, "member", "b")
+            run(*post, "member", "c", "depends=scout")
+            run(*post, "ready", "scout", text="found it")
+            seq = max(json.loads(line)["seq"] for line in (Path(board) / "board.jsonl").read_text().split("\n") if line)
+            run(*post, "confirm", "scout", str(seq))
+            for name in ("b", "c"):
+                g("checkout", "-q", "-b", name, "main")
+                (proj / (name + ".txt")).write_text(name)
+                g("add", name + ".txt")
+                g("commit", "-q", "-m", name)
+                run(*post, "ready", "b" if name == "b" else "c", g("rev-parse", "HEAD"), text="done")
+            g("checkout", "-q", "main")
+            run(*gate, "prepare", "isolated", "--check", "true", "--members", "scout,b")
+            # @c depends on the scout, but the partial candidate holds only @b, which does not
+            assert sorted(json.loads((Path(board) / "verification.json").read_text())["inputs"]) == ["b"]
+
     def test_nochecks_revalidation_and_moved_submodule_fail_fast_and_prune_worktree(self):
         with tempfile.TemporaryDirectory() as t_sub, tempfile.TemporaryDirectory() as t_proj:
             sub, proj = Path(t_sub).resolve(), Path(t_proj).resolve()

@@ -2750,7 +2750,16 @@ class BoardRegressions(unittest.TestCase):
         for brief in ("@probe BRIEF\nRun ls -la first.", "@probe BRIEF\nExecute `wc -c` on each file."):  # any command after "run"
             refused = subprocess.run([sys.executable, BOARD, d, "post", "coordinator"], input=brief, capture_output=True, text=True)
             assert refused.returncode != 0 and "@probe has no shell" in refused.stderr, (brief, refused.stderr)
+        # a gh or git command with arguments, after "with", a bracket or a colon: the three forms a live run's briefs used
+        for brief, command in (("@probe BRIEF\nOwns: issue #1454 (read it with `gh issue view 1454`).", "gh issue view 1454"),
+                               ("@probe BRIEF\nMethod: list open issues first (`gh issue list --state open`).", "gh issue list"),
+                               ("@probe BRIEF\nOwns: code changed since 8 Nov: `git log --since=2026-11-08 --name-only`.", "git log")):
+            refused = subprocess.run([sys.executable, BOARD, d, "post", "coordinator"], input=brief, capture_output=True, text=True)
+            assert refused.returncode != 0 and "@probe has no shell" in refused.stderr and command in refused.stderr, (brief, refused.stderr)
         run(d, "post", "coordinator", stdin="@w BRIEF\nRun `git diff` first.")  # a worker has a shell
+        for rule in ("Do not use `git stash` in this checkout.", "Never `git push`.", "Owns: why `git worktree add` fails in verify.py.",
+                     "Shared folder: `git commit` is refused for writers."):  # a rule or a subject orders nothing
+            run(d, "post", "coordinator", stdin="@probe BRIEF\n" + rule)
         run(d, "post", "coordinator", stdin="@w BRIEF\nRun `git diff` first. Ask @probe about the parser.")  # named, not assigned
         run(d, "post", "coordinator", stdin="@probe BRIEF\nRead `src/a.ts`, use `parseDate` as the entry, and run through its callers.")
         run(d, "post", "coordinator", stdin="@probe BRIEF\nDo not run `git commit`. The diff is in /tmp/d.patch: Read it.")

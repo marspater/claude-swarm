@@ -263,6 +263,12 @@ SHELL_ORDER = re.compile(
     r"(?:run|execute)[ \t]+(?:the[ \t]+)?(?:`([^`\n]+)`|([\w./-]+(?:[ \t]+[\w./-]+){0,2}[ \t]+--?[A-Za-z][\w-]*))"
     r"|(?:read|start with|use|call|check with)[ \t]+(?:the[ \t]+)?"
     r"`((?:git|python3?|bunx?|npm|npx|pnpm|yarn|pytest|make|cargo|go|xcodebuild|swift|sh|bash|zsh|\./)\b[^`\n]*)`)", re.I)
+# A `gh` or `git` command with arguments, in a code span that follows "with", "via", "using", an opening bracket or a
+# colon, is an order too, as only a shell gives its output: "read it with `gh issue view 1454`", "list open issues
+# first (`gh issue list --state open`)" and "changed since 8 Nov: `git log --since=2026-11-08`" match. A rule or a
+# subject does not: "Do not use `git stash`", "Never `git push`", "why `git worktree add` fails". Seen live: three
+# investigators briefed in those words reported "no shell" and skipped the duplicate check.
+SHELL_SPAN = re.compile(r"(?:\b(?:with|via|using)[ \t]+|\([ \t]*|:[ \t]+)`((?:gh|git)[ \t]+[a-z][\w-]*[ \t]+[^`\n]+)`", re.I)
 # A question quoted whole on one line is somebody else's, told as part of a report: `the verifier posts "@w does it
 # parse CRLF?"` asks nothing. Seen live: a finding's scenario quoted one, and the coordinator paid a turn to say so.
 SPOKEN = re.compile(r'"[^"\n]*"')
@@ -3315,7 +3321,7 @@ def main(argv):
                          "Wait for the candidate; report anything else as NOT VERIFIED or as a note. "
                          "A pass a later NOT PASSED or NOT VERIFIED withdrew is restored only by running the test again.")
             recipients = [name for name in targets(text, members, sender=sender) if name != sender]
-            if sender == COORDINATOR and word == "BRIEF" and (order := SHELL_ORDER.search(text)):
+            if sender == COORDINATOR and word == "BRIEF" and (order := SHELL_ORDER.search(text) or SHELL_SPAN.search(text)):
                 # Refused, the brief is corrected in the same step. Seen live: three investigators told to read
                 # `git diff` rebuilt it by comparing two copies of a 5,000-line file.
                 # Whom the first line assigns, as `addressed` records: a member the text only refers to runs nothing.

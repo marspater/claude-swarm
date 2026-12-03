@@ -7405,6 +7405,11 @@ test('spend guards: a read-only member past the context ceiling may only report,
   await $.prompt.submit({ text: `<agent-message from="scout-1">\n[Subagent hand-back] ${frame}  ${findings}</agent-message>`, origin: { kind: 'peer' }, turnId: 'c0', wait: false })
   expect(mirrored).toHaveLength(5)
   expect(seen.prompts.at(-1)).toContain('@scout reported on the board in post #2. Its closing words began: Three findings.')
+  // a verifier's NOT VERIFIED is a report as well: its repeat is not posted either, and the post it repeats stays
+  ready = 'NOT VERIFIED c1: nothing ran.\nThree findings: ST1 restoreBackup loses the edition when the tension write throws.'
+  await $.prompt.submit({ text: `<agent-message from="scout-1">\n[Subagent hand-back] ${frame}  ${findings}</agent-message>`, origin: { kind: 'peer' }, turnId: 'c0', wait: false })
+  expect(mirrored).toHaveLength(5)
+  expect(seen.prompts.at(-1)).toContain('@scout reported on the board in post #2. Its closing words began: Three findings.')
   // closing words the READY does not hold are work done after it: they are posted, and `$&` in them stays as typed
   const later = `After the READY I traced $& and $' through the exporter: ${'the archive writer drops the last chunk on a short read. '.repeat(8)}`
   await $.prompt.submit({ text: `<agent-message from="scout-1">\n[Subagent hand-back] ${frame}  ${later}</agent-message>`, origin: { kind: 'peer' }, turnId: 'c0', wait: false })
@@ -7752,11 +7757,14 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
     compactions.push(String(e.instructions))
     return { messages: [{ role: 'user', text: 'The summary.', toolUses: [] }] as never }
   })
+  type Stage = { stage: string; why?: string; held?: number; least?: number }
+  const stages: Stage[] = []
   on('process.run', (_, e) => {
     if (e.argv[3] === 'attention') {
       attentionCalls++
       return answer(JSON.stringify({ items: [], members: {} }))
     }
+    if (e.argv[3] === 'event' && e.argv[4] === 'compaction') stages.push(JSON.parse(e.argv[5] ?? '{}') as Stage)
     return answer(board(e))
   })
   on('agent.list', () => ({
@@ -7823,6 +7831,10 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   expect(compactions.length).toBe(1)
   expect(compactions[0]).toContain(`coordinates the Swarm run "Economy swarm" at ${OWNED}, and goes on coordinating it`)
   expect(compactions[0]).toContain('the board is the memory of this run')
+  // each stage is in the run's debug log: a run that was never compacted says why
+  // every decision is there with its reason, once per change of it: asked from the first poll on and for seconds after, one line says so
+  expect(stages.filter(one => one.why === 'the conversation is under the threshold')).toEqual([{ stage: 'not-owed', why: 'the conversation is under the threshold', held: 10_000, least: 120_000 }])
+  expect(stages.slice(-2)).toEqual([{ stage: 'owed', held: 130_000, least: 120_000 }, { stage: 'done' }])
   // one that stays long is not compacted again until a turn of the coordinator's has ended
   contextTokens = 190_000
   await clock.advance(4000)
@@ -7839,10 +7851,15 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   await endTurn('ct-refused')
   for (let tries = 0; tries < 4; tries++) await clock.advance(1000)
   expect(seen.toasts.filter(text => text.includes('could not be compacted'))).toEqual([expect.stringMatching(/^Swarm: the coordinator's conversation could not be compacted \(.+\)\. The run goes on, and Swarm tries again later\.$/)])
+  expect(stages.findLast(one => one.stage === 'failed')).toEqual({ stage: 'failed', why: expect.any(String) })
   isRefused = false
   contextTokens = 130_000
   await endTurn('ct-again')
   expect(compactions.length).toBe(3)
+  // a host that names no figure says so
+  contextTokens = 0
+  await endTurn('ct-blind')
+  expect(stages.at(-1)).toEqual({ stage: 'not-owed', why: 'the host named no context figure', held: 0, least: 180_000 })
   contextTokens = 10_000
 
   // The budget is the user's: the coordinator may lower it, and raise it only to a figure the user wrote.

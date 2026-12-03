@@ -8,6 +8,7 @@ The plugin lives in `plugins/swarm`; run everything below from there.
 - What it selects from: the engine tests (`tests/test_board.py`, `tests/test_verify.py`, one test per process, several at once), `bunx tsc --noEmit`, `bun test hooks/units.test.ts hooks/graph.test.tsx`, `claude plugin test .` (host tests for `hooks/*.test.ts(x)`; 5 s limit per test) and `claude plugin validate .` (must print no "not type-checked" warning).
 - An edit inside one test of `tests/test_*.py` runs that test alone. A change to `board.py` or `verify.py` runs both engine modules. Text-only changes (skills, agents, README) run the validation alone.
 - A new path that needs a check gets a line in `RULES` in `tests/check.py`.
+- `validate` is the type check of the host that runs the plugin: it reads the declarations the binary carries, and `check.py` fails it on an `error TS` the command itself only warns about. `tsc` reads `.claude-plugin/types`, which is stamped with the version that wrote it (`// Written by Claude Code X.`); when that is not the host's, the `types` line says so and `validate` runs with it. No command refreshes those files for a plugin loaded from a marketplace folder.
 - The engine tests call `board.py` inside the test process (`tests/engine.py`), not as a process per command. `SWARM_TEST_PROCESSES=1` makes every call a real process, as CI does; a test about two commands at once, or about a process itself, uses `subprocess` directly. `CHECK_JOBS=<n>` sets how many tests run at once.
 
 ## Layout
@@ -37,6 +38,11 @@ The plugin lives in `plugins/swarm`; run everything below from there.
 - Pane state that outlives an `await` (a diff, an older page, an export, a retry) is tied to its request's number (`diffAsked`, `boardNavigation`, `exportAsked`, `browseGen`): check it after every `await` and inside the `update` callback. A tab change and `resetView` bump `diffAsked` and `boardNavigation`, so a request left behind never opens later.
 - In host tests the pane snapshot fills only while the pane is mounted (`$.ui.mount`) and a poll runs (`clock.advance(2000)`). `gate()` holds one answer once; make a new one to hold a second.
 - A command that copies or lists `board.py` is no board command: `launches()` treats file commands (`cp`, `mv`, `ls`, `cat`…) as non-launchers. A new one must be a command that cannot run its operands (not `tar`, `rsync`, `find`, `sed`).
+
+- The engine and the hooks decide on roster fields, post numbers, ids, digests and exit codes, never on what a post's prose seems to say. A new rule that reads wording is a defect; one that has to (a brief's shell order, a hand-back's repeat) says so in its comment and fails closed.
+- A candidate records the workers that can change it: `verify.observers` leaves out a read-only member that nothing recorded waits for and that owes no finding. That is decided at `prepare` alone; afterwards the names are the candidate's own, so one an older version prepared keeps every worker.
+- `prepare --quick-check` commands run first in a candidate, and with `--when-ready` once on the starting commit, in the project folder itself (`<run>/start-checks.json`, one run per commit and command; nothing is measured when the folder is already edited, has no commit, or holds another commit than the plan's `--base`). A failure recorded there is named apart in `test` and never waived by it.
+- `<run>/events.jsonl` holds a `compaction` line for every decision on the coordinator's conversation, once per change of its reason (`not-owed` with `why`, `owed`, `done`, `skipped`, `failed`).
 
 ## Shipping
 - Two commits on `main`: the fixes, then `Swarm plugin X.Y.Z` bumping `.claude-plugin/plugin.json`; push, then `claude plugin update swarm@swarm-local`.
