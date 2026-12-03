@@ -1599,19 +1599,51 @@ START_FILE = "start-checks.json"  # how each quick check ended on the commit the
 QUICK_TIMEOUT = 120  # a quick check is one the coordinator's own call can wait for
 
 
+def start_commit(project, onto=None):
+    """(the commit PROJECT's folder holds, or "", and why no quick check can be measured there, or ""). ONTO is the
+    plan's `--base`: the folder is that commit's files only when its HEAD is that commit."""
+    found = git(project, "rev-parse", "--verify", "-q", "HEAD^{commit}", optional=True)
+    if not found:
+        return "", "the project has no starting commit (no repository, or no commit yet)"
+    head = found.decode().strip()
+    if not onto:
+        return head, ""
+    wanted = git(project, "rev-parse", "--verify", "-q", onto + "^{commit}", optional=True)
+    if wanted is None or wanted.decode().strip() != head:
+        return head, "the plan's --base %s is not the commit the folder holds (%s)" % (onto, head[:12])
+    return head, ""
+
+
+def start_check(project, command, log, output_dir):
+    """How COMMAND ended in PROJECT as its commit holds it: {"exit": code, "log": LOG}, or {"skipped": why} when the
+    folder is already edited or the check is no quick one; "changed" names files it left changed."""
+    # Only the commit's own files are the start: a folder already edited would be measured as the run's work is.
+    edited = pending_changes(project)
+    if edited:
+        return {"skipped": "the folder already differs from its commit in %s"
+                % ", ".join(shown(os.fsdecode(name)) for name in edited[:5])}
+    with log.open("wb") as output:
+        try:
+            entry = {"exit": run_check(command, project, QUICK_TIMEOUT, output, output_dir=output_dir), "log": str(log)}
+        except subprocess.TimeoutExpired:
+            entry = {"skipped": "it did not end within %d seconds, so it is no quick check" % QUICK_TIMEOUT, "log": str(log)}
+        except CheckOutputLimit as error:
+            entry = {"skipped": str(error), "log": str(log)}
+    left = pending_changes(project)
+    if left:  # said, never undone: the files are the user's
+        entry["changed"] = [shown(os.fsdecode(name)) for name in left[:8]]
+    return entry
+
+
 def start_checks(run, project, commands, onto=None):
     """Each quick check, run once in PROJECT on the commit the run starts from, before any member's work: {command:
     {"exit": code, "log": path} or {"skipped": why}} under that commit's id. A failure found here is the repository's,
     not the run's, and is known before a worker spends a cycle on it. Seen live: a format check already failing on
     main cost a whole verification cycle, and a worker was given a file outside its piece to get past it.
-    One run per commit and command: a plan recorded again on the same commit reads the record. ONTO is the plan's
-    `--base`: the folder is that commit's files only when its HEAD is that commit, so another one is measured not at all."""
-    found = git(project, "rev-parse", "--verify", "-q", "HEAD^{commit}", optional=True)
-    head = found.decode().strip() if found else ""
-    wanted = git(project, "rev-parse", "--verify", "-q", onto + "^{commit}", optional=True) if onto else found
-    why = ("the project has no starting commit (no repository, or no commit yet)" if not head else
-           "the plan's --base %s is not the commit the folder holds (%s)" % (onto, head[:12]) if wanted is None
-           or wanted.decode().strip() != head else "")
+    One run per commit and command: a plan recorded again on the same commit reads the record."""
+    head, why = start_commit(project, onto)
+    if why:  # nothing measured stands for the base: not recorded under it, and asked again by the next plan
+        return {"head": head, "checks": dict.fromkeys(commands, {"skipped": why})}
     path = run / START_FILE
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
@@ -1621,32 +1653,14 @@ def start_checks(run, project, commands, onto=None):
         record = {"head": head, "checks": {}}
     logs = run / "checks"
     logs.mkdir(exist_ok=True)
-    for command in commands:
-        if why:  # nothing measured stands for the base: not recorded under it, and asked again by the next plan
-            record["checks"][command] = {"skipped": why}
-            continue
-        if command in record["checks"]:
-            continue
-        # Only the commit's own files are the start: a folder already edited would be measured as the run's work is.
-        edited = pending_changes(project)
-        if edited:
-            record["checks"][command] = {"skipped": "the folder already differs from its commit in %s"
-                                         % ", ".join(shown(os.fsdecode(name)) for name in edited[:5])}
-            continue
-        log = logs / ("start-%s-check%02d.log" % (head[:12], len(record["checks"]) + 1))
-        with tempfile.TemporaryDirectory(dir=run, prefix="start-output-") as output_dir, log.open("wb") as output:
-            try:
-                entry = {"exit": run_check(command, project, QUICK_TIMEOUT, output, output_dir=output_dir), "log": str(log)}
-            except subprocess.TimeoutExpired:
-                entry = {"skipped": "it did not end within %d seconds, so it is no quick check" % QUICK_TIMEOUT, "log": str(log)}
-            except CheckOutputLimit as error:
-                entry = {"skipped": str(error), "log": str(log)}
-        left = pending_changes(project)
-        if left:  # said, never undone: the files are the user's
-            entry["changed"] = [shown(os.fsdecode(name)) for name in left[:8]]
-        record["checks"][command] = entry
-    if not why:
-        atomic_write(path, json.dumps(record, indent=2))
+    # One output folder for the sequence, as `test` gives a candidate's checks one: what a check leaves there for the
+    # next is there on both sides.
+    with tempfile.TemporaryDirectory(dir=run, prefix="start-output-") as output_dir:
+        for command in commands:
+            if command not in record["checks"]:
+                log = logs / ("start-%s-check%02d.log" % (head[:12], len(record["checks"]) + 1))
+                record["checks"][command] = start_check(project, command, log, output_dir)
+    atomic_write(path, json.dumps(record, indent=2))
     return record
 
 

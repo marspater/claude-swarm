@@ -794,7 +794,7 @@ function resetMonitoring(): void {
   appliedRev = 0
   syncedRev = 0
   stepped.unbind()
-  seen = seenBoard = seenRoster = activity = stalled = compactedRun = bgWarnedRun = ''
+  seen = seenBoard = seenRoster = activity = stalled = compactedRun = bgWarnedRun = compactionDecision = ''
   boardStat = undefined
   snapshot = undefined
   lastReport = undefined
@@ -2205,8 +2205,19 @@ let compactedRun = ''
 let compactedAt = -1
 // The run's compaction in its debug log, by stage: not-owed (with the reason), owed, done, skipped, failed.
 const COMPACTION = 'compaction'
-const NOT_OWED = 'not-owed'
+const Stage = { notOwed: 'not-owed', owed: 'owed', done: 'done', skipped: 'skipped', failed: 'failed' } as const
+type Stage = (typeof Stage)[keyof typeof Stage]
+type CompactionLine = { readonly stage: Stage; readonly why?: string; readonly held?: number; readonly least?: number }
+// The last decision logged, so a reason asked many times a minute is one line. Cleared by each outcome and by a new
+// run: the next decision after either is news even when it repeats the one before.
 let compactionDecision = ''
+function logCompaction($: EngineInterface, dir: string | undefined, line: CompactionLine): void {
+  compactionDecision = line.stage === Stage.notOwed || line.stage === Stage.owed ? `${dir}\n${line.stage}\n${line.why ?? ''}` : ''
+  logEvent($, dir, COMPACTION, line)
+}
+const UNDER_THRESHOLD = 'the conversation is under the threshold'
+const NO_FIGURE = 'the host named no context figure'
+const USAGE_UNREAD = 'the usage could not be read'
 let failedCompaction = ''
 let toldFailedCompaction = ''
 // The token figures the user has written in this conversation: the only budgets the coordinator may set above the
@@ -2298,8 +2309,8 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
     if (isCoordinatorBusy) return 'the coordinator\'s turn is running'
     if (owedCompaction) return 'one is owed already'
     if (halted) return 'the run is paused'
-    if (owed.count !== 0) return 'posts wait unread'
-    if (specialistWakes.length !== 0) return 'a wake waits to be relayed'
+    if (owed.count) return 'posts wait unread'
+    if (specialistWakes.length) return 'a wake waits to be relayed'
     if (!Object.entries(ownedRoster.members).some(([name, member]) => name !== 'coordinator' && Boolean(member.id))) return 'no member has started'
     // One compaction per idle stretch: a conversation that stays long after it is not compacted again at every poll.
     return compactedAt === coordinatorTurnsEnded ? 'one was asked for since the coordinator\'s last turn' : ''
@@ -2307,28 +2318,31 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
   // Every decision is in the run's debug log with its reason, once per change of it: asked many times a minute, the
   // same answer is one line. Seen live: 137k to 192k over 39 steps and no line, so nothing said whether the host
   // named too little or a condition never held.
-  const decided = (stage: string, fields: Record<string, unknown>): void => {
-    const key = `${dir}\n${stage}\n${String(fields.why ?? '')}`
-    if (key === compactionDecision || ownedRoster?.dir !== dir) return
-    compactionDecision = key
-    logEvent($, dir, COMPACTION, { stage, ...fields })
+  const decided = (line: CompactionLine): void => {
+    if (`${dir}\n${line.stage}\n${line.why ?? ''}` !== compactionDecision && ownedRoster?.dir === dir) logCompaction($, dir, line)
   }
   const early = blocked()
   if (early) {
-    decided(NOT_OWED, { why: early })
+    decided({ stage: Stage.notOwed, why: early })
     return false
   }
-  const held = await $.session.usage().then(usage => usage.context.tokens ?? 0).catch(() => 0)
+  // undefined when the host could not be asked, 0 when it answered with no figure: two reasons, never one.
+  const held = await $.session.usage().then(usage => usage.context.tokens ?? 0, () => undefined)
   const late = blocked()
   const least = compactedRun === dir ? HEAVY_CONVERSATION : LONG_CONVERSATION
-  if (late || held < least) {
-    decided(NOT_OWED, late ? { why: late } : { why: held ? 'the conversation is under the threshold' : 'the host named no context figure', held, least })
+  if (late) {
+    decided({ stage: Stage.notOwed, why: late })
+    return false
+  }
+  if (held === undefined || held < least) {
+    const why = held === undefined ? USAGE_UNREAD : held ? UNDER_THRESHOLD : NO_FIGURE
+    decided({ stage: Stage.notOwed, why, held, least })
     return false
   }
   compactedRun = dir
   compactedAt = coordinatorTurnsEnded
-  decided('owed', { held, least })
-  owedCompaction = { epoch: sessionEpoch, tries: 0, isAsked: false, instructions: runCompact(dir, snapshot?.title ?? '', $.plugin.root) }
+  decided({ stage: Stage.owed, held, least })
+  owedCompaction = { epoch: sessionEpoch, tries: 0, isAsked: false, run: dir, instructions: runCompact(dir, snapshot?.title ?? '', $.plugin.root) }
   $.ui.toast(`Swarm: compacting the coordinator's conversation (about ${compact(held)} tokens). The team is deployed and the board holds the briefs, so every later wake reads less.`)
   return true
 }
@@ -2414,7 +2428,9 @@ async function killRun($: EngineInterface, reason: string): Promise<{ text: stri
 
 // The compaction a kill owes, to the session that asked, between its turns only. The host refuses one while a turn
 // runs, so a refused one is asked again twice at most. A new run, bound or started, cancels it.
-let owedCompaction: { epoch: number; tries: number; isAsked: boolean; instructions?: string } | undefined
+// RUN is the run whose compaction it is, set for a run's own and never for a kill's: its outcome is logged there even
+// once the conversation has let go of that run.
+let owedCompaction: { epoch: number; tries: number; isAsked: boolean; run?: string; instructions?: string } | undefined
 const COMPACTION_RETRY_MS = 1000
 /** Owes the compaction to this session; it runs once no coordinator turn is running, or at the end of the one that is. */
 function compactAfterKill($: EngineInterface): void {
@@ -2425,15 +2441,13 @@ function compactOwed($: EngineInterface): void {
   const owed = owedCompaction
   if (!owed || owed.isAsked || owed.epoch !== sessionEpoch || isCoordinatorBusy) return
   owed.isAsked = true
-  // A run's own compaction is logged to its run; a kill's has no run left to log to.
-  const logged = owed.instructions === undefined ? undefined : compactedRun
   void $.session.compact({ instructions: owed.instructions ?? KILL_COMPACT }).then(
     done => {
       if (owedCompaction === owed) owedCompaction = undefined
       // Only a kill's compaction ends the run's hold on the conversation: one made mid-run keeps coordinating.
       if (done.skip === undefined && owed.epoch === sessionEpoch && owed.instructions === undefined) sawSwarmCommand = false
       // A hook's veto is final.
-      logEvent($, logged, COMPACTION, done.skip === undefined ? { stage: 'done' } : { stage: 'skipped', why: done.skip })
+      logCompaction($, owed.run, done.skip === undefined ? { stage: Stage.done } : { stage: Stage.skipped, why: done.skip })
       if (done.skip !== undefined) $.ui.toast(`Swarm: the compaction was skipped (${done.skip}). Run /compact to drop the run from the context.`)
     },
     (error: unknown) => {
@@ -2445,7 +2459,7 @@ function compactOwed($: EngineInterface): void {
         // A run's own compaction is tried again at the next idle point after a turn of the coordinator's: said once
         // per run, with the host's reason, and never as the kill's advice to drop a run that still goes on.
         if (owed.instructions === undefined) return $.ui.toast('Swarm: the conversation could not be compacted. Run /compact to drop the run from the context.')
-        logEvent($, logged, COMPACTION, { stage: 'failed', why: clip(why, 300) })
+        logCompaction($, owed.run, { stage: Stage.failed, why: clip(why, 300) })
         if (compactedRun !== '') failedCompaction = compactedRun
         compactedRun = ''
         if (failedCompaction !== toldFailedCompaction) {

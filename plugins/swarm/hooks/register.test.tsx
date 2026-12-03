@@ -7405,7 +7405,7 @@ test('spend guards: a read-only member past the context ceiling may only report,
   await $.prompt.submit({ text: `<agent-message from="scout-1">\n[Subagent hand-back] ${frame}  ${findings}</agent-message>`, origin: { kind: 'peer' }, turnId: 'c0', wait: false })
   expect(mirrored).toHaveLength(5)
   expect(seen.prompts.at(-1)).toContain('@scout reported on the board in post #2. Its closing words began: Three findings.')
-  // a verifier's NOT VERIFIED is a report as well: its repeat is not posted either, and the post it repeats stays
+  // a NOT VERIFIED is a report as well: its repeat is not posted either, and the post it repeats stays
   ready = 'NOT VERIFIED c1: nothing ran.\nThree findings: ST1 restoreBackup loses the edition when the tension write throws.'
   await $.prompt.submit({ text: `<agent-message from="scout-1">\n[Subagent hand-back] ${frame}  ${findings}</agent-message>`, origin: { kind: 'peer' }, turnId: 'c0', wait: false })
   expect(mirrored).toHaveLength(5)
@@ -7749,7 +7749,11 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
     roster: () => JSON.stringify(state),
     read: path => path.endsWith('/members.json') && path !== `${OWNED}/members.json` ? '' : undefined,
   })
-  on('session.usage', () => ({ value: { context: { tokens: contextTokens }, total: { input: 0, output: 0 } } as never }))
+  let usageFails = false
+  on('session.usage', () => {
+    if (usageFails) throw new Error('usage is unavailable')
+    return { value: { context: { tokens: contextTokens }, total: { input: 0, output: 0 } } as never }
+  })
   const compactions: string[] = []
   let isRefused = false
   on('session.compact', (_, e) => {
@@ -7856,6 +7860,14 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   contextTokens = 130_000
   await endTurn('ct-again')
   expect(compactions.length).toBe(3)
+  // every compaction asked for has its own owed line, the one after a finished compaction included: three done, one
+  // the host refused
+  expect(stages.filter(one => one.stage === 'owed').length).toBe(compactions.length + stages.filter(one => one.stage === 'failed').length)
+  // a usage the host could not give is no figure of zero: it says so
+  usageFails = true
+  await endTurn('ct-unread')
+  expect(stages.at(-1)).toEqual({ stage: 'not-owed', why: 'the usage could not be read', least: 180_000 })
+  usageFails = false
   // a host that names no figure says so
   contextTokens = 0
   await endTurn('ct-blind')

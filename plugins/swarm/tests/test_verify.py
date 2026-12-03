@@ -534,6 +534,12 @@ class VerifyRegressions(unittest.TestCase):
             Path(record["checks"][lint]["log"]).write_text("kept")
             run(*gate, "prepare", "shared", "--check", "true", "--quick-check", lint, "--quick-check", "true", "--when-ready")
             assert Path(record["checks"][lint]["log"]).read_text() == "kept"
+            # the start sequence shares one output folder, as a candidate's checks do
+            other_plan = run(sys.executable, SCRIPTS / "verify.py", board, proj, "prepare", "shared", "--check", "true",
+                             "--quick-check", 'printf ready > "$SWARM_VERIFY_OUTPUT_DIR/token"',
+                             "--quick-check", 'test -f "$SWARM_VERIFY_OUTPUT_DIR/token"', "--when-ready")
+            assert "START CHECK passes: `test -f" in other_plan, other_plan
+            run(*gate, "prepare", "shared", "--check", "true", "--quick-check", lint, "--quick-check", "true", "--when-ready")
             # the quick checks run first, and the planned candidate holds them in that order
             (proj / "new.txt").write_text("work\n")
             run(*post, "ready", "w", text="done")
@@ -632,6 +638,31 @@ class VerifyRegressions(unittest.TestCase):
             run(*gate, "prepare", "isolated", "--check", "true", "--members", "scout,b")
             # @c depends on the scout, but the partial candidate holds only @b, which does not
             assert sorted(json.loads((Path(board) / "verification.json").read_text())["inputs"]) == ["b"]
+
+    def test_an_accepted_candidate_that_left_an_observer_out_is_not_prepared_again(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Accepted").strip())
+            post = [sys.executable, SCRIPTS / "board.py", board]
+            gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+            run(*post, "member", "scout", "profile=investigator", "writes=0")
+            run(*post, "member", "w")
+            run(*post, "member", "v", "role=verifier")
+            run(*gate, "prepare", "shared", "--check", "true", "--when-ready")
+            run(*post, "ready", "scout", text="found it")
+            seq = max(json.loads(line)["seq"] for line in (board / "board.jsonl").read_text().split("\n") if line)
+            run(*post, "confirm", "scout", str(seq))
+            (proj / "file.txt").write_text("v2")
+            run(*post, "ready", "w", text="done")
+            cand = json.loads((board / "verification.json").read_text())["candidate"]
+            assert sorted(json.loads((board / "verification.json").read_text())["inputs"]) == ["w"]
+            run(*post, "post", "v", "@coordinator " + run(*gate, "test", cand, "v").splitlines()[-1])
+            run(*gate, "accept", cand)
+            # the scout it left out is no worker registered since: dispatch prepares nothing new
+            said = run(*post, "dispatch")
+            assert "already accepted and nothing has changed since" in said, said
+            assert json.loads((board / "verification.json").read_text())["candidate"] == cand
 
     def test_nochecks_revalidation_and_moved_submodule_fail_fast_and_prune_worktree(self):
         with tempfile.TemporaryDirectory() as t_sub, tempfile.TemporaryDirectory() as t_proj:
