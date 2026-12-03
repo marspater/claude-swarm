@@ -1,0 +1,114 @@
+# Swarm
+
+Agent playbook for developing the Swarm Claude Code plugin. The plugin lives in `plugins/swarm`; run checks and commands from there unless noted.
+
+Read the relevant sections of `CLAUDE.md` before editing — it owns detailed host/engine edge-case gotchas (verification lock, `owed_dispatch`, `holds_commits`, `mode_drift`, `start-checks.json`) and release rules.
+
+Use `/swarm-python` for the board, verifier, locks, persisted state, and engine tests, and `/swarm-typescript` for hooks, guards, panes, and Claude Code host integration.
+
+## Repository Map
+
+- **Python engine (`plugins/swarm/skills/swarm/scripts/`)**
+  - `board.py`: CLI and state machine for `.swarm/<run>/` (`board.jsonl`, `members.json`, `events.jsonl`) — posts, `@mentions`, unread cursors, budgets, wakes, verdicts, attention, export, and pruning.
+  - `verify.py`: integrated candidate preparation, start checks (`start-checks.json`), per-checkout verification lock (`<git dir>/.verification.lock`), tests, acceptance, and integration checkout cleanup.
+- **TypeScript hooks & live pane (`plugins/swarm/hooks/`, `plugins/swarm/types/`)**
+  - `hooks/hooks.json` → `hooks/register.tsx`: Claude Code hooks, `mcp__swarm__board` tool, Swarm Board pane, `/swarm-board`, and `/swarm-kill`.
+  - Pure helpers (keep policy, parsing, and derivation here so `bun test` covers them directly):
+    - `command.ts`: shell parsing, board/verify command detection, wake messages.
+    - `guard.ts`: fail-closed tool guards (shared-checkout commit guard, member identity, hidden `limit` checks).
+    - `roster.ts`: board, member, budget, attention, and token-ledger state derivation.
+    - `text.ts`: fencing/quoting, `@mentions`, post kinds, verdicts, and clipping.
+    - `models.ts`: agent types, `LATEST` model table, effort sizing, and advisor restrictions.
+    - `advisor.ts`: outgoing Messages advisor filtering.
+    - `graph.ts`, `hive.ts`, `palette.ts`, `motion.ts`: `@mention` graph SVG, member bee sprites, theme palette, and animation timing.
+  - `types/index.d.ts`: shared TypeScript domain types (`Post`, `Member`, `Swarm`, verdicts, findings, attention).
+- **Agents & skills (`plugins/swarm/agents/`, `plugins/swarm/skills/`)**
+  - `agents/*.md`: subagent profiles (`worker`, `verifier`, `designer`, `explorer`, `investigator`, `architect`) and their `tools` / `disallowedTools` / `skills` / `model`.
+  - `skills/swarm/SKILL.md` + `skills/swarm/references/`: coordinator orchestration protocol.
+  - `skills/plan/SKILL.md`: `/swarm:plan` preview command.
+  - Role skills (`implementing`, `verifying`, `design-craft`, `exploring`, `investigating`, `architecting`): preloaded (`user-invocable: false`).
+- **Tests, contracts & manifests**
+  - `tests/check.py`: change-aware check selector and runner (`RULES` maps paths to checks).
+  - `tests/parity.json`: cross-language contract vectors checked by both Python and TypeScript (`targets`, `quoted`, `question`, `kind`, `actions`, `effort`, `defaults`, `edges`, `outcomes`, `rulings`, `answers`).
+  - `tests/engine.py`: in-process `board.py` harness for fast local tests (`SWARM_TEST_PROCESSES=1` runs real subprocesses like CI).
+  - `tests/test_board.py`, `tests/test_verify.py`: Python engine suites.
+  - `hooks/units.test.ts`, `hooks/graph.test.tsx`: pure TS/TSX tests run via Bun (`bunfig.toml` + `hooks/testing-shim.ts`).
+  - `hooks/register.test.tsx`, `hooks/ledger.test.ts`: host integration and ledger tests run via `claude plugin test .`.
+  - `plugins/swarm/.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.github/workflows/swarm-checks.yml`.
+
+## Checks & Iteration Workflow
+
+Run from `plugins/swarm` (read the first failing check before retrying):
+
+```sh
+# Preview what your changes will run, then run it (required before every commit)
+python3 -B tests/check.py --list
+python3 -B tests/check.py
+
+# Fast iteration on one side
+python3 -B tests/check.py --only py
+python3 -B tests/check.py --only ts
+
+# Single Python test or pure TS tests directly
+python3 -B -m unittest tests.test_board.<Class>.<test_name>
+bunx tsc --noEmit
+bun test hooks/units.test.ts hooks/graph.test.tsx
+
+# Host integration & strict validation
+claude plugin test .
+claude plugin validate --strict .
+
+# Branch-wide, strict (no flake retry), and pre-release full checks
+python3 -B tests/check.py --base origin/main
+python3 -B tests/check.py --strict
+python3 -B tests/check.py --all
+SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --only py
+```
+
+- Editing inside a single Python test method makes `tests/check.py` run that test alone; editing helpers/imports or `board.py`/`verify.py` runs the full module(s).
+- Tune parallelism with `CHECK_JOBS=<n>`; disable sequential retry of parallel failures with `--strict` or `CHECK_STRICT=1`.
+- When adding a new path that requires verification, add a rule to `RULES` in `tests/check.py` (first match wins) and update `selector()`.
+- If `.claude-plugin/marketplace.json` changes, also run `claude plugin validate --strict .` from the repo root.
+- `tsc` checks against `.claude-plugin/types`, which may lag the installed Claude Code binary; `claude plugin validate --strict .` checks against the live host binary and must emit no `not type-checked` warning or `error TS`.
+
+## Engineering Invariants
+
+### Cross-Language & Policy Rules
+- **Decide on structured fields, never prose**: Engine and hook logic must read roster fields, post numbers, IDs, digests, and exit codes — never infer state from freeform post wording.
+- **Keep `tests/parity.json` in sync**: For any shared regex, parser rule, board action list, model default, effort mapping, or verdict/ruling/answer taxonomy, update both Python and TypeScript and append vectors to `tests/parity.json` as text (never rewrite with `json.dump`). Validate JSON before running checks.
+- **Model updates touch multiple places**: When changing model versions or defaults, keep `hooks/models.ts` (`LATEST`), `skills/swarm/scripts/board.py`, `agents/*.md` (`model:`), and `tests/parity.json` aligned.
+
+### Python Engine (`board.py`, `verify.py`)
+- **Python 3.8–3.15 compatibility**: CI runs Linux tests on Python 3.8 and 3.15 and macOS on 3.13. Avoid 3.9+ stdlib methods (`str.removeprefix`/`removesuffix`) and 3.10+ syntax (`X | Y` unions, `match`).
+- **Import direction**: `verify.py` imports `board.py` at top level; `board.py` imports `verify` only inside functions (`import verify  # late`). Keep `sys.dont_write_bytecode = True`.
+- **Concurrency & persistence**: Trace every state write under its lock, what a concurrent second process sees, idempotency on retry, partial-failure paths, and backward compatibility with older persisted records missing newer fields.
+- **Subprocess testing**: Use `tests/engine.py` for ordinary commands; use `subprocess` directly when testing concurrent commands, locks, or process lifecycle.
+
+### TypeScript Hooks & Pane (`hooks/`)
+- **Fail-closed guards**: A `tool.before` handler that throws lets the tool call through. Catch errors inside guards and deny (or return the denying value). Prefer over-refusing to misparsing shell syntax or letting disguised commands pass.
+- **Host atom calls**: Pass `claude-code` atoms directly at `read`/`update` call sites (module-level `const`s); wrapping an atom in a helper parameter breaks hook loading across all host tests and live sessions.
+- **Async pane state**: Guard any pane state that survives an `await` (diffs, pagination, exports, retries) with its request-generation counter (`diffAsked`, `boardNavigation`, `exportAsked`, `browseGen`) after every `await` and inside the `update` callback.
+- **Host test patterns (`hooks/register.test.tsx`)**:
+  - Always invoke tools via `toolCall`, never `$.tool.call(` directly (direct calls blow past the validator's 2 GB type-check limit).
+  - Register each mock handler (e.g., `fs.exists`) only once per test by extending the `owning()` fixture.
+  - Host tests have a 5 s limit and hide `console.log` from plugin code; log from the test file when debugging and keep dense graph fixtures in separate tests.
+  - Pane snapshots populate only while mounted (`$.ui.mount`) after a poll (`clock.advance(2000)`).
+
+### Code Quality
+- Keep functions small with low cognitive complexity (avoid deep nesting and nested ternaries) and avoid catastrophic-backtracking regexes (SonarCloud runs on PRs).
+- Split composite test assertions into individual assertions so failures pinpoint the exact condition that broke.
+
+## Regression Verification & Live Testing
+
+- **Prove every regression**: Verify a new regression test fails when its fix is reverted before calling it done. Test the revert in a scratch copy (`rsync` `plugins/swarm` and symlink `node_modules`) — never `git stash` in this checkout.
+- **Reloading local plugin edits**: Claude Code loads the plugin directly from `plugins/swarm` (not the cache path), but changes take effect only on session restart or `/reload-plugins`. If Bash calls are unexpectedly refused right after reloading, inspect uncommitted edits in `hooks/guard.ts` and `hooks/command.ts` first.
+- **Debugging runs**: Check `<run>/events.jsonl` (records board commands, posts, model steps/models, turn ends, advisor calls, and compaction decisions) and run `board.py <run> export` to inspect `summary.md`.
+- **Never run a live Swarm session in this checkout**: `accept` commits uncommitted changes in the repo. Always run live Swarm sessions in a dedicated checkout.
+
+## Parallel Work & Shipping
+
+- **Parallel plugin work**: The coordinator owns shared contracts (`types/index.d.ts`, `tests/parity.json`, cross-cutting rules). Workers edit in separate Git worktrees. Use one orchestrator per task.
+- **Shipping a release**:
+  1. Run `python3 -B tests/check.py --all` (and `SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --only py` for engine/lock changes) and confirm CI parity.
+  2. Use two commits on `main`: the fix commit(s), then a dedicated `Swarm plugin X.Y.Z` commit bumping `plugins/swarm/.claude-plugin/plugin.json`.
+  3. Push to `origin/main`, then run `claude plugin update swarm@swarm-local`.
