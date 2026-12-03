@@ -1643,7 +1643,7 @@ def start_checks(run, project, commands, onto=None):
     One run per commit and command: a plan recorded again on the same commit reads the record."""
     head, why = start_commit(project, onto)
     if why:  # nothing measured stands for the base: not recorded under it, and asked again by the next plan
-        return {"head": head, "checks": dict.fromkeys(commands, {"skipped": why})}
+        return {"head": head, "checks": {command: {"skipped": why} for command in commands}}
     path = run / START_FILE
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
