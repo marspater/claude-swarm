@@ -1080,46 +1080,56 @@ def void_pass(d, members, rejected_names=()):
 REQUEST = re.compile(r"\b(?:re-?)?(?:test|verify|review|run|check)\b", re.I)
 
 
-def answered(d, sender, named, members, posts):
-    """The candidate VERIFIER SENDER's verdict answers, as (its id, the reports it held, why, the id on the table,
-    sure): NAMED, the verdict's candidate, which must be one on record; else the one the verifier is testing and has given no
-    verdict on, as verify.py records it; else the one the newest request it has read names, which is not sure; else
-    the one on the table. A verdict written while a replacement was prepared answers the candidate it was about, not
-    whatever is on the table by the time it is posted. All None when no candidate is being verified."""
+def open_candidates(d):
+    """The candidates of run D a verdict can answer, as (the one on the table, {id: the reports it held}), read off
+    verification.json: the one on the table, unless it was accepted, and those it replaced, which hold no report once
+    it was accepted, so a verdict on one withdraws nothing it was made of. ({} when none is on record.)"""
     try:
         with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
             candidate = json.load(f)
     except (FileNotFoundError, ValueError):
         candidate = None
     if not isinstance(candidate, dict) or not isinstance(candidate.get("candidate"), str):
-        if named is not None:  # a verdict on a candidate that is not on record is a mistyped id, never a verdict on none
-            sys.exit("no candidate %s is open to a verdict: none is, so leave candidate out. Nothing was posted" % named)
-        return None, None, None, None, False
-    # An accepted candidate is past any verdict: only the ones it replaced can still be answered, and such a verdict
-    # holds no report (None), so it withdraws nothing the accepted one was made of.
+        return None, {}
     accepted = bool(candidate.get("accepted"))
     current = None if accepted else candidate["candidate"]
     known = {entry["candidate"]: None if accepted else entry.get("inputs") for entry in candidate.get("superseded") or []
              if isinstance(entry, dict) and isinstance(entry.get("candidate"), str)}
     if not accepted:
         known[current] = candidate.get("inputs")
+    return current, known
 
-    def cited(text):  # the newest known candidate TEXT names, the one on the table first
+
+def requested(sender, members, posts, current, known):
+    """The candidate the newest request SENDER has read names: a post to it that asks for a test, by the newest known
+    candidate it names, the one on the table first. A post that merely mentions a candidate asks for nothing."""
+    def cited(text):
         found = [name for name in known if re.search(r"(?<![0-9A-Za-z])%s(?![0-9A-Za-z])" % re.escape(name), text)]
-        return current if current in found else found[-1] if found else None
+        if current in found:
+            return current
+        return found[-1] if found else None
 
-    def requested(text):  # only a request to test it: a post that merely mentions a candidate asks for nothing
-        return cited(text) if REQUEST.search(text) else None
+    through = members.get(sender, {}).get("last_read_seq", 0)
+    return next((cited(p["text"]) for p in reversed(posts) if p["seq"] <= through and p["agent"] != sender
+                 and sender in p["to"] and REQUEST.search(p["text"]) and cited(p["text"])), None)
 
-    reader = members.get(sender, {})
-    asked = next((hit for p in reversed(posts) if p["seq"] <= reader.get("last_read_seq", 0) and p["agent"] != sender
-                  and sender in p["to"] and (hit := requested(p["text"]))), None)
-    if named is not None and named not in known:
-        sys.exit("no candidate %s is open to a verdict: give the id `prepare` printed (%s), or leave candidate out. "
-                 "Nothing was posted" % (named, ", ".join(sorted(known)) or "none is"))
+
+def answered(d, sender, named, members, posts):
+    """The candidate VERIFIER SENDER's verdict answers, as (its id, the reports it held, why, the id on the table,
+    sure): NAMED, the verdict's candidate, which must be one on record; else the one the verifier is testing and has given no
+    verdict on, as verify.py records it; else the one the newest request it has read names, which is not sure; else
+    the one on the table. A verdict written while a replacement was prepared answers the candidate it was about, not
+    whatever is on the table by the time it is posted. All None when no candidate is being verified."""
+    current, known = open_candidates(d)
+    if named is not None and named not in known:  # a mistyped id, never a verdict on none
+        sys.exit("no candidate %s is open to a verdict: %s. Nothing was posted" % (named, (
+            "give the id `prepare` printed (%s), or leave candidate out" % ", ".join(sorted(known))) if known
+            else "none is, so leave candidate out"))
+    tested = members.get(sender, {}).get("tested")
     for answer, why, sure in ((named, "which it names", True),
-                              (reader.get("tested") if reader.get("tested") in known else None, "the one you tested last", True),
-                              (asked, "the one the latest request you read names", False), (current, "", True)):
+                              (tested if tested in known else None, "the one you tested last", True),
+                              (requested(sender, members, posts, current, known), "the one the latest request you read names", False),
+                              (current, "", True)):
         if answer:
             held = known[answer]
             return answer, held if isinstance(held, dict) else None, why, current, sure
@@ -1435,6 +1445,73 @@ def finding_id(value, what):
     return value.upper()
 
 
+def verdict_rejects(given, outcome):
+    """The workers a verdict GIVEN with OUTCOME rejects, as names: a fail names some, and only a fail does."""
+    rejects = given.get("rejects", [])
+    if not isinstance(rejects, list) or not all(isinstance(name, str) and name.strip() for name in rejects):
+        raise ValueError("rejects is a list of worker names")
+    rejects = list(dict.fromkeys(name.strip().lstrip("@").lower() for name in rejects))
+    if outcome == "fail" and not rejects:
+        raise ValueError("a fail names the workers it rejects, and only a fail does")
+    if rejects and outcome != "fail":
+        raise ValueError("only a fail rejects workers")
+    return rejects
+
+
+def finding_record(entry, what):
+    """One entry of a verdict's findings, WHAT by its place, checked for shape: (its status, {"evidence", "id" when
+    given, "revision" when given}). A resolved one names the id it closes."""
+    extra = set(entry) - {"id", "revision", "status", "evidence"}
+    if extra:
+        raise ValueError("%s takes id, revision, status and evidence, not %s" % (what, ", ".join(sorted(extra))))
+    status = one_of(entry.get("status", "open"), RULINGS, what + "'s status")
+    record = {"evidence": evidence(entry.get("evidence"), what)}
+    if entry.get("id") is not None:
+        record["id"] = finding_id(entry["id"], what + "'s id")
+    revision = entry.get("revision")
+    if revision is not None:
+        if not isinstance(revision, str) or not COMMIT.fullmatch(revision.lower()):
+            raise ValueError("%s's revision is the full commit id it was judged on" % what)
+        record["revision"] = revision.lower()
+    if status == "resolved" and "id" not in record:
+        raise ValueError("%s is resolved, so it names the id it closes" % what)
+    return status, record
+
+
+def verdict_findings(given, outcome):
+    """A verdict GIVEN's defects and rulings, checked for shape and against OUTCOME: (the findings it raises,
+    {id: (ruling, why)}). Only a fail raises one, and a pass keeps none open."""
+    findings, rulings = given.get("findings", []), given.get("rulings", {})
+    if not isinstance(findings, list) or not all(isinstance(entry, dict) for entry in findings):
+        raise ValueError("findings is a list of objects: id (none for a new one), revision, status, evidence")
+    if len(findings) > FINDINGS_MAX:
+        raise ValueError("a verdict holds at most %d findings: name the rest in one that points to a file" % FINDINGS_MAX)
+    if not isinstance(rulings, dict):
+        raise ValueError('rulings is an object such as {"F1": "resolved"}')
+    ruled = {finding_id(name, "a ruling's key"): (one_of(ruling, RULINGS, "a ruling"), "") for name, ruling in rulings.items()}
+    raised = []
+    for index, entry in enumerate(findings, 1):
+        status, record = finding_record(entry, "finding %d" % index)
+        if status != "resolved":
+            raised.append(record)
+        elif ruled.get(record["id"], ("resolved",))[0] != "resolved":
+            raise ValueError("%s is both resolved and open" % record["id"])
+        else:
+            ruled[record["id"]] = ("resolved", record["evidence"])
+    if outcome != "fail" and raised:
+        raise ValueError("only a fail raises findings; rule on an id with rulings")
+    # A pass closes every finding it covers, whatever its rulings say: one it keeps open would read as a contradiction.
+    kept = sorted(name for name, (ruling, _) in ruled.items() if ruling == "open")
+    if outcome == "pass" and kept:
+        raise ValueError("a pass closes the findings it covers, so it keeps none open (%s): give a fail to keep one" % kept[0])
+    again = [entry["id"] for entry in raised if "id" in entry]
+    clash = sorted(set(again) & {name for name, (ruling, _) in ruled.items() if ruling == "resolved"}) or sorted(
+        {name for name in again if again.count(name) > 1})
+    if clash:
+        raise ValueError("%s is raised twice, or raised and resolved at once" % clash[0])
+    return raised, ruled
+
+
 def verdict_fields(raw):
     """The verdict action's input, a JSON object, checked for shape: {"outcome", "candidate", "rejects", "findings",
     "rulings", "note"}. Raises ValueError with what is wrong. Whether the ids, workers and candidate are this run's is
@@ -1452,61 +1529,13 @@ def verdict_fields(raw):
     candidate = given.get("candidate")
     if candidate is not None and (not isinstance(candidate, str) or not re.fullmatch(r"[\w.-]{1,100}", candidate)):
         raise ValueError("candidate is the id `prepare` printed")
-    rejects = given.get("rejects", [])
-    if not isinstance(rejects, list) or not all(isinstance(name, str) and name.strip() for name in rejects):
-        raise ValueError("rejects is a list of worker names")
-    rejects = list(dict.fromkeys(name.strip().lstrip("@").lower() for name in rejects))
-    if (outcome == "fail") != bool(rejects):
-        raise ValueError("a fail names the workers it rejects, and only a fail does" if outcome == "fail" or not rejects
-                         else "only a fail rejects workers")
-    findings, rulings = given.get("findings", []), given.get("rulings", {})
-    if not isinstance(findings, list) or not all(isinstance(entry, dict) for entry in findings):
-        raise ValueError("findings is a list of objects: id (none for a new one), revision, status, evidence")
-    if len(findings) > FINDINGS_MAX:
-        raise ValueError("a verdict holds at most %d findings: name the rest in one that points to a file" % FINDINGS_MAX)
-    if not isinstance(rulings, dict):
-        raise ValueError('rulings is an object such as {"F1": "resolved"}')
-    raised, ruled = [], {}
-    for name, ruling in rulings.items():
-        ruled[finding_id(name, "a ruling's key")] = (one_of(ruling, RULINGS, "a ruling"), "")
-    for index, entry in enumerate(findings, 1):
-        what = "finding %d" % index
-        extra = set(entry) - {"id", "revision", "status", "evidence"}
-        if extra:
-            raise ValueError("%s takes id, revision, status and evidence, not %s" % (what, ", ".join(sorted(extra))))
-        status = one_of(entry.get("status", "open"), RULINGS, what + "'s status")
-        record = {"evidence": evidence(entry.get("evidence"), what)}
-        if entry.get("id") is not None:
-            record["id"] = finding_id(entry["id"], what + "'s id")
-        if entry.get("revision") is not None:
-            if not isinstance(entry["revision"], str) or not COMMIT.fullmatch(entry["revision"].lower()):
-                raise ValueError("%s's revision is the full commit id it was judged on" % what)
-            record["revision"] = entry["revision"].lower()
-        if status == "resolved":
-            if "id" not in record:
-                raise ValueError("%s is resolved, so it names the id it closes" % what)
-            if ruled.get(record["id"], ("resolved",))[0] != "resolved":
-                raise ValueError("%s is both resolved and open" % record["id"])
-            ruled[record["id"]] = ("resolved", record["evidence"])
-        else:
-            raised.append(record)
-    if outcome != "fail" and raised:
-        raise ValueError("only a fail raises findings; rule on an id with rulings")
-    # A pass closes every finding it covers, whatever its rulings say: one it keeps open would read as a contradiction.
-    kept = sorted(name for name, (ruling, _) in ruled.items() if ruling == "open")
-    if outcome == "pass" and kept:
-        raise ValueError("a pass closes the findings it covers, so it keeps none open (%s): give a fail to keep one" % kept[0])
-    again = [entry["id"] for entry in raised if "id" in entry]
-    clash = sorted(set(again) & {name for name, (ruling, _) in ruled.items() if ruling == "resolved"}) or sorted(
-        {name for name in again if again.count(name) > 1})
-    if clash:
-        raise ValueError("%s is raised twice, or raised and resolved at once" % clash[0])
+    rejects = verdict_rejects(given, outcome)
+    raised, ruled = verdict_findings(given, outcome)
     note = given.get("note", "")
     if not isinstance(note, str):
         raise ValueError("note is text")
-    note = plain(note.strip(), "note", NOTE_MAX)
     return {"outcome": outcome, "candidate": candidate, "rejects": rejects, "raised": raised, "ruled": ruled,
-            "note": note}
+            "note": plain(note.strip(), "note", NOTE_MAX)}
 
 
 def verdict_text(given, candidate, line=""):
@@ -3434,8 +3463,11 @@ def main(argv):
                     print("posted #%d -> %s" % (at, " ".join("@" + t for t in posts[at - 1]["to"]) or "nobody"))
                     return
             # A report typed as a post records no readiness: verification would wait for it forever.
-            protocol = None if given else REPORT_WORD.match(text)
-            word = OUTCOMES[given["outcome"]] if given else protocol[1] if protocol else ""
+            if given:
+                word = OUTCOMES[given["outcome"]]
+            else:
+                protocol = REPORT_WORD.match(text)
+                word = protocol[1] if protocol else ""
             if not given and members[sender].get("role") == "verifier" and word in OUTCOMES.values():
                 sys.exit("%s is a verdict, and a verdict is the verdict action: outcome pass, fail or blocked, with its "
                          "candidate, the workers it rejects, its findings and its rulings. Nothing was posted" % word)
@@ -4262,8 +4294,9 @@ def main(argv):
                 # confirmation or an answer, or already owed a wake needs no turn.
                 ready, reports = readiness(members, posts), latest_reports(posts)
                 asking = {asker for _, asker, _ in unanswered(members, posts)}
-                verified_seq = max((p["seq"] for p in posts if (w := verdict_word(p, members))
-                                    and not (w == "VERIFIED" and p.get("partial"))), default=0)  # a partial pass is not the run's
+                words = ((p, verdict_word(p, members)) for p in posts)
+                verified_seq = max((p["seq"] for p, w in words if w and not (w == "VERIFIED" and p.get("partial"))),
+                                   default=0)  # a partial pass is not the run's
                 # A verifier is told of the work once every worker is ready (see `ready`): before that it was not
                 # reviewing anything a pause could have stopped.
                 unverified = any(p["seq"] > verified_seq for n, p in ready.items() if members.get(n, {}).get("consult") != "1") and all(

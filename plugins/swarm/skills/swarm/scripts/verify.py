@@ -494,29 +494,33 @@ TS_EXPORT = re.compile(r"\s*export\s+(?:(?:default|declare|async|abstract)\s+)*(
 NAME = r"[A-Za-z_$][\w$]*"
 
 
-def declared(*sources):
-    """{REWRITE, REFORMAT, REMOVED, NEWLINE: what SOURCES declare}. A READY posted with the ready action's fields declares
-    its `declares` alone, each `KIND: target` as `allowances` writes them. A text, an older READY's or the coordinator's
-    allowances, declares by its lines: the symbol for REMOVED; for the others the rest of the line, which may go on to
-    say why, a leading ./ and the punctuation around it dropped. Each text is read by itself, so a code fence one report
-    leaves open hides nothing in the next."""
-    found = {"REWRITE": set(), "REFORMAT": set(), "REMOVED": set(), "NEWLINE": set()}
-    texts = []
-    for source in sources:
-        if isinstance(source, dict) and "answers" in source:
-            for line in source.get("declares", []):
-                kind, _, value = line.partition(": ")
-                found[kind].add(value[2:] if value.startswith("./") else value)
-        else:
-            texts.append(source["text"] if isinstance(source, dict) else source)
+def _bare(value):
+    """A declared target as written in a text: its quotes, a leading ./ and the punctuation around it dropped."""
+    value = value.strip("`'\"")
+    return (value[2:] if value.startswith("./") else value).rstrip(",;.:)`'\"")
 
-    def bare(value):
-        value = value.strip("`'\"")
-        return (value[2:] if value.startswith("./") else value).rstrip(",;.:)`'\"")
-    for text in texts:
-        # A declaration stands at the start of a line of the report itself: one inside a pasted log declares nothing.
-        for kind, value in DECLARED.findall(unfenced(text)):
-            found[kind].add(bare(value.split()[0] if kind == "REMOVED" else value))
+
+def _declarations(source):
+    """(KIND, target) for each declaration SOURCE makes: a READY posted with the ready action's fields by its
+    `declares` alone, each `KIND: target` as `allowances` writes them; a text, an older READY's or the coordinator's
+    allowances, by its lines: the symbol for REMOVED, for the others the rest of the line, which may go on to say why."""
+    if isinstance(source, dict) and "answers" in source:
+        for line in source.get("declares", []):
+            kind, _, value = line.partition(": ")
+            yield kind, value[2:] if value.startswith("./") else value
+        return
+    # A declaration stands at the start of a line of the report itself: one inside a pasted log declares nothing.
+    for kind, value in DECLARED.findall(unfenced(source["text"] if isinstance(source, dict) else source)):
+        yield kind, _bare(value.split()[0] if kind == "REMOVED" else value)
+
+
+def declared(*sources):
+    """{REWRITE, REFORMAT, REMOVED, NEWLINE: what SOURCES declare}, each read by `_declarations`. Each text is read by
+    itself, so a code fence one report leaves open hides nothing in the next."""
+    found = {"REWRITE": set(), "REFORMAT": set(), "REMOVED": set(), "NEWLINE": set()}
+    for source in sources:
+        for kind, target in _declarations(source):
+            found[kind].add(target)
     return found
 
 

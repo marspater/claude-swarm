@@ -1258,7 +1258,8 @@ class VerifyRegressions(unittest.TestCase):
             # Rejected on review, before any test: no `attempt` and no `verified_by` is on the candidate yet.
             said = run(*post, "verdict", "v", text=verdict("fail", first, ["b"], "b.txt: wrong", note="@a: reviewed, your fix passes."))
             given = last_post()
-            assert given["rejects"] == ["b"] and given["to"] == ["b"], given
+            assert given["rejects"] == ["b"], given
+            assert given["to"] == ["b"], given
             assert "@a is not woken" in said, said
             # The verdict killed the candidate, and its author knows: the REVISE that answers it wakes nobody.
             assert run(*post, "revise", "b", "fixing F1").startswith("posted #%d -> nobody" % (given["seq"] + 1))
@@ -2761,7 +2762,8 @@ class DiffHygiene(unittest.TestCase):
         # A READY's words declare nothing, in a pasted log or not: only its declares field does.
         for report in ("the log:\n```\nNEWLINE: a.txt\n```", "NEWLINE: a.txt"):
             said = self._prepare({"a.txt": "one\n"}, {"a.txt": "one\ntwo"}, report)
-            assert said.returncode and "a.txt lost the newline" in said.stderr, said.stderr
+            assert said.returncode, said.stderr
+            assert "a.txt lost the newline" in said.stderr, said.stderr
         kept = self._prepare({"a.txt": "one\ntwo"}, {"a.txt": "one\ntwo\nthree"})  # it never had one
         assert kept.returncode == 0, kept.stderr
         # A new file, a deleted one and a binary one have no newline to lose.

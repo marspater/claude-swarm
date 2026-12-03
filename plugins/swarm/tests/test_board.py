@@ -200,7 +200,8 @@ def scenario():
                 f.write(junk)
             refused = subprocess.run([sys.executable, BOARD, d, "verdict", "judge"], input=json.dumps({"outcome": "blocked", "candidate": "abc"}),
                                      capture_output=True, text=True)
-            assert refused.returncode and "no candidate abc is open to a verdict: none is" in refused.stderr, refused.stderr
+            assert refused.returncode, refused.stderr
+            assert "no candidate abc is open to a verdict: none is" in refused.stderr, refused.stderr
         os.unlink(os.path.join(d, "verification.json"))
         run(d, "member", "judge", "killed=1")
         run(d, "member", "art", "killed=1")
@@ -3876,13 +3877,17 @@ class FindingLedger(unittest.TestCase):
         out = fail(d, "v", ["w"], "the retry sends two fetches", "the key is not normalised")
         assert "recorded: F1, F2" in out, out
         post = self._post(d, 2)
-        assert post["findings"] == ["F1", "F2"] and post["outcome"] == "fail" and post["rejects"] == ["w"], post
+        assert post["findings"] == ["F1", "F2"], post
+        assert post["outcome"] == "fail", post
+        assert post["rejects"] == ["w"], post
         assert [entry["id"] for entry in post["raised"]] == ["F1", "F2"], post
         assert post["text"].split("\n") == ["@w NOT PASSED", "- F1: the retry sends two fetches", "- F2: the key is not normalised"], post
         # A READY that passes over an open id is refused, and so is one whose words alone answer it.
         assert "unanswered: F1 (the retry sends two fetches); F2" in self._refused(d, "ready", "w")
         said = self._refused(d, "ready", "w", stdin="F1: fixed — src/retry.py:4\nF2: fixed — api.py:42")
-        assert "unanswered: F1" in said and "answers" in said and "Nothing was posted" in said, said
+        assert "unanswered: F1" in said, said
+        assert "answers" in said, said
+        assert "Nothing was posted" in said, said
         assert "F2 (the key" in self._refused(d, "ready", "w", answers(F1=("fixed", "src/retry.py:4")))
         assert "needs evidence" in self._refused(d, "ready", "w", answers(F1=("fixed", "a.py:1"), F2=("disputed", "")))
         assert "is one of fixed, disputed" in self._refused(d, "ready", "w", answers(F1=("done", "a.py:1"), F2=("fixed", "b")))
@@ -3902,7 +3907,8 @@ class FindingLedger(unittest.TestCase):
     def test_a_ruling_closes_a_note_raises_nothing_and_a_pass_closes_all(self):
         d = self._run()
         out = verdict(d, "v", "fail", rejects=["w"], findings=[{"evidence": "src/jobs.py:67 passes a raw key", "revision": "a" * 40}])
-        assert "recorded: F1" in out and self._post(d, 2)["raised"][0]["revision"] == "a" * 40, out
+        assert "recorded: F1" in out, out
+        assert self._post(d, 2)["raised"][0]["revision"] == "a" * 40, out
         run(d, "ready", "w", answers(F1=("fixed", "src/jobs.py:67 now calls canonical()")), stdin="fixed")
         # A fail that only keeps an id open raises nothing new, however long its note.
         out = fail(d, "v", ["w"], rulings={"F1": "open"}, note="F1: resolved, or so the worker says. The retry test still sees two fetches.")
@@ -4113,9 +4119,12 @@ class FindingLedger(unittest.TestCase):
         out = fail(d, "v", ["w"], "a defect of the old work", candidate=old, rulings={"F1": "resolved"})
         post = self._post(d, 4)
         assert "recorded:" not in out and "paused" not in out and post["rejects"] == [] and "findings" not in post, (out, post)
-        assert "- a defect of the old work" in post["text"] and post["text"].startswith("@w NOT PASSED " + old) and not self._items(d)
+        assert "- a defect of the old work" in post["text"], post["text"]
+        assert post["text"].startswith("@w NOT PASSED " + old), post["text"]
+        assert not self._items(d)
         said = self._refused(d, "ready", "w", stdin="more")
-        assert "unanswered: F1 (" in said and "F2" not in said, said
+        assert "unanswered: F1 (" in said, said
+        assert "F2" not in said, said
         # A candidate nobody prepared is refused outright.
         assert "no candidate" in self._refused(d, "verdict", "v", stdin=json.dumps({"outcome": "blocked", "candidate": "nope"}))
 
@@ -4425,7 +4434,8 @@ class EngineRegressions(unittest.TestCase):
         run(d, "ready", "adv", stdin="advice")
         # A verdict names the workers it rejects: a consultant and an investigator are no such worker by default.
         code, _, err = engine.board(d, "verdict", "v", stdin=json.dumps({"outcome": "fail", "rejects": ["adv"]}))
-        assert code and "@adv is no worker whose work a verdict rejects" in err, err
+        assert code, err
+        assert "@adv is no worker whose work a verdict rejects" in err, err
         out = fail(d, "v", ["w"], "broken", note="@all")
         assert "recorded: F1" in out, out
         post = json.loads(run(d, "show", "--post=3", "--json"))
@@ -4715,7 +4725,8 @@ class EngineRegressions(unittest.TestCase):
         assert "paused:" in out, out
         dispute = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
         assert len(dispute) == 1 and dispute[0]["member"] == "w2", dispute
-        assert 'have @v2 rule {"F1": "resolved"} in a verdict' in dispute[0]["text"] and "@v1" not in dispute[0]["text"], dispute[0]["text"]
+        assert 'have @v2 rule {"F1": "resolved"} in a verdict' in dispute[0]["text"], dispute[0]["text"]
+        assert "@v1" not in dispute[0]["text"], dispute[0]["text"]
         # Also verify an earlier READY from w1 clears latest[w2] and records answers under w2.
         d2, _ = self._fresh("d2")
         run(d2, "member", "w1")
