@@ -1,5 +1,7 @@
 /** A verdict action's outcome: pass (VERIFIED), fail (NOT PASSED) or blocked (NOT VERIFIED). */
 export type VerdictOutcome = 'pass' | 'fail' | 'blocked'
+/** The board action that wrote a report post: a READY, a REVISE or an investigator's FINDING. */
+export type PostKind = 'ready' | 'revise' | 'finding'
 /** A verifier's ruling on a finding: closed, or kept open. */
 export type Ruling = 'resolved' | 'open'
 /** A worker's answer, in its READY, to one open finding of its own. */
@@ -16,7 +18,7 @@ export type Post = {
   to: string[]
   /** The full commit id a READY reported, when it reported one. */
   revision?: string
-  /** A READY's base: the project's HEAD when it was posted, a full commit id. Its diff is the first-parent commits since. */
+  /** A READY's base: the project's HEAD when it was posted, a full commit id. Its diff is the net diff since, of its files. */
   base?: string
   /** Full commit ids a READY with a base also leaves out of its diff; never empty. */
   except?: string[]
@@ -28,12 +30,21 @@ export type Post = {
   candidate?: string
   /** A verdict action's post: pass (VERIFIED), fail (NOT PASSED) or blocked (NOT VERIFIED). Older verdicts have none. */
   outcome?: VerdictOutcome
+  /** The action a report post came from, and the member one the coordinator wrote is about. Plain and older posts have none. */
+  kind?: PostKind
+  subject?: string
   /** A verdict's defects, each with the id the board gave it, and its rulings on earlier ids. */
   raised?: (Pick<VerdictFinding, 'evidence' | 'revision'> & { id: string })[]
   rulings?: Record<string, Ruling>
   /** A READY's answers to the open findings of its worker, and the hygiene cases it declares (`KIND: target`). */
   answers?: Record<string, FindingAnswer>
   declares?: string[]
+  /** Whether the post asks its recipients something (`--ask`), the posts it answers (`--re`), and what a READY left out (`--uncovered`). Older posts have none. */
+  ask?: boolean
+  re?: number[]
+  uncovered?: string[]
+  /** A member's closing report, posted by the member or by the hooks for it (`post --handback`). Older and other posts have none. */
+  handback?: true
 }
 
 export type MemberStatus =
@@ -71,6 +82,8 @@ export type Member = {
   isHeavy?: boolean
   /** Retired on the roster, but its underlying agent is still running. */
   isZombie?: boolean
+  /** The usage keys of the addresses it ran under before its current one: its spend is theirs and its current key's. */
+  spentAs?: string[]
   unread: number
   posts: number
 }
@@ -121,6 +134,11 @@ declare module 'claude-code' {
       /** ready: an answer to each open finding, and the hygiene cases the report declares (as prepare's --allow). */
       answers?: Record<string, FindingAnswer>
       declares?: string[]
+      /** post, ready, revise: whether it needs an answer from its addressee (required); post, ready, revise, verdict: the posts it answers. */
+      ask?: boolean
+      re?: number[]
+      /** ready: what the report left out, [] when it covered everything. */
+      uncovered?: string[]
       title?: string
       name?: string
       newName?: string

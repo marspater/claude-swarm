@@ -9,7 +9,8 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
 ## Repository Map
 
 - **Python engine (`plugins/swarm/skills/swarm/scripts/`)**
-  - `board.py`: CLI and state machine for `.swarm/<run>/` (`board.jsonl`, `members.json`, `events.jsonl`) — posts, `@mentions`, unread cursors, budgets, wakes, verdicts, attention, export, and pruning.
+  - `board.py`: CLI and state machine for `.swarm/<run>/` (`board.jsonl`, `members.json`, `events.jsonl`) — posts, `@mentions`, unread cursors, budgets, wakes, verdicts, attention, export, pruning, and `stats` (`board.py <project>/.swarm stats [--runs=N] [--json]`: tokens by role and wake cause per run, archived runs included).
+  - `common.py`: what both engine modules use and neither owns (`git`, `clean_env`, `atomic_write`); it imports neither.
   - `verify.py`: integrated candidate preparation, start checks (`start-checks.json`), per-checkout verification lock (`<git dir>/.verification.lock`), tests, acceptance, and integration checkout cleanup.
 - **TypeScript hooks & live pane (`plugins/swarm/hooks/`, `plugins/swarm/types/`)**
   - `hooks/hooks.json` → `hooks/register.tsx`: Claude Code hooks, `mcp__swarm__board` tool, Swarm Board pane, `/swarm-board`, and `/swarm-kill`.
@@ -18,6 +19,10 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
     - `guard.ts`: fail-closed tool guards (shared-checkout commit guard, member identity, hidden `limit` checks).
     - `roster.ts`: board, member, budget, attention, and token-ledger state derivation.
     - `text.ts`: fencing/quoting, `@mentions`, post kinds, verdicts, and clipping.
+    - `board-tool.ts`: the board tool's field tables (which action takes which field) and its argument builders.
+    - `runs.ts`: board commands, git and run-folder reads through `$`; the event log writer.
+    - `handback.ts`: hand-back types, framing, and the closing-words file writer.
+    - `view.tsx`: pane pieces drawn from props and the band shortcut; holds no atom.
     - `models.ts`: agent types, `LATEST` model table, effort sizing, and advisor restrictions.
     - `advisor.ts`: outgoing Messages advisor filtering.
     - `graph.ts`, `hive.ts`, `palette.ts`, `motion.ts`: `@mention` graph SVG, member bee sprites, theme palette, and animation timing.
@@ -29,7 +34,7 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
   - Role skills (`implementing`, `verifying`, `design-craft`, `exploring`, `investigating`, `architecting`): preloaded (`user-invocable: false`).
 - **Tests, contracts & manifests**
   - `tests/check.py`: change-aware check selector and runner (`RULES` maps paths to checks).
-  - `tests/parity.json`: cross-language contract vectors checked by both Python and TypeScript (`targets`, `quoted`, `question`, `kind`, `actions`, `effort`, `defaults`, `edges`, `outcomes`, `rulings`, `answers`).
+  - `tests/parity.json`: cross-language contract vectors checked by both Python and TypeScript (`targets`, `quoted`, `question`, `kind`, `actions`, `effort`, `defaults`, `edges`, `outcomes`, `rulings`, `answers`, `covers`, `context`, `latest`, `kinds`, `report`); both sides assert the exact key set and that no block is empty.
   - `tests/engine.py`: in-process `board.py` harness for fast local tests (`SWARM_TEST_PROCESSES=1` runs real subprocesses like CI).
   - `tests/test_board.py`, `tests/test_verify.py`: Python engine suites.
   - `hooks/units.test.ts`, `hooks/graph.test.tsx`: pure TS/TSX tests run via Bun (`bunfig.toml` + `hooks/testing-shim.ts`).
@@ -74,19 +79,20 @@ SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --only py
 ## Engineering Invariants
 
 ### Cross-Language & Policy Rules
-- **Decide on structured fields, never prose**: Engine and hook logic must read roster fields, post numbers, IDs, digests, and exit codes — never infer state from freeform post wording.
+- **Decide on structured fields, never prose**: Engine and hook logic must read roster fields, post numbers, IDs, digests, and exit codes — never infer state from freeform post wording. A post says whether it asks (`ask`), what it answers (`re`) and what it left out (`uncovered`) in fields; a post without the `ask` key is a pre-0.4.12 post and the only thing still read by wording.
 - **Keep `tests/parity.json` in sync**: For any shared regex, parser rule, board action list, model default, effort mapping, or verdict/ruling/answer taxonomy, update both Python and TypeScript and append vectors to `tests/parity.json` as text (never rewrite with `json.dump`). Validate JSON before running checks.
 - **Model updates touch multiple places**: When changing model versions or defaults, keep `hooks/models.ts` (`LATEST`), `skills/swarm/scripts/board.py`, `agents/*.md` (`model:`), and `tests/parity.json` aligned.
 
 ### Python Engine (`board.py`, `verify.py`)
 - **Python 3.8–3.15 compatibility**: CI runs Linux tests on Python 3.8 and 3.15 and macOS on 3.13. Avoid 3.9+ stdlib methods (`str.removeprefix`/`removesuffix`) and 3.10+ syntax (`X | Y` unions, `match`).
-- **Import direction**: `verify.py` imports `board.py` at top level; `board.py` imports `verify` only inside functions (`import verify  # late`). Keep `sys.dont_write_bytecode = True`.
+- **Import direction**: `verify.py` imports `board.py` at top level; `board.py` imports `verify` only inside functions (`import verify  # late`); `common.py` imports neither. `git` is bound in each module's own globals, so a test patches `board.git` or `verify.git` for the module whose call it intercepts. Keep `sys.dont_write_bytecode = True`.
 - **Concurrency & persistence**: Trace every state write under its lock, what a concurrent second process sees, idempotency on retry, partial-failure paths, and backward compatibility with older persisted records missing newer fields.
 - **Subprocess testing**: Use `tests/engine.py` for ordinary commands; use `subprocess` directly when testing concurrent commands, locks, or process lifecycle.
 
 ### TypeScript Hooks & Pane (`hooks/`)
 - **Fail-closed guards**: A `tool.before` handler that throws lets the tool call through. Catch errors inside guards and deny (or return the denying value). Prefer over-refusing to misparsing shell syntax or letting disguised commands pass.
 - **Host atom calls**: Pass `claude-code` atoms directly at `read`/`update` call sites (module-level `const`s); wrapping an atom in a helper parameter breaks hook loading across all host tests and live sessions.
+- **Moving code out of `register.tsx`**: an atom is `read`/`update`d only in the file that declares it (an imported atom fails `validate`, even read-only); past an import, `$` is followed only into a `function` declaration, never an arrow `const`; a pane id or hook matcher is read only as a literal of the same file. So atoms and everything touching them stay in `register.tsx`.
 - **Async pane state**: Guard any pane state that survives an `await` (diffs, pagination, exports, retries) with its request-generation counter (`diffAsked`, `boardNavigation`, `exportAsked`, `browseGen`) after every `await` and inside the `update` callback.
 - **Host test patterns (`hooks/register.test.tsx`)**:
   - Always invoke tools via `toolCall`, never `$.tool.call(` directly (direct calls blow past the validator's 2 GB type-check limit).

@@ -1,0 +1,254 @@
+// What the hooks ask board.py, git and a run's folder, through the engine: nothing here keeps state of its own.
+import type { EngineInterface } from 'claude-code'
+
+import { RUN, TRAILING_SLASHES, runsNamed } from './command'
+import { normalizePath } from './guard'
+import { budgetOf, tokensUsed, type Report } from './roster'
+import { clean, clipPlain, compact, head } from './text'
+import { BOARD_READS, COMMIT_ID, PAGE, type BoardInput } from './board-tool'
+
+export function boardCommand($: EngineInterface, directory: string, args: string[], stdin?: string) {
+  return $.process.run(
+    ['python3', `${$.plugin.root}/skills/swarm/scripts/board.py`, directory, ...args],
+    stdin === undefined ? undefined : { stdin },
+  )
+}
+
+/** The newest mention the board still owes each member a wake for: read off `wake` when only the board's tail was read. */
+export async function owedBeforeTail($: EngineInterface, dir: string): Promise<Map<string, number>> {
+  const listed = await boardCommand($, dir, ['wake']).catch(() => undefined)
+  const owedTo = new Map<string, number>()
+  if (listed?.exitCode !== 0) return owedTo
+  for (const [, name, seq] of listed.stdout.matchAll(/^@(\S+) \S+ through #(\d+)/gm)) owedTo.set(name!, Number(seq))
+  return owedTo
+}
+
+export async function reportOf($: EngineInterface, dir: string): Promise<Report | undefined> {
+  try {
+    const answer = await boardCommand($, dir, ['attention', '--json'])
+    const report = JSON.parse(answer.stdout) as Report
+    if (answer.exitCode !== 0 || !Array.isArray(report.items) || !report.members) return undefined
+
+    return { ...report, items: report.items.map(item => ({ ...item, kind: clean(String(item.kind ?? '')), member: clean(String(item.member ?? '')), text: clean(String(item.text ?? '')) })) }
+  } catch {
+    return undefined // no python, or an older board: the pane still draws what it can
+  }
+}
+
+export async function digest(value: string): Promise<string> {
+  const key = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
+  return [...new Uint8Array(key)].map(byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+export async function lookupKey($: EngineInterface): Promise<string> {
+  return digest(await $.session.id())
+}
+
+export async function resolveRunDir($: EngineInterface, dir: string): Promise<string> {
+  const cleanDir = dir.replace(TRAILING_SLASHES, '')
+  if (cleanDir.startsWith('/')) return normalizePath(cleanDir)
+  const cwd = await $.session.cwd()
+  return normalizePath(`${cwd}/${cleanDir}`)
+}
+
+// True when the project's newest run exists and is not closed.
+export async function openRunHere($: EngineInterface): Promise<boolean> {
+  try {
+    const root = `${await $.session.cwd()}/.swarm`
+    const name = (await $.fs.read(`${root}/current`)).trim()
+    if (!/^[\w.-]+$/.test(name) || name === '.' || name === '..') return false
+    return (JSON.parse(await $.fs.read(`${root}/${name}/members.json`)) as { closed?: boolean }).closed !== true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * What still runs inside a retired member's own worktree, whose folder carries the agent's id. A process started in
+ * the shared folder is not found: nothing ties it to the member that started it.
+ */
+export async function leftRunning($: EngineInterface, id: string, listing: string): Promise<{ pid: string; command: string }[]> {
+  if (!/^[\w-]+$/.test(id)) return []
+  const pids: string[] = []
+  let pid = ''
+  for (const line of listing.split('\n')) {
+    if (line.startsWith('p')) pid = line.slice(1)
+    // The folder itself or anything under it, and not another agent's whose id only starts alike.
+    else if (line.startsWith('n') && /^\d+$/.test(pid) && (`${line}/`).includes(`/worktrees/agent-${id}/`)) pids.push(pid)
+  }
+  if (pids.length === 0) return []
+  const named = await $.process.run(['ps', '-o', 'pid=,comm=', '-p', [...new Set(pids)].join(',')]).catch(() => undefined)
+  return (named?.stdout ?? '').split('\n').flatMap(line => {
+    // A `ps` line's pid and command: " 4242 /usr/bin/python3" → ("4242", "/usr/bin/python3"); " 4242 " has no command.
+    // https://regex101.com/?flavor=javascript&regex=%5E%5Cs%2A%28%5Cd%2B%29%5Cs%2B%28%5CS.%2A%29%24&flags=gm&testString=%204242%20%2Fusr%2Fbin%2Fpython3%0A%204242%20
+    const match = /^\s*(\d+)\s+(\S.*)$/.exec(line)
+    return match ? [{ pid: match[1]!, command: clean(match[2]!.split('/').pop() ?? '').slice(0, 40) }] : []
+  }).slice(0, 12)
+}
+
+// A coordinator may type its board commands in any form (shell variables, a wrapper script), so
+// ownership cannot rest on reading them. Starting a registered member is the act that shows it.
+// The board never guesses between two unowned runs that both have the member: it answers AMBIGUOUS,
+// unless the member's prompt names one of their folders.
+export const AMBIGUOUS = '?'
+
+// An open run this conversation could drive exists, and the name is not on its roster.
+export const UNREGISTERED = '!'
+
+export const WRONG_RUN = '-'
+
+export async function adopt($: EngineInterface, name: string | undefined, prompt = ''): Promise<string> {
+  if (!name) return ''
+  try {
+    const result = await boardCommand($, `${await $.session.cwd()}/.swarm`, ['locate', await lookupKey($), name, ...runsNamed(prompt)])
+    if (result.exitCode === 3) return AMBIGUOUS
+    if (result.exitCode === 4) return UNREGISTERED
+    if (result.exitCode !== 0) return WRONG_RUN
+    const dir = result.stdout.trim()
+    if (!RUN.test(dir)) return ''
+    return dir
+  } catch {
+    return WRONG_RUN
+  }
+}
+
+/** One line of the run's debug log (`events.jsonl`), which `export` prints as the summary's timeline. Never awaited. */
+export function logEvent($: EngineInterface, dir: string | undefined, kind: string, fields: Readonly<Record<string, unknown>>): void {
+  if (dir) void boardCommand($, dir, ['event', kind, eventDetail(fields)]).catch(() => undefined)
+}
+
+// The board takes an event's detail as one JSON object of at most 4,000 characters and refuses a longer one whole.
+// Cutting the JSON text made it no JSON, and the line was lost: each field is cut instead, to the first length here
+// at which the whole fits.
+const EVENT_CHARS = 3900
+
+const EVENT_FIELD_CHARS = [Number.POSITIVE_INFINITY, 1000, 300, 80] as const
+
+function eventDetail(fields: Readonly<Record<string, unknown>>): string {
+  const within = (limit: number): string => JSON.stringify(Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, fieldWithin(value, limit)])))
+  return EVENT_FIELD_CHARS.map(within).find(text => text.length <= EVENT_CHARS) ??
+    JSON.stringify({ clipped: clipPlain(Object.keys(fields).join(', '), EVENT_FIELD_CHARS.at(-1)) })
+}
+
+/** VALUE as logged with no more than LIMIT characters: a string cut at a word, anything longer as its cut JSON. */
+function fieldWithin(value: unknown, limit: number): unknown {
+  if (typeof value === 'string') return clipPlain(value, limit)
+  const text = JSON.stringify(value) ?? ''
+  return text.length <= limit ? value : clipPlain(text, limit)
+}
+
+/** A JSON object, none of its values checked: budgetOf and tokensUsed take no value of the roster on trust. */
+const isObject = (value: unknown): value is Readonly<Record<string, unknown>> => typeof value === 'object' && value !== null && !Array.isArray(value)
+
+/** Why a raise that went through resumed nothing, from the roster as it is now: the run still over its budget, by how much, or the board's own reason. */
+export async function stillPaused($: EngineInterface, dir: string, raise: readonly string[], said: string): Promise<string> {
+  let state: Readonly<Record<string, unknown>> | undefined
+  try {
+    const parsed: unknown = JSON.parse(await $.fs.read(`${dir}/members.json`))
+    state = isObject(parsed) ? parsed : undefined
+  } catch {
+    state = undefined  // unreadable now: the board's own words are told instead
+  }
+  const limits = isObject(state?.limits) ? state.limits : undefined
+  const usage = isObject(state?.usage) ? state.usage : undefined
+  const budget = limits ? budgetOf({ limits }) : 0
+  const used = tokensUsed(isObject(usage?.tokens) ? usage.tokens : undefined)
+  if (raise[0] === 'limit' && budget && used >= budget) {
+    return `Swarm: the budget is now ${compact(budget)}, but the run has used ${compact(used)}: still over by ${compact(used - budget)}, so it stays paused.`
+  }
+  const who = raise[0] === 'member' ? `@${raise[1]}'s budget` : 'The budget'
+  return `Swarm: ${who} was raised, but nothing resumed: ${said}`
+}
+
+/**
+ * A run's folder name, by which it is found among the project's runs: the board names a run by its real path, which a
+ * symlinked project folder (macOS's /tmp, say) spells otherwise than the session's folder.
+ */
+export const runName = (dir: string) => dir.slice(dir.lastIndexOf('/') + 1)
+
+/** The project's run folders, newest first as the board orders them: `archive` and stray folders carry no run's name. */
+export async function runNames($: EngineInterface, root: string): Promise<string[]> {
+  // A run name's stamp without its collision suffix: "20261129-101500xx" → "20261129-101500"; a name without one is unchanged.
+  // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21x%29x%2A%24&flags=gm&testString=20261129-101500xx%0A20261129-101500
+  const stamp = (name: string) => name.replace(/(?<!x)x*$/, '').slice(-15)
+  return (await $.fs.list(root))
+    .filter(entry => entry.kind === 'dir' && RUN.test(`/.swarm/${entry.name}`)).map(entry => entry.name)
+    .sort((a, b) => stamp(b).localeCompare(stamp(a)) || b.localeCompare(a))
+}
+
+/**
+ * The first run in `names` from `index` on, stepping by `by`. The live run is one; a folder without a roster, or with
+ * one that cannot be read, is not, and is stepped over: one broken folder does not end the walk to the others.
+ */
+export async function runFromAt($: EngineInterface, root: string, names: string[], liveDir: string, index: number, by: 1 | -1) {
+  for (; index >= 0 && index < names.length; index += by) {
+    if (names[index] === runName(liveDir)) return { index, dir: liveDir }
+    const dir = `${root}/${names[index]}`
+    const roster = await $.fs.read(`${dir}/members.json`).catch(() => undefined)
+    if (roster === undefined) continue
+    try {
+      // What board.py asks of a roster before it reads one: a folder holding less is no run to show.
+      const state = JSON.parse(roster) as { closed?: boolean; title?: unknown; members?: { coordinator?: unknown } } | null
+      if (typeof state?.title !== 'string' || typeof state.members?.coordinator !== 'object' || state.members.coordinator === null) continue
+      return { index, dir, roster, isClosed: state.closed === true }
+    } catch {
+      continue
+    }
+  }
+  return undefined
+}
+
+/** Runs one board command for the tool and answers in the tool's words: a failure is a deny, a long answer is cut to a page. */
+export async function boardAnswer($: EngineInterface, dir: string, args: string[], stdin: string | undefined, e: BoardInput, onRefresh: () => void): Promise<{ deny: string } | { result: string }> {
+  const { action } = e
+  const result = await boardCommand($, dir, args, stdin)
+  if (result.exitCode !== 0) {
+    const err = result.stderr.trim()
+      .replace(/show --post=(\d+)/g, 'action "show" with seq $1')
+      .replace(/board\.py \S+ (ready|revise)\b[^\n]*/g, 'action "$1" with text')
+      // The board's own flags, as the tool's fields: `--uncovered='["x"]'` is uncovered ["x"], `--re=4,7` is re [4,7].
+      // https://regex101.com/?flavor=javascript&regex=--uncovered%3D%27%28%5B%5E%27%5Cn%5D%2A%29%27&flags=g&testString=--uncovered%3D%27%5B%22x%22%5D%27%0A--uncovered%3D%5B%5D
+      .replace(/--uncovered='([^'\n]*)'/g, 'uncovered $1')
+      // "--re=4,7" becomes "re [4,7]"; "--reset" is left alone.
+      // https://regex101.com/?flavor=javascript&regex=--re%3D%28%5B0-9%2C%5D%2B%29&flags=g&testString=--re%3D4%2C7%0A--reset
+      .replace(/--re=([0-9,]+)/g, 're [$1]')
+      .replaceAll('--re takes', 're takes')
+    return { deny: err || 'The board action failed.' }
+  }
+  if (result.isStdoutTruncated) return { deny: 'The board response exceeded the tool limit. Use show with a post number, or ask the coordinator for help if it is a single long post.' }
+  if (action === 'read' || !BOARD_READS.includes(action)) $.clock.after(0, onRefresh)
+  if (action === 'show' && result.stdout.length > PAGE) {
+    if (e.seq) return { result: `${head(result.stdout, PAGE)}\n(Cut here: the post is longer than one page.)` }
+    // `show` has no page of its own: the newest posts are kept, from the start of a line.
+    const kept = result.stdout.slice(-PAGE)
+    const nl = kept.indexOf('\n')
+    let body = nl >= 0 ? kept.slice(nl + 1) : kept
+    if (body.length > 0 && body.charCodeAt(0) >= 0xdc00 && body.charCodeAt(0) <= 0xdfff) body = body.slice(1)
+    return { result: `Earlier posts are left out: the history is longer than one page. Narrow it with a member filter, or open one post with seq.\n${body}` }
+  }
+  // The board cuts a post longer than the page and says how to see it whole, in shell words: the caller has the tool.
+  return { result: result.stdout
+    .replace(/\[cut to fit the page\. The whole post: show --post=(\d+)\]/g, '[cut to fit the page. The whole post: action "show" with seq $1]')
+    .replace(/^(UNREAD: .*) Read them now: read \S+$/gm, '$1 Read them now: action "read"') }
+}
+
+/** The checkout's HEAD commit, or '' when git cannot say: a read that fails changes nothing. */
+export function headOf($: EngineInterface, checkout: string) {
+  return $.process.run(['git', '-C', checkout, 'rev-parse', 'HEAD'], { timeoutMs: 5000 })
+    .then(answer => answer.exitCode === 0 && COMMIT_ID.test(answer.stdout.trim()) ? answer.stdout.trim() : '', () => '')
+}
+
+/** The standing budget of the run TARGET names, as its caller chose it; 0 when none is set or it cannot be read. */
+export async function standingBudget($: EngineInterface, target: Promise<string>): Promise<number> {
+  const dir = await target.catch(() => '')
+  if (!dir) return 0
+  // The board's own word, never the pane's snapshot: that is as old as the last poll, and a raise judged against it
+  // could pass a figure the saved budget does not allow. A roster this cannot read stands for no budget, so only a
+  // figure the user wrote passes. Seen in a test: a budget raised to 3M while the snapshot still held 1M refused a cut
+  // to 2M.
+  try {
+    return Number((JSON.parse(await $.fs.read(`${dir}/members.json`)) as { limits?: { budget?: string } } | null)?.limits?.budget ?? 0) || 0
+  } catch {
+    return 0
+  }
+}

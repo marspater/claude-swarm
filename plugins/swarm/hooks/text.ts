@@ -1,5 +1,5 @@
 // How board text is shown: cleaned of what a drawing refuses, labelled by its first line, cut to a size.
-import type { FindingAnswer, Post, Ruling, VerdictOutcome } from '../types'
+import type { FindingAnswer, Post, PostKind, Ruling, VerdictOutcome } from '../types'
 
 export const compact = (tokens: number) =>
   tokens >= 999_500 ? `${(tokens / 1e6).toFixed(1)}M` : tokens >= 1000 ? `${Math.round(tokens / 1000)}k` : String(tokens)
@@ -198,6 +198,8 @@ export function kindOf(text: string): { label: string; color: 'suggestion' | 'su
 // A verdict action's outcome as the word its post is labelled with, a verifier's rulings on a finding and a worker's
 // answers to one: board.py's OUTCOMES, RULINGS and ANSWERS, kept equal by tests/parity.json.
 export const OUTCOME_WORDS = Object.freeze({ pass: 'VERIFIED', fail: 'NOT PASSED', blocked: 'NOT VERIFIED' } as const satisfies Record<VerdictOutcome, string>)
+// A report post's kind as the word it is labelled with, as OUTCOME_WORDS is a verdict's.
+export const KIND_WORDS = Object.freeze({ ready: 'READY', revise: 'REVISE', finding: 'FINDING' } as const satisfies Record<PostKind, string>)
 export const RULINGS = Object.freeze(['resolved', 'open'] as const satisfies readonly Ruling[])
 export const ANSWER_STATUSES = Object.freeze(['fixed', 'disputed'] as const satisfies readonly FindingAnswer['status'][])
 
@@ -334,7 +336,10 @@ export function fenced(text: string): string {
 
 /**
  * The token figures a text names, for telling the user's budget from one the coordinator chose: "3M", "2.5 mln",
- * "500k", "3,000,000", "3 000 000". Anything under ten thousand is no budget.
+ * "500k", "3,000,000", "3 000 000". Anything under ten thousand is no budget, unless its own clause asks for one: it
+ * names a budget, cap, limit or ceiling and the figure is a token count ("5,000-token", "800 tokens") or stands right
+ * after that noun ("cap to 8,000", "limit of 2k"), and the clause does not refuse ("don't raise the cap to 8,000").
+ * A bare figure under a thousand counts only as a token count: "limit of 5 retries" names no budget.
  */
 export function figuresIn(text: string): number[] {
   // A figure and its unit: "1,200,000 tokens, 2,5 mln, 40k" → ("1,200,000"), ("2,5", "mln"), ("40", "k"); "no figures" has none.
@@ -348,8 +353,36 @@ export function figuresIn(text: string): number[] {
       : /^[1-9]\d{0,2}(?:,\d{3})+$/.test(raw)
         ? Number(raw.replace(/,/g, ''))
         : Number(raw.replace(/[ _]/g, '').replace(',', '.'))
-    return Math.round(value * (unit === '' ? 1 : unit === 'k' || unit === 'thousand' ? 1e3 : 1e6))
-  }).filter(value => value >= 10_000)
+    return { value: Math.round(value * (unit === '' ? 1 : unit === 'k' || unit === 'thousand' ? 1e3 : 1e6)), found }
+  }).filter(({ value, found }) => value >= BUDGET_FLOOR || asksSmallBudget(text, found.index, found[0].length, value)).map(({ value }) => value)
+}
+
+// The smallest figure that is a budget wherever it stands; below it only a clause that asks for a budget names one.
+const BUDGET_FLOOR = 10_000
+// The smallest figure a budget noun alone identifies ("cap to 8,000"); a smaller one needs the word "tokens" after it.
+const BUDGET_NOUN_FLOOR = 1_000
+// The words a clause names its budget by.
+// Matches "raise the 5,000-token cap" and "the limit"; rejects "workers" and "capital".
+// https://regex101.com/?flavor=javascript&regex=%5Cb%28%3F%3Abudget%7Ccap%7Climit%7Cceiling%7Callowance%29%5Cb&flags=gim&testString=raise%20the%205%2C000-token%20cap%0Athe%20limit%0Aworkers%0Acapital
+const BUDGET_NOUN = /\b(?:budget|cap|limit|ceiling|allowance)\b/i
+// What stands right after a token count: "-token", " tokens". Matches "-token cap" and " tokens"; rejects " workers".
+// https://regex101.com/?flavor=javascript&regex=%5E%5Cs%2A-%3F%5Cs%2Atokens%3F%5Cb&flags=gim&testString=-token%20cap%0A%20tokens%0A%20workers
+const TOKEN_UNIT_AFTER = /^\s*-?\s*tokens?\b/i
+// What stands right before a figure that a budget noun gives: "cap to ", "budget: ", "limit of ", "budget by ".
+// Matches "raise the cap to " and "set the budget "; rejects "use 3 workers and the cap of the " (words follow the noun).
+// https://regex101.com/?flavor=javascript&regex=%5Cb%28%3F%3Abudget%7Ccap%7Climit%7Cceiling%7Callowance%29%28%3F%3A%5Cs%2B%28%3F%3Ato%7Cof%7Cat%7Cis%7Cby%29%7C%5Cs%2A%5B%3D%3A%5D%29%2A%5Cs%2A%24&flags=gim&testString=raise%20the%20cap%20to%20%0Aset%20the%20budget%20%0Ause%203%20workers%20and%20the%20cap%20of%20the
+const BUDGET_NOUN_BEFORE = /\b(?:budget|cap|limit|ceiling|allowance)(?:\s+(?:to|of|at|is|by)|\s*[=:])*\s*$/i
+// Where one clause ends, as asksLiftBudget cuts a message. Matches ". " in "a. b" and ";" in "a;b"; rejects the "." in "2.5".
+// https://regex101.com/?flavor=javascript&regex=%5B%5Cn%21%3F%3B%5D%2B%7C%5B.%2C%5D%28%3F%3D%5Cs%7C%24%29&flags=g&testString=a.%20b%0Aa%3Bb%0A2.5%20mln
+const CLAUSE_END = /[\n!?;]+|[.,](?=\s|$)/
+
+/** Whether the figure at `index` is a small budget its own clause asks for (see figuresIn). */
+function asksSmallBudget(text: string, index: number, length: number, value: number): boolean {
+  const before = text.slice(0, index).split(CLAUSE_END).pop() ?? ''
+  const after = text.slice(index + length).split(CLAUSE_END)[0] ?? ''
+  if (!value || !BUDGET_NOUN.test(before + after) || LIFT_BUDGET_NEGATION.test(before + after)) return false
+  if (TOKEN_UNIT_AFTER.test(after)) return true
+  return value >= BUDGET_NOUN_FLOOR && BUDGET_NOUN_BEFORE.test(before)
 }
 
 const LIFT_BUDGET_CLAUSE = /\b(?:no\s+(?:token\s+)?budget(?!\s+(?:(?:currently|now|still|yet|anymore|any\s+more|at\s+all)\s+)*(?:changes?|increases?|raises?|bumps?|hikes?|extensions?|expansions?|adjustments?|overrides?|left|remaining|available|headroom|room)\b)|(?:unlimited|uncapped)\s+(?:token\s+)?budget|(?:lift|remove|clear|disable|drop|zero(?:\s+out)?)\s+(?:the\s+|any\s+|this\s+|run['’]?s\s+)?(?:token\s+)?budget|(?:set\s+)?(?:the\s+)?(?:token\s+)?budget\s*(?:to|=)\s*(?:0+(?![\d.,])|unlimited|none|off|zero))\b|\bbudget\s*=[ \t]*(?=$|[,.;!?)'"])/i
@@ -361,3 +394,49 @@ export function asksLiftBudget(text: string): boolean {
     !LIFT_BUDGET_NEGATION.test(clause) && LIFT_BUDGET_CLAUSE.test(clause),
   )
 }
+
+export const counted = (n: number, noun: string) => `${n} ${noun}${n === 1 ? '' : 's'}`
+
+export const postTime = (post: Post) => post.time.length >= 16 ? post.time.slice(11, 16) : ''
+
+// Adds Markdown hard-break trailing spaces only outside fenced code blocks, on non-blank lines, and not on GFM table rows.
+export function formatMarkdown(text: string): string {
+  const lines = text.split('\n')
+  let fence: Fence = null
+  return lines.map((line, idx) => {
+    const before = fence
+    fence = fenceAfter(fence, line)
+    // A fence's own lines and what lies between them stay as they are.
+    if (before !== null || fence !== null || idx === lines.length - 1) return line
+    if (line.trim() === '' || line.trimStart().startsWith('|')) return line
+    return line.endsWith('  ') ? line : `${line}  `
+  }).join('\n')
+}
+
+export function visualWidth(text: string): number {
+  let w = 0
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!
+    w += (cp >= 0x1100 && (
+      cp <= 0x115f || cp === 0x2329 || cp === 0x232a ||
+      (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe19) ||
+      (cp >= 0xfe30 && cp <= 0xfe6f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6) ||
+      cp >= 0x1f300
+    )) ? 2 : 1
+  }
+  return w
+}
+
+export const estimateRows = (text: string, columns: number) =>
+  text.split('\n').reduce((sum, line) => sum + Math.max(1, Math.ceil(visualWidth(line) / columns)), 0)
+
+export const formatAttentionKind = (kind: string) => String(kind || 'note').replace(/[_-]+/g, ' ').toUpperCase()
+
+const utf8Encoder = new TextEncoder()
+
+export const byteLength = (text: string) => utf8Encoder.encode(text).length

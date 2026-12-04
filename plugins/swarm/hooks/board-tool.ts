@@ -1,0 +1,89 @@
+// The board tool's fields, the actions each caller may take and the checks that need no run: pure, read by register.tsx.
+
+// What one board tool answer may hold: the `read` page, and the cut `show` gets.
+export const PAGE = 48000
+/** What the board tool takes: a member's fields, then the ones only the coordinator's actions take. */
+export type BoardInput = {
+  agentId?: string
+  action: string
+  member?: string
+  seq?: number
+  text?: string
+  commit?: string
+  title?: string
+  name?: string
+  newName?: string
+  options?: string[]
+  out?: string
+  outcome?: string
+  candidate?: string
+  rejects?: unknown
+  findings?: unknown
+  rulings?: unknown
+  answers?: unknown
+  declares?: unknown
+  ask?: unknown
+  re?: unknown
+  uncovered?: unknown
+  handback?: unknown
+}
+export const BOARD_FIELDS = ['member', 'seq', 'text', 'commit', 'title', 'name', 'newName', 'options', 'out', 'outcome', 'candidate', 'rejects', 'findings', 'rulings', 'answers', 'declares', 'ask', 're', 'uncovered', 'handback'] as const
+// A verdict's fields, a READY's and a post's, each to the one action that takes it: the board reads these, never the words of the text.
+export const FIELD_ACTION = {
+  outcome: 'verdict', candidate: 'verdict', rejects: 'verdict', findings: 'verdict', rulings: 'verdict', answers: 'ready', declares: 'ready', uncovered: 'ready',
+  handback: 'post',
+} as const satisfies Partial<Record<keyof BoardInput, 'verdict' | 'ready' | 'post'>>
+// The actions that write a post, each of which says whether it asks something: the board reads `ask` and `re`, never the words.
+const QUESTION_ACTIONS: ReadonlySet<string> = new Set(['post', 'ready', 'revise'])
+/**
+ * The `--ask`/`--no-ask` and `--re` a post, a READY or a REVISE carries, and the `--re` of a verdict, which never asks;
+ * or why the call is refused before anything runs.
+ */
+export function questionArgs(e: BoardInput): string[] | { deny: string } {
+  const isVerdict = e.action === 'verdict'
+  if (!QUESTION_ACTIONS.has(e.action) && !(isVerdict && e.ask === undefined)) {
+    return e.ask === undefined && e.re === undefined ? [] : { deny: 'ask belongs to the post, ready and revise actions, and re to those and verdict.' }
+  }
+  if (!isVerdict && typeof e.ask !== 'boolean') return { deny: `${e.action} needs ask: true when the post needs an answer from its addressee, false when it does not.` }
+  if (e.re !== undefined && (!Array.isArray(e.re) || e.re.some((seq: unknown) => typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1))) {
+    return { deny: 're is the list of post numbers this one answers, such as [4, 7].' }
+  }
+  const replies = Array.isArray(e.re) && e.re.length ? [`--re=${e.re.join(',')}`] : []
+  return isVerdict ? replies : [e.ask ? '--ask' : '--no-ask', ...replies]
+}
+type ActionField = keyof typeof FIELD_ACTION
+// Object.keys types its keys as string[]; these are FIELD_ACTION's own, so they are its key type.
+export const ACTION_FIELDS = Object.keys(FIELD_ACTION) as ActionField[]
+export const VERDICT_FIELDS = ACTION_FIELDS.filter(field => FIELD_ACTION[field] === 'verdict')
+// The board writes that end a member's report: what its turn may close on (see `closingWrite`).
+export const REPORT_ACTIONS: ReadonlySet<string> = new Set(['post', 'ready', 'revise', 'verdict'])
+// A member's reports, the board actions a pause or a member's own budget pause still lets through: nothing else saves them.
+export const PAUSE_REPORTS: ReadonlySet<string> = new Set(['ready', 'post', 'verdict'])
+// What answers without changing the board: the hive shows its caller inspecting.
+export const BOARD_READS = ['read', 'show', 'status', 'plan', 'attention']
+export const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+
+/** A show's arguments from its `member` filter or `seq`, taken as a member would write them; a deny for any other use of the two. */
+export function showArgs(e: BoardInput): string[] | { deny: string } {
+  // A name as a member would write it: with its @, in any case.
+  const rawMember = typeof e.member === 'string' ? e.member.trim() : ''
+  const who = rawMember ? rawMember.replace(/^@/, '').toLowerCase() : undefined
+  if (who !== undefined && (e.action !== 'show' || !/^[a-z][a-z0-9_-]*$/.test(who))) {
+    return { deny: e.action === 'show' ? 'The member filter is a member\'s name, such as "parser".' : 'A member filter is only valid for show.' }
+  }
+  if (e.seq !== undefined && (e.action !== 'show' || who !== undefined || !Number.isSafeInteger(e.seq) || e.seq < 1)) {
+    return { deny: 'Use a positive post number with show, without a member filter.' }
+  }
+  return who ? ['show', who] : e.seq ? ['show', `--post=${e.seq}`] : ['show']
+}
+
+// What each of the coordinator's actions needs and may take, beside its action; board.py checks the values.
+export const COORDINATOR_TAKES: Record<string, [needs: string[], may: string[]]> = {
+  init: [['name', 'title'], []], member: [['name'], ['options']], limit: [[], ['options']], dispatch: [[], []], plan: [[], []], attention: [[], []],
+  post: [['text', 'ask'], ['re']], read: [[], []], show: [[], ['member', 'seq']], confirm: [['name', 'seq'], []], retry: [['name'], []],
+  replace: [['name', 'newName'], ['options']], pause: [[], ['text']], resume: [[], ['name']], status: [[], []], close: [[], ['text']],
+  export: [[], ['out']],
+}
+
+// The longest text the board tool takes for a post, a report or a reason.
+export const TEXT_LIMIT = 12_000

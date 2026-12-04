@@ -1,0 +1,45 @@
+"""Low-level helpers board.py and verify.py share. Imports neither of them."""
+import os
+import subprocess
+import tempfile
+
+GIT_ENV_STRIP = {
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+}
+
+
+def clean_env():
+    return {k: v for k, v in os.environ.items() if k not in GIT_ENV_STRIP}
+
+
+def atomic_write(path, value):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(value)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def git(path, *args, optional=False, index=None, data=None):
+    try:
+        # Git translates its messages; toplevel() reads one, so they are asked for untranslated.
+        env = clean_env()
+        env["LC_ALL"] = "C"
+        if index:  # an index of the caller's own, the repository's left as it is
+            env["GIT_INDEX_FILE"] = index
+        result = subprocess.run(["git", "-C", str(path), *args], capture_output=True, env=env, input=data)
+    except FileNotFoundError:
+        if optional:
+            return None
+        raise ValueError("Git is required for isolated verification") from None
+    if result.returncode == 0:
+        return result.stdout
+    if optional:
+        return None
+    raise ValueError(result.stderr.decode(errors="replace").strip() or "git failed")

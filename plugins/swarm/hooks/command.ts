@@ -4,7 +4,11 @@
 // or the script run by its shebang, the script, the run folder (a trailing slash allowed), the subcommand. A backslash
 // is only ever half of an escape, so no input can be matched two ways. An assignment's value holds no `(`:
 // `R=$(board.py … init …)` is a call inside a substitution, whose output the shell keeps, not one this pattern reads.
-export const BOARD_CALL = /^(?:[A-Za-z_]\w*=(?:"[^"\n]*"|'[^'\n]*'|[^\s"'<>;()`]*)\s+)*(?:(?:\S*\/)?python(?:\d+(?:\.\d+)*)?\s+(?:-(?:(?:[XWQ]|-check-hash-based-pycs)\s+\S+|(?![cm](?:\s|$))[^\s"'<>;|&]+)\s+)*)?(?:"(?:[^"\n]*\/)?board\.py"|'(?:[^'\n]*\/)?board\.py'|(?:(?:\\.|[^\s"'<>;\\])*\/)?board\.py)\s+(?:"([^"\n]+)"|'([^'\n]+)'|((?:\\.|[^\s"'<>;\\])+))\s+([a-z]+(?:-[a-z]+)*)(?=$|[\s<>;|&)])/
+// The action is one literal word: bare, "double-quoted" or 'single-quoted', which hand python the same argument.
+// Matches `python3 /p/board.py /run/.swarm/demo-20261116-101010 "read" coordinator` (run folder in group 1, 2 or 3, action in group 4, 5 or 6: "read")
+// and the bare `... /run read coordinator`; rejects `... /run "read"x coordinator`, whose quote closes inside the word.
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5BA-Za-z_%5D%5Cw%2A%3D%28%3F%3A%22%5B%5E%22%5Cn%5D%2A%22%7C%27%5B%5E%27%5Cn%5D%2A%27%7C%5B%5E%5Cs%22%27%3C%3E%3B%28%29%60%5D%2A%29%5Cs%2B%29%2A%28%3F%3A%28%3F%3A%5CS%2A%5C%2F%29%3Fpython%28%3F%3A%5Cd%2B%28%3F%3A%5C.%5Cd%2B%29%2A%29%3F%5Cs%2B%28%3F%3A-%28%3F%3A%28%3F%3A%5BXWQ%5D%7C-check-hash-based-pycs%29%5Cs%2B%5CS%2B%7C%28%3F%21%5Bcm%5D%28%3F%3A%5Cs%7C%24%29%29%5B%5E%5Cs%22%27%3C%3E%3B%7C%26%5D%2B%29%5Cs%2B%29%2A%29%3F%28%3F%3A%22%28%3F%3A%5B%5E%22%5Cn%5D%2A%5C%2F%29%3Fboard%5C.py%22%7C%27%28%3F%3A%5B%5E%27%5Cn%5D%2A%5C%2F%29%3Fboard%5C.py%27%7C%28%3F%3A%28%3F%3A%5C%5C.%7C%5B%5E%5Cs%22%27%3C%3E%3B%5C%5C%5D%29%2A%5C%2F%29%3Fboard%5C.py%29%5Cs%2B%28%3F%3A%22%28%5B%5E%22%5Cn%5D%2B%29%22%7C%27%28%5B%5E%27%5Cn%5D%2B%29%27%7C%28%28%3F%3A%5C%5C.%7C%5B%5E%5Cs%22%27%3C%3E%3B%5C%5C%5D%29%2B%29%29%5Cs%2B%28%3F%3A%22%28%5Ba-z%5D%2B%28%3F%3A-%5Ba-z%5D%2B%29%2A%29%22%7C%27%28%5Ba-z%5D%2B%28%3F%3A-%5Ba-z%5D%2B%29%2A%29%27%7C%28%5Ba-z%5D%2B%28%3F%3A-%5Ba-z%5D%2B%29%2A%29%29%28%3F%3D%24%7C%5B%5Cs%3C%3E%3B%7C%26%29%5D%29&flags=gm&testString=python3%20%2Fp%2Fboard.py%20%2Frun%2F.swarm%2Fdemo-20261116-101010%20%22read%22%20coordinator%0Apython3%20%2Fp%2Fboard.py%20%2Frun%20read%20coordinator%0Apython3%20%2Fp%2Fboard.py%20%2Frun%20%22read%22x%20coordinator
+export const BOARD_CALL = /^(?:[A-Za-z_]\w*=(?:"[^"\n]*"|'[^'\n]*'|[^\s"'<>;()`]*)\s+)*(?:(?:\S*\/)?python(?:\d+(?:\.\d+)*)?\s+(?:-(?:(?:[XWQ]|-check-hash-based-pycs)\s+\S+|(?![cm](?:\s|$))[^\s"'<>;|&]+)\s+)*)?(?:"(?:[^"\n]*\/)?board\.py"|'(?:[^'\n]*\/)?board\.py'|(?:(?:\\.|[^\s"'<>;\\])*\/)?board\.py)\s+(?:"([^"\n]+)"|'([^'\n]+)'|((?:\\.|[^\s"'<>;\\])+))\s+(?:"([a-z]+(?:-[a-z]+)*)"|'([a-z]+(?:-[a-z]+)*)'|([a-z]+(?:-[a-z]+)*))(?=$|[\s<>;|&)])/
 // Trailing slashes, all but a lone root one kept apart by the lookbehind: "a/b//" → "a/b", "/" → "", "a/b" is unchanged.
 // The lookbehind starts a match only at the first slash of the run, so the scan stays linear (S5852).
 // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5C%2F%29%5C%2F%2B%24&flags=gm&testString=a%2Fb%2F%2F%0A%2F%0Aa%2Fb
@@ -681,7 +685,8 @@ export function shellWords(text: string): string[] {
           i = stop - 1
           continue
         }
-        if (text[i] === '\\' && ch === '"' && i + 1 < text.length) i++
+        // Inside double quotes a backslash escapes only these: `"a\$b"` is a$b, `"a\b"` is a\b.
+        if (text[i] === '\\' && ch === '"' && i + 1 < text.length && '$`"\\\n'.includes(text[i + 1]!)) i++
         word += text[i]
       }
     } else {
@@ -717,10 +722,12 @@ export function boardCalls(command: string): ParsedBoardCall[] {
     const first = words.findIndex(word => !/^[A-Za-z_]\w*=/.test(word))
     if (first >= 0 && PYTHON.test(words[first]!.replace(/^.*\//, '')) &&
         pythonRuns(words.slice(first + 1), 'board.py', '', true) !== 'script') continue
-    const rawDir = match[1] ?? match[2] ?? match[3]?.replace(/\\(.)/g, '$1') ?? ''
+    // The run folder and the action are read as the shell hands them to python: one decoder for every quoting.
+    const rawDir = shellWords(match[1] !== undefined ? `"${match[1]}"` : match[2] !== undefined ? `'${match[2]}'` : match[3] ?? '')[0] ?? ''
     const dir = rawDir.replace(TRAILING_SLASHES, '')
-    const action = match[4]!
-    const rest = segment.slice(match[0].length - action.length)
+    const action = (match[4] ?? match[5] ?? match[6])!
+    // From the action's name on, without a quote that closed it.
+    const rest = action + segment.slice(match[0].length)
     const argument = /^[a-z]+[ \t]+(?:"@?([\w-]+)"|'@?([\w-]+)'|@?([\w-]+))(?=\s|$)/.exec(rest)
     const subarg = (argument?.[1] ?? argument?.[2] ?? argument?.[3])?.toLowerCase()
     results.push({ dir, action, subarg, rest, piped })
@@ -749,15 +756,16 @@ const GIT_OPTIONS: Record<string, GitOptions> = {
     stops: ['abort', 'quit', 'show-current-patch'] },
   rebase: { short: 'sXxC', attached: 'Sr', long: ['onto', 'strategy', 'strategy-option', 'exec', 'whitespace', 'empty', 'trailer'],
     stops: ['abort', 'quit', 'show-current-patch', 'edit-todo'] },
-  pull: { short: 'sXjo', attached: 'Sr', long: ['strategy', 'strategy-option', 'depth', 'deepen', 'shallow-since', 'shallow-exclude', 'jobs',
-    'upload-pack', 'server-option', 'negotiation-tip', 'cleanup', 'refmap'], stops: [] },
 }
-const FALSE = /^(?:false|no|off|0)$/i
+// What a merge names when it merges the checkout into itself: nothing to commit and no branch to move.
+const SELF_REFS: readonly string[] = ['HEAD', '@']
 /**
  * Whether `git <sub> <args…>` makes a commit: some options make these make none (`merge --abort`, `cherry-pick -n`).
  * Options are read in order, as git reads them: the last of `--no-commit` and `--commit` wins, and of `--ff-only`
  * and `--ff`. A long option git takes shortened (`--comm`) counts as the one it stands for when that makes a commit;
- * only the full spelling makes none.
+ * only the full spelling makes none. A fast-forward of another name makes no commit either but moves the shared
+ * branch, which the shared-checkout guard also refuses; only `merge --ff-only HEAD` (or `@`) is neither. `pull` always
+ * counts, `--ff-only` too: it fetches and moves HEAD in a shared checkout.
  */
 export function makesCommit(sub: string, args: readonly string[]): boolean {
   const options = GIT_OPTIONS[sub]
@@ -767,10 +775,14 @@ export function makesCommit(sub: string, args: readonly string[]): boolean {
   let noCommit = false
   let squash = false
   let ffOnly = false
-  let rebase = false
+  // The words that are no option and no option's value: what a merge merges.
+  const operands: string[] = []
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
-    if (arg === '--') break
+    if (arg === '--') {
+      operands.push(...args.slice(i + 1))
+      break
+    }
     if (arg.startsWith('--')) {
       const [, name = '', value] = /^--([^=]*)(?:=([\s\S]*))?$/.exec(arg) ?? []
       if (name && options.long.some(long => long.startsWith(name))) {
@@ -788,25 +800,21 @@ export function makesCommit(sub: string, args: readonly string[]): boolean {
       // A squash merge leaves its result staged and commits nothing; the last of the two given holds.
       if (base.length > 1 && 'squash'.startsWith(base)) squash = !negated
       if (base.length > 1 && 'ff-only'.startsWith(base)) ffOnly = arg === '--ff-only'
-      if (base.length > 1 && 'rebase'.startsWith(base)) rebase = !negated && !FALSE.test(value ?? '')
     } else if (arg.startsWith('-')) {
       for (let j = 1; j < arg.length; j++) {
         const option = arg[j]!
-        if (options.attached.includes(option)) {
-          if (sub === 'pull' && option === 'r') rebase = !FALSE.test(arg.slice(j + 1))
-          break
-        }
+        if (options.attached.includes(option)) break
         if (options.short.includes(option)) {
           if (j === arg.length - 1) i++
           break
         }
         if (option === 'n' && isPick) noCommit = true
       }
-    }
+    } else operands.push(arg)
   }
   if (stops) return false
-  // A fast-forward makes no commit; a rebase may.
-  if (sub === 'pull') return !ffOnly || rebase
+  // `merge --ff-only HEAD` finds nothing to do. Any other name could fast-forward the shared branch, which stays refused.
+  if (sub === 'merge' && ffOnly && operands.length && operands.every(operand => SELF_REFS.includes(operand))) return false
   return !((noCommit && (isPick || sub === 'merge')) || (squash && sub === 'merge'))
 }
 /** A command line that names git and a command that commits: refused where the guard cannot read the command. */
@@ -919,6 +927,26 @@ export function shellLaunch(args: readonly string[]): { code?: string; operands:
   return isStdin || operands.length === 0 ? { operands, stdin: true, ...extra } : { operands, file: operands[0], stdin: false, ...extra }
 }
 
+// Commands that only print their words: what follows `echo` is text, not a program, unless the script redefines it.
+export const PRINTERS: readonly string[] = ['echo', 'printf']
+// A script that gives echo or printf another meaning (an alias, a function), so that its words may run something;
+// or that turns the builtin off or points the name elsewhere (`enable -n`, zsh's `disable`, `hash -p`, zsh's
+// `functions[echo]=`, `BASH_ALIASES[echo]=`, a `BASH_ENV`/`ENV` file a shell reads first). The name itself is not
+// required after those, as the shell may build it (`enable -n "ec"ho`): an over-read only reads the printed words again.
+// Matches "alias echo='sh -c'", "function echo { :; }", "echo() { sh; }", "enable -n echo", "functions[echo]=x" and
+// "BASH_ENV=d bash"; rejects "echo hello world", "printf '%s' alias", "git hash-object x" and "MY_ENV=1".
+// https://regex101.com/?flavor=javascript&regex=%5Cb%28%3F%3Aalias%7Cfunction%29%5Cb%5B%5E%5Cn%3B%26%7C%5D%2A%5Cb%28%3F%3Aecho%7Cprintf%29%5Cb%7C%5Cb%28%3F%3Aecho%7Cprintf%29%5Cs%2A%5C%28%5Cs%2A%5C%29%7C%28%3F%3A%5E%7C%5B%5E%5Cw-%5D%29%28%3F%3Aenable%7Cdisable%7Chash%7Cfunctions%7Caliases%7CBASH_ALIASES%7Cautoload%29%28%3F%21%5B%5Cw-%5D%29%7C%28%3F%3A%5E%7C%5B%5E%5Cw%5D%29%28%3F%3ABASH_%29%3FENV%3D&flags=gm&testString=alias%20echo%3D%27sh%20-c%27%0Afunction%20echo%20%7B%20%3A%3B%20%7D%0Aecho%28%29%20%7B%20sh%3B%20%7D%0Aenable%20-n%20echo%0Afunctions%5Becho%5D%3Dx%0ABASH_ENV%3Dd%20bash%0Aecho%20hello%20world%0Aprintf%20%27%25s%27%20alias%0Agit%20hash-object%20x%0AMY_ENV%3D1
+const REDEFINES_PRINTER = /\b(?:alias|function)\b[^\n;&|]*\b(?:echo|printf)\b|\b(?:echo|printf)\s*\(\s*\)|(?:^|[^\w-])(?:enable|disable|hash|functions|aliases|BASH_ALIASES|autoload)(?![\w-])|(?:^|[^\w])(?:BASH_)?ENV=/
+// A script that sources another file (`source x`, `. x`), which may define echo or printf where nothing here shows it:
+// the word anywhere a word starts, so a wrapper (`builtin source`, `command .`) or a quote (`eval '. x'`) hides none.
+// Matches "source defs.sh", "x; . ./defs.sh", "then . defs", "builtin source d" and "eval '. d'"; rejects "./run.sh",
+// "../x", "echo a. b" and "echo sourced". Over-reads "echo a . b": its words are only read again.
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5B%5E%5Cw.%2F-%5D%29%28%3F%3Asource%7C%5C.%29%5Cs&flags=gm&testString=source%20defs.sh%0Ax%3B%20.%20.%2Fdefs.sh%0Athen%20.%20defs%0Abuiltin%20source%20d%0Aeval%20%27.%20d%27%0A.%2Frun.sh%0A..%2Fx%0Aecho%20a.%20b%0Aecho%20sourced
+const SOURCES_FILE = /(?:^|[^\w./-])(?:source|\.)\s/
+/** Whether a script may make echo or printf run what they print: it redefines or replaces them, or sources a file. */
+export function printersMayRun(script: string): boolean {
+  return REDEFINES_PRINTER.test(script) || SOURCES_FILE.test(script)
+}
 // How deep scriptsRun reads scripts inside scripts.
 const SCRIPT_DEPTH = 6
 // How much script text scriptsRun reads, every eval suffix counted, before it stops: 800 evals took seconds, and a
@@ -937,6 +965,9 @@ export function scriptsRun(command: string): string[] {
   // The shallowest depth each script was read at: one met again shallower is read again, deeper as before it is not.
   const readAt = new Map<string, number>()
   let budget = SCRIPT_BUDGET
+  // Read off the whole line as well as each script: `BASH_ENV=defs bash -c 'echo …'` rebinds echo where the inner
+  // script shows nothing.
+  const isLineRebinding = printersMayRun(command)
   const walk = (script: string, depth: number): void => {
     budget -= script.length
     if (budget < 0) return
@@ -945,11 +976,14 @@ export function scriptsRun(command: string): string[] {
     if (seen === undefined) found.push(script)
     readAt.set(script, depth)
     if (depth > SCRIPT_DEPTH) return
+    const printersAreOwn = !isLineRebinding && !printersMayRun(script)
     for (const statement of scanShell(script)) {
       // Spent: what is left is UNREAD, so no suffix is built only to be dropped.
       if (budget < 0) return
       for (const body of statement.inner ?? []) walk(body, depth + 1)
       const words = shellWords(unwrap(statement.text).text)
+      // A printer's own words are text: a `sh` or `eval` among them is printed, not run. Its substitutions were walked above.
+      if (printersAreOwn && PRINTERS.includes(words.find(word => !/^[A-Za-z_]\w*=/.test(word)) ?? '')) continue
       words.forEach((word, k) => {
         if (budget < 0) return
         const name = word.replace(/^.*\//, '')
@@ -1092,4 +1126,56 @@ export function launches(statementWords: readonly string[], file: string, input 
   if (at < 0) return undefined
   // Without a known reader or invocation, the script name is an ambiguous operand.
   return first === at || RUNNERS.has(command) ? 'script' : 'other'
+}
+
+/** Whether a statement runs a variable that holds the board script, with `init` after it: `S=…/board.py; python3 $S <run> init …`. */
+export function runsHeldInit(command: string): boolean {
+  const held = [...command.matchAll(/(?:^|[\s;&|(])([A-Za-z_]\w*)=(?:"[^"\n]*board\.py[^"\n]*"|'[^'\n]*board\.py[^'\n]*'|[^\s"';&|]*board\.py)(?=[\s;&|]|$)/g)].map(match => match[1])
+  return held.length > 0 && scanShell(command).some(({ text }) => {
+    const words = shellWords(unwrap(text).text)
+    const at = words.findIndex(word => held.some(name => word === `$${name}` || word === `\${${name}}`))
+    // The variable is what runs: first, or after a launcher and its options. `echo $S init` runs echo.
+    const isRun = at === 0 || (at > 0 && /^(?:\S*\/)?(?:python3?(?:\.\d+)?|uv)$/.test(words[0]!) &&
+      words.slice(1, at).every(word => word === 'run' || word.startsWith('-')))
+    return isRun && words.includes('init', at + 1)
+  })
+}
+
+/** True when a shell segment contains any unquoted output redirection other than pure fd duplication (e.g. `2>&1`). */
+export function hasOutputRedirect(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    if (ch === '\\') { i++; continue }
+    if (ch === "'") {
+      const end = text.indexOf("'", i + 1)
+      if (end < 0) return true
+      i = end
+      continue
+    }
+    if (ch === '$' && text[i + 1] === "'") {
+      for (i += 2; i < text.length; i++) {
+        if (text[i] === '\\') { i++; continue }
+        if (text[i] === "'") break
+      }
+      continue
+    }
+    if (ch === '"') {
+      for (i++; i < text.length; i++) {
+        if (text[i] === '\\') { i++; continue }
+        if (text[i] === '"') break
+      }
+      continue
+    }
+    if (ch === '>') {
+      // Allow pure fd duplication / close like `2>&1`, `>&2`, `2>&-`; reject all file-writing output redirects.
+      const dup = /^>&(?:\d+|-)(?=[\s;&|)]|$)/.exec(text.slice(i))
+      if (dup) { i += dup[0].length - 1; continue }
+      return true
+    }
+  }
+  return false
+}
+
+export function shellQuote(value: string): string {
+  return "'" + value.replaceAll("'", "'\\''") + "'"
 }

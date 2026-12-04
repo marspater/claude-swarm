@@ -2,9 +2,9 @@
 // and the posts. Pure: nothing here touches the engine, so all of it is tested directly.
 import type { AgentInfo } from 'claude-code'
 
-import type { AttentionItem, Member, Post, Swarm } from '../types'
+import type { AttentionItem, FindingAnswer, Member, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
 import { earlierEdgesOf } from './graph'
-import { clean, mentions, verdictOf } from './text'
+import { ANSWER_STATUSES, KIND_WORDS, OUTCOME_WORDS, RULINGS, clean, mentions, verdictOf } from './text'
 
 export { mentions }
 
@@ -23,7 +23,7 @@ const positive = (value: unknown) => {
   return typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : 0
 }
 
-export function budgetOf(state: BudgetState): number {
+export function budgetOf(state: { readonly limits?: Readonly<Record<string, unknown>> }): number {
   return positive(state.limits?.budget)
 }
 
@@ -268,6 +268,8 @@ export type Roster = Record<
     last_nudged_seq?: number
     wake_claim?: { seq: number; attempts: number; until: number }
     told?: { seq: number; at: number; times: number }
+    /** The usage keys of the addresses it ran under before this one (board.py `readdressed`). */
+    spent_as?: unknown
   }
 >
 
@@ -344,6 +346,15 @@ export function targets(text: string, roster: Roster, sender?: string): string[]
   })
 }
 
+/** Whether a paths= claim covers a path: board.py's `path_covers`, kept equal by tests/parity.json `covers`. */
+export function pathCovers(ownerPath: string, targetPath: string): boolean {
+  if (ownerPath === '.') return true
+  // Case-insensitive, like the board's claimed_twice, so both sides agree on what overlaps.
+  const owner = ownerPath.toLowerCase()
+  const target = targetPath.toLowerCase()
+  return target === owner || target.startsWith(`${owner}/`)
+}
+
 const RUNNING_AGENT_STATUSES = new Set(['running', 'pending', 'waiting'])
 
 /** Finds the newest agent matching `id`, preferring one that is running: an idle one is no newer than a later failure. */
@@ -372,14 +383,22 @@ export function statusOf(
 
 const fullCommit = (id: unknown): id is string => typeof id === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id)
 const names = (list: unknown) => Array.isArray(list) ? list.filter((name): name is string => typeof name === 'string').map(clean) : undefined
+const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
+type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'rulings' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'handback'
+const isOutcome = (value: unknown): value is VerdictOutcome => typeof value === 'string' && Object.hasOwn(OUTCOME_WORDS, value)
+const isPostKind = (value: unknown): value is PostKind => typeof value === 'string' && Object.hasOwn(KIND_WORDS, value)
+const isRuling = (value: unknown): value is Ruling => RULINGS.some(ruling => ruling === value)
+const isAnswer = (value: unknown): value is FindingAnswer =>
+  isRecord(value) && ANSWER_STATUSES.some(status => status === value.status) && typeof value.evidence === 'string'
 /**
  * The fields board.py adds to a post, as a board line or `show --json` gives them, each kept only in its own shape.
  * A READY's commit, its base and the commits it also leaves out go into a git command line when its diff is opened:
- * only full commit ids, and `except` only beside a base and only when it holds some, all of them full.
+ * only full commit ids, and `except` only beside a base and only when it holds some, all of them full. The pane and
+ * the wake rules decide on the rest (a verdict's outcome, a post's `ask`), never on its words.
  */
-export function postFields(post: Record<string, unknown>): Pick<Post, 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate'> {
-  const { revision, base, except, partial, members, rejects, candidate } = post
-  const kept: Pick<Post, 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate'> = {}
+export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields> {
+  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, answers, declares, ask, re, uncovered, handback } = post
+  const kept: Pick<Post, KeptFields> = {}
   if (fullCommit(revision)) kept.revision = revision
   if (fullCommit(base)) {
     kept.base = base
@@ -391,7 +410,41 @@ export function postFields(post: Record<string, unknown>): Pick<Post, 'revision'
   const rejected = names(rejects)
   if (rejected) kept.rejects = rejected
   if (typeof candidate === 'string') kept.candidate = clean(candidate)
+  if (isOutcome(outcome)) kept.outcome = outcome
+  if (isPostKind(kind)) kept.kind = kind
+  if (typeof subject === 'string') kept.subject = clean(subject)
+  if (Array.isArray(raised)) {
+    kept.raised = raised.filter(isRecord).flatMap(one => typeof one.id === 'string' && typeof one.evidence === 'string'
+      ? [{ id: clean(one.id), evidence: clean(one.evidence), ...(typeof one.revision === 'string' && { revision: clean(one.revision) }) }] : [])
+  }
+  if (isRecord(rulings)) {
+    kept.rulings = Object.fromEntries(Object.entries(rulings).flatMap(([id, ruling]) => isRuling(ruling) ? [[clean(id), ruling]] : []))
+  }
+  if (isRecord(answers)) {
+    kept.answers = Object.fromEntries(Object.entries(answers).flatMap(([id, answer]) =>
+      isAnswer(answer) ? [[clean(id), { status: answer.status, evidence: clean(answer.evidence) }]] : []))
+  }
+  const declared = names(declares)
+  if (declared) kept.declares = declared
+  if (typeof ask === 'boolean') kept.ask = ask
+  if (Array.isArray(re)) kept.re = re.filter((seq): seq is number => Number.isSafeInteger(seq) && seq > 0)
+  const left = names(uncovered)
+  if (left) kept.uncovered = left
+  if (handback === true) kept.handback = true
   return kept
+}
+
+/**
+ * What a member's post reports, as a closed run's roster names its last report; undefined for none. The board's fields
+ * first: a verdict's outcome (read by verdictOf), a report post's kind; a plain post of 0.4.12 on (it has `ask`) is no
+ * report, whatever its first word. Legacy: a post with no `ask`, an older board's, is read by its first word. board.py's
+ * `journal_view` labels it alike (tests/parity.json `report`).
+ */
+export function reportOf(post: Pick<Post, 'text' | 'partial' | 'members' | 'outcome' | 'kind' | 'ask'>): ReturnType<typeof verdictOf> {
+  if (post.ask !== undefined && !post.kind && !post.outcome) return undefined
+  // Typed whole for verdictOf, which reads only these fields of a post.
+  const kind = verdictOf((post.kind && !post.outcome ? { ...post, text: KIND_WORDS[post.kind] } : post) as Post)
+  return kind?.label === 'BRIEF' ? undefined : kind
 }
 
 export function parsePosts(board: string, roster: Roster): Post[] {
@@ -446,9 +499,12 @@ export function parse(
   const heard = new Map<string, number>()
   // The last report each member made, for a closed run's roster.
   const reported = new Map<string, string>()
-  const noteReport = (name: string, post: Pick<Post, 'seq' | 'text' | 'partial' | 'members'>) => {
-    const kind = verdictOf(post as Post)
-    if (!kind || kind.label === 'BRIEF') return
+  const noteReport = (name: string, post: Pick<Post, 'seq' | 'text' | 'partial' | 'members' | 'outcome' | 'kind' | 'subject' | 'ask'>) => {
+    // A post the coordinator wrote about another member (a confirmed finding's READY, an assignment's REVISE) is no
+    // report of its writer's.
+    if (post.subject !== undefined && post.subject !== name) return
+    const kind = reportOf(post)
+    if (!kind) return
     const covered = kind.covered?.length ? ` of ${kind.covered.map(one => `@${one}`).join(', ')}` : ''
     reported.set(name, `Last report: ${kind.label}${covered} (#${post.seq})`)
   }
@@ -524,6 +580,7 @@ export function parse(
       ...(isMemberPaused ? { isPaused: true as const } : {}),
       ...(isHeavy ? { isHeavy: true as const } : {}),
       ...(isZombie ? { isZombie: true as const } : {}),
+      ...(Array.isArray(member.spent_as) ? { spentAs: member.spent_as.filter((key): key is string => typeof key === 'string') } : {}),
       // The board counts over its whole journal; the posts read here are only the newest of a long board.
       unread: report?.unread ? countIn(report.unread, name) : counts(name).unread,
       posts: report?.sent ? countIn(report.sent, name) : counts(name).sent,
@@ -547,3 +604,15 @@ export function parse(
     tokens: Object.fromEntries(entriesOf(state.usage?.tokens).map(([actor, count]) => [actor, positive(count)])),
   }
 }
+
+const INACTIVE_STATUSES = new Set(['waiting', 'not started', 'killed', 'closed'])
+
+export const isMemberBudgetPaused = (m: Member) => m.isPaused === true || m.detail === 'its token budget is spent'
+
+const isMemberZombie = (m: Member) => m.isZombie === true || (m.status === 'killed' && m.detail !== '')
+
+export const needsMemberAttention = (m: Member) =>
+  ['failed', 'unreachable', 'stopped'].includes(m.status) || isMemberBudgetPaused(m) || isMemberZombie(m)
+
+export const inactiveOf = (members: Swarm['members']) =>
+  new Set(members.filter(m => INACTIVE_STATUSES.has(m.status) && !needsMemberAttention(m)).map(m => m.name))

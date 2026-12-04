@@ -1,4 +1,5 @@
 import { easeInOut, easeOut, loopDelay, seededPhase } from './motion'
+import type { Swarm } from '../types'
 
 // The card border and its SVG use the same accent in both themes. The host's theme tokens are resolved outside the SVG.
 export const memberAccents = {
@@ -549,4 +550,29 @@ export function semanticIcon(kind: SemanticIconKind): string {
   }
   const glyph = `${backing}${glyphByKind[kind]}`
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><style>${style}</style>${glyph}</svg>`
+}
+
+export function emblemStateOf(shown: Swarm): EmblemState {
+  if (shown.dir === '') return 'idle'
+  if (shown.isClosed) return 'closed'
+  if (shown.isPaused) return 'paused'
+  if (shown.attention.length > 0) return 'attention'
+  if (shown.members.some(m => m.status === 'working')) return 'working'
+  if (shown.members.some(m => m.status === 'coordinating')) return 'coordinating'
+  return 'idle'
+}
+
+export function verdictIconOf(label: string): 'pass' | 'ready' | 'warn' | 'error' | 'info' {
+  if (label === 'VERIFIED') return 'pass'
+  if (label === 'READY') return 'ready'
+  if (label === 'NOT PASSED' || label === 'NOT VERIFIED') return 'error'
+  if (label === 'PARTIAL PASS' || label === 'Partial pass' || label === 'REVISE' || label === 'SHUTDOWN') return 'warn'
+  return 'info'
+}
+
+export function attentionIconOf(kind: string, tone: string | undefined): 'warn' | 'error' | 'paused' | 'info' {
+  if (kind === 'paused' || kind === 'member_paused') return 'paused'
+  if (tone === 'error') return 'error'
+  if (tone === 'warning') return 'warn'
+  return 'info'
 }

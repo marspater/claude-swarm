@@ -89,7 +89,7 @@ Question: <the user's question, word for word the same in every brief>
 Facts: section "slice 3" of <run>/facts.txt holds your exact counts. Copy them; do not recount.
 Taxonomy: bucket every finding into [<TAG_1>, <TAG_2>, <TAG_3>, OTHER]. If a major pattern fits none,
 propose at most 2 new tags under OTHER.
-Report: with the board tool's ready action (or `BOARD ready <name>` for a `swarm:worker` analyst). First line: one sentence with your slice's main finding.
+Report: with the board tool's ready action (`ask: false`, or `BOARD ready <name> --no-ask` for a `swarm:worker` analyst). First line: one sentence with your slice's main finding.
 Then, compactly:
 - COUNTS: exact counts per taxonomy tag, respecting the count boundary. With a facts line, count only what the facts cannot (a judgement call), marked "own count"
 - CLUSTERS: recurring patterns, with one example line number each
