@@ -918,3 +918,34 @@ test('hexagonal beehive design: z-order, honeycomb grid, sockets, hex packets, p
   expect(swarmEmblem('working')).toContain('stroke-width:1.5')
   expect(hiveArt('forage', 100)).toContain('stroke="var(--honey)"')
 })
+
+test('graph polish: unreachable glyph stays inside hex, symmetric hex dashes, tight coordinator frame, mirrored corners and living route glow', () => {
+  const members = [
+    ...teamOf(['coordinator', 'parser'], 'working'),
+    { name: 'lost', role: 'worker' as const, type: 'worker', status: 'unreachable', model: 'sonnet', effort: 'medium', owns: '', depends: [], detail: '', posts: 0, unread: 0 },
+    { name: 'idle', role: 'worker' as const, type: 'worker', status: 'not started', model: 'sonnet', effort: 'medium', owns: '', depends: [], detail: '', posts: 0, unread: 0 },
+  ]
+  const posts: Post[] = [{ seq: 1, agent: 'coordinator', to: ['parser'], text: '@parser go', time: '' }]
+  const swarm: Swarm = { title: 'Polish', dir: '/r', isClosed: false, attention: [], budget: 0, tokens: {}, posts, members }
+
+  const live = graphSvg(swarm, 1, new Set(), true, true, true, 0, false)
+  // Unreachable signal glyph sits centered inside its hex (cy="1.3"), never jutting above y=-4.6.
+  expect(live).toContain('cy="1.3" r=".9"')
+  expect(live).not.toContain('M-2.2 -4.6')
+  // Symmetric 6-fold dash offsets on both dashed status hexes.
+  expect(live).toContain('stroke-dasharray:2.2 1.4;stroke-dashoffset:1.1')
+  expect(live).toContain('stroke-dasharray:2.3 1.5;stroke-dashoffset:1.15')
+  // Non-scaling pulse ring capped to avoid overflow.
+  expect(live).toContain('vector-effect:non-scaling-stroke')
+  expect(live).toContain('scale(1.85)')
+  // Concentrically tightened coordinator double-hex frame (±21.5 / ±23.8).
+  expect(live).toContain(' -21.5H')
+  expect(live).toContain(' -23.8H')
+  // Living route-base breathing glow in loop mode, with reduced-motion opt-out.
+  expect(live).toContain('@keyframes gr')
+  expect(live).toContain('.route-base{animation:none;opacity:.15}')
+
+  // Replay mode (loopRoutes=false) omits the continuous route-base loop.
+  const replay = graphSvg(swarm, 1, new Set(), true, true, false, 0, true)
+  expect(replay).not.toContain('@keyframes gr')
+})

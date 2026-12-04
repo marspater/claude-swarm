@@ -1,5 +1,5 @@
 import { statusCss } from './palette'
-import { easeInOut, easeOut, elapsedMs, hashSeed, loopDelay } from './motion'
+import { easeOut, elapsedMs, hashSeed, loopDelay } from './motion'
 import { head as clipHead, mentions } from './text'
 import type { Post, Swarm } from '../types'
 
@@ -266,6 +266,9 @@ let routeCache: { layout: string; routes: Map<string, Route> } = { layout: '', r
 const esc = (text: string) =>
   text.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`)
 const n1 = (value: number) => value.toFixed(1)
+// Approximate 12px system-ui advances, so legend items wrap where their text really ends.
+const GLYPH_ADVANCES = [['iltrfj., ', 4], ['mw', 8.6]] as const
+const DEFAULT_ADVANCE = 6.6
 // Line width grows with the count and stays readable for one mention and for fifty.
 const weightOf = (count: number) => Math.min(4.6, 1.3 + 0.75 * Math.log2(Math.max(1, count)))
 
@@ -658,10 +661,11 @@ export function drawGraph(
     if (member.status === 'paused' || member.detail === 'its token budget is spent') return 'paused'
     return member.status
   }
+  const n0 = (value: number) => String(Math.round(value * 10) / 10)
   const hexPath = (cx: number, cy: number, r: number) => {
     const dx = r * 0.866
     const dy = r * 0.5
-    return `M${n1(cx)} ${n1(cy - r)}L${n1(cx + dx)} ${n1(cy - dy)}V${n1(cy + dy)}L${n1(cx)} ${n1(cy + r)}L${n1(cx - dx)} ${n1(cy + dy)}V${n1(cy - dy)}Z`
+    return `M${n0(cx)} ${n0(cy - r)}L${n0(cx + dx)} ${n0(cy - dy)}V${n0(cy + dy)}L${n0(cx)} ${n0(cy + r)}L${n0(cx - dx)} ${n0(cy + dy)}V${n0(cy - dy)}Z`
   }
   const statusGlyph = (status: string, px: number, animateNode: boolean, seed: number): string => {
     if (status === '') return ''
@@ -682,7 +686,7 @@ export function drawGraph(
         return `<path class="presence-ring waiting" d="${hexPath(px, 0, 3.7)}"/>` +
           `<circle class="presence waiting${animateNode && liveMotion ? ' p-wait' : ''}" cx="${x}" r="1.4"${liveMotion ? dly(3600) : ''}/>`
       case 'not started':
-        return `<path class="presence not-started${animateNode && liveMotion ? ' p-queue' : ''}" d="${hexPath(px, 0, 3.5)}"${liveMotion ? dly(4400) : ''}/>`
+        return `<path class="presence not-started${animateNode && liveMotion ? ' p-queue' : ''}" d="${hexPath(px, 0, 3.6)}"${liveMotion ? dly(4400) : ''}/>`
       case 'paused':
         return `<path class="presence-ring paused${animateNode && pausedMotion ? ' p-pause' : ''}" d="${hexPath(px, 0, 3.9)}"${pausedMotion ? dly(4800) : ''}/>` +
           `<path class="presence paused" d="M${n1(px - 1.2)} -1.8V1.8M${n1(px + 1.2)} -1.8V1.8"/>`
@@ -696,11 +700,12 @@ export function drawGraph(
         return `<path class="presence stopped" d="${hexPath(px, 0, 3.8)}"/>` +
           `<rect class="presence-core stopped${animateNode && liveMotion ? ' p-stop' : ''}" x="${n1(px - 1.4)}" y="-1.4" width="2.8" height="2.8" rx=".4"${liveMotion ? dly(3600) : ''}/>`
       case 'failed':
-        return (animateNode && liveMotion ? `<path class="motion p-alert failed" d="${hexPath(px, 0, 4.8)}"${dly(2800)}/>` : '') +
-          `<path class="presence-x failed" d="M${n1(px - 2.6)} -2.6L${n1(px + 2.6)} 2.6M${n1(px + 2.6)} -2.6L${n1(px - 2.6)} 2.6"/>`
+        return (animateNode && liveMotion ? `<path class="motion p-alert failed" d="${hexPath(px, 0, 4.6)}"${dly(2800)}/>` : '') +
+          `<path class="presence-x failed" d="M${n1(px - 2.5)} -2.5L${n1(px + 2.5)} 2.5M${n1(px + 2.5)} -2.5L${n1(px - 2.5)} 2.5"/>`
       case 'unreachable':
-        return `<path class="presence unreachable" d="${hexPath(px, 0, 3.6)}"/>` +
-          `<path class="presence-sig unreachable${animateNode && liveMotion ? ' p-sig' : ''}" d="M${n1(px - 2)} -4.6Q${x} -6.2 ${n1(px + 2)} -4.6"${liveMotion ? dly(3200) : ''}/>`
+        return `<path class="presence unreachable" d="${hexPath(px, 0, 3.8)}"/>` +
+          `<path class="presence-sig unreachable${animateNode && liveMotion ? ' p-sig' : ''}" d="M${n1(px - 1.5)} -0.6A1.9 1.9 0 0 1 ${n1(px + 1.5)} -0.6"${liveMotion ? dly(3200) : ''}/>` +
+          `<circle class="presence-core unreachable" cx="${x}" cy="1.3" r=".9"/>`
       default:
         return `<path class="presence ${esc(status.replace(/\s+/g, '-'))}" d="${hexPath(px, 0, 3.3)}"/>`
     }
@@ -759,8 +764,8 @@ export function drawGraph(
     const px = -p.half + 14
     const scls = status ? esc(status.replace(/\s+/g, '-')) : ''
     const coordHex = member === coordinator
-      ? `<path class="coord-hex-outer" d="M${n1(-p.half + 3)} -25H${n1(p.half - 3)}L${n1(p.half + 8)} 0L${n1(p.half - 3)} 25H${n1(-p.half + 3)}L${n1(-p.half - 8)} 0Z"/>` +
-        `<path class="coord-hex" d="M${n1(-p.half + 5)} -22H${n1(p.half - 5)}L${n1(p.half + 5)} 0L${n1(p.half - 5)} 22H${n1(-p.half + 5)}L${n1(-p.half - 5)} 0Z"/>`
+      ? `<path class="coord-hex-outer" d="M${n1(-p.half + 2)} -23.8H${n1(p.half - 2)}L${n1(p.half + 5.8)} 0L${n1(p.half - 2)} 23.8H${n1(-p.half + 2)}L${n1(-p.half - 5.8)} 0Z"/>` +
+        `<path class="coord-hex" d="M${n1(-p.half + 4)} -21.5H${n1(p.half - 4)}L${n1(p.half + 3.5)} 0L${n1(p.half - 4)} 21.5H${n1(-p.half + 4)}L${n1(-p.half - 3.5)} 0Z"/>`
       : ''
     const statusSocket = status === '' ? ''
       : member === coordinator
@@ -785,8 +790,10 @@ export function drawGraph(
   let rowY = row + 42
   let statusRows = rowStatuses.length > 0 ? 1 : 0
   const statusLegendParts: string[] = []
+  const labelWidth = (text: string): number =>
+    [...text].reduce((w, ch) => w + (GLYPH_ADVANCES.find(([glyphs]) => glyphs.includes(ch))?.[1] ?? DEFAULT_ADVANCE), 0)
   for (const st of rowStatuses) {
-    const itemW = 14 + st.length * 6.3
+    const itemW = 14 + labelWidth(st)
     if (lx > 16 && lx + itemW > width - 12) {
       lx = 16
       rowY += 18
@@ -796,7 +803,7 @@ export function drawGraph(
       `<g transform="translate(${n1(lx + 4.5)} ${rowY})">${statusGlyph(st, 0, false, 0)}</g>` +
       `<text x="${n1(lx + 13)}" y="${rowY}" dy=".35em">${esc(st)}</text>`,
     )
-    lx += itemW + 12
+    lx += itemW + 14
   }
   const inlineClosed = live && nodeStatuses.has('closed')
     ? `<g transform="translate(0 ${row + 21})">${statusGlyph('closed', width - 16 - 46, false, 0)}</g>` +
@@ -819,17 +826,18 @@ export function drawGraph(
     (presentStatuses.length > 0 ? ` · Statuses: ${presentStatuses.join(', ')}` : '')
 
   const statusAnimCss = liveMotion
-    ? `.p-ping{fill:none;stroke-width:1.4;transform-box:fill-box;transform-origin:center}` +
+    ? `.p-ping,.p-wait{transform-box:fill-box;transform-origin:center}` +
+      `.p-ping{fill:none;stroke-width:1.4;vector-effect:non-scaling-stroke}` +
       `.p-ping.working{stroke:var(--status-working);animation:gp-ring 2.8s ${easeOut} infinite}` +
       `.p-ping.coordinating{stroke:var(--status-coordinating);animation:gp-hex 3.4s ${easeOut} infinite}` +
-      `.p-wait{transform-box:fill-box;transform-origin:center;animation:gp-wait 3.6s ${easeInOut} infinite}` +
-      `.p-queue{animation:gp-queue 4.4s ${easeInOut} infinite}` +
-      `.p-pause{animation:gp-pause 4.8s ${easeInOut} infinite}` +
-      `.p-stop{animation:gp-stop 3.6s ${easeInOut} infinite}` +
-      `.p-alert{fill:var(--status-failed);animation:gp-alert 2.8s ${easeInOut} infinite}` +
-      `.p-sig{animation:gp-sig 3.2s ${easeInOut} infinite}` +
-      `@keyframes gp-ring{0%{transform:scale(.9);opacity:0}14%{opacity:.45}78%,100%{transform:scale(2.05);opacity:0}}` +
-      `@keyframes gp-hex{0%{transform:scale(.95);opacity:0}16%{opacity:.46}80%,100%{transform:scale(2.05);opacity:0}}` +
+      `.p-wait{animation:gp-wait 3.6s ease-in-out infinite}` +
+      `.p-queue{animation:gp-queue 4.4s ease-in-out infinite}` +
+      `.p-pause{animation:gp-pause 4.8s ease-in-out infinite}` +
+      `.p-stop{animation:gp-stop 3.6s ease-in-out infinite}` +
+      `.p-alert{fill:var(--status-failed);animation:gp-alert 2.8s ease-in-out infinite}` +
+      `.p-sig{animation:gp-sig 3.2s ease-in-out infinite}` +
+      `@keyframes gp-ring{0%{transform:scale(.9);opacity:0}16%{opacity:.48}80%,100%{transform:scale(1.85);opacity:0}}` +
+      `@keyframes gp-hex{0%{transform:scale(.95);opacity:0}18%{opacity:.48}82%,100%{transform:scale(1.85);opacity:0}}` +
       `@keyframes gp-wait{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(.78);opacity:.5}}` +
       `@keyframes gp-queue{0%,100%{opacity:.42}50%{opacity:.85}}` +
       `@keyframes gp-pause{0%,100%{opacity:1}50%{opacity:.48}}` +
@@ -837,7 +845,7 @@ export function drawGraph(
       `@keyframes gp-alert{0%,100%{opacity:.12}50%{opacity:.28}}` +
       `@keyframes gp-sig{0%,60%,100%{opacity:1}25%,40%{opacity:.25}}`
     : pausedMotion
-      ? `.p-pause{animation:gp-pause 4.8s ${easeInOut} infinite}@keyframes gp-pause{0%,100%{opacity:1}50%{opacity:.48}}`
+      ? `.p-pause{animation:gp-pause 4.8s ease-in-out infinite}@keyframes gp-pause{0%,100%{opacity:1}50%{opacity:.48}}`
       : ''
   const open =
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height + legendHeight}" width="100%" height="100%" font-family="system-ui, sans-serif">` +
@@ -853,20 +861,24 @@ export function drawGraph(
     'svg{--edge:color(display-p3 .451 .408 .353);--pill:color(display-p3 .988 .980 .960);--border:color(display-p3 .588 .549 .490);--ink:color(display-p3 .165 .137 .110);--accent:color(display-p3 .678 .455 .137);--tint:color(display-p3 .988 .953 .878);--packet:color(display-p3 .9733 .8825 .5954);--failed-tint:color(display-p3 .990 .945 .950);--status-closed:color(display-p3 .549 .490 .408);--status-killed:color(display-p3 .4529 .4435 .4255)}' +
     'svg[data-mode=dark]{--edge:color(display-p3 .647 .608 .553);--pill:color(display-p3 .153 .141 .125);--border:color(display-p3 .478 .439 .384);--ink:color(display-p3 .953 .937 .910);--accent:color(display-p3 .9166 .7493 .4652);--tint:color(display-p3 .216 .176 .122);--failed-tint:color(display-p3 .220 .125 .135);--status-closed:color(display-p3 .659 .608 .525);--status-killed:color(display-p3 .6169 .6044 .5792)}' +
     '@media(prefers-color-scheme:dark){svg:not([data-mode=light]){--edge:color(display-p3 .647 .608 .553);--pill:color(display-p3 .153 .141 .125);--border:color(display-p3 .478 .439 .384);--ink:color(display-p3 .953 .937 .910);--accent:color(display-p3 .9166 .7493 .4652);--tint:color(display-p3 .216 .176 .122);--failed-tint:color(display-p3 .220 .125 .135);--status-closed:color(display-p3 .659 .608 .525);--status-killed:color(display-p3 .6169 .6044 .5792)}}}' +
-    '.edge,.route,.route-base{fill:none;stroke-linecap:round}' +
+    '.edge,.route,.route-base,.coord-hex-outer,.arrival,.ripple,.origin-pulse,.presence,.presence-ring,.presence-x,.presence-slash,.presence-sig{fill:none}' +
+    '.edge,.route,.route-base,.presence.paused,.presence-slash,.presence-x,.presence-sig{stroke-linecap:round}' +
     '.history-edge{opacity:.64;transition:opacity .18s ease}.history-edge:hover{opacity:1}.history-edge:hover .edge{stroke:var(--accent)}.history-edge:hover .tip{fill:var(--accent)}' +
     '.edge{stroke:var(--edge);transition:stroke .18s ease}.tip{fill:var(--edge);transition:fill .18s ease}' +
     '.via-all{stroke-dasharray:6 5;stroke-linecap:butt}' +
-    '.route-base{stroke:var(--accent);opacity:.15}' +
+    (loopRoutes
+      ? `.route-base{stroke:var(--accent);opacity:.15;animation:gr ${ROUTE_LOOP_MS}ms ease-in-out ${loopDelay(ms, ROUTE_LOOP_MS)} infinite}@keyframes gr{0%,55%,100%{opacity:.13}24%{opacity:.26}}`
+      : '.route-base{stroke:var(--accent);opacity:.15}') +
     '.route{stroke:var(--accent)}.motion-route{stroke-dasharray:102 102}.tip-current{fill:var(--accent)}' +
     '.packet-tail{fill:var(--accent)}.packet-halo{fill:var(--packet)}.packet{fill:var(--packet);stroke:var(--accent);stroke-width:1.4;stroke-linejoin:round}' +
     '.pill{fill:var(--pill);stroke:var(--border);filter:url(#sh);transition:stroke .16s ease,fill .16s ease}' +
     '.node:hover>.pill{stroke:var(--accent)}' +
-    '.hive-grid{fill:var(--tint);fill-opacity:.18;stroke:var(--accent);stroke-opacity:.14;stroke-width:1;stroke-linejoin:round}' +
-    '.coord-hex-outer{fill:none;stroke:var(--status-coordinating);stroke-opacity:.32;stroke-width:1;stroke-linejoin:round}' +
-    '.coord-hex{fill:var(--tint);fill-opacity:.35;stroke:var(--status-coordinating);stroke-opacity:.78;stroke-width:1.75;stroke-linejoin:round}' +
-    '.coord-crown{fill:var(--status-coordinating);fill-opacity:.18;stroke:var(--status-coordinating);stroke-opacity:.68;stroke-width:1.15;stroke-linejoin:round}' +
-    '.node-hex-socket{fill:var(--tint);fill-opacity:.28;stroke:var(--border);stroke-opacity:.38;stroke-width:.85;stroke-linejoin:round}' +
+    '.hive-grid,.coord-hex-outer,.coord-hex,.coord-crown,.node-hex-socket{stroke-linejoin:round}' +
+    '.hive-grid{fill:var(--tint);fill-opacity:.18;stroke:var(--accent);stroke-opacity:.14;stroke-width:1}' +
+    '.coord-hex-outer{stroke:var(--status-coordinating);stroke-opacity:.32;stroke-width:1}' +
+    '.coord-hex{fill:var(--tint);fill-opacity:.35;stroke:var(--status-coordinating);stroke-opacity:.78;stroke-width:1.75}' +
+    '.coord-crown{fill:var(--status-coordinating);fill-opacity:.18;stroke:var(--status-coordinating);stroke-opacity:.68;stroke-width:1.15}' +
+    '.node-hex-socket{fill:var(--tint);fill-opacity:.28;stroke:var(--border);stroke-opacity:.38;stroke-width:.85}' +
     '.sender{fill:url(#sg);stroke:var(--accent);stroke-width:1.8}.recipient{stroke:var(--accent);stroke-width:1.5}' +
     '.quiet{stroke-dasharray:5 4}' +
     '.not-started .pill{opacity:.86}.closed .pill{opacity:.88}' +
@@ -874,7 +886,7 @@ export function drawGraph(
     '.stopped .pill{stroke:var(--status-stopped);stroke-dasharray:4 2}' +
     '.failed .pill{stroke:var(--status-failed);fill:var(--failed-tint)}' +
     '.unreachable .pill{stroke:var(--status-unreachable);stroke-dasharray:3 2.5}' +
-    '.arrival,.ripple,.origin-pulse{fill:none;stroke:var(--accent)}.arrival{stroke-width:4}.ripple{stroke-width:1.8}.origin-pulse{stroke-width:1.6}' +
+    '.arrival,.ripple,.origin-pulse{stroke:var(--accent)}.arrival{stroke-width:4}.ripple{stroke-width:1.8}.origin-pulse{stroke-width:1.6}' +
     '.name,.count{fill:var(--ink);text-anchor:middle;font-weight:600}.name{font-size:14px}.count{font-size:12px}' +
     '.badge{fill:var(--tint);stroke:var(--accent);filter:url(#sh)}' +
     '.chip rect{fill:var(--pill);stroke:var(--border)}.chip text{fill:var(--ink);opacity:.82;font-size:11.2px;font-weight:600;text-anchor:middle}' +
@@ -882,30 +894,32 @@ export function drawGraph(
     '.legend>text{fill:var(--ink);opacity:.72;font-size:12px}' +
     '.legend .pill{filter:none;stroke-dasharray:3.5 2.5;stroke-width:1.15}' +
     statusAnimCss +
-    '.presence{fill:none;stroke:var(--status-inactive);stroke-width:1.2}' +
-    '.presence-ring{fill:none;stroke:var(--status-waiting);stroke-width:1.2}' +
+    '.presence{stroke:var(--status-inactive);stroke-width:1.2}' +
+    '.presence-ring{stroke:var(--status-waiting);stroke-width:1.2}' +
     '.presence-ring.paused{stroke:var(--status-paused)}' +
-    '.presence.paused{stroke:var(--status-paused);stroke-width:1.4;stroke-linecap:round}' +
-    '.presence.not-started{stroke-dasharray:2 1.8;stroke:var(--status-inactive)}' +
+    '.presence.paused{stroke:var(--status-paused);stroke-width:1.4}' +
+    '.presence.not-started{stroke-dasharray:2.2 1.4;stroke-dashoffset:1.1;stroke:var(--status-inactive)}' +
     '.presence.closed{stroke:var(--status-closed);fill:var(--status-closed);fill-opacity:.14}' +
     '.presence-core.closed{fill:var(--status-closed)}' +
     '.presence.killed{stroke:var(--status-killed)}' +
-    '.presence-slash.killed{fill:none;stroke:var(--status-killed);stroke-width:1.3;stroke-linecap:round}' +
+    '.presence-slash.killed{stroke:var(--status-killed);stroke-width:1.3}' +
     '.presence.stopped{stroke:var(--status-stopped)}' +
     '.presence-core.stopped{fill:var(--status-stopped)}' +
-    '.presence-x{fill:none;stroke:var(--status-failed);stroke-width:1.6;stroke-linecap:round}' +
-    '.presence.unreachable{stroke:var(--status-unreachable);stroke-dasharray:2.4 1.6}' +
-    '.presence-sig.unreachable{fill:none;stroke:var(--status-unreachable);stroke-width:1.2;stroke-linecap:round}' +
+    '.presence-x{stroke:var(--status-failed);stroke-width:1.6}' +
+    '.presence.unreachable{stroke:var(--status-unreachable);stroke-dasharray:2.3 1.5;stroke-dashoffset:1.15}' +
+    '.presence-sig.unreachable{stroke:var(--status-unreachable);stroke-width:1.15}' +
+    '.presence-core.unreachable{fill:var(--status-unreachable)}' +
     ['working', 'coordinating', 'waiting'].map(status => `.presence.${status}{fill:var(--status-${status});stroke:none}`).join('') +
     '.reduced-route{display:none}' +
     '@media(prefers-reduced-motion:reduce){' +
     (liveMotion ? '.motion,.motion-route,.p-ping,.p-alert{display:none}' : '.motion,.motion-route{display:none}') + '.reduced-route{display:inline}' +
+    (loopRoutes ? '.route-base{animation:none;opacity:.15}' : '') +
     (liveMotion ? '.p-wait,.p-queue,.p-pause,.p-stop,.p-sig{animation:none;opacity:1}' : pausedMotion ? '.p-pause{animation:none;opacity:1}' : '') +
     '.history-edge,.edge,.tip,.pill{transition:none}}' +
     '</style>' +
     `<g clip-path="url(#stage)">` +
     (() => {
-      const r = 16
+      const r = 18
       const dx = r * 1.732
       const dy = r * 1.5
       const rosette = coordinator
@@ -919,13 +933,13 @@ export function drawGraph(
             [width / 2 + dx / 2, height / 2 + dy],
           ] as const).map(([hx, hy]) => hexPath(hx, hy, r)).join('')}"/>`
         : ''
-      const cornerCluster = (cx: number, cy: number) => {
+      const cornerCluster = (cx: number, cy: number, dir: 1 | -1) => {
         const cr = 10
-        const cdx = cr * 1.732
-        const cdy = cr * 1.5
+        const cdx = cr * 1.732 * dir
+        const cdy = cr * 1.5 * dir
         return `${hexPath(cx, cy, cr)}${hexPath(cx + cdx, cy, cr)}${hexPath(cx + cdx / 2, cy + cdy, cr)}`
       }
-      const corners = `<path class="hive-grid" opacity=".55" d="${cornerCluster(18, 16)}${cornerCluster(width - 36, height - 30)}"/>`
+      const corners = `<path class="hive-grid" opacity=".55" d="${cornerCluster(18, 18, 1)}${cornerCluster(width - 18, height - 18, -1)}"/>`
       return rosette + corners
     })() +
     `${ripples.join('')}</g>`

@@ -5473,7 +5473,11 @@ export const register: Register = on => {
     const mood = shown.mood ?? 'sleep'
     // Desktop recreates non-interactive <Svg> <img> siblings on every Pane render: continuous=true advances
     // hiveOffset to live wall-clock `now - clock.start` so recreated hive artwork resumes mid-animation.
-    const hiveOffset = phase(slot('hive'), shown.dir, `${shown.dir ? 'header' : 'empty'}/${mood}/${tabView}/${columns < 48 ? 's' : 'l'}`, now, false, true)
+    // The hive art is 44x22: a narrow pane draws it at 1x, a wide one at 2x, never at a blurring fractional scale.
+    const isCompactHive = columns < 48
+    const hiveWidth = isCompactHive ? 44 : 88
+    const hiveHeight = isCompactHive ? 22 : 44
+    const hiveOffset = phase(slot('hive'), shown.dir, `${shown.dir ? 'header' : 'empty'}/${mood}/${tabView}/${isCompactHive ? 's' : 'l'}`, now, false, true)
     if (current !== 'graph' || shown.posts.length === 0) {
       for (const part of ['route', 'live', 'timeline']) hideMotion(slot(part))
     }
@@ -5499,14 +5503,15 @@ export const register: Register = on => {
       return (
         <Box
           flexDirection="column"
+          alignItems="center"
           gap="sm"
           borderStyle="round"
           borderColor={error ? 'warning' : 'subtle'}
           borderDimColor
           paddingX="md"
-          paddingY="sm"
+          paddingY="md"
         >
-          {HeaderArt && <HeaderArt key="hive" source={hiveArt('sleep', hiveOffset)} alt="Sleeping bees" width={columns < 48 ? 56 : 88} height={columns < 48 ? 28 : 44} />}
+          {HeaderArt && <HeaderArt key="hive" source={hiveArt('sleep', hiveOffset)} alt="Sleeping bees" width={hiveWidth} height={hiveHeight} />}
           <Text size="heading" weight="semibold" color={error ? 'warning' : undefined}>{error || 'No swarm in this project'}</Text>
           {!error && <Text dimColor>Start one with /swarm:swarm and a task.</Text>}
         </Box>
@@ -6058,14 +6063,15 @@ export const register: Register = on => {
               paddingY="xs"
               minWidth={0}
             >
-              <Box flexDirection="row" alignItems="flex-start" columnGap="xs" minWidth={0}>
-                {HeaderArt && <Box flexShrink={0}><HeaderArt source={semanticIcon(attentionIconOf(item.kind, itemTone))} alt={formatAttentionKind(item.kind)} width={12} height={12} /></Box>}
-                <Box flexShrink={1} minWidth={0}>
-                  <Text>
-                    <Text weight="semibold" color={itemTone}>{formatAttentionKind(item.kind)}</Text>
-                    <Text>{`  ${item.text}`}</Text>
-                  </Text>
+              <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap="sm" minWidth={0}>
+                <Box flexDirection="row" alignItems="center" columnGap="xs" flexShrink={1} minWidth={0}>
+                  {HeaderArt && <Box flexShrink={0}><HeaderArt source={semanticIcon(attentionIconOf(item.kind, itemTone))} alt={formatAttentionKind(item.kind)} width={12} height={12} /></Box>}
+                  <Text size="caption" weight="semibold" color={itemTone} wrap="truncate-end">{formatAttentionKind(item.kind)}</Text>
                 </Box>
+                {item.seq > 0 && <Text size="caption" dimColor tabular>{`#${item.seq}`}</Text>}
+              </Box>
+              <Box flexShrink={1} minWidth={0}>
+                <Text>{item.text}</Text>
               </Box>
               {hasActions && (
               <Box flexDirection="row" gap="sm" flexWrap="wrap">
@@ -6393,7 +6399,7 @@ export const register: Register = on => {
       ]
       const visibleGroups = groups.filter(([, list]) => list.length > 0)
       body = (
-        <Box flexDirection="column" marginTop="sm" gap="sm">
+        <Box flexDirection="column" marginTop="sm" gap="md">
           {shown.members.length > 0 && <Box flexDirection="row" justifyContent="flex-end">{inactiveToggle(inactive.size)}</Box>}
           {shown.members.length === 0 ? (
             <Box flexDirection="row" alignItems="center" columnGap="xs" borderStyle="round" borderColor="subtle" borderDimColor paddingX="sm" paddingY="xs" minWidth={0}>
@@ -6423,7 +6429,7 @@ export const register: Register = on => {
                 Other: 'inactive',
               }
               return (
-                <Box key={title} flexDirection="column" gap="sm">
+                <Box key={title} flexDirection="column" gap="xs">
                   <Box flexDirection="row" alignItems="center" columnGap="xs" minWidth={0}>
                     {HeaderArt && (
                       <Box flexShrink={0}>
@@ -6432,7 +6438,9 @@ export const register: Register = on => {
                     )}
                     <Text size="caption" weight="semibold" dimColor tabular>{`${title} · ${list.length}`}</Text>
                   </Box>
-                  {[...list].sort(byName).map(card)}
+                  <Box flexDirection="column" gap="sm" minWidth={0}>
+                    {[...list].sort(byName).map(card)}
+                  </Box>
                 </Box>
               )
             })
@@ -6607,7 +6615,8 @@ export const register: Register = on => {
     }
 
     // Two lines of the heading's column: the pane's width less the hive's, at about 1.25 columns a heading character.
-    const titleRoom = 2 * Math.max(12, Math.floor((columns - (HeaderArt ? (columns < 48 ? 8 : 11) : 0)) / 1.25))
+    const hiveCols = isCompactHive ? 6 : 11
+    const titleRoom = 2 * Math.max(12, Math.floor((columns - (HeaderArt ? hiveCols : 0)) / 1.25))
     const isTitleCut = visualWidth(shown.title) > titleRoom
     const activeSummary = [
       coordinating > 0 ? `${coordinating} coordinating` : '',
@@ -6620,15 +6629,15 @@ export const register: Register = on => {
     const budgetTone: BarTone = budgetRatio >= 0.9 ? 'error' : budgetRatio >= 0.75 ? 'warning' : 'accent'
     const isHeaderLive = !browsed && !shown.isClosed && !shown.isPaused
     const budgetBarWidth = columns < 40 ? 80 : columns < 80 ? 120 : 180
-    const dividerWidth = Math.max(160, Math.min(4096, Math.round(columns * 8.77)))
+    const dividerWidth = Math.max(160, Math.min(4096, Math.round((columns - 1) * 8.5)))
     const budgetOffset = phase(slot('budget'), shown.dir, `${budgetPercent}/${budgetTone}/${isHeaderLive}/${tabView}/${budgetBarWidth}`, now)
 
     return (
       <Box flexDirection="column" minWidth={0}>
         <Box flexDirection="row" alignItems="center" columnGap="sm" minWidth={0}>
-          {/* A narrow pane gives the title the hive's room. The host clamps no lines, so a title longer than two lines of
-              its column is cut at a word, and the whole of it is one press away. */}
-          {HeaderArt && <Box flexShrink={0}><HeaderArt key="hive" source={hiveArt(mood, hiveOffset)} alt={`Swarm hive: ${shown.mood ?? 'sleep'}`} width={columns < 48 ? 56 : 88} height={columns < 48 ? 28 : 44} /></Box>}
+          {/* A narrow pane gives the title the hive's room while keeping exact integer pixel scaling (1x or 2x).
+              The host clamps no lines, so a title longer than two lines of its column is cut at a word. */}
+          {HeaderArt && <Box flexShrink={0}><HeaderArt key="hive" source={hiveArt(mood, hiveOffset)} alt={`Swarm hive: ${shown.mood ?? 'sleep'}`} width={hiveWidth} height={hiveHeight} /></Box>}
           <Box flexDirection="column" gap="xs" flexGrow={1} flexShrink={1} minWidth={0}>
             <Text size="heading" weight="semibold" wrap="wrap">{isTitleCut && titleOpen !== shown.dir ? clip(shown.title, titleRoom) : shown.title}</Text>
             {isTitleCut && (
@@ -6670,32 +6679,34 @@ export const register: Register = on => {
             <Box flexShrink={1} minWidth={0}><Text color="warning">{error}</Text></Box>
           </Box>
         )}
-        <Box flexDirection="row" columnGap="sm" rowGap="xs" flexWrap="wrap" alignItems="center" marginTop="xs">
-          <Text weight="medium" dimColor>Run</Text>
-          {/* At an end of the history the list showed, the step is text, as a replay step that leads nowhere is. */}
-          {runEdge.dir === shown.dir && runEdge.older === false
-            ? <Text key="run-prev" dimColor>‹ Prev run</Text>
-            : <Button key="run-prev" plain label="‹ Prev run" onPress={async () => { await browse($, 1); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) }} />}
-          {runEdge.dir === shown.dir && runEdge.newer === false
-            ? <Text key="run-next" dimColor>Next run ›</Text>
-            : <Button key="run-next" plain label="Next run ›" onPress={async () => { await browse($, -1); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) }} />}
-          <Button key="run-export" plain dimColor hover={{ scope: 'run-export', dimColor: false }} label={exportingRun !== 0 ? 'Exporting…' : 'Export MD'} onPress={() => exportRun($, shown.dir)} />
-          {isDriven && (
-            <Button
-              key="run-pause"
-              plain
-              dimColor={!shown.isPaused}
-              hover={shown.isPaused ? undefined : { scope: 'run-pause', dimColor: false }}
-              label={shown.isPaused ? 'Resume run' : 'Pause run'}
-              onPress={() => control($, shown.dir, shown.isPaused ? ['resume'] : ['pause', 'paused from the pane'])}
-            />
-          )}
-          {browsed && <Text weight="semibold" color="warning">Not the live run · read-only</Text>}
-          {browsed && <Button key="run-live" plain label="Back to live run" onPress={async () => { await browse($, 0); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) }} />}
+        <Box flexDirection="row" justifyContent="space-between" columnGap="sm" rowGap="xs" flexWrap="wrap" alignItems="center" marginTop="xs" minWidth={0}>
+          <Box flexDirection="row" columnGap="sm" rowGap="xs" flexWrap="wrap" alignItems="center" flexShrink={1} minWidth={0}>
+            <Text size="caption" weight="semibold" dimColor>Run</Text>
+            {/* At an end of the history the list showed, the step is text, as a replay step that leads nowhere is. */}
+            {runEdge.dir === shown.dir && runEdge.older === false
+              ? <Text key="run-prev" dimColor>‹ Prev run</Text>
+              : <Button key="run-prev" plain label="‹ Prev run" onPress={async () => { await browse($, 1); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) }} />}
+            {runEdge.dir === shown.dir && runEdge.newer === false
+              ? <Text key="run-next" dimColor>Next run ›</Text>
+              : <Button key="run-next" plain label="Next run ›" onPress={async () => { await browse($, -1); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) }} />}
+            <Button key="run-export" plain dimColor hover={{ scope: 'run-export', dimColor: false }} label={exportingRun !== 0 ? 'Exporting…' : 'Export MD'} onPress={() => exportRun($, shown.dir)} />
+            {isDriven && (
+              <Button
+                key="run-pause"
+                plain
+                dimColor={!shown.isPaused}
+                hover={shown.isPaused ? undefined : { scope: 'run-pause', dimColor: false }}
+                label={shown.isPaused ? 'Resume run' : 'Pause run'}
+                onPress={() => control($, shown.dir, shown.isPaused ? ['resume'] : ['pause', 'paused from the pane'])}
+              />
+            )}
+            {browsed && <Text weight="semibold" color="warning">Not the live run · read-only</Text>}
+            {browsed && <Button key="run-live" plain label="Back to live run" onPress={async () => { await browse($, 0); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) }} />}
+          </Box>
           <Button key="pane-close" plain dimColor hover={{ scope: 'pane-close', dimColor: false }} label="Close" onPress={() => void $.ui.close({ id: PANE }).catch(() => undefined)} />
         </Box>
         {HeaderArt && (
-          <Box marginTop="xs">
+          <Box marginTop="xs" alignItems="center">
             <HeaderArt source={hexDivider(dividerWidth)} alt="Section divider" width={dividerWidth} height={9} />
           </Box>
         )}
