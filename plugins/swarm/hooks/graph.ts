@@ -266,6 +266,9 @@ let routeCache: { layout: string; routes: Map<string, Route> } = { layout: '', r
 const esc = (text: string) =>
   text.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`)
 const n1 = (value: number) => value.toFixed(1)
+// Approximate 12px system-ui advances, so legend items wrap where their text really ends.
+const GLYPH_ADVANCES = [['iltrfj., ', 4], ['mw', 8.6]] as const
+const DEFAULT_ADVANCE = 6.6
 // Line width grows with the count and stays readable for one mention and for fifty.
 const weightOf = (count: number) => Math.min(4.6, 1.3 + 0.75 * Math.log2(Math.max(1, count)))
 
@@ -787,15 +790,8 @@ export function drawGraph(
   let rowY = row + 42
   let statusRows = rowStatuses.length > 0 ? 1 : 0
   const statusLegendParts: string[] = []
-  const labelWidth = (text: string) => {
-    let w = 0
-    for (const ch of text) {
-      if ('iltrfj., '.includes(ch)) w += 4
-      else if ('mw'.includes(ch)) w += 8.6
-      else w += 6.6
-    }
-    return w
-  }
+  const labelWidth = (text: string): number =>
+    [...text].reduce((w, ch) => w + (GLYPH_ADVANCES.find(([glyphs]) => glyphs.includes(ch))?.[1] ?? DEFAULT_ADVANCE), 0)
   for (const st of rowStatuses) {
     const itemW = 14 + labelWidth(st)
     if (lx > 16 && lx + itemW > width - 12) {

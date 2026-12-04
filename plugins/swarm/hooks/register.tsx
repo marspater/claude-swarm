@@ -5473,7 +5473,11 @@ export const register: Register = on => {
     const mood = shown.mood ?? 'sleep'
     // Desktop recreates non-interactive <Svg> <img> siblings on every Pane render: continuous=true advances
     // hiveOffset to live wall-clock `now - clock.start` so recreated hive artwork resumes mid-animation.
-    const hiveOffset = phase(slot('hive'), shown.dir, `${shown.dir ? 'header' : 'empty'}/${mood}/${tabView}/${columns < 48 ? 's' : 'l'}`, now, false, true)
+    // The hive art is 44x22: a narrow pane draws it at 1x, a wide one at 2x, never at a blurring fractional scale.
+    const isCompactHive = columns < 48
+    const hiveWidth = isCompactHive ? 44 : 88
+    const hiveHeight = isCompactHive ? 22 : 44
+    const hiveOffset = phase(slot('hive'), shown.dir, `${shown.dir ? 'header' : 'empty'}/${mood}/${tabView}/${isCompactHive ? 's' : 'l'}`, now, false, true)
     if (current !== 'graph' || shown.posts.length === 0) {
       for (const part of ['route', 'live', 'timeline']) hideMotion(slot(part))
     }
@@ -5496,8 +5500,6 @@ export const register: Register = on => {
 
     if (shown.dir === '') {
       hideMotion(slot('budget'))
-      const hiveWidth = columns < 48 ? 44 : 88
-      const hiveHeight = columns < 48 ? 22 : 44
       return (
         <Box
           flexDirection="column"
@@ -6613,9 +6615,7 @@ export const register: Register = on => {
     }
 
     // Two lines of the heading's column: the pane's width less the hive's, at about 1.25 columns a heading character.
-    const hiveWidth = columns < 48 ? 44 : 88
-    const hiveHeight = columns < 48 ? 22 : 44
-    const hiveCols = columns < 48 ? 6 : 11
+    const hiveCols = isCompactHive ? 6 : 11
     const titleRoom = 2 * Math.max(12, Math.floor((columns - (HeaderArt ? hiveCols : 0)) / 1.25))
     const isTitleCut = visualWidth(shown.title) > titleRoom
     const activeSummary = [

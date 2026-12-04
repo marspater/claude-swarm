@@ -388,15 +388,20 @@ export function liveIndicator(elapsed: number): string {
 
 export type EmblemState = 'working' | 'coordinating' | 'paused' | 'attention' | 'idle' | 'closed'
 
+const EMBLEM_TONE = {
+  working: 'working',
+  coordinating: 'coordinating',
+  paused: 'paused',
+  attention: 'waiting',
+  idle: 'inactive',
+  closed: 'inactive',
+} as const satisfies Record<EmblemState, StatusToken>
+const ACTIVE_EMBLEM_STATES: readonly EmblemState[] = ['working', 'coordinating', 'attention']
+
 /** Compact geometric 3-cell honeycomb emblem on an exact shared-edge hexagonal lattice for chat buttons, banners, and the minimized widget. */
 export function swarmEmblem(state: EmblemState, elapsed = 0): string {
-  const tone: StatusToken =
-    state === 'working' ? 'working'
-      : state === 'coordinating' ? 'coordinating'
-        : state === 'paused' ? 'paused'
-          : state === 'attention' ? 'waiting'
-            : 'inactive'
-  const active = state === 'working' || state === 'coordinating' || state === 'attention'
+  const tone = EMBLEM_TONE[state]
+  const active = ACTIVE_EMBLEM_STATES.includes(state)
 
   // Three interlocking pointy-top hexagons (R=3.2, w=2.8) sharing exact vertices and edges, centered at (10, 10) in 20x20.
   const hexTop = 'M10 4.4L12.8 6V9.2L10 10.8L7.2 9.2V6Z'
@@ -506,11 +511,9 @@ export function progressBar(
     ? `<rect class="shimmer" x="0" y="0" width="${shineW}" height="6" fill="url(#sg)"/>`
     : ''
 
-  const fillGroup =
-    fillW > 0
-      ? `<rect x="0" y="0" width="${fillW}" height="6" rx="3" fill="var(--fill)"/>` +
-        (sheen || notches || shimmer ? `<g clip-path="url(#bf)">${sheen}${notches}${shimmer}</g>` : '')
-      : ''
+  const fillOverlay = `${sheen}${notches}${shimmer}`
+  const clippedOverlay = fillOverlay ? `<g clip-path="url(#bf)">${fillOverlay}</g>` : ''
+  const fillGroup = fillW > 0 ? `<rect x="0" y="0" width="${fillW}" height="6" rx="3" fill="var(--fill)"/>${clippedOverlay}` : ''
 
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} 6" width="${w}" height="6"><style>${style}</style>${defs}` +
