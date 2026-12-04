@@ -29,13 +29,14 @@ export type BoardInput = {
   brief?: string
   paths?: string
   needs?: unknown
+  dead_ends?: unknown
 }
-export const BOARD_FIELDS = ['member', 'seq', 'text', 'commit', 'title', 'name', 'newName', 'options', 'out', 'outcome', 'candidate', 'rejects', 'findings', 'rulings', 'answers', 'declares', 'ask', 're', 'uncovered', 'handback', 'brief', 'paths', 'needs'] as const
+export const BOARD_FIELDS = ['member', 'seq', 'text', 'commit', 'title', 'name', 'newName', 'options', 'out', 'outcome', 'candidate', 'rejects', 'findings', 'rulings', 'answers', 'declares', 'ask', 're', 'uncovered', 'handback', 'brief', 'paths', 'needs', 'dead_ends'] as const
 // A verdict's fields, a READY's and a post's, each to the one action that takes it: the board reads these, never the words of the text.
 export const FIELD_ACTION = {
   outcome: 'verdict', candidate: 'verdict', rejects: 'verdict', findings: 'verdict', rulings: 'verdict', answers: 'ready', declares: 'ready', uncovered: 'ready',
-  handback: 'post', needs: 'post',
-} as const satisfies Partial<Record<keyof BoardInput, 'verdict' | 'ready' | 'post'>>
+  handback: 'post', needs: 'post', dead_ends: 'handover',
+} as const satisfies Partial<Record<keyof BoardInput, 'verdict' | 'ready' | 'post' | 'handover'>>
 // The actions that write a post, each of which says whether it asks something: the board reads `ask` and `re`, never the words.
 const QUESTION_ACTIONS: ReadonlySet<string> = new Set(['post', 'ready', 'revise'])
 /**
@@ -65,7 +66,7 @@ export const VERDICT_FIELDS = ACTION_FIELDS.filter(field => FIELD_ACTION[field] 
 // The board writes that end a member's report: what its turn may close on (see `closingWrite`).
 export const REPORT_ACTIONS: ReadonlySet<string> = new Set(['post', 'ready', 'revise', 'verdict'])
 // A member's reports, the board actions a pause or a member's own budget pause still lets through: nothing else saves them.
-export const PAUSE_REPORTS: ReadonlySet<string> = new Set(['ready', 'post', 'verdict'])
+export const PAUSE_REPORTS: ReadonlySet<string> = new Set(['ready', 'post', 'verdict', 'handover'])
 // What answers without changing the board: the hive shows its caller inspecting.
 export const BOARD_READS = ['read', 'show', 'status', 'plan', 'attention']
 export const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
@@ -88,7 +89,7 @@ export function showArgs(e: BoardInput): string[] | { deny: string } {
 export const COORDINATOR_TAKES: Record<string, [needs: string[], may: string[]]> = {
   init: [['name', 'title'], []], member: [['name'], ['options']], limit: [[], ['options']], grant: [['name', 'paths'], ['re']], dispatch: [[], []], plan: [[], []], attention: [[], []],
   post: [['text', 'ask'], ['re', 'brief']], read: [[], []], show: [[], ['member', 'seq']], confirm: [['name', 'seq'], []], retry: [['name'], []],
-  replace: [['name', 'newName'], ['options']], pause: [[], ['text']], resume: [[], ['name']], status: [[], []], close: [[], ['text']],
+  replace: [['name', 'newName'], ['options']], pause: [[], ['text']], resume: [[], ['name']], handover: [['name'], []], status: [[], []], close: [[], ['text']],
   export: [[], ['out']],
 }
 

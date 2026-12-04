@@ -8213,15 +8213,15 @@ test('token-economy #1 & #2: auto-injects roster model on spawn and registers co
   // #2: compressed board schema preserves isDeferred: false, all 10 properties and 19 actions
   expect(boardSpec).toBeDefined()
   expect(boardSpec!.isDeferred).toBe(false)
-  expect(Object.keys(boardSpec!.inputSchema.properties).sort()).toEqual(['action', 'answers', 'ask', 'brief', 'candidate', 'commit', 'declares', 'findings', 'handback', 'member', 'name', 'needs', 'newName', 'options', 'out', 'outcome', 'paths', 're', 'rejects', 'rulings', 'seq', 'text', 'title', 'uncovered'])
-  expect(boardSpec!.inputSchema.properties.action!.enum!.length).toBe(21)
+  expect(Object.keys(boardSpec!.inputSchema.properties).sort()).toEqual(['action', 'answers', 'ask', 'brief', 'candidate', 'commit', 'dead_ends', 'declares', 'findings', 'handback', 'member', 'name', 'needs', 'newName', 'options', 'out', 'outcome', 'paths', 're', 'rejects', 'rulings', 'seq', 'text', 'title', 'uncovered'])
+  expect(boardSpec!.inputSchema.properties.action!.enum!.length).toBe(22)
   // a verdict's finding names its root cause from the closed set, and the schema takes no other value
   expect(JSON.stringify(boardSpec!.inputSchema.properties.findings)).toContain('"cause":{"enum":["compile","unit","integration","seam","hygiene","spec-miss","design","review","infra"]')
   expect(boardSpec!.inputSchema.properties.action!.enum).toContain('dispatch')
   const totalDescLen = boardSpec!.description.length + Object.values(boardSpec!.inputSchema.properties).reduce((n, p) => n + (p.description?.length ?? 0), 0)
   // 0.4.12 added what ask, re and uncovered mean (about 160 characters): a post's question is a field, never its words
   // 0.4.13 added `brief` (about 30 characters): whom a post briefs is a field, never its heading
-  expect(totalDescLen).toBeLessThan(760)
+  expect(totalDescLen).toBeLessThan(800)
 
   // #1: omitting model auto-injects roster's opus model; explicit wrong model is still denied
   const baseSpawn = {
@@ -11618,4 +11618,84 @@ test('verify.py checks is refused to the coordinator, to members and to any othe
   expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" checks`, agentId: 'a1' })).deny).toContain('coordinator\'s')
   expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" limit detached_checks=off` })).deny).toBeUndefined()
   expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" checks` })).deny).toBeUndefined()
+})
+
+test('M3: handover tool validation, stop prompt, context cap, guard, and pane handover link', async ($, on) => {
+  const reads: string[] = []
+  const stdins: string[] = []
+  const state = {
+    title: 'M3',
+    policy: { wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '', accept: 'coordinator', close: 'coordinator', handover: 'on', context_cap: '120000' },
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      w: { role: 'worker', id: 'w1', held: 130_000, handover: 2, last_read_seq: 1 },
+      e: { role: 'worker', profile: 'explorer', writes: '0', id: 'e1', held: 205_000, last_read_seq: 1 },
+      v: { role: 'verifier', id: 'v1', held: 130_000, last_read_seq: 1 },
+    },
+  }
+  const { answer, board } = owning(on, {
+    board: () => posts({ agent: 'coordinator', to: ['w'], text: '@w BRIEF' }),
+    roster: () => JSON.stringify(state),
+    read: p => { reads.push(p); return undefined },
+  })
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({
+    value: [
+      { id: 'w1', description: '@w', type: 'swarm:worker', status: 'running' },
+      { id: 'e1', description: '@e', type: 'swarm:explorer', status: 'running' },
+      { id: 'v1', description: '@v', type: 'swarm:verifier', status: 'running' },
+    ] as never,
+  }))
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {}, policy: state.policy, quiet: null }))
+    if (e.argv[3] === 'handover') {
+      stdins.push(String(e.init?.stdin ?? ''))
+      return answer(`${OWNED}/handovers/w-3.json\n`)
+    }
+    return answer(board(e))
+  })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+  await clock.advance(2000)
+
+  // Handover tool validates dead_ends
+  expect((await toolCall($, { tool: 'mcp__swarm__board', action: 'handover', dead_ends: ['1', '2', '3', '4'], agentId: 'w1' })).deny).toContain('at most three')
+  expect((await toolCall($, { tool: 'mcp__swarm__board', action: 'handover', dead_ends: ['a'.repeat(281)], agentId: 'w1' })).deny).toContain('280 characters')
+  const okHo = await toolCall($, { tool: 'mcp__swarm__board', action: 'handover', dead_ends: ['tried x'], agentId: 'w1' })
+  expect(okHo.deny).toBeUndefined()
+  expect(stdins.at(-1)).toBe(JSON.stringify({ dead_ends: ['tried x'] }))
+
+  // Specialist stop prompt asks for dead_ends when handover=on
+  const specDeny = (await toolCall($, { tool: 'Bash', command: 'ls', agentId: 'e1' })).deny ?? ''
+  expect(specDeny).toContain('handover')
+  expect(specDeny).toContain('dead_ends')
+
+  // Capped worker: Edit / rm / git -c / $(x) denied; git commit / ready / board tool allowed; verifier not stopped
+  expect((await toolCall($, { tool: 'Edit', file_path: '/project/a.ts', old_string: 'a', new_string: 'b', agentId: 'w1' })).deny).toContain('handover')
+  expect((await toolCall($, { tool: 'Bash', command: 'rm x', agentId: 'w1' })).deny).toContain('handover')
+  expect((await toolCall($, { tool: 'Bash', command: 'git -c a=b status', agentId: 'w1' })).deny).toContain('handover')
+  expect((await toolCall($, { tool: 'Bash', command: 'git commit -m "$(x)"', agentId: 'w1' })).deny).toContain('handover')
+  expect((await toolCall($, { tool: 'Bash', command: 'git commit -m "m"', agentId: 'w1' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" ready w --no-ask HEAD --uncovered='["x"]'`, agentId: 'w1' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Read', file_path: '/project/a.ts', agentId: 'v1' })).deny).toBeUndefined()
+
+  // Guard: handover other refused, handover self allowed
+  expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" handover e`, agentId: 'v1' })).deny).toContain('acts only as itself')
+  expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" handover v`, agentId: 'v1' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" handover w`, agentId: 'w1' })).deny).toBeUndefined()
+
+  // Pane draws handover Link/text and never reads /handovers/
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-members' })
+  await clock.advance(2000)
+  const links = await ui.findAll({ type: 'Link' })
+  const pathText = await ui.find({ type: 'Text', text: /\/handovers\/w-2\.json/ })
+  expect(
+    links.some(l => String(l.props.href ?? '').endsWith('/handovers/w-2.json'))
+    || pathText !== undefined,
+  ).toBe(true)
+  expect(reads.some(p => p.includes('/handovers/'))).toBe(false)
+  await ui.unmount()
 })

@@ -56,10 +56,22 @@ export const LEGACY_POLICY: Policy = {
   protected: '',
   accept: 'coordinator',
   close: 'coordinator',
+  handover: 'off',
+  context_cap: '',
 }
 
+/** Token ceiling for KIND under optional CAP, or undefined. Mirrors board.py context_stop. */
+export function contextStop(kind: string, cap?: number): number | undefined {
+  if (kind === 'verifier') return undefined
+  const stops: number[] = []
+  if (READ_ONLY_KINDS.has(kind)) stops.push(CONTEXT_STOP)
+  if (typeof cap === 'number' && Number.isFinite(cap) && cap > 0) stops.push(cap)
+  return stops.length > 0 ? Math.min(...stops) : undefined
+}
+const READ_ONLY_KINDS: ReadonlySet<string> = new Set(['explorer', 'architect', 'investigator'])
+
 export type WakeOccasion =
-  | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'partial'>; consult: boolean; policy: Policy }
+  | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'partial'>; consult: boolean; ceiling?: boolean; policy: Policy }
   | { on: 'turn-end'; status: string; handback: boolean; policy: Policy }
   | { on: 'unstarted'; policy: Policy }
   | { on: 'idle' }
@@ -80,9 +92,9 @@ export function wakesCoordinator(occasion: WakeOccasion): string | null {
       if (post.outcome === 'pass' && policy.accept === 'preapproved' && post.partial !== true) return null
       return 'unread'
     }
-    if (post.handback === true) return policy.wake_on_turn_end === 'on' ? 'unread' : null
+    if (post.handback === true) return occasion.ceiling || policy.wake_on_turn_end === 'on' ? 'unread' : null
     if (post.kind === 'ready') {
-      if (consult || (Array.isArray(post.uncovered) && post.uncovered.length > 0) || post.owes_prepare === true || policy.wake_on_ready === 'on') {
+      if (occasion.ceiling || consult || (Array.isArray(post.uncovered) && post.uncovered.length > 0) || post.owes_prepare === true || policy.wake_on_ready === 'on') {
         return 'unread'
       }
       return null
@@ -371,6 +383,9 @@ export type Roster = Record<
     size?: string
     paths?: string
     isolated?: string
+    handover?: number
+    ceiling?: string
+    dead_ends?: string[]
     id?: string
     killed?: string
     /** The members whose READY it waits for, comma-separated. */
@@ -728,6 +743,8 @@ export function parse(
       detail: isClosed ? (status !== 'closed' || member.role === 'coordinator' ? '' : reported.get(name) ?? 'No outcome recorded') : isZombie ? `still ${zombie.status} (${zombie.id})` : detailOf(status, hint, Boolean(state.paused), isMemberPaused),
       ...(isMemberPaused ? { isPaused: true as const } : {}),
       ...(isHeavy ? { isHeavy: true as const } : {}),
+      ...(typeof member.handover === 'number' && Number.isInteger(member.handover) && member.handover > 0 ? { handover: member.handover } : {}),
+      ...(typeof member.ceiling === 'string' ? { ceiling: member.ceiling } : {}),
       ...(isZombie ? { isZombie: true as const } : {}),
       ...(Array.isArray(member.spent_as) ? { spentAs: member.spent_as.filter((key): key is string => typeof key === 'string') } : {}),
       // The board counts over its whole journal; the posts read here are only the newest of a long board.

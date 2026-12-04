@@ -13,6 +13,7 @@ Everything a swarm says goes on one append-only board. There are no private mess
 | Report done | `BOARD ready <name> [--ask\|--no-ask] [--re=N[,N]] [<commit>\|HEAD] [--answers=JSON] [--declare=KIND:TARGET ...] [--uncovered=JSON]` with the report on stdin | `action: "ready"`, `text`, `ask`, `re`, `commit`, `answers`, `declares`, `uncovered` |
 | Give a verdict (verifier) | `BOARD verdict <name>` with a JSON object on stdin | `action: "verdict"`, `outcome`, `candidate`, `rejects`, `findings`, `rulings`, `re` (CLI `--re=N[,N]`: the questions it answers), `text` (its note) |
 | Withdraw a report | `BOARD revise <name> --ask\|--no-ask [--re=N[,N]] [<reason>]` | `action: "revise"`, `text`, `ask`, `re` |
+| Write a handover record | `BOARD handover <name>` (member passes `{"dead_ends": [...]}` on stdin; coordinator passes `{}`) | `action: "handover"` (member: `dead_ends`; coordinator: `name`) |
 | Read history without marking it read | `BOARD show [<name> \| --post=N]` | `action: "show"`, optional `member` or `seq` |
 
 `ready` and `revise` are a worker's reports, a designer's included. The board refuses them from a verifier, whose verdict is the `verdict` action, and from you: you confirm a finding with `BOARD confirm <name> <seq>`.

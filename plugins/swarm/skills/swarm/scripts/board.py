@@ -29,6 +29,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off]  prints the run folder i
        board.py DIR rearm TURN_MS ID...           after agent ID's turn of TURN_MS: wake it again for mentions it left unread
        board.py DIR pause [REASON]                 pause automation while awaiting a decision
        board.py DIR resume [NAME | --budget]       resume automation, or one member its own token budget paused; --budget lifts only a pause the budget set
+       board.py DIR handover NAME                  write a handover record for NAME, reading optional {"dead_ends": [...]} on stdin
        board.py DIR bind KEY                       bind this run to a private lookup key
        board.py .swarm restore KEY                 find the run for a private lookup key
        board.py .swarm adopt KEY NAME [HINT]       bind the one open run that has member NAME; exit 3 when ambiguous, 4 when an open run lacks it, 5 when HINT names an ineligible run
@@ -40,7 +41,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off]  prints the run folder i
        board.py DIR account TURN_HASH ACTOR_KEY TOKENS  record a completed turn once
        board.py DIR status                        members, unread counts, who mentioned whom
        board.py DIR export [--out=PATH]           write a Markdown report of the run (default DIR/summary.md; PATH stays inside the project or run) and print its path
-       board.py .swarm stats [--runs=N] [--json]  one row per run, archived ones too, newest first: tokens by role and by wake, coordinator context at the first dispatch, failed verdicts, ceiling stops, compactions, refusals, elapsed time; --json adds each run's finding causes, coordinator turns (decided, relayed, noop, by wake), candidates, verifier starts, seconds from the last READY to each verdict, replaced members, widened claims and policy; reads only, takes no lock, is no board tool
+       board.py .swarm stats [--runs=N] [--json]  one row per run, archived ones too, newest first: tokens by role and by wake, coordinator context at the first dispatch, failed verdicts, ceiling stops, compactions, refusals, elapsed time; --json adds each run's finding causes, coordinator turns (decided, relayed, noop, by wake), candidates, verifier starts, seconds from the last READY to each verdict, replaced members, widened claims, handovers, reconstruction, workers and policy; reads only, takes no lock, is no board tool
        board.py .swarm prune [--days=N] [--dry-run]  remove integration checkouts no candidate needs, archive closed runs idle for N days (default 14)
        board.py DIR tail [BYTES]                  the newest whole posts of board.jsonl within BYTES (default 3000000), raw
 
@@ -356,7 +357,7 @@ ARG_COUNTS = {
     "pause": (0, None), "resume": (0, 1), "close": (0, 1), "kill": (0, None), "status": (0, 0), "account": (3, 6), "tail": (0, 1),
     "event": (1, 2), "checks": (0, 1),
     "prune": (0, 2), "sync": (1, 2), "export": (0, 1),
-    "grant": (2, 3), "approve": (1, 1),
+    "grant": (2, 3), "approve": (1, 1), "handover": (1, 1),
 }
 READ_COMMANDS = {"show", "status", "plan", "attention", "wake", "export"}
 USAGE = __doc__.split("\n\n")[1]
@@ -512,7 +513,10 @@ POLICY = {
     "protected": (None, "", ""),
     "accept": (("user", "coordinator", "preapproved"), "coordinator", "coordinator"),
     "close": (("user", "coordinator", "preapproved"), "coordinator", "coordinator"),
+    "handover": (("on", "off"), "on", "off"),
+    "context_cap": (None, "", ""),
 }
+CONTEXT_CAP = re.compile(r"[1-9][0-9]{4,6}")
 INIT_ONLY_POLICY = {"accept", "close"}
 POLICY_ARG = re.compile(r"(%s)=(\S*)" % "|".join(POLICY))
 POLICY_TAIL = re.compile(r"(?<!\S)(%s)=(\S*)\Z" % "|".join(POLICY))
@@ -542,11 +546,170 @@ def policy_of(state):
     resolved = {}
     for key, (allowed, _new, legacy) in POLICY.items():
         val = stored.get(key)
-        if allowed is None:
+        if key == "context_cap":
+            resolved[key] = val if isinstance(val, str) and CONTEXT_CAP.fullmatch(val) else legacy
+        elif allowed is None:
             resolved[key] = val if isinstance(val, str) else legacy
         else:
             resolved[key] = val if val in allowed else legacy
+    if resolved.get("handover") != "on":
+        resolved["context_cap"] = ""
     return resolved
+
+
+def cap(state):
+    """Configured context_cap as int, or None when unset or handover is off."""
+    val = policy_of(state).get("context_cap", "")
+    return int(val) if CONTEXT_CAP.fullmatch(val) else None
+
+
+def context_stop(kind, cap_val=None):
+    """Token ceiling for KIND under optional integer CAP_VAL, or None. Mirrors hooks/roster.ts contextStop."""
+    if kind == "verifier":
+        return None
+    stops = []
+    if kind in READ_ONLY:
+        stops.append(CONTEXT_STOP)
+    if isinstance(cap_val, int) and not isinstance(cap_val, bool):
+        stops.append(cap_val)
+    return min(stops) if stops else None
+
+
+def handover_path(d, name, n):
+    """Absolute path of NAME's Nth handover record under run folder D."""
+    return os.path.join(os.path.abspath(d), "handovers", "%s-%d.json" % (name, n))
+
+
+def write_handover(d, state, posts, name, reason, successor=None, ready=None, *, swallow_error=False, out=None, **extra):
+    """Build and write a version-1 handover record for NAME, set member.handover, and emit the handover event."""
+    members = state["members"]
+    if name == COORDINATOR and reason != "milestone":
+        raise ValueError("coordinator handover is only valid for milestone")
+    member = members[name]
+    n = (member.get("handover") if type(member.get("handover")) is int else 0) + 1
+    written_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    if "revision" in extra:
+        revision = extra["revision"]
+        revision_from = extra.get("revision_from")
+        ready_seq = extra.get("ready_seq")
+    else:
+        standing_ready = ready if ready is not None else readiness(members, posts).get(name)
+        if standing_ready and standing_ready.get("revision"):
+            revision, revision_from, ready_seq = standing_ready["revision"], "ready", standing_ready.get("seq")
+        elif member.get("stood"):
+            revision, revision_from, ready_seq = member["stood"], "stood", None
+        elif state.get("start"):
+            revision, revision_from, ready_seq = state["start"], "start", None
+        else:
+            revision = revision_from = ready_seq = None
+    candidate_obj = table_of(d)
+    candidate_id = candidate_obj.get("candidate") if isinstance(candidate_obj, dict) else None
+    verified = bool(
+        isinstance(candidate_obj, dict) and revision is not None
+        and (candidate_obj.get("verified_by") or candidate_obj.get("accepted"))
+        and isinstance(candidate_obj.get("inputs"), dict)
+        and isinstance(candidate_obj["inputs"].get(name), list)
+        and len(candidate_obj["inputs"][name]) >= 2
+        and candidate_obj["inputs"][name][1] == revision
+    )
+    if "remaining_scope" in extra:
+        remaining_scope = extra["remaining_scope"]
+    else:
+        mine_ready = [p for p in assigned(member, posts) if p.get("agent") == name and p.get("kind") == "ready"]
+        newest = mine_ready[-1] if mine_ready else None
+        remaining_scope = list(newest["uncovered"]) if newest and isinstance(newest.get("uncovered"), list) else None
+    open_findings = []
+    for fid, finding in ledger(state, posts).items():
+        if not finding["open"]:
+            continue
+        owners = finding["owners"]
+        matched = (successor in owners) if (reason == "replace" and successor) else (True if name == COORDINATOR else name in owners)
+        if matched:
+            open_findings.append({
+                "id": fid,
+                "seq": finding["seq"],
+                "revision": finding.get("revision"),
+                "cause": finding.get("cause"),
+                "text": (finding.get("text") or "")[:160],
+            })
+    next_check = None
+    if isinstance(candidate_obj, dict) and name in (candidate_obj.get("members") or []):
+        chk = candidate_obj.get("check") if isinstance(candidate_obj.get("check"), dict) else None
+        results = chk.get("results") if chk and isinstance(chk.get("results"), list) else []
+        fail_res = next((r for r in results if isinstance(r, dict) and r.get("reason") not in (None, "waived")), None)
+        if fail_res:
+            next_check = {
+                "class": fail_res.get("class") or "integration",
+                "command": fail_res.get("command"),
+                "exit": fail_res.get("exit"),
+                "log": fail_res.get("log"),
+                "reason": fail_res.get("reason"),
+            }
+        elif candidate_obj.get("checks") and (not chk or chk.get("state") != "green"):
+            classes = candidate_obj.get("classes") if isinstance(candidate_obj.get("classes"), list) else []
+            next_check = {
+                "class": classes[0] if classes else "integration",
+                "command": candidate_obj["checks"][0],
+                "exit": None,
+                "log": None,
+                "reason": None,
+            }
+    dead_ends = list(member.get("dead_ends") or [])
+    posts_seqs = [p["seq"] for p in posts if p.get("agent") == name]
+    closing_words = []
+    seen_cw = set()
+    for ev in events_of(d):
+        if ev.get("kind") == "turn-end" and ev.get("member") == name and isinstance(ev.get("kept"), str) and ev["kept"]:
+            if ev["kept"] not in seen_cw:
+                seen_cw.add(ev["kept"])
+                closing_words.append(ev["kept"])
+    held = member.get("held")
+    succ_val = successor if reason == "replace" else None
+    record = {
+        "version": 1,
+        "member": name,
+        "n": n,
+        "kind": kind_of(member),
+        "reason": reason,
+        "written": written_at,
+        "successor": succ_val,
+        "revision": revision,
+        "revision_from": revision_from,
+        "ready_seq": ready_seq,
+        "verified": verified,
+        "candidate": candidate_id,
+        "remaining_scope": remaining_scope,
+        "open_findings": open_findings,
+        "next_check": next_check,
+        "dead_ends": dead_ends,
+        "posts": posts_seqs,
+        "closing_words": closing_words,
+        "held": held,
+    }
+    for m_key in ("milestone", "next_milestone"):
+        if m_key in extra:
+            record[m_key] = extra[m_key]
+    path = handover_path(d, name, n)
+    write_error = None
+    written = False
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        atomic_write(path, json.dumps(record, indent=1) + "\n")
+        member["handover"] = n
+        written = True
+    except OSError as err:
+        write_error = str(err)
+        if not swallow_error:
+            event(d, "handover", member=name, n=n, revision=revision, dead_ends=len(dead_ends),
+                  reason=reason, successor=succ_val, held=held, cap=cap(state), written=False)
+            raise
+    if out is not None:
+        out["path"] = path
+        out["error"] = write_error
+        out["written"] = written
+    event(d, "handover", member=name, n=n, revision=revision, dead_ends=len(dead_ends),
+          reason=reason, successor=succ_val, held=held, cap=cap(state), written=written)
+    return record
 
 
 def clean_protected(raw):
@@ -611,11 +774,13 @@ def wakes_coordinator(occasion):
                 return None
             return "unread"
         if post.get("handback") is True:
+            if occasion.get("ceiling"):
+                return "unread"
             return "unread" if policy.get("wake_on_turn_end") == "on" else None
         kind = post.get("kind")
         if kind == "ready":
             uncovered = post.get("uncovered")
-            if occasion.get("consult") or (isinstance(uncovered, list) and len(uncovered) > 0) or post.get("owes_prepare") is True or policy.get("wake_on_ready") == "on":
+            if occasion.get("ceiling") or occasion.get("consult") or (isinstance(uncovered, list) and len(uncovered) > 0) or post.get("owes_prepare") is True or policy.get("wake_on_ready") == "on":
                 return "unread"
             return None
         if kind == "revise":
@@ -1121,7 +1286,8 @@ def route_of(d, table, failing, posts):
 
 ROUTE_WHY = {"no-owner": "the logs name no file a worker changed, or the check failed before any work",
              "unchanged-file": "the logs name only files no worker changed",
-             "many-owners": "the files the logs name were changed by more than one worker"}
+             "many-owners": "the files the logs name were changed by more than one worker",
+             "owner-stopped": "the worker hit its context ceiling and was stopped"}
 
 
 def queued_check(d, state):
@@ -2747,13 +2913,15 @@ def attention(state, posts, d=None):
             if used > whole * share:
                 items.append({"kind": "spend", "member": name, "seq": 0,
                               "text": "@%s has used %s of %s (%d%%)" % (name, f"{used:,}", of % f"{whole:,}", used * 100 // whole)})
+    run_cap = cap(state)
     for name, member in team.items():
-        if heavy(name, member, posts):
+        if heavy(name, member, posts, run_cap):
             report = max(p["seq"] for p in posts if p["agent"] == name)
+            rec_note = (" Its handover record: %s." % handover_path(d, name, member["handover"])) if d is not None and type(member.get("handover")) is int else ""
             items.append({"kind": "heavy", "member": name, "seq": report,
                           "text": "@%s holds %s tokens of context and is not woken any more: each wake would read all of it "
-                                  "again, at full price once its cache is cold. Its report is #%d. For more work on its piece, "
-                                  "replace it: replace %s %s-2" % (name, f"{int(member['held']):,}", report, name, name)})
+                                  "again, at full price once its cache is cold. Its report is #%d.%s For more work on its piece, "
+                                  "replace it: replace %s %s-2" % (name, f"{int(member['held']):,}", report, rec_note, name, name)})
     for name, member in team.items():
         if member.get("paused"):
             items.append({"kind": "member_paused", "member": name, "seq": 0,
@@ -2847,7 +3015,7 @@ def attention(state, posts, d=None):
                    "ready": name in ready,
                    "blocked_on": [] if closed or name in ready or member.get("killed") else unmet(member, members, ready),
                    "asked": asked.get(name, 0), "unreachable": not closed and name in awake and unreachable(name, members, posts),
-                   "paused": bool(member.get("paused")), "heavy": not closed and heavy(name, member, posts)}
+                   "paused": bool(member.get("paused")), "heavy": not closed and heavy(name, member, posts, cap(state))}
             for name, member in members.items() if name != COORDINATOR}
     # Counted over the whole journal: the pane reads only the newest posts of a board past its read limit.
     sent, unread, through = {}, {}, {}
@@ -2873,6 +3041,7 @@ def attention(state, posts, d=None):
         trig = wakes_coordinator({
             "on": "post", "post": post,
             "consult": (members.get(post.get("agent")) or {}).get("consult") == "1",
+            "ceiling": bool((members.get(post.get("agent")) or {}).get("ceiling")),
             "policy": policy})
         if trig:
             coord_wake = {"seq": post["seq"], "trigger": trig}
@@ -3080,10 +3249,11 @@ def is_handback(post):
     return post.get("handback") is True if "ask" in post else HANDBACK in post["text"][:80]
 
 
-def heavy(name, member, posts):
-    """Whether waking NAME would only pay for its context again: a read-only member past the ceiling whose report is
+def heavy(name, member, posts, cap_val=None):
+    """Whether waking NAME would only pay for its context again: a member past its context stop whose report is
     on the board. With no report it is woken once more, to write one: its tools are stopped, its work is not lost."""
-    return (kind_of(member) in READ_ONLY and not member.get("killed") and int(member.get("held", 0)) >= CONTEXT_STOP
+    stop = context_stop(kind_of(member), cap_val)
+    return (stop is not None and not member.get("killed") and int(member.get("held", 0)) >= stop
             and own_report(name, assigned(member, posts)) is not None)
 
 
@@ -3272,12 +3442,19 @@ def account(d, args):
                 took[detail[1]] = took.get(detail[1], 0) + turns[turn]
             row[:] = [had + more for had, more in zip(row, [1, *map(int, detail.groups()[1:5])])]
             if detail[6]:  # kept on the roster, so it outlasts the hooks' own memory of it across a restart
-                for member in state["members"].values():
+                run_cap = cap(state)
+                pol_handover = policy_of(state)["handover"] == "on"
+                for m_name, member in state["members"].items():
                     if member.get("id") and usage_key(member) == actor:
                         member["held"] = int(detail[6])
-                        if kind_of(member) in READ_ONLY and member["held"] >= CONTEXT_STOP:
+                        stop = context_stop(kind_of(member), run_cap)
+                        if stop is not None and member["held"] >= stop and not member.get("ceiling"):
                             # The assignment's, not the agent's: it outlasts retirement and passes to no successor.
                             member["ceiling"] = "1"
+                            if pol_handover:
+                                _, acc_posts = load(d, repair=False)
+                                reason = "ceiling" if kind_of(member) in READ_ONLY and member["held"] >= CONTEXT_STOP else "cap"
+                                write_handover(d, state, acc_posts, m_name, reason, swallow_error=True)
         if model:
             # What each actor really ran on, counted in reports: the roster names a family, and the coordinator none.
             ran = usage.setdefault("models", {}).setdefault(actor, {})
@@ -3497,7 +3674,48 @@ def run_stats(path):
                   "seconds": round(sum(e["seconds"] for e in log if e["kind"] == "gate" and e.get("state") not in LIVE_CHECK
                                        and isinstance(e.get("seconds"), (int, float))), 3)},
         "policy": policy_of(state),
+        "handovers": sum(1 for e in log if e["kind"] == "handover" and e.get("written") is True),
+        "reconstruction": reconstruction_stats(members, log),
+        "workers": sum(1 for name, m in members.items()
+                       if name != COORDINATOR and m.get("role") == "worker" and (m.get("id") or m.get("spent_as"))),
     }
+
+
+def reconstruction_stats(members, log):
+    """Per-replacement reconstruction tokens/steps before first substantive command, plus predecessor shed."""
+    counted_cmds = {"post", "ready", "revise", "verdict"}
+    rows = []
+    for pred, member in members.items():
+        succ = member.get("replaced_by")
+        if not succ:
+            continue
+        tokens = 0
+        steps = 0
+        found_cmd = False
+        shed = None
+        for ev in log:
+            if ev.get("kind") == "step" and ev.get("actor") == pred and type(ev.get("held")) is int:
+                shed = ev["held"]
+        for ev in log:
+            kind = ev.get("kind")
+            if kind == "step" and ev.get("actor") == succ:
+                if type(ev.get("charged")) is int:
+                    tokens += ev["charged"]
+                steps += 1
+            elif kind == "command" and ev.get("command") in counted_cmds:
+                cargs = ev.get("args") or []
+                first_pos = next((a for a in cargs if isinstance(a, str) and not a.startswith("--")), None)
+                if first_pos == succ and "--handback" not in cargs:
+                    found_cmd = True
+                    break
+        rows.append({
+            "member": succ,
+            "predecessor": pred,
+            "tokens": tokens if found_cmd else None,
+            "steps": steps if found_cmd else None,
+            "shed": shed,
+        })
+    return rows
 
 
 def stats(root, args):
@@ -3754,7 +3972,10 @@ def init_args(args):
     while (match := POLICY_TAIL.search(title)):
         key, val = match[1], match[2]
         allowed, _new, _legacy = POLICY[key]
-        if allowed is None:
+        if key == "context_cap":
+            if not CONTEXT_CAP.fullmatch(val):
+                sys.exit("init: context_cap is a token count of 10000 to 9999999, or off")
+        elif allowed is None:
             try:
                 val = clean_protected(val)
             except ValueError:
@@ -3763,7 +3984,11 @@ def init_args(args):
             sys.exit("init: %s takes %s" % (key, "/".join(allowed)))
         found.setdefault(key, val)
         title = title[:match.start()].rstrip()
-    policy = {key: found.get(key, new_val) for key, (_allowed, new_val, _legacy) in POLICY.items()}
+    policy = {key: found.get(key, new_val) for key, (_allowed, new_val, _legacy) in POLICY.items() if key != "context_cap"}
+    if "context_cap" in found:
+        if policy.get("handover") != "on":
+            sys.exit("context_cap needs handover=on")
+        policy["context_cap"] = found["context_cap"]
     return title, policy
 
 
@@ -4021,7 +4246,7 @@ def main(argv):
         members = state["members"]
         budget, total = budget_usage(state)
         over_budget = bool(budget and total >= budget)
-        if state.get("closed") and cmd in {"member", "started", "replace", "post", "verdict", "limit", "retry", "pause", "resume"}:
+        if state.get("closed") and cmd in {"member", "started", "replace", "post", "verdict", "limit", "retry", "pause", "resume", "handover"}:
             sys.exit("the run is closed")
 
         def unread(name):
@@ -4174,7 +4399,7 @@ def main(argv):
             """Whether MEMBER may be woken. One that is `heavy` is not: every path that wakes goes through here."""
             return (not state.get("closed") and not state.get("paused") and not over_budget and not member.get("killed")
                     and not member.get("paused")
-                    and not heavy(next(n for n, m in members.items() if m is member), member, posts))
+                    and not heavy(next(n for n, m in members.items() if m is member), member, posts, cap(state)))
 
         def checkout_head(why, tail):
             """This checkout's HEAD commit, refused while it has edits HEAD does not hold: WHY says what they would spoil."""
@@ -4509,8 +4734,12 @@ def main(argv):
             owner, why, files = route_of(d, table, failing, posts)
             owner = owner and successor(owner, members)
             if owner and owner in members and not members[owner].get("killed"):
-                return owner_post(table, mark, failing, owner, files)
-            why = "no-owner" if why == "one-owner" else why  # its owner is retired with no successor
+                if heavy(owner, members[owner], posts, cap(state)):
+                    why = "owner-stopped"
+                else:
+                    return owner_post(table, mark, failing, owner, files)
+            elif why == "one-owner":
+                why = "no-owner"  # its owner is retired with no successor
             text = "@coordinator The checks of candidate %s failed, and no one worker's change explains it (%s): %s.\n%s\n" \
                    "Give it to the worker it belongs to, or settle it yourself." % (
                        mark["candidate"], why, ROUTE_WHY[why], "\n".join(map(result_line, failing)))
@@ -4910,7 +5139,12 @@ def main(argv):
             policy = []
             for key, val in policy_raw:
                 allowed, _new, _legacy = POLICY[key]
-                if allowed is None:
+                if key == "context_cap":
+                    if val == "off":
+                        val = None
+                    elif not CONTEXT_CAP.fullmatch(val):
+                        sys.exit("limit: context_cap is a token count of 10000 to 9999999, or off")
+                elif allowed is None:
                     try:
                         val = clean_protected(val)
                     except ValueError:
@@ -4918,6 +5152,12 @@ def main(argv):
                 elif val not in allowed:
                     sys.exit("limit: %s takes %s" % (key, "/".join(allowed)))
                 policy.append((key, val))
+            if policy:
+                cur_pol = policy_of(state)
+                eff_handover = next((v for k, v in reversed(policy) if k == "handover"), cur_pol["handover"])
+                eff_cap = next((v for k, v in reversed(policy) if k == "context_cap"), cur_pol.get("context_cap") or None)
+                if eff_cap and eff_handover != "on":
+                    sys.exit("context_cap needs handover=on")
             changes = assignments([arg for arg in args if arg != "--raise" and not POLICY_ARG.fullmatch(arg)], LIMITS)
             if re.fullmatch(r"\+[0-9]{1,15}", changes.get("budget", "")):
                 # An increment, applied here under the lock to the budget as saved now: a figure the pane worked out
@@ -4985,12 +5225,15 @@ def main(argv):
             if policy:
                 updated = {**(state.get("policy") if isinstance(state.get("policy"), dict) else {})}
                 for k, v in policy:
-                    updated[k] = v
+                    if v is None:
+                        updated.pop(k, None)
+                    else:
+                        updated[k] = v
                 state["policy"] = updated
             save(d, state)
             print("limits: " + (" ".join("%s=%s" % kv for kv in state["limits"].items()) or "none"))
             if policy:
-                print("policy: " + ", ".join("%s=%s" % kv for kv in policy))
+                print("policy: " + ", ".join("%s=%s" % (k, "off" if v is None else v) for k, v in policy))
             for error in limit_errors(state):
                 print("over limit: " + error)
 
@@ -5051,6 +5294,39 @@ def main(argv):
             save(d, state)
             print("delivery to @%s will be tried again" % name)
 
+        elif cmd == "handover":
+            if policy_of(state)["handover"] != "on":
+                sys.exit("handover records are off for this run: limit handover=on")
+            target = known(args[0])
+            if target == COORDINATOR:
+                sys.exit("handover takes a member name, not coordinator")
+            raw_in = sys.stdin.read().strip()
+            if raw_in:
+                try:
+                    payload = json.loads(raw_in)
+                except ValueError:
+                    sys.exit('handover reads {"dead_ends": ["what was tried and failed", ...]} on stdin')
+                if not isinstance(payload, dict) or set(payload) - {"dead_ends"}:
+                    sys.exit('handover reads {"dead_ends": ["what was tried and failed", ...]} on stdin')
+                if "dead_ends" in payload:
+                    raw_de = payload["dead_ends"]
+                    if not isinstance(raw_de, list) or not all(isinstance(entry, str) for entry in raw_de):
+                        sys.exit('handover reads {"dead_ends": ["what was tried and failed", ...]} on stdin')
+                    cleaned = [entry.strip() for entry in raw_de if entry.strip()]
+                    if len(cleaned) > 3:
+                        sys.exit("at most three dead ends; nothing was written")
+                    members[target]["dead_ends"] = [
+                        (entry[:279] + "…") if len(entry) > 280 else entry for entry in cleaned
+                    ]
+            meta = {}
+            try:
+                write_handover(d, state, posts, target, "request", out=meta)
+            except OSError as err:
+                save(d, state)
+                sys.exit("could not write the handover record: %s" % err)
+            save(d, state)
+            print(meta["path"])
+
         elif cmd == "replace":
             old, new = known(args[0]), args[1].lstrip("@").lower()
             # A removed member can still be replaced: that is how the members waiting for it get a successor.
@@ -5076,7 +5352,8 @@ def main(argv):
             if "alloc" in members[old]:  # the piece changes hands, and its share with it
                 entry["alloc"] = members[old]["alloc"]
             # As at a retirement: the commit that counted when it left, so work built on a report that stood stays good.
-            standing = readiness(members, posts).get(old, {}).get("revision")
+            ready_post = readiness(members, posts).get(old)
+            standing = (ready_post or {}).get("revision")
             if standing:
                 members[old]["stood"] = standing
             members[old]["killed"] = "1"
@@ -5163,14 +5440,56 @@ def main(argv):
             owed_seqs = sorted({p["seq"] for p in posts if old in p["to"] and p["seq"] > members[old]["last_read_seq"]}
                                | set(open_questions))
             owed = " ".join("#%d" % seq for seq in owed_seqs)
-            inherited = ["%s (#%d): %s" % (name, finding["seq"], finding["text"][:160] or "see the post")
-                         for name, finding in ledger(state, posts).items() if finding["open"] and new in finding["owners"]]
+            if policy_of(state)["handover"] == "on":
+                meta = {}
+                rec = write_handover(d, state, posts, old, "replace", successor=new, ready=ready_post,
+                                     swallow_error=True, out=meta)
+                rec_line = "Handover record: " + (meta["path"] if meta.get("written") else "not written (%s)" % meta.get("error"))
+                if rec["revision"]:
+                    rev_line = "Revision: %s (%s; %s)" % (rec["revision"], rec["revision_from"], "verified" if rec["verified"] else "not verified")
+                else:
+                    rev_line = "Revision: none recorded"
+                scope_val = rec["remaining_scope"]
+                if scope_val is None:
+                    scope_line = "Remaining scope: not recorded"
+                elif not scope_val:
+                    scope_line = "Remaining scope: none"
+                else:
+                    scope_line = "Remaining scope:\n" + "\n".join("- " + str(item) for item in scope_val)
+                findings_block = ""
+                if rec["open_findings"]:
+                    f_lines = [
+                        "- %s (#%d%s): %s" % (
+                            f["id"], f["seq"], ", " + f["cause"] if f.get("cause") else "", f["text"] or "see the post")
+                        for f in rec["open_findings"]
+                    ]
+                    findings_block = (
+                        "\nThe verifier's open findings on this work are yours. Answer each in your READY's answers, "
+                        "{\"F1\": {\"status\": \"fixed\" or \"disputed\", \"evidence\": \"...\"}}:\n" + "\n".join(f_lines)
+                    )
+                nc = rec["next_check"]
+                if nc:
+                    if nc.get("exit") is not None or nc.get("log"):
+                        nc_detail = " (exit %s; log %s)" % (nc.get("exit"), nc.get("log"))
+                    else:
+                        nc_detail = ""
+                    nc_line = "Next check: %s `%s`%s" % (nc.get("class") or "integration", nc.get("command"), nc_detail)
+                else:
+                    nc_line = "Next check: none recorded"
+                de_block = ("\nDead ends @%s reported (do not repeat them):\n" % old
+                            + "\n".join("- " + entry for entry in rec["dead_ends"])) if rec["dead_ends"] else ""
+                cw_block = ("\nClosing words: " + ", ".join(rec["closing_words"])) if rec["closing_words"] else ""
+                tail = "\n%s\n%s\n%s%s\n%s%s%s" % (rec_line, rev_line, scope_line, findings_block, nc_line, de_block, cw_block)
+            else:
+                inherited = ["%s (#%d): %s" % (name, finding["seq"], finding["text"][:160] or "see the post")
+                             for name, finding in ledger(state, posts).items() if finding["open"] and new in finding["owners"]]
+                tail = ("\nThe verifier's open findings on this work are yours. Answer each in your READY's answers, "
+                        "{\"F1\": {\"status\": \"fixed\" or \"disputed\", \"evidence\": \"...\"}}:\n- " + "\n- ".join(inherited)) if inherited else ""
             post_message(COORDINATOR, "@%s BRIEF (replaces %s)\n%s\nPredecessor: %s was removed. Its posts: %s. "
                          "Read them before you start, with the show command for %s, and do not redo what they report as done.%s%s"
                          % (new, old, body, old, history, old,
                             " It left these posts addressed to it unread or unanswered, which are now yours to answer: %s." % owed if owed else "",
-                            "\nThe verifier's open findings on this work are yours. Answer each in your READY's answers, "
-                            "{\"F1\": {\"status\": \"fixed\" or \"disputed\", \"evidence\": \"...\"}}:\n- " + "\n- ".join(inherited) if inherited else ""),
+                            tail),
                          [new], save_roster=True, brief=new)
             print("spawn @%s as swarm:%s, then record its id" % (new, kind_of(entry)))
             try:

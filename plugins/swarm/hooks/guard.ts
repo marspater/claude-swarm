@@ -2,7 +2,7 @@
 // as the shell runs it. Needs the engine only for the file system and git.
 import type { EngineInterface } from 'claude-code'
 
-import { boardCalls, CASE_PATTERN, closesAfter, COMMITTING, PRINTERS, printersMayRun, GIT_BUILTINS, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, RUNNERS, scanShell, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
+import { boardCalls, CASE_PATTERN, closesAfter, COMMITTING, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, RUNNERS, scanShell, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
 import { pathCovers, type Roster } from './roster'
 
 export function normalizePath(p: string): string {
@@ -880,11 +880,11 @@ export function waitsOnLooseMatch(command: string): boolean {
 // The board commands a member may type in Bash: reading, and its own posts and reports, as the board tool takes
 // them. Those that name a member name itself.
 const MEMBER_READS = new Set(['show', 'status', 'plan', 'attention', 'tail'])
-const MEMBER_OWN = new Set(['read', 'post', 'verdict', 'ready', 'revise', 'sync'])
+const MEMBER_OWN = new Set(['read', 'post', 'verdict', 'ready', 'revise', 'sync', 'handover'])
 // A verifier's own board writes, its posts and its verdicts, and the one of them no other member gives: readiness is
 // a worker's, a verdict a verifier's alone.
 const VERIFIER_ONLY = new Set(['verdict'])
-const VERIFIER_OWN = new Set(['read', 'post', ...VERIFIER_ONLY])
+const VERIFIER_OWN = new Set(['read', 'post', 'handover', ...VERIFIER_ONLY])
 /** Whether WORD's last path part is a glob that FILE's name matches: `board.p?`, `boar*`, `[b]oard.py`. */
 const GLOB_WILDCARDS: Readonly<Record<string, string>> = { '*': '.*', '?': '.' }
 function globNames(word: string, file: string): boolean {
@@ -1038,4 +1038,29 @@ export function parsePaths(raw?: string): string[] {
 
 export function pathsOverlap(a: string[], b: string[]): boolean {
   return a.some(pa => b.some(pb => pathCovers(pa, pb) || pathCovers(pb, pa)))
+}
+
+const CAP_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set(['add', 'commit', 'status', 'diff', 'log', 'show', 'rev-parse'])
+
+/** Whether a non-read-only member at its context cap may run COMMAND (plain git land/inspect or one safe own board call per segment). */
+export function capAllows(command: string, name: string, authorizedDir?: string): boolean {
+  try {
+    if (!command.trim() || substitutions(command).length > 0 || hasOutputRedirect(command)) return false
+    const statements = scanShell(command)
+    if (statements.length === 0) return false
+    for (const stmt of statements) {
+      if (stmt.unread || (stmt.inner?.length ?? 0) > 0 || stmt.piped) return false
+      const words = shellWords(stmt.text)
+      if (words.length === 0) return false
+      if (words[0] === 'git') {
+        if (!CAP_GIT_SUBCOMMANDS.has(words[1] ?? '')) return false
+        continue
+      }
+      if (boardCalls(stmt.text).length !== 1) return false
+      if (actsAsAnother(stmt.text, name, { last_read_seq: 0 }, authorizedDir) !== undefined) return false
+    }
+    return true
+  } catch {
+    return false
+  }
 }

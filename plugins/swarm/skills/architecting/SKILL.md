@@ -54,3 +54,7 @@ Start with the recommendation and the requirement that drives it. Show the main 
 ## Report
 
 Use the board tool's `ready` action for a recommendation and handoff that meet the brief. Aim for about 4000 characters for ordinary work. When the brief calls for a larger design, post its sections first with the `post` action and no `@mention` in them, then link their post numbers from a short `ready` summary. A mention wakes its reader for that one post, and the coordinator re-reads its whole conversation each time it is woken: a plan sent as six mentioned parts costs six wakes, and the same plan behind one `ready` costs one. Mention someone in a section only when they must act on it before the rest arrives. If an unresolved constraint would change the design, post the question and the consequence of each answer, then wait for the person who can decide.
+
+## Handover
+
+Record `dead_ends` with the board tool's `handover` action when stopped at the ceiling or cap, before a hand-back that leaves work, or when asked: at most three entries, each under 280 characters, "what I tried, why it failed" (for example, a patch that broke X or a hypothesis a test ruled out); never progress or a plan. The board writes the revision, open findings, remaining scope, and next check itself, so write none of that.

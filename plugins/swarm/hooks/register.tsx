@@ -4,10 +4,10 @@ import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolC
 
 import type { Member, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, boardCalls, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, runsHeldInit, shellQuote } from './command'
-import { APPROVE_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, blocksRelativeBoardLimit, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, hasHiddenBoardLimit, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap } from './guard'
+import { APPROVE_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, blocksRelativeBoardLimit, capAllows, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, hasHiddenBoardLimit, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
-import { CONTEXT_EARLY, CONTEXT_STOP, END, KEPT, LEGACY_POLICY, advisorSpent, budgetOf, contextState, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator } from './roster'
+import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LEGACY_POLICY, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf } from './palette'
 import { MEMBER_BEE_SIZE, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -367,18 +367,33 @@ const memberOfAgent = (agentId: string) => {
  * step would read the whole context again. The board tool and its final report stay open; a writer is only told
  * (`spendNotes`), since a refused edit would leave its change half made.
  */
-function contextCeiling(agentId: string, tool: string): string | undefined {
+function contextCeiling(agentId: string, tool: string, command?: string): string | undefined {
   if (tool === BOARD_TOOL) return undefined
   const found = memberOfAgent(agentId)
-  if (!found || !SPECIALISTS.includes(found[1].profile ?? '')) return undefined
+  if (!found) return undefined
+  const policy = ownedRoster && !ownedRoster.closed ? currentPolicy(ownedRoster.dir) : undefined
+  const kind = found[1].profile || found[1].role || 'worker'
+  const stop = contextStop(kind, Number(policy?.context_cap) || undefined)
+  if (stop === undefined) return undefined
   // The hooks' own measure, or after a restart the board's: a resumed member is stopped at its first call, not its second.
   const held = Math.max(heldBy.get(agentId) ?? 0, Number(found[1].held) || 0)
-  if (contextState(held) !== 'stop') return undefined
+  if (held < stop) return undefined
+  const isReadOnly = SPECIALISTS.includes(found[1].profile ?? '')
+  if (!isReadOnly && tool === 'Bash' && command !== undefined && capAllows(command, found[0], ownedRoster?.dir)) {
+    return undefined
+  }
   if (contextTold.get(agentId) !== 'stop') {
     contextTold.set(agentId, 'stop')
-    notesOwed.push(`@${found[0]} reached the context ceiling (${compact(held)} tokens, re-read at every step) and was told to report. Its report is partial: start a fresh member for what its READY lists in uncovered, on a narrower scope.`)
+    const recHint = ownedRoster?.dir ? ` Its handover record is under ${ownedRoster.dir}/handovers/.` : ''
+    notesOwed.push(`@${found[0]} reached the context ceiling (${compact(held)} tokens, re-read at every step) and was told to report. Its report is partial: start a fresh member for what its READY lists in uncovered, on a narrower scope.${recHint}`)
   }
-  return `Your context holds about ${compact(held)} tokens, past the ceiling of ${compact(CONTEXT_STOP)}: every further step reads all of it again, so this tool call was not run. Report now with the board tool's ready action: your findings and what you covered in text, ask false (true only if it needs an answer), and uncovered listing what you did not reach, such as ["the settings sheet"], or [] if you finished your scope. Then end your turn. The coordinator starts a fresh member for the rest.`
+  const handoverLead = policy?.handover === 'on'
+    ? 'First, if something you tried failed, record it with the board tool\'s handover action: dead_ends, at most three entries of at most 280 characters each, what you tried and why it failed, so your successor does not repeat it. Leave it out if nothing failed. The board writes the rest of your handover (revision, open findings, remaining scope) itself. '
+    : ''
+  const writerTail = !isReadOnly
+    ? ` Commit only what is consistent, with plain git add and git commit, then report with ready, HEAD and uncovered listing the rest. Uncommitted edits stay in your checkout${found[1].isolated === '1' ? ' and are lost to your successor' : ''}.`
+    : ''
+  return `${handoverLead}Your context holds about ${compact(held)} tokens, past the ceiling of ${compact(stop)}: every further step reads all of it again, so this tool call was not run. Report now with the board tool's ready action: your findings and what you covered in text, ask false (true only if it needs an answer), and uncovered listing what you did not reach, such as ["the settings sheet"], or [] if you finished your scope. Then end your turn. The coordinator starts a fresh member for the rest.${writerTail}`
 }
 /** What a member is told once with a tool result: its context is getting dear, or the run is near its budget. */
 function spendNotes(agentId: string): string[] {
@@ -394,9 +409,16 @@ function spendNotes(agentId: string): string[] {
     postTold.add(agentId)
     notes.push('Swarm: post each finding to the board as soon as its evidence stands, and each branch you have ruled out, with the board\'s post action; do not hold them for one final report. What is on the board survives a pause and the context ceiling. Close with ready when your piece is done.')
   }
-  if (contextState(held) !== 'ok' && !contextTold.has(agentId)) {
+  const policy = ownedRoster ? currentPolicy(ownedRoster.dir) : undefined
+  const kind = member?.[1].profile || member?.[1].role || 'worker'
+  const stop = contextStop(kind, Number(policy?.context_cap) || undefined)
+  const noteAt = stop !== undefined && policy?.context_cap ? Math.min(CONTEXT_NOTE, Math.floor(0.75 * stop)) : CONTEXT_NOTE
+  if (held >= noteAt && !contextTold.has(agentId)) {
     contextTold.set(agentId, 'note')
-    notes.push(`Swarm: your context holds about ${compact(held)} tokens, and every step reads all of it again. Search and read slices, not whole files. Post what you have on the board as soon as it stands; at ${compact(CONTEXT_STOP)} a read-only member's tools stop and it must report.`)
+    const stopTail = stop !== undefined
+      ? `at ${compact(stop)} your tools stop and you must report.`
+      : `at ${compact(CONTEXT_STOP)} a read-only member's tools stop and it must report.`
+    notes.push(`Swarm: your context holds about ${compact(held)} tokens, and every step reads all of it again. Search and read slices, not whole files. Post what you have on the board as soon as it stands; ${stopTail}`)
   }
   if (windingDown !== '' && agentRuns.get(agentId) === windingDown && !windTold.has(agentId)) {
     windTold.add(agentId)
@@ -941,7 +963,7 @@ async function initNotes($: EngineInterface): Promise<string[]> {
 }
 
 // The board actions open to every member, and each role's own reports: a verdict is a verifier's, readiness a worker's.
-const MEMBER_BOARD_ACTIONS: readonly string[] = ['read', 'show', 'status', 'post']
+const MEMBER_BOARD_ACTIONS: readonly string[] = ['read', 'show', 'status', 'post', 'handover']
 type ReportingRole = 'verifier' | 'worker'
 // Typed wide: matched against the action a member's tool call named, a string nothing has checked yet.
 const ROLE_REPORTS: Readonly<Record<ReportingRole, readonly string[]>> = { verifier: ['verdict'], worker: ['ready', 'revise'] }
@@ -1619,7 +1641,7 @@ async function refresh($: EngineInterface): Promise<void> {
         post.to.includes('coordinator') && !shownPosts.posts.has(post.seq))
       : []
     const wakeTriggerOf = (post: Post) => wakesCoordinator({
-      on: 'post', post, consult: state.members[post.agent]?.consult === '1', policy,
+      on: 'post', post, consult: state.members[post.agent]?.consult === '1', ceiling: Boolean(state.members[post.agent]?.ceiling), policy,
     })
     const unread = allUnread.filter(post => wakeTriggerOf(post) !== null)
     // Only the tail of a large board is read, and a mention older than it is in no post here: the board, which counts
@@ -3406,11 +3428,23 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
     if (!Array.isArray(e.uncovered) || e.uncovered.some(one => typeof one !== 'string')) return { deny: 'uncovered is a list of what the report left out, such as ["the settings sheet"], or [] when it covered everything.' }
     args.push(`--uncovered=${JSON.stringify(e.uncovered)}`)
   }
+  let handoverDeadEnds: string[] | undefined
+  if (action === 'handover' && e.dead_ends !== undefined) {
+    if (!Array.isArray(e.dead_ends) || e.dead_ends.some(one => typeof one !== 'string')) {
+      return { deny: 'dead_ends is at most three entries of at most 280 characters each, such as ["tried X: Y failed because Z"]' }
+    }
+    const trimmed = e.dead_ends.map(one => one.trim()).filter(Boolean)
+    if (trimmed.length > 3 || trimmed.some(one => one.length > 280)) {
+      return { deny: 'dead_ends is at most three entries of at most 280 characters each, such as ["tried X: Y failed because Z"]' }
+    }
+    handoverDeadEnds = trimmed
+  }
   // What each writing action reads on stdin: a verdict its fields as one JSON object, a post or a READY its text.
   const STDIN_OF: Readonly<Record<string, () => string>> = {
     verdict: () => JSON.stringify({ ...Object.fromEntries(VERDICT_FIELDS.filter(field => e[field] !== undefined).map(field => [field, e[field]])), ...(text && { note: text }) }),
     post: () => text,
     ready: () => text,
+    handover: () => JSON.stringify(handoverDeadEnds === undefined ? {} : { dead_ends: handoverDeadEnds }),
   }
   const stdin = STDIN_OF[action]?.()
   const answer = await boardAnswer($, dir, args, stdin, e, () => void refresh($))
@@ -3494,6 +3528,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
       case 'pause': return [action, ...(text ? [text] : [])]
       case 'close': return [action, ...(text ? [`--partial=${text}`] : [])]
       case 'resume': return [action, ...(name ? [name] : [])]
+      case 'handover': return [action, name]
       case 'export': return [action, ...(e.out ? [`--out=${e.out.trim()}`] : [])]
       default: return [action]
     }
@@ -3504,7 +3539,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   if (!takeIncrements(increments)) return { deny: BUDGET_IS_USERS }
   // A write the board refused (an error exit) applied nothing: the user's word is kept for the retry.
   const done = await pauseAware($, [call], undefined, async () => {
-    const answer = await boardAnswer($, dir, args, action === 'post' ? text : undefined, e, () => void refresh($))
+    const answer = await boardAnswer($, dir, args, action === 'handover' ? '{}' : action === 'post' ? text : undefined, e, () => void refresh($))
     // A whole-board show cut to its newest page printed none of the older posts: they are not marked as seen.
     // Nor is a read that stopped at a page with more to come the end of what the coordinator is owed.
     const isCut = 'result' in answer && (answer.result.startsWith('Earlier posts are left out') || /^\d+ more post\(s\) remain\./m.test(answer.result))
@@ -3738,7 +3773,7 @@ export const register: Register = on => {
           type: 'object',
           additionalProperties: false,
           properties: {
-            action: { enum: ['read', 'show', 'post', 'verdict', 'ready', 'revise', 'status', 'init', 'member', 'limit', 'grant', 'dispatch', 'plan', 'attention', 'confirm', 'retry', 'replace', 'pause', 'resume', 'close', 'export'] },
+            action: { enum: ['read', 'show', 'post', 'verdict', 'ready', 'revise', 'handover', 'status', 'init', 'member', 'limit', 'grant', 'dispatch', 'plan', 'attention', 'confirm', 'retry', 'replace', 'pause', 'resume', 'close', 'export'] },
             member: { type: 'string', description: 'show: member filter.' },
             seq: { type: 'integer', minimum: 1, description: 'Post # (show, confirm).' },
             text: { type: 'string', maxLength: TEXT_LIMIT, description: 'Message/reason (post, ready, revise, pause, verdict); close: the reason the run ends with a scope left unfinished.' },
@@ -3762,6 +3797,7 @@ export const register: Register = on => {
             out: { type: 'string', description: 'export: output path (default: summary.md).' },
             paths: { type: 'string', description: 'grant: paths' },
             needs: { type: 'array', items: { type: 'string' }, description: 'post: needed paths' },
+            dead_ends: { type: 'array', maxItems: 3, items: { type: 'string', maxLength: 280 }, description: 'handover: <=3 dead ends, <=280 chars each' },
           },
           required: ['action'],
         },
@@ -3830,7 +3866,7 @@ export const register: Register = on => {
       const reporting = reportsOnly(e)
       const stopped = await refusal($, e.agentId, reporting)
       if (stopped) return { deny: stopped }
-      const ceiling = e.agentId === undefined ? undefined : contextCeiling(e.agentId, e.tool)
+      const ceiling = e.agentId === undefined ? undefined : contextCeiling(e.agentId, e.tool, e.tool === 'Bash' ? String(e.command ?? '') : undefined)
       if (ceiling) return { deny: ceiling }
       const lookup = e.agentId === undefined
         ? await coordinatorRead($, e.tool, String((e as { file_path?: unknown; path?: unknown }).file_path ?? (e as { path?: unknown }).path ?? ''))
@@ -5361,7 +5397,7 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button, Markdown, Input } = $.ui.resolve(e)
+    const { Box, Text, Button, Markdown, Input, Link } = $.ui.resolve(e)
     const HeaderArt = e.surface !== 'terminal' ? $.ui.resolve(e).Svg : undefined
     if (!isWatched) {
       // Looked at for the first time: the run to show is read now, not at the next poll.
@@ -6301,6 +6337,15 @@ export const register: Register = on => {
                 {`#${last.seq}${summaryLines ? `  ${summaryLines}` : ''}`}
               </Text>
             )}
+            {typeof member.handover === 'number' && member.handover > 0 && (() => {
+              const handoverFile = `${shown.dir}/handovers/${member.name}-${member.handover}.json`
+              return (
+                <Box flexDirection="row" columnGap="xs" alignItems="center">
+                  <Link href={`file://${encodeURI(handoverFile)}`} label={`handover ${member.handover}`} />
+                  <Text size="caption" dimColor wrap="truncate-end">{handoverFile}</Text>
+                </Box>
+              )
+            })()}
             {hasActions && (
               <Box flexDirection="row" columnGap="sm" rowGap="xs" flexWrap="wrap" alignItems="center">
                 {canOpenTalk && (

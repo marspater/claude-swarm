@@ -4245,8 +4245,10 @@ class BoardRegressions(unittest.TestCase):
             vectors = json.load(f)
         # A kind of vector added to the file and checked here by nobody would let drift through unseen.
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "kinds",
-                                "rulings", "answers", "covers", "context", "latest", "report", "causes", "decided_actions",
+                                "rulings", "answers", "covers", "context", "context_stop", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "brief", "policy", "wakes"}, sorted(vectors)
+        for case in vectors["context_stop"]:
+            assert board.context_stop(case["kind"], case["cap"]) == case["stop"], case
         for key, val in vectors["policy"]["new"].items():
             assert board.POLICY[key][1] == val, (key, val)
         for key, val in vectors["policy"]["legacy"].items():
@@ -5207,8 +5209,8 @@ class FindingLedger(unittest.TestCase):
         # The stronger model that takes the work over takes its defects too, and its brief lists them.
         run(d, "replace", "w", "w2", "model=opus")
         brief = self._post(d, 3)["text"]
-        assert "open findings on this work are yours" in brief and "- F1 (#2): the retry sends two fetches" in brief \
-            and "- F2 (#2): the key is raw" in brief and '"status": "fixed" or "disputed"' in brief, brief
+        assert "open findings on this work are yours" in brief and "- F1 (#2, unit): the retry sends two fetches" in brief \
+            and "- F2 (#2, unit): the key is raw" in brief and '"status": "fixed" or "disputed"' in brief, brief
         assert "F1 (the retry sends two fetches); F2 (the key is raw)" in self._refused(d, "ready", "w2", stdin="all done")
         run(d, "ready", "w2", answers(F1=("fixed", "retry.py:4"), F2=("fixed", "api.py:42")), stdin="fixed")
         # Retired with no successor, a member takes its findings with it.
@@ -7546,6 +7548,218 @@ class M2BoardTests(unittest.TestCase):
         verdict2 = json.dumps({"outcome": "pass", "candidate": cand2, "rejects": [], "findings": [], "rulings": {}})
         subprocess.run([sys.executable, BOARD, d2, "verdict", "v"], input=verdict2, text=True, check=True, capture_output=True)
         assert saved(d2).get("closed") is True and saved(d2).get("closed_by") == "engine"
+
+
+class M3BoardTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.project = self.tmp.name
+        self.swarm = os.path.join(self.project, ".swarm")
+
+    def _init(self, *extra):
+        return run(os.path.join(self.swarm, "m3"), "init", "M3", *extra).strip()
+
+    def test_killed_member_and_ceiling_member_leave_valid_record_without_dead_ends(self):
+        d = self._init("detached_checks=off")
+        run(d, "member", "w")
+        run(d, "member", "w", "killed=1")
+        run(d, "replace", "w", "w2")
+        rec_path = os.path.join(d, "handovers", "w-1.json")
+        assert os.path.isfile(rec_path)
+        with open(rec_path) as f:
+            rec = json.load(f)
+        expected_keys = {
+            "version", "member", "n", "kind", "reason", "written", "successor",
+            "revision", "revision_from", "ready_seq", "verified", "candidate",
+            "remaining_scope", "open_findings", "next_check", "dead_ends",
+            "posts", "closing_words", "held",
+        }
+        assert set(rec) == expected_keys
+        assert rec["version"] == 1 and rec["member"] == "w" and rec["n"] == 1
+        assert rec["reason"] == "replace" and rec["successor"] == "w2"
+        assert rec["dead_ends"] == []
+        with open(os.path.join(d, "events.jsonl")) as f:
+            evs = [json.loads(l) for l in f.read().splitlines() if l.strip()]
+        ho = [e for e in evs if e.get("kind") == "handover" and e.get("member") == "w"]
+        assert len(ho) == 1 and ho[0]["dead_ends"] == 0 and ho[0]["written"] is True
+
+        # Read-only member past CONTEXT_STOP via account writes ceiling record with dead_ends == []
+        import hashlib
+        e_key = hashlib.sha256(b"swarm-agent:e1").hexdigest()
+        run(d, "member", "e", "role=worker", "profile=explorer", "writes=0", "id=e1")
+        run(d, "account", "1" * 64, e_key, "100", "mention:10,20,30,40,205000")
+        with open(os.path.join(d, "handovers", "e-1.json")) as f:
+            rec_e = json.load(f)
+        assert rec_e["reason"] == "ceiling" and rec_e["dead_ends"] == []
+        assert saved(d)["members"]["e"].get("ceiling") == "1"
+
+    def test_fourth_dead_end_refused_and_clipping(self):
+        d = self._init("detached_checks=off")
+        run(d, "member", "w")
+        code, _, err = engine.board(d, "handover", "w", stdin=json.dumps({"dead_ends": ["1", "2", "3", "4"]}))
+        assert code != 0 and "at most three" in err
+        assert not os.path.exists(os.path.join(d, "handovers", "w-1.json"))
+        assert "dead_ends" not in saved(d)["members"]["w"]
+
+        long_de = "x" * 400
+        path = run(d, "handover", "w", stdin=json.dumps({"dead_ends": ["a", " ", long_de, "c"]})).strip()
+        assert os.path.isfile(path)
+        with open(path) as f:
+            rec = json.load(f)
+        assert len(rec["dead_ends"]) == 3
+        assert len(rec["dead_ends"][1]) == 280 and rec["dead_ends"][1].endswith("…")
+
+    def test_successor_brief_uses_record_fields_not_board_prose(self):
+        git = lambda *a: subprocess.check_output(["git", "-C", self.project, *a], text=True).strip()
+        git("init", "-q")
+        git("config", "user.email", "t@t")
+        git("config", "user.name", "t")
+        with open(os.path.join(self.project, "a.py"), "w") as f:
+            f.write("one\n")
+        git("add", "a.py")
+        git("commit", "-q", "-m", "c0")
+        commit_a0 = git("rev-parse", "HEAD")
+        with open(os.path.join(self.project, "a.py"), "w") as f:
+            f.write("two\n")
+        git("add", "a.py")
+        git("commit", "-q", "-m", "c1")
+        commit_a = git("rev-parse", "HEAD")
+        commit_b = "c" * 40
+        d = self._init("detached_checks=off")
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", commit_a0, stdin="first pass")
+        verdict_fail = json.dumps({
+            "outcome": "fail", "rejects": ["w"],
+            "findings": [{"revision": commit_a0, "status": "open", "evidence": "broken unit", "cause": "unit"}],
+            "rulings": {},
+        })
+        run(d, "verdict", "v", stdin=verdict_fail)
+        answers = json.dumps({"F1": {"status": "disputed", "evidence": "still investigating"}})
+        run(d, "ready", "w", commit_a, "--answers=" + answers, '--uncovered=["x"]',
+            stdin=f"done except B={commit_b} and F9")
+        cand = {
+            "candidate": "cand1", "members": ["w"], "checks": ["npm test"], "classes": ["unit"],
+            "check": {"state": "code-failure", "results": [
+                {"class": "unit", "command": "npm test", "exit": 1, "log": "/tmp/u.log", "reason": "exit"}
+            ]},
+        }
+        with open(os.path.join(d, "verification.json"), "w") as f:
+            json.dump(cand, f)
+        run(d, "handover", "w", stdin=json.dumps({"dead_ends": ["tried caching: broke auth"]})).strip()
+        run(d, "replace", "w", "w2")
+        with open(os.path.join(d, "board.jsonl")) as f:
+            posts = [json.loads(l) for l in f.read().splitlines() if l.strip()]
+        brief = posts[-1]["text"]
+        assert commit_a in brief
+        assert "ready" in brief
+        assert "- x" in brief
+        assert "F1" in brief
+        assert "npm test" in brief and "/tmp/u.log" in brief
+        assert "tried caching: broke auth" in brief
+        assert os.path.join(d, "handovers", "w-2.json") in brief
+        assert commit_b not in brief and "F9" not in brief
+        with open(os.path.join(d, "handovers", "w-2.json")) as f:
+            rec2 = json.load(f)
+        assert rec2["revision_from"] == "ready" and rec2["ready_seq"] == 3
+
+    def test_record_never_read_for_decision(self):
+        import builtins
+        d = self._init("detached_checks=off")
+        run(d, "member", "w")
+        run(d, "ready", "w", stdin="done")
+        run(d, "handover", "w", stdin=json.dumps({"dead_ends": ["d1"]}))
+        run(d, "replace", "w", "w2")
+        copy_d = os.path.join(self.swarm, "m3copy")
+        shutil.copytree(d, copy_d)
+        for fn in os.listdir(os.path.join(copy_d, "handovers")):
+            p = os.path.join(copy_d, "handovers", fn)
+            if fn.endswith("-1.json"):
+                os.remove(p)
+            else:
+                with open(p, "w") as f:
+                    f.write("garbage{{{")
+        for folder in (d, copy_d):
+            a = run(folder, "attention", "--json").replace(folder, "RUN")
+            w = run(folder, "wake").replace(folder, "RUN")
+            r = run(folder, "ready", "w2", stdin="done2").replace(folder, "RUN")
+            c_code, _, c_err = engine.board(folder, "close")
+            rep = run(folder, "replace", "w2", "w3").replace(folder, "RUN")
+            if folder == d:
+                orig = (a, w, r, c_code, c_err, rep)
+            else:
+                assert (a, w, r, c_code, c_err, rep) == orig
+        assert json.dumps(saved(d)).replace(d, "RUN") == json.dumps(saved(copy_d)).replace(copy_d, "RUN")
+
+        if os.environ.get("SWARM_TEST_PROCESSES") != "1":
+            real_open = builtins.open
+            def guarded_open(file, mode="r", *args, **kwargs):
+                if "r" in str(mode) and "/handovers/" in str(file):
+                    raise AssertionError(f"read of handover file {file}")
+                return real_open(file, mode, *args, **kwargs)
+            with mock.patch("builtins.open", side_effect=guarded_open):
+                run(d, "attention", "--json")
+                run(d, "wake")
+
+    def test_policy_cap_route_and_stats(self):
+        d_off = self._init("detached_checks=off", "handover=off")
+        run(d_off, "member", "w")
+        code, _, err = engine.board(d_off, "handover", "w", stdin="{}")
+        assert code != 0 and "handover records are off" in err
+        code2, _, err2 = engine.board(d_off, "limit", "context_cap=120000")
+        assert code2 != 0 and "context_cap needs handover=on" in err2
+
+        d = self._init("detached_checks=off", "context_cap=120000")
+        assert saved(d)["policy"]["handover"] == "on" and saved(d)["policy"]["context_cap"] == "120000"
+        import hashlib
+        w_key, v_key = hashlib.sha256(b"swarm-agent:w1").hexdigest(), hashlib.sha256(b"swarm-agent:v1").hexdigest()
+        run(d, "member", "w", "id=w1")
+        run(d, "member", "v", "role=verifier", "id=v1")
+        run(d, "account", "1" * 64, v_key, "100", "mention:10,20,30,40,130000")
+        assert "ceiling" not in saved(d)["members"]["v"]
+        run(d, "account", "2" * 64, w_key, "100", "mention:10,20,30,40,130000")
+        assert saved(d)["members"]["w"].get("ceiling") == "1"
+        assert os.path.isfile(os.path.join(d, "handovers", "w-1.json"))
+        with open(os.path.join(d, "handovers", "w-1.json")) as f:
+            rec_cap = json.load(f)
+        assert rec_cap["reason"] == "cap"
+        run(d, "account", "3" * 64, w_key, "100", "mention:10,20,30,40,135000")
+        assert not os.path.exists(os.path.join(d, "handovers", "w-2.json"))
+        # heavy is true once report exists, false if cap raised, ceiling stays
+        run(d, "ready", "w", '--uncovered=["x"]', stdin="partial")
+        attn = json.loads(run(d, "attention", "--json"))
+        assert any(i["kind"] == "heavy" and i["member"] == "w" for i in attn["items"])
+        run(d, "limit", "context_cap=200000")
+        attn2 = json.loads(run(d, "attention", "--json"))
+        assert not any(i["kind"] == "heavy" and i["member"] == "w" for i in attn2["items"])
+        assert saved(d)["members"]["w"].get("ceiling") == "1"
+        run(d, "limit", "context_cap=off")
+        assert "context_cap" not in saved(d)["policy"]
+
+    def test_stats_handovers_reconstruction_and_workers(self):
+        d = self._init("detached_checks=off")
+        run(d, "member", "w", "id=w1")
+        run(d, "member", "w", "killed=1")
+        run(d, "replace", "w", "w2")
+        ev_path = os.path.join(d, "events.jsonl")
+        with open(ev_path, "a") as f:
+            for ev in [
+                {"time": "2026-12-04T10:00:00+0100", "kind": "step", "actor": "w", "charged": 50, "held": 180000},
+                {"time": "2026-12-04T10:00:01+0100", "kind": "step", "actor": "w2", "charged": 100},
+                {"time": "2026-12-04T10:00:02+0100", "kind": "step", "actor": "w2", "charged": 200},
+                {"time": "2026-12-04T10:00:03+0100", "kind": "command", "command": "read", "args": ["w2"]},
+                {"time": "2026-12-04T10:00:04+0100", "kind": "command", "command": "post", "args": ["w2", "--handback"]},
+                {"time": "2026-12-04T10:00:05+0100", "kind": "step", "actor": "w2", "charged": 50},
+                {"time": "2026-12-04T10:00:06+0100", "kind": "command", "command": "post", "args": ["w2", "--no-ask"]},
+                {"time": "2026-12-04T10:00:07+0100", "kind": "step", "actor": "w2", "charged": 400},
+            ]:
+                f.write(json.dumps(ev) + "\n")
+        st = json.loads(run(self.swarm, "stats", "--json"))
+        mine = next(r for r in st["runs"] if r["name"] == os.path.basename(d))
+        assert mine["handovers"] == 1
+        assert mine["workers"] == 1
+        assert mine["reconstruction"] == [{"member": "w2", "predecessor": "w", "tokens": 350, "steps": 3, "shed": 180000}]
 
 
 if __name__ == "__main__":

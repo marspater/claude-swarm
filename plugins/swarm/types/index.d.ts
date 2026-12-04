@@ -36,6 +36,8 @@ export type Policy = {
   protected: string
   accept: 'user' | 'coordinator' | 'preapproved'
   close: 'user' | 'coordinator' | 'preapproved'
+  handover?: 'on' | 'off'
+  context_cap?: string
 }
 
 export type ApprovalNotice = {
@@ -142,8 +144,14 @@ export type Member = {
   detail: string
   /** Paused on its own token budget. */
   isPaused?: boolean
-  /** Read-only specialist that reached the context ceiling; the board wakes it no more. */
+  /** Read-only specialist or capped member that reached the context ceiling; the board wakes it no more. */
   isHeavy?: boolean
+  /** Latest written handover record number for this member. */
+  handover?: number
+  /** Context ceiling marker set by `account` when the member hits its stop. */
+  ceiling?: string
+  /** Dead ends recorded on the member for its successor. */
+  dead_ends?: string[]
   /** Retired on the roster, but its underlying agent is still running. */
   isZombie?: boolean
   /** The usage keys of the addresses it ran under before its current one: its spend is theirs and its current key's. */
@@ -189,7 +197,7 @@ declare module 'claude-code' {
   interface McpToolInputs {
     mcp__swarm__board: {
       /** A member's actions, then the coordinator's. */
-      action: 'read' | 'show' | 'post' | 'verdict' | 'ready' | 'revise' | 'status' |
+      action: 'read' | 'show' | 'post' | 'verdict' | 'ready' | 'revise' | 'handover' | 'status' |
         'init' | 'member' | 'limit' | 'grant' | 'dispatch' | 'plan' | 'attention' | 'confirm' | 'retry' | 'replace' | 'pause' | 'resume' | 'close' | 'export'
       member?: string
       seq?: number
@@ -222,6 +230,8 @@ declare module 'claude-code' {
       paths?: string
       /** post with ask=true: files needed beyond paths=. */
       needs?: string[]
+      /** handover: at most three dead ends (what was tried and why it failed), each at most 280 chars. */
+      dead_ends?: string[]
     }
   }
 

@@ -110,3 +110,7 @@ Needs from others: <@owner: what>
 ```
 
 `Needs from others: @owner` on `ready` directly wakes `@owner`; send a separate `BOARD post` for follow-up discussion.
+
+## Handover
+
+Record `dead_ends` with the board's `handover` action when stopped at the ceiling or cap, before a hand-back that leaves work, or when asked: at most three entries, each under 280 characters, "what I tried, why it failed" (for example, a patch that broke X or a hypothesis a test ruled out); never progress or a plan. The board writes the revision, open findings, remaining scope, and next check itself, so write none of that.

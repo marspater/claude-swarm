@@ -1832,7 +1832,7 @@
    "expect": "VERIFIED"
   }
  ],
- "actions": ["account", "adopt", "agent-run", "approve", "attention", "bind", "checks", "claim", "close", "confirm", "dispatch", "event", "export", "grant", "init", "kill", "limit", "locate", "member", "pause", "plan", "post", "prune", "read", "ready", "rearm", "replace", "restore", "resume", "retry", "revise", "show", "started", "status", "sync", "tail", "unclaim", "verdict", "wake", "woke"],
+ "actions": ["account", "adopt", "agent-run", "approve", "attention", "bind", "checks", "claim", "close", "confirm", "dispatch", "event", "export", "grant", "handover", "init", "kill", "limit", "locate", "member", "pause", "plan", "post", "prune", "read", "ready", "rearm", "replace", "restore", "resume", "retry", "revise", "show", "started", "status", "sync", "tail", "unclaim", "verdict", "wake", "woke"],
  "effort": [["worker", "", "medium"], ["worker", "s", "low"], ["worker", "l", "high"], ["investigator", "s", "low"], ["investigator", "l", "high"], ["architect", "s", "medium"], ["architect", "l", "high"], ["explorer", "s", "low"], ["verifier", "m", "medium"]],
  "defaults": {"worker": ["sonnet", "medium"], "verifier": ["sonnet", "medium"], "explorer": ["haiku", "medium"], "investigator": ["opus", "medium"], "architect": ["opus", "high"], "designer": ["opus", "high"]},
  "edges": [
@@ -1875,7 +1875,7 @@
   {"post": {"seq": 4, "agent": "v", "text": "ok", "outcome": "pass", "ask": false}, "expect": "VERIFIED"}
  ],
  "causes": ["compile", "unit", "integration", "seam", "hygiene", "spec-miss", "design", "review", "infra"],
- "decided_actions": {"board": ["init", "member", "limit", "replace", "confirm", "pause", "resume", "retry", "close", "post", "grant"], "verify": ["prepare", "accept", "commit"]},
+ "decided_actions": {"board": ["init", "member", "limit", "replace", "confirm", "pause", "resume", "retry", "close", "post", "grant", "handover"], "verify": ["prepare", "accept", "commit"]},
  "relayed_actions": {"board": ["dispatch"], "tools": ["SendMessage", "Agent"]},
  "brief": [
   {"post": {"seq": 1, "agent": "coordinator", "text": "@w fix the lexer", "ask": false, "brief": "w"}, "expect": "w"},
@@ -1890,8 +1890,8 @@
   {"post": {"seq": 10, "agent": "coordinator", "text": "@w BRIEF fix the lexer", "ask": false, "addressed": []}, "expect": ""}
  ],
  "policy": {
-  "new": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"},
-  "legacy": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}
+  "new": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "on", "context_cap": ""},
+  "legacy": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "off", "context_cap": ""}
  },
  "wakes": [
   {"name": "1_ask_new", "occasion": {"on": "post", "post": {"agent": "w", "to": ["coordinator"], "ask": true}, "consult": false, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": "unread"},
@@ -1934,6 +1934,17 @@
   {"name": "30_pause", "occasion": {"on": "pause"}, "expect": "pause"},
   {"name": "31a_closed_engine", "occasion": {"on": "closed", "closed_by": "engine"}, "expect": "approval"},
   {"name": "31b_closed_null", "occasion": {"on": "closed", "closed_by": null}, "expect": null},
-  {"name": "32_approval_close", "occasion": {"on": "post", "post": {"agent": "coordinator", "to": ["coordinator"], "ask": false, "approval": {"what": "close"}}, "consult": false, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": "approval"}
+  {"name": "32_approval_close", "occasion": {"on": "post", "post": {"agent": "coordinator", "to": ["coordinator"], "ask": false, "approval": {"what": "close"}}, "consult": false, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": "approval"},
+  {"name": "33_ceiling_ready_new", "occasion": {"on": "post", "post": {"agent": "w", "to": ["coordinator"], "ask": false, "kind": "ready"}, "consult": false, "ceiling": true, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": "unread"}
+ ],
+ "context_stop": [
+  {"kind": "worker", "cap": null, "stop": null},
+  {"kind": "verifier", "cap": null, "stop": null},
+  {"kind": "verifier", "cap": 120000, "stop": null},
+  {"kind": "explorer", "cap": null, "stop": 200000},
+  {"kind": "architect", "cap": 300000, "stop": 200000},
+  {"kind": "investigator", "cap": 150000, "stop": 150000},
+  {"kind": "worker", "cap": 120000, "stop": 120000},
+  {"kind": "designer", "cap": 120000, "stop": 120000}
  ]
 }
