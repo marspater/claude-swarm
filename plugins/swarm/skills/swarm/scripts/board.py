@@ -806,8 +806,8 @@ ROUTE_WHY = {"no-owner": "the logs name no file a worker changed, or the check f
 
 def queued_check(d, state):
     """Whether the open run's candidate on the table has checks queued."""
-    check = None if state.get("closed") else check_of(table_of(d))
-    return bool(check) and check.get("state") == "queued"
+    check = {} if state.get("closed") else check_of(table_of(d)) or {}
+    return check.get("state") == "queued"
 
 
 def run_verify_checks(d, table, token, fd):
