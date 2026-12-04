@@ -55,17 +55,37 @@ export interface TurnEnd {
   readonly name: string
   readonly member: Roster[string]
   readonly posts: readonly Post[]
+  /** Whether the turn this end belongs to ran board reads alone, taken before the first await (see `mirrorHandback`). */
+  readonly readsOnly: boolean
+  /** The member's turn count when READS_ONLY was taken: a later turn's start makes the flag no longer this end's. */
+  readonly turn: number
 }
+
+/**
+ * Paths a closing-words write of this module took, each with the words once its write was answered. A path is taken
+ * before the write starts and never handed to another attempt, so two writes never share a file, and a write past its
+ * time limit can land only in its own. Module memory: after a reload the exists check below skips files already
+ * written, but not one an older load's write still has in flight.
+ */
+const closingPaths = new Map<string, string | undefined>()
 
 export async function keepClosingNow($: EngineInterface, end: TurnEnd, seq: number, words: string): Promise<string | undefined> {
   for (let copy = 1; copy <= HANDBACK_COPIES; copy++) {
     const copySuffix = copy > 1 ? `-${copy}` : ''
     const path = `${end.dir}/handbacks/${end.name}-${seq}${copySuffix}.md`
+    if (closingPaths.has(path)) {
+      if (closingPaths.get(path) === words) return path
+      continue
+    }
     if (await $.fs.exists(path)) {
       if (await $.fs.read(path) === words) return path
       continue
     }
+    // Taken in the same synchronous step as the check above: another attempt that also found the name free skips it.
+    if (closingPaths.has(path)) continue
+    closingPaths.set(path, undefined)
     await $.fs.write(path, words)
+    closingPaths.set(path, words)
     return path
   }
   return undefined

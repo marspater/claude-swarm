@@ -5834,9 +5834,11 @@ test('guard: every git command that makes a commit is refused, and aliases are f
     'git -c alias.p=cherry-pick p abc', 'git --config-env=alias.x=X x', 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=commit git x -m y',
     // the repository's own aliases, a shell alias, one that cannot be read, and one this command sets
     'git ci -m x', 'git sh', 'git zz', 'git config alias.c commit && git c -m x',
+    // a merge stopped before its commit can still fast-forward the shared branch
+    'git merge --no-commit feature',
   ]) expect(await deny(command), command).toContain(REFUSED)
   for (const command of [
-    'git merge --abort', 'git merge --no-commit feature', 'git cherry-pick -n abc', 'git revert --no-commit HEAD', 'git rebase --abort',
+    'git merge --abort', 'git merge --no-commit --no-ff feature', 'git cherry-pick -n abc', 'git revert --no-commit HEAD', 'git rebase --abort',
     'git am --abort', 'git stash', 'git stash pop', 'git -c alias.p=cherry-pick status', 'git lg', 'git update-ref refs/x HEAD',
   ]) expect(await deny(command), command).toBeUndefined()
 })
@@ -5903,7 +5905,7 @@ test('guard: a # inside a word is no comment, a substitution that never closes i
   ]) expect(await deny(command), command).toContain(REFUSED)
   for (const command of [
     'echo "$(git status # a\\ comment\n)"', 'echo a\\ \\#b # git commit', 'echo "$(git status a\\ #b)" commit', 'git cherry-pick -xn abc', 'git cherry-pick -m 1 -n abc',
-    'git merge --commit --no-commit topic',
+    'git merge --commit --no-commit --no-ff topic',
     'git am --show-current-patch=diff', 'git rebase --edit-todo', 'alias g=git\ng status', 'alias ll="ls -l"; ll',
   ]) expect(await deny(command), command).toBeUndefined()
 })
@@ -8102,13 +8104,20 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   await endTurn('ct-blind')
   expect(stages.at(-1)).toEqual({ stage: 'not-owed', why: 'the host named no context figure', held: 0, least: 180_000 })
   // one the host refuses every time, and that the /compact command does not compact either (this host's command
-  // answers without one), is said once with the reason, and not asked again in this session
+  // answers without one and raises no event), may pass: asked once more after a pause, then said once more with the
+  // reason, and not asked again in this session
   isRefused = true
   contextTokens = 190_000
   await endTurn('ct-refused')
   for (let tries = 0; tries < 4; tries++) await clock.advance(1000)
-  expect(seen.toasts.filter(text => text.includes('could not be compacted'))).toEqual([expect.stringMatching(/^Swarm: the coordinator's conversation could not be compacted \(.+\)\. Swarm does not ask again in this session: run \/compact between turns, and every later wake reads less\.$/)])
-  expect(stages.findLast(one => one.stage === 'failed')).toEqual({ stage: 'failed', route: 'command', why: 'the /compact command ran no compaction' })
+  await clock.advance(60_000)
+  const noEvent = 'the /compact command raised no compaction in time'
+  expect(stages.findLast(one => one.stage === 'failed')).toEqual({ stage: 'failed', route: 'command', why: noEvent, failure: 'temporary', stopped: false })
+  await clock.advance(300_000)
+  await endTurn('ct-refused-again')
+  await clock.advance(60_000)
+  expect(seen.toasts.filter(text => text.includes('could not be compacted')).at(-1)).toMatch(/^Swarm: the coordinator's conversation could not be compacted \(.+\)\. Swarm does not ask again in this session: run \/compact between turns, and every later wake reads less\.$/)
+  expect(stages.findLast(one => one.stage === 'failed')).toEqual({ stage: 'failed', route: 'command', why: noEvent, failure: 'temporary', stopped: true })
   isRefused = false
   contextTokens = 130_000
   await endTurn('ct-again')
@@ -10315,7 +10324,7 @@ for (const works of [true, false]) test(`a compaction the session's own call can
     return
   }
   // the compaction beneath ran once: the hook that heard it failing does not run it again
-  expect(finished).toEqual([{ stage: 'failed', route: 'command', why: expect.any(String) }])
+  expect(finished).toEqual([{ stage: 'failed', route: 'command', why: expect.any(String), failure: 'unsupported', stopped: true }])
   expect(failures.map(text => text.endsWith('Swarm does not ask again in this session: run /compact between turns, and every later wake reads less.'))).toEqual([true])
   // neither way compacts here: a turn's end asks nothing more, and says why once
   await regrow()
@@ -10560,8 +10569,12 @@ test('a precompute or auto compaction during the /compact command is not taken a
   contextTokens = 130_000
   await clock.advance(2000)
   for (let tries = 0; tries < 3; tries++) await clock.advance(1000)
-  // only a compaction that is not auto or precompute settles the command: this one ran none, so the command's failure is what is logged
-  expect(stages.filter(line => line.stage === 'done' || line.stage === 'failed').map(line => line.stage)).toEqual(['failed'])
+  // the command's event may still follow its answer: nothing is settled until the time limit
+  expect(stages.filter(line => line.stage === 'done' || line.stage === 'failed')).toEqual([])
+  await clock.advance(60_000)
+  // only a compaction that is not auto or precompute settles the command: this one ran none, so the command's failure
+  // is what is logged, and an answer of its own with no compaction is one it will give again
+  expect(stages.filter(line => line.stage === 'done' || line.stage === 'failed').map(line => [line.stage, line.failure])).toEqual([['failed', 'unsupported']])
 })
 
 test('a plugin compaction during the /compact command settles it as the command\'s outcome', async ($, on) => {
@@ -10700,4 +10713,379 @@ test('a wake is logged once its prompt is taken, never for one the session refus
   seen.isDeaf = false
   for (let i = 0; i < 4; i++) await clock.advance(5000)
   expect(wakes()).toEqual([`event wake ${JSON.stringify({ member: 'coordinator', trigger: 'unread', source: '#2' })}`])
+})
+
+// Review 0.4.12: a closing-words write past its time limit landed later on the path the member's next hand-back had
+// chosen, and the pointer to that file named the other turn's words.
+test('a closing-words write held past its time limit lands in its own file: the next hand-back of the member never shares it', async ($, on) => {
+  const state = { title: 'Quiet swarm', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    checker: { role: 'worker', id: 'a1', last_read_seq: 1 },
+    lexer: { role: 'worker', id: 'a2', last_read_seq: 1 },
+  } }
+  const list = [
+    { agent: 'coordinator', to: ['checker', 'lexer'], text: '@checker @lexer BRIEF' },
+    { agent: 'checker', to: ['coordinator'], text: 'READY\nchecker done' },
+  ]
+  const kept: Record<string, string> = {}
+  const { answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state), exists: path => path in kept, read: path => kept[path] })
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {} }))
+    const stdout = board(e)
+    return answer(e.argv[3] === 'ready' ? 'posted #2 -> @coordinator\n' : stdout)
+  })
+  const clock = mock.clock(on)
+  // The first file's write is held past the time limit, and answered only after the second hand-back is kept.
+  const held = gate()
+  let writes = 0
+  on('fs.write', async (_, e) => {
+    if (e.path.includes('/handbacks/') && ++writes === 1) await held.wait()
+    kept[e.path] = e.text
+    return { value: undefined }
+  })
+  on('agent.list', () => ({ value: [
+    { id: 'a1', description: '@checker', type: 'swarm:worker', status: 'completed' },
+    { id: 'a2', description: '@lexer', type: 'swarm:worker', status: 'running' },
+  ] as never }))
+  on('tool.call', () => ({ result: {} }))
+  await settle(clock, $)
+  const handBack = (report: string) => $.prompt.submit({ text: `Another Claude session sent a message:\n<agent-message from="a1">\n[Subagent hand-back] ${report}</agent-message>`, origin: { kind: 'peer' }, wait: false })
+  expect((await toolCall($, { tool: 'mcp__swarm__board', action: 'ready', text: 'checker done', agentId: 'a1' })).deny).toBeUndefined()
+  const first = handBack('Checker done. 11 of 12 reproduced.')
+  await held.held
+  await clock.advance(10_000)
+  // not kept in time: its words are said whole
+  expect((await first).drop).toBeUndefined()
+  await handBack('Correction: 10 of 12 reproduced.')
+  held.open()
+  await clock.settle()
+  expect(kept[`${OWNED}/handbacks/checker-2.md`]).toBe('Checker done. 11 of 12 reproduced.')
+  expect(kept[`${OWNED}/handbacks/checker-2-2.md`]).toBe('Correction: 10 of 12 reproduced.')
+})
+
+// Review 0.4.12: the read-only flag was looked up when the hand-back was handled, by which time the member's next turn
+// had reset it and read the board: a turn that worked was kept as one of reads alone.
+test('a hand-back handled while the member\'s next turn starts and reads the board is heard as the turn that worked', async ($, on) => {
+  const state = { title: 'Quiet swarm', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    parser: { role: 'worker', id: 'a1', last_read_seq: 1 },
+    lexer: { role: 'worker', id: 'a2', last_read_seq: 1 },
+  } }
+  const list = [
+    { agent: 'coordinator', to: ['parser', 'lexer'], text: '@parser @lexer BRIEF' },
+    { agent: 'parser', to: ['coordinator'], text: 'READY\nparser done' },
+  ]
+  let holding = false
+  const roster = gate()
+  const { answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state), hold: path => holding && path.endsWith('/members.json') ? roster.wait() : undefined })
+  const posted: string[] = []
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {} }))
+    const stdout = board(e)
+    if (e.argv[3] !== 'post') return answer(stdout)
+    posted.push(e.init?.stdin ?? '')
+    return answer('posted #3 -> nobody\n')
+  })
+  const kept: string[] = []
+  on('fs.write', (_, e) => {
+    kept.push(e.path)
+    return { value: undefined }
+  })
+  on('agent.list', () => ({ value: [
+    { id: 'a1', description: '@parser', type: 'swarm:worker', status: 'completed' },
+    { id: 'a2', description: '@lexer', type: 'swarm:worker', status: 'running' },
+  ] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  await $.turn.start({ text: '', turnId: 'p1', agentId: 'a1' } as never)
+  expect((await toolCall($, { tool: 'Bash', command: 'npm test', agentId: 'a1' })).deny).toBeUndefined()
+  holding = true
+  const handing = $.prompt.submit({ text: 'Another Claude session sent a message:\n<agent-message from="a1">\n[Subagent hand-back] Fixed the tokenizer: nested quotes now parse.</agent-message>', origin: { kind: 'peer' }, wait: false })
+  await roster.held
+  holding = false
+  // the member's next turn starts and reads the board before that hand-back is handled
+  await $.turn.start({ text: '', turnId: 'p2', agentId: 'a1' } as never)
+  expect((await toolCall($, { tool: 'mcp__swarm__board', action: 'read', agentId: 'a1' })).deny).toBeUndefined()
+  roster.open()
+  await handing
+  expect(posted).toHaveLength(1)
+  expect(kept.filter(path => path.includes('/handbacks/'))).toEqual([])
+  // The final report call carries its turn's flag: a turn of reads alone that handed back keeps its words in a file...
+  const handBack = (report: string) => $.prompt.submit({ text: `Another Claude session sent a message:\n<agent-message from="a1">\n[Subagent hand-back] ${report}</agent-message>`, origin: { kind: 'peer' }, wait: false })
+  await $.turn.start({ text: '', turnId: 'p3', agentId: 'a1' } as never)
+  expect((await toolCall($, { tool: 'mcp__swarm__board', action: 'read', agentId: 'a1' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'SubagentHandback', message: 'No change since my last report.', agentId: 'a1' } as unknown as ToolInput)).deny).toBeUndefined()
+  expect((await handBack('No change since my last report.')).drop).toBeDefined()
+  expect([posted.length, kept.filter(path => path.includes('/handbacks/'))]).toEqual([1, [`${OWNED}/handbacks/parser-2.md`]])
+  // ...and one whose hand-back is handled after the next turn began may be either turn's: heard
+  await $.turn.start({ text: '', turnId: 'p4', agentId: 'a1' } as never)
+  expect((await toolCall($, { tool: 'mcp__swarm__board', action: 'read', agentId: 'a1' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'SubagentHandback', message: 'Still nothing new.', agentId: 'a1' } as unknown as ToolInput)).deny).toBeUndefined()
+  await $.turn.start({ text: '', turnId: 'p5', agentId: 'a1' } as never)
+  await handBack('Still nothing new.')
+  expect(posted).toHaveLength(2)
+})
+
+// Review 0.4.12: `sync` merges a commit into the member's worktree, yet a Bash call of board commands alone counted as
+// a read, or as a report with nothing after it.
+test('a sync is work: closing words after a report and a sync are heard, and a turn that only synced is no turn of reads', async ($, on) => {
+  const state = { title: 'Quiet swarm', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    checker: { role: 'worker', id: 'a1', last_read_seq: 1 },
+    lexer: { role: 'worker', id: 'a2', last_read_seq: 1 },
+  } }
+  const list = [
+    { agent: 'coordinator', to: ['checker', 'lexer'], text: '@checker @lexer BRIEF' },
+    { agent: 'checker', to: ['coordinator'], text: 'READY\nchecker done' },
+  ]
+  const kept: Record<string, string> = {}
+  const { seen, answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state), exists: path => path in kept, read: path => kept[path] })
+  on('process.run', (_, e) => e.argv[3] === 'attention' ? answer(JSON.stringify({ items: [], members: {} }))
+    : e.argv[3] === 'post' ? (board(e), answer('posted #3 -> nobody\n')) : answer(board(e)))
+  on('fs.write', (_, e) => {
+    kept[e.path] = e.text
+    return { value: undefined }
+  })
+  on('agent.list', () => ({ value: [
+    { id: 'a1', description: '@checker', type: 'swarm:worker', status: 'completed' },
+    { id: 'a2', description: '@lexer', type: 'swarm:worker', status: 'running' },
+  ] as never }))
+  // The handler's input is every tool's union; only a Bash call carries `command`, read here as optional text.
+  on('tool.call', (_, e) => ({ result: { stdout: String((e as { command?: unknown }).command ?? '').includes(' ready ') ? 'posted #2 -> @coordinator\n' : '' } }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const handBack = (report: string) => $.prompt.submit({ text: `Another Claude session sent a message:\n<agent-message from="a1">\n[Subagent hand-back] ${report}</agent-message>`, origin: { kind: 'peer' }, wait: false })
+  const postsMade = () => seen.commands.filter(command => command === 'post checker --no-ask --handback').length
+  const B = `python3 /p/board.py "${OWNED}"`
+  await $.turn.start({ text: '', turnId: 'k1', agentId: 'a1' } as never)
+  expect((await toolCall($, { tool: 'Bash', command: `${B} ready checker < /tmp/report.md && ${B} sync checker`, agentId: 'a1' })).deny).toBeUndefined()
+  await handBack('Merged the lexer fix into my worktree after the READY; the parser tests still pass.')
+  expect([postsMade(), Object.keys(kept)]).toEqual([1, []])
+  await $.turn.start({ text: '', turnId: 'k2', agentId: 'a1' } as never)
+  expect((await toolCall($, { tool: 'Bash', command: `${B} sync checker`, agentId: 'a1' })).deny).toBeUndefined()
+  await handBack('Synced the lexer fix again.')
+  expect([postsMade(), Object.keys(kept)]).toEqual([2, []])
+  // a sync before the report is what the report covers: the turn closed on the report, and its words are kept beside it
+  await $.turn.start({ text: '', turnId: 'k3', agentId: 'a1' } as never)
+  expect((await toolCall($, { tool: 'Bash', command: `${B} sync checker && ${B} ready checker < /tmp/report.md`, agentId: 'a1' })).deny).toBeUndefined()
+  expect((await handBack('Synced, then reported.')).drop).toBeDefined()
+  expect([postsMade(), kept[`${OWNED}/handbacks/checker-2.md`]]).toEqual([2, 'Synced, then reported.'])
+})
+
+// Review 0.4.12: a file list the host cut short was used as the whole scope, so the diff left files out unsaid.
+test('a READY whose file list the host cut short shows no diff as if whole, and says the list is incomplete', async ($, on) => {
+  const sha = 'c'.repeat(40)
+  const base = 'b'.repeat(40)
+  const lines = `${JSON.stringify({ seq: 1, agent: 'alice', to: ['coordinator'], text: `READY ${sha}\nParser done.`, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha, base })}\n`
+  const state = { title: 'Team', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 } } }
+  const { seen, answer, board } = owning(on, { board: () => lines, roster: () => JSON.stringify(state) })
+  const git: string[] = []
+  on('process.run', (_, e) => {
+    if (e.argv[0] !== 'git') return answer(board(e))
+    git.push(e.argv.join(' '))
+    if (e.argv.includes('--name-only')) return { value: { exitCode: 0, stdout: 'piece.txt\0', stderr: '', isStdoutTruncated: true, isStderrTruncated: false } }
+    return answer('commit cccc\n piece.txt | 1 +\n')
+  })
+  on('agent.list', () => ({ value: [] }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'diff-1' })
+  expect(git).toEqual([`git -C /project diff --no-renames --name-only -z ${base}...${sha}`])
+  expect(seen.toasts.at(-1)).toContain('the list of its files is too long to read whole, so no diff is shown')
+  expect(await ui.find({ type: 'Markdown', text: /piece\.txt/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+// Review 0.4.12: each press of a raise button adds an increment, so two overlapping presses added two.
+test('a raise button pressed again while its board calls run adds nothing; pressed once they are done, it adds again', async ($, on) => {
+  const state = {
+    title: 'Demo swarm', limits: { budget: '1000' }, closed: false, paused: 'token budget of 1000 spent' as string | undefined,
+    usage: { tokens: { coordinator: 1200 } },
+    members: { coordinator: { role: 'coordinator', last_read_seq: 2 }, parser: { role: 'worker', id: 'a1', last_read_seq: 2 } },
+  }
+  const report = { items: [{ kind: 'paused', member: 'coordinator', seq: 0, text: 'The run is paused: token budget of 1000 spent' }], members: {} }
+  const { seen, answer, board } = owning(on, {
+    board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }, { agent: 'parser', to: ['coordinator'], text: '@coordinator FINDING' }),
+    roster: () => JSON.stringify(state),
+  })
+  let holding = false
+  const held = gate()
+  on('process.run', async (_, e) => {
+    const stdout = board(e)
+    const [action, ...rest] = e.argv.slice(3)
+    if (action === 'limit' && holding) await held.wait()
+    if (action === 'resume') state.paused = undefined
+    const asked = rest.find(arg => arg.startsWith('budget='))?.slice('budget='.length)
+    if (action === 'limit' && asked !== undefined) state.limits.budget = String(Number(state.limits.budget) + Number(asked.slice(1)))
+    return answer(action === 'attention' ? JSON.stringify(report) : stdout)
+  })
+  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'idle' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-attention' })
+  const raises = () => seen.commands.filter(command => command.startsWith('limit '))
+  holding = true
+  const first = ui.press({ key: 'attention-budget-paused-coordinator-0' })
+  await held.held
+  holding = false
+  await ui.press({ key: 'attention-budget-paused-coordinator-0' })
+  held.open()
+  await first
+  await clock.settle()
+  expect(raises()).toEqual(['limit --raise budget=+500000'])
+  expect(state.limits.budget).toBe('501000')
+  // spent again: a press once the first is done adds its increment
+  state.usage.tokens.coordinator = 600_000
+  state.paused = 'token budget of 501000 spent'
+  await clock.advance(2000)
+  await ui.press({ key: 'attention-budget-paused-coordinator-0' })
+  expect(raises()).toEqual(['limit --raise budget=+500000', 'limit --raise budget=+500000'])
+  expect(state.limits.budget).toBe('1001000')
+  await ui.unmount()
+})
+
+// The /compact command's call and its `session.compact` event, in either order, and a failure that may pass.
+const commandCompactionFixture = (on: On, $: Engine, raises: () => boolean) => {
+  const state = { title: 'Economy swarm', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
+  } }
+  const { seen, answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['inv1'], text: '@inv1 BRIEF' }), roster: () => JSON.stringify(state) })
+  const usage = { tokens: 10_000 }
+  on('session.usage', () => ({ value: { context: { tokens: usage.tokens }, total: { input: 0, output: 0 } } as never }))
+  const stages: Record<string, unknown>[] = []
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {} }))
+    if (e.argv[3] === 'event' && e.argv[4] === 'compaction') stages.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
+    return answer(board(e))
+  })
+  on('agent.list', () => ({ value: [{ id: 'inv1-1', description: '@inv1', type: 'swarm:investigator', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const via = { isCommand: false }
+  on('session.compact', () => {
+    if (!via.isCommand) throw new Error('not available in a headless (-p / SDK) session yet')
+    return { messages: [{ role: 'user', text: 'The summary.', toolUses: [] }] as never }
+  })
+  // The command's call returns at once, as a queued command's may; when RAISES, its event follows later.
+  const asked: string[] = []
+  on('command.run', (_, e) => {
+    if (e.command === 'compact') asked.push(String(e.args))
+    return { text: '' }
+  })
+  const raise = async () => {
+    if (!raises()) return
+    via.isCommand = true
+    await $.session.compact({ instructions: asked.at(-1), trigger: 'manual', messages: [{ role: 'user', text: 'Plan the parser fix.', toolUses: [] }] } as never)
+    via.isCommand = false
+  }
+  return { seen, usage, stages, asked, raise }
+}
+
+test('a /compact command whose call returns before its compaction event is settled by that event', async ($, on) => {
+  const { usage, stages, asked, raise } = commandCompactionFixture(on, $, () => true)
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  usage.tokens = 130_000
+  await clock.advance(2000)
+  for (let tries = 0; tries < 3; tries++) await clock.advance(1000)
+  expect(asked).toHaveLength(1)
+  await clock.advance(1000)
+  await raise()
+  await clock.advance(10)
+  expect(stages.filter(line => line.stage !== 'not-owed' && line.stage !== 'owed')).toEqual([{ stage: 'done', route: 'command' }])
+})
+
+test('a /compact command that raises no event in time fails as temporary, is asked once more after a pause, and then stops', async ($, on) => {
+  const { seen, usage, stages, asked } = commandCompactionFixture(on, $, () => false)
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  usage.tokens = 130_000
+  await clock.advance(2000)
+  for (let tries = 0; tries < 3; tries++) await clock.advance(1000)
+  expect(asked).toHaveLength(1)
+  await clock.advance(60_000)
+  const failed = () => stages.filter(line => line.stage === 'failed')
+  const why = 'the /compact command raised no compaction in time'
+  expect(failed()).toEqual([{ stage: 'failed', route: 'command', why, failure: 'temporary', stopped: false }])
+  expect(seen.toasts.at(-1)).toContain('Swarm asks once more after a pause')
+  const regrow = async (turnId: string) => {
+    usage.tokens = 190_000
+    await $.turn.start({ text: 'coord turn', turnId })
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId })
+    await clock.advance(10)
+  }
+  await regrow('ct-cooling')
+  expect([asked.length, stages.at(-1)]).toEqual([1, { stage: 'not-owed', why: 'a compaction failed a moment ago' }])
+  await clock.advance(300_000)
+  await regrow('ct-again')
+  expect(asked).toHaveLength(2)
+  await clock.advance(60_000)
+  expect(failed().at(-1)).toEqual({ stage: 'failed', route: 'command', why, failure: 'temporary', stopped: true })
+  expect(seen.toasts.at(-1)).toContain('Swarm does not ask again in this session')
+  await regrow('ct-stopped')
+  expect([asked.length, stages.at(-1)]).toEqual([2, { stage: 'not-owed', why: 'compaction failed in this session' }])
+})
+
+// units.test.ts reads `re"ad"` as no board call; the hook must refuse it, not pass it as a command it cannot check.
+test('a member\'s board command whose action is quoted apart is refused before Bash runs', async ($, on) => {
+  const state = { title: 'Guard swarm', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '1', last_read_seq: 1 },
+  } }
+  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }), roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
+  const ran: string[] = []
+  on('tool.call', (_, e) => {
+    ran.push(String((e as { command?: unknown }).command ?? ''))
+    return { result: {} }
+  })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await clock.advance(2000)
+  ran.length = 0
+  for (const action of ['re"ad"', '"read"x', '"read']) {
+    const command = `python3 /p/board.py ${OWNED} ${action} alice`
+    expect((await toolCall($, { tool: 'Bash', command, agentId: 'alice-1' })).deny, command).toContain('The board refused this command')
+  }
+  expect(ran).toEqual([])
+})
+
+// An amount to add and a total are two things the user says: each authorises its own form alone.
+test('the user\'s "raise it by 500k" authorises the increment and no total, and "set the budget to 3M" the total and no increment', async ($, on) => {
+  const state = { title: 'Demo swarm', limits: { budget: '1000000' }, members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 },
+  } }
+  const { seen, answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }), roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [] }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const limit = (...options: string[]) => toolCall($, { tool: 'mcp__swarm__board', action: 'limit', options } as never)
+  const bash = (options: string) => toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" limit ${options}` })
+  const USERS = 'the budget is the user\'s to set'
+  await $.prompt.submit({ text: 'raise it by 500k', origin: { kind: 'composer' }, wait: false })
+  expect((await limit('--raise', 'budget=+500000')).deny).toBeUndefined()
+  expect((await bash('--raise budget=+500000')).deny).toBeUndefined()
+  // an increment always raises: the board tool adds --raise for it, whatever it adds
+  expect((await limit('budget=+500000')).deny).toBeUndefined()
+  expect(seen.commands.at(-1)).toBe('limit --raise budget=+500000')
+  expect((await limit('--raise', 'budget=500000')).deny).toContain(USERS)
+  expect((await bash('--raise budget=500000')).deny).toContain(USERS)
+  await $.prompt.submit({ text: 'set the budget to 3M', origin: { kind: 'composer' }, wait: false })
+  expect((await limit('--raise', 'budget=3000000')).deny).toBeUndefined()
+  expect((await bash('--raise budget=3000000')).deny).toBeUndefined()
+  expect((await limit('--raise', 'budget=+3000000')).deny).toContain(USERS)
+  expect((await bash('--raise budget=+3000000')).deny).toContain(USERS)
 })

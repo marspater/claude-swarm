@@ -3718,6 +3718,22 @@ class BoardRegressions(unittest.TestCase):
         r = subprocess.run([sys.executable, BOARD, d, "ready", "w", "HEAD"], input="done", capture_output=True, text=True)
         assert "ready w --no-ask [COMMIT|HEAD]" in r.stderr, r.stderr
 
+    def test_a_revise_asking_a_mentioned_member_reaches_it_and_stays_open_until_cited(self):
+        d = self.init_run()
+        run(d, "member", "w")
+        run(d, "member", "x")
+        # no candidate is in play: only the mention reaches the coordinator, and the question is open for it
+        assert "posted #1 -> @coordinator" in run(d, "revise", "w", "--ask", "@coordinator which parser?")
+        assert [(i["seq"], i["member"]) for i in self.items(d, "question")] == [(1, "coordinator")]
+        run(d, "post", "coordinator", "--no-ask", "--re=1", "@w the regex one")
+        assert self.items(d, "question") == []
+        # a question to nobody is refused, not stored; `post --ask` to nobody is stored as it always was
+        code, _, err = engine.board(d, "revise", "w", "--ask", "which parser?")
+        assert code == 1 and "@coordinator" in err and err.count("\n") == 1, err
+        assert "-> nobody" in run(d, "post", "w", "--ask", "which parser?")
+        with open(os.path.join(d, "board.jsonl"), encoding="utf-8") as f:
+            assert len(f.readlines()) == 3
+
     def test_a_brief_marked_ask_is_a_question_whatever_its_first_word(self):
         """With `ask` on the post its fields decide: a BRIEF's first word makes no report of a question."""
         d = self.init_run()
@@ -4207,9 +4223,9 @@ class BoardRegressions(unittest.TestCase):
         quickly("member", "reader", "writes=0")
         assert "was made read-only while git checked it" in slow.communicate()[1] and slow.returncode
         # a first READY has no earlier report a scope change could withdraw: the work was done for the old scope
-        run(d, "member", "scoped", "paths=src")
+        run(d, "member", "scoped", "paths=s")
         slow = slowly("ready", "scoped", commit("scoped", "main", "s", "scoped\n"))
-        quickly("member", "scoped", "paths=src,tests")
+        quickly("member", "scoped", "paths=s,tests")
         assert "assignment changed while git checked" in slow.communicate()[1] and slow.returncode
         assert "READY" not in run(d, "show", "scoped")
         # a change that leaves the scope alone keeps the report valid
@@ -4218,7 +4234,7 @@ class BoardRegressions(unittest.TestCase):
         quickly("member", "tuned", "model=opus")
         assert slow.communicate()[0].startswith("posted #") and slow.returncode == 0
         # an agent put in its place while git worked is another: the first one's report is not posted for it
-        run(d, "member", "swapped", "paths=bin")
+        run(d, "member", "swapped", "paths=w")
         slow = slowly("ready", "swapped", commit("swapped", "main", "w", "swapped\n"))
         state = saved(d)
         state["members"]["swapped"]["id"] = "agent-2"

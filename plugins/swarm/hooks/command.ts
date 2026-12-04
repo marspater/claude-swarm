@@ -775,6 +775,7 @@ export function makesCommit(sub: string, args: readonly string[]): boolean {
   let noCommit = false
   let squash = false
   let ffOnly = false
+  let noFf = false
   // The words that are no option and no option's value: what a merge merges.
   const operands: string[] = []
   for (let i = 0; i < args.length; i++) {
@@ -800,6 +801,8 @@ export function makesCommit(sub: string, args: readonly string[]): boolean {
       // A squash merge leaves its result staged and commits nothing; the last of the two given holds.
       if (base.length > 1 && 'squash'.startsWith(base)) squash = !negated
       if (base.length > 1 && 'ff-only'.startsWith(base)) ffOnly = arg === '--ff-only'
+      if (base === 'ff') noFf = negated
+      if (arg === '--ff-only') noFf = false
     } else if (arg.startsWith('-')) {
       for (let j = 1; j < arg.length; j++) {
         const option = arg[j]!
@@ -815,7 +818,10 @@ export function makesCommit(sub: string, args: readonly string[]): boolean {
   if (stops) return false
   // `merge --ff-only HEAD` finds nothing to do. Any other name could fast-forward the shared branch, which stays refused.
   if (sub === 'merge' && ffOnly && operands.length && operands.every(operand => SELF_REFS.includes(operand))) return false
-  return !((noCommit && (isPick || sub === 'merge')) || (squash && sub === 'merge'))
+  // `--no-commit` stops a merge before its commit, but one that can fast-forward still moves the branch: only `--no-ff`
+  // (no fast-forward, no commit) or a merge of the checkout itself makes none.
+  const moves = !noFf && !(operands.length > 0 && operands.every(operand => SELF_REFS.includes(operand)))
+  return !((noCommit && (isPick || (sub === 'merge' && !moves))) || (squash && sub === 'merge'))
 }
 /** A command line that names git and a command that commits: refused where the guard cannot read the command. */
 export const NAMES_COMMIT = new RegExp(`\\bgit\\b[\\s\\S]*\\b(?:${COMMITTING.join('|')})\\b|\\bgit-(?:${COMMITTING.join('|')})\\b`)
@@ -1137,7 +1143,8 @@ export function runsHeldInit(command: string): boolean {
     // The variable is what runs: first, or after a launcher and its options. `echo $S init` runs echo.
     const isRun = at === 0 || (at > 0 && /^(?:\S*\/)?(?:python3?(?:\.\d+)?|uv)$/.test(words[0]!) &&
       words.slice(1, at).every(word => word === 'run' || word.startsWith('-')))
-    return isRun && words.includes('init', at + 1)
+    // `board.py DIR ACTION`: the action is the second word after the script, so `status init` or a post saying init is no init.
+    return isRun && words[at + 2] === 'init'
   })
 }
 

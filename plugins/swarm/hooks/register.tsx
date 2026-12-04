@@ -8,7 +8,7 @@ import { actsAsAnother, blocksRelativeBoardLimit, commitsInSharedCheckout, hasHi
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { CONTEXT_EARLY, CONTEXT_STOP, END, KEPT, advisorSpent, budgetOf, contextState, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf } from './roster'
-import { ANSWER_STATUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, hasQuestion, head, kindOf, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength } from './text'
+import { ANSWER_STATUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, incrementsIn, hasQuestion, head, kindOf, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf } from './palette'
 import { MEMBER_BEE_SIZE, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
@@ -1776,6 +1776,10 @@ const closingWrite = (end: TurnEnd): BoardWrite | undefined => {
  * answered. Known only from a start this module saw: after a reload a turn's end is handled as before.
  */
 const boardReadsOnly = new Map<string, boolean>()
+/** Each member agent's count of turn starts seen here: a hand-back is read against the turn it was taken in. */
+const memberTurns = new Map<string, number>()
+/** Each member agent's last final report call: the turn it was made in and whether that turn read the board alone. */
+const handedBack = new Map<string, { readonly turn: number; readonly readsOnly: boolean }>()
 /** Notes a board read AGENT made, which keeps its turn one of board reads alone, if nothing else ran in it. */
 function readBoardIn(agentId: string): void {
   if (boardReadsOnly.has(agentId)) boardReadsOnly.set(agentId, true)
@@ -1786,6 +1790,11 @@ async function turnEnd($: EngineInterface, e: Delivery): Promise<TurnEnd | undef
   if (!roster || roster.closed || (e.origin.kind !== 'peer' && e.origin.kind !== 'task-notification')) return undefined
   const from = senderOf(e)
   if (!from) return undefined
+  // The turn's flag, taken before the first await: the member's next turn may start meanwhile and reset it. A final
+  // report made in a turn before the one running now may be that turn's or this one's: never read-only, so heard.
+  const turn = memberTurns.get(from) ?? 0
+  const handed = handedBack.get(from)
+  const readsOnly = handed ? handed.turn === turn && handed.readsOnly : boardReadsOnly.get(from) === true
   const owner = generation
   if (roster.dir !== await read($, run)) return undefined
   // The roster and the board as they are now: since the last poll the board may have woken the member again, and a
@@ -1798,7 +1807,7 @@ async function turnEnd($: EngineInterface, e: Delivery): Promise<TurnEnd | undef
   const address = teammates.get(from)
   const found = Object.entries(fresh.members).find(([name, m]) => name !== 'coordinator' && m.id && m.killed !== '1' && (m.id === from || m.id === address))
   if (!found) return undefined
-  return { dir: roster.dir, owner, from, name: found[0], member: found[1], posts: parsePosts(board, fresh.members) }
+  return { dir: roster.dir, owner, from, name: found[0], member: found[1], posts: parsePosts(board, fresh.members), readsOnly, turn }
 }
 
 /**
@@ -1806,32 +1815,27 @@ async function turnEnd($: EngineInterface, e: Delivery): Promise<TurnEnd | undef
  * the path; undefined when it could not. A file that holds other words is never written over: the next free name is.
  */
 async function keepClosing($: EngineInterface, end: TurnEnd, seq: number, words: string): Promise<string | undefined> {
-  // One at a time: the host's file API has no exclusive create, so two ends that looked for a free name at once took
-  // the same one, and the second write replaced the first one's words. Each waits CLOSING_WRITE_MS at most: a file
-  // call that never settles held every later hand-back behind it. One that fails or runs out of time keeps no file,
-  // so its words are said whole (see `keepHandback`), and the next one goes on.
-  // shortcut: a write past CLOSING_WRITE_MS keeps running beside the next one (the collision the queue prevents can
-  // come back) and may still leave a file for words already said whole; the host's file API has no remove and no
-  // abort to undo or stop it. Upgrade when `$.fs` gets an exclusive create or a remove, or when a late file is seen.
-  const kept = (async (): Promise<string | undefined> => {
-    await closingWrites
-    const timedOut = (async () => {
-      await $.clock.sleep(CLOSING_WRITE_MS)
-      return `the file took over ${CLOSING_WRITE_MS / 1000} s`
-    })()
-    try {
-      const path = await Promise.race([(async () => ({ found: await keepClosingNow($, end, seq, words) }))(), timedOut])
-      if (typeof path !== 'string') return path.found
-      logEvent($, end.dir, 'handback-file', { member: end.name, kept: false, why: path })
-    } catch (error) {
-      logEvent($, end.dir, 'handback-file', { member: end.name, kept: false, why: error instanceof Error ? error.message : String(error) })
-    }
-    return undefined
+  // Each attempt takes a path no other attempt of this module is given (see `keepClosingNow`): two ends at once write
+  // two files, and none waits behind another. Each waits CLOSING_WRITE_MS at most: a file call that never settles held
+  // every later hand-back behind it. One that fails or runs out of time keeps no file, so its words are said whole
+  // (see `keepHandback`).
+  // shortcut: a write past CLOSING_WRITE_MS keeps running and may still leave its own file for words already said
+  // whole; it overwrites nothing, its path being its own, unless the module reloads while it runs (the paths taken
+  // are module memory). The host's file API has no remove, no abort, and no exclusive create to undo, stop or fence
+  // it. Upgrade when `$.fs` gets one of them, or when a late file is seen.
+  const timedOut = (async () => {
+    await $.clock.sleep(CLOSING_WRITE_MS)
+    return `the file took over ${CLOSING_WRITE_MS / 1000} s`
   })()
-  closingWrites = kept
-  return kept
+  try {
+    const path = await Promise.race([(async () => ({ found: await keepClosingNow($, end, seq, words) }))(), timedOut])
+    if (typeof path !== 'string') return path.found
+    logEvent($, end.dir, 'handback-file', { member: end.name, kept: false, why: path })
+  } catch (error) {
+    logEvent($, end.dir, 'handback-file', { member: end.name, kept: false, why: error instanceof Error ? error.message : String(error) })
+  }
+  return undefined
 }
-let closingWrites: Promise<unknown> = Promise.resolve()
 const CLOSING_WRITE_MS = 10_000
 
 
@@ -1861,7 +1865,8 @@ async function mirrorHandback($: EngineInterface, e: Delivery, end: TurnEnd): Pr
   // Words that ask something are posted as `postHandback` posts them (the same reading of the words, for the same
   // reason): kept in a file, the question would wait unseen.
   const newest = end.posts.findLast(post => post.agent === end.name)?.seq
-  if (boardReadsOnly.get(end.from) && newest !== undefined && !hasQuestion(back.report)) {
+  // A turn of the member's that started since the flag was taken makes it no longer certainly this end's: heard.
+  if (end.readsOnly && memberTurns.get(end.from) === end.turn && newest !== undefined && !hasQuestion(back.report)) {
     return keepHandback($, back, newest, false, kept => `@${end.name} ran no tool but board reads in its last turn, so it has nothing new on the board. Its closing words are kept whole in ${kept}: read them there only if you need them.`)
   }
   return postHandback($, back)
@@ -2006,7 +2011,11 @@ type Stage = (typeof Stage)[keyof typeof Stage]
 // Where a compaction was asked: the session's own call, or the /compact command queued for the idle session.
 const Route = { session: 'session', command: 'command' } as const
 type Route = (typeof Route)[keyof typeof Route]
-type CompactionLine = { readonly stage: Stage; readonly why?: string; readonly held?: number; readonly least?: number; readonly route?: Route }
+// Why a compaction failed: `unsupported` (refused by the session's call and by the command alike) stops it for the
+// session; `temporary` (no event by the time limit, or a coordinator turn running) is asked once more after a pause.
+const Failure = { unsupported: 'unsupported', temporary: 'temporary' } as const
+type Failure = (typeof Failure)[keyof typeof Failure]
+type CompactionLine = { readonly stage: Stage; readonly why?: string; readonly held?: number; readonly least?: number; readonly route?: Route; readonly failure?: Failure; readonly stopped?: boolean }
 // The last decision logged, so a reason asked many times a minute is one line. Cleared by each outcome and by a new
 // run: the next decision after either is news even when it repeats the one before.
 let compactionDecision = ''
@@ -2018,6 +2027,7 @@ const UNDER_THRESHOLD = 'the conversation is under the threshold'
 // Said by the owed line just before it: seen live after every owed line, as the next poll asked again at once.
 const OWED_ALREADY = 'one is owed already'
 const NOT_COMPACTING = 'compaction failed in this session'
+const COOLING = 'a compaction failed a moment ago'
 const NO_FIGURE = 'the host named no context figure'
 const USAGE_UNREAD = 'the usage could not be read'
 
@@ -2032,24 +2042,36 @@ function shortOfThreshold(held: number | undefined): string {
 let commandRoute = -1
 // The session in which neither way compacted, and why: it is asked no more, the failure logged and told once.
 let compactionStopped: { readonly epoch: number; readonly why: string } | undefined
+// The session whose compaction failed once in a way that may pass, and until when it is not asked again: a second
+// such failure stops it as `compactionStopped` does. COOLING until COMPACTION_COOLDOWN_MS have passed.
+let compactionRetry: { readonly epoch: number; isCooling: boolean } | undefined
+const COMPACTION_COOLDOWN_MS = 300_000
+// How long a /compact command has to raise its `session.compact` event, whether its call returned first or not. Once
+// the event has begun, its outcome is waited for however long the compaction takes.
+const COMMAND_COMPACT_MS = 60_000
 // The compaction a /compact command asked for runs as its own `session.compact` event: how that ended decides.
-let commandCompaction: { outcome?: { readonly skip?: string } | { readonly error: string } } | undefined
+// STARTED once the event is heard, SETTLE called once its outcome is known.
+type CommandCompaction = { started?: boolean; outcome?: { readonly skip?: string } | { readonly error: string }; settle?: () => void }
+let commandCompaction: CommandCompaction | undefined
 const WHY_CHARS = 300
 const TOLD_CHARS = 120
 // The token figures the user has written in this conversation: the only budgets the coordinator may set above the
 // one that stands. Seen live: a coordinator whose team was estimated past the budget set 3,000,000 by itself.
 const userFigures = new Set<number>()
+// The amounts the user asked to add ("raise it by 500k"): the only increments `budget=+N` may carry, never a total.
+const userIncrements = new Set<number>()
 let userLiftedBudget = false
 const BUDGET_IS_USERS = 'Nothing changed: the budget is the user\'s to set, and no message of theirs names this figure. Tell them what the run has used and what the plan estimates, and ask for the new total as a figure. Once they write one, set it. Lowering the budget needs no word from them.'
 const BUDGET_NEEDS_PLAIN_ARGS = 'Nothing ran: set run limits with the board tool or a direct board command with literal options.'
 const SHELL_LIMIT_EXPANSION = /[$`*?\[\]{}]/
-const allowsBudgetFigure = (asked: number) => asked === 0 ? userLiftedBudget : userFigures.has(asked)
+const allowsBudgetFigure = (asked: number, plus = false) => asked === 0 ? userLiftedBudget : (plus ? userIncrements : userFigures).has(asked)
 /**
  * Whether the coordinator may set this budget: one no higher than the one that stands, or the total the user wrote.
  * "Raise it by 500k" names no total, so the coordinator asks for one: a raise it could apply would apply again.
  */
-const mayBudget = (asked: number, standing: number) => Number.isSafeInteger(asked) &&
-  ((asked > 0 && standing > 0 && asked <= standing) || allowsBudgetFigure(asked))
+// An increment (PLUS, `budget=+N`) adds and is never a cut.
+const mayBudget = (asked: number, standing: number, plus = false) => Number.isSafeInteger(asked) &&
+  ((!plus && asked > 0 && standing > 0 && asked <= standing) || allowsBudgetFigure(asked, plus))
 /**
  * Whether a `limit` with these options sets a budget the coordinator may not. Every `budget=` is judged, as the board
  * keeps the last one; `budget=` with no figure lifts the budget, and a value that is no plain figure (`9_000_000`,
@@ -2061,7 +2083,8 @@ const breaksBudget = (options: string[], standing: number) => options.some(optio
   const asked = /^budget=(.*)$/s.exec(option.trim())?.[1]
   if (asked === undefined) return false
   const figure = asked === '' ? 0 : Number(asked)
-  return options.some(word => word.trim() === '--raise') ? !allowsBudgetFigure(figure) : !mayBudget(figure, standing)
+  const plus = asked.trim().startsWith('+')
+  return options.some(word => word.trim() === '--raise') ? !allowsBudgetFigure(figure, plus) : !mayBudget(figure, standing, plus)
 })
 const limitOptions = (call: ParsedBoardCall) => withoutRedirects(shellWords(call.rest)).words.slice(1)
 
@@ -2109,6 +2132,7 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
   const blocked = (): string => {
     if (epoch !== sessionEpoch || isEnding || dir === '' || ownedRoster?.dir !== dir || ownedRoster.closed) return 'not this conversation\'s open run'
     if (compactionStopped?.epoch === epoch) return NOT_COMPACTING
+    if (compactionRetry?.epoch === epoch && compactionRetry.isCooling) return COOLING
     if (isCoordinatorBusy) return 'the coordinator\'s turn is running'
     if (owedCompaction) return OWED_ALREADY
     if (halted) return 'the run is paused'
@@ -2278,6 +2302,8 @@ function compactOwed($: EngineInterface): void {
 /** A compaction that stood (SKIP undefined) or that a hook vetoed, which is final. */
 function compacted($: EngineInterface, owed: OwedCompaction, route: Route, skip: string | undefined): void {
   if (owedCompaction === owed) owedCompaction = undefined
+  // One that stood clears an earlier failure that may pass: a later one is asked once more again.
+  if (skip === undefined && compactionRetry?.epoch === owed.epoch) compactionRetry = undefined
   // Only a kill's compaction ends the run's hold on the conversation: one made mid-run keeps coordinating.
   if (skip === undefined && owed.epoch === sessionEpoch && owed.instructions === undefined) sawSwarmCommand = false
   logCompaction($, owed.run, skip === undefined ? { stage: Stage.done, route } : { stage: Stage.skipped, route, why: skip })
@@ -2288,27 +2314,57 @@ function compacted($: EngineInterface, owed: OwedCompaction, route: Route, skip:
  * whether one stood; the command's output is kept only as the reason when none did.
  */
 async function compactByCommand($: EngineInterface, owed: OwedCompaction, instructions: string): Promise<void> {
-  const watched: NonNullable<typeof commandCompaction> = {}
+  const watched: CommandCompaction = {}
   commandCompaction = watched
-  let why = 'the /compact command ran no compaction'
-  try {
-    const answer = await $.command.run({ command: 'compact', args: instructions })
-    if (answer.text) why = answer.text
-  } catch (error) {
-    why = error instanceof Error ? error.message : String(error)
-  } finally {
-    if (commandCompaction === watched) commandCompaction = undefined
-  }
+  const heard = new Promise<void>(resolve => { watched.settle = resolve })
+  // The command's own words, kept as the reason when nothing compacted; THROWN when its call was refused.
+  let answered: string | undefined
+  let isThrown = false
+  const asked = (async () => {
+    try {
+      answered = (await $.command.run({ command: 'compact', args: instructions })).text || undefined
+    } catch (error) {
+      answered = error instanceof Error ? error.message : String(error)
+      isThrown = true
+    }
+  })()
+  // The call may return when the command is queued, before its event, or after the event: either way the watch holds
+  // until the event's outcome, a refused call, or the time limit with no event begun.
+  const limit = (async () => {
+    try {
+      await $.clock.sleep(COMMAND_COMPACT_MS)
+    } catch {
+      // A sleep cut short (the session ending) settles nothing the outcome would not: the outcome is waited for.
+      await heard
+    }
+    if (watched.started) await heard
+  })()
+  const refused = (async () => {
+    await asked
+    if (!isThrown) await heard
+  })()
+  await Promise.race([heard, limit, refused])
+  if (commandCompaction === watched) commandCompaction = undefined
   const outcome = watched.outcome
   if (outcome && !('error' in outcome)) return compacted($, owed, Route.command, outcome.skip)
   if (owedCompaction !== owed) return
   owedCompaction = undefined
-  // Neither way compacts in this session: asked again at every turn's end it would fail the same way.
-  compactionStopped = { epoch: owed.epoch, why: outcome?.error ?? why }
+  // Nothing heard and nothing refused by the time limit, or a failure while a turn runs, may pass: asked once more
+  // after a pause. A refusal of the command after the session's own call was refused would fail the same way again.
+  const isTemporary = (!outcome && !isThrown && answered === undefined) || isCoordinatorBusy
+  const why = outcome?.error ?? answered ?? 'the /compact command raised no compaction in time'
+  const stopped = !isTemporary || compactionRetry?.epoch === owed.epoch
+  if (stopped) compactionStopped = { epoch: owed.epoch, why }
+  else {
+    const retry = { epoch: owed.epoch, isCooling: true }
+    compactionRetry = retry
+    $.clock.after(COMPACTION_COOLDOWN_MS, () => { retry.isCooling = false })
+  }
   // A kill's is never told as a run's, whose advice is for a run that goes on.
   if (owed.instructions === undefined) return $.ui.toast('Swarm: the conversation could not be compacted. Run /compact to drop the run from the context.')
-  logCompaction($, owed.run, { stage: Stage.failed, route: Route.command, why: clipPlain(compactionStopped.why, WHY_CHARS) })
-  $.ui.toast(`Swarm: the coordinator's conversation could not be compacted (${clipPlain(compactionStopped.why, TOLD_CHARS)}). Swarm does not ask again in this session: run /compact between turns, and every later wake reads less.`)
+  logCompaction($, owed.run, { stage: Stage.failed, route: Route.command, why: clipPlain(why, WHY_CHARS), failure: isTemporary ? Failure.temporary : Failure.unsupported, stopped })
+  const next = stopped ? 'Swarm does not ask again in this session' : 'Swarm asks once more after a pause'
+  $.ui.toast(`Swarm: the coordinator's conversation could not be compacted (${clipPlain(why, TOLD_CHARS)}). ${next}: run /compact between turns, and every later wake reads less.`)
 }
 
 /** What a kill leaves behind belongs to its conversation: a new one, after /clear or a resume, starts without it. */
@@ -2320,6 +2376,7 @@ function forgetKills(): void {
   isKillTurn = false
   owedCompaction = undefined
   userFigures.clear()  // the budget one conversation's user named is not another's
+  userIncrements.clear()
   userLiftedBudget = false
 }
 
@@ -2790,6 +2847,22 @@ async function boardCallsRan<R extends ToolCallResult>($: EngineInterface, agent
 // a figure worked out from what the pane last drew.
 const RUN_RAISE = 500_000
 const MEMBER_RAISE = 250_000
+/** Raise buttons whose board calls still run, by run generation, run and button. */
+const raisesInFlight = new Set<string>()
+/**
+ * A raise button's steps, run once at a time: a second press while the first still runs adds nothing, as each press is
+ * an increment and two would add twice. A press once the first is done adds another.
+ */
+async function raiseOnce(dir: string, button: string, raise: () => Promise<void>): Promise<void> {
+  const key = `${generation}\n${dir}\n${button}`
+  if (raisesInFlight.has(key)) return
+  raisesInFlight.add(key)
+  try {
+    await raise()
+  } finally {
+    raisesInFlight.delete(key)
+  }
+}
 /** Runs board commands for the owned run straight from a pane button, with no coordinator turn; the first that fails is told. */
 async function control($: EngineInterface, dir: string, ...steps: string[][]): Promise<void> {
   if (dir === '' || dir !== await read($, run)) return
@@ -3113,7 +3186,8 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
     const asked = /^budget=(.*)$/s.exec(option.trim())?.[1]
     if (asked === undefined) return false
     const figure = asked === '' ? 0 : Number(asked)
-    return figure > standing || (figure === 0 && standing > 0)
+    // An increment always raises, whatever it adds.
+    return asked.trim().startsWith('+') || figure > standing || (figure === 0 && standing > 0)
   })
   if (e.seq !== undefined && (!Number.isSafeInteger(e.seq) || e.seq < 1)) return { deny: 'seq is a positive post number.' }
   const asked = questionArgs(e)
@@ -3180,10 +3254,13 @@ async function showDiff($: EngineInterface, dir: string, seq: number, revision: 
       // also differs from every commit in EXCEPT. The net diff, merges included, of those files alone.
       const listed = await Promise.all([base, ...except].map(point => git(['diff', '--no-renames', '--name-only', '-z', `${point}...${revision}`])))
       const failed = listed.find(one => one.exitCode !== 0)
+      // A list the host cut short would show part of the report's files as if they were all of them: none is shown.
+      const isCut = listed.some(one => 'isStdoutTruncated' in one && one.isStdoutTruncated)
+      const incomplete = isCut ? { exitCode: 1, stdout: '', stderr: 'the list of its files is too long to read whole, so no diff is shown' } : undefined
       const names = listed.map(one => one.stdout.split('\0').filter(Boolean))
         .reduce((kept, found) => kept.filter(name => found.includes(name)))
       // Names from the repository's root, whatever folder of it the project is; none at all is no diff, never all of it.
-      shown = failed ?? (names.length
+      shown = failed ?? incomplete ?? (names.length
         ? await git(['diff', '--no-renames', ...shape, `${base}...${revision}`, '--', ...names.map(name => `:(top,literal)${name}`)])
         : { exitCode: 0, stdout: '', stderr: '' })
       scope = `Net diff since ${base.slice(0, 7)} of the files the board counts as this report's · merges included`
@@ -3279,6 +3356,7 @@ export const register: Register = on => {
     poller?.cancel()
     clocks.clear()
     userFigures.clear()
+    userIncrements.clear()
     userLiftedBudget = false
     clearHeldStatuses()
     sessionEpoch++
@@ -3436,7 +3514,10 @@ export const register: Register = on => {
       // module loaded after that turn began (a restart, a reload) and never saw it start.
       if (e.agentId === undefined) isCoordinatorBusy = true
       // A member's final report ends its run and spends nothing more: refused, the host demands it again each turn.
-      if (e.agentId !== undefined && (e.tool as string) === 'SubagentHandback') return next(e)
+      if (e.agentId !== undefined && (e.tool as string) === 'SubagentHandback') {
+        handedBack.set(e.agentId, { turn: memberTurns.get(e.agentId) ?? 0, readsOnly: boardReadsOnly.get(e.agentId) === true })
+        return next(e)
+      }
       // A member's command that is nothing but the board's `ready` or `post` reports as the board tool does: let through a pause.
       const reporting = reportsOnly(e)
       const stopped = await refusal($, e.agentId, reporting)
@@ -3583,14 +3664,18 @@ export const register: Register = on => {
       if (e.agentId !== undefined && raw.deny === undefined && e.tool !== BOARD_TOOL) {
         // The order of a member's tool calls says whether its turn closed on its own report (see `closingWrite`). A
         // command that is nothing but board commands is a write when one of them writes, and no work when all of them
-        // only read; any other call, a command that mixes the board with anything else included, is work.
+        // are reads that ran; any other call, a command that mixes the board with anything else included, is work. A
+        // board action that neither reports nor reads (`sync` merges a commit into the member's worktree) is work too,
+        // and after the command's last report it is work after that report.
         const writes = calls.filter(c => REPORT_ACTIONS.has(c.action))
         const boardOnly = !!calls.length && calls.every(c => !c.piped) && splitShellSegments(command).length === calls.length &&
           !substitutions(command).length && !writesFile(command)
+        const lastWrite = calls.findLastIndex(c => REPORT_ACTIONS.has(c.action))
+        const isWorkAfterWrite = calls.some((c, at) => at > lastWrite && !REPORT_ACTIONS.has(c.action) && !BOARD_READS.includes(c.action))
         if (boardOnly && writes.length && !raw.isError) wroteBoard(e.agentId, printedOut)
-        else if (!boardOnly) workedAfter(e.agentId)
-        if (!boardOnly || writes.length) boardReadsOnly.delete(e.agentId)
-        else readBoardIn(e.agentId)
+        if (!boardOnly || isWorkAfterWrite) workedAfter(e.agentId)
+        if (boardOnly && !raw.isError && calls.every(c => BOARD_READS.includes(c.action))) readBoardIn(e.agentId)
+        else boardReadsOnly.delete(e.agentId)
       }
       if (e.agentId !== undefined && result.deny === undefined) {
         const spend = spendNotes(e.agentId)
@@ -4195,6 +4280,7 @@ export const register: Register = on => {
     // conversation's own precompute or auto compaction. The command's runs as `manual`, or as `plugin` if the host
     // names the caller: which of the two a plugin-run /compact reports is not seen yet, so both settle it.
     if (!watched || e.agentId !== undefined || e.trigger === 'auto' || e.trigger === 'precompute') return next(e)
+    watched.started = true
     try {
       const result = await next(e)
       watched.outcome = { skip: 'skip' in result ? result.skip : undefined }
@@ -4202,6 +4288,8 @@ export const register: Register = on => {
     } catch (error) {
       watched.outcome = { error: error instanceof Error ? error.message : String(error) }
       throw error
+    } finally {
+      watched.settle?.()
     }
   })
 
@@ -4213,7 +4301,10 @@ export const register: Register = on => {
       noticeHold = 0
       coordinatorReads = 0
     }
-    if (e.agentId !== undefined) boardReadsOnly.set(e.agentId, false)
+    if (e.agentId !== undefined) {
+      boardReadsOnly.set(e.agentId, false)
+      memberTurns.set(e.agentId, (memberTurns.get(e.agentId) ?? 0) + 1)
+    }
     turnWakes.set(e.turnId, e.agentId === undefined ? wakeNext || 'user' : wokenAgents.has(e.agentId) ? 'wake' : 'start')
     if (turnWakes.size > TURNS_KEPT) turnWakes.delete(turnWakes.keys().next().value!)
     if (e.agentId === undefined) wakeNext = ''
@@ -4558,6 +4649,7 @@ export const register: Register = on => {
     const origin = (e as { origin?: { kind?: string } }).origin?.kind ?? ''
     if (from === undefined && origin === 'composer' && !/^\s*Swarm:/.test(e.text)) {
       for (const figure of figuresIn(e.text)) userFigures.add(figure)
+      incrementsIn(e.text).forEach(amount => userIncrements.add(amount))
       if (asksLiftBudget(e.text)) userLiftedBudget = true
     }
     if (from !== undefined && cancelledSpawns.has(from)) return { drop: KILL_DROP }
@@ -4613,6 +4705,7 @@ export const register: Register = on => {
       const argsText = e.args ?? ''
       if (!/^\s*Swarm:/.test(argsText)) {
         for (const figure of figuresIn(argsText)) userFigures.add(figure)
+        incrementsIn(argsText).forEach(amount => userIncrements.add(amount))
         if (asksLiftBudget(argsText)) userLiftedBudget = true
       }
     }
@@ -5540,7 +5633,7 @@ export const register: Register = on => {
                     key={`attention-budget-${itemKey}`}
                     plain
                     label="+500k & resume"
-                    onPress={() => control($, shown.dir, ['limit', '--raise', `budget=+${RUN_RAISE}`], ['resume', '--budget'])}
+                    onPress={() => raiseOnce(shown.dir, 'run', () => control($, shown.dir, ['limit', '--raise', `budget=+${RUN_RAISE}`], ['resume', '--budget']))}
                   />
                 )}
                 {item.kind === 'paused' && !isSpent && isDriven && (
@@ -5553,7 +5646,7 @@ export const register: Register = on => {
                 )}
                 {item.kind === 'member_paused' && isDriven && (
                   <Button key={`attention-resume-${itemKey}`} plain label="+250k & resume"
-                    onPress={() => control($, shown.dir, ['member', item.member, `budget=+${MEMBER_RAISE}`], ['resume', item.member])} />
+                    onPress={() => raiseOnce(shown.dir, `member\n${item.member}`, () => control($, shown.dir, ['member', item.member, `budget=+${MEMBER_RAISE}`], ['resume', item.member]))} />
                 )}
                 {item.kind === 'ignored' && isDriven && (
                   <Button key={`attention-retry-${itemKey}`} plain label="Retry" onPress={() => control($, shown.dir, ['retry', item.member])} />

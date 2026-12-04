@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { Post } from '../types'
 import { filterAdvisor } from './advisor'
-import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, closesAfter, launches, makesCommit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
+import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
 import { actsAsAnother, commitsInSharedCheckout, hasHiddenBoardLimit, resolveRealPath, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
@@ -9,7 +9,7 @@ import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, fam
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
 import { CONTEXT_STOP, END, advisorSpent, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, reportOf, statusOf, targets, tokensUsed } from './roster'
-import { asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
+import { asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, time: '2026-11-16T14:03:22+0100' })
 
@@ -845,7 +845,7 @@ test('the git commands that make a commit, and the options that make them make n
     ['revert', ['HEAD']], ['am', ['x.patch']], ['rebase', ['main']], ['pull', []], ['pull', ['--rebase', '--ff-only']], ['pull', ['--ff-only']], ['filter-branch', []], ['subtree', ['add']]] as const) {
     expect(makesCommit(sub, args), `${sub} ${args.join(' ')}`).toBe(true)
   }
-  for (const [sub, args] of [['merge', ['--abort']], ['merge', ['--no-commit', 'main']], ['cherry-pick', ['-n', 'abc']], ['cherry-pick', ['-xn', 'abc']],
+  for (const [sub, args] of [['merge', ['--abort']], ['merge', ['--no-commit', '--no-ff', 'main']], ['merge', ['--no-ff', '--no-commit', 'main']], ['merge', ['--no-commit', 'HEAD']], ['cherry-pick', ['-n', 'abc']], ['cherry-pick', ['-xn', 'abc']],
     ['revert', ['--no-commit', 'HEAD']], ['am', ['--abort']], ['rebase', ['--abort']], ['stash', []], ['stash', ['pop']],
     ['reset', ['--hard']], ['update-ref', ['HEAD', 'abc']], ['status', []]] as const) {
     expect(makesCommit(sub, args), `${sub} ${args.join(' ')}`).toBe(false)
@@ -855,11 +855,11 @@ test('the git commands that make a commit, and the options that make them make n
   for (const line of ['cherry-pick -Xignore-space-change abc', 'cherry-pick -X ignore-space-change abc', 'cherry-pick -mn abc',
     'cherry-pick --strategy-option -n abc', 'cherry-pick --strategy-opt -n abc', 'cherry-pick -n --commit abc', 'revert -Sn HEAD',
     'merge --no-commit --commit --no-ff --no-edit topic', 'merge -m --no-commit topic', 'merge -n topic', 'merge -- --no-commit',
-    'merge --no-commit --comm topic', 'pull --ff-only --ff', 'pull --ff-only --rebase', 'pull --ff-only -r', 'pull --ff-only --reb',
+    'merge --no-commit --comm topic', 'merge --no-commit topic', 'merge --no-commit --ff topic', 'merge --no-commit --no-ff --ff topic', 'merge --no-commit --ff-only topic', 'merge --no-commit', 'pull --ff-only --ff', 'pull --ff-only --rebase', 'pull --ff-only -r', 'pull --ff-only --reb',
     // a pull moves HEAD in a shared checkout whatever it is told: a fast-forward only too
     'pull --ff --ff-only', 'pull --ff-only --rebase=false', 'pull --rebase --ff-only --no-rebase', 'pull -X ours --ff-only', 'pull --ff-only origin main',
     'am --directory --abort x.patch', 'rebase --exec --abort main', 'rebase -x --abort main']) expect(reads(line), line).toBe(true)
-  for (const line of ['cherry-pick -m 1 -n abc', 'cherry-pick --commit -n abc', 'merge --commit --no-commit topic', 'am --show-current-patch=diff',
+  for (const line of ['cherry-pick -m 1 -n abc', 'cherry-pick --commit -n abc', 'merge --commit --no-commit --no-ff topic', 'merge --no-commit @', 'merge --no-ff --no-commit topic', 'am --show-current-patch=diff',
     'rebase --edit-todo', 'revert -n HEAD']) expect(reads(line), line).toBe(false)
   expect(closesAfter('git commit -m "a)" ) > out')).toEqual({ text: 'git commit -m "a)"  > out', closes: 1 })
   expect(closesAfter('a=(1 2) b\\))')).toEqual({ text: 'a=(1 2) b\\)', closes: 1 })
@@ -2191,6 +2191,10 @@ test('SHELL-1/SHELL-5: a board call reads its action and run folder as the shell
     const [call] = boardCalls(`python3 /p/board.py ${run} ${action} coordinator`)
     expect([call?.action, call?.rest]).toEqual(['read', 'read coordinator'])
   }
+  // and a member's command that launches the board with an action it cannot read is refused, not passed
+  for (const action of ['re"ad"', '"read"x', '"read']) {
+    expect(actsAsAnother(`python3 /p/board.py ${run} ${action} coordinator`, 'parser', { role: 'worker', last_read_seq: 0 }), action).toContain('a board command is checked only when')
+  }
   expect(boardCalls(`python3 /p/board.py "${run}" "post" parser "hello"`)[0]?.subarg).toBe('parser')
   // a quote that does not close around the whole action word, or that glues more word to it, is no action: fail closed
   for (const action of ['"read"x', '"read\'', 're"ad"', '"re ad"', '"read']) expect(boardCalls(`python3 /p/board.py ${run} ${action} coordinator`), action).toEqual([])
@@ -2201,6 +2205,13 @@ test('SHELL-1/SHELL-5: a board call reads its action and run folder as the shell
   }
   // a backslash that escapes nothing in double quotes stays a backslash
   expect(boardCalls('python3 /p/board.py "/tmp/a\\b/.swarm/demo-20261116-101010" read parser')[0]?.dir).toBe('/tmp/a\\b/.swarm/demo-20261116-101010')
+})
+
+test('a held board script starts a run only when its own action is init', () => {
+  expect(runsHeldInit('S=/p/board.py; python3 $S /project/.swarm/next init "Next"')).toBe(true)
+  expect(runsHeldInit('S=/p/board.py; uv run $S /project/.swarm/next init "Next"')).toBe(true)
+  for (const command of ['S=/p/board.py; python3 $S /project/.swarm/next post coordinator init', 'S=/p/board.py; python3 $S init status', 'S=/p/board.py; python3 $S /project/.swarm/init status',
+    'S=/p/board.py; python3 $S /project/.swarm/next post coordinator "init"', 'S=/p/board.py; echo $S x init']) expect(runsHeldInit(command), command).toBe(false)
 })
 
 test('SHELL-2: a sleep beside a process lookup is no wait unless a loop depends on the lookup', () => {
@@ -2270,7 +2281,13 @@ test('BUDGET-1: a small figure counts as a budget only where its own clause asks
   expect(figuresIn('raise the 5,000-token cap to 8,000')).toEqual([5_000, 8_000])
   expect(figuresIn('set the token budget to 6000')).toEqual([6_000])
   expect(figuresIn('lower the limit to 800 tokens')).toEqual([800])
-  expect(figuresIn('bump the budget by 2k tokens')).toEqual([2_000])
+  // an amount to add stands right after "by" and is no total; incrementsIn holds it for `budget=+N`
+  for (const text of ['bump the budget by 2k tokens', 'raise it by 500k', 'increase the cap by 20,000', 'extend the budget by 1.5M']) expect(figuresIn(text), text).toEqual([])
+  expect([incrementsIn('bump the budget by 2k tokens'), incrementsIn('raise it by 500k'), incrementsIn('extend the budget by 1.5M')]).toEqual([[2_000], [500_000], [1_500_000]])
+  expect(figuresIn('set the budget to 2k tokens')).toEqual([2_000])
+  expect(figuresIn('limit of 2k')).toEqual([2_000])
+  expect(incrementsIn('set the budget to 2M')).toEqual([])
+  for (const text of ['split the work by 200k lines', "don't raise it by 500k", 'group by 8,000 tokens']) expect(incrementsIn(text), text).toEqual([])
   expect(figuresIn('give it 3M and cap it at 8,000 tokens')).toEqual([3_000_000, 8_000])
   // an incidental small number, or one in another sentence than the request, is no budget
   for (const text of ['use 3 workers on #1361 and 0.7 lambda', 'wait 5 minutes', 'raise the budget, then use 3 workers', 'it took 8,000 tokens to read; cap the workers at 5',

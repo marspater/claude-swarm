@@ -340,8 +340,37 @@ export function fenced(text: string): string {
  * names a budget, cap, limit or ceiling and the figure is a token count ("5,000-token", "800 tokens") or stands right
  * after that noun ("cap to 8,000", "limit of 2k"), and the clause does not refuse ("don't raise the cap to 8,000").
  * A bare figure under a thousand counts only as a token count: "limit of 5 retries" names no budget.
+ * A figure right after "by" is an amount to add, no total ("bump the budget by 2k tokens"): see incrementsIn.
  */
 export function figuresIn(text: string): number[] {
+  return scanFigures(text).filter(({ value, index, length }) => !isIncrement(text, index) &&
+    (value >= BUDGET_FLOOR || asksSmallBudget(text, index, length, value))).map(({ value }) => value)
+}
+
+/** The amounts a text asks to add ("raise it by 500k", "bump the budget by 2k tokens"): what `budget=+N` may carry. */
+export function incrementsIn(text: string): number[] {
+  return scanFigures(text).filter(({ value, index, length }) => {
+    if (!isIncrement(text, index)) return false
+    const before = text.slice(0, index).split(CLAUSE_END).pop() ?? ''
+    const after = text.slice(index + length).split(CLAUSE_END)[0] ?? ''
+    if (!value || !RAISING.test(before) || LIFT_BUDGET_NEGATION.test(before + after)) return false
+    return value >= BUDGET_NOUN_FLOOR || TOKEN_UNIT_AFTER.test(after)
+  }).map(({ value }) => value)
+}
+
+// What stands right before a figure that is an amount to add. Matches "raise it by " and "bump the budget by "; rejects "cap to ".
+// https://regex101.com/?flavor=javascript&regex=%5Cbby%5Cs%2A%24&flags=gim&testString=raise%20it%20by%20%0Abump%20the%20budget%20by%20%0Acap%20to%20
+const BY_BEFORE = /\bby\s*$/i
+// The words that make a clause one about the budget's size. Matches "raise it" and "the cap"; rejects "split the work".
+// https://regex101.com/?flavor=javascript&regex=%5Cb%28%3F%3Araise%7Cbump%7Cincrease%7Cextend%7Cboost%7Cadd%7Cup%7Cbudget%7Ccap%7Climit%7Cceiling%7Callowance%29%5Cb&flags=gim&testString=raise%20it%0Athe%20cap%0Asplit%20the%20work
+const RAISING = /\b(?:raise|bump|increase|extend|boost|add|up|budget|cap|limit|ceiling|allowance)\b/i
+
+/** Whether the figure at `index` stands right after "by": an amount to add, no total. */
+function isIncrement(text: string, index: number): boolean {
+  return BY_BEFORE.test(text.slice(0, index).split(CLAUSE_END).pop() ?? '')
+}
+
+function scanFigures(text: string): { value: number; index: number; length: number }[] {
   // A figure and its unit: "1,200,000 tokens, 2,5 mln, 40k" → ("1,200,000"), ("2,5", "mln"), ("40", "k"); "no figures" has none.
   // https://regex101.com/?flavor=javascript&regex=%28%5Cd%2B%28%3F%3A%28%3F%3A%5B%20%2C._%5D%5Cd%7B3%7D%29%2B%7C%28%3F%3A%5B.%2C%5D%5Cd%2B%29%3F%29%29%28%3F%3A%5Cs%2A%28k%7Cm%7Cmln%7Cmio%7Cmillion%7Cthousand%29%5Cb%29%3F&flags=gim&testString=1%2C200%2C000%20tokens%2C%202%2C5%20mln%2C%2040k%0Ano%20figures
   return Array.from(text.matchAll(/(\d+(?:(?:[ ,._]\d{3})+|(?:[.,]\d+)?))(?:\s*(k|m|mln|mio|million|thousand)\b)?/gi), found => {
@@ -353,8 +382,8 @@ export function figuresIn(text: string): number[] {
       : /^[1-9]\d{0,2}(?:,\d{3})+$/.test(raw)
         ? Number(raw.replace(/,/g, ''))
         : Number(raw.replace(/[ _]/g, '').replace(',', '.'))
-    return { value: Math.round(value * (unit === '' ? 1 : unit === 'k' || unit === 'thousand' ? 1e3 : 1e6)), found }
-  }).filter(({ value, found }) => value >= BUDGET_FLOOR || asksSmallBudget(text, found.index, found[0].length, value)).map(({ value }) => value)
+    return { value: Math.round(value * (unit === '' ? 1 : unit === 'k' || unit === 'thousand' ? 1e3 : 1e6)), index: found.index, length: found[0].length }
+  })
 }
 
 // The smallest figure that is a budget wherever it stands; below it only a clause that asks for a budget names one.

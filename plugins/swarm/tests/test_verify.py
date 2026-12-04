@@ -2801,6 +2801,7 @@ class DiffHygiene(unittest.TestCase):
         for mode in ("isolated", "shared"):
             refused = self._prepare({"big.txt": self.BIG}, {"big.txt": rewritten}, mode=mode)
             assert refused.returncode and "big.txt lost 15 of its 30 lines (50%)" in refused.stderr, (mode, refused.stderr)
+            assert "--declare=rewrite:big.txt" in refused.stderr and "READY report" not in refused.stderr, refused.stderr
             declared = self._prepare({"big.txt": self.BIG}, {"big.txt": rewritten}, mode=mode, declares=["rewrite:./big.txt"])
             assert declared.returncode == 0, (mode, declared.stderr)
         # Another file's declaration is no blanket one, a small edit is no rewrite, and neither is a short file.
@@ -2832,6 +2833,7 @@ class DiffHygiene(unittest.TestCase):
             said = self._prepare({"a.txt": "one\n"}, {"a.txt": "one\ntwo"}, report)
             assert said.returncode, said.stderr
             assert "a.txt lost the newline" in said.stderr, said.stderr
+            assert "--declare=newline:a.txt" in said.stderr and "in the READY report" not in said.stderr, said.stderr
         kept = self._prepare({"a.txt": "one\ntwo"}, {"a.txt": "one\ntwo\nthree"})  # it never had one
         assert kept.returncode == 0, kept.stderr
         # A new file, a deleted one and a binary one have no newline to lose.

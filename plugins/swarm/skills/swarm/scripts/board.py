@@ -1382,8 +1382,8 @@ def unanswered(members, posts):
         sender = post["agent"]
         responder = successor(sender, members)
         if "ask" in post:  # its fields say what it asks and answers, and whether it is a report: never its first word
-            # A report's question is read whole by `read`, not tracked here.
-            asking = bool(post["ask"]) and not (post.get("kind") or "outcome" in post)
+            # A report's question is read whole by `read`, not tracked here; a `revise` is the one kind that is tracked.
+            asking = bool(post["ask"]) and not ((post.get("kind") not in (None, "revise")) or "outcome" in post)
             cited, named = [str(seq) for seq in post.get("re", [])], []
         else:
             # Legacy: a post written before 0.4.12 carries no `ask` field, so its wording is all there is to read.
@@ -4289,8 +4289,12 @@ def main(argv):
                 # A member waiting on this one always hears, as does the coordinator when a finding it may confirm is withdrawn.
                 recipients = [name for name in recipients if sender in dependencies(members[name])
                               or (name == COORDINATOR and kind_of(member) == "investigator")]
-            if cmd == "ready" and kind_of(member) != "investigator" and not is_consultant:
-                recipients.extend(name for name in targets(report, members, sender=sender) if name != sender and name not in recipients)
+            if cmd == "revise" or (kind_of(member) != "investigator" and not is_consultant):
+                # A mention reaches whatever the report is: a `revise --ask` to @coordinator is no question to nobody.
+                recipients.extend(name for name in targets(report if cmd == "ready" else text, members, sender=sender)
+                                  if name != sender and name not in recipients)
+            if ask and not recipients:
+                sys.exit("%s --ask reaches nobody: mention who it asks, such as @coordinator. Nothing was posted" % cmd)
             post_message(sender, text, recipients, kind=cmd, revision=revision, **fields, **question, **({"conflicts": conflicts} if conflicts else {}),
                          **({"base": base} if base else {}), **({"except": exclude} if exclude else {}))
             if start:

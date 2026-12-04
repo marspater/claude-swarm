@@ -901,7 +901,8 @@ def caller_issues(root, revisions, excluded, allowed, known=None):
     total = sum(map(len, by_symbol.values()))
     if total > MAX_REFERENCE_HITS:
         return ["%d references to removed public symbols (%s) are more than the %d this check reads; check the callers "
-                "by hand, then declare each symbol with a `REMOVED: <symbol>` line in the READY report"
+                "by hand, then declare each symbol with `--declare=removed:<symbol>` on the BOARD ready command (the board "
+                "tool's `declares`: [\"removed:<symbol>\"])"
                 % (total, ", ".join(dict.fromkeys(symbol for symbol, _ in by_symbol)), MAX_REFERENCE_HITS)]
     issues, sources, named = [], {}, set()
     for (symbol, origin), found in by_symbol.items():
@@ -917,7 +918,8 @@ def caller_issues(root, revisions, excluded, allowed, known=None):
                               redefined.get(symbol, ())):
                 named.add((name, symbol))
                 issues.append('%s:%s still refers to "%s", which the candidate removes from %s: update or remove this caller, '
-                              "or declare `REMOVED: %s` in the READY report if the reference is to another %s"
+                              "or declare it with `--declare=removed:%s` on the BOARD ready command (the board tool's `declares`) if the reference "
+                              "is to another %s"
                               % (name, number, symbol, origin, symbol, symbol))
     return issues
 
@@ -974,18 +976,19 @@ def hygiene_issues(root, base, commit, reports, skip, removed=None, paths_out=No
         if (name not in blank and deleted and lines >= REWRITE_MIN_LINES and deleted / lines > REWRITE_MAX_DELETED_RATIO
                 and name not in rewritten):
             issues.append("%s lost %d of its %d lines (%d%%): that is a rewrite. Restore the file and make only the intended "
-                          "change with targeted edits, or declare `REWRITE: %s` in the READY report if the task is to rewrite it"
+                          "change with targeted edits, or declare it with `--declare=rewrite:%s` on the BOARD ready command (the board tool's `declares`) if the task is "
+                          "to rewrite it"
                           % (name, deleted, lines, round(100 * deleted / lines), name))
         if (old.endswith(b"\n") and now and b"\0" not in now and not now.endswith(b"\n")
                 and name not in unended):
-            issues.append("%s lost the newline at its end: put it back, or declare `NEWLINE: %s` in the READY report if "
-                          "the file is meant to end without one" % (name, name))
+            issues.append("%s lost the newline at its end: put it back, or declare it with `--declare=newline:%s` on the BOARD ready command (the board "
+                          "tool's `declares`) if the file is meant to end without one" % (name, name))
     reformatted = sorted(name for name in blank if not INDENT_SENSITIVE.search(name) and not GENERATED.search(name)
                          and name not in respaced)
     real = sorted({name for name in changed if name not in blank or INDENT_SENSITIVE.search(name)} | new)
     if reformatted and real:
         issues.append("%s changed in whitespace only, beside real changes (%s): revert the formatting there, or declare "
-                      "each with a `REFORMAT: <path>` line in the READY report if it is meant"
+                      "each with `--declare=reformat:<path>` on the BOARD ready command (the board tool's `declares`) if it is meant"
                       % (", ".join(reformatted), ", ".join(real[:5]) + (" and more" if len(real) > 5 else "")))
     return issues + caller_issues(root, revisions, excluded, allowed["REMOVED"], removed)
 
