@@ -762,12 +762,9 @@ export function ranStatements(command: string): string[] {
 /** The action of a statement that runs verify.py: the first word after the run and project folders that is no option. */
 function verifyAction(text: string): string[] {
   const words = shellWords(unwrap(text).text)
-  if (launches(words, 'verify.py', text) !== 'script') return []
-  const clean = withoutRedirects(words).words
-  // The script's own word: matches "/p/verify.py" and "verify.py"; rejects "/p/verify.pyc".
-  // https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5C%2F%29verify%5C.py%24&flags=gm&testString=%2Fp%2Fverify.py%0Averify.py%0A%2Fp%2Fverify.pyc
-  const at = clean.findIndex(word => /(?:^|\/)verify\.py$/.test(word))
-  const action = at < 0 ? undefined : clean.slice(at + VERIFY_LEAD).find(word => !word.startsWith('-'))
+  // The word python or the shell runs, never an assignment before it that names the script too.
+  const at = scriptIndex(words, 'verify.py', text)
+  const action = at < 0 ? undefined : withoutRedirects(words).words.slice(at + VERIFY_LEAD).find(word => !word.startsWith('-'))
   return action ? [action] : []
 }
 
@@ -1095,22 +1092,26 @@ const SCRIPTERS = /^(?:perl|ruby|node|nodejs|bun|deno|php|lua|osascript|[gmn]?aw
  * scripts is given it, python reads its program from an input that names it, or -i reads more after the script).
  * Options are read as python reads
  * them: -W, -X and --check-hash-based-pycs take a value (`-Wonce` holds no c), and -c and -m end the options, with
- * their value attached (`-Bc…`) or the next word.
+ * their value attached (`-Bc…`) or the next word. On `'script'`, FOUND.at is the script's index in ARGS.
  */
-function pythonRuns(args: readonly string[], file: string, input: string, includeInteractive = false): 'script' | 'other' | 'reader' | undefined {
+function pythonRuns(args: readonly string[], file: string, input: string, includeInteractive = false, found: { at?: number } = {}): 'script' | 'other' | 'reader' | undefined {
   const named = (words: readonly string[]) => words.some(word => word.includes(file))
   let inspects = false
-  const script = (word: string | undefined) => {
+  const script = (at: number) => {
+    const word = args[at]
     if (word === undefined) return undefined
-    if (word.replace(/^.*\//, '') === file) return inspects && !includeInteractive ? 'other' : 'script'
+    if (word.replace(/^.*\//, '') === file) {
+      found.at = at
+      return inspects && !includeInteractive ? 'other' : 'script'
+    }
     // A script the shell names later (`"$(echo board.py)"`, `"${B}.py"`, a glob) may be it when the line names it.
     return /[$`*?[]/.test(word) && `${word}\n${input}`.includes(file.replace(/\.py$/, '')) ? 'other' : undefined
   }
   for (let i = 0; i < args.length; i++) {
     const word = args[i]!
     if (word === '-') return input.includes(file) || named(args.slice(i + 1)) ? 'other' : undefined
-    if (word === '--') return script(args[i + 1])
-    if (!word.startsWith('-')) return script(word)
+    if (word === '--') return script(i + 1)
+    if (!word.startsWith('-')) return script(i)
     if (word.startsWith('--')) {
       if (word === '--check-hash-based-pycs') i++
       continue
@@ -1142,6 +1143,20 @@ function pythonRuns(args: readonly string[], file: string, input: string, includ
  * whole command line, heredoc bodies included. undefined when it does not run it.
  */
 export function launches(statementWords: readonly string[], file: string, input = ''): 'script' | 'other' | undefined {
+  return launch(statementWords, file, input).how
+}
+
+/**
+ * The index of the script `file` among a statement's words without their redirections (`withoutRedirects`), when
+ * `launches` finds the statement runs it as its script; -1 otherwise. An assignment that names it (`S=/p/verify.py`)
+ * is not it.
+ */
+function scriptIndex(statementWords: readonly string[], file: string, input = ''): number {
+  const { how, at } = launch(statementWords, file, input)
+  return how === 'script' ? at : -1
+}
+
+function launch(statementWords: readonly string[], file: string, input: string): { how: 'script' | 'other' | undefined; at: number } {
   const { words, fed } = withoutRedirects(statementWords)
   const stdin = `${fed ?? ''}\n${input}`
   const base = (word: string) => word.replace(/^.*\//, '')
@@ -1151,7 +1166,7 @@ export function launches(statementWords: readonly string[], file: string, input 
   let first = words.findIndex(word => !/^[A-Za-z_]\w*=/.test(word))
   while (first >= 0 && DIRECT.has(base(words[first]!)) && /^[A-Za-z_./~]/.test(words[first + 1] ?? '-') &&
       !/^[A-Za-z_]\w*=/.test(words[first + 1]!)) first++
-  if (first < 0) return undefined
+  if (first < 0) return { how: undefined, at: -1 }
   const command = base(words[first]!)
   const args = words.slice(first + 1)
   // Readers, and the file commands that only move, copy or describe their operands: `cp tests/*.py dir/` runs none of
@@ -1161,26 +1176,27 @@ export function launches(statementWords: readonly string[], file: string, input 
       (command === 'git' && /^(?:log|show|diff|grep|blame)$/.test(args[0] ?? '')) ||
       (command === 'ruff' && args[0] === 'check') ||
       (command === 'find' && args.length === 3 && /^(?:-name|-path)$/.test(args[1]!)) ||
-      (/^(?:for|select)$/.test(command) && args[1] === 'in')) return undefined
+      (/^(?:for|select)$/.test(command) && args[1] === 'in')) return { how: undefined, at: -1 }
   for (let k = 0; k < words.length; k++) {
     const name = base(words[k]!)
     const after = words.slice(k + 1)
     if (PYTHON.test(name)) {
-      const how = pythonRuns(after, file, stdin)
-      if (how === 'reader' && isCommand(k)) return undefined
-      if (how === 'script') return isCommand(k) ? 'script' : 'other'
-      if (how === 'other') return how
+      const found: { at?: number } = {}
+      const how = pythonRuns(after, file, stdin, false, found)
+      if (how === 'reader' && isCommand(k)) return { how: undefined, at: -1 }
+      if (how === 'script') return isCommand(k) ? { how: 'script', at: k + 1 + found.at! } : { how: 'other', at: -1 }
+      if (how === 'other') return { how, at: -1 }
     } else if (SHELLS.test(name) && isCommand(k)) {
-      if (shellLaunch(after).stdin && stdin.includes(file)) return 'other'
+      if (shellLaunch(after).stdin && stdin.includes(file)) return { how: 'other', at: -1 }
     } else if (SCRIPTERS.test(name) && isCommand(k)) {
-      if (after.some(word => word.includes(file))) return 'other'
-      if (!after.some(word => !word.startsWith('-')) && stdin.includes(file)) return 'other'
+      if (after.some(word => word.includes(file))) return { how: 'other', at: -1 }
+      if (!after.some(word => !word.startsWith('-')) && stdin.includes(file)) return { how: 'other', at: -1 }
     }
   }
   const at = words.findIndex(word => base(word) === file)
-  if (at < 0) return undefined
+  if (at < 0) return { how: undefined, at: -1 }
   // Without a known reader or invocation, the script name is an ambiguous operand.
-  return first === at || RUNNERS.has(command) ? 'script' : 'other'
+  return first === at || RUNNERS.has(command) ? { how: 'script', at } : { how: 'other', at: -1 }
 }
 
 /** Whether a statement runs a variable that holds the board script, with `init` after it: `S=…/board.py; python3 $S <run> init …`. */

@@ -2385,6 +2385,11 @@ test('a verify.py command is read for its action as the guard reads it, and only
   expect(verifyCalls(`true || X=$(python3 /p/verify.py ${run} /project accept c1)`)).toEqual([])
   expect(verifyCalls(`cd /project && python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
   expect(verifyCalls(`true || echo no; python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
+  expect(turnCalls(`false || python3 /p/verify.py ${run} /project accept c1`)).toEqual(['verify accept'])
+  // the script is the word python runs, not an assignment before it that names the script too
+  expect(verifyCalls(`SCRIPT=/tmp/verify.py python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
+  expect(verifyCalls(`/p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
+  expect(verifyCalls(`python3 -B -W ignore /p/verify.py ${run} /project accept c1 >/dev/null`)).toEqual(['accept'])
   // a turn's record reads board.py by the same rule
   // a statement before `;`, `|`, `&&` or `||` ran, and counts; one after `||` counts unless the left never fails
   expect(turnCalls(`R=$(python3 /p/board.py ${run} status) && python3 /p/verify.py ${run} /project prepare shared || python3 /p/board.py ${run} post coordinator`))

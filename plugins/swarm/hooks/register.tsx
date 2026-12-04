@@ -8,7 +8,7 @@ import { VERIFY_CHECKS_DENIAL, actsAsAnother, blocksRelativeBoardLimit, runsVeri
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { CONTEXT_EARLY, CONTEXT_STOP, END, KEPT, advisorSpent, budgetOf, contextState, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, unreadWake } from './roster'
-import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, incrementsIn, hasQuestion, head, kindOf, headingOf, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength } from './text'
+import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf } from './palette'
 import { MEMBER_BEE_SIZE, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
@@ -606,6 +606,29 @@ const pauseNotice = (title: string, reason: string) =>
 // A submitted notice is held until the turn it starts: a poll before that turn.start would submit a second beside it.
 const NOTICE_HOLD_MS = 10_000
 let noticeHold = 0
+// The holds of member hand-backs and task notifications taken since the coordinator's last turn started.
+const noticeHolds = new Set<{ until: number; base: number }>()
+/**
+ * A member's hand-back or task notification about to start the coordinator's turn, held as a notice is. Seen live: the
+ * last member's hand-back started the turn, the poll before its turn.start submitted "Unread board mentions" for the
+ * same posts, and that notice started a second turn when the first ended, once after the run was closed.
+ */
+async function holdNotices($: EngineInterface): Promise<() => void> {
+  const at = await $.clock.now().catch(() => 0)
+  // A turn that started meanwhile has let the hold go: the coordinator is busy, and no poll submits beside it.
+  if (!at || isCoordinatorBusy) return () => {}
+  // What the hold was before any hold still settling raised it: a poll's, a prompt's, or none.
+  const base = [...noticeHolds].find(other => other.until === noticeHold)?.base ?? noticeHold
+  const hold = { until: Math.max(noticeHold, at + NOTICE_HOLD_MS), base }
+  noticeHolds.add(hold)
+  noticeHold = hold.until
+  // Let go by a hand-back that starts no turn after all, and only while the hold is still a hold's: a poll's or a
+  // prompt's since stays. Each hold is its own, so two that read one clock keep the other's when one goes.
+  return () => {
+    noticeHolds.delete(hold)
+    if (noticeHold === hold.until) noticeHold = Math.max(base, ...[...noticeHolds].map(other => other.until))
+  }
+}
 /** A prompt the person sends from the pane, held as a notice is: the coordinator is not yet busy, and a poll would add a second. */
 async function submitHeld($: EngineInterface, text: string, failed: () => void): Promise<void> {
   noticeHold = (await $.clock.now()) + NOTICE_HOLD_MS
@@ -700,6 +723,7 @@ function resetMonitoring(): void {
   owedSeqs = []
   isOwedRoutine = false
   hinted = prompted = noticeHold = pauseQuiet = 0
+  noticeHolds.clear()
   pauseSeen = undefined
   pauseOwed = ''
   silentSince = new Map()
@@ -902,7 +926,7 @@ async function initNotes($: EngineInterface): Promise<string[]> {
     notes.push(`Swarm: This conversation runs in a Git worktree of its own (${cwd}). The app can refuse a member's file edits outside that folder, and a member started with isolation: "worktree" works outside it. Before you start a writer with worktree isolation, tell the user: either the writers share this folder with owners that do not overlap, or the run is started from a conversation on the main checkout.`)
   }
   if (held >= LONG_CONVERSATION) {
-    notes.push(`Swarm: This conversation already holds about ${compact(held)} tokens, and each time you are woken during the run all of them are read again. Swarm compacts it by itself at the first idle point after the team is deployed, so write every brief now, from all you know: put in each one everything its member needs, because after the compaction the board is your memory. Tell the user in one line that this happens.`)
+    notes.push(`Swarm: This conversation already holds about ${compact(held)} tokens, and each time you are woken during the run all of them are read again. Swarm compacts it by itself at the first idle point once every member has its own brief on the board, so write every brief now, from all you know: put in each one everything its member needs, because after the compaction the board is your memory. If you must wait for the user's go-ahead before the team starts, post the briefs first (a brief starts nobody) and name every question still open in that one message: the compaction comes while you wait, and its summary keeps what the message asks. Tell the user in one line that this happens.`)
   }
   return notes
 }
@@ -1682,6 +1706,8 @@ async function refresh($: EngineInterface): Promise<void> {
     // As for the pause: the clock first, then the revision, then the prompt with no wait between them.
     const noticeAt = askRelay || answerThrough || askStall ? await $.clock.now() : 0
     if (epoch !== generation || !isFresh()) return
+    // The gate above, again: a turn or a member's hand-back may have come while the clock was read.
+    if (noticeAt && (isCoordinatorBusy || noticeAt < noticeHold)) return
     if (askRelay) {
       relayPrompted = keyToRelay
       notices.push(relayNotice())
@@ -2180,12 +2206,14 @@ async function bashLimitDenial($: EngineInterface, command: string, calls: Parse
   return blocked ? denial ?? BUDGET_NEEDS_PLAIN_ARGS : undefined
 }
 /**
- * Owes the run's compaction when the coordinator is idle with a long conversation: first once the team is deployed
- * (LONG), then whenever the conversation has grown back (HEAVY). Never with a mention unread, a wake to relay or a
+ * Owes the run's compaction when the coordinator is idle with a long conversation: first once the team is deployed or,
+ * before that, once every member has its own brief on the board (LONG), then whenever the conversation has grown back
+ * (HEAVY). Never with a mention unread, a wake to relay or a
  * pause to answer: those are what the next turn is for. Asked at each end of the coordinator's turn and at each poll
  * while it is idle. Seen live: checked at a turn's end alone, a conversation went from 106k to 180k tokens over two
  * runs and 43 steps with a team deployed and was never compacted, five idle minutes included.
  */
+const NOT_BRIEFED = 'no member has started, and not every member has its own brief on the board'
 async function owesRunCompaction($: EngineInterface, dir: string): Promise<boolean> {
   const epoch = sessionEpoch
   // Why no compaction is owed now, or '' when one may be. Asked again after the usage is read: the run may have
@@ -2199,7 +2227,15 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
     if (halted) return 'the run is paused'
     if (owed.count) return 'posts wait unread'
     if (specialistWakes.length) return 'a wake waits to be relayed'
-    if (!Object.entries(ownedRoster.members).some(([name, member]) => name !== 'coordinator' && Boolean(member.id))) return 'no member has started'
+    // Before any member starts, only once what the conversation alone knew is on the board: every live member's own
+    // brief (the post's `brief` field names it alone; a shared one is not its brief). The roster holds the plan and
+    // the limits. No field holds a question open with the user: the compaction's instructions keep those.
+    const team = Object.entries(ownedRoster.members).filter(([name]) => name !== 'coordinator')
+    if (!team.some(([, member]) => Boolean(member.id))) {
+      const board = snapshot?.dir === dir && (snapshot.posts[0]?.seq ?? 1) === 1 ? snapshot.posts : []
+      const live = team.filter(([, member]) => member.killed !== '1')
+      if (!live.length || !live.every(([name]) => board.some(post => briefOf(post) === name))) return NOT_BRIEFED
+    }
     // One compaction per idle stretch: a conversation that stays long after it is not compacted again at every poll.
     return compactedAt === coordinatorTurnsEnded ? 'one was asked for since the coordinator\'s last turn' : ''
   }
@@ -2229,7 +2265,7 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
   }
   decided({ stage: Stage.owed, held, least })
   owedCompaction = { epoch: sessionEpoch, tries: 0, isAsked: false, run: dir, turns: coordinatorTurnsEnded, instructions: runCompact(dir, snapshot?.title ?? '', $.plugin.root) }
-  $.ui.toast(`Swarm: compacting the coordinator's conversation (about ${compact(held)} tokens). The team is deployed and the board holds the briefs, so every later wake reads less.`)
+  $.ui.toast(`Swarm: compacting the coordinator's conversation (about ${compact(held)} tokens). The board holds the briefs, so every later wake reads less.`)
   return true
 }
 
@@ -3572,7 +3608,7 @@ export const register: Register = on => {
       await $.tool.register({
         name: 'board',
         description: 'Swarm board (/swarm:swarm runs only). Members: read, show, post, status (+ ready, revise; verifier: verdict). Coordinator: all actions. ' +
-          'post/ready/revise: ask=true only if it needs an answer from its addressee; re=posts it answers. @mention only who must act.',
+          'post/revise need ask (true if its addressee must answer); ready may omit it; re=posts it answers. @mention only who must act.',
         isDeferred: false,
         inputSchema: {
           type: 'object',
@@ -3816,7 +3852,7 @@ export const register: Register = on => {
       let result = raw
       if (e.agentId === undefined && raw.deny === undefined && !raw.isError) {
         try {
-          // Board and verify commands alike, in substitutions too, and none the shell skipped after `||`.
+          // Board and verify commands alike, in substitutions too, and none the shell skipped after `&&` or `||` (ranStatements).
           turnCalls(command).forEach(noteTurnCall)
           // A wake passed on to a member, or a registered member that may run started: work relayed, not decided.
           const spawned = e.tool === 'Agent' ? memberNamed(ownedRoster?.members ?? {}, parseDescribedName(typeof e.description === 'string' ? e.description : undefined)) : undefined
@@ -4494,6 +4530,7 @@ export const register: Register = on => {
       isCoordinatorBusy = true
       activeCoordinatorTurnId = e.turnId
       noticeHold = 0
+      noticeHolds.clear()
       coordinatorReads = 0
     }
     if (e.agentId !== undefined) {
@@ -4862,14 +4899,19 @@ export const register: Register = on => {
       incrementsIn(e.text).forEach(amount => userIncrements.add(amount))
       if (asksLiftBudget(e.text)) userLiftedBudget = true
     }
-    if (from !== undefined && cancelledSpawns.has(from)) return { drop: KILL_DROP }
+    // Held from its arrival, not awaited: a poll may run while it is settled below, and `turnEnd` reads the member's
+    // flags before any await. Its turn end starts such a poll itself (turn.complete).
+    const held = from !== undefined && !isCoordinatorBusy && (origin === 'peer' || origin === 'task-notification') ? holdNotices($) : undefined
+    // One that is dropped starts no turn: the notices the board owes come as if it had not arrived.
+    const dropped = <T,>(drop: T): T => { void held?.then(release => release()); return drop }
+    if (from !== undefined && cancelledSpawns.has(from)) return dropped({ drop: KILL_DROP })
     if (from !== undefined && killedIds.has(from)) {
       // A teammate's address can come back in a later run: a live member of the run driven now by that id is heard.
       // Not the killed run itself, whose retirements stand until another run is owned.
       const now = ownedRoster
       const isLive = !killConfirmed.has(from) && now !== undefined && !now.closed && now.dir === await read($, run).catch(() => '') &&
         Object.values(now.members).some(member => member.id === from && member.killed !== '1')
-      if (!isLive) return { drop: KILL_DROP }
+      if (!isLive) return dropped({ drop: KILL_DROP })
     }
     const sender = senderOf(e)
     const handing = { member: sender ? memberOfAgent(sender)?.[0] ?? sender : '', origin: e.origin.kind }
@@ -4878,7 +4920,7 @@ export const register: Register = on => {
     const end = await turnEnd($, e).catch(() => undefined)
     if (end && repeatsBoard(e, end)) {
       logEvent($, ownedRoster?.dir, 'turn-end', { ...handing, outcome: 'dropped: the board holds what it said', dropped: true })
-      return { drop: 'Swarm: a member handed back while others still work; the board holds what it left.' }
+      return dropped({ drop: 'Swarm: a member handed back while others still work; the board holds what it left.' })
     }
     const mirrored = end ? await mirrorHandback($, e, end).catch(() => undefined) : undefined
     // A turn end read before a kill or a new run took this one's place is no line of the run that took it.
@@ -4890,7 +4932,7 @@ export const register: Register = on => {
       logEvent($, ownedRoster.dir, 'turn-end', { ...handing, outcome, ...(mirrored?.quiet && { dropped: true }), ...(mirrored?.kept && { kept: mirrored.kept }) })
     }
     // Said as it is: a turn that posted nothing has no report on the board, only its words in the file.
-    if (mirrored?.quiet) return { drop: `Swarm: a member handed back while others still work; ${mirrored.reported || !mirrored.kept ? 'its report is on the board' : `its closing words are kept in ${mirrored.kept}`}.` }
+    if (mirrored?.quiet) return dropped({ drop: `Swarm: a member handed back while others still work; ${mirrored.reported || !mirrored.kept ? 'its report is on the board' : `its closing words are kept in ${mirrored.kept}`}.` })
     if (mirrored) e = { ...e, text: mirrored.text }
     // A member's hand-back or task notification that starts the coordinator's next turn is that turn's wake, not the
     // user's. Mid-turn it starts none, and a notice the monitor just submitted keeps its own name.
@@ -4901,6 +4943,8 @@ export const register: Register = on => {
       wakeSource = `${kind === 'peer' ? 'turn-end' : kind}${by}`
       if (ownedRoster && !ownedRoster.closed) logEvent($, ownedRoster.dir, 'wake', { member: 'coordinator', trigger: 'member', source: wakeSource })
     }
+    // Again as it is passed on: keeping its closing words may have taken as long as the hold lasts.
+    if (!isCoordinatorBusy && (kind === 'peer' || kind === 'task-notification')) await holdNotices($)
     return next(e)
   })
   on('command.run', async ($, e, next) => {

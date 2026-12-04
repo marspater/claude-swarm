@@ -118,7 +118,7 @@ A member starts with nothing but its brief and the first two lines (`@name BRIEF
 - A waiting member costs nothing. A member that polls or chats does. Briefs should make chatter unnecessary.
 - A build or test suite that only one checkout can run at a time (a shared build folder, a machine-wide lock) makes parallel workers queue while each one's cache goes cold. Give each worktree its own build output where the tool allows it (`-derivedDataPath`, `CARGO_TARGET_DIR`); in a shared checkout, brief workers not to commit (one commit follows `VERIFY accept`; bare `git commit` is refused), to run only narrow fast checks for their piece (if even a filtered test triggers the whole build, skip it and name it in `READY` for the verifier), and never to invent a build lock or queue (an isolated agent is also refused a command built around `trap`).
 - `@all` wakes everyone. Use it for a change every member must act on, such as a shared contract that moved.
-- If you need the user's decision, run `BOARD pause <reason>` so the monitor stops calling you, and `BOARD resume` when they answer.
+- If you need the user's decision, run `BOARD pause <reason>` (not for the approval of the plan before any member starts: that wait is no pause) so the monitor stops calling you, and `BOARD resume` when they answer.
 - If the run is clearly going wrong (members undoing each other, the same defect failing verification twice), stop and tell the user rather than adding members.
 
 ## What goes wrong

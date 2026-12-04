@@ -18,7 +18,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off]  prints the run folder i
        board.py DIR read coordinator --attention  the same, then what attention prints once nothing unread is left
        board.py DIR show [NAME | --post=N [--json]]  print history, optionally for one member or post; marks nothing
        board.py DIR verdict NAME [--re=N[,N]]     a verifier's verdict, a JSON object on stdin (--re names the posts it answers; a verdict never asks): {"outcome": "pass"|"fail"|"blocked", "candidate": ID, "rejects": [worker...], "findings": [{"id", "revision", "status": "open"|"resolved", "evidence", "cause"}], "rulings": {"F1": "resolved"|"open"}, "note": TEXT}; a finding with no id is new, the board numbers it, and it names its root cause: compile, unit, integration, seam, hygiene, spec-miss, design, review or infra (one raised again keeps its own)
-       board.py DIR ready NAME --ask|--no-ask [--re=N[,N]] [COMMIT|HEAD] [--answers=JSON] [--declare=KIND:TARGET ...] [--uncovered=JSON]  record readiness and tell the coordinator, the dependents it lets start, and the verifiers once every worker is ready; HEAD is the checkout's own commit. --answers answers each open finding, {"F1": {"status": "fixed"|"disputed", "evidence": TEXT}}; --declare takes rewrite:<path>, reformat:<path>, newline:<path> or removed:<symbol>, as prepare's --allow; --uncovered lists what the report left out (["x"], or [] for nothing), required of a member stopped at the context ceiling and of its successor; a COMMIT may change only files the member's paths= cover and no other writer claims
+       board.py DIR ready NAME [--ask|--no-ask] [--re=N[,N]] [COMMIT|HEAD] [--answers=JSON] [--declare=KIND:TARGET ...] [--uncovered=JSON]  record readiness and tell the coordinator, the dependents it lets start, and the verifiers once every worker is ready; HEAD is the checkout's own commit. --answers answers each open finding, {"F1": {"status": "fixed"|"disputed", "evidence": TEXT}}; --declare takes rewrite:<path>, reformat:<path>, newline:<path> or removed:<symbol>, as prepare's --allow; --uncovered lists what the report left out (["x"], or [] for nothing), required of a member stopped at the context ceiling and of its successor; a COMMIT may change only files the member's paths= cover and no other writer claims
        board.py DIR sync NAME [--check-only]      from NAME's checkout, merge the READY commits of its dependencies that HEAD lacks; --check-only lists them
        board.py DIR confirm NAME SEQ              accept an investigator finding and release its dependents
        board.py DIR revise NAME --ask|--no-ask [--re=N[,N]] [REASON]  withdraw readiness before starting a fix
@@ -1790,10 +1790,12 @@ def successor(name, members):
 
 
 def question_flags(cmd, args, posts):
-    """(ask, re, ARGS without them): the --ask or --no-ask a post, ready or revise must carry exactly one of, and the
-    posts its --re=N[,N] answers. The board reads these fields, never the wording, to know what is asked and answered."""
+    """(ask, re, ARGS without them): the --ask or --no-ask a post or revise must carry exactly one of, and the posts
+    its --re=N[,N] answers. A ready with neither asks nothing, and its post holds `ask: false` as if it had said so: the
+    action itself tells the board what comes next. Seen live: three members of three each lost a step to that refusal.
+    The board reads these fields, never the wording, to know what is asked and answered."""
     said = {arg for arg in args if arg in ("--ask", "--no-ask")}
-    if len(said) != 1:
+    if len(said) != 1 and (said or cmd != "ready"):
         # One line with the form to type: a run begun before 0.4.12 meets this on its first post and loses one turn.
         name = next((arg for arg in args if not arg.startswith("--")), "NAME")
         sys.exit("%s takes --ask when it asks its recipients something, or --no-ask when it does not: exactly one of the "
@@ -2039,7 +2041,7 @@ def plain(text, what, limit):
 
 def evidence(value, what):
     if not isinstance(value, str) or not value.strip():
-        raise ValueError("%s needs evidence: where, and the check that shows it" % what)
+        raise ValueError("%s needs evidence: where, and the check or reasoning that shows it" % what)
     return plain(value.strip(), what + "'s evidence", EVIDENCE_MAX)
 
 
@@ -2780,8 +2782,9 @@ def owes_uncovered(name, members):
 
 
 def closeout(state, posts):
-    """The summary's `Run closeout` section: at most three lines, each only when the run holds its evidence. Read from
-    the posts and the roster as recorded, so an accepted candidate or a resumed run erases none of it."""
+    """The summary's `Run closeout` section: at most three lines, and one for each member whose last report left
+    something out, each only when the run holds its evidence. Read from the posts and the roster as recorded, so an
+    accepted candidate or a resumed run erases none of it."""
     members, lines = state["members"], []
 
     def one_line(text):
@@ -2803,6 +2806,13 @@ def closeout(state, posts):
         lines.append("- The board paused the run at #%d: %s." % (pause["seq"], one_line(pause["paused_run"])))
     elif unstarted:
         lines.append("- Retired before starting: %s." % ", ".join("@" + name for name in unstarted))
+    # Seen live: an audit closed on two reports that each named five areas as not reached, and its summary held them
+    # only as a cut-off argument in the Timeline. A member a successor replaced is spoken for by that one's report.
+    for name, member in members.items():
+        report = None if name == COORDINATOR or member.get("replaced_by") else own_report(name, assigned(member, posts))
+        left = report.get("uncovered") if report else None
+        if isinstance(left, list) and left:
+            lines.append("- Not covered by @%s (report #%d): %s." % (name, report["seq"], "; ".join(one_line(one) for one in left)))
     tokens = state.get("usage", {}).get("tokens", {})
     keys = {name: ks for name, ks in keys_by_name(members).items() if name == COORDINATOR or members[name].get("id")}
     by_name = {name: sum(tokens[key] for key in held) for name, ks in keys.items()
@@ -2983,10 +2993,12 @@ def turn_outcomes(log):
 
 def finding_causes(posts):
     """{cause: count} over the findings fail verdicts raised, each counted once, by the verdict that gave it its id;
-    one with no cause (raised before 0.4.13) is "unknown"."""
+    one with no cause (raised before 0.4.13) is "unknown", and so is each of a fail written before the verdict action
+    (no `outcome`; the workers it failed in `rejects`)."""
     counts = Counter()
     for post in posts:
-        if post.get("outcome") == "fail" and "check" not in post:  # a detached check's failure is counted apart
+        # a detached check's failure is counted apart; a fail from before the verdict action has no `outcome`
+        if "check" not in post and (post.get("outcome") == "fail" or ("outcome" not in post and post.get("rejects"))):
             causes = {entry.get("id"): entry.get("cause") for entry in post.get("raised") or [] if isinstance(entry, dict)}
             counts.update(causes.get(name) if causes.get(name) in CAUSES else "unknown" for name in post.get("findings") or [])
     return dict(counts)
@@ -5010,8 +5022,14 @@ def main(argv):
                     confirmed = sender in through
                     told = [COORDINATOR] + [name for name, entry in team_of(members).items() if confirmed and name != sender and (
                         sender in dependencies(entry) or (entry.get("role") == "verifier" and in_play(d, sender, members, posts)))]
-                    note = ("This replaces the finding confirmed before: work built on that one waits until the "
-                            "coordinator confirms this one.\n" if confirmed else "")
+                    # Which report stands now, by number: a second report may add findings and leave the first's
+                    # open, and no field says which finding it changes, so the note claims no replacement. Seen
+                    # live: "This replaces the finding confirmed before" over a second pass that only added two.
+                    before = next((post["seq"] for post in reversed(posts) if post["agent"] == sender
+                                   and post.get("kind") in {"finding", "ready"}), None) if confirmed else None
+                    note = "" if before is None else "Current READY is #%d. Previous READY was #%d.%s\n" % (
+                        len(posts) + 1, before, " Work built on #%d waits until the coordinator confirms #%d." % (
+                            before, len(posts) + 1) if len(told) > 1 else "")
                     post_message(sender, "FINDING awaiting coordinator review\n" + note + report, told, kind="finding",
                                  **question, **cover)
                     return

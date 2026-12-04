@@ -8,8 +8,8 @@ import { wakeMessage } from './command'
 // remap, not Omit: Omit over an MCP tool's input, which has an index signature, would drop its named fields too.
 type ToolInput = ToolCallEnvelope extends infer I ? I extends { tool: string }
   ? { [K in keyof I as K extends 'tool_use_id' ? never : K]: I[K] } & ToolCallReserved<I['tool']> & AgentLoop : never : never
-// A post, a READY or a REVISE must say whether it asks something: one a test leaves without `ask` asks nothing. A test
-// of the refusal passes `ask: undefined`, which is kept.
+// A post or a REVISE must say whether it asks something (a READY may leave it out): one a test leaves without `ask`
+// asks nothing. A test of the refusal, or of a bare READY, passes `ask: undefined`, which is kept.
 const ASKING_ACTIONS: readonly string[] = ['post', 'ready', 'revise']
 const withAsk = (input: ToolInput): ToolInput =>
   input.tool === 'mcp__swarm__board' && ASKING_ACTIONS.includes(input.action) && !('ask' in input) ? { ...input, ask: false } : input
@@ -1725,6 +1725,7 @@ function quietRun(on: On, member: 'parser' | 'checker', options: {
   isReadingKept?: boolean
   isBashReady?: boolean
   lexer?: () => string
+  status?: () => string
   hold?: (path: string) => Promise<void> | undefined
 } = {}) {
   const state: { title: string; closed?: boolean; members: Record<string, { role: string; id?: string; last_read_seq: number }> } = { title: 'Quiet swarm', members: {
@@ -1760,7 +1761,7 @@ function quietRun(on: On, member: 'parser' | 'checker', options: {
     return held ? held.then(keep) : keep()
   })
   on('agent.list', () => ({ value: [
-    { id: 'a1', description: `@${member}`, type: 'swarm:worker', status: 'completed' },
+    { id: 'a1', description: `@${member}`, type: 'swarm:worker', status: options.status?.() ?? 'completed' },
     { id: 'a2', description: '@lexer', type: 'swarm:worker', status: options.lexer?.() ?? 'running' },
   ] as never }))
   // a member's board command typed in Bash prints the post it made
@@ -1777,12 +1778,13 @@ const framedHandBack = ($: Engine, report: string) => plainHandBack($, `The text
 
 // A run whose coordinator's conversation the tests grow past the compaction threshold: USAGE.tokens is its size, and
 // STAGES every compaction line the hooks log.
-function economyRun(on: On) {
+// With BRIEFS, @inv1 has not started and the board is those posts.
+function economyRun(on: On, briefs?: () => ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[]) {
   const state = { title: 'Economy swarm', members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
-    inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
+    inv1: { role: 'worker', profile: 'investigator', ...(briefs ? {} : { id: 'inv1-1' }), last_read_seq: 1 },
   } }
-  const { seen, answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['inv1'], text: '@inv1 BRIEF' }), roster: () => JSON.stringify(state) })
+  const { seen, answer, board } = owning(on, { board: () => posts(...(briefs?.() ?? [{ agent: 'coordinator', to: ['inv1'], text: '@inv1 BRIEF' }])), roster: () => JSON.stringify(state) })
   const usage = { tokens: 10_000 }
   on('session.usage', () => ({ value: { context: { tokens: usage.tokens }, total: { input: 0, output: 0 } } as never }))
   const stages: Record<string, unknown>[] = []
@@ -3314,6 +3316,8 @@ test('a post already opened is not announced again, a run made from memory is po
   const made = await toolCall($, { tool: 'Bash', command: 'python3 /p/board.py /project/.swarm/demo init "Demo swarm" && echo ok' })
   expect(made.context?.join(' ')).toContain('skills/swarm/SKILL.md')
   expect(made.context?.join(' ')).toContain('already holds about 300k tokens')
+  // and the briefs go on the board before any wait for the user: the compaction comes during that wait
+  expect(made.context?.join(' ')).toContain('post the briefs first (a brief starts nobody)')
   held = 20_000
   const again = await toolCall($, { tool: 'Bash', command: 'python3 /p/board.py /project/.swarm/demo init "Demo swarm"' })
   expect(again.context?.join(' ')).toContain('name the token budget')
@@ -4551,6 +4555,8 @@ test('workers, designers and verifiers use the board tool as themselves, within 
       des: { role: 'worker', profile: 'designer', id: 'des-1', last_read_seq: 0 },
       ver: { role: 'verifier', id: 'ver-1', last_read_seq: 0 },
       odd: { role: 'worker', profile: 'explorer', writes: '0', id: 'odd-1', last_read_seq: 0 },
+      arch: { role: 'worker', profile: 'architect', writes: '0', id: 'arch-1', last_read_seq: 0 },
+      inv: { role: 'worker', profile: 'investigator', writes: '0', id: 'inv-1', last_read_seq: 0 },
     },
   }
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
@@ -4573,6 +4579,8 @@ test('workers, designers and verifiers use the board tool as themselves, within 
       { id: 'des-1', description: '@des', type: 'swarm:designer', status: 'running' },
       { id: 'ver-1', description: '@ver', type: 'swarm:verifier', status: 'running' },
       { id: 'odd-1', description: '@odd', type: 'swarm:worker', status: 'running' },
+      { id: 'arch-1', description: '@arch', type: 'swarm:architect', status: 'running' },
+      { id: 'inv-1', description: '@inv', type: 'swarm:investigator', status: 'running' },
     ] as never,
   }))
   on('tool.call', () => ({ result: {} }))
@@ -4610,6 +4618,14 @@ test('workers, designers and verifiers use the board tool as themselves, within 
     { args: `${OWNED} post des --no-ask`, stdin: '@alice done' },
     { args: `${OWNED} ready alice --no-ask --uncovered=[]`, stdin: 'All of it.' },
   ])
+  // a READY that leaves it out is passed on with neither flag: the board stores it as asking nothing
+  expect((await as('alice-1', { action: 'ready', text: 'done', ask: undefined })).deny).toBeUndefined()
+  expect(ran.at(-1)).toEqual({ args: `${OWNED} ready alice`, stdin: 'done' })
+  // so is an architect's and an investigator's, a question in the text included
+  for (const who of ['arch', 'inv']) {
+    expect((await as(`${who}-1`, { action: 'ready', text: 'Which store? Take B.', ask: undefined })).deny).toBeUndefined()
+    expect(ran.at(-1)).toEqual({ args: `${OWNED} ready ${who}`, stdin: 'Which store? Take B.' })
+  }
   ran.length = 0
   // HEAD is resolved where the board runs, which is not the member's checkout: only a full id is taken
   expect((await as('alice-1', { action: 'ready', text: 'done', commit: 'HEAD' })).deny).toContain('full 40- or 64-character commit id')
@@ -4626,8 +4642,9 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   expect((await as('ver-1', { action: 'post', text: 'hi', outcome: 'pass' })).deny).toBe('outcome belongs to the verdict action.')
   expect((await as('alice-1', { action: 'post', text: 'hi', answers: answered })).deny).toBe('answers belongs to the ready action.')
   expect((await as('alice-1', { action: 'ready', text: 'hi', declares: 'rewrite:a.ts' as unknown as string[] /* a model may send a string where the schema asks a list */ })).deny).toContain('declares is a list')
-  // a post, a READY or a REVISE that does not say whether it asks is refused before anything runs; so is a field of another action
-  expect((await as('alice-1', { action: 'ready', text: 'done', ask: undefined })).deny).toBe('ready needs ask: true when the post needs an answer from its addressee, false when it does not.')
+  // a post or a REVISE that does not say whether it asks is refused before anything runs; so is a field of another action
+  expect((await as('alice-1', { action: 'post', text: 'hi', ask: undefined })).deny).toBe('post needs ask: true when the post needs an answer from its addressee, false when it does not.')
+  expect((await as('alice-1', { action: 'ready', text: 'done', ask: 'no' as unknown as boolean })).deny).toContain('ready needs ask')
   expect((await as('des-1', { action: 'revise', text: 'redo', ask: 'yes' as unknown as boolean /* a model may send a string */ })).deny).toContain('revise needs ask')
   expect((await as('alice-1', { action: 'post', text: 'hi', re: ['4'] as unknown as number[] })).deny).toBe('re is the list of post numbers this one answers, such as [4, 7].')
   expect((await as('alice-1', { action: 'read', ask: true })).deny).toBe('ask belongs to the post, ready and revise actions, and re to those and verdict.')
@@ -6957,6 +6974,91 @@ test('a hand-back with work after its READY is heard while others work, and one 
   expect([hasPosted(), kept[`${OWNED}/handbacks/parser-4.md`]]).toEqual([false, news])
   // a frame left open over a long blank run is read in linear time: the old pattern took seconds on it (S8786)
   expect((await $.prompt.submit({ text: `<agent-message from="a1">\n[Subagent hand-back]${' '.repeat(8000)}`, origin: { kind: 'peer' }, wait: false })).drop).toBeUndefined()
+})
+
+// Seen live (an audit of 2026-12-04, twice in one run): the last member's hand-back started the coordinator's turn, the
+// poll before that turn's start submitted "Unread board mentions" for the same posts, and the notice started a second
+// turn when the first ended, once after the run was closed.
+for (const [when, kept] of [['while its closing words are being kept', 0], ['after closing words that took long to keep', 9000]] as const) {
+  test(`the hand-back of the last member working holds the poll's unread notice until its turn starts, ${when}`, async ($, on) => {
+    const written = gate()
+    let checker = 'running'
+    const { seen } = quietRun(on, 'checker', {
+      replies: { ready: 'posted #2 -> @coordinator\n' }, lexer: () => 'completed', status: () => checker,
+      write: path => path.includes('/handbacks/') ? written.wait() : undefined,
+    })
+    const clock = mock.clock(on)
+    await settle(clock, $)
+    expect((await toolCall($, { tool: 'mcp__swarm__board', action: 'ready', text: 'checker done', agentId: 'a1' })).deny).toBeUndefined()
+    const notices = () => seen.prompts.filter(text => text.includes('Unread board mentions'))
+    // a routine READY waits while its member is still seen working, past a mention's grace
+    await clock.advance(12_000)
+    expect(notices()).toEqual([])
+    const handed = plainHandBack($, 'Checker done.')
+    await written.held
+    if (kept) {
+      // the hold taken at its arrival has all but run out by the time it is passed on
+      await clock.advance(kept)
+    } else {
+      // the member is seen stopped while its hand-back is still being settled
+      checker = 'completed'
+      await clock.advance(2000)
+      expect(notices()).toEqual([])
+    }
+    written.open()
+    expect((await handed).drop).toBeUndefined()
+    expect(seen.commands).toContain(`event wake ${JSON.stringify({ member: 'coordinator', trigger: 'member', source: 'turn-end:@checker' })}`)
+    // passed on, and the coordinator's turn has not started yet: no second prompt beside the hand-back
+    checker = 'completed'
+    await clock.advance(2000)
+    expect(notices()).toEqual([])
+    // held, not dropped: a hand-back that started no turn leaves the notice to a poll past the hold
+    await clock.advance(10_000)
+    expect(notices()).toHaveLength(1)
+  })
+}
+
+test('a hand-back dropped while others work lets the hold go: the notice a question is owed comes when its grace ends', async ($, on) => {
+  const { seen, list } = quietRun(on, 'checker', { replies: { post: 'posted #4 -> nobody\n' } })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  list.push({ agent: 'lexer', to: ['coordinator'], text: '@coordinator which file holds the grammar?', ask: true })
+  const notices = () => seen.prompts.filter(text => text.includes('Unread board mentions'))
+  await clock.advance(6000)
+  expect(notices()).toEqual([])
+  // its turn ended on no board write: its words go on the board, and it starts no turn while @lexer works
+  expect((await plainHandBack($, 'Checker done: 11 of 12 findings reproduced, one refuted by the parser test.')).drop).toBeDefined()
+  await clock.advance(4000)
+  expect(notices()).toHaveLength(1)
+})
+
+test('a hand-back dropped beside a notification that read the same clock lets only its own hold go', async ($, on) => {
+  const written = gate()
+  let checker = 'running'
+  let lexer = 'running'
+  const { seen } = quietRun(on, 'checker', {
+    replies: { ready: 'posted #2 -> @coordinator\n' }, lexer: () => lexer, status: () => checker,
+    write: path => path.includes('/handbacks/') ? written.wait() : undefined,
+  })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  expect((await toolCall($, { tool: 'mcp__swarm__board', action: 'ready', text: 'checker done', agentId: 'a1' })).deny).toBeUndefined()
+  const notices = () => seen.prompts.filter(text => text.includes('Unread board mentions'))
+  await clock.advance(12_000)
+  expect(notices()).toEqual([])
+  // the checker's closing words are being kept when another agent's notification arrives at the same instant
+  const handed = plainHandBack($, 'Checker done.')
+  await written.held
+  expect((await $.prompt.submit({ text: '<task-notification><task-id>other-1</task-id><status>completed</status></task-notification>', origin: { kind: 'task-notification' }, wait: false })).drop).toBeUndefined()
+  // dropped while @lexer works: its hold goes, and the one of the notification passed on stays
+  written.open()
+  expect((await handed).drop).toBeDefined()
+  checker = lexer = 'completed'
+  await clock.advance(2000)
+  expect(notices()).toEqual([])
+  // its turn never started: the notice comes once that hold has run out
+  await clock.advance(10_000)
+  expect(notices()).toHaveLength(1)
 })
 
 test('after its own report, closing words of any length are kept beside the post, a corrected figure included, and never overwritten', async ($, on) => {
@@ -10272,6 +10374,20 @@ test('a poll while the run\'s compaction is under way says nothing more of it', 
   compacting.open()
   await clock.settle()
   expect(stages.filter(line => line.why === 'one is owed already')).toEqual([])
+  expect(stages.filter(line => line.stage !== 'not-owed')).toEqual([{ stage: 'owed', held: 130_000, least: 120_000 }, { stage: 'done', route: 'session' }])
+})
+
+test('a long conversation is compacted before any member starts once each has its own brief on the board, and not on a shared one', async ($, on) => {
+  // the seam post names @inv1 among others: it is no brief of its own
+  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [{ agent: 'coordinator', to: ['inv1'], text: '@inv1 @inv2 the seam', ask: false, brief: 'inv1,inv2' }]
+  const { usage, stages } = economyRun(on, () => list)
+  on('session.compact', () => ({ messages: [{ role: 'user', text: 'The summary.', toolUses: [] }] as never }))
+  const clock = mock.clock(on)
+  await growPast($, clock, usage)
+  expect(stages.map(line => line.why ?? line.stage)).toEqual(['no member has started, and not every member has its own brief on the board'])
+  list.push({ agent: 'coordinator', to: ['inv1'], text: '@inv1 trace the stale cache', ask: false, brief: 'inv1' })
+  await clock.advance(2000)
+  await clock.settle()
   expect(stages.filter(line => line.stage !== 'not-owed')).toEqual([{ stage: 'owed', held: 130_000, least: 120_000 }, { stage: 'done', route: 'session' }])
 })
 

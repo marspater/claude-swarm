@@ -507,6 +507,9 @@ def scenario():
             json.dump(state, f)
         assert "@tail_" in run(swap, "post", "coordinator", "@tail_ go")
         run(swap, "member", "tail_", "id=agent-tail")  # and stays manageable
+        run(swap, "post", "coordinator", "--brief=tail_", "@tail_ BRIEF go")  # and can be briefed
+        with open(os.path.join(swap, "board.jsonl"), encoding="utf-8") as f:
+            assert json.loads(f.readlines()[-1])["brief"] == "tail_"
         run(swap, "member", "tail_", "killed=1")
 
         durable = run(name, "init", "Interrupted update").strip()
@@ -2663,8 +2666,9 @@ class BoardRegressions(unittest.TestCase):
         assert "Status: closed, partial: user ended the audit." in summary, summary
         # The gap and the spend: a retirement before starting is in the Team table, not the closeout.
         lines = summary.split("## Run closeout\n\n", 1)[1].split("\n\n", 1)[0].split("\n")
-        assert len(lines) == 2 and "@state (report #%d) stopped at the context ceiling" % state in lines[0], lines
-        assert lines[1].startswith("- Where the budget went: @") and "(retired: user chose a team of five)" in summary, summary
+        assert len(lines) == 3 and "@state (report #%d) stopped at the context ceiling" % state in lines[0], lines
+        assert lines[1] == "- Not covered by @state (report #%d): the settings sheet." % state, lines
+        assert lines[2].startswith("- Where the budget went: @") and "(retired: user chose a team of five)" in summary, summary
         # 4. A member that finished its scope despite the ceiling leaves no gap.
         d = self.init_run()
         self._past_ceiling(d, "scout", "FINDING the retry never resets")
@@ -2728,6 +2732,50 @@ class BoardRegressions(unittest.TestCase):
             assert json.loads(f.readlines()[-1])["uncovered"] == ["the settings sheet"]
         run(d, "ready", "scout", "--uncovered=[]", stdin="FINDING x, and the settings sheet")
         assert close(d)[0] == 0
+
+    def test_a_second_report_names_the_current_and_the_previous_one_by_number(self):
+        def last(d):
+            with open(os.path.join(d, "board.jsonl"), encoding="utf-8") as f:
+                return json.loads(f.readlines()[-1])
+        d = self.init_run()
+        run(d, "member", "scout", "profile=investigator", "writes=0", "owns=q")
+        run(d, "ready", "scout", stdin="FINDING one")
+        first = last(d)["seq"]
+        assert "READY is #" not in last(d)["text"], last(d)
+        run(d, "read", "coordinator")
+        run(d, "confirm", "scout", str(first))
+        # nobody builds on it: the two numbers, and no claim that a finding was replaced
+        run(d, "ready", "scout", stdin="FINDING two, beside the first")
+        second = last(d)
+        assert second["text"].split("\n")[1] == "Current READY is #%d. Previous READY was #%d." % (second["seq"], first), second
+        assert "replaces" not in second["text"], second
+        # a member that waits for it is told its work waits, by the same numbers
+        run(d, "read", "coordinator")
+        run(d, "confirm", "scout", str(second["seq"]))
+        run(d, "member", "fixer", "depends=scout", "owns=r")
+        run(d, "ready", "scout", stdin="FINDING three")
+        third = last(d)
+        assert third["text"].split("\n")[1] == ("Current READY is #%d. Previous READY was #%d. Work built on #%d waits until the "
+                                                "coordinator confirms #%d." % (third["seq"], second["seq"], second["seq"], third["seq"])), third
+
+    def test_the_summary_names_what_each_last_report_left_uncovered(self):
+        def summary(d):
+            with open(run(d, "export").strip(), encoding="utf-8") as f:
+                return f.read()
+        d = self.init_run()
+        run(d, "member", "scout", "profile=investigator", "writes=0", "owns=q")
+        run(d, "member", "mapper", "profile=investigator", "writes=0", "owns=r")
+        run(d, "ready", "scout", '--uncovered=["the settings sheet", "the share  sheet"]', stdin="FINDING x")
+        with open(os.path.join(d, "board.jsonl"), encoding="utf-8") as f:
+            seq = json.loads(f.readlines()[-1])["seq"]
+        # a report that names nothing as left out, and one with no such field, add no line
+        run(d, "ready", "mapper", stdin="FINDING y")
+        text = summary(d)
+        assert "- Not covered by @scout (report #%d): the settings sheet; the share sheet." % seq in text, text
+        assert "Not covered by @mapper" not in text, text
+        # only the last report counts: one that covers the rest takes the line away
+        run(d, "ready", "scout", "--uncovered=[]", stdin="FINDING x, and both sheets")
+        assert "Not covered by" not in summary(d), summary(d)
 
     def test_a_successor_must_state_what_it_left_uncovered(self):
         """BOARD-1: a below-ceiling successor's report with items outstanding cleared the gap it inherited."""
@@ -3129,7 +3177,12 @@ class BoardRegressions(unittest.TestCase):
                  {"seq": 11, "agent": "coordinator", "text": "CANDIDATE", "to": ["v"], "ask": False, "time": at(177),
                   "requests": "c5", "check": {"candidate": "c5", "token": "t4", "state": "green"}},
                  {"seq": 12, "agent": "v", "text": "VERIFIED", "to": [], "ask": False, "time": at(180), "outcome": "pass",
-                  "candidate": "c5"}]
+                  "candidate": "c5"},
+                 # a fail from before the verdict action: its new ids have no cause, and one it raises again adds none
+                 {"seq": 13, "agent": "v", "text": "@w2 NOT PASSED\n- F3: the key is raw", "to": ["w2"], "ask": False,
+                  "time": at(190), "rejects": ["w2"], "findings": ["F3"]},
+                 {"seq": 14, "agent": "v", "text": "@w2 NOT PASSED [F3]", "to": ["w2"], "ask": False, "time": at(200),
+                  "rejects": ["w2"], "rules": True}]
         with open(os.path.join(d, "board.jsonl"), "w", encoding="utf-8") as f:
             f.write("".join(json.dumps(p) + "\n" for p in posts))
         with open(os.path.join(d, "verification.json"), "w", encoding="utf-8") as f:
@@ -3148,7 +3201,7 @@ class BoardRegressions(unittest.TestCase):
             json.dump(roster, f)
         out = json.loads(run(self.swarm, "stats", "--json"))
         mine = next(r for r in out["runs"] if r["name"] == os.path.basename(d))
-        assert mine["causes"] == {"unit": 1, "unknown": 1}, mine["causes"]
+        assert mine["causes"] == {"unit": 1, "unknown": 2}, mine["causes"]
         assert mine["turns"] == {"decided": 2, "relayed": 1, "noop": 1, "by_wake": {
             "post": {"decided": 1, "relayed": 1, "noop": 0}, "user": {"decided": 0, "relayed": 0, "noop": 1},
             "unknown": {"decided": 1, "relayed": 0, "noop": 0}}}, mine["turns"]
@@ -3958,11 +4011,12 @@ class BoardRegressions(unittest.TestCase):
         assert saved(d)["members"]["b"]["paused"] == "token budget of 4000 spent"
 
     def test_a_post_or_report_says_whether_it_asks(self):
-        """The board reads `ask` and `re`, never the wording: one of --ask and --no-ask is required, raw from the CLI."""
+        """The board reads `ask` and `re`, never the wording: one of --ask and --no-ask is required, raw from the CLI,
+        save on a ready, which may give neither (never both)."""
         d = self.init_run()
         run(d, "member", "w")
         run(d, "member", "x")
-        for argv, stdin in ((["post", "w", "@x hello"], None), (["ready", "w"], "done"), (["revise", "w", "redo"], None),
+        for argv, stdin in ((["post", "w", "@x hello"], None), (["ready", "w", "--ask", "--no-ask"], "done"), (["revise", "w", "redo"], None),
                             (["post", "w", "--ask", "--no-ask", "@x hello"], None)):
             r = subprocess.run([sys.executable, BOARD, d, *argv], input=stdin, capture_output=True, text=True)
             assert r.returncode == 1 and "--ask" in r.stderr and "--no-ask" in r.stderr, (argv, r.stderr)
@@ -3986,7 +4040,7 @@ class BoardRegressions(unittest.TestCase):
         # the refusal gives the form to type again, so it costs one turn
         r = subprocess.run([sys.executable, BOARD, d, "post", "w", "@x hello"], capture_output=True, text=True)
         assert "post w --no-ask <text>" in r.stderr and r.stderr.count("\n") == 1, r.stderr
-        r = subprocess.run([sys.executable, BOARD, d, "ready", "w", "HEAD"], input="done", capture_output=True, text=True)
+        r = subprocess.run([sys.executable, BOARD, d, "ready", "w", "--ask", "--no-ask", "HEAD"], input="done", capture_output=True, text=True)
         assert "ready w --no-ask [COMMIT|HEAD]" in r.stderr, r.stderr
 
     def test_a_revise_asking_a_mentioned_member_reaches_it_and_stays_open_until_cited(self):
@@ -6095,17 +6149,25 @@ class EngineRegressions(unittest.TestCase):
 
     def test_documented_ready_heredoc_is_stored_as_a_real_process(self):
         # agents/worker.md: `BOARD ready <your-name> --no-ask` with the report on stdin. engine.board adds --no-ask by
-        # default, so run the documented form itself as a process: no flag is refused, the documented one is stored.
+        # default, so run each form itself as a process: the documented one is stored, and so is one with no flag, as
+        # asking nothing (seen live: every member of a run lost a step to a READY refused for leaving it out).
         d, _ = self._fresh()
         run(d, "member", "w")
         def cli(*args):
             return subprocess.run([sys.executable, BOARD, d, *args], input="all done\n", capture_output=True, text=True)
-        bare = cli("ready", "w")
-        assert bare.returncode and "exactly one of the two" in bare.stderr and "ready w --no-ask" in bare.stderr, bare
-        done = cli("ready", "w", "--no-ask")
-        assert done.returncode == 0, done
-        post = json.loads(run(d, "show", "--post=1", "--json"))
-        assert post["text"].startswith("READY") and post["ask"] is False, post
+        both = cli("ready", "w", "--ask", "--no-ask")
+        assert both.returncode and "exactly one of the two" in both.stderr and "ready w --no-ask" in both.stderr, both
+        # a post and a revise still say which: nothing in the action tells whether a reply is owed
+        for bare in (cli("post", "w"), cli("revise", "w")):
+            assert bare.returncode and "exactly one of the two" in bare.stderr, bare
+        for seq, flags in enumerate(([], ["--no-ask"]), 1):
+            done = cli("ready", "w", *flags)
+            assert done.returncode == 0, done
+            post = json.loads(run(d, "show", "--post=%d" % seq, "--json"))
+            # the key itself, not its absence: a post without `ask` is read by its wording as one from before 0.4.12
+            assert post["text"].startswith("READY") and post["ask"] is False, post
+        asked = cli("ready", "w", "--ask")
+        assert asked.returncode == 0 and json.loads(run(d, "show", "--post=3", "--json"))["ask"] is True, asked
 
 
 VERIFY = os.path.join(os.path.dirname(BOARD), "verify.py")
