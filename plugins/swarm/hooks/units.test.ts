@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { Post } from '../types'
 import { filterAdvisor } from './advisor'
-import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
+import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
 import { actsAsAnother, commitsInSharedCheckout, hasHiddenBoardLimit, resolveRealPath, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
@@ -9,7 +9,8 @@ import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, fam
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
 import { CONTEXT_STOP, END, advisorSpent, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, reportOf, statusOf, targets, tokensUsed } from './roster'
-import { asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
+import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
+import { asksLiftBudget, bodyOf, briefOf, CAUSES, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, time: '2026-11-16T14:03:22+0100' })
 
@@ -624,6 +625,10 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     context?: { stop: number }
     latest?: Record<string, string>
     report?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'kind' | 'outcome' | 'ask'>; expect: string }[]
+    causes?: string[]
+    decided_actions?: { board: string[]; verify: string[] }
+    relayed_actions?: { board: string[]; tools: string[] }
+    brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief' | 'addressed'>; expect: string }[]
   }
   const bun = (globalThis as { Bun?: { file: (path: string) => { exists: () => Promise<boolean>; json: () => Promise<unknown> } } }).Bun
   if (bun === undefined) return
@@ -632,7 +637,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['actions', 'answers', 'context', 'covers', 'defaults', 'edges', 'effort', 'kind', 'kinds', 'latest', 'outcomes', 'question', 'quoted', 'report', 'rulings', 'targets'])
+  expect(Object.keys(parity).sort()).toEqual(['actions', 'answers', 'brief', 'causes', 'context', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'kind', 'kinds', 'latest', 'outcomes', 'question', 'quoted', 'relayed_actions', 'report', 'rulings', 'targets'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   for (const [kind, size, expected] of parity.effort ?? []) expect([kind, size, sizedEffort(kind, size || undefined)]).toEqual([kind, size, expected])
@@ -656,6 +661,12 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   if (parity.latest) expect(LATEST).toEqual(parity.latest)
   // a member's last report, as board.py's journal_view labels it
   for (const one of parity.report ?? []) expect([one.post, reportOf(one.post)?.label ?? '']).toEqual([one.post, one.expect])
+  if (parity.causes) expect([...CAUSES]).toEqual(parity.causes)
+  // what a coordinator turn did is read off these lists alone: the hooks' own copies are the parity blocks
+  if (parity.decided_actions) expect(DECIDED_ACTIONS).toEqual(parity.decided_actions)
+  if (parity.relayed_actions) expect(RELAYED_ACTIONS).toEqual(parity.relayed_actions)
+  // whom a post briefs: the `brief` field on a post with `ask`, the heading's first @mention on an older one
+  for (const one of parity.brief ?? []) expect([one.post, briefOf(one.post)]).toEqual([one.post, one.expect])
   for (const one of parity.edges ?? []) {
     const posts = one.posts.map((post, index) => ({ seq: index + 1, time: '', ...post }) as Post)
     expect([one.posts, edgesOf(posts)]).toEqual([one.posts, one.expect])
@@ -2327,4 +2338,100 @@ test('a closed run names each member\'s last report by the post\'s fields, and b
     ['coordinator', ''], ['w', 'Last report: READY (#1)'], ['w2', 'Last report: REVISE (#2)'], ['inv', 'No outcome recorded'], ['old', 'Last report: READY (#4)'],
     ['plain', 'No outcome recorded'],
   ])
+})
+
+test('a coordinator turn is decided, relayed or noop by the calls that ran, never by what they said', () => {
+  expect(turnOutcome([])).toBe('noop')
+  expect(turnOutcome(['board read', 'board show', 'board status', 'board plan', 'board attention'])).toBe('noop')
+  // the verifier's verdict and a test are no decision of the coordinator's
+  expect(turnOutcome(['board verdict', 'verify test'])).toBe('noop')
+  expect(turnOutcome(['board dispatch'])).toBe('relayed')
+  expect(turnOutcome(['SendMessage', 'board read'])).toBe('relayed')
+  expect(turnOutcome(['Agent'])).toBe('relayed')
+  // a decision outweighs any relay in the same turn
+  expect(turnOutcome(['board dispatch', 'board member'])).toBe('decided')
+  for (const action of DECIDED_ACTIONS.board) expect([action, turnOutcome([`board ${action}`])]).toEqual([action, 'decided'])
+  for (const action of DECIDED_ACTIONS.verify) expect([action, turnOutcome([`verify ${action}`])]).toEqual([action, 'decided'])
+  // a verify action is not a board action of the same name, nor a tool name a board action
+  expect(turnOutcome(['board accept', 'verify dispatch', 'board SendMessage'])).toBe('noop')
+  // the summary counts each action once, and stays bounded however many kinds a turn ran
+  expect(turnActions(new Map([['board member', 2], ['verify accept', 1]]))).toEqual({ 'board member': 2, 'verify accept': 1 })
+  const many = new Map(Array.from({ length: 100 }, (_, i) => [`board x${i}`, i + 1] as const))
+  expect(Object.keys(turnActions(many)).length).toBeLessThanOrEqual(24)
+  expect(JSON.stringify(turnActions(many)).length).toBeLessThan(1000)
+  // two names that are one once cut keep both counts
+  const long = 'mcp__plugin_x__a_tool_name_long'
+  expect(turnActions(new Map([[`${long}_one`, 2], [`${long}_two`, 3]]))).toEqual({ [`${long}_`]: 5 })
+})
+
+test('a verify.py command is read for its action as the guard reads it, and only one that runs the script', () => {
+  const run = '/project/.swarm/demo-20261116-101010'
+  expect(verifyCalls(`python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
+  expect(verifyCalls(`python3 -B /p/verify.py "${run}" /project prepare shared --check='make test' && python3 /p/verify.py ${run} /project commit c1 -m done`)).toEqual(['prepare', 'commit'])
+  // reading or copying the script runs nothing
+  expect(verifyCalls(`cat /p/verify.py; cp /p/verify.py /tmp/x`)).toEqual([])
+  expect(verifyCalls(`grep accept /p/verify.py`)).toEqual([])
+  expect(verifyCalls(`python3 /p/board.py ${run} read coordinator`)).toEqual([])
+  // a substitution runs its command, once, at any depth; quoted text runs nothing
+  expect(verifyCalls(`X=$(python3 /p/verify.py ${run} /project accept c1)`)).toEqual(['accept'])
+  expect(verifyCalls('X=`python3 /p/verify.py ' + run + ' /project accept c1`')).toEqual(['accept'])
+  expect(verifyCalls(`echo "$(echo $(python3 /p/verify.py ${run} /project commit c1))"`)).toEqual(['commit'])
+  expect(verifyCalls(`echo '$(python3 /p/verify.py ${run} /project accept c1)'`)).toEqual([])
+  // after `||` the shell runs it only when the left failed, and the line succeeded; `&&` runs both
+  expect(verifyCalls(`true || python3 /p/verify.py ${run} /project accept c1`)).toEqual([])
+  expect(verifyCalls(`true || X=$(python3 /p/verify.py ${run} /project accept c1)`)).toEqual([])
+  expect(verifyCalls(`cd /project && python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
+  expect(verifyCalls(`true || echo no; python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
+  // a turn's record reads board.py by the same rule
+  // a statement before `;`, `|` or `&&` ran, and counts; one after `||` ran only if the left failed, and does not
+  expect(turnCalls(`R=$(python3 /p/board.py ${run} status) && python3 /p/verify.py ${run} /project prepare shared || python3 /p/board.py ${run} post coordinator`))
+    .toEqual(['board status', 'verify prepare'])
+  expect(turnCalls(`python3 /p/board.py ${run} member w paths=a; python3 /p/board.py ${run} read coordinator`)).toEqual(['board member', 'board read'])
+  expect(turnCalls(`python3 /p/board.py ${run} dispatch; python3 /p/verify.py ${run} /project accept c1`)).toEqual(['board dispatch', 'verify accept'])
+  expect(turnCalls(`python3 /p/verify.py ${run} /project accept c1 | tail -1`)).toEqual(['verify accept'])
+  expect(turnCalls(`python3 /p/verify.py ${run} /project accept c1 | tail -1; python3 /p/board.py ${run} dispatch`)).toEqual(['verify accept', 'board dispatch'])
+  // a trailing `;`, a newline or `&` leaves the last statement the last
+  expect(turnCalls(`python3 /p/board.py ${run} dispatch;`)).toEqual(['board dispatch'])
+  expect(turnCalls(`python3 /p/board.py ${run} dispatch\n`)).toEqual(['board dispatch'])
+  expect(turnCalls(`echo go\npython3 /p/board.py ${run} dispatch &`)).toEqual(['board dispatch'])
+  // a substitution's statements by the same rule
+  expect(turnCalls(`X=$(python3 /p/board.py ${run} dispatch; python3 /p/board.py ${run} status) && echo "$X"`)).toEqual(['board dispatch', 'board status'])
+})
+
+test('a brief is the post the board recorded as one; only a post without ask is read by its heading', () => {
+  const briefed = { ...post('@w fix the lexer', ['w']), agent: 'coordinator', ask: false, brief: 'w' }
+  expect(briefOf(briefed)).toBe('w')
+  expect(verdictOf(briefed)?.label).toBe('BRIEF')
+  // a post of 0.4.12 on that only starts with the word is no brief, and shows no BRIEF chip; the word stays in its body
+  const worded = { ...post('@w BRIEF fix the lexer', ['w']), agent: 'coordinator', ask: false }
+  expect(briefOf(worded)).toBe('')
+  expect(verdictOf(worded)).toBeUndefined()
+  expect(chipped(worded)).toBe('BRIEF fix the lexer')
+  // an older post is read by its heading, and the chip strips the word it shows
+  const legacy = { ...post('@w BRIEF\nfix the lexer', ['w']), agent: 'coordinator' }
+  expect(briefOf(legacy)).toBe('w')
+  expect(verdictOf(legacy)?.label).toBe('BRIEF')
+  expect(chipped(legacy)).toBe('fix the lexer')
+  // the field is kept off the board line, and only as a member's name
+  expect(postFields({ brief: 'w' }).brief).toBe('w')
+  expect(postFields({ brief: 3 }).brief).toBeUndefined()
+  // a shared brief names every member it briefs
+  expect(briefOf({ ...briefed, text: '@a @b BRIEF the seam', brief: 'a,b' })).toBe('a,b')
+  // a 0.4.12 brief, archived runs included, keeps its chip by the `addressed` it persisted, kept off the board line
+  const kept = postFields({ ask: false, addressed: ['W', 4] })
+  expect(kept.addressed).toEqual(['W'])
+  const old = { ...worded, ...postFields({ ask: false, addressed: ['w'] }) }
+  expect(briefOf(old)).toBe('w')
+  expect(verdictOf(old)?.label).toBe('BRIEF')
+  expect(chipped(old)).toBe('fix the lexer')
+  expect(verdictOf({ ...worded, addressed: [] })).toBeUndefined()
+  // a post the board recorded as a brief shows BRIEF: a leading READY is not the chip's word, so it stays in the body
+  const readyBrief = { ...briefed, text: '@w READY to start: fix the lexer' }
+  expect(verdictOf(readyBrief)?.label).toBe('BRIEF')
+  expect(chipped(readyBrief)).toBe('READY to start: fix the lexer')
+})
+
+test('a verdict finding names its root cause from the closed set', () => {
+  expect(CAUSES).toContain('design')
+  expect(Object.isFrozen(CAUSES)).toBe(true)
 })

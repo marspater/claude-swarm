@@ -13,7 +13,7 @@ The plugin lives in `plugins/swarm`; run everything below from there.
 
 ## Layout
 - `skills/swarm/scripts/board.py`, `verify.py` - the engine; `common.py` holds what both use and neither owns (`git`, `clean_env`, `atomic_write`); tests in `tests/`
-- `hooks/register.tsx` - hooks and pane; pure helpers in `command.ts`, `guard.ts`, `roster.ts`, `text.ts`, `graph.ts`, `hive.ts`, `palette.ts`; the board tool's field tables in `board-tool.ts`; pane pieces and the band shortcut in `view.tsx`; board commands, git and run-folder reads through `$` in `runs.ts`; hand-back types and framing in `handback.ts`
+- `hooks/register.tsx` - hooks and pane; pure helpers in `command.ts`, `guard.ts`, `roster.ts`, `text.ts`, `graph.ts`, `hive.ts`, `palette.ts`; the board tool's field tables in `board-tool.ts`; pane pieces and the band shortcut in `view.tsx`; board commands, git and run-folder reads through `$` in `runs.ts`; hand-back types and framing in `handback.ts`; a coordinator turn's outcome in `turns.ts`
 - `tests/parity.json` - vectors both Python and TypeScript must agree on; add one for any mirrored regex or rule
 - `<run>/events.jsonl` - the run's debug log: every board command, post, model step (with its model), turn end, advisor call, and the kinds `refused`, `wake`, `rate-limit`, `api-failure` and `handback-file` (a closing-words file that could not be written). `board.py event` adds the hooks' lines; `export` prints it as the summary's Timeline, Models, Advisor, Compaction and Refusals sections
 

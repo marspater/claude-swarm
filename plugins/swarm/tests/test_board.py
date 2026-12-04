@@ -28,6 +28,17 @@ def saved(d):
         return json.load(f)
 
 
+def board_posts(d):
+    with open(os.path.join(d, "board.jsonl"), encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def board_events(d):
+    """The run's debug log, events.jsonl, as a list of its entries."""
+    with open(os.path.join(d, "events.jsonl"), encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
 def run(d, *args, stdin=None, ok=True):
     code, out, err = engine.board(d, *args, stdin=stdin)
     assert (code == 0) == ok, (args, out, err)
@@ -35,7 +46,7 @@ def run(d, *args, stdin=None, ok=True):
 
 
 # A fail of @w on candidate c1, as the verdict action takes it on stdin.
-BROKEN = json.dumps({"outcome": "fail", "candidate": "c1", "rejects": ["w"], "findings": [{"evidence": "broken"}]})
+BROKEN = json.dumps({"outcome": "fail", "candidate": "c1", "rejects": ["w"], "findings": [{"evidence": "broken", "cause": "unit"}]})
 
 
 def woken(d):
@@ -49,7 +60,7 @@ def verdict(d, name, outcome, ok=True, **fields):
 
 def fail(d, name, rejects, *defects, ok=True, **fields):
     """A fail of REJECTS raising DEFECTS: a string is a new defect, (id, evidence) raises one again."""
-    findings = [{"evidence": one} if isinstance(one, str) else {"id": one[0], "evidence": one[1]} for one in defects]
+    findings = [{"evidence": one, "cause": "unit"} if isinstance(one, str) else {"id": one[0], "evidence": one[1]} for one in defects]
     return verdict(d, name, "fail", ok=ok, rejects=list(rejects), **({"findings": findings} if findings else {}), **fields)
 
 
@@ -62,6 +73,21 @@ def legacy(d):
         for post in posts:
             post.pop("ask", None)
             post.pop("re", None)
+            f.write(json.dumps(post) + "\n")
+    return d
+
+
+def as_0412(d, addressed):
+    """D's board as 0.4.12 wrote it: every post has `ask`, and a brief records whom its first line assigned
+    (ADDRESSED, by seq) in `addressed` instead of a `brief` field."""
+    path = os.path.join(d, "board.jsonl")
+    with open(path, encoding="utf-8") as f:
+        posts = [json.loads(line) for line in f if line.strip()]
+    with open(path, "w", encoding="utf-8") as f:
+        for post in posts:
+            post.pop("brief", None)
+            if post["seq"] in addressed:
+                post["addressed"] = addressed[post["seq"]]
             f.write(json.dumps(post) + "\n")
     return d
 
@@ -225,7 +251,7 @@ def scenario():
         run(d, "member", "art", "killed=1")
 
         # replace: the new member inherits the brief, the dependants and a pointer to the old one's posts
-        run(d, "post", "coordinator", stdin="@design BRIEF\nOwns: the storage design\nDone when: a plan is posted")
+        run(d, "post", "coordinator", "--brief=design", stdin="@design BRIEF\nOwns: the storage design\nDone when: a plan is posted")
         run(d, "member", "late", "depends=parser,design")
         run(d, "post", "late", "--ask", "@design which store should I target?")
         out = run(d, "replace", "design", "design-2")
@@ -752,7 +778,7 @@ def audit(name):
     run(team, "member", "crew", ok=False)  # a group already answers to that name
     run(team, "replace", "other", "crew", ok=False)
     run(team, "member", "spec", "profile=architect", "writes=0")
-    run(team, "post", "coordinator", stdin="@other @spec: BRIEF\nOwns: the shared layout")
+    run(team, "post", "coordinator", "--brief=spec", stdin="@other @spec: BRIEF\nOwns: the shared layout")
     run(team, "replace", "spec", "spec-2", "profile=designer")
     assert "Owns: the shared layout" in run(team, "show", "spec-2") and saved(team)["members"]["spec-2"].get("writes") != "0"
     run(team, "member", "judge", "role=verifier")
@@ -1367,7 +1393,7 @@ class BoardRegressions(unittest.TestCase):
         d = self.init_run()
         run(d, "member", "a")
         run(d, "member", "b")
-        run(d, "post", "coordinator", stdin="@a BRIEF\nOwns: src/a.py")
+        run(d, "post", "coordinator", "--brief=a", stdin="@a BRIEF\nOwns: src/a.py")
         out = run(d, "read", "b")
         assert "@a BRIEF | Owns: src/a.py" in out
         run(d, "read", "b", "--all", "--headers", ok=False)
@@ -1597,16 +1623,16 @@ class BoardRegressions(unittest.TestCase):
         d = self.init_run()
         for name in ("a", "asker", "other"):
             run(d, "member", name)
-        run(d, "post", "coordinator", stdin="@other BRIEF\nSee also @a for the parser.")
-        run(d, "post", "coordinator", stdin="@a @other BRIEF | Owns: the parser\nDone when: it parses")
-        run(d, "post", "coordinator", stdin="@a BRIEF\nOwns: the lexer")
-        run(d, "post", "coordinator", stdin="@other BRIEF\nThe lexer is @a's.")
+        run(d, "post", "coordinator", "--brief=other", stdin="@other BRIEF\nSee also @a for the parser.")
+        run(d, "post", "coordinator", "--brief=other", stdin="@a @other BRIEF | Owns: the parser\nDone when: it parses")
+        run(d, "post", "coordinator", "--brief=a", stdin="@a BRIEF\nOwns: the lexer")
+        run(d, "post", "coordinator", "--brief=other", stdin="@other BRIEF\nThe lexer is @a's.")
         run(d, "post", "asker", "--ask", "@a which grammar?")
         run(d, "replace", "a", "b")
         brief = run(d, "show", "b")
         assert "Owns: the lexer" in brief and "The lexer is" not in brief
         # a one-line brief keeps its text after BRIEF
-        run(d, "post", "coordinator", stdin="@b BRIEF Owns: one line")
+        run(d, "post", "coordinator", "--brief=b", stdin="@b BRIEF Owns: one line")
         run(d, "replace", "b", "c")
         assert "Owns: one line" in run(d, "show", "c")
         # a question the retired member read and never answered is listed for its successor
@@ -1625,6 +1651,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "post", "coordinator", stdin="@parser BRIEF\nOwns: the parser")
         run(d, "post", "coordinator", stdin="@lexer BRIEF\nOwns: the lexer")
         run(d, "post", "coordinator", stdin="@lexer @currency BRIEF\nShared: the token stream")
+        legacy(d)  # Legacy: a brief shared by several members is a post from before 0.4.12, read by its wording
         run(d, "replace", "parser", "parser-2")
         brief = run(d, "show", "parser-2")
         assert brief.index("Shared brief #1: Shared: the money type") < brief.index("Owns: the parser"), brief
@@ -1639,8 +1666,10 @@ class BoardRegressions(unittest.TestCase):
         # the successor inherits the group, yet a brief to a group of one stays that member's own
         run(d, "member", "solo", "group=crew")
         run(d, "post", "coordinator", stdin="@crew BRIEF\nOwns: the crew work")
+        legacy(d)
         run(d, "replace", "solo", "solo-2")
-        assert "Shared brief" not in run(d, "show", "solo-2")
+        brief = run(d, "show", "solo-2")
+        assert "Shared brief" not in brief and "Owns: the crew work" in brief, brief
 
     def test_ready_wakes_a_dependent_once_it_can_start(self):
         d = self.init_run()
@@ -1867,7 +1896,7 @@ class BoardRegressions(unittest.TestCase):
         d = self.init_run()
         for name, extra in (("a", []), ("b", ["depends=a"]), ("v", ["role=verifier"])):
             run(d, "member", name, *extra)
-            run(d, "post", "coordinator", stdin="@%s BRIEF\nOwns: %s" % (name, name))
+            run(d, "post", "coordinator", "--brief=" + name, stdin="@%s BRIEF\nOwns: %s" % (name, name))
         run(d, "member", "c", "depends=b", "id=agent-c")
 
         def unstarted():
@@ -3063,6 +3092,58 @@ class BoardRegressions(unittest.TestCase):
         with open(os.path.join(first, "members.json"), "rb") as f:
             assert f.read() == before
 
+    def test_stats_counts_causes_turns_candidates_starts_waits_replacements_widenings_and_policy(self):
+        d = self.init_run("st")
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier", "id=agent-v")
+        run(d, "account", "%064x" % 1, hashlib.sha256(b"swarm-agent:agent-v").hexdigest(), "50")
+        run(d, "member", "v", "id=agent-v2")  # restarted after it spent: a second verifier start
+        run(d, "replace", "w", "w2")
+        run(d, "member", "x", "paths=a", "id=agent-x")
+        run(d, "account", "%064x" % 2, hashlib.sha256(b"swarm-agent:agent-x").hexdigest(), "50")
+        run(d, "member", "x", "id=agent-x2")  # a restart is no replacement
+        run(d, "member", "x", "paths=a,b")
+        for line in ({"outcome": "decided", "wake": "post"}, {"outcome": "relayed", "wake": "post"}, {"outcome": "noop", "wake": "user"},
+                     {"outcome": "decided"}, {"outcome": "maybe", "wake": "post"}):
+            run(d, "event", "coordinator-turn", json.dumps(dict(line, turn=1, source="#1", charged=10, actions=[])))
+        at = lambda seconds: "2026-01-01T00:%02d:%02d+0000" % divmod(seconds, 60)
+        posts = [{"seq": 1, "agent": "coordinator", "text": "go", "to": ["w2"], "ask": False, "time": at(0), "brief": "w2"},
+                 {"seq": 2, "agent": "w2", "text": "READY", "to": [], "ask": False, "kind": "ready", "time": at(10)},
+                 {"seq": 3, "agent": "v", "text": "NOT PASSED", "to": ["w2"], "ask": False, "time": at(70), "outcome": "fail",
+                  "findings": ["F1", "F2"], "raised": [{"id": "F1", "evidence": "x", "cause": "unit"}, {"id": "F2", "evidence": "y"}]},
+                 {"seq": 4, "agent": "w2", "text": "READY", "to": [], "ask": False, "kind": "ready", "time": at(100)},
+                 {"seq": 5, "agent": "w2", "text": "READY", "to": [], "ask": False, "kind": "ready", "time": at(130)},
+                 {"seq": 6, "agent": "v", "text": "VERIFIED", "to": [], "ask": False, "time": at(150), "outcome": "pass"},
+                 {"seq": 7, "agent": "v", "text": "NOT PASSED", "to": ["w2"], "ask": False, "time": at(160), "outcome": "fail",
+                  "findings": [], "raised": [{"id": "F1", "evidence": "x", "cause": "unit"}]}]  # raised again: counted once
+        with open(os.path.join(d, "board.jsonl"), "w", encoding="utf-8") as f:
+            f.write("".join(json.dumps(p) + "\n" for p in posts))
+        with open(os.path.join(d, "verification.json"), "w", encoding="utf-8") as f:
+            json.dump({"candidate": "c3", "superseded": [{"candidate": "c1"}, {"candidate": "c2"}, {"candidate": "c1"}, "x"]}, f)
+        roster = saved(d)
+        roster["policy"] = {"gate": "on"}
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        bare = self.init_run("bare")
+        out = json.loads(run(self.swarm, "stats", "--json"))
+        mine = next(r for r in out["runs"] if r["name"] == os.path.basename(d))
+        assert mine["causes"] == {"unit": 1, "unknown": 1}, mine["causes"]
+        assert mine["turns"] == {"decided": 2, "relayed": 1, "noop": 1, "by_wake": {
+            "post": {"decided": 1, "relayed": 1, "noop": 0}, "user": {"decided": 0, "relayed": 0, "noop": 1},
+            "unknown": {"decided": 1, "relayed": 0, "noop": 0}}}, mine["turns"]
+        assert mine["candidates"] == 3, mine
+        assert mine["verifier_starts"] == 2, mine
+        assert mine["ready_to_verdict_seconds"] == [60, 20, 30], mine
+        assert mine["replaced"] == 1, mine
+        assert mine["widened"] == 1, mine
+        assert mine["policy"] == {"gate": "on"}, mine
+        empty = next(r for r in out["runs"] if r["name"] == os.path.basename(bare))
+        assert (empty["causes"], empty["candidates"], empty["verifier_starts"], empty["ready_to_verdict_seconds"],
+                empty["replaced"], empty["widened"]) == ({}, 0, 0, [], 0, 0), empty
+        assert empty["turns"] == {"decided": 0, "relayed": 0, "noop": 0, "by_wake": {}}, empty
+        assert "policy" not in empty, empty
+        assert "tokens by wake cause" in run(self.swarm, "stats")  # the table still prints
+
     def test_an_archived_run_still_exports_into_its_project(self):
         # prune moves a run to PROJECT/.swarm/archive/RUN: the project once read as PROJECT/.swarm, refusing PROJECT/x.md.
         d = self.init_run()
@@ -3089,6 +3170,28 @@ class BoardRegressions(unittest.TestCase):
             verdict = json.loads(f.read().splitlines()[-1])
         # @c built on @b, so the verdict makes it unready and it hears; @a's report stands, so it sleeps on.
         assert verdict["to"] == ["b", "c"] and "@a is not woken" in said, (verdict, said)
+
+    def test_the_member_command_event_says_when_it_widened_a_started_members_claim(self):
+        d = self.init_run()
+
+        def logged(*args, ok=True):
+            run(d, "member", *args, ok=ok)
+            line = [e for e in board_events(d) if e["kind"] == "command"][-1]
+            assert line["command"] == "member" and line["args"] == list(args), line
+            return line.get("widened", False)
+        assert not logged("w", "paths=src/a")  # the first registration grants nothing
+        assert not logged("w", "id=agent-w")
+        assert logged("w", "paths=src/a,src/b")
+        assert not logged("w", "paths=src/a/x.py,src/b")  # narrowed
+        assert not logged("w", "paths=src/a/x.py,src/b/y.py")  # already covered
+        assert not logged("w", "paths=src/c", "id=agent-w2")  # a new agent's start
+        assert logged("w", "paths=src/c,src/e", "id=agent-w2")  # its own id again starts no new agent
+        assert logged("w", "paths=")  # no paths= claims the whole project
+        assert not logged("w", "paths=/abs", ok=False)  # refused: logged, and never as widened
+        assert not logged("w", "paths=src/d", "role=boss", ok=False)
+        assert saved(d)["members"]["w"]["paths"] == "", saved(d)["members"]["w"]
+        assert not logged("x", "id=agent-x")
+        assert not logged("x", "paths=src/x")  # a claim on a member that had none narrows it
 
     def test_the_debug_log_and_the_summary_name_models_and_the_advisor(self):
         """Seen live: a run limited to Sonnet spent 135k tokens on a Fable advisor and ran its first turn on Opus, and
@@ -3182,33 +3285,33 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "probe", "profile=investigator", "writes=0")
         run(d, "member", "w")
         for brief in ("@probe BRIEF\nRead `git diff` for your files first.", "@probe @w BRIEF\nSeams: start with `git diff hooks/a.ts`."):
-            refused = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", "coordinator"], input=brief, capture_output=True, text=True).stderr
+            refused = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", "coordinator", "--brief=probe"], input=brief, capture_output=True, text=True).stderr
             assert "@probe has no shell" in refused and "git diff" in refused and "Nothing was posted" in refused, refused
         for brief in ("@probe BRIEF\nRun ls -la first.", "@probe BRIEF\nExecute `wc -c` on each file."):  # any command after "run"
-            refused = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", "coordinator"], input=brief, capture_output=True, text=True)
+            refused = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", "coordinator", "--brief=probe"], input=brief, capture_output=True, text=True)
             assert refused.returncode != 0 and "@probe has no shell" in refused.stderr, (brief, refused.stderr)
         # a gh or git command with arguments, after "with", a bracket or a colon: the three forms a live run's briefs used
         for brief, command in (("@probe BRIEF\nOwns: issue #1454 (read it with `gh issue view 1454`).", "gh issue view 1454"),
                                ("@probe BRIEF\nMethod: list open issues first (`gh issue list --state open`).", "gh issue list"),
                                ("@probe BRIEF\nOwns: code changed since 8 Nov: `git log --since=2026-11-08 --name-only`.", "git log"),
                                ("@probe BRIEF\nRead the changes with `git diff`.", "git diff")):  # no arguments after "with"
-            refused = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", "coordinator"], input=brief, capture_output=True, text=True)
+            refused = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", "coordinator", "--brief=probe"], input=brief, capture_output=True, text=True)
             assert refused.returncode != 0, (brief, refused.stderr)
             assert "@probe has no shell" in refused.stderr, (brief, refused.stderr)
             assert command in refused.stderr, (brief, refused.stderr)
-        run(d, "post", "coordinator", stdin="@w BRIEF\nRun `git diff` first.")  # a worker has a shell
+        run(d, "post", "coordinator", "--brief=w", stdin="@w BRIEF\nRun `git diff` first.")  # a worker has a shell
         for rule in ("Do not use `git stash` in this checkout.", "Never `git push`.", "Owns: why `git worktree add` fails in verify.py.",
                      "Shared folder: `git commit` is refused for writers."):  # a rule or a subject orders nothing
-            run(d, "post", "coordinator", stdin="@probe BRIEF\n" + rule)
-        run(d, "post", "coordinator", stdin="@w BRIEF\nRun `git diff` first. Ask @probe about the parser.")  # named, not assigned
-        run(d, "post", "coordinator", stdin="@probe BRIEF\nRead `src/a.ts`, use `parseDate` as the entry, and run through its callers.")
-        run(d, "post", "coordinator", stdin="@probe BRIEF\nDo not run `git commit`. The diff is in /tmp/d.patch: Read it.")
+            run(d, "post", "coordinator", "--brief=probe", stdin="@probe BRIEF\n" + rule)
+        run(d, "post", "coordinator", "--brief=w", stdin="@w BRIEF\nRun `git diff` first. Ask @probe about the parser.")  # named, not assigned
+        run(d, "post", "coordinator", "--brief=probe", stdin="@probe BRIEF\nRead `src/a.ts`, use `parseDate` as the entry, and run through its callers.")
+        run(d, "post", "coordinator", "--brief=probe", stdin="@probe BRIEF\nDo not run `git commit`. The diff is in /tmp/d.patch: Read it.")
         run(d, "post", "coordinator", stdin="@probe the bug shows when you run `git status`")  # no brief, no order
         # A command a brief forbids is no order, however the prohibition is put.
         for rule in ("Avoid using `git log` and read notes.md.", "Avoid: `git log --oneline`. Read notes.md instead.",
                      "Do not read it with `git log -p`; notes.md has it.", "Never check with `git blame`, read notes.md.",
                      "Avoid git log and read notes.md.", "Do not ever run `git log`."):
-            run(d, "post", "coordinator", stdin="@probe BRIEF\n" + rule)
+            run(d, "post", "coordinator", "--brief=probe", stdin="@probe BRIEF\n" + rule)
         # One forbidden beside one ordered is still an order, and so is one a negation only stands near.
         for brief, command in (("@probe BRIEF\nAvoid using `git stash`, and read the changes with `git diff`.", "git diff"),
                                ("@probe BRIEF\nAvoid the cache and read it with `gh issue view 1454`.", "gh issue view 1454"),
@@ -3229,7 +3332,7 @@ class BoardRegressions(unittest.TestCase):
                                ("@probe BRIEF\nDo not avoid running it with `git diff`.", "git diff"),  # a double negative orders
                                ("@probe BRIEF\nThe history is long, do not read it: `git log --since=2026-11-08 --name-only` "
                                 "lists what changed.", "git log")):
-            code, _, err = engine.board(d, "post", "coordinator", stdin=brief)
+            code, _, err = engine.board(d, "post", "coordinator", "--brief=probe", stdin=brief)
             assert code == 1 and "@probe has no shell" in err and command in err, (brief, err)
 
     def test_a_question_quoted_whole_asks_nothing(self):
@@ -3290,8 +3393,8 @@ class BoardRegressions(unittest.TestCase):
             d = self.init_run()
             for name, extra in (("a", ["group=pool"]), ("b", ["group=pool"]), ("v", ["role=verifier", "group=pool"])):
                 run(d, "member", name, *extra)
-            run(d, "post", "coordinator", stdin="@a @b @v BRIEF\nShared: the parser")
-            run(d, "post", "coordinator", stdin="@v BRIEF\nTest the parser")
+            run(d, "post", "coordinator", "--brief=v", stdin="@a @b @v BRIEF\nShared: the parser")
+            run(d, "post", "coordinator", "--brief=v", stdin="@v BRIEF\nTest the parser")
             assert "v" not in unstarted(d)  # a second brief is no request
             run(d, "member", "a", "id=agent-a")
             run(d, "read", "a")
@@ -3357,6 +3460,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "post", "coordinator", stdin="@crew BRIEF\nOwns: the crew work")
         run(d, "member", "parser", "group=-")  # no longer in the group the shared brief reached
         run(d, "member", "currency", "group=crew")  # in a group whose brief reached only @solo
+        legacy(d)  # Legacy: posts from before 0.4.12, read by their wording
         run(d, "replace", "parser", "parser-2")
         brief = run(d, "show", "parser-2")
         assert "Shared brief #1: Shared: the money type" in brief and "Owns: the parser" in brief, brief
@@ -3371,10 +3475,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "lexer")
         run(d, "post", "coordinator", stdin="@money BRIEF\nShared: the money type, which @parser leads")
         run(d, "post", "coordinator", stdin="@lexer BRIEF\nOwns: the lexer; ask @parser about tokens")
-        with open(os.path.join(d, "board.jsonl"), encoding="utf-8") as f:
-            posts = [json.loads(line) for line in f]
-        assert [p.get("addressed") for p in posts] == [
-            ["parser", "currency"], ["lexer"]]
+        as_0412(d, {1: ["parser", "currency"], 2: ["lexer"]})  # as a 0.4.12 run recorded them
         run(d, "member", "parser", "group=-")
         run(d, "replace", "parser", "parser-2")
         brief = run(d, "show", "parser-2")
@@ -3383,11 +3484,145 @@ class BoardRegressions(unittest.TestCase):
         run(d, "replace", "lexer", "lexer-2")
         assert "Owns: the lexer" in run(d, "show", "lexer-2")
 
+    def test_a_run_written_by_0_4_12_keeps_its_briefs(self):
+        d = self.init_run()
+        run(d, "member", "a")
+        run(d, "member", "b")
+        run(d, "member", "v", "role=verifier")
+        run(d, "post", "coordinator", stdin="@v BRIEF\nTest the parser")
+        run(d, "post", "coordinator", stdin="@a @b BRIEF\nShared: the seam")
+        run(d, "post", "coordinator", stdin="@a BRIEF\nOwns: the parser")
+        as_0412(d, {1: ["v"], 2: ["a", "b"], 3: ["a"]})
+        unstarted = lambda: [i["member"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "unstarted"]
+        assert "v" not in unstarted()
+        run(d, "post", "coordinator", stdin="@v please test @a's piece early")  # a request after its 0.4.12 brief
+        assert "v" in unstarted()
+        run(d, "replace", "a", "a-2")
+        brief = run(d, "show", "a-2")
+        assert brief.index("Shared brief #2: Shared: the seam") < brief.index("Owns: the parser"), brief
+        run(d, "replace", "b", "b-2")
+        brief = run(d, "show", "b-2")
+        assert "Shared brief #2: Shared: the seam" in brief and "Owns: the parser" not in brief, brief
+        assert brief.count("the seam") == 1, brief  # a shared brief does not also stand in as the own one
+
+    def test_a_shared_brief_names_each_member_once_and_reaches_them(self):
+        d = self.init_run()
+        run(d, "member", "a", "group=money")
+        run(d, "member", "b", "group=money")
+        run(d, "member", "probe", "profile=investigator", "writes=0")
+        run(d, "member", "gone")
+        run(d, "member", "gone", "killed=1")
+        run(d, "post", "coordinator", "--brief=@B,a,b", stdin="the seam: tokens are UTF-8")
+        posts = board_posts(d)
+        assert posts[-1]["brief"] == "b,a" and sorted(posts[-1]["to"]) == ["a", "b"], posts[-1]
+        run(d, "post", "coordinator", "--brief=money", stdin="the money type")  # a group is resolved to its members
+        assert board_posts(d)[-1]["brief"] == "a,b", board_posts(d)[-1]
+        for given in ("a,nobody", "a,gone", "a,coordinator", ",", "a,", "a/typo", "money.x"):
+            code, _, err = engine.board(d, "post", "coordinator", "--no-ask", "--brief=" + given, stdin="x")
+            assert code and "brief" in err and "Nothing was posted" in err, (given, err)
+        code, _, err = engine.board(d, "post", "coordinator", "--no-ask", "--brief=a,probe", stdin="Run `git diff` first.")
+        assert code and "@probe has no shell" in err, err  # each member a shared brief is for runs its orders
+        assert len(board_posts(d)) == 2
+
+    def test_replace_carries_a_shared_brief_field_beside_the_own_one(self):
+        d = self.init_run()
+        for name in ("parser", "lexer", "currency"):
+            run(d, "member", name)
+        run(d, "post", "coordinator", "--brief=parser,currency", stdin="Shared: the money type")
+        run(d, "post", "coordinator", "--brief=parser", stdin="Owns: the parser")
+        run(d, "post", "coordinator", "--brief=lexer", stdin="Owns: the lexer")
+        run(d, "post", "coordinator", "--brief=lexer,currency", stdin="Shared: the token stream")
+        run(d, "replace", "parser", "parser-2")
+        brief = run(d, "show", "parser-2")
+        assert brief.index("Shared brief #1: Shared: the money type") < brief.index("Owns: the parser"), brief
+        # a shared brief posted after the own one does not take its place
+        run(d, "replace", "lexer", "lexer-2")
+        brief = run(d, "show", "lexer-2")
+        assert "Shared brief #4: Shared: the token stream" in brief and "Owns: the lexer" in brief, brief
+        run(d, "replace", "currency", "currency-2")
+        brief = run(d, "show", "currency-2")
+        assert brief.index("Shared brief #1:") < brief.index("Shared brief #4:") and "had no brief" not in brief, brief
+        assert brief.count("the token stream") == 1, brief  # a shared brief does not also stand in as the own one
+        # a brief to a group of one is that member's own
+        run(d, "member", "solo", "group=crew")
+        run(d, "post", "coordinator", "--brief=crew", stdin="Owns: the crew work")
+        run(d, "replace", "solo", "solo-2")
+        brief = run(d, "show", "solo-2")
+        assert "Shared brief" not in brief and "Owns: the crew work" in brief, brief
+
+    def test_replace_classifies_a_group_brief_field_by_whom_it_named(self):
+        d = self.init_run()
+        run(d, "member", "parser", "group=money")
+        run(d, "member", "currency", "group=money")
+        run(d, "member", "solo", "group=crew")
+        run(d, "post", "coordinator", "--brief=money", stdin="Shared: the money type")
+        run(d, "post", "coordinator", "--brief=parser", stdin="Owns: the parser")
+        run(d, "post", "coordinator", "--brief=crew", stdin="Owns: the crew work")
+        run(d, "member", "parser", "group=-")  # leaving the group takes back no brief it was given
+        run(d, "member", "currency", "group=crew")  # joining one gives it no brief the group was given
+        run(d, "replace", "parser", "parser-2")
+        brief = run(d, "show", "parser-2")
+        assert "Shared brief #1: Shared: the money type" in brief and "Owns: the parser" in brief, brief
+        run(d, "replace", "solo", "solo-2")
+        brief = run(d, "show", "solo-2")
+        assert "Shared brief" not in brief and "Owns: the crew work" in brief, brief
+
+    def test_a_brief_is_the_post_brief_field_and_only_the_coordinator_gives_one(self):
+        d = self.init_run()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "member", "gone")
+        run(d, "member", "gone", "killed=1")
+        run(d, "post", "coordinator", "--brief=w", stdin="Owns: the lexer")
+        posts = board_posts(d)
+        assert posts[-1]["brief"] == "w" and posts[-1]["to"] == ["w"], posts  # it reaches the member it is for
+        words = [e.get("word") for e in board_events(d) if e["kind"] == "post"]
+        assert words == ["BRIEF"], words
+        for args in (("post", "w", "--brief=v"), ("post", "coordinator", "--brief=nobody"), ("post", "coordinator", "--brief=coordinator"),
+                     ("post", "coordinator", "--brief=gone"), ("post", "coordinator", "--brief=w", "--brief=v"),
+                     ("revise", "w", "--brief=w", "a reason"), ("ready", "w", "--brief=w"), ("post", "coordinator", "--brief", "w")):
+            code, _, err = engine.board(d, *args, stdin="x")
+            assert code and "brief" in err and "Nothing was posted" in err, (args, err)
+        # The BRIEF word on a post with `ask` makes no brief: the field alone does.
+        run(d, "post", "coordinator", stdin="@v BRIEF\nReview the lexer.")
+        posts = board_posts(d)
+        assert len(posts) == 2 and "brief" not in posts[-1] and "addressed" not in posts[-1], posts
+        assert [e.get("word") for e in board_events(d) if e["kind"] == "post"] == ["BRIEF", ""]
+
+    def test_a_verifier_briefed_by_the_field_starts_early_on_a_request(self):
+        d = self.init_run()
+        run(d, "member", "a")
+        run(d, "member", "b")
+        run(d, "member", "v", "role=verifier")
+        run(d, "post", "coordinator", "--brief=v", stdin="Test the parser")  # no BRIEF word: the field alone
+        run(d, "post", "coordinator", "--brief=v", stdin="@v Also the lexer")  # a second brief is no request
+        unstarted = lambda: [i["member"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "unstarted"]
+        assert "v" not in unstarted()
+        run(d, "post", "coordinator", stdin="@v BRIEF please test @a's piece early")  # the word makes no brief now
+        assert "v" in unstarted()
+
+    def test_replace_takes_the_brief_field_and_gives_the_successor_one(self):
+        d = self.init_run()
+        run(d, "member", "parser")
+        run(d, "member", "lexer")
+        run(d, "post", "coordinator", "--brief=parser", stdin="@parser @lexer Owns: the parser\nDone when: it parses")
+        run(d, "post", "coordinator", "--brief=lexer", stdin="Owns: the lexer; ask @parser about tokens")
+        run(d, "replace", "parser", "parser-2")
+        posts = board_posts(d)
+        assert posts[-1]["brief"] == "parser-2", posts[-1]  # the successor's brief stays a brief
+        assert posts[-1]["text"].split("\n")[1:3] == ["Owns: the parser", "Done when: it parses"], posts[-1]
+        assert "the lexer" not in posts[-1]["text"], posts[-1]  # the lexer's brief only names it
+        run(d, "replace", "parser-2", "parser-3")  # and a successor's successor finds it
+        assert "Done when: it parses" in run(d, "show", "parser-3")
+        run(d, "post", "coordinator", "--brief=lexer", stdin="@lexer SHUTDOWN handling must keep pending writes")
+        run(d, "replace", "lexer", "lexer-2")  # a report word that opens a brief by its field is the task, and stays
+        assert "SHUTDOWN handling must keep pending writes" in board_posts(d)[-1]["text"], board_posts(d)[-1]
+
     def test_replace_never_takes_a_body_mention_for_a_brief(self):
         d = self.init_run()
         run(d, "member", "parser")
         run(d, "member", "lexer")
-        run(d, "post", "coordinator", stdin="@lexer BRIEF\nOwns: the lexer; ask @parser about tokens")
+        run(d, "post", "coordinator", "--brief=lexer", stdin="@lexer BRIEF\nOwns: the lexer; ask @parser about tokens")
         run(d, "replace", "parser", "parser-2")
         brief = run(d, "show", "parser-2")
         assert "(@parser had no brief on the board)" in brief and "Owns: the lexer" not in brief, brief
@@ -3888,7 +4123,7 @@ class BoardRegressions(unittest.TestCase):
         d = self.init_run()
         run(d, "member", "w")
         run(d, "post", "w", stdin="FINDING: the lexer drops tabs")
-        run(d, "post", "coordinator", stdin="@w BRIEF the parser")
+        run(d, "post", "coordinator", "--brief=w", stdin="@w BRIEF the parser")
         with open(os.path.join(d, "events.jsonl"), encoding="utf-8") as f:
             words = [line.get("word") for line in map(json.loads, filter(str.strip, f)) if line["kind"] == "post"]
         assert words == ["", "BRIEF"], words
@@ -3900,7 +4135,14 @@ class BoardRegressions(unittest.TestCase):
             vectors = json.load(f)
         # A kind of vector added to the file and checked here by nobody would let drift through unseen.
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "kinds",
-                                "rulings", "answers", "covers", "context", "latest", "report"}, sorted(vectors)
+                                "rulings", "answers", "covers", "context", "latest", "report", "causes", "decided_actions",
+                                "relayed_actions", "brief"}, sorted(vectors)
+        assert board.CAUSES == tuple(vectors["causes"]), vectors["causes"]  # the closed set a new finding's cause is one of
+        # the board actions the hooks sort a coordinator turn by are this board's own commands
+        for listed in (vectors["decided_actions"]["board"], vectors["relayed_actions"]["board"]):
+            assert set(listed) <= set(board.ARG_COUNTS), sorted(set(listed) - set(board.ARG_COUNTS))
+        for case in vectors["brief"]:  # a post with `ask` is a brief by its field alone; an older one by its BRIEF heading
+            assert ",".join(board.briefed(case["post"])) == case["expect"], case
         for case in vectors["report"]:  # a member's last report, as the pane's noteReport (hooks/roster.ts reportOf) labels it
             word = board.journal_view([dict(case["post"], to=[])])["reported"].get(case["post"]["agent"], {}).get("word", "")
             assert word == case["expect"], case
@@ -4562,7 +4804,7 @@ class BoardRegressions(unittest.TestCase):
         d = self.init_run()
         run(d, "member", "w")
         run(d, "member", "v", "role=verifier")
-        run(d, "post", "coordinator", stdin="@w @v BRIEF\nThe parser")
+        run(d, "post", "coordinator", "--brief=v", stdin="@w @v BRIEF\nThe parser")
         run(d, "post", "w", "@v @coordinator build still running, nothing to test yet")
         items = json.loads(run(d, "attention", "--json"))["items"]
         assert "v" not in [i["member"] for i in items if i["kind"] == "unstarted"], items
@@ -4609,7 +4851,7 @@ class FindingLedger(unittest.TestCase):
                            ({"outcome": "blocked", "rulings": {"F1": "resolved"}}, "F1 is no finding"),
                            ({"outcome": "blocked", "verdict": "x"}, "not verdict"),
                            # with no candidate on record, a named one is a mistyped id, never a verdict on none
-                           ({"outcome": "fail", "rejects": ["w"], "candidate": "typo", "findings": [{"evidence": "x"}]}, "no candidate typo"),
+                           ({"outcome": "fail", "rejects": ["w"], "candidate": "typo", "findings": [{"evidence": "x", "cause": "unit"}]}, "no candidate typo"),
                            ({"outcome": "pass", "rulings": {"F1": "open"}}, "keeps none open (F1)"),
                            # bounded, and only what UTF-8 can carry: JSON escapes a lone surrogate no read could print
                            ({"outcome": "fail", "rejects": ["w"], "findings": [{"evidence": "x"}] * 41}, "at most 40 findings"),
@@ -4626,6 +4868,29 @@ class FindingLedger(unittest.TestCase):
     def _read(self, d):
         with open(os.path.join(d, "board.jsonl"), encoding="utf-8") as f:
             return [json.loads(line) for line in f if line.strip()]
+
+    def test_a_new_finding_names_its_cause_and_one_raised_again_keeps_it(self):
+        d = self._run()
+        new = {"outcome": "fail", "rejects": ["w"], "findings": [{"evidence": "x"}]}
+        said = self._refused(d, "verdict", "v", stdin=json.dumps(new))
+        assert "names its cause" in said, said
+        assert "compile, unit, integration, seam, hygiene, spec-miss, design, review, infra" in said, said
+        new["findings"][0]["cause"] = "flaky"
+        assert "cause is one of compile" in self._refused(d, "verdict", "v", stdin=json.dumps(new))
+        assert len(self._read(d)) == 1, self._read(d)
+        verdict(d, "v", "fail", rejects=["w"], findings=[{"evidence": "the parser drops zeros", "cause": "seam"}])
+        assert self._post(d, 2)["raised"][0]["cause"] == "seam"
+        run(d, "ready", "w", answers(F1=("fixed", "parse.py:3")), stdin="fixed")
+        # Carried over, it keeps the cause it was raised with: one given again is only checked against the set.
+        fail(d, "v", ["w"], ("F1", "still drops zeros"))
+        assert self._post(d, 4)["raised"][0]["cause"] == "seam"
+        assert self._board().ledger(saved(d), self._read(d))["F1"]["cause"] == "seam"
+        run(d, "ready", "w", answers(F1=("fixed", "parse.py:4")), stdin="fixed")
+        assert "cause is one of" in self._refused(d, "verdict", "v", stdin=json.dumps(
+            {"outcome": "fail", "rejects": ["w"], "findings": [{"id": "F1", "evidence": "x", "cause": "flaky"}]}))
+        verdict(d, "v", "fail", rejects=["w"], findings=[{"id": "F1", "evidence": "a unit test", "cause": "unit"}])
+        assert self._post(d, 6)["raised"][0]["cause"] == "seam"
+        assert self._board().ledger(saved(d), self._read(d))["F1"]["cause"] == "seam"
 
     def test_a_fail_of_one_worker_resolves_another_workers_id(self):
         d = self._run()
@@ -4671,7 +4936,7 @@ class FindingLedger(unittest.TestCase):
 
     def test_a_ruling_closes_a_note_raises_nothing_and_a_pass_closes_all(self):
         d = self._run()
-        out = verdict(d, "v", "fail", rejects=["w"], findings=[{"evidence": "src/jobs.py:67 passes a raw key", "revision": "a" * 40}])
+        out = verdict(d, "v", "fail", rejects=["w"], findings=[{"evidence": "src/jobs.py:67 passes a raw key", "revision": "a" * 40, "cause": "review"}])
         assert "recorded: F1" in out, out
         assert self._post(d, 2)["raised"][0]["revision"] == "a" * 40, out
         run(d, "ready", "w", answers(F1=("fixed", "src/jobs.py:67 now calls canonical()")), stdin="fixed")
@@ -5418,9 +5683,14 @@ class EngineRegressions(unittest.TestCase):
         fail(d, "v", ["w"], "the retry leaks a handle")
         report, answer = "fixed\n", answers(F1=("fixed", "the retry closes the handle"))
         run(d, "ready", "w", answer, stdin=report)
+        logged = sum(1 for e in board_events(d) if e.get("command") == "ready")
         proc = subprocess.Popen([sys.executable, BOARD, d, "ready", "--no-ask", "w", answer], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
+            # Its start under load can take longer than any fixed sleep: its own command line says it has begun.
+            deadline = time.monotonic() + 30
+            while sum(1 for e in board_events(d) if e.get("command") == "ready") == logged and time.monotonic() < deadline:
+                time.sleep(0.05)
             time.sleep(0.3)
             fail(d, "v", ["w"], ("F1", "the retry still leaks a handle"))
             out, err = proc.communicate(report, timeout=10)

@@ -735,6 +735,48 @@ export function boardCalls(command: string): ParsedBoardCall[] {
   return results
 }
 
+// verify.py's words before its action: the script, the run folder, the project folder.
+const VERIFY_LEAD = 3
+
+/**
+ * The statements a command line ran, each as its plain text (a substitution masked), then the statements of its
+ * substitutions at any depth, read by the same rule: `$(…)` and backticks, never quoted text. A statement before `;`, `|`
+ * or `&&` ran whether or not it succeeded, and a call that ran is what a turn's record counts: dropping it would log a
+ * turn that changed the board as one that did nothing. One right after `||` is left out with its substitutions: the
+ * shell runs it only when the one before failed, and the line succeeded. shortcut: a group or a compound
+ * (`{ a; b; }`, `if …; then …; fi`) is read as flat statements; read the groups if a turn's record ever needs it.
+ */
+export function ranStatements(command: string): string[] {
+  const statements = scanShell(command)
+  return statements.flatMap((s, at) =>
+    statements[at - 1]?.next === '||' ? [] : [s.plain ?? s.text, ...(s.inner ?? []).flatMap(ranStatements)])
+}
+
+/** The action of a statement that runs verify.py: the first word after the run and project folders that is no option. */
+function verifyAction(text: string): string[] {
+  const words = shellWords(unwrap(text).text)
+  if (launches(words, 'verify.py', text) !== 'script') return []
+  const clean = withoutRedirects(words).words
+  // The script's own word: matches "/p/verify.py" and "verify.py"; rejects "/p/verify.pyc".
+  // https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5C%2F%29verify%5C.py%24&flags=gm&testString=%2Fp%2Fverify.py%0Averify.py%0A%2Fp%2Fverify.pyc
+  const at = clean.findIndex(word => /(?:^|\/)verify\.py$/.test(word))
+  const action = at < 0 ? undefined : clean.slice(at + VERIFY_LEAD).find(word => !word.startsWith('-'))
+  return action ? [action] : []
+}
+
+/**
+ * The action of each verify.py command a shell line ran, by the rule of `ranStatements`. Only a statement that runs the
+ * script counts; one that reads or copies it does not.
+ */
+export function verifyCalls(command: string): string[] {
+  return ranStatements(command).flatMap(verifyAction)
+}
+
+/** The board and verify actions a successful shell line ran, named as a coordinator turn records them (`board read`, `verify accept`): one rule for both. */
+export function turnCalls(command: string): string[] {
+  return ranStatements(command).flatMap(text => [...boardCalls(text).map(call => `board ${call.action}`), ...verifyAction(text).map(action => `verify ${action}`)])
+}
+
 /** The commands inside a command's substitutions, at any depth: what `R=$(…)` runs and keeps out of the tool result. */
 export function substitutions(command: string): string[] {
   return scanShell(command).flatMap(s => s.inner ?? []).flatMap(body => [body, ...substitutions(body)])

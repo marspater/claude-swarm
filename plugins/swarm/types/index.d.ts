@@ -6,8 +6,10 @@ export type PostKind = 'ready' | 'revise' | 'finding'
 export type Ruling = 'resolved' | 'open'
 /** A worker's answer, in its READY, to one open finding of its own. */
 export interface FindingAnswer { status: 'fixed' | 'disputed'; evidence: string }
-/** One defect a verdict raises (no id: a new one, which the board numbers) or resolves. */
-export interface VerdictFinding { id?: string; revision?: string; status?: Ruling; evidence: string }
+/** What a failure came from, one of a closed set (tests/parity.json `causes`): a design is a render or redline off the spec, a review a defect found by reading the diff. */
+export type Cause = 'compile' | 'unit' | 'integration' | 'seam' | 'hygiene' | 'spec-miss' | 'design' | 'review' | 'infra'
+/** One defect a verdict raises (no id: a new one, which the board numbers) or resolves; a new one of a fail names its cause. */
+export interface VerdictFinding { id?: string; revision?: string; status?: Ruling; evidence: string; cause?: Cause }
 
 export type Post = {
   seq: number
@@ -45,6 +47,10 @@ export type Post = {
   uncovered?: string[]
   /** A member's closing report, posted by the member or by the hooks for it (`post --handback`). Older and other posts have none. */
   handback?: true
+  /** The members a coordinator's post briefs, comma-joined (`post --brief`). Older posts are read by their BRIEF heading. */
+  brief?: string
+  /** Whom a 0.4.12 brief's first line assigned when it was posted; later posts carry `brief` instead. */
+  addressed?: string[]
 }
 
 export type MemberStatus =
@@ -137,6 +143,8 @@ declare module 'claude-code' {
       /** post, ready, revise: whether it needs an answer from its addressee (required); post, ready, revise, verdict: the posts it answers. */
       ask?: boolean
       re?: number[]
+      /** post (the coordinator's): the member this post briefs, or several comma-separated for a shared brief. */
+      brief?: string
       /** ready: what the report left out, [] when it covered everything. */
       uncovered?: string[]
       title?: string

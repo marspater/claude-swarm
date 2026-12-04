@@ -1873,5 +1873,20 @@
   {"post": {"seq": 2, "agent": "w", "text": "FINDING: the lexer drops tabs", "ask": false}, "expect": ""},
   {"post": {"seq": 3, "agent": "w", "text": "FINDING the lexer drops tabs"}, "expect": "FINDING"},
   {"post": {"seq": 4, "agent": "v", "text": "ok", "outcome": "pass", "ask": false}, "expect": "VERIFIED"}
+ ],
+ "causes": ["compile", "unit", "integration", "seam", "hygiene", "spec-miss", "design", "review", "infra"],
+ "decided_actions": {"board": ["init", "member", "limit", "replace", "confirm", "pause", "resume", "retry", "close", "post"], "verify": ["prepare", "accept", "commit"]},
+ "relayed_actions": {"board": ["dispatch"], "tools": ["SendMessage", "Agent"]},
+ "brief": [
+  {"post": {"seq": 1, "agent": "coordinator", "text": "@w fix the lexer", "ask": false, "brief": "w"}, "expect": "w"},
+  {"post": {"seq": 2, "agent": "coordinator", "text": "@w BRIEF fix the lexer", "ask": false}, "expect": ""},
+  {"post": {"seq": 3, "agent": "coordinator", "text": "@w BRIEF fix the lexer"}, "expect": "w"},
+  {"post": {"seq": 4, "agent": "coordinator", "text": "@w fix the lexer"}, "expect": ""},
+  {"post": {"seq": 5, "agent": "coordinator", "text": "BRIEF\n@w fix the lexer"}, "expect": ""},
+  {"post": {"seq": 6, "agent": "coordinator", "text": "BRIEF per @lead #5: @w fix the lexer"}, "expect": "lead"},
+  {"post": {"seq": 7, "agent": "coordinator", "text": "@a @b BRIEF the seam: tokens are UTF-8", "ask": false, "brief": "a,b"}, "expect": "a,b"},
+  {"post": {"seq": 8, "agent": "coordinator", "text": "@w BRIEF fix the lexer", "ask": false, "addressed": ["w"]}, "expect": "w"},
+  {"post": {"seq": 9, "agent": "coordinator", "text": "@a @b BRIEF the seam", "ask": false, "addressed": ["a", "b"]}, "expect": "a,b"},
+  {"post": {"seq": 10, "agent": "coordinator", "text": "@w BRIEF fix the lexer", "ask": false, "addressed": []}, "expect": ""}
  ]
 }

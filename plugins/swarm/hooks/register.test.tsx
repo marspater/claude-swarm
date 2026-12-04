@@ -2544,6 +2544,12 @@ test('the run is bound from its first planning command, and only a real read of 
   for await (const _ of $.turn.step({ turnId: 'woken', index: 0, model: 'm', messageCount: 1 })) { /* no chunks */ }
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId: 'woken', usage: spent })
   expect(seen.commands.filter(command => command.startsWith('account')).map(command => command.split(' ')[4]?.split(':')[0])).toEqual(['user', 'member'])
+  // the turn's own line names that wake and what the board took for it, as its account command charged
+  await clock.advance(0)
+  const woken = seen.commands.filter(command => command.startsWith('event coordinator-turn ')).map(command => JSON.parse(command.slice('event coordinator-turn '.length)) as Record<string, unknown>).find(turn => turn.turn === 'woken')
+  // the member-woken turn's is the last account command, its amount the third word after the action
+  const charge = Number(seen.commands.filter(command => command.startsWith('account')).at(-1)?.split(' ')[3])
+  expect([woken?.wake, woken?.source, charge > 0, woken?.charged]).toEqual(['member', 'turn-end:@parser', true, charge])
 
   for (const [index, command] of [
     'python3 /p/board.py /project/.swarm/demo init "Demo swarm"',
@@ -2891,6 +2897,10 @@ test('a pause nobody made in front of the coordinator is told to it once, and a 
   expect((await toolCall($, { tool: 'Read', file_path: '/project/a.ts' })).context?.join(' ')).toContain('is paused: @art failed verification 4 times')
   expect((await toolCall($, { tool: 'Read', file_path: '/project/a.ts' })).context).toBeUndefined()
   await $.turn.complete({ ...done, turnId: 'c3' })
+  // the turn the pause notice started names that wake and its cause on its own line
+  await clock.advance(0)
+  const c3 = seen.commands.find(command => command.startsWith('event coordinator-turn ') && command.includes('"turn":"c3"'))
+  expect(JSON.parse(c3?.slice('event coordinator-turn '.length) ?? '{}')).toMatchObject({ wake: 'pause', source: 'run', outcome: 'noop' })
   state.paused = undefined
   await clock.advance(12000)
   seen.isDeaf = true
@@ -4477,12 +4487,21 @@ test('the coordinator drives its run through the board tool, and what a typed bo
   // whether a post asks, and what it answers, are fields the board reads; a post that says neither is refused unrun
   const ranBoard = () => ran.filter(one => !one.args.startsWith('event ')).length
   const before = ranBoard()
-  expect((await tool({ action: 'post', text: '@parser which file?', ask: undefined })).deny).toBe('post takes text, ask, re (optional); ask missing.')
+  expect((await tool({ action: 'post', text: '@parser which file?', ask: undefined })).deny).toBe('post takes text, ask, re (optional), brief (optional); ask missing.')
   expect((await tool({ action: 'post', text: '@parser 3?', ask: true, re: [0] })).deny).toBe('re is the list of post numbers this one answers, such as [4, 7].')
   expect((await tool({ action: 'status', ask: true })).deny).toBe('status takes no fields; not ask.')
   expect(ranBoard()).toBe(before)
   await tool({ action: 'post', text: '@parser src/a.ts. Is the lexer next?', ask: true, re: [1, 2] })
   expect(last('post')).toEqual({ dir: OWNED, args: 'post coordinator --ask --re=1,2', stdin: '@parser src/a.ts. Is the lexer next?' })
+  // whom a post briefs is a field the board records, never its first word
+  await tool({ action: 'post', text: '@parser take the lexer', ask: false, brief: '@Parser' })
+  expect(last('post')).toEqual({ dir: OWNED, args: 'post coordinator --no-ask --brief=parser', stdin: '@parser take the lexer' })
+  expect((await tool({ action: 'post', text: '@parser go', ask: false, brief: 'two words' })).deny).toContain('member name')
+  // a shared brief names each member once, comma-joined; one bad name in the list refuses the whole post
+  await tool({ action: 'post', text: '@parser @lexer the seam', ask: false, brief: '@Parser, lexer,parser' })
+  expect(last('post')).toEqual({ dir: OWNED, args: 'post coordinator --no-ask --brief=parser,lexer', stdin: '@parser @lexer the seam' })
+  expect((await tool({ action: 'post', text: '@parser go', ask: false, brief: 'parser,two words' })).deny).toContain('member name')
+  expect((await tool({ action: 'post', text: '@parser go', ask: false, brief: 'parser,' })).deny).toContain('member name')
   await tool({ action: 'confirm', name: 'probe', seq: 4 })
   expect(last('confirm')?.args).toBe('confirm probe 4')
   await tool({ action: 'export', out: '/tmp/run.md' })
@@ -4569,7 +4588,7 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   expect((await as('alice-1', { action: 'ready', text: 'Parser done.', commit: sha })).deny).toBeUndefined()
   expect((await as('des-1', { action: 'revise', text: 'fixing the spacing' })).deny).toBeUndefined()
   // a verdict and a READY's answers are fields the board reads, passed whole: the verdict as JSON on stdin
-  expect((await as('ver-1', { action: 'verdict', outcome: 'fail', candidate: 'c1', rejects: ['alice'], findings: [{ evidence: 'a.ts:3 drops "x" & $1' }], rulings: { F1: 'resolved' }, text: 'see the log' })).deny).toBeUndefined()
+  expect((await as('ver-1', { action: 'verdict', outcome: 'fail', candidate: 'c1', rejects: ['alice'], findings: [{ evidence: 'a.ts:3 drops "x" & $1', cause: 'unit' }], rulings: { F1: 'resolved' }, text: 'see the log' })).deny).toBeUndefined()
   // a verdict names the posts it answers as a post does, and never asks
   expect((await as('ver-1', { action: 'verdict', outcome: 'pass', candidate: 'c1', re: [4, 7] })).deny).toBeUndefined()
   const answered = { F2: { status: 'fixed' as const, evidence: 'a.ts:3, the test passes' } }
@@ -4584,7 +4603,7 @@ test('workers, designers and verifiers use the board tool as themselves, within 
     { args: `${OWNED} status`, stdin: undefined },
     { args: `${OWNED} ready alice --no-ask ${sha}`, stdin: 'Parser done.' },
     { args: `${OWNED} revise des --no-ask fixing the spacing`, stdin: undefined },
-    { args: `${OWNED} verdict ver`, stdin: JSON.stringify({ outcome: 'fail', candidate: 'c1', rejects: ['alice'], findings: [{ evidence: 'a.ts:3 drops "x" & $1' }], rulings: { F1: 'resolved' }, note: 'see the log' }) },
+    { args: `${OWNED} verdict ver`, stdin: JSON.stringify({ outcome: 'fail', candidate: 'c1', rejects: ['alice'], findings: [{ evidence: 'a.ts:3 drops "x" & $1', cause: 'unit' }], rulings: { F1: 'resolved' }, note: 'see the log' }) },
     { args: `${OWNED} verdict ver --re=4,7`, stdin: JSON.stringify({ outcome: 'pass', candidate: 'c1' }) },
     { args: `${OWNED} ready alice --no-ask --answers=${JSON.stringify(answered)} --declare=rewrite:a.ts`, stdin: 'Fixed.' },
     { args: `${OWNED} ready alice --ask --re=3 --uncovered=["the settings sheet"]`, stdin: 'Half done. Which sheet next?' },
@@ -4598,6 +4617,8 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   // a member acts as itself, never on the run's setup or another's name
   expect((await as('alice-1', { action: 'post', text: 'hi', name: 'ver' })).deny).toContain("coordinator's actions")
   expect((await as('alice-1', { action: 'member', options: ['killed=1'] })).deny).toContain("coordinator's actions")
+  // a member briefs nobody: the field is the coordinator's
+  expect((await as('alice-1', { action: 'post', text: '@ver look', ask: false, brief: 'ver' })).deny).toContain("coordinator's actions")
   expect((await as('alice-1', { action: 'pause' })).deny).toBe('Unknown board action.')
   // a verifier's verdict is its own action, and readiness a worker's; each field goes with its action alone
   expect((await as('ver-1', { action: 'ready', text: 'VERIFIED' })).deny).toContain('A verifier reports with action "verdict"')
@@ -7590,6 +7611,27 @@ test('#6: member Bash fails closed on guard error except for safe own-member boa
   expect((await bash('rm -rf /tmp/something')).deny).toContain('could not check')
 })
 
+test('the coordinator\'s Bash fails closed on a guard error only for a command that could set run limits', async ($, on) => {
+  const state = { title: 'Catch guard swarm', members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  let failState = false
+  on('state.get', (_, e, next) => failState ? { deny: 'state timeout' } : next(e))
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [] }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await clock.advance(2000)
+
+  // each of these reads the run in the guard, which now throws into the hook's .catch fallback
+  failState = true
+  const bash = (command: string) => toolCall($, { tool: 'Bash', command })
+  expect((await bash(`B=/p/board.py; python3 $B "${OWNED}" limit budget=99999999`)).deny).toContain('set run limits')
+  // a command that sets no limit runs as before
+  expect((await bash('while pkill -0 -f "build -x"; do sleep 1; done')).deny).toBeUndefined()
+})
+
 test('spend guards: a read-only member past the context ceiling may only report, a writer is told once, and at 80% of the budget every member is told to post', async ($, on) => {
   const state = {
     title: 'Sweep', limits: { budget: '1000000' }, usage: { tokens: { coordinator: 100 } },
@@ -8048,12 +8090,15 @@ test('token-economy #1 & #2: auto-injects roster model on spawn and registers co
   // #2: compressed board schema preserves isDeferred: false, all 10 properties and 19 actions
   expect(boardSpec).toBeDefined()
   expect(boardSpec!.isDeferred).toBe(false)
-  expect(Object.keys(boardSpec!.inputSchema.properties).sort()).toEqual(['action', 'answers', 'ask', 'candidate', 'commit', 'declares', 'findings', 'handback', 'member', 'name', 'newName', 'options', 'out', 'outcome', 're', 'rejects', 'rulings', 'seq', 'text', 'title', 'uncovered'])
+  expect(Object.keys(boardSpec!.inputSchema.properties).sort()).toEqual(['action', 'answers', 'ask', 'brief', 'candidate', 'commit', 'declares', 'findings', 'handback', 'member', 'name', 'newName', 'options', 'out', 'outcome', 're', 'rejects', 'rulings', 'seq', 'text', 'title', 'uncovered'])
   expect(boardSpec!.inputSchema.properties.action!.enum!.length).toBe(20)
+  // a verdict's finding names its root cause from the closed set, and the schema takes no other value
+  expect(JSON.stringify(boardSpec!.inputSchema.properties.findings)).toContain('"cause":{"enum":["compile","unit","integration","seam","hygiene","spec-miss","design","review","infra"]')
   expect(boardSpec!.inputSchema.properties.action!.enum).toContain('dispatch')
   const totalDescLen = boardSpec!.description.length + Object.values(boardSpec!.inputSchema.properties).reduce((n, p) => n + (p.description?.length ?? 0), 0)
   // 0.4.12 added what ask, re and uncovered mean (about 160 characters): a post's question is a field, never its words
-  expect(totalDescLen).toBeLessThan(690)
+  // 0.4.13 added `brief` (about 30 characters): whom a post briefs is a field, never its heading
+  expect(totalDescLen).toBeLessThan(715)
 
   // #1: omitting model auto-injects roster's opus model; explicit wrong model is still denied
   const baseSpawn = {
@@ -11040,4 +11085,116 @@ test('a /compact command that failed as temporary is asked again once the pause 
   await clock.advance(300_000)
   await clock.advance(2000)
   expect(asked).toHaveLength(2)
+})
+
+test('a coordinator turn is logged though a read after its charge fails, and a malformed account answer is charged once', async ($, on) => {
+  const state = { title: 'Demo swarm', members: { coordinator: { role: 'coordinator', last_read_seq: 0 } } }
+  const { seen, answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  seen.restore = OWNED
+  let failState = false
+  let account = '{"accepted":"x"}'
+  on('state.get', (_, e, next) => failState ? { deny: 'state timeout' } : next(e))
+  on('process.run', (_, e) => {
+    const stdout = board(e)
+    if (e.argv[3] !== 'account') return answer(stdout)
+    // charged and pinned to the run: every read of the run after this one fails
+    failState = account === 'not json'
+    return answer(account)
+  })
+  on('agent.list', () => ({ value: [] }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  const usage = { model: 'm', input_tokens: 300, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
+  const done = { answer: '', durationMs: 1, isAborted: false, reason: 'answer', usage } as const
+  const accounts = () => seen.commands.filter(command => command.startsWith('account'))
+  const turns = () => seen.commands.filter(command => command.startsWith('event coordinator-turn ')).map(command => JSON.parse(command.slice('event coordinator-turn '.length)) as Record<string, unknown>)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await clock.advance(0)
+
+  // an answer whose `accepted` is no number is the amount, taken: the next end does not send it again
+  await $.turn.start({ text: 'go', turnId: 'u1' })
+  await $.turn.complete({ ...done, turnId: 'u1' })
+  await clock.advance(0)
+  expect(turns().at(-1)).toMatchObject({ turn: 'u1', charged: 300 })
+  await $.turn.complete({ ...done, turnId: 'u2' })
+  await clock.advance(0)
+  const sent = accounts().length
+  // an answer that is no JSON is charged as well, and the turn is logged though the run cannot be read after it
+  account = 'not json'
+  await $.turn.start({ text: 'again', turnId: 'u3' })
+  try {
+    await $.turn.complete({ ...done, turnId: 'u3' })
+  } catch {
+    // the turn's end may fail on the unreadable run; its record must not
+  }
+  await clock.advance(0)
+  expect(turns().at(-1)).toMatchObject({ turn: 'u3', charged: 300 })
+  failState = false
+  account = '{}'
+  await $.turn.complete({ ...done, turnId: 'u4' })
+  await clock.advance(0)
+  expect(accounts().filter(command => command.includes(' 300')).length).toBe(sent + 2)
+})
+
+test('each coordinator turn logs what woke it and what it did: decided, relayed or noop, by the calls that ran', async ($, on) => {
+  const state = { title: 'Demo swarm', members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, parser: { role: 'worker', id: 'a1', last_read_seq: 0 } } }
+  const { seen, answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  seen.restore = OWNED
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  const done = { answer: '', durationMs: 1, isAborted: false, reason: 'answer' } as const
+  const tool = (input: McpToolInputs['mcp__swarm__board']) => toolCall($, { tool: 'mcp__swarm__board', ...input })
+  const turns = () => seen.commands.filter(command => command.startsWith('event coordinator-turn ')).map(command => JSON.parse(command.slice('event coordinator-turn '.length)) as Record<string, unknown>)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await clock.advance(0)
+
+  // the user's turn registers a member: a decision
+  await $.turn.start({ text: 'go', turnId: 'u1' })
+  expect((await tool({ action: 'member', name: 'lexer', options: ['role=worker'] })).deny).toBeUndefined()
+  await tool({ action: 'read' })
+  await $.turn.complete({ ...done, turnId: 'u1' })
+  await clock.advance(0)
+  expect(turns()).toEqual([{ turn: 'u1', wake: 'user', source: '', charged: 0, outcome: 'decided', actions: { 'board member': 1, 'board read': 1 } }])
+
+  // a member's turn end wakes it, and it only reads, and tries a call that is refused: nothing ran that decides
+  await $.prompt.submit({ text: 'Another Claude session sent a message:\n<agent-message from="a1">\nthe build broke</agent-message>', origin: { kind: 'peer' }, wait: false })
+  await $.turn.start({ text: '', turnId: 'w1' })
+  expect((await tool({ action: 'member', options: ['role=worker'] })).deny).toContain('name missing')
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ ...done, turnId: 'w1' })
+  await clock.advance(0)
+  expect(turns().at(-1)).toEqual({ turn: 'w1', wake: 'member', source: 'turn-end:@parser', charged: 0, outcome: 'noop', actions: { 'board read': 1 } })
+
+  // a typed verify.py accept decides; a wake passed on alone relays
+  await $.turn.start({ text: 'accept it', turnId: 'u2' })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/verify.py "${OWNED}" /project accept c1` })
+  await $.turn.complete({ ...done, turnId: 'u2' })
+  await $.turn.start({ text: 'pass it on', turnId: 'u3' })
+  await toolCall($, { tool: 'SendMessage', to: 'a1', message: wakeMessage(3) } as never)
+  await $.turn.complete({ ...done, turnId: 'u3' })
+  await clock.advance(0)
+  expect(turns().slice(-2).map(turn => [turn.turn, turn.outcome, turn.actions])).toEqual([['u2', 'decided', { 'verify accept': 1 }], ['u3', 'relayed', { SendMessage: 1 }]])
+  // starting a registered member relays; starting an agent the roster does not name is no relay
+  await $.turn.start({ text: 'start them', turnId: 'u4' })
+  await toolCall($, { tool: 'Agent', description: '@parser: go on', prompt: 'go on', subagent_type: 'swarm:worker' } as never)
+  await $.turn.complete({ ...done, turnId: 'u4' })
+  await $.turn.start({ text: 'and this', turnId: 'u5' })
+  await toolCall($, { tool: 'Agent', description: '@stranger: look', prompt: 'look', subagent_type: 'general-purpose' } as never)
+  await $.turn.complete({ ...done, turnId: 'u5' })
+  await clock.advance(0)
+  expect(turns().slice(-2).map(turn => [turn.turn, turn.outcome])).toEqual([['u4', 'relayed'], ['u5', 'noop']])
+  // a turn's end reported twice logs it once
+  await $.turn.complete({ ...done, turnId: 'u5' })
+  await clock.advance(0)
+  expect(turns().filter(turn => turn.turn === 'u5').length).toBe(1)
+  // a next turn that starts while the last one's end is still settling does not take that end's record
+  await $.turn.start({ text: 'accept again', turnId: 'u6' })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/verify.py "${OWNED}" /project accept c2` })
+  const ending = $.turn.complete({ ...done, turnId: 'u6' })
+  await $.turn.start({ text: 'next', turnId: 'u7' })
+  await ending
+  await clock.advance(0)
+  expect(turns().filter(turn => turn.turn === 'u6').map(turn => [turn.outcome, turn.actions])).toEqual([['decided', { 'verify accept': 1 }]])
 })

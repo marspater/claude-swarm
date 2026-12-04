@@ -31,7 +31,8 @@ def verdict(outcome, candidate=None, rejects=(), *defects, **fields):
     """The verdict action's input: OUTCOME on CANDIDATE, rejecting REJECTS, each defect in DEFECTS a new finding."""
     return json.dumps({"outcome": outcome, **({"candidate": candidate} if candidate else {}),
                        **({"rejects": list(rejects)} if rejects else {}),
-                       **({"findings": [{"evidence": one} for one in defects]} if defects else {}), **fields})
+                       **({"findings": [{"evidence": one, **({"cause": "review"} if outcome == "fail" else {})} for one in defects]}
+                          if defects else {}), **fields})
 
 
 def passing(line):
@@ -503,6 +504,33 @@ class VerifyRegressions(unittest.TestCase):
             run(*gate, "accept", cand["candidate"], ok=False)
             run(*post, "verdict", "v", text=passing(line))
             run(*gate, "accept", cand["candidate"])
+
+    def test_every_gate_action_leaves_one_command_event_even_when_refused(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            (proj / "app.txt").write_text("ok")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Verify events")
+            post = [sys.executable, SCRIPTS / "board.py", board]
+            gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+            run(*post, "member", "w")
+            run(*post, "member", "v", "role=verifier")
+            run(*post, "ready", "w", text="done")
+            def logged():
+                lines = [json.loads(line) for line in Path(board, "events.jsonl").read_text().splitlines() if line.strip()]
+                return [(e["command"], e["args"]) for e in lines if e.get("tool") == "verify"]
+            cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))
+            line = run(*gate, "test", cand["candidate"], "v").splitlines()[-1]
+            run(*post, "verdict", "v", text=passing(line))
+            run(*gate, "accept", cand["candidate"])
+            run(*gate, "commit", cand["candidate"], "-m", "m" * 200, ok=False)  # may refuse: still one event
+            seen = logged()
+            assert [c for c, _ in seen] == ["prepare", "test", "accept", "commit"], seen
+            assert seen[0][1][0] == "shared" and seen[1][1] == [cand["candidate"], "v"], seen
+            assert seen[3][1][2] == "m" * 160 + "\u2026", seen
+            with (proj / ".swarm" / ".verification.lock").open("a") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)  # busy: the refusal is logged all the same
+                run(*gate, "accept", cand["candidate"], ok=False)
+            assert [c for c, _ in logged()] == ["prepare", "test", "accept", "commit", "accept"]
 
     def test_a_successor_verifier_renews_the_pass_of_the_verifier_it_replaced(self):
         with tempfile.TemporaryDirectory() as t:

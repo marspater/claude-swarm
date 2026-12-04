@@ -25,7 +25,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import GIT_ENV_STRIP, atomic_write, clean_env, git  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import verdict_word, dependencies, latest_reports, ledger, load, load_state, private, readiness, save, shown, unfenced, withdrawn_in
+from board import event, verdict_word, dependencies, latest_reports, ledger, load, load_state, private, readiness, save, shown, unfenced, withdrawn_in
 
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
 
@@ -2581,6 +2581,14 @@ def accept(run, project, identifier):
         print(f"Integration checkout retained at {integration}")
 
 
+def log_command(run, action, typed):
+    """The command as typed, in the run's debug log beside board.py's own (tool="verify" tells them apart): written before
+    the verification lock is taken, so a refused busy command shows too. recover-index is a repair, not a step: unlogged."""
+    if action != "recover-index":
+        event(run, "command", tool="verify", command=action,
+              args=[arg if len(arg) <= 160 else arg[:160] + "…" for arg in typed[:8]])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("run", type=Path)
@@ -2619,6 +2627,7 @@ def main():
     if run.parent != (project / ".swarm").resolve() or not (run / "members.json").is_file():
         raise ValueError("expected an initialized Swarm run in the specified project")
     private(run)
+    log_command(run, args.action, sys.argv[sys.argv.index(args.action) + 1:])
     planned = False
     with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT if args.action == "test" else 0):
         if args.action == "prepare":

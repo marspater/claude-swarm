@@ -78,7 +78,7 @@ An analyst is used for one slice and never given a second. A fresh context per s
 
 ### 5. Brief by reference
 
-Never paste content into a brief. One brief per analyst, all with the same question, posted when that analyst is spawned (step 6):
+Never paste content into a brief. One brief per analyst, all with the same question, posted when that analyst is spawned (step 6), with `post --brief=slice-03`:
 
 ```
 @slice-03 BRIEF
