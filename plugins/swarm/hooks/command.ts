@@ -1096,7 +1096,8 @@ const SCRIPTERS = /^(?:perl|ruby|node|nodejs|bun|deno|php|lua|osascript|[gmn]?aw
  */
 function pythonRuns(args: readonly string[], file: string, input: string, includeInteractive = false, found: { at?: number } = {}): PythonRun {
   let inspects = false
-  for (let i = 0; i < args.length; i++) {
+  let i = 0
+  while (i < args.length) {
     const word = args[i]!
     if (word === '-') return fromInput(input, file, args.slice(i + 1))
     if (word === '--') return pythonScript(args, i + 1, file, input, inspects && !includeInteractive, found)
@@ -1108,6 +1109,7 @@ function pythonRuns(args: readonly string[], file: string, input: string, includ
       i = step.next
       inspects ||= step.inspects
     }
+    i++
   }
   // No script: python reads its program from its input.
   return fromInput(input, file, [])
@@ -1216,8 +1218,11 @@ function firstCommand(words: readonly string[]): number {
 }
 // Readers, and the file commands that only move, copy or describe their operands: `cp tests/*.py dir/` runs none of
 // them, though its glob may name the script. Not tar, rsync, find or sed: each has a way to run a command.
+const READERS: ReadonlySet<string> = new Set(['grep', 'egrep', 'fgrep', 'cat', 'head', 'tail', 'wc', 'ls', 'stat', 'file', 'diff',
+  'cmp', 'md5sum', 'sha256sum', 'shasum', 'mypy', 'echo', 'printf', 'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'touch', 'chmod', 'chown',
+  'ln', 'du', 'realpath', 'readlink', 'basename', 'dirname', 'sort', 'uniq', 'cut', 'tee'])
 function onlyReads(command: string, args: readonly string[]): boolean {
-  return /^(?:[ef]?grep|cat|head|tail|wc|ls|stat|file|diff|cmp|md5sum|sha256sum|shasum|mypy|echo|printf|cp|mv|rm|mkdir|rmdir|touch|chmod|chown|ln|du|realpath|readlink|basename|dirname|sort|uniq|cut|tee)$/.test(command) ||
+  return READERS.has(command) ||
       (command === 'rg' && !args.some(arg => arg.startsWith('--pre'))) ||
       (command === 'git' && /^(?:log|show|diff|grep|blame)$/.test(args[0] ?? '')) ||
       (command === 'ruff' && args[0] === 'check') ||

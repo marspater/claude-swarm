@@ -3393,21 +3393,24 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   const dir = action === 'init' ? `${await $.session.cwd()}/.swarm/${e.name!.trim()}` : owned
   const shown = action === 'show' ? showArgs(e) : []
   if ('deny' in shown) return shown
-  const raiseFlag = needsRaise ? ['--raise'] : []
-  const briefFlag = briefed ? [`--brief=${briefed}`] : []
-  const args = action === 'init' ? [action, e.title!.trim()]
-    : action === 'member' || action === 'retry' ? [action, name, ...options]
-    : action === 'limit' ? [action, ...raiseFlag, ...options]
-    : action === 'post' ? [action, 'coordinator', ...asked, ...briefFlag]
-    : action === 'read' ? [action, 'coordinator', `--max-bytes=${PAGE}`, '--attention']
-    : action === 'show' ? shown
-    : action === 'confirm' ? [action, name, String(e.seq)]
-    : action === 'replace' ? [action, name, newName, ...options]
-    : action === 'pause' ? [action, ...(text ? [text] : [])]
-    : action === 'close' ? [action, ...(text ? [`--partial=${text}`] : [])]
-    : action === 'resume' ? [action, ...(name ? [name] : [])]
-    : action === 'export' ? [action, ...(e.out ? [`--out=${e.out.trim()}`] : [])]
-    : [action]
+  const args = ((): string[] => {
+    switch (action) {
+      case 'init': return [action, e.title!.trim()]
+      case 'member':
+      case 'retry': return [action, name, ...options]
+      case 'limit': return [action, ...(needsRaise ? ['--raise'] : []), ...options]
+      case 'post': return [action, 'coordinator', ...asked, ...(briefed ? [`--brief=${briefed}`] : [])]
+      case 'read': return [action, 'coordinator', `--max-bytes=${PAGE}`, '--attention']
+      case 'show': return shown
+      case 'confirm': return [action, name, String(e.seq)]
+      case 'replace': return [action, name, newName, ...options]
+      case 'pause': return [action, ...(text ? [text] : [])]
+      case 'close': return [action, ...(text ? [`--partial=${text}`] : [])]
+      case 'resume': return [action, ...(name ? [name] : [])]
+      case 'export': return [action, ...(e.out ? [`--out=${e.out.trim()}`] : [])]
+      default: return [action]
+    }
+  })()
   // The same record a board command typed in Bash makes, so everything that follows one follows this too.
   const call: ParsedBoardCall = { dir, action, subarg: /^@?[\w-]+$/.test(args[1] ?? '') ? args[1]!.replace(/^@/, '').toLowerCase() : undefined, rest: args.join(' '), piped: false }
   const increments = action === 'limit' ? incrementsAsked(options) : []

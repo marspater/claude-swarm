@@ -1250,9 +1250,11 @@ def integrate(run, project, integration, base, root, recorded, allowed):
     return commit, work
 
 
-def candidate_record(run, identifier, project, work, mode, base, onto, commit, checks, classes, branch, integration,
-                     recorded, entries, subset, baseline, allowed):
-    """The record of a new candidate, its fingerprints taken now; ENTRIES fills with each source entry's."""
+def candidate_record(run, identifier, project, work, mode, placed, checks, classes, recorded, entries, subset, baseline,
+                     allowed):
+    """The record of a new candidate, its fingerprints taken now; ENTRIES fills with each source entry's. PLACED holds
+    its base, onto, commit, branch and integration checkout."""
+    base, onto, commit, branch, integration = (placed[key] for key in ("base", "onto", "commit", "branch", "integration"))
     candidate = {
         "candidate": identifier, "project": str(project), "path": str(work),
         "mode": mode, "base": base, "onto": onto, "commit": commit, "checks": checks or [], "no_checks": checks is None,
@@ -1412,8 +1414,9 @@ def prepare(run, project, mode, checks, onto=None, subset=None, baseline=False, 
             integration = run / f"integration-{identifier}"
             commit, work = integrate(run, project, integration, base, root, recorded, allowed)
         entries = {}
-        candidate = candidate_record(run, identifier, project, work, mode, base, onto, commit, checks, classes, branch,
-                                     integration, recorded, entries, subset, baseline, allowed)
+        placed = {"base": base, "onto": onto, "commit": commit, "branch": branch, "integration": integration}
+        candidate = candidate_record(run, identifier, project, work, mode, placed, checks, classes, recorded, entries,
+                                     subset, baseline, allowed)
         if mode != "isolated":
             shared_hygiene(run, project, recorded, allowed)
         with board_lock(run):

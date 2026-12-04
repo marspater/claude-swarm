@@ -2069,13 +2069,6 @@ def verdict_rejects(given, outcome):
     return rejects
 
 
-def finding_revision(revision, what):
-    """The REVISION of finding WHAT, checked to be a full commit id, in lower case."""
-    if not isinstance(revision, str) or not COMMIT.fullmatch(revision.lower()):
-        raise ValueError("%s's revision is the full commit id it was judged on" % what)
-    return revision.lower()
-
-
 def finding_record(entry, what):
     """One entry of a verdict's findings, WHAT by its place, checked for shape: (its status, {"evidence", "id" when
     given, "revision" and "cause" when given}). A resolved one names the id it closes."""
@@ -2086,13 +2079,33 @@ def finding_record(entry, what):
     record = {"evidence": evidence(entry.get("evidence"), what)}
     if entry.get("id") is not None:
         record["id"] = finding_id(entry["id"], what + "'s id")
-    if entry.get("revision") is not None:
-        record["revision"] = finding_revision(entry["revision"], what)
+    revision = entry.get("revision")
+    if revision is not None:
+        if not isinstance(revision, str) or not COMMIT.fullmatch(revision.lower()):
+            raise ValueError("%s's revision is the full commit id it was judged on" % what)
+        record["revision"] = revision.lower()
     if entry.get("cause") is not None:
         record["cause"] = one_of(entry["cause"], CAUSES, what + "'s cause")
     if status == "resolved" and "id" not in record:
         raise ValueError("%s is resolved, so it names the id it closes" % what)
     return status, record
+
+
+def sort_findings(findings, ruled):
+    """Check each of FINDINGS and sort it: a resolved one goes into RULED with its evidence. (The records it raises,
+    the places of the new ones that name no cause.)"""
+    raised, uncaused = [], []
+    for index, entry in enumerate(findings, 1):
+        status, record = finding_record(entry, "finding %d" % index)
+        if status != "resolved":
+            raised.append(record)
+            if "id" not in record and "cause" not in record:
+                uncaused.append(index)
+        elif ruled.get(record["id"], ("resolved",))[0] != "resolved":
+            raise ValueError("%s is both resolved and open" % record["id"])
+        else:
+            ruled[record["id"]] = ("resolved", record["evidence"])
+    return raised, uncaused
 
 
 def verdict_findings(given, outcome):
@@ -2106,17 +2119,7 @@ def verdict_findings(given, outcome):
     if not isinstance(rulings, dict):
         raise ValueError('rulings is an object such as {"F1": "resolved"}')
     ruled = {finding_id(name, "a ruling's key"): (one_of(ruling, RULINGS, "a ruling"), "") for name, ruling in rulings.items()}
-    raised, uncaused = [], []
-    for index, entry in enumerate(findings, 1):
-        status, record = finding_record(entry, "finding %d" % index)
-        if status != "resolved":
-            raised.append(record)
-            if "id" not in record and "cause" not in record:
-                uncaused.append(index)
-        elif ruled.get(record["id"], ("resolved",))[0] != "resolved":
-            raise ValueError("%s is both resolved and open" % record["id"])
-        else:
-            ruled[record["id"]] = ("resolved", record["evidence"])
+    raised, uncaused = sort_findings(findings, ruled)
     if outcome != "fail" and raised:
         raise ValueError("only a fail raises findings; rule on an id with rulings")
     if uncaused:  # one raised again keeps the cause it was raised with
