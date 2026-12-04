@@ -396,12 +396,12 @@ const EMBLEM_TONE = {
   idle: 'inactive',
   closed: 'inactive',
 } as const satisfies Record<EmblemState, StatusToken>
-const ACTIVE_EMBLEM_STATES: readonly EmblemState[] = ['working', 'coordinating', 'attention']
+const ACTIVE_EMBLEM_STATES: ReadonlySet<EmblemState> = new Set(['working', 'coordinating', 'attention'])
 
 /** Compact geometric 3-cell honeycomb emblem on an exact shared-edge hexagonal lattice for chat buttons, banners, and the minimized widget. */
 export function swarmEmblem(state: EmblemState, elapsed = 0): string {
   const tone = EMBLEM_TONE[state]
-  const active = ACTIVE_EMBLEM_STATES.includes(state)
+  const active = ACTIVE_EMBLEM_STATES.has(state)
 
   // Three interlocking pointy-top hexagons (R=3.2, w=2.8) sharing exact vertices and edges, centered at (10, 10) in 20x20.
   const hexTop = 'M10 4.4L12.8 6V9.2L10 10.8L7.2 9.2V6Z'
