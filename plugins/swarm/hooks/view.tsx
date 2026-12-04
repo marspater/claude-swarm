@@ -1,0 +1,400 @@
+// Pane pieces that hold no atom: drawn from props, and `openBoard`, which opens the pane; they live apart from the hooks.
+import type { EngineInterface, ResolveInput } from 'claude-code'
+
+import type { Post, Swarm } from '../types'
+import { CLIP, counted, formatMarkdown, verdictOf } from './text'
+import { emblemStateOf, liveIndicator, memberAccents, memberHex, progressBar, semanticIcon, swarmEmblem, verdictIconOf } from './palette'
+import { graphHeight, graphWidth } from './graph'
+
+export const PANE = 'swarm'
+const TITLE = 'Swarm Board'
+const SHORTCUT = 'swarm-board-shortcut'
+
+// Roster order picks the member's hue across the board and cards.
+export const HUES = ['claude', 'suggestion', 'planMode', 'ide', 'merged', 'permission', 'remember', 'autoAccept'] as const
+
+type Node = { type?: string; props?: { key?: unknown }; children?: unknown[] }
+
+export function findKey(node: unknown, key: string): Node | undefined {
+  if (!node || typeof node !== 'object') return undefined
+  const n = node as Node
+  if (n.props?.key === key) return n
+  for (const child of n.children ?? []) {
+    const match = findKey(child, key)
+    if (match) return match
+  }
+  return undefined
+}
+
+export function textCount(node: unknown): number {
+  if (!node || typeof node !== 'object') return 0
+  const n = node as Node
+  return n.type === 'Text' ? 1 : (n.children ?? []).reduce<number>((sum, child) => sum + textCount(child), 0)
+}
+
+export interface ShortcutBadge {
+  readonly text: string
+  readonly color: 'warning' | 'success' | 'claude'
+  readonly isPrimary: boolean
+}
+
+/** The Swarm Board shortcut's badge: what a live run is doing (paused, working, coordinating) and its attention count. */
+export function shortcutBadge(shown: Swarm | undefined): ShortcutBadge {
+  if (shown === undefined || shown.dir === '' || shown.isClosed) return { text: '', color: 'claude', isPrimary: false }
+  const working = shown.members.filter(m => m.status === 'working').length
+  const coordinating = shown.members.filter(m => m.status === 'coordinating').length
+  const attention = shown.attention.length
+  // First that holds names the run: a pause outranks the members' own work.
+  const activity = ([
+    [shown.isPaused, 'paused'],
+    [working > 0, `${working} working`],
+    [coordinating > 0, `${coordinating} coordinating`],
+  ] as const).find(([holds]) => holds)?.[1]
+  const text = [activity, attention > 0 ? `${attention} attention` : undefined].filter(Boolean).join(' · ')
+  const calm = working > 0 ? 'success' : 'claude'
+  return { text, color: shown.isPaused || attention > 0 ? 'warning' : calm, isPrimary: !shown.isPaused || attention > 0 }
+}
+
+export type RichRenderEvent = Extract<AnyRenderEvent, { surface: 'desktop' | 'vscode' | 'mobile' }>
+
+// The host's own render events, one literal surface each: `$.ui.resolve` also takes a plugin's component now, whose
+// surface is no literal, and with it in the union `e.surface !== 'terminal'` no longer narrows the table to one with Svg.
+export type AnyRenderEvent = ResolveInput
+
+export function GraphMembersStrip(
+  $: EngineInterface,
+  e: AnyRenderEvent,
+  props: {
+    members: Swarm['members']
+    hueOf: (name: string) => (typeof HUES)[number] | 'subtle'
+    onFeed: (name: string) => Promise<void>
+  },
+) {
+  const { Box, Text, Button } = $.ui.resolve(e)
+  const StripSvg = e.surface !== 'terminal' ? $.ui.resolve(e).Svg : undefined
+  const { members, hueOf, onFeed } = props
+  if (members.length === 0) return null
+  return (
+    <Box key="graph-members" flexDirection="row" columnGap="sm" rowGap="xs" flexWrap="wrap" alignItems="center" minWidth={0}>
+      <Text size="caption" weight="semibold" dimColor>Feed of</Text>
+      {members.map(member => {
+        const hue = hueOf(member.name)
+        const isCoord = member.role === 'coordinator'
+        return (
+          <Box key={`graph-feed-wrap-${member.name}`} flexDirection="row" alignItems="center" columnGap="xs">
+            {StripSvg ? (
+              <Box flexShrink={0}>
+                <StripSvg source={memberHex(memberAccents[hue], isCoord)} alt={member.name} width={12} height={12} />
+              </Box>
+            ) : (
+              <Text color={hue}>{isCoord ? '⬢' : '⬡'}</Text>
+            )}
+            <Button key={`graph-feed-${member.name}`} plain label={`@${member.name}`} onPress={() => onFeed(member.name)} />
+          </Box>
+        )
+      })}
+    </Box>
+  )
+}
+
+export function GraphPostCard(
+  $: EngineInterface,
+  e: RichRenderEvent,
+  props: {
+    post: Post
+    postKind: ReturnType<typeof verdictOf>
+    time: string
+    detailsOpen: boolean
+    strippedGraphBody: string
+    graphPostBody: string
+    hue: (typeof HUES)[number] | 'subtle'
+    isCoordinator?: boolean
+    onOpenAgent: () => Promise<void>
+    onToggleDetails: () => Promise<void>
+  },
+) {
+  const { Box, Text, Button, Markdown, Svg } = $.ui.resolve(e)
+  const { post, postKind, time, detailsOpen, strippedGraphBody, graphPostBody, hue, isCoordinator, onOpenAgent, onToggleDetails } = props
+  return (
+    <Box
+      key="graph-post"
+      flexDirection="column"
+      gap="xs"
+      borderStyle="round"
+      borderColor={postKind?.color ?? 'subtle'}
+      borderDimColor
+      hover={{ borderDimColor: false }}
+      paddingX="sm"
+      paddingY="xs"
+      minWidth={0}
+    >
+      <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" columnGap="sm" minWidth={0}>
+        <Box flexDirection="row" alignItems="center" columnGap="xs" flexWrap="wrap" minWidth={0}>
+          <Box flexShrink={0}>
+            <Svg source={memberHex(memberAccents[hue], isCoordinator)} alt={post.agent} width={12} height={12} />
+          </Box>
+          <Button
+            key="graph-post-agent"
+            plain
+            label={`@${post.agent}`}
+            onPress={onOpenAgent}
+          />
+          <Text dimColor>{post.to.length ? `→ ${(detailsOpen ? post.to : post.to.slice(0, 2)).map(name => `@${name}`).join(' ')}` : '· no mentions'}</Text>
+          {post.to.length > 2 && !(detailsOpen && strippedGraphBody.length > CLIP) && (
+            <Button key="graph-post-recipients" plain dimColor label={detailsOpen ? 'Show fewer' : `+${post.to.length - 2} more`} onPress={onToggleDetails} />
+          )}
+          {postKind !== undefined && (
+            <Box flexDirection="row" alignItems="center" columnGap="xs">
+              <Box flexShrink={0}><Svg source={semanticIcon(verdictIconOf(postKind.label))} alt={postKind.label} width={12} height={12} /></Box>
+              <Text size="caption" weight="semibold" color={postKind.color}>{postKind.covered?.length ? `${postKind.label} · ${postKind.covered.map(name => `@${name}`).join(' ')}` : postKind.label}</Text>
+            </Box>
+          )}
+        </Box>
+        <Text size="caption" dimColor tabular>{`#${post.seq}${time ? ` · ${time}` : ''}`}</Text>
+      </Box>
+      {detailsOpen && postKind?.covered && (
+        <Text size="caption" color="warning">{`Partial pass of ${postKind.covered.map(name => `@${name}`).join(', ') || 'some workers'}: their pieces only, not the run's pass.`}</Text>
+      )}
+      {graphPostBody !== '' && (
+        <Box flexShrink={1} minWidth={0}>
+          <Markdown text={formatMarkdown(graphPostBody)} />
+        </Box>
+      )}
+      {strippedGraphBody.length > CLIP && (
+        <Button
+          key="graph-post-details"
+          plain
+          dimColor
+          label={detailsOpen ? '▴ Show less' : '▾ Show more'}
+          onPress={onToggleDetails}
+        />
+      )}
+    </Box>
+  )
+}
+
+// One open, whether or not the pane is up: the host gives an open id its title and the focus again, never a second
+// pane. It used to close the pane first and reopen it. Seen 2026-11-25 with that in place: a desktop tab named
+// "Plugin" whose close mark did nothing while the pane's own Close button worked. The reopen is the suspect, not proven.
+export function openBoard($: EngineInterface) {
+  return $.ui.open({ id: PANE, title: TITLE, focus: true })
+}
+
+// The band's button that opens the pane.
+function shortcutButton($: EngineInterface, e: AnyRenderEvent, badge: ShortcutBadge, showBadge: boolean) {
+  const { Text, Button } = $.ui.resolve(e)
+  const variant = badge.isPrimary ? 'primary' : 'secondary'
+  const onPress = () => void openBoard($).catch(() => undefined)
+  if (!showBadge) return <Button key={SHORTCUT} variant={variant} label="Swarm Board" onPress={onPress} />
+  return (
+    <Button key={SHORTCUT} variant={variant} label={`Swarm Board · ${badge.text}`} onPress={onPress}>
+      Swarm Board
+      <Text size="caption" weight="medium" color={badge.isPrimary ? undefined : badge.color} tabular>{` · ${badge.text}`}</Text>
+    </Button>
+  )
+}
+
+export function shortcut($: EngineInterface, e: AnyRenderEvent, isFrosted: boolean, singleCaption = false, shown?: Swarm, emblemOffset = 0, besidePeer = false) {
+  const { Box } = $.ui.resolve(e)
+  const badge = shortcutBadge(shown)
+  const button = shortcutButton($, e, badge, badge.text !== '' && !singleCaption)
+  if (e.surface === 'terminal') return button
+  const { Svg } = $.ui.resolve(e)
+  const state = shown ? emblemStateOf(shown) : 'idle'
+  if (e.surface !== 'desktop') {
+    return (
+      <Box flexDirection="row" alignItems="center" flexShrink={0} columnGap="xs">
+        <Box flexShrink={0}><Svg source={swarmEmblem(state, emblemOffset)} alt="Swarm" width={16} height={16} /></Box>
+        {button}
+      </Box>
+    )
+  }
+  // Cover the composer's tinted inset with the same theme surface as the crab.
+  // Keep the honeycomb emblem beside the native Button (not trapped inside a separate outer border)
+  // so the entire button pill highlights uniformly from edge to edge on mouse hover.
+  // When placed beside Crab Buddy, keep flexShrink={0} and positive right clearance so Crab Buddy's
+  // negative left inset margin overlaps only the matching background padding and never clips the button.
+  return (
+    <Box
+      flexDirection="row"
+      alignItems="center"
+      flexShrink={0}
+      columnGap="xs"
+      // Over a backdrop the card is glass (a BackdropKit theme): a solid ground would stand on it as a coloured block.
+      backgroundColor={isFrosted ? undefined : 'userMessageBackground'}
+      marginLeft={-2}
+      paddingLeft={2}
+      marginRight={besidePeer ? 0 : -2}
+      paddingRight={2}
+      marginTop={-2}
+      paddingTop={singleCaption ? 3 : 2}
+      marginBottom={-1.16}
+      paddingBottom={singleCaption ? 0.16 : 1.16}
+    >
+      <Box flexShrink={0}><Svg source={swarmEmblem(state, emblemOffset)} alt="Swarm" width={16} height={16} /></Box>
+      {button}
+    </Box>
+  )
+}
+
+export function GraphCanvas(
+  $: EngineInterface,
+  e: RichRenderEvent,
+  props: {
+    source: string | undefined
+    isLegible: boolean
+    post: Post
+    columns: number
+    drawnMembers: Swarm['members']
+    hiddenRoutes: number
+    legendHeight?: number
+    fallbackRoutes: ReturnType<typeof shortcut>
+  },
+) {
+  const { Box, Text, Svg } = $.ui.resolve(e)
+  const { source, isLegible, post, columns, drawnMembers, hiddenRoutes, legendHeight, fallbackRoutes } = props
+  if (source === undefined) {
+    return (
+      <Box key="route-list" flexDirection="column" gap="xs" minWidth={0}>
+        <Text dimColor>{isLegible ? 'Too many routes to draw at once, so they are listed.' : 'The pane is too narrow to draw this graph legibly, so its routes are listed.'}</Text>
+        {fallbackRoutes}
+      </Box>
+    )
+  }
+  return (
+    <Box flexDirection="column" gap="sm" alignItems="center" minWidth={0}>
+      <Svg
+        key="message-routes"
+        source={source}
+        width={graphWidth(columns, drawnMembers, legendHeight)}
+        height={graphHeight(columns, drawnMembers, legendHeight)}
+        alt={`Post ${post.seq} · @${post.agent}${post.to.length ? ` to ${post.to.map(name => `@${name}`).join(', ')}` : ' · no mentions'}. A mention graph of ${counted(drawnMembers.length, 'member')}: List the routes below for each one in words.`}
+        isInteractive
+      />
+      {hiddenRoutes > 0 && (
+        <Text size="caption" dimColor>{`${counted(hiddenRoutes, 'quieter route')} not drawn: one drawing holds only so many.`}</Text>
+      )}
+    </Box>
+  )
+}
+
+export function GraphRouteList(
+  $: EngineInterface,
+  e: RichRenderEvent,
+  props: {
+    listed: boolean
+    onToggle: () => void
+    content: ReturnType<typeof shortcut>
+  },
+) {
+  const { Box, Button } = $.ui.resolve(e)
+  const { listed, onToggle, content } = props
+  return (
+    <Box flexDirection="column" gap="sm" minWidth={0}>
+      {/* The host reads a drawing's alt and nothing inside it: the routes in words are one press away, in reach of the keyboard. */}
+      <Button
+        key="graph-routes"
+        plain
+        dimColor
+        label={listed ? 'Hide the route list' : 'List the routes'}
+        onPress={onToggle}
+      />
+      {listed && <Box key="graph-route-list" flexDirection="column" minWidth={0}>{content}</Box>}
+    </Box>
+  )
+}
+
+export function GraphControls(
+  $: EngineInterface,
+  e: RichRenderEvent,
+  props: {
+    shown: Swarm
+    isLiveVisible: boolean
+    live: boolean
+    browsed: boolean
+    index: number
+    last: number
+    playing: boolean
+    isExpanded: boolean
+    hasBroadcast: boolean
+    liveOffset: number
+    timelineRatio: number
+    timelineBarWidth: number
+    timelineOffset: number
+    inactiveControl: ReturnType<typeof shortcut>
+    onSeek: (seq: number) => Promise<void>
+    onPlay: () => Promise<void>
+    onToggleExpand: () => Promise<boolean>
+  },
+) {
+  const { Box, Text, Button, Svg } = $.ui.resolve(e)
+  const { shown, isLiveVisible, live, browsed: isBrowsed, index, last, playing, isExpanded, hasBroadcast, liveOffset, timelineRatio, timelineBarWidth, timelineOffset, inactiveControl, onSeek, onPlay, onToggleExpand } = props
+  // A step that leads nowhere is text, not a control that does nothing.
+  const step = (key: string, label: string, seq: number | undefined) => seq === undefined
+    ? <Text key={key} dimColor>{label}</Text>
+    : <Button key={key} plain onPress={() => onSeek(seq)}>{label}</Button>
+  return (
+    <Box
+      key="graph-controls"
+      flexDirection="column"
+      gap="xs"
+      borderStyle="round"
+      borderColor="subtle"
+      borderDimColor
+      hover={{ borderDimColor: false }}
+      paddingX="sm"
+      paddingY="xs"
+      minWidth={0}
+    >
+      <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" columnGap="sm" rowGap="xs" minWidth={0}>
+        {isLiveVisible ? (
+          <Box flexDirection="row" alignItems="center" gap="xs">
+            <Box flexShrink={0}><Svg key="live-indicator" source={liveIndicator(liveOffset)} alt="Live activity" width={16} height={16} /></Box>
+            <Text weight="semibold" color="success">Live</Text>
+          </Box>
+        ) : (
+          <Box flexDirection="row" alignItems="center" gap="sm">
+            <Text dimColor={!shown.isPaused || shown.isClosed || !live} color={live && shown.isPaused && !shown.isClosed ? 'warning' : undefined} weight={live && shown.isPaused && !shown.isClosed ? 'medium' : undefined} tabular>
+              {live ? (shown.isPaused && !shown.isClosed ? 'Paused' : 'Latest post') : `Post ${index + 1} of ${shown.posts.length}`}
+            </Text>
+            {!live && (
+              <Button key="replay-live" plain label={shown.isClosed || isBrowsed ? 'Latest' : 'Go live'} onPress={() => onSeek(0)} />
+            )}
+          </Box>
+        )}
+        <Box flexDirection="row" columnGap="sm" rowGap="xs" alignItems="center" flexWrap="wrap" minWidth={0}>
+          {hasBroadcast ? (
+            <Button
+              key="expand-all"
+              plain
+              dimColor={!isExpanded}
+              label={isExpanded ? 'Collapse @all' : 'Expand @all'}
+              onPress={onToggleExpand}
+            />
+          ) : (
+            <Text key="expand-all" dimColor>Expand @all</Text>
+          )}
+          {inactiveControl}
+        </Box>
+      </Box>
+      <Box flexDirection="row" gap="xs" alignItems="center" flexWrap="wrap" minWidth={0}>
+        <Text size="caption" weight="semibold" dimColor>Replay</Text>
+        {step('replay-first', 'First', index > 0 ? shown.posts[0]!.seq : undefined)}
+        {step('replay-back', '‹ Prev', index > 0 ? shown.posts[index - 1]!.seq : undefined)}
+        {last > 0
+          ? <Button key="replay-play" variant={playing ? 'primary' : 'secondary'} label={playing ? 'Pause' : 'Play'} onPress={onPlay} />
+          : <Text key="replay-play" dimColor>Play</Text>}
+        {step('replay-next', 'Next ›', index < last ? shown.posts[index + 1]!.seq : undefined)}
+        {step('replay-last', 'Last', index < last ? shown.posts[last]!.seq : undefined)}
+      </Box>
+      {shown.posts.length > 1 && (
+        <Svg
+          source={progressBar(timelineRatio, isLiveVisible ? 'success' : 'accent', playing, timelineOffset, timelineBarWidth)}
+          alt={`Timeline position ${index + 1} of ${shown.posts.length}`}
+          width={timelineBarWidth}
+          height={6}
+        />
+      )}
+    </Box>
+  )
+}

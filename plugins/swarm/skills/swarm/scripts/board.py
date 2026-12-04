@@ -2,32 +2,32 @@
 """Shared message board for a swarm: numbered posts, @mentions, unread cursors.
 
 usage: board.py DIR init TITLE                    prints the run folder it created; use that as DIR from then on
-       board.py DIR member NAME [key=value ...]   add or update (role= profile= writes= consult= group= depends= after= owns= paths= model= effort= size=<s|m|l> id= backend= isolated= budget=<tokens> killed=1 why=<reason it was retired>)
-       board.py DIR limit [--raise] [key=value ...]  set run limits (--raise to raise or lift the budget): max_workers= max_members= budget=<tokens> member_budget=<tokens> <model>=<types>
+       board.py DIR member NAME [key=value ...]   add or update (role= profile= writes= consult= group= depends= after= owns= paths= model= effort= size=<s|m|l> id= backend= isolated= budget=<tokens> or budget=+<tokens> to add to the one in force, killed=1 why=<reason it was retired>)
+       board.py DIR limit [--raise] [key=value ...]  set run limits (--raise to raise or lift the budget): max_workers= max_members= budget=<tokens> (budget=+<tokens> adds to the saved one) member_budget=<tokens> <model>=<types>
        board.py DIR event KIND [JSON]                   add a line to the run's debug log, events.jsonl (the hooks' own)
        board.py DIR plan                          the team as a table: type, model, effort, dependencies, ownership
        board.py DIR attention [--json]            what needs someone: a paused run or member, unread posts, unanswered questions, findings to review, rework, disputed findings, heavy spend, loops, unstarted, unreachable, ignoring or blocked members, stale verification, conflicting commits
        board.py DIR retry NAME                    let delivery try an unreachable or unresponsive member again
        board.py DIR replace OLD NEW [key=value ...]  retire OLD and register NEW with its brief, dependencies and history
-       board.py DIR post FROM [TEXT]              TEXT from stdin when omitted; @all, @group, @verifiers and @dependents (of FROM) reach several
+       board.py DIR post FROM --ask|--no-ask [--re=N[,N]] [--handback] [TEXT]  TEXT from stdin when omitted; @all, @group, @verifiers and @dependents (of FROM) reach several. --ask when it asks its recipients something, --no-ask when not (one is required); --re names the posts it answers, and only it settles a question; --handback marks the post as FROM's closing report (a paused member's own, or the hooks' for it; no other action takes it)
        board.py DIR read ME                       print posts ME has not read, mark them read: posts that mention ME, and the current READYs ME works from, in full; others as one line
        board.py DIR read ME --all                 the same, every post in full
        board.py DIR read ME --headers             the same, every post as one line
        board.py DIR read ME --max-bytes=N          page the unread output without consuming the next unread post; a post longer than a page is cut and names the show command that prints it whole
        board.py DIR read coordinator --attention  the same, then what attention prints once nothing unread is left
        board.py DIR show [NAME | --post=N [--json]]  print history, optionally for one member or post; marks nothing
-       board.py DIR verdict NAME                  a verifier's verdict, a JSON object on stdin: {"outcome": "pass"|"fail"|"blocked", "candidate": ID, "rejects": [worker...], "findings": [{"id", "revision", "status": "open"|"resolved", "evidence"}], "rulings": {"F1": "resolved"|"open"}, "note": TEXT}; a finding with no id is new and the board numbers it
-       board.py DIR ready NAME [COMMIT|HEAD] [--answers=JSON] [--declare=KIND:TARGET ...]  record readiness and tell the coordinator, the dependents it lets start, and the verifiers once every worker is ready; HEAD is the checkout's own commit. --answers answers each open finding, {"F1": {"status": "fixed"|"disputed", "evidence": TEXT}}; --declare takes rewrite:<path>, reformat:<path>, newline:<path> or removed:<symbol>, as prepare's --allow
+       board.py DIR verdict NAME [--re=N[,N]]     a verifier's verdict, a JSON object on stdin (--re names the posts it answers; a verdict never asks): {"outcome": "pass"|"fail"|"blocked", "candidate": ID, "rejects": [worker...], "findings": [{"id", "revision", "status": "open"|"resolved", "evidence"}], "rulings": {"F1": "resolved"|"open"}, "note": TEXT}; a finding with no id is new and the board numbers it
+       board.py DIR ready NAME --ask|--no-ask [--re=N[,N]] [COMMIT|HEAD] [--answers=JSON] [--declare=KIND:TARGET ...] [--uncovered=JSON]  record readiness and tell the coordinator, the dependents it lets start, and the verifiers once every worker is ready; HEAD is the checkout's own commit. --answers answers each open finding, {"F1": {"status": "fixed"|"disputed", "evidence": TEXT}}; --declare takes rewrite:<path>, reformat:<path>, newline:<path> or removed:<symbol>, as prepare's --allow; --uncovered lists what the report left out (["x"], or [] for nothing), required of a member stopped at the context ceiling and of its successor; a COMMIT may change only files the member's paths= cover and no other writer claims
        board.py DIR sync NAME [--check-only]      from NAME's checkout, merge the READY commits of its dependencies that HEAD lacks; --check-only lists them
        board.py DIR confirm NAME SEQ              accept an investigator finding and release its dependents
-       board.py DIR revise NAME [REASON]           withdraw readiness before starting a fix
+       board.py DIR revise NAME --ask|--no-ask [--re=N[,N]] [REASON]  withdraw readiness before starting a fix
        board.py DIR wake                          list pending wakes, including the post sequence
        board.py DIR claim NAME ID SEQ             claim delivery through SEQ and print its token
        board.py DIR woke NAME SEQ TOKEN           acknowledge a successful delivery
        board.py DIR unclaim NAME SEQ TOKEN        give back a claim nothing was sent for: it counts as no failed attempt
        board.py DIR rearm TURN_MS ID...           after agent ID's turn of TURN_MS: wake it again for mentions it left unread
        board.py DIR pause [REASON]                 pause automation while awaiting a decision
-       board.py DIR resume [NAME]                  resume automation, or one member its own token budget paused
+       board.py DIR resume [NAME | --budget]       resume automation, or one member its own token budget paused; --budget lifts only a pause the budget set
        board.py DIR bind KEY                       bind this run to a private lookup key
        board.py .swarm restore KEY                 find the run for a private lookup key
        board.py .swarm adopt KEY NAME [HINT]       bind the one open run that has member NAME; exit 3 when ambiguous, 4 when an open run lacks it, 5 when HINT names an ineligible run
@@ -39,12 +39,14 @@ usage: board.py DIR init TITLE                    prints the run folder it creat
        board.py DIR account TURN_HASH ACTOR_KEY TOKENS  record a completed turn once
        board.py DIR status                        members, unread counts, who mentioned whom
        board.py DIR export [--out=PATH]           write a Markdown report of the run (default DIR/summary.md; PATH stays inside the project or run) and print its path
+       board.py .swarm stats [--runs=N] [--json]  one row per run, archived ones too, newest first: tokens by role and by wake, coordinator context at the first dispatch, failed verdicts, ceiling stops, compactions, refusals, elapsed time; reads only, takes no lock, is no board tool
        board.py .swarm prune [--days=N] [--dry-run]  remove integration checkouts no candidate needs, archive closed runs idle for N days (default 14)
        board.py DIR tail [BYTES]                  the newest whole posts of board.jsonl within BYTES (default 3000000), raw
 
 `init` takes <project>/.swarm/<name> and creates <project>/.swarm/<name>-<timestamp>, so every
 run has its own folder. A run folder holds board.jsonl, one {"seq","agent","text","time","to"}
-per line (a coordinator's BRIEF adds "addressed", whom its first line assigned when it was posted), and members.json: {"title","closed","killed","binding","limits","usage","accepted_seq","pending_post","members":{name:{role,group,model,id,
+per line (a coordinator's BRIEF adds "addressed", whom its first line assigned when it was posted; every post of 0.4.12 on
+"ask", and "re" when it answers posts; a member's closing report "handback": true), and members.json: {"title","closed","killed","binding","limits","usage","accepted_seq","pending_post","members":{name:{role,group,model,id,
 last_read_seq,last_nudged_seq,wake_claim,told,killed,replaced_by,retired_at,stood,after,budget,paused,synced_deps,start,tested,
 delivered,clipped}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
@@ -54,10 +56,11 @@ reached CONTEXT_STOP, and "why" says why a member was retired. A run's "killed" 
 "rejects", "raised" [{id,evidence,revision}], "rulings" {id: resolved|open}, "findings" (the ids it gave), and a fail "survived"
 [[id,owner]], the ids its owner answered fixed that it keeps open, and "paused_run" when it paused the run. A READY records
 "answers" {id: {status, evidence}} and "declares" ["KIND: target"]; one with a commit records "revision",
-and "base" and "except" when it can: the reporter's own work is `git log --first-parent --no-merges REVISION --not
-BASE EXCEPT...`.
+and "base" and "except": the files the reporter's own work changes are those `git diff BASE...REVISION` names that
+REVISION also holds otherwise than each of EXCEPT. BASE is never before the run's "start", the project's HEAD at `init`.
 """
 import contextlib
+import datetime
 import hashlib
 import fcntl  # ponytail: POSIX only; swap in msvcrt.locking if Windows support is needed
 import json
@@ -67,13 +70,13 @@ import re
 import shlex
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 from collections import Counter
 
 # The late `import verify` would otherwise write __pycache__ into the plugin folder, which may be read-only.
 sys.dont_write_bytecode = True
+from common import atomic_write, clean_env, git  # noqa: E402
 
 # @name at a word start; an email or a path (a@b.com, pkg/@scope) is not a mention
 MENTION = re.compile(r"(?<![A-Za-z0-9_.@/])@([A-Za-z][A-Za-z0-9_-]*)")
@@ -262,7 +265,7 @@ STOP = re.compile(r"[.:;!](?=[ \t\n])|[?\n]")
 # bare one with a flag (`Run ls -la first`). After a looser verb only a known program in a code span does: "Read
 # `src/a.ts`" and "use `parseDate`" order nothing. Neither does "Do not run `x`".
 SHELL_ORDER = re.compile(
-    r"(?<!\bnot )(?<!\bnever )(?<!n't )\b(?:"
+    r"\b(?:"
     r"(?:run|execute)[ \t]+(?:the[ \t]+)?(?:`([^`\n]+)`|([\w./-]+(?:[ \t]+[\w./-]+){0,2}[ \t]+--?[A-Za-z][\w-]*))"
     r"|(?:read|start with|use|call|check with)[ \t]+(?:the[ \t]+)?"
     r"`((?:git|python3?|bunx?|npm|npx|pnpm|yarn|pytest|make|cargo|go|xcodebuild|swift|sh|bash|zsh|\./)\b[^`\n]*)`)", re.I)
@@ -275,6 +278,33 @@ SHELL_ORDER = re.compile(
 # Each blank run ends where a class that cannot be blank begins, so no long unclosed span is read twice.
 SHELL_WITH = re.compile(r"\b(?:with|via|using)[ \t]+`((?:gh|git)[ \t]+[a-z][\w-]*(?:[ \t]+[^`\s][^`\n]*)?)`", re.I)
 SHELL_SPAN = re.compile(r"(?:\([ \t]*|:[ \t]+)`((?:gh|git)[ \t]+[a-z][\w-]*[ \t]+[^`\s][^`\n]*)`", re.I)
+# A command a prohibition names right before it is no order: "Avoid using `git log`", "Avoid: `git log -p`", "Do not
+# read it with `git log`". The prohibition must end at the match, with only these words between: one anywhere else in
+# the sentence ("If the tests do not pass, run `git diff`") leaves the order standing. Read from a short slice, so a
+# long brief costs nothing more. Before a colon or a bracket only a verb may stand between: "do not read it: `git log
+# -p` lists them" forbids something else and orders the command. A "not" that asks ("Why not run `git diff`?", "How
+# about not reading it with `git log`?") or follows a comma, setting the command against an order before it ("Do it,
+# not with `git log -p`"), forbids nothing.
+# "Not" counts only after an auxiliary ("do not", "can't"), never in "no reason not to run" or "commit without"; "without"
+# clears nothing. This rule reads wording and fails closed: an order read as a prohibition is the cost, so an unclear
+# form stays refused. A negated "avoid" ("do not avoid running it with …") is an order, so it clears nothing.
+NOT = (r"(?:(?<!\bwhy )(?<!\babout )\b(?:(?<![,;] )(?:(?<!\bnot )(?<!n't )(?<!\bnever )avoid(?:ing)?|never|nor)|cannot"
+       r"|(?:do|does|did|must|should|shall|will|would|need|can|could|may|might) not)\b|n't)")
+VERB = r"use|using|run|running|call|calling|execute|executing"
+FORBIDDEN = re.compile(NOT + r"(?:[ \t]+(?:to|ever|%s|read|reading|start|starting|check|checking|it|them|any|the))*[ \t]*\Z" % VERB, re.I)
+FORBIDDEN_ORDER = re.compile(NOT + r"(?:[ \t]+(?:to|ever))*[ \t]*\Z", re.I)
+FORBIDDEN_SPAN = re.compile(NOT + r"(?:[ \t]+(?:%s))?[ \t]*\Z" % VERB, re.I)
+
+
+def shell_order(text):
+    """The first command TEXT orders run, or None. A lint that reads wording, as nothing structured says what a brief
+    asks for. It fails closed: only a prohibition right before a command clears that command."""
+    for pattern, forbids in ((SHELL_ORDER, FORBIDDEN_ORDER), (SHELL_WITH, FORBIDDEN), (SHELL_SPAN, FORBIDDEN_SPAN)):
+        for order in pattern.finditer(text):
+            # Blank runs as one space, so the one-space lookbehinds in NOT read "Why  not" as "Why not".
+            if not forbids.search(re.sub(r"[ \t]+", " ", text[max(0, order.start() - 60):order.start()])):
+                return order
+    return None
 # A question quoted whole on one line is somebody else's, told as part of a report: `the verifier posts "@w does it
 # parse CRLF?"` asks nothing. Seen live: a finding's scenario quoted one, and the coordinator paid a turn to say so.
 SPOKEN = re.compile(r'"[^"\n]*"')
@@ -303,7 +333,7 @@ ARG_COUNTS = {
     "init": (1, None), "restore": (1, 1), "adopt": (2, None), "locate": (2, None),
     "agent-run": (2, 3), "started": (3, 4), "member": (1, None),
     "limit": (0, None), "dispatch": (0, 1), "plan": (0, 0), "attention": (0, 1), "retry": (1, 1),
-    "replace": (2, None), "post": (1, None), "verdict": (1, 1), "ready": (1, None), "revise": (1, None),
+    "replace": (2, None), "post": (1, None), "verdict": (1, None), "ready": (1, None), "revise": (1, None),
     "confirm": (2, 2), "read": (1, 4), "show": (0, 2), "wake": (0, 0),
     "claim": (3, 3), "unclaim": (3, 3), "woke": (3, 3), "rearm": (2, None), "bind": (1, 1),
     "pause": (0, None), "resume": (0, 1), "close": (0, 1), "kill": (0, None), "status": (0, 0), "account": (3, 6), "tail": (0, 1),
@@ -312,19 +342,6 @@ ARG_COUNTS = {
 }
 READ_COMMANDS = {"show", "status", "plan", "attention", "wake", "export"}
 USAGE = __doc__.split("\n\n")[1]
-
-
-def atomic_write(path, value):
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(value)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
 
 
 EVENTS_FILE = "events.jsonl"
@@ -493,6 +510,10 @@ def load(d, *, repair=True):
             posts.append(post)
             if not line.endswith(b"\n") and writable:
                 f.write(b"\n")
+    for member in state["members"].values():
+        # A roster from before the `ceiling` flag (0.4.8) kept only the context the member held: read from that.
+        if not member.get("ceiling") and kind_of(member) in READ_ONLY and type(member.get("held")) is int and member["held"] >= CONTEXT_STOP:
+            member["ceiling"] = "1"
     pending = state.pop("pending_post", None)
     pending_void = state.pop("pending_void", None)
     pending_from = state.pop("pending_from", None)
@@ -568,10 +589,9 @@ def withdrawn_commits(name, members, posts):
 def is_ancestor(repo, older, newer, strict=False):
     """Whether commit OLDER is NEWER or in its history. With STRICT, Git failing to say is an error, not a no; a
     commit this repository no longer holds is in no history here."""
-    import verify  # late: verify.py imports this module
     if not strict:
-        return verify.git(repo, "merge-base", "--is-ancestor", older, newer, optional=True) is not None
-    env = verify.clean_env()
+        return git(repo, "merge-base", "--is-ancestor", older, newer, optional=True) is not None
+    env = clean_env()
     env["LC_ALL"] = "C"
     asked = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", older, newer], capture_output=True, env=env)
     if asked.returncode in (0, 1):
@@ -579,7 +599,7 @@ def is_ancestor(repo, older, newer, strict=False):
     # Exit 1 with nothing said is Git's "no such object"; anything else is Git failing to read, which is no answer.
     there = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", older], capture_output=True, env=env)
     if there.returncode == 1 and not there.stderr.strip() \
-            and verify.git(repo, "rev-parse", "-q", "--verify", newer + "^{commit}", optional=True) is not None:
+            and git(repo, "rev-parse", "-q", "--verify", newer + "^{commit}", optional=True) is not None:
         return False
     sys.exit("cannot tell whether %s holds the commit %s: %s" % (
         newer[:12], older[:12], asked.stderr.decode(errors="replace").strip() or "git failed"))
@@ -622,13 +642,12 @@ def withdrawn_in(repo, names, members, posts, revision, base=None):
 
 def project_base(d, repo):
     """The project repository's HEAD commit ID when valid and present in REPO, else None."""
-    import verify  # late: verify.py imports this module
     project = os.path.dirname(os.path.dirname(os.path.abspath(d)))
-    head = verify.git(project, "rev-parse", "--verify", "HEAD^{commit}", optional=True)
+    head = git(project, "rev-parse", "--verify", "HEAD^{commit}", optional=True)
     if not head:
         return None
     commit = head.decode().strip()
-    return commit if verify.git(repo, "cat-file", "-e", commit + "^{commit}", optional=True) is not None else None
+    return commit if git(repo, "cat-file", "-e", commit + "^{commit}", optional=True) is not None else None
 
 
 def carried(repo, member, members, posts, revision, base=None):
@@ -681,7 +700,7 @@ def rejected(post, members):
     recorded = post.get("rejects")
     if isinstance(recorded, list) and all(isinstance(name, str) for name in recorded):
         return recorded
-    if "outcome" in post:  # a verdict action's post records whom it rejects, or rejects nobody
+    if "outcome" in post or "ask" in post:  # a verdict action's post records whom it rejects; a newer post is no verdict
         return []
     word = REPORT_WORD.match(post["text"])
     if not word or word[1] != "NOT PASSED" or members.get(post["agent"], {}).get("role") != "verifier":
@@ -725,6 +744,8 @@ def readiness(members, posts):
 # The model and effort each agent type runs at unless the roster says otherwise.
 DEFAULTS = {"worker": ("sonnet", "medium"), "verifier": ("sonnet", "medium"), "explorer": ("haiku", "medium"),
             "investigator": ("opus", "medium"), "architect": ("opus", "high"), "designer": ("opus", "high")}
+# The newest model of each family, as hooks/models.ts (LATEST) holds it; tests/parity.json carries the one table both read.
+LATEST = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5", "fable": "claude-fable-5-2"}
 # Specialists read and report through the board tool. A designer is a profile that writes files, like a worker.
 READ_ONLY = {"explorer", "investigator", "architect"}
 PROFILES = {*READ_ONLY, "designer"}
@@ -774,11 +795,83 @@ def assignment_scope(member):
             member.get("owns", ""), set(claims(member)), set(dependencies(member)))
 
 
+def writes(entry):
+    """Whether ENTRY is an active writer, whose paths= keep every other member out: the members the hooks' Edit guard
+    holds a claim against."""
+    return (entry.get("role") == "worker" and not entry.get("killed") and entry.get("writes") != "0"
+            and entry.get("consult") != "1" and kind_of(entry) not in READ_ONLY)
+
+
+def path_covers(claim, path):
+    """Whether CLAIM, a paths= entry, covers PATH: the twin of the hooks' `pathCovers` (roster.ts), so both judge
+    alike (tests/parity.json `covers`). A folder covers everything under it; case is ignored."""
+    if claim == ".":
+        return True
+    owner, target = claim.lower(), path.lower()
+    return target == owner or target.startswith(owner + "/")
+
+
+def changed_files(home, revision, base, exclude):
+    """[(name, path)] for each file REVISION changes from BASE, its work's start, and still holds otherwise than each
+    of EXCLUDE (`own_range`'s), so a file a dependency's merged commit brought in unchanged is not the member's. The net
+    diff, merges included: an edit made inside a merge commit is the member's, a file committed and removed again is
+    not. NAME as Git names it from the repository's root, PATH from the project folder, or None for a file outside it.
+    None when Git could not list them."""
+    import verify  # late: verify.py imports this module
+    names = None
+    for point in (base, *exclude):
+        listed = verify.git(home, "diff", "--no-renames", "--name-only", "-z", "%s...%s" % (point, revision), optional=True)
+        if listed is None:
+            return None
+        found = {os.fsdecode(name) for name in listed.split(b"\0") if name}
+        names = found if names is None else names & found
+    prefix = verify.git(home, "rev-parse", "--show-prefix", optional=True)
+    if prefix is None:
+        return None
+    prefix = os.fsdecode(prefix.rstrip(b"\n"))
+    return [(name, name[len(prefix):] if name.startswith(prefix) else None) for name in sorted(names)]
+
+
+def run_start(d, repo, start):
+    """The commit the run's work starts after in REPO, or None: START, the project's HEAD when `init` ran (a run from
+    before 0.4.12 recorded none, and goes by the commit its quick checks started on), or, once a candidate landed, the
+    commit it landed as. What came before it is nobody's work in this run."""
+    import verify  # late: verify.py imports this module
+
+    def read(name):
+        try:
+            with open(os.path.join(d, name), encoding="utf-8") as f:
+                found = json.load(f)
+            return found if isinstance(found, dict) else {}
+        except (OSError, ValueError):
+            return {}
+    start = start or read(verify.START_FILE).get("head")
+    landed = read("verification.json")
+    landed = landed.get("accepted") and (landed.get("landed") or landed.get("commit"))
+    found = [commit for commit in (start, landed) if isinstance(commit, str) and COMMIT.fullmatch(commit)
+             and verify.git(repo, "cat-file", "-e", commit + "^{commit}", optional=True) is not None]
+    if len(found) == 2 and is_ancestor(repo, found[0], found[1]):
+        return found[1]
+    return found[0] if found else None
+
+
+def off_claims(name, member, members, files):
+    """[(name, why)] for each of FILES (from `changed_files`) that NAME may not change, judged as the hooks' Edit guard
+    judges an edit: another active writer's claim keeps it out, and with paths= of its own only what they cover is its."""
+    own, refused = claims(member), []
+    for shown, path in files:
+        other = None if path is None else next(((n, c) for n, e in members.items()
+                                                 if n not in (name, COORDINATOR) and writes(e)
+                                                 for c in claims(e) if path_covers(c, path)), None)
+        if other:
+            refused.append((shown, "claimed by @%s, paths=%s" % other))
+        elif own and (path is None or not any(path_covers(c, path) for c in own)):
+            refused.append((shown, "outside its paths=%s" % ",".join(own)))
+    return refused
+
+
 def claimed_twice(name, member, members):
     """The first path two active writers both claim, with the other member's name, or None."""
-    def writes(entry):
-        return (entry.get("role") == "worker" and not entry.get("killed") and entry.get("writes") != "0"
-                and entry.get("consult") != "1" and kind_of(entry) not in READ_ONLY)
     if not writes(member):
         return None
     for other, entry in members.items():
@@ -1015,10 +1108,22 @@ def stale_pass(d, candidate, closed=False):
     if closed:
         return candidate.get("stale")
     import verify  # late: verify.py imports this module
+    if (retired := verifier_gone(d, candidate)):
+        return retired
     try:
         verify.check_current(verify.Path(d), candidate)
     except (ValueError, OSError, KeyError, TypeError) as error:
         return str(error) or type(error).__name__
+    return None
+
+
+def verifier_gone(d, candidate):
+    """Why CANDIDATE's pass no longer holds when the verifier that gave it has left, or None: `accept` takes a pass
+    only from an active verifier (verify.is_active_verifier), so neither does anything that judges one here."""
+    import verify  # late: verify.py imports this module
+    by = candidate.get("verified_by")
+    if by and not verify.is_active_verifier(d, by):
+        return "@%s, who passed it, is no longer an active verifier, so `accept` takes no pass of its" % by.lstrip("@")
     return None
 
 
@@ -1030,6 +1135,8 @@ def recent_stale_pass(d, candidate, count):
     while the candidate, its attempt and the number of posts are the same, since it reads every source file.
     shortcut: an edit no post reports shows up to STALE_CHECK_S late here; `accept` and a VERIFIED post always check
     anew. Upgrade to a stat-based fingerprint if that delay is ever felt."""
+    if (retired := verifier_gone(d, candidate)):  # a retirement adds no post, so the kept answer would not see it
+        return retired
     key, path = [candidate.get("candidate"), candidate.get("attempt"), count], os.path.join(d, ".stale-pass.json")
     try:
         with open(path, encoding="utf-8") as f:
@@ -1157,8 +1264,7 @@ def in_play(d, name, members, posts=()):
 
 def fork_point(repo, ref):
     """The commit branch REF started from, as the "branch: Created from" entry of its reflog records it, or None."""
-    import verify  # late: verify.py imports this module
-    log = verify.git(repo, "reflog", "show", "--format=%H %gs", ref, "--", optional=True) or b""
+    log = git(repo, "reflog", "show", "--format=%H %gs", ref, "--", optional=True) or b""
     created = [commit.decode() for commit, _, subject in (line.partition(b" ") for line in log.splitlines())
                if subject.startswith(b"branch: Created from")]
     return created[-1] if created and COMMIT.fullmatch(created[-1]) else None
@@ -1167,21 +1273,19 @@ def fork_point(repo, ref):
 def checkout_start(here):
     """Where the checkout at HERE began: where its branch started, or, detached in a linked worktree, the commit the
     worktree was made at, the oldest entry of its own HEAD reflog. None when neither is known."""
-    import verify  # late: verify.py imports this module
-    branch = verify.git(here, "symbolic-ref", "-q", "HEAD", optional=True)
+    branch = git(here, "symbolic-ref", "-q", "HEAD", optional=True)
     if branch:
         return fork_point(here, branch.decode().strip())
-    dirs = verify.git(here, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", optional=True)
+    dirs = git(here, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", optional=True)
     if not dirs or len(set(dirs.splitlines())) < 2:  # the main checkout's HEAD reflog goes back to the first commit
         return None
-    log = (verify.git(here, "reflog", "show", "--format=%H", "HEAD", "--", optional=True) or b"").split()
+    log = (git(here, "reflog", "show", "--format=%H", "HEAD", "--", optional=True) or b"").split()
     return log[-1].decode() if log and COMMIT.fullmatch(log[-1].decode()) else None
 
 
 def branch_starts(repo, revision):
     """Where each branch whose tip is REVISION started."""
-    import verify  # late: verify.py imports this module
-    refs = verify.git(repo, "for-each-ref", "--format=%(refname)", "--points-at", revision, "refs/heads/", optional=True) or b""
+    refs = git(repo, "for-each-ref", "--format=%(refname)", "--points-at", revision, "refs/heads/", optional=True) or b""
     return [start for ref in refs.decode(errors="replace").splitlines() if (start := fork_point(repo, ref))]
 
 
@@ -1199,22 +1303,21 @@ def earlier_commits(name, posts):
             and post.get("subject", post["agent"]) == name]
 
 
-def own_range(repo, revision, starts, merged, earlier=()):
-    """BASE and EXCEPT of a READY for REVISION: the member's own work is `git log --first-parent --no-merges REVISION
-    --not BASE EXCEPT...`. BASE is whichever of the project's HEAD and the commits the member's branch started from
-    (STARTS, less any that holds one of EARLIER, its own reported commits) meets REVISION highest; EXCEPT is each other one that still hides something, and each of MERGED (its
-    dependencies' commits) REVISION holds and BASE does not: one brought in by a fast-forward or by hand sits on the
-    first-parent line. (None, []) when HEAD already holds REVISION and no start is known, which leaves nothing to show."""
-    import verify  # late: verify.py imports this module
+def own_range(repo, revision, starts, merged, earlier=(), floor=None):
+    """BASE and EXCEPT of a READY for REVISION, which `changed_files` reads. BASE is whichever of the project's HEAD and
+    the commits the member's branch started from (STARTS, less any that holds one of EARLIER, its own reported commits)
+    meets REVISION highest, or FLOOR, the run's start, when none meets it at or after FLOOR: nothing before the run is
+    the member's. EXCEPT is each other start that still hides something, and each of MERGED (other members' reported
+    commits) REVISION holds and BASE does not. (None, []) when no base is known at all."""
 
     def ancestor(older, newer):
         return is_ancestor(repo, older, newer)
 
     cuts = {}  # each candidate base, with the commit it meets REVISION at
-    head = verify.git(repo, "rev-parse", "--verify", "HEAD^{commit}", optional=True)
+    head = git(repo, "rev-parse", "--verify", "HEAD^{commit}", optional=True)
     head = head.decode().strip() if head else None
     if head and not ancestor(revision, head):  # a HEAD that holds the commit hides all of it
-        met = verify.git(repo, "merge-base", head, revision, optional=True)
+        met = git(repo, "merge-base", head, revision, optional=True)
         if met:
             cuts[head] = met.decode().split()[0]
     for start in dict.fromkeys(starts):  # a start equal to REVISION would hide the whole report: it is no start of this work
@@ -1224,6 +1327,8 @@ def own_range(repo, revision, starts, merged, earlier=()):
     for commit, cut in cuts.items():  # HEAD first: it stays the base unless a start meets the commit above it
         if base is None or (cut != cuts[base] and ancestor(cuts[base], cut)):
             base = commit
+    if floor and (base is None or not ancestor(floor, cuts[base])):
+        base = floor
     if base is None:
         return None, []
     rest = [commit for commit, cut in cuts.items() if commit != base and not ancestor(cut, base)]
@@ -1242,21 +1347,54 @@ def successor(name, members):
     return name
 
 
+def question_flags(cmd, args, posts):
+    """(ask, re, ARGS without them): the --ask or --no-ask a post, ready or revise must carry exactly one of, and the
+    posts its --re=N[,N] answers. The board reads these fields, never the wording, to know what is asked and answered."""
+    said = {arg for arg in args if arg in ("--ask", "--no-ask")}
+    if len(said) != 1:
+        # One line with the form to type: a run begun before 0.4.12 meets this on its first post and loses one turn.
+        name = next((arg for arg in args if not arg.startswith("--")), "NAME")
+        sys.exit("%s takes --ask when it asks its recipients something, or --no-ask when it does not: exactly one of the "
+                 "two, as in %s %s --no-ask %s. Nothing was posted"
+                 % (cmd, cmd, name, {"post": "<text>", "ready": "[COMMIT|HEAD]", "revise": "<reason>"}[cmd]))
+    replies, rest = replies_in(args, posts)
+    return "--ask" in said, replies, [arg for arg in rest if arg not in ("--ask", "--no-ask")]
+
+
+def replies_in(args, posts):
+    """(the posts --re=N[,N] among ARGS answers, ARGS without it)."""
+    replies = []
+    for arg in args:
+        if arg.startswith("--re="):
+            for part in arg[len("--re="):].split(","):
+                if not re.fullmatch(r"[0-9]{1,9}", part.strip()) or not 1 <= int(part) <= len(posts):
+                    sys.exit("--re takes the numbers of posts on this board that this one answers, such as --re=4,7; %r is "
+                             "none. Nothing was posted" % part)
+                replies.append(int(part))
+    return list(dict.fromkeys(replies)), [arg for arg in args if not arg.startswith("--re=")]
+
+
 def unanswered(members, posts):
     """Track pending questions per asker and recipient in board order."""
     pending = {}
     for post in posts:
         text = post["text"]
-        report = post.get("kind") or "outcome" in post or REPORT_WORD.match(text)
-        asking = not report and asks(text)
-        text = unquoted(text)  # `re #99` in a code span cites nothing
         sender = post["agent"]
         responder = successor(sender, members)
-        # "re #4" or "re: #4", and every number of "re #4, #7 and #9" or "re #4 #7 #9"
-        cited = [seq for run in re.findall(r"\bre(?:\s+|\s*:\s*)((?:#[0-9]+(?:\s*(?:,|and|&)?\s*))+)", text, re.IGNORECASE)
-                 for seq in re.findall(r"#([0-9]+)", run)]
-        # A bare "#7" cites too, but only a question put to the poster: "@regions Thanks #7" answers it.
-        named = [] if report or cited else re.findall(r"(?<![A-Za-z0-9_&])#([0-9]+)", text)
+        if "ask" in post:  # its fields say what it asks and answers, and whether it is a report: never its first word
+            # A report's question is read whole by `read`, not tracked here; a `revise` is the one kind that is tracked.
+            asking = bool(post["ask"]) and not ((post.get("kind") not in (None, "revise")) or "outcome" in post)
+            cited, named = [str(seq) for seq in post.get("re", [])], []
+        else:
+            # Legacy: a post written before 0.4.12 carries no `ask` field, so its wording is all there is to read.
+            report = post.get("kind") or "outcome" in post or REPORT_WORD.match(text)
+            asking = not report and asks(text)
+            text = unquoted(text)  # `re #99` in a code span cites nothing
+            # "re #4" or "re: #4", and every number of "re #4, #7 and #9" or "re #4 #7 #9"
+            cited = [seq for run in re.findall(r"\bre(?:\s+|\s*:\s*)((?:#[0-9]+(?:\s*(?:,|and|&)?\s*))+)", text, re.IGNORECASE)
+                     for seq in re.findall(r"#([0-9]+)", run)]
+            # A bare "#7" cites too, but only a question put to the poster: "@regions Thanks #7" answers it.
+            named = [] if report or cited else re.findall(r"(?<![A-Za-z0-9_&])#([0-9]+)", text)
         # Only a citation settles: a post that cites nothing may be about anything, and the asker still waits. It
         # settles by the question's number, whoever the post reaches, so a bare `re #7` closes it and wakes nobody.
         # The asker withdraws its own question the same way, and the coordinator's ruling settles it for everyone it
@@ -1394,6 +1532,7 @@ DISPUTE_PAUSE = 1  # reviews in a row that keep open what the worker disputed, b
 # A verifier's verdict is the `verdict` action's fields; the first word of its text is written from them. An older post
 # carries no `outcome` and is read by that word, as it was written.
 OUTCOMES = {"pass": "VERIFIED", "fail": "NOT PASSED", "blocked": "NOT VERIFIED"}
+KIND_WORDS = {"ready": "READY", "revise": "REVISE", "finding": "FINDING"}  # mirrors KIND_WORDS in hooks/text.ts
 RULINGS, ANSWERS = ("resolved", "open"), ("fixed", "disputed")
 ID = re.compile(r"F[1-9]\d*")
 
@@ -1401,8 +1540,8 @@ ID = re.compile(r"F[1-9]\d*")
 def verdict_word(post, members):
     """VERIFIED, NOT PASSED or NOT VERIFIED when POST is a verifier's verdict, else None: the `outcome` the verdict
     action records. An older post goes by its first word, when it records a verifier's verdict or its author is one."""
-    if "outcome" in post:
-        return OUTCOMES.get(post["outcome"])
+    if "outcome" in post or "ask" in post:  # a post this version wrote is a verdict by its field alone
+        return OUTCOMES.get(post.get("outcome"))
     word = REPORT_WORD.match(post["text"])
     if word and word[1] in OUTCOMES.values() and (
             "rejects" in post or post.get("rules") or members.get(post["agent"], {}).get("role") == "verifier"):
@@ -1658,7 +1797,8 @@ def ledger(state, posts):
         # since, and a later change neither erases a defect nor turns a worker's word into a ruling. A verdict action's
         # post is read by its fields alone; an older one by its text.
         fields = "outcome" in post
-        if not fields and "rejects" not in post and not post.get("rules"):
+        # Legacy only: a post with `ask` and no `outcome` is no verdict, whatever else it holds or says.
+        if not fields and ("ask" in post or ("rejects" not in post and not post.get("rules"))):
             continue
         word = OUTCOMES.get(post["outcome"]) if fields else (w := REPORT_WORD.match(post["text"])) and w[1]
         if word == "VERIFIED":  # a pass closes what it covers: the verifier saw every open id and passed
@@ -1685,6 +1825,7 @@ def ledger(state, posts):
                   else dict(tagged(post["text"])))
         # A second verdict on one candidate, such as test results added to a source review, is the same review.
         again = post.get("candidate") is not None and all(latest.get(name) == post["candidate"] for name in names)
+        commits = {entry["id"]: entry["revision"] for entry in post.get("raised", []) if entry.get("revision")}
         for name, finding in found.items():
             if not set(finding["owners"]) & set(names):
                 # A verdict action's post closes an id it resolves, whoever owns it, as a verifier's other posts do.
@@ -1694,8 +1835,11 @@ def ledger(state, posts):
             if not finding["open"] and name not in raised:  # raising a closed id again reopens it; a bare ruling does not
                 continue
             finding["open"] = name in raised or rulings.get(name) != "resolved"
-            if raised.get(name):  # the verifier's latest wording is what the worker answers
+            if raised.get(name):  # the verifier's latest wording is what the worker answers, at the commit it names
                 finding["text"] = raised[name]
+                finding.pop("revision", None)
+                if name in commits:
+                    finding["revision"] = commits[name]
             if not finding["open"]:
                 finding["streak"] = 0
                 finding["answers"] = {}
@@ -1712,7 +1856,6 @@ def ledger(state, posts):
                 for owner in names:  # a verdict about one owner leaves another's answer still to be judged
                     if owner in finding["owners"]:
                         finding["judged"][owner] = post["seq"]
-        commits = {entry["id"]: entry["revision"] for entry in post.get("raised", []) if entry.get("revision")}
         for name in post.get("findings", []):
             found[name] = {"id": name, "owners": names, "text": raised.get(name, ""), "seq": post["seq"], "open": True,
                            "streak": 0, "judged": dict.fromkeys(names, post["seq"]), "answers": {},
@@ -1781,13 +1924,17 @@ def attention(state, posts, d=None):
                                      verifier_name, finding["id"], owners[0])})
     usage = state.get("usage", {})
     tokens = usage.get("tokens", {})
-    actors = tokens.keys() - {COORDINATOR}
+    # A member that restarted spent under several keys: they are one actor.
+    owner = {key: name for name, member in members.items() if name != COORDINATOR for key in usage_keys(member)}
+    actors = {}
+    for key in tokens.keys() - {COORDINATOR}:
+        actors[owner.get(key, key)] = actors.get(owner.get(key, key), 0) + tokens[key]
     # Two members are compared with each other: one doing most of a pair's work is common, nearly all of it is not.
-    pair = sum(tokens[key] for key in actors) if len(actors) == 2 else 0
+    pair = sum(actors.values()) if len(actors) == 2 else 0
     if (total >= SPEND_FLOOR and len(actors) >= 3) or pair >= SPEND_FLOOR:
         whole, share, of = (pair, PAIR_SHARE, "the %s tokens the run's two members used") if pair else (total, SPEND_SHARE, "the run's %s tokens")
         for name, member in team.items():
-            used = tokens.get(usage_key(member), 0)
+            used = used_by(state, member)
             if used > whole * share:
                 items.append({"kind": "spend", "member": name, "seq": 0,
                               "text": "@%s has used %s of %s (%d%%)" % (name, f"{used:,}", of % f"{whole:,}", used * 100 // whole)})
@@ -1912,8 +2059,13 @@ def journal_view(posts):
     whole journal, and the post they are counted through, so the pane joins them only to the tail that ends there."""
     reported = {}
     for post in posts:
-        # a verdict action's post by its recorded outcome, an older one by its first word
-        word = OUTCOMES.get(post.get("outcome")) or (w := REPORT_WORD.match(post["text"])) and w[1]
+        if post.get("subject", post["agent"]) != post["agent"]:  # a post about another member is no report of its writer's
+            continue
+        # fields first (outcome, then kind), as noteReport in hooks/roster.ts; a plain post with `ask` is no report.
+        # Legacy: a post written before 0.4.12 has no `ask` field, so its first word is all there is to read.
+        word = OUTCOMES.get(post.get("outcome")) or KIND_WORDS.get(post.get("kind"))
+        if not word and "ask" not in post and "outcome" not in post and "kind" not in post:
+            word = (w := REPORT_WORD.match(post["text"])) and w[1]
         if word and word != "BRIEF":  # each member's last report, for a closed run's roster
             reported[post["agent"]] = {"seq": post["seq"], "word": word, "partial": bool(post.get("partial")),
                                        "members": post.get("members", [])}
@@ -1955,6 +2107,14 @@ def budget_usage(state):
     return budget, total
 
 
+def budget_pause(state):
+    """Whether the run's pause is its budget's, by the field that says why it paused."""
+    if "paused_by" in state:
+        return state["paused_by"] == "budget"
+    # Legacy: a pause set before 0.4.12 has no `paused_by`; its reason is the board's own `spent` text.
+    return str(state.get("paused", "")).startswith("token budget of ")
+
+
 def spent(budget):
     return f"token budget of {budget} spent"
 
@@ -1962,6 +2122,31 @@ def spent(budget):
 def usage_key(member):
     """The key a member's usage is kept under: a hash of its agent address, which the hooks report turns by."""
     return hashlib.sha256(("swarm-agent:" + member.get("id", "")).encode()).hexdigest()
+
+
+def usage_keys(member):
+    """Every key MEMBER's usage is kept under: its address now and each it restarted from (`spent_as`). Seen in an
+    audit: a member restarted on a new address showed no tokens, and its cap counted from zero again."""
+    earlier = member.get("spent_as")
+    return {usage_key(member), *(earlier if isinstance(earlier, list) else ())}
+
+
+def readdressed(state, member):
+    """Keeps what MEMBER spent at its address now, as it moves to another. An address that spent nothing, such as one
+    recorded by mistake, is not kept: another member may own it, and its spend would count twice."""
+    key = usage_key(member)
+    if member.get("id") and key in state.get("usage", {}).get("tokens", {}) and key not in member.setdefault("spent_as", []):
+        member["spent_as"].append(key)
+
+
+def used_by(state, member):
+    tokens = state.get("usage", {}).get("tokens", {})
+    return sum(tokens[key] for key in usage_keys(member) if type(tokens.get(key)) is int)
+
+
+def keys_by_name(members):
+    """{name: the keys its usage is kept under}, the coordinator's included."""
+    return {name: {COORDINATOR} if name == COORDINATOR else usage_keys(member) for name, member in members.items()}
 
 
 def member_budget(state, member):
@@ -2014,12 +2199,11 @@ def allocate(state):
 def pause_over_budget(state, names):
     """Pauses each of NAMES already at its own budget, as `account` does when a turn crosses it: a budget lowered
     under what a member has spent stops it now, not a turn later."""
-    tokens = state.get("usage", {}).get("tokens", {})
     for name in names:
         member = state["members"][name]
         own = member_budget(state, member)
         if (name != COORDINATOR and not member.get("killed") and member.get("id") and own
-                and tokens.get(usage_key(member), 0) >= own):
+                and used_by(state, member) >= own):
             # Already paused, it keeps its pause, under the budget now in force, as the run's own pause does.
             was, member["paused"] = member.get("paused"), spent(own)
             if not was:
@@ -2047,15 +2231,24 @@ CONTEXT_STOP = 200_000
 HANDBACK = "HAND-BACK"
 
 
+def is_handback(post):
+    """Whether POST is a member's closing report, its own or the hooks' for it: its `handback` field (post
+    --handback). Legacy: a post written before 0.4.12 has no `ask` field and no `handback`, so its heading is read."""
+    return post.get("handback") is True if "ask" in post else HANDBACK in post["text"][:80]
+
+
 def heavy(name, member, posts):
     """Whether waking NAME would only pay for its context again: a read-only member past the ceiling whose report is
     on the board. With no report it is woken once more, to write one: its tools are stopped, its work is not lost."""
     return (kind_of(member) in READ_ONLY and not member.get("killed") and int(member.get("held", 0)) >= CONTEXT_STOP
-            and (name in latest_reports(posts) or any(p["agent"] == name and HANDBACK in p["text"][:80] for p in posts)))
+            and own_report(name, assigned(member, posts)) is not None)
 
 
-# A report's line on what it left out, as the hooks ask a member stopped at the ceiling to end with it: "NOT covered: x".
-NOT_COVERED = re.compile(r"^[ \t]*not covered[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE)
+def assigned(member, posts):
+    """The POSTS since MEMBER's assignment last changed: a report made for the one before covers none of the new one.
+    Seen in an audit: an old report kept a member with a new scope from being woken, and let the run close."""
+    start = member.get("assigned_at", 0)
+    return [post for post in posts if post["seq"] > start] if type(start) is int and start else posts
 
 
 def own_report(name, posts):
@@ -2063,31 +2256,48 @@ def own_report(name, posts):
     coordinator's confirmation is filed under the member too, but holds none of what the member covered."""
     mine = [post for post in posts if post["agent"] == name]
     return (next((post for post in reversed(mine) if post.get("kind") in {"finding", "ready", "revise"}), None)
-            or next((post for post in reversed(mine) if HANDBACK in post["text"][:80]), None))
+            or next((post for post in reversed(mine) if is_handback(post)), None))
 
 
 def open_gaps(members, posts):
-    """[(name, its report's number or None)] for each member stopped at the context ceiling, live or retired, whose
-    scope nobody finished: its report lists something not covered and no successor has reported since."""
-    latest = latest_reports(posts)
+    """[(name, its newest statement's number or None)] for each member stopped at the context ceiling, live or retired,
+    whose scope nobody finished: neither it nor a successor down its `replaced_by` chain has, as its newest statement
+    on its current assignment, a report whose `uncovered` field is []. A REVISE, a report with outstanding items or
+    with no `uncovered` field, and a hand-back (work ran after the report, and it carries no `uncovered`) leave it open."""
+    mine = {}
+    for post in posts:  # indexed once: a long chain of replacements reads each member's posts once
+        mine.setdefault(post["agent"], []).append(post)
+    newest = {}
+    for name, member in members.items():
+        own = assigned(member, mine.get(name, []))
+        newest[name] = next((post for post in reversed(own) if post.get("kind") in {"finding", "ready", "revise"}
+                             or is_handback(post)), None)
 
-    def finished(name):
-        report = own_report(name, posts)
-        said = [line.strip().rstrip(".").lower() for line in NOT_COVERED.findall(report["text"])] if report else []
-        return bool(said) and all(line == "none" for line in said)
+    def covered(name):
+        seen = set()
+        while name in members and name not in seen:
+            seen.add(name)
+            if (newest[name] or {}).get("uncovered") == []:
+                return True
+            name = members[name].get("replaced_by")
+        return False
+    return [(name, (newest[name] or {}).get("seq")) for name, member in members.items()
+            if member.get("ceiling") and not covered(name)]
 
-    def is_gap(name, seen):
-        if not members.get(name, {}).get("ceiling") or finished(name):
-            return False
-        later = members[name].get("replaced_by")
+
+def owes_uncovered(name, members):
+    """Why NAME's READY must carry `uncovered`, or None: it stopped at the context ceiling, or it took over the scope of
+    one that did, and its newest report is what says whether that scope is finished, now and after any later report."""
+    if members[name].get("ceiling"):
+        return "stopped at the context ceiling"
+    for gap, member in members.items():
+        later, seen = member.get("replaced_by") if member.get("ceiling") else None, {gap}
         while later and later not in seen:
-            seen = seen | {later}
-            # A successor's REVISE leaves the scope open: only its FINDING or READY covers it.
-            if latest.get(later, {}).get("kind") in {"finding", "ready"} and not is_gap(later, seen):
-                return False
+            if later == name:
+                return "took over @%s's scope, left at the context ceiling" % gap
+            seen.add(later)
             later = members.get(later, {}).get("replaced_by")
-        return True
-    return [(name, (own_report(name, posts) or {}).get("seq")) for name in members if is_gap(name, {name})]
+    return None
 
 
 def closeout(state, posts):
@@ -2115,22 +2325,58 @@ def closeout(state, posts):
     elif unstarted:
         lines.append("- Retired before starting: %s." % ", ".join("@" + name for name in unstarted))
     tokens = state.get("usage", {}).get("tokens", {})
-    names = {COORDINATOR if name == COORDINATOR else usage_key(member): name for name, member in members.items()
-             if name == COORDINATOR or member.get("id")}
-    by_name = {names[key]: count for key, count in tokens.items() if key in names and type(count) is int}
+    keys = {name: ks for name, ks in keys_by_name(members).items() if name == COORDINATOR or members[name].get("id")}
+    by_name = {name: sum(tokens[key] for key in held) for name, ks in keys.items()
+               if (held := [key for key in ks if type(tokens.get(key)) is int])}
     total = sum(count for count in tokens.values() if type(count) is int)
     if by_name and total:
         top = max(by_name, key=by_name.get)
         line = "- Where the budget went: @%s, %s of %s tokens (%d%%)" % (
             top, f"{by_name[top]:,}", f"{total:,}", round(100 * by_name[top] / total))
-        wakes = state["usage"].get("charged", {}).get(COORDINATOR if top == COORDINATOR else usage_key(members[top]), {})
+        charged = state["usage"].get("charged", {})
+        parts = [charged[key] for key in keys[top] if key in charged]
+        wakes = {}
+        for part in parts if all(isinstance(part, dict) for part in parts) else ():
+            for wake, n in part.items():
+                wakes[wake] = wakes.get(wake, 0) + n if type(n) is int and type(wakes.get(wake, 0)) is int else None
         # Only a member counted this way from its first report: a partial record would name the wrong share.
-        if (isinstance(wakes, dict) and wakes and all(type(n) is int for n in wakes.values())
+        if (parts and wakes and all(type(n) is int for n in wakes.values())
                 and sum(wakes.values()) == by_name[top]):
             wake = max(wakes, key=wakes.get)
             line += ", most of it on `%s` wakes (%s)" % (wake, f"{wakes[wake]:,}")
         lines.append(line + ".")
     return ["## Run closeout", "", *lines, ""] if lines else []
+def compaction_lines(log, cell):
+    """The summary's `Compaction` section off the debug log: the coordinator's peak context, each decision, and whether
+    the conversation was ever compacted. Nothing when the log holds no compaction line."""
+    marks = [entry for entry in log if entry["kind"] == "compaction"]
+    if not marks:
+        return []
+    held = [entry["held"] for entry in log if type(entry.get("held")) is int
+            and (entry["kind"] == "compaction" or (entry["kind"] == "step" and entry.get("actor") == COORDINATOR))]
+    done, failed = (sum(1 for entry in marks if entry.get("stage") == stage) for stage in ("done", "failed"))
+    lines = ["## Compaction", ""]
+    if held:
+        lines += ["Peak coordinator context: %s tokens." % f"{max(held):,}", ""]
+    for entry in marks:
+        lines.append("- %s %s%s%s" % (entry["time"][11:19], cell(entry.get("stage") or "?"),
+                                      ": " + cell(entry["why"]) if entry.get("why") else "",
+                                      " (route: %s)" % cell(entry["route"]) if entry.get("route") else ""))
+    return lines + ["", ("The conversation was compacted (%d done)" % done if done else "The conversation was never compacted")
+                    + "; %d attempt(s) failed." % failed, ""]
+
+
+def refusal_lines(log, cell):
+    """The summary's `Refusals` section: what the guards turned away, by member, tool and the first line of why."""
+    counts = Counter((str(entry.get("member", "")), str(entry.get("tool", "")), str(entry.get("why", entry.get("reason", ""))))
+                     for entry in log if entry["kind"] == "refused")
+    if not counts:
+        return []
+    return ["## Refusals", "", "| Member | Tool | Count | Reason |", "| --- | --- | --- | --- |", *(
+        "| %s |" % " | ".join(cell(v) for v in ("@" + member if member else "", tool, count, why))
+        for (member, tool, why), count in counts.most_common()), ""]
+
+
 DETAIL_COLUMNS = ("Steps", "Fresh input", "Cache writes", "Cache reads", "Output")
 
 
@@ -2196,7 +2442,7 @@ def account(d, args):
     budget, total = budget_usage(state)
     paused = bool(budget and total >= budget and not state.get("paused"))
     if paused:
-        state["paused"] = spent(budget)
+        state["paused"], state["paused_by"] = spent(budget), "budget"
     result = {"title": state["title"], "total": total, "budget": budget, "paused": paused}
     # Older runs stored only True for a recorded report, with no amount to echo on a retry.
     if type(turns[turn]) is int:
@@ -2204,14 +2450,14 @@ def account(d, args):
     # A member over its own budget stops alone: the others keep running.
     for name, member in state["members"].items():
         own = member_budget(state, member)
-        if (name != COORDINATOR and not member.get("killed") and member.get("id") and usage_key(member) == actor
-                and own and tokens.get(actor, 0) >= own and not member.get("paused")):
+        if (name != COORDINATOR and not member.get("killed") and member.get("id") and actor in usage_keys(member)
+                and own and used_by(state, member) >= own and not member.get("paused")):
             member["paused"] = spent(own)
             result["member_paused"] = name
     if recorded or paused or "member_paused" in result:
         save(d, state)
     if recorded:  # once the roster holds the charge: a retry after a failed save is this step's one line, not its second
-        name = next((n for n, m in state["members"].items() if n != COORDINATOR and m.get("id") and usage_key(m) == actor), actor)
+        name = next((n for n, m in state["members"].items() if n != COORDINATOR and m.get("id") and actor in usage_keys(m)), actor)
         event(d, "step", actor=name, charged=int(count), **({"model": model} if model else {}), **(dict(zip(
             ("wake", "input", "cache_write", "cache_read", "output", "held"),
             (detail[1], *(int(n) if n else None for n in detail.groups()[1:])))) if detail else {}))
@@ -2235,6 +2481,116 @@ def saved_runs(root):
             continue
 
 
+def run_stats(path):
+    """One run's figures for `stats`, from its roster, posts and debug log as recorded; raises on an unreadable roster."""
+    state = load_state(path)
+    members, usage, log = state["members"], state.get("usage") or {}, events_of(path)
+    tokens = {key: n for key, n in (usage.get("tokens") or {}).items() if type(n) is int}
+    charged = usage.get("charged") or {}
+    total = sum(tokens.values())
+
+    def advisor_of(keys):
+        return sum(n for key in keys for n in [(charged.get(key) or {}).get("advisor")] if type(n) is int)
+    own = lambda member: sum(tokens.get(key, 0) for key in usage_keys(member))
+    coordinator = tokens.get(COORDINATOR, 0)
+    verifier = sum(own(m) for name, m in members.items() if name != COORDINATOR and kind_of(m) == "verifier")
+    advisor = advisor_of(charged)
+    # The advisor's tokens sit inside its member's total: taken out of the role they were charged to, so the roles sum to the total.
+    coord_adv = advisor_of({COORDINATOR})
+    ver_adv = sum(advisor_of(usage_keys(m)) for name, m in members.items() if name != COORDINATOR and kind_of(m) == "verifier")
+    roles = {"coordinator": coordinator - coord_adv, "verifier": verifier - ver_adv, "advisor": advisor}
+    roles["workers"] = total - sum(roles.values())
+    posts = []
+    with open(os.path.join(path, "board.jsonl"), "rb") as f:
+        for raw in f:
+            try:
+                post = json.loads(raw)
+            except ValueError:
+                continue
+            if is_post(post):
+                posts.append(post)
+    stage = lambda name: sum(1 for e in log if e["kind"] == "compaction" and e.get("stage") == name)
+    context = None
+    for entry in log:
+        if entry["kind"] == "command" and entry.get("command") == "dispatch":
+            break
+        if entry["kind"] == "step" and entry.get("actor") == COORDINATOR:
+            context = entry.get("held") if type(entry.get("held")) is int else None
+    seen = []
+    for stamp in [*(p["time"] for p in posts), *(e["time"] for e in log)]:
+        with contextlib.suppress(ValueError):
+            seen.append(datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S%z").timestamp())
+    return {
+        "status": "killed" if state.get("killed") else "partial" if isinstance(state.get("partial"), dict) else "closed" if state.get("closed") else "open",
+        "tokens": total, "coordinator_share": round(100 * coordinator / total) if total else None, "roles": roles,
+        "context_at_dispatch": context, "members": sum(1 for name in members if name != COORDINATOR), "posts": len(posts),
+        "failed_verdicts": sum(1 for p in posts if p.get("outcome") == "fail"),
+        "ceiling_stops": sum(1 for m in members.values() if m.get("ceiling")),
+        "compactions_done": stage("done"), "compactions_failed": stage("failed"),
+        # The hooks' boolean `dropped`. Legacy (logs before 0.4.12 have no such key): `outcome`'s first word `dropped`.
+        "dropped_handbacks": sum(1 for e in log if e["kind"] == "turn-end" and (
+            e["dropped"] is True if "dropped" in e else str(e.get("outcome", "")).startswith("dropped"))),
+        "refusals": sum(1 for e in log if e["kind"] == "refused"),
+        "elapsed_seconds": round(max(seen) - min(seen)) if seen else None,
+        "coordinator_steps": usage.get("steps", {}).get(COORDINATOR, 0) if isinstance(usage.get("steps"), dict) else 0,
+        "wakes": [(e.get("wake"), e.get("charged")) if e["kind"] == "step" else (e.get("trigger"), None)
+                  for e in log if e["kind"] in {"step", "wake"}],
+    }
+
+
+def stats(root, args):
+    """`stats`: a row per run of the project's .swarm folder, archived runs included, newest first. Reads only."""
+    limits = [a.partition("=")[2] for a in args if re.fullmatch(r"--runs=[1-9][0-9]{0,5}", a)]
+    if len(limits) > 1 or len(set(args)) != len(args) or set(args) - {"--json", *("--runs=" + n for n in limits)}:
+        sys.exit("stats accepts --runs=N and --json")
+    root = os.path.abspath(root)
+    if os.path.basename(root) != ".swarm" or not os.path.isdir(root):
+        sys.exit("stats takes the project's .swarm folder")
+    found = [(os.path.join(base, name), name) for base in (root, os.path.join(root, "archive")) if os.path.isdir(base)
+             for name in os.listdir(base) if RUN_NAME.fullmatch(name) and os.path.isdir(os.path.join(base, name))]
+    found.sort(key=lambda item: (item[1].rstrip("x")[-15:], item[1]), reverse=True)
+    rows = []
+    for path, name in found[:int(limits[0]) if limits else None]:
+        try:
+            rows.append({"name": name, **run_stats(path)})
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            rows.append({"name": name, "status": "unreadable"})
+    causes = {}
+    for row in rows:
+        for cause, spent in row.pop("wakes", ()):
+            got = causes.setdefault(cause or "unknown", {"tokens": 0, "steps": 0, "wakes": 0})
+            if spent is None:
+                got["wakes"] += 1
+            else:
+                got["steps"] += 1
+                got["tokens"] += spent if type(spent) is int else 0
+    result = {"runs": rows, "wake_causes": causes, "coordinator_steps": sum(r.get("coordinator_steps", 0) for r in rows)}
+    if "--json" in args:
+        print(json.dumps(result, indent=1))
+        return
+    heads = ("run", "status", "tokens", "coord%", "coordinator", "workers", "verifier", "advisor", "ctx@dispatch", "members",
+             "posts", "failed", "ceiling", "compact ok/fail", "dropped", "refused", "elapsed")
+
+    def row_cells(row):
+        if row["status"] == "unreadable":
+            return [row["name"], "unreadable"] + [""] * (len(heads) - 2)
+        seconds = row["elapsed_seconds"]
+        return [row["name"], row["status"], f"{row['tokens']:,}", "-" if row["coordinator_share"] is None else str(row["coordinator_share"]),
+                *(f"{row['roles'][role]:,}" for role in ("coordinator", "workers", "verifier", "advisor")),
+                "-" if row["context_at_dispatch"] is None else f"{row['context_at_dispatch']:,}", str(row["members"]), str(row["posts"]),
+                str(row["failed_verdicts"]), str(row["ceiling_stops"]), "%d/%d" % (row["compactions_done"], row["compactions_failed"]),
+                str(row["dropped_handbacks"]), str(row["refusals"]),
+                "-" if seconds is None else "%dh%02dm" % (seconds // 3600, seconds % 3600 // 60)]
+    table = [list(heads), *map(row_cells, rows)]
+    widths = [max(len(line[i]) for line in table) for i in range(len(heads))]
+    for line in table:
+        print("  ".join(cell.ljust(width) for cell, width in zip(line, widths)).rstrip())
+    print("\ntokens by wake cause (steps, tokens, wake events logged):")
+    for cause, got in sorted(causes.items(), key=lambda item: -item[1]["tokens"]):
+        print("  %-16s %5d steps %14s tokens %5d wakes" % (cause, got["steps"], f"{got['tokens']:,}", got["wakes"]))
+    print("coordinator steps: %d" % result["coordinator_steps"])
+
+
 def prune(root, args):
     """Remove the integration checkouts no candidate needs any more and archive closed runs nobody has touched."""
     spans = [a.partition("=")[2] for a in args if re.fullmatch(r"--days=[0-9]{1,5}", a)]
@@ -2250,9 +2606,13 @@ def prune(root, args):
     removed = archived = 0
 
     def registered():
-        listed = verify.git(project, "worktree", "list", "--porcelain", optional=True) or b""
-        return {os.path.realpath(line[len("worktree "):].strip()) for line in listed.decode(errors="replace").splitlines()
-                if line.startswith("worktree ")}
+        # NUL-ended records, as verify.linked_worktrees reads them: a path may hold a newline, or end in a blank. Git
+        # before 2.36 has no -z, and its newline form still serves every other path.
+        listed, end = verify.git(project, "worktree", "list", "--porcelain", "-z", optional=True), b"\0"
+        if listed is None:
+            listed, end = verify.git(project, "worktree", "list", "--porcelain", optional=True) or b"", b"\n"
+        return {os.path.realpath(os.fsdecode(line[len(b"worktree "):])) for line in listed.split(end)
+                if line.startswith(b"worktree ")}
 
     gone = set()  # worktrees a dry run reports it would remove: a real prune has removed them before it looks
     with open(os.path.join(root, ".adopt.lock"), "w") as choosing:
@@ -2397,9 +2757,15 @@ def targets(text, members, *, include_killed=False, sender=None):
         or ("dependents" in mentioned and sender is not None and sender in dependencies(m)))]
 
 
+def body_lines(text):
+    """TEXT's lines, broken wherever `str.splitlines` breaks one, a bare CR and U+2028 too: a line set apart only by
+    those would print unframed and pass for a post's own head. A text of LF alone splits as `split("\\n")` does."""
+    return (text + "\n").splitlines()
+
+
 def show(post):
     head = "#%d %s @%s -> %s" % (post["seq"], post["time"][11:19], post["agent"], " ".join("@" + t for t in post["to"]) or "-")
-    return head + "\n" + "\n".join("  " + line for line in post["text"].split("\n")) + "\n"
+    return head + "\n" + "\n".join("  " + line for line in body_lines(post["text"])) + "\n"
 
 
 def private(d):
@@ -2455,6 +2821,10 @@ def init(d, title):
             drift = "unknown"  # no baseline: the commit then holds every differing bit to the checks
         if drift is not None:
             state["mode_drift"] = drift
+        # The commit the run starts from: `ready` holds no member to a file committed before it.
+        head = verify.git(os.path.dirname(parent), "rev-parse", "--verify", "-q", "HEAD^{commit}", optional=True)
+        if head:
+            state["start"] = head.decode().strip()
         save(d, state)
         atomic_write(os.path.join(parent, "current"), run + "\n")
     print(d)
@@ -2466,6 +2836,8 @@ def main(argv):
     if len(argv) < 3:
         sys.exit(USAGE)
     d, cmd, args = argv[1], argv[2], argv[3:]
+    if cmd == "stats":  # beside the board's actions, not among them: the pane and the tool schema never offer it
+        return stats(d, args)
     if cmd not in ARG_COUNTS:
         sys.exit(USAGE)
     minimum, maximum = ARG_COUNTS[cmd]
@@ -2642,8 +3014,9 @@ def main(argv):
         submitted = ""  # set by `post`: what names its submission, should it be cut short and typed again
 
         def post_message(sender, text, recipients, *, save_roster=False, told=True, void_rejects=None, **extra):
+            # `ask` on every post this version writes: one without it is read as a legacy post, by its wording.
             post = {"seq": len(posts) + 1, "agent": sender, "text": text,
-                    "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "to": recipients, **extra}
+                    "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "to": recipients, "ask": False, **extra}
             if sender == COORDINATOR and (head := REPORT_WORD.match(text)) and head[1] == "BRIEF":
                 # Who the first line assigned, as the roster stood: groups and retirements later change no brief.
                 post["addressed"] = [n for n in targets(text.split("\n")[0], members, sender=sender) if n != sender]
@@ -2681,7 +3054,8 @@ def main(argv):
                 save(d, state)
             print("posted #%d -> %s" % (post["seq"], " ".join("@" + t for t in recipients) or "nobody"))
             event(d, "post", seq=post["seq"], sender=sender, to=recipients,
-                  word=OUTCOMES.get(post.get("outcome")) or (REPORT_WORD.match(text) or [None, post.get("kind", "")])[1],
+                  # By its fields alone (every post written here has `ask`); a brief by the `addressed` its first line set.
+                  word=OUTCOMES.get(post.get("outcome")) or KIND_WORDS.get(post.get("kind")) or ("BRIEF" if "addressed" in post else ""),
                   **{key: post[key] for key in ("outcome", "rejects", "candidate", "requests", "findings", "rulings") if post.get(key)})
             # Only to whoever ran the command. Seen live: a worker's `ready` posted the planned candidate in the
             # coordinator's name, printed the coordinator's backlog, and the worker read the board again at 150k tokens.
@@ -3012,6 +3386,7 @@ def main(argv):
             # What the old agent read, the new one has not.
             for key in AGENT_STATE:
                 member.pop(key, None)
+            readdressed(state, member)
             member["id"] = address
             started_as(member)
             if isolated is not None:
@@ -3033,6 +3408,13 @@ def main(argv):
             member = members.setdefault(name, {"role": "worker", "last_read_seq": len(posts)})
             previous = member.copy()
             changes = assignments(args[1:], MEMBER_FIELDS)
+            if re.fullmatch(r"\+[0-9]{1,15}", changes.get("budget", "")):
+                # An increment on the budget in force for it now, under the lock, as `limit budget=+N` does.
+                standing = 0 if created else member_budget(state, member)
+                if not standing:
+                    sys.exit("budget=%s raises @%s's budget, and it has none: give the figure, budget=<tokens>"
+                             % (changes["budget"], name))
+                changes["budget"] = str(standing + int(changes["budget"][1:]))
             if created and "killed" in changes:
                 sys.exit("@%s is not on the roster, so there is nobody to retire. Nothing was changed" % name)
             # A retired member's record is history: its role still says whose verdicts and reports its posts were.
@@ -3042,6 +3424,7 @@ def main(argv):
             if "id" in changes and changes["id"] != member.get("id"):
                 for key in AGENT_STATE:
                     member.pop(key, None)
+                readdressed(state, member)
                 if "isolated" not in changes:
                     member.pop("isolated", None)
             if member.get("profile") in READ_ONLY and "profile" in changes and changes["profile"] not in READ_ONLY and "writes" not in changes:
@@ -3103,6 +3486,8 @@ def main(argv):
                 pause_over_budget(state, [name])
             if model_of(member).lower() == "inherit" and any(f in state.get("limits", {}) for f in FAMILIES):
                 print(f"note: @{name} has model=inherit, which cannot be checked against family limits here", file=sys.stderr)
+            if not created and not member.get("killed") and assignment_scope(previous) != assignment_scope(member):
+                member["assigned_at"] = len(posts)  # what it reported before is the old assignment's: see `assigned`
             if (not member.get("killed") and assignment_scope(previous) != assignment_scope(member)
                     and latest_reports(posts).get(name, {}).get("kind") in {"ready", "finding"}):
                 recipients = [name] + [n for n, entry in team_of(members).items() if n != name and (
@@ -3170,6 +3555,14 @@ def main(argv):
         elif cmd == "limit":
             raising = "--raise" in args
             changes = assignments([arg for arg in args if arg != "--raise"], LIMITS)
+            if re.fullmatch(r"\+[0-9]{1,15}", changes.get("budget", "")):
+                # An increment, applied here under the lock to the budget as saved now: a figure the pane worked out
+                # from an older view could lower a budget raised since.
+                standing = int(state.get("limits", {}).get("budget") or 0)
+                if not standing:
+                    sys.exit("budget=%s raises the run's budget, and the run has none: give the figure, budget=<tokens>"
+                             % changes["budget"])
+                changes["budget"] = str(standing + int(changes["budget"][1:]))
             if any(changes[k] != "" and not re.fullmatch(r"[0-9]{1,15}", changes[k])
                    for k in changes if k in ("max_workers", "max_members", "budget", "member_budget")):
                 sys.exit("limits are max_workers=N max_members=N budget=TOKENS member_budget=TOKENS and <model>=<types>, "
@@ -3219,10 +3612,10 @@ def main(argv):
             budget, total = budget_usage(state)
             if budget and total >= budget:
                 if not state.get("paused"):  # as `account` does when a turn crosses it
-                    state["paused"] = spent(budget)
+                    state["paused"], state["paused_by"] = spent(budget), "budget"
                     print("paused: %s (%d used). Raise it with limit --raise budget=<tokens>, then resume" % (state["paused"], total))
-                elif state["paused"].startswith("token budget of "):
-                    state["paused"] = spent(budget)
+                elif budget_pause(state):
+                    state["paused"], state["paused_by"] = spent(budget), "budget"
             if "member_budget" in changes:
                 pause_over_budget(state, members)
             save(d, state)
@@ -3417,6 +3810,20 @@ def main(argv):
                 run_plan(COORDINATOR)
 
         elif cmd in {"post", "verdict"}:
+            question = {}
+            if cmd == "post":  # the flags go anywhere among the arguments
+                ask, replies, args = question_flags(cmd, args, posts)
+                handback = "--handback" in args  # a member's closing report, posted by it or by the hooks for it
+                args = [arg for arg in args if arg != "--handback"]
+                question = {"ask": ask, **({"re": replies} if replies else {}), **({"handback": True} if handback else {})}
+                if not args:
+                    sys.exit("post takes the sender's name")
+            else:  # a verdict answers posts it names, and never asks: `ask` stays False
+                replies, args = replies_in(args, posts)
+                question = {"re": replies} if replies else {}
+                if len(args) != 1:
+                    sys.exit("verdict takes the verifier's name, and --re=N[,N] for the posts it answers; it asks nothing, "
+                             "and the verdict itself is a JSON object on stdin. Nothing was posted")
             sender = known(args[0])
             if members[sender].get("killed"):
                 sys.exit(f"@{sender} has been retired")
@@ -3492,7 +3899,7 @@ def main(argv):
                 text = verdict_text(given, given["candidate"], passed and (passed.get("commit") or passed.get("digest")) or "")
             first = text.split("\n")[0]
             recipients = [name for name in targets(text, members, sender=sender) if name != sender]
-            if sender == COORDINATOR and word == "BRIEF" and (order := SHELL_ORDER.search(text) or SHELL_WITH.search(text) or SHELL_SPAN.search(text)):
+            if sender == COORDINATOR and word == "BRIEF" and (order := shell_order(text)):
                 # Refused, the brief is corrected in the same step. Seen live: three investigators told to read
                 # `git diff` rebuilt it by comparing two copies of a 5,000-line file.
                 # Whom the first line assigns, as `addressed` records: a member the text only refers to runs nothing.
@@ -3601,16 +4008,16 @@ def main(argv):
                         ", @".join(sorted({owner for finding in kept for owner in disputers(finding)})),
                         ", ".join(finding["id"] for finding in kept), sender)
                 if stuck:
-                    state["paused"] = stuck
+                    state["paused"], state["paused_by"] = stuck, "verdict"
                     verdict["paused_run"] = stuck  # on the post too: `resume` and `close` clear the state's
             post = post_message(sender, text, recipients, save_roster=bool(stuck) or done or should_void,
-                                void_rejects=verdict.get("rejects", ()) if should_void else None, **verdict)
+                                void_rejects=verdict.get("rejects", ()) if should_void else None, **verdict, **question)
             # An answer that cites nothing closes nothing: said now, it is corrected in the same step.
             still = [(seq, asker) for seq, asker, asked in unanswered(members, [*posts, post])
                      if not word and asked == sender and asker in post["to"]]
             if still:
-                print("OPEN: %s still open to you; only citing it closes it, and a post of just `re #%d` wakes nobody"
-                      % (", ".join("#%d from @%s" % pair for pair in still), still[0][0]))
+                print("OPEN: %s still open to you; only --re=N closes it, and a post naming nobody wakes nobody: "
+                      "post %s --no-ask --re=%d <answer>" % (", ".join("#%d from @%s" % pair for pair in still), sender, still[0][0]))
             if current is not None and answer != current:
                 print("note: this verdict is recorded as answering candidate %s, %s, so candidate %s, the one being verified "
                       "now, keeps its test and its pass. If it is about %s, post it again with that id in its first line"
@@ -3630,12 +4037,18 @@ def main(argv):
                 print("paused: %s. The coordinator asks the user how to go on" % stuck)
 
         elif cmd in {"ready", "revise"}:
+            ask, replies, args = question_flags(cmd, args, posts)  # the flags go anywhere among the arguments
+            question = {"ask": ask, **({"re": replies} if replies else {})}
+            if "--handback" in args:
+                sys.exit("--handback marks a hand-back post, and only post takes it. Nothing was posted")
+            if not args:
+                sys.exit("%s takes the worker's name" % cmd)
             sender = known(args[0])
             member = members[sender]
             if state.get("closed") or member.get("role") != "worker" or member.get("killed"):
                 sys.exit("only an active worker of an open run can " + cmd)
             if cmd == "ready":
-                answers, declares, rest = {}, [], []
+                answers, declares, rest, uncovered = {}, [], [], None
                 for arg in args[1:]:
                     if arg.startswith("--answers="):
                         try:
@@ -3654,12 +4067,26 @@ def main(argv):
                             sys.exit("%s. Nothing was posted" % error)
                     elif arg.startswith("--declare="):
                         declares.append(arg[len("--declare="):])
+                    elif arg.startswith("--uncovered="):
+                        try:
+                            uncovered = json.loads(arg[len("--uncovered="):])
+                        except ValueError:
+                            uncovered = None
+                        if not isinstance(uncovered, list) or not all(isinstance(one, str) and one.strip() for one in uncovered):
+                            sys.exit('--uncovered is a JSON list of what the report left out, such as ["the settings sheet"], '
+                                     'or [] when it covered everything. Nothing was posted')
+                        uncovered = [one.strip() for one in uncovered]
                     elif arg.startswith("--"):
-                        sys.exit("ready takes --answers=JSON and --declare=KIND:TARGET, not %s" % arg.split("=")[0])
+                        sys.exit("ready takes --ask or --no-ask, --re=N, --answers=JSON, --declare=KIND:TARGET and "
+                                 "--uncovered=JSON, not %s" % arg.split("=")[0])
                     else:
                         rest.append(arg)
                 if len(rest) > 1:
                     sys.exit("ready takes one commit")
+                if uncovered is None and (owed := owes_uncovered(sender, members)):
+                    sys.exit("@%s %s, so its report says what it left out: --uncovered='[\"<what it did not reach>\"]', or "
+                             "--uncovered='[]' when it covered everything. Nothing was posted" % (sender, owed))
+                cover = {} if uncovered is None else {"uncovered": uncovered}
                 if declares:
                     import verify  # late: verify.py imports this module
                     try:
@@ -3722,6 +4149,7 @@ def main(argv):
                     starts = [member["start"]] if isinstance(member.get("start"), str) else []
                     starts += [post["base"] for post in posts if post.get("kind") == "ready" and post.get("base")
                                and post.get("subject", post["agent"]) == sender]
+                    run_began = state.get("start")
                     # Git may take long (a large repository, hooks): every other board command runs meanwhile, and
                     # what was checked above is checked again once the lock is back.
                     fcntl.flock(lock, fcntl.LOCK_UN)
@@ -3751,8 +4179,23 @@ def main(argv):
                     # known and it is the one such branch: of several, any could be somebody else's.
                     known_starts = [one for one in (start, *starts) if one]
                     guessed = [] if known_starts else branch_starts(home, revision)
+                    # Never from before the run: a commit the run started on (a feature branch's earlier work, or a
+                    # landed candidate) is nobody's here, and with no start known the run's own is the one there is.
+                    # What other members reported, dependencies or not, is theirs wherever this commit holds it.
+                    first = run_start(d, home, run_began)
                     base, exclude = own_range(home, revision, [*(guessed if len(guessed) == 1 else []), *known_starts],
-                                              merged, earlier)
+                                              [*merged, *peers.values()], earlier, first)
+                    if base is None:
+                        sys.exit("the board cannot tell which files commit %s changes: neither the run nor @%s's checkout "
+                                 "records the commit its work started from, so its paths cannot be checked against the "
+                                 "claims. Name that commit with a branch made at it, from the checkout: git switch -c "
+                                 "<branch> <the commit the work started from>, git merge --ff-only %s, then ready %s HEAD. "
+                                 "Or report READY without a commit. Nothing was posted" % (revision[:12], sender, revision, sender))
+                    # A Bash write slips past the hooks' Edit guard: the commit is held to the claims here instead.
+                    changed = changed_files(home, revision, base, exclude)
+                    if changed is None:
+                        sys.exit("git could not list the files commit %s changes, so its paths cannot be checked against "
+                                 "the claims. Nothing was posted" % revision[:12])
                     report = sys.stdin.read().strip("\r\n")
                     if not report.strip():
                         sys.exit("READY needs a report on stdin")
@@ -3761,6 +4204,16 @@ def main(argv):
                     member = members[sender]
                     through = readiness(members, posts)
                     revalidate("while git checked the commit")
+                    # Judged against the roster as it is now. A member that reports no commit (the shared checkout)
+                    # is not checked: its edits went through the Edit guard, and nothing here names its files.
+                    refused = off_claims(sender, member, members, changed)
+                    if refused:
+                        sys.exit("@%s's commit changes %s that %s may not: %s. Drop %s from the commit, or have the coordinator "
+                                 "widen paths= (member %s paths=...). Nothing was posted" % (
+                                     sender, "a file" if len(refused) == 1 else "%d files" % len(refused), "it",
+                                     "; ".join("%s (%s)" % (shown(n), why) for n, why in refused[:10])
+                                     + ("; and %d more" % (len(refused) - 10) if len(refused) > 10 else ""),
+                                     "it" if len(refused) == 1 else "them", sender))
                     stays = readiness(members, [*posts, {"seq": len(posts) + 1, "agent": sender, "text": "READY", "kind": "ready"}])
                     # A peer that reported while git worked, a `ready` running beside this one included, was never
                     # compared: it is now, under the lock, so of two overlapping reports the later one names the clash.
@@ -3777,6 +4230,10 @@ def main(argv):
                         member["start"] = start  # where its branch began, for a later READY given as a bare commit ID
                     else:
                         start = None
+                    if first and state.get("start") != first:
+                        # A landed candidate's commit, kept once the next `prepare` replaces verification.json.
+                        state["start"] = first
+                        start = start or first  # saved with the post below
                 else:
                     fcntl.flock(lock, fcntl.LOCK_UN)
                     report = sys.stdin.read().strip("\r\n")
@@ -3808,13 +4265,14 @@ def main(argv):
                         sender in dependencies(entry) or (entry.get("role") == "verifier" and in_play(d, sender, members, posts)))]
                     note = ("This replaces the finding confirmed before: work built on that one waits until the "
                             "coordinator confirms this one.\n" if confirmed else "")
-                    post_message(sender, "FINDING awaiting coordinator review\n" + note + report, told, kind="finding")
+                    post_message(sender, "FINDING awaiting coordinator review\n" + note + report, told, kind="finding",
+                                 **question, **cover)
                     return
                 # The answers and declarations are fields the board reads; the lines are for the reader.
                 text = "\n".join(["READY" + (" " + revision if revision else ""), report]
                                  + ["%s: %s — %s" % (name, one["status"], one["evidence"].replace("\n", " "))
                                     for name, one in answers.items()] + declares)
-                fields = {"answers": answers, **({"declares": declares} if declares else {})}
+                fields = {"answers": answers, **({"declares": declares} if declares else {}), **cover}
             else:
                 revision, conflicts, base, exclude, start, fields = None, {}, None, [], None, {}
                 text = ("REVISE " + " ".join(args[1:])).strip()
@@ -3831,9 +4289,13 @@ def main(argv):
                 # A member waiting on this one always hears, as does the coordinator when a finding it may confirm is withdrawn.
                 recipients = [name for name in recipients if sender in dependencies(members[name])
                               or (name == COORDINATOR and kind_of(member) == "investigator")]
-            if cmd == "ready" and kind_of(member) != "investigator" and not is_consultant:
-                recipients.extend(name for name in targets(report, members, sender=sender) if name != sender and name not in recipients)
-            post_message(sender, text, recipients, kind=cmd, revision=revision, **fields, **({"conflicts": conflicts} if conflicts else {}),
+            if cmd == "revise" or (kind_of(member) != "investigator" and not is_consultant):
+                # A mention reaches whatever the report is: a `revise --ask` to @coordinator is no question to nobody.
+                recipients.extend(name for name in targets(report if cmd == "ready" else text, members, sender=sender)
+                                  if name != sender and name not in recipients)
+            if ask and not recipients:
+                sys.exit("%s --ask reaches nobody: mention who it asks, such as @coordinator. Nothing was posted" % cmd)
+            post_message(sender, text, recipients, kind=cmd, revision=revision, **fields, **question, **({"conflicts": conflicts} if conflicts else {}),
                          **({"base": base} if base else {}), **({"except": exclude} if exclude else {}))
             if start:
                 save(d, state)
@@ -4021,7 +4483,8 @@ def main(argv):
                 else reviews it, and it asks nothing and names the coordinator nowhere, as a report needing a decision does."""
                 subject = p.get("subject", p["agent"])
                 return (p.get("kind") == "ready" and p["agent"] != COORDINATOR and members.get(p["agent"], {}).get("consult") != "1"
-                        and not asks(p["text"]) and COORDINATOR not in mentions(p["text"])
+                        # Legacy: a report from before 0.4.12 has no `ask` field, and its wording says whether it asks.
+                        and not (p["ask"] if "ask" in p else asks(p["text"])) and COORDINATOR not in mentions(p["text"])
                         and any(e.get("role") == "verifier" or subject in dependencies(e) for e in team_of(members).values()))
             # A needed READY the reader passed without its body: registered or replaced after it, given the
             # dependency later, or read with --headers or as a summary. Each is shown in full once.
@@ -4061,7 +4524,7 @@ def main(argv):
                 mine, full = me in p["to"], needed(p) and not headers
                 routine = me == COORDINATOR and not (everything or headers) and passed_on(p)
                 if headers or routine or not (mine or everything or full):
-                    lines = p["text"].split("\n")
+                    lines = body_lines(p["text"])
                     word = REPORT_WORD.match(p["text"])
                     summary = " | ".join(lines[:2 if p.get("kind") or (word and word[1] == "BRIEF") else 1])
                     summary = summary[:SUMMARY_CHARS] + "…" if len(summary) > SUMMARY_CHARS else summary
@@ -4269,12 +4732,12 @@ def main(argv):
             atomic_write(path, os.path.basename(os.path.abspath(d)) + "\n")
             print(os.path.abspath(d))
 
-        elif cmd == "resume" and args:  # one member stopped by its own budget
+        elif cmd == "resume" and args and args != ["--budget"]:  # one member stopped by its own budget
             name = known(args[0])
             member = members[name]
             if not member.get("paused"):
                 sys.exit("@%s is not paused" % name)
-            used, own = state.get("usage", {}).get("tokens", {}).get(usage_key(member), 0), member_budget(state, member)
+            used, own = used_by(state, member), member_budget(state, member)
             if own and used >= own:
                 sys.exit("@%s has used %s of its %s tokens. Raise it first: member %s budget=<tokens>"
                          % (name, f"{used:,}", f"{own:,}", name))
@@ -4285,8 +4748,12 @@ def main(argv):
 
         elif cmd in {"pause", "resume"}:
             if cmd == "pause":
-                state["paused"] = " ".join(args).strip() or "awaiting coordinator"
+                state["paused"], state["paused_by"] = " ".join(args).strip() or "awaiting coordinator", "pause"
             else:
+                if args == ["--budget"] and state.get("paused") and not budget_pause(state):
+                    # The resume that follows a budget raise lifts only what the budget stopped.
+                    sys.exit("the run is paused for another reason (%s), which a budget raise does not lift: it stays "
+                             "paused until the coordinator resumes it" % state["paused"])
                 if over_budget:
                     sys.exit(f"token budget spent ({total} of {budget}); raise it with limit before resuming")
                 # A pause refuses a member's next tool call, so one in the middle of its work ended its turn there
@@ -4331,6 +4798,7 @@ def main(argv):
                                                               or (not unread(name) and (unverified or reviewing(name)))))
                 )]
                 was_paused = state.pop("paused", None)
+                state.pop("paused_by", None)
                 team = team_of(members)
                 if (was_paused and team and not any(member.get("id") for member in team.values())
                         and any(name not in ready and not member.get("paused") for name, member in team.items())):
@@ -4362,11 +4830,12 @@ def main(argv):
             state["closed"] = True
             state.setdefault("killed", reason)
             state.pop("paused", None)
+            state.pop("paused_by", None)
             if closed:
                 save(d, state)
             else:
                 post = {"seq": len(posts) + 1, "agent": COORDINATOR, "text": "SHUTDOWN\nThe user killed the run: " + reason,
-                        "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "to": []}
+                        "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "to": [], "ask": False}
                 members[COORDINATOR]["last_read_seq"] = post["seq"]  # nothing is owed on a run nobody will read again
                 state["pending_post"] = post  # roster and post land together, as in `replace`
                 save(d, state)
@@ -4388,9 +4857,10 @@ def main(argv):
                 sys.exit("close accepts only --partial=REASON, with the reason the run ends with work left undone")
             gaps = open_gaps(members, posts)
             if gaps and not reasons:
-                sys.exit("not closed: %s at the context ceiling with scope not covered. Either give the rest to a fresh "
-                         "member, briefed on what the report lists as not covered (%s), or end the run without it: "
-                         "close --partial=REASON" % (
+                sys.exit("not closed: %s at the context ceiling with scope not covered. Only a report's uncovered field "
+                         "closes it (ready --uncovered='[]'): a \"Not covered: none\" line in a report's text, as runs "
+                         "before 0.4.12 wrote, closes nothing. Either give the rest to a fresh member, briefed on what "
+                         "the report lists as not covered (%s), or end the run without it: close --partial=REASON" % (
                              " and ".join("@%s stopped (%s)" % (name, "report #%d" % seq if seq else "no report")
                                           for name, seq in gaps),
                              "; ".join("replace %s <new>" % name for name, _ in gaps)))
@@ -4402,6 +4872,7 @@ def main(argv):
             candidate, stale = judge_last_pass()
             state["closed"] = True
             state.pop("paused", None)
+            state.pop("paused_by", None)
             save(d, state)
             if stale:
                 print("note: the last candidate, %s, passed earlier, now stale: %s. It is not the run's pass and was never "
@@ -4457,30 +4928,40 @@ def main(argv):
                             " (retired: %s)" % member["why"] if member.get("killed") and member.get("why") else "")
                         if not (member.get("id") or name in authors)
                         else "" if member.get("role") == "verifier" else "no",
-                        f"{tokens.get(usage_key(member), 0):,}")))
+                        f"{used_by(state, member):,}")))
             lines += ["", "Tokens: %s in all%s, %s of them the coordinator's." % (
                 f"{total:,}", " of a %s budget" % f"{budget:,}" if budget else "", f"{tokens.get(COORDINATOR, 0):,}"),
                 ""]
             detail = usage.get("detail", {})
-            keys = {name: COORDINATOR if name == COORDINATOR else usage_key(member) for name, member in members.items()}
+            keys = {name: sorted(ks) for name, ks in keys_by_name(members).items()}  # a restarted member's addresses, summed
             if detail:
                 # By what started the turn: the table that says which wakes are worth avoiding. `Charged` is what the
                 # budget took for the row; a run from before that was kept shows the raw counts weighed, marked `~`.
                 took = usage.get("charged", {}) if isinstance(usage.get("charged"), dict) else {}
                 lines += ["## Usage", "", "| Member | Type | Wake | %s | Charged |" % " | ".join(DETAIL_COLUMNS), "| --- " * 9 + "|"]
                 for name, member in members.items():
-                    for wake, row in sorted(detail.get(keys[name], {}).items()):
-                        exact = took.get(keys[name], {}).get(wake)
+                    rows, took_by = {}, {}
+                    for key in keys[name]:
+                        for wake, row in detail.get(key, {}).items():
+                            rows[wake] = [a + b for a, b in zip(rows.get(wake, [0] * len(DETAIL_COLUMNS)), row)]
+                            got, had = took.get(key, {}).get(wake), took_by.get(wake, 0)
+                            took_by[wake] = had + got if type(got) is int and type(had) is int else None
+                    for wake, row in sorted(rows.items()):
+                        exact = took_by[wake]
                         charged = f"{exact:,}" if type(exact) is int else "~%s" % f"{row[1] + row[2] + row[4] + round(row[3] * 0.1):,}"
                         lines.append("| %s |" % " | ".join(cell(v) for v in (
                             "@" + name, "coordinator" if name == COORDINATOR else kind_of(member), wake,
                             *(f"{n:,}" for n in row), charged)))
                 lines.append("")
-            if any(ran.get(key) for key in keys.values()):
+            if any(ran.get(key) for ks in keys.values() for key in ks):
                 lines += ["## Models", "", "Which model answered, by the id the API reported, and in how many reports.", "",
                           "| Member | Model | Reports |", "| --- | --- | --- |"]
                 for name in members:
-                    for model, count in ran.get(keys[name], {}).items():
+                    counts = {}
+                    for key in keys[name]:
+                        for model, count in ran.get(key, {}).items():
+                            counts[model] = counts.get(model, 0) + count
+                    for model, count in counts.items():
                         lines.append("| %s |" % " | ".join(cell(v) for v in ("@" + name, model, count)))
                 lines.append("")
             log = events_of(d)
@@ -4503,8 +4984,13 @@ def main(argv):
                             "@" + name, len(calls), round(sum(c["seconds"] for c in calls if type(c.get("seconds")) in (int, float) and math.isfinite(c["seconds"]))),
                             sum(1 for c in calls if c.get("error")),
                             ", ".join(sorted({str(c["model"]) for c in calls if c.get("model")})),
-                            f"{advised('input', 'cache_write', 'cache_read'):,}", f"{advised('output'):,}", f"{advised('charged'):,}")))
+                            f"{advised('input', 'cache_write', 'cache_read'):,}", f"{advised('output'):,}",
+                            f"{advised('charged'):,}" if advised("charged") else "charge not reported by the host")))
+                unreported = sum(1 for c in consulted if c.get("usage") == "not reported")
+                if unreported:
+                    lines += ["", "%d call(s) carry no usage: the host did not report their charge." % unreported]
                 lines.append("")
+            lines += compaction_lines(log, cell) + refusal_lines(log, cell)
             lines += ["## Verification", ""]
             try:
                 with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
@@ -4531,14 +5017,15 @@ def main(argv):
             for p in posts:
                 lines += ["### #%d %s @%s -> %s" % (p["seq"], p["time"].replace("T", " ")[:19], p["agent"],
                                                     " ".join("@" + t for t in p["to"]) or "-"), ""]
-                lines += ["> " + line if line else ">" for line in p["text"].split("\n")] + [""]
+                lines += ["> " + line if line else ">" for line in body_lines(p["text"])] + [""]
             if log:
                 # Every board command, post, wake decision and advisor call in the order it happened. Model steps are
                 # left to the file: one line each there, with what the step read, wrote and held.
                 steps = sum(1 for entry in log if entry["kind"] == "step")
                 lines += ["## Timeline", "", "From `%s` in the run folder, which also holds %d model step(s), one a line." % (EVENTS_FILE, steps), ""]
                 for entry in log:
-                    if entry["kind"] != "step":
+                    # `refused` lines are grouped in `## Refusals`, printed whenever any exist.
+                    if entry["kind"] not in {"step", "refused"}:
                         rest = {key: value for key, value in entry.items() if key not in {"time", "kind"} and value not in ("", None, [])}
                         lines.append("- %s `%s` %s" % (entry["time"][11:19], entry["kind"], cell(", ".join(
                             "%s=%s" % (key, value if isinstance(value, (str, int, float)) else json.dumps(value)) for key, value in rest.items()))))

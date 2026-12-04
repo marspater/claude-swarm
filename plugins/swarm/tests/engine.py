@@ -18,9 +18,18 @@ SCRIPTS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 BOARD = os.path.join(SCRIPTS, "board.py")
 
 
+def asking(args):
+    """ARGS (DIR COMMAND ...) with --no-ask added to a post, ready or revise that gives neither --ask nor --no-ask: the
+    board refuses one that does not say whether it asks, and a test that is not about questions says it does not."""
+    args = [str(arg) for arg in args]
+    if args[1:2] in (["post"], ["ready"], ["revise"]) and not {"--ask", "--no-ask"} & set(args):
+        args.append("--no-ask")
+    return args
+
+
 def board(*args, stdin=None):
     """`board.py ARGS` with STDIN as its input: (exit code, stdout, stderr)."""
-    args = [str(arg) for arg in args]
+    args = asking(args)
     if os.environ.get("SWARM_TEST_PROCESSES") or threading.current_thread() is not threading.main_thread():
         done = subprocess.run([sys.executable, BOARD, *args], input=stdin, capture_output=True, text=True)
         return done.returncode, done.stdout, done.stderr

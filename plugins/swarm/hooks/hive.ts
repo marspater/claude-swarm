@@ -1,6 +1,9 @@
+import type { SessionMessage } from 'claude-code'
+
 import type { Swarm } from '../types'
 import { boardCalls } from './command'
 import { easeInOut, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
+import { clean, clip, head } from './text'
 
 export type Mood = NonNullable<Swarm['mood']>
 // The board's subcommands, as tests/parity.json lists them: a word after `board.py <folder>` that is none of these
@@ -1099,4 +1102,45 @@ export function hiveArt(shown: Mood | 'paused' | 'attention', elapsed = 0): stri
     `<path fill="var(--ink)" d="M21 15h2v1h1v4h-4v-4h1z"/>${doorwayGlow}` +
     `${bee(resting ? 3 : 2, resting ? 14 : 11, 'left')}${bee(resting ? 33 : 34, resting ? 14 : 8, 'right')}` +
     `${scene.art}</svg>`
+}
+
+export function terminalStatusGlyph(status: string, isPaused = false): string {
+  if (isPaused && !keptThroughPause(status)) return '‖'
+  if (status === 'coordinating') return '◆'
+  if (status === 'working') return '●'
+  if (status === 'failed') return '✕'
+  if (status === 'unreachable') return '!'
+  if (status === 'stopped') return '■'
+  return '○'
+}
+
+export type TalkRow = { kind: 'prompt' | 'said' | 'tools'; text: string }
+
+export type Talk = { dir: string; name: string; agentId: string; rows: TalkRow[]; skipped: number; key: string; more: number; isOver?: boolean }
+
+// ponytail: the first row (the prompt) and the newest ones only, each cut short; the agent's own panel holds the rest.
+const TALK_ROWS = 40
+
+const TALK_CLIP = 1200
+
+export function talkRows(messages: readonly SessionMessage[]): Pick<Talk, 'rows' | 'skipped' | 'key'> {
+  const rows: TalkRow[] = []
+  let tools: SessionMessage['toolUses'] = []
+  const fold = () => {
+    if (tools.length > 0) rows.push({ kind: 'tools', text: toolSummary(tools) })
+    tools = []
+  }
+  for (const message of messages) {
+    // Cut before cleaning: a transcript is read again on every poll. A user message of tool results alone has no text.
+    const text = clean(head(message.text, TALK_CLIP * 2)).trim()
+    if (text !== '') {
+      fold()
+      rows.push({ kind: message.role === 'user' ? 'prompt' : 'said', text: clip(text, TALK_CLIP) })
+    }
+    tools = [...tools, ...message.toolUses]
+  }
+  fold()
+  const skipped = Math.max(0, rows.length - TALK_ROWS)
+  const kept = skipped > 0 ? [rows[0]!, ...rows.slice(1 - TALK_ROWS)] : rows
+  return { rows: kept, skipped, key: JSON.stringify([skipped, kept]) }
 }

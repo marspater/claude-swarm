@@ -1,0 +1,116 @@
+// A member's hand-back as the host delivers it: who sent it, its frame, its turn's end, and the parts it is posted in.
+import type { EngineInterface } from 'claude-code'
+
+import type { Post } from '../types'
+import type { Roster } from './roster'
+import { head } from './text'
+
+/** A notification the host delivers into the conversation: a hand-back, a task notification or a message. */
+export interface Delivery { readonly text: string; readonly origin: { readonly kind: string } }
+
+/**
+ * The agent that sent a notification, read off its envelope alone: a peer message's first `<agent-message from>`
+ * frame, a task notification's opening `<task-id>`, a SendMessage delivery's `Message from ID:`. The text inside may
+ * name any agent; a format not known here names none.
+ */
+export function senderOf(e: Delivery): string | undefined {
+  const envelope = e.origin.kind === 'peer' ? /<agent-message from="([^"]+)">/
+    : e.origin.kind === 'task-notification' ? /^\s*<task-notification>\s*<task-id>([^<]+)<\/task-id>/
+    : e.origin.kind === 'peer-send-message' ? /^Message from ([^\s:]+):/ : undefined
+  return envelope?.exec(e.text)?.[1]?.trim() || undefined
+}
+
+/**
+ * A member's final report that is in no board post is put there in its name, and the coordinator gets a pointer in
+ * its place: on the board a replacement, a dependent and the verifier can read it, and the member need not be woken,
+ * at the price of its whole context, to copy it over. Seen live: three investigators stopped by a pause held their
+ * findings only in a hand-back, and were woken at 290k tokens each to post them. Only a report of some length from a
+ * live member; closing words after the member's own report are kept apart (see `closingWrite`).
+ */
+export const HANDBACK_MIN = 400
+
+const HANDBACK_PART = 11_000
+
+// A hand-back's sender and body, the body untrimmed (callers trim it: a `\s*` on each side of a lazy group backtracks
+// quadratically on a long blank run, S8786). The host indents every line of the report and closes the frame at column
+// zero, so a closer the report quotes is never taken for it: the body ends at the first closer that starts a line, or,
+// with none (an inline frame), at a closer no line-start closer follows. Matches
+// '<agent-message from="w1"> [Subagent hand-back] done </agent-message>' → ("w1", " done ");
+// '<agent-message from="w1">\n[Subagent hand-back]\n  quotes </agent-message> here\n</agent-message>' → ("w1", "\n  quotes </agent-message> here");
+// rejects a message with no hand-back marker.
+// https://regex101.com/?flavor=javascript&regex=%3Cagent-message%20from%3D%22%28%5B%5E%22%5D%2B%29%22%3E%5Cs%2A%5C%5BSubagent%20hand-back%5C%5D%28%5B%5Cs%5CS%5D%2A%3F%29%28%3F%3A%5Cn%3C%5C%2Fagent-message%3E%7C%3C%5C%2Fagent-message%3E%28%3F%21%5B%5Cs%5CS%5D%2A%5Cn%3C%5C%2Fagent-message%3E%29%29&flags=g&testString=%3Cagent-message%20from%3D%22w1%22%3E%20%5BSubagent%20hand-back%5D%20done%20%3C%2Fagent-message%3E%0A%3Cagent-message%20from%3D%22w1%22%3E%0A%5BSubagent%20hand-back%5D%0A%20%20quotes%20%3C%2Fagent-message%3E%20here%0A%3C%2Fagent-message%3E
+export const HANDBACK = /<agent-message from="([^"]+)">\s*\[Subagent hand-back\]([\s\S]*?)(?:\n<\/agent-message>|<\/agent-message>(?![\s\S]*\n<\/agent-message>))/
+
+const HANDBACK_FRAME = /^The text below is the final report of a subagent[\s\S]*?The report follows:[ \t]*\n?/
+
+// The host frames every hand-back with a note of its own: what the member said is measured and posted without it.
+export const unframed = (body: string) => body.replace(HANDBACK_FRAME, '').trim()
+
+export const HANDBACK_POST = '@coordinator HAND-BACK'
+
+// Versions of one turn end's closing words kept beside one post before they are said to the coordinator instead.
+const HANDBACK_COPIES = 20
+
+/** A member's turn end, read once for both checks below: the run's roster and board as they are now. */
+export interface TurnEnd {
+  readonly dir: string
+  readonly owner: number
+  readonly from: string
+  readonly name: string
+  readonly member: Roster[string]
+  readonly posts: readonly Post[]
+  /** Whether the turn this end belongs to ran board reads alone, taken before the first await (see `mirrorHandback`). */
+  readonly readsOnly: boolean
+  /** The member's turn count when READS_ONLY was taken: a later turn's start makes the flag no longer this end's. */
+  readonly turn: number
+}
+
+/**
+ * Paths a closing-words write of this module took, each with the words once its write was answered. A path is taken
+ * before the write starts and never handed to another attempt, so two writes never share a file, and a write past its
+ * time limit can land only in its own. Module memory: after a reload the exists check below skips files already
+ * written, but not one an older load's write still has in flight.
+ */
+const closingPaths = new Map<string, string | undefined>()
+
+export async function keepClosingNow($: EngineInterface, end: TurnEnd, seq: number, words: string): Promise<string | undefined> {
+  for (let copy = 1; copy <= HANDBACK_COPIES; copy++) {
+    const copySuffix = copy > 1 ? `-${copy}` : ''
+    const path = `${end.dir}/handbacks/${end.name}-${seq}${copySuffix}.md`
+    if (closingPaths.has(path)) {
+      if (closingPaths.get(path) === words) return path
+      continue
+    }
+    if (await $.fs.exists(path)) {
+      if (await $.fs.read(path) === words) return path
+      continue
+    }
+    // Taken in the same synchronous step as the check above: another attempt that also found the name free skips it.
+    if (closingPaths.has(path)) continue
+    closingPaths.set(path, undefined)
+    await $.fs.write(path, words)
+    closingPaths.set(path, words)
+    return path
+  }
+  return undefined
+}
+
+/**
+ * A hand-back rewritten for the coordinator: QUIET when it starts no turn, KEPT the file its closing words went to,
+ * REPORTED when a post of this turn's holds the member's report.
+ */
+export interface Mirrored { readonly text: string; readonly quiet: boolean; readonly kept?: string; readonly reported: boolean }
+
+/** A member's hand-back as read off the host's message: its BODY there, the REPORT without the host's frame. */
+export interface HandBack { readonly e: Delivery; readonly end: TurnEnd; readonly body: string; readonly report: string; readonly others: boolean }
+
+/**
+ * REPORT in posts of at most HANDBACK_PART characters, each cut between whole characters: a cut at a fixed offset put
+ * the two halves of a surrogate pair in two posts, and the board stored each as a replacement character.
+ */
+export function partsOf(report: string): string[] {
+  if (!report) return []
+  // A first cluster longer than a post (no real text) still moves on, by one whole code point.
+  const part = head(report, HANDBACK_PART) || String.fromCodePoint(report.codePointAt(0) ?? 0)
+  return [part, ...partsOf(report.slice(part.length))]
+}

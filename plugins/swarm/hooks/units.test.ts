@@ -1,15 +1,15 @@
 import { expect, test } from 'claude-code/testing'
 import type { Post } from '../types'
 import { filterAdvisor } from './advisor'
-import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, closesAfter, launches, makesCommit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
+import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
 import { actsAsAnother, commitsInSharedCheckout, hasHiddenBoardLimit, resolveRealPath, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
-import { DEFAULT_EFFORT, DEFAULT_MODEL, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
+import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { END, advisorSpent, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, postFields, statusOf, targets, tokensUsed } from './roster'
-import { asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, hasQuestion, head, kindOf, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
+import { CONTEXT_STOP, END, advisorSpent, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, reportOf, statusOf, targets, tokensUsed } from './roster'
+import { asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, time: '2026-11-16T14:03:22+0100' })
 
@@ -22,7 +22,7 @@ test('a board command is recognised in the forms a coordinator types it', async 
   ]) {
     const match = BOARD_CALL.exec(command)
     const dir = (match?.[1] ?? match?.[2] ?? match?.[3] ?? '').replace(/\/+$/, '')
-    expect([dir, match?.[4], COORDINATOR_READ.test(command), RUN.test(dir)]).toEqual([run, 'read', true, true])
+    expect([dir, match?.[4] ?? match?.[5] ?? match?.[6], COORDINATOR_READ.test(command), RUN.test(dir)]).toEqual([run, 'read', true, true])
   }
   expect(COORDINATOR_READ.test('board.py DIR read --headers --max-bytes=4000 coordinator')).toBe(true)
   expect(COORDINATOR_READ.test('board.py DIR read parser')).toBe(false)
@@ -604,8 +604,8 @@ test('a READY keeps its commit only when it is a full id, and a member paused on
 })
 
 // The cases board.py and these hooks must read alike, kept by the Python side in tests/parity.json. The claude kit
-// reads no files and refuses a dynamic import, so only `bun test` (see bunfig.toml) checks them; anywhere else, and
-// while the file is absent, the test passes with nothing checked. `kind` compares kindOf's label, '' for none.
+// reads no files and refuses a dynamic import, so only `bun test` (see bunfig.toml) checks them; under bun a file that
+// is absent or no JSON fails the test. `kind` compares kindOf's label, '' for none.
 test('the hooks read targets, quoting, questions, kinds, board subcommands and type defaults exactly as board.py does', async () => {
   type Parity = {
     targets?: { text: string; members: Record<string, { last_read_seq?: number }>; sender?: string; expect: string[] }[]
@@ -617,16 +617,24 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     effort?: [string, string, string][]
     edges?: { posts: { agent: string; to: string[]; text: string }[]; expect: Record<string, number> }[]
     outcomes?: Record<string, string>
+    kinds?: Record<string, string>
     rulings?: string[]
     answers?: string[]
+    covers?: { claim: string; path: string; covers: boolean }[]
+    context?: { stop: number }
+    latest?: Record<string, string>
+    report?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'kind' | 'outcome' | 'ask'>; expect: string }[]
   }
   const bun = (globalThis as { Bun?: { file: (path: string) => { exists: () => Promise<boolean>; json: () => Promise<unknown> } } }).Bun
   if (bun === undefined) return
   const file = bun.file(`${decodeURIComponent((import.meta as unknown as { url: string }).url.replace(/^file:\/\//, '').replace(/\/[^/]*$/, ''))}/../tests/parity.json`)
-  if (!(await file.exists())) return
+  expect(await file.exists()).toBe(true)
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
-  expect(Object.keys(parity).filter(kind => !['targets', 'quoted', 'question', 'kind', 'actions', 'defaults', 'effort', 'edges', 'outcomes', 'rulings', 'answers'].includes(kind))).toEqual([])
+  // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
+  expect(Object.keys(parity).sort()).toEqual(['actions', 'answers', 'context', 'covers', 'defaults', 'edges', 'effort', 'kind', 'kinds', 'latest', 'outcomes', 'question', 'quoted', 'report', 'rulings', 'targets'])
+  // and none is empty: an empty list or table would run its loop, or compare, over nothing
+  expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   for (const [kind, size, expected] of parity.effort ?? []) expect([kind, size, sizedEffort(kind, size || undefined)]).toEqual([kind, size, expected])
   if (parity.actions) expect([...BOARD_ACTIONS].sort()).toEqual(parity.actions)
   for (const [type, [family, effort]] of Object.entries(parity.defaults ?? {})) {
@@ -640,8 +648,14 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   for (const one of parity.question ?? []) expect([one.text, hasQuestion(one.text)]).toEqual([one.text, one.expect])
   for (const one of parity.kind ?? []) expect([one.text, kindOf(one.text)?.label ?? '']).toEqual([one.text, one.expect])
   if (parity.outcomes) expect(OUTCOME_WORDS).toEqual(parity.outcomes)
+  if (parity.kinds) expect(KIND_WORDS).toEqual(parity.kinds)
   if (parity.rulings) expect([...RULINGS]).toEqual(parity.rulings)
   if (parity.answers) expect([...ANSWER_STATUSES]).toEqual(parity.answers)
+  for (const one of parity.covers ?? []) expect([one.claim, one.path, pathCovers(one.claim, one.path)]).toEqual([one.claim, one.path, one.covers])
+  if (parity.context) expect(CONTEXT_STOP).toBe(parity.context.stop)
+  if (parity.latest) expect(LATEST).toEqual(parity.latest)
+  // a member's last report, as board.py's journal_view labels it
+  for (const one of parity.report ?? []) expect([one.post, reportOf(one.post)?.label ?? '']).toEqual([one.post, one.expect])
   for (const one of parity.edges ?? []) {
     const posts = one.posts.map((post, index) => ({ seq: index + 1, time: '', ...post }) as Post)
     expect([one.posts, edgesOf(posts)]).toEqual([one.posts, one.expect])
@@ -828,11 +842,11 @@ test('a launcher\'s options are read with their values: python\'s -W, a shell\'s
 
 test('the git commands that make a commit, and the options that make them make none', () => {
   for (const [sub, args] of [['commit', []], ['commit-tree', ['HEAD^{tree}']], ['merge', ['main']], ['merge', ['--continue']], ['cherry-pick', ['abc']],
-    ['revert', ['HEAD']], ['am', ['x.patch']], ['rebase', ['main']], ['pull', []], ['pull', ['--rebase', '--ff-only']], ['filter-branch', []], ['subtree', ['add']]] as const) {
+    ['revert', ['HEAD']], ['am', ['x.patch']], ['rebase', ['main']], ['pull', []], ['pull', ['--rebase', '--ff-only']], ['pull', ['--ff-only']], ['filter-branch', []], ['subtree', ['add']]] as const) {
     expect(makesCommit(sub, args), `${sub} ${args.join(' ')}`).toBe(true)
   }
-  for (const [sub, args] of [['merge', ['--abort']], ['merge', ['--no-commit', 'main']], ['cherry-pick', ['-n', 'abc']], ['cherry-pick', ['-xn', 'abc']],
-    ['revert', ['--no-commit', 'HEAD']], ['am', ['--abort']], ['rebase', ['--abort']], ['pull', ['--ff-only']], ['stash', []], ['stash', ['pop']],
+  for (const [sub, args] of [['merge', ['--abort']], ['merge', ['--no-commit', '--no-ff', 'main']], ['merge', ['--no-ff', '--no-commit', 'main']], ['merge', ['--no-commit', 'HEAD']], ['cherry-pick', ['-n', 'abc']], ['cherry-pick', ['-xn', 'abc']],
+    ['revert', ['--no-commit', 'HEAD']], ['am', ['--abort']], ['rebase', ['--abort']], ['stash', []], ['stash', ['pop']],
     ['reset', ['--hard']], ['update-ref', ['HEAD', 'abc']], ['status', []]] as const) {
     expect(makesCommit(sub, args), `${sub} ${args.join(' ')}`).toBe(false)
   }
@@ -841,10 +855,11 @@ test('the git commands that make a commit, and the options that make them make n
   for (const line of ['cherry-pick -Xignore-space-change abc', 'cherry-pick -X ignore-space-change abc', 'cherry-pick -mn abc',
     'cherry-pick --strategy-option -n abc', 'cherry-pick --strategy-opt -n abc', 'cherry-pick -n --commit abc', 'revert -Sn HEAD',
     'merge --no-commit --commit --no-ff --no-edit topic', 'merge -m --no-commit topic', 'merge -n topic', 'merge -- --no-commit',
-    'merge --no-commit --comm topic', 'pull --ff-only --ff', 'pull --ff-only --rebase', 'pull --ff-only -r', 'pull --ff-only --reb',
+    'merge --no-commit --comm topic', 'merge --no-commit topic', 'merge --no-commit --ff topic', 'merge --no-commit --no-ff --ff topic', 'merge --no-commit --ff-only topic', 'merge --no-commit', 'pull --ff-only --ff', 'pull --ff-only --rebase', 'pull --ff-only -r', 'pull --ff-only --reb',
+    // a pull moves HEAD in a shared checkout whatever it is told: a fast-forward only too
+    'pull --ff --ff-only', 'pull --ff-only --rebase=false', 'pull --rebase --ff-only --no-rebase', 'pull -X ours --ff-only', 'pull --ff-only origin main',
     'am --directory --abort x.patch', 'rebase --exec --abort main', 'rebase -x --abort main']) expect(reads(line), line).toBe(true)
-  for (const line of ['cherry-pick -m 1 -n abc', 'cherry-pick --commit -n abc', 'merge --commit --no-commit topic', 'pull --ff --ff-only',
-    'pull --ff-only --rebase=false', 'pull --rebase --ff-only --no-rebase', 'pull -X ours --ff-only', 'am --show-current-patch=diff',
+  for (const line of ['cherry-pick -m 1 -n abc', 'cherry-pick --commit -n abc', 'merge --commit --no-commit --no-ff topic', 'merge --no-commit @', 'merge --no-ff --no-commit topic', 'am --show-current-patch=diff',
     'rebase --edit-todo', 'revert -n HEAD']) expect(reads(line), line).toBe(false)
   expect(closesAfter('git commit -m "a)" ) > out')).toEqual({ text: 'git commit -m "a)"  > out', closes: 1 })
   expect(closesAfter('a=(1 2) b\\))')).toEqual({ text: 'a=(1 2) b\\)', closes: 1 })
@@ -861,6 +876,19 @@ test('a post keeps the fields board.py adds only in their own shape, and an exce
   // parsePosts goes through the same check
   const line = JSON.stringify({ seq: 1, agent: 'w', text: 'READY', time: 't', to: [], revision: a, base: b, except: [c, 'x'], conflicts: {} })
   expect(parsePosts(line, {})[0]).toEqual({ seq: 1, agent: 'w', text: 'READY', time: 't', to: [], revision: a, base: b })
+})
+
+test('a post keeps the question, reply, coverage, verdict and answer fields the board recorded, each in its own shape', () => {
+  const verdict = { outcome: 'fail', raised: [{ id: 'F1', evidence: 'x', revision: 'r' }, { evidence: 'no id' }], rulings: { F0: 'resolved', F9: 'maybe' } }
+  expect(postFields(verdict)).toEqual({ outcome: 'fail', raised: [{ id: 'F1', evidence: 'x', revision: 'r' }], rulings: { F0: 'resolved' } })
+  const ready = { ask: false, re: [3, 'x', 0, 7], uncovered: ['the sheet', 2], answers: { F1: { status: 'fixed', evidence: 'e' }, F2: { status: 'later' } }, declares: ['rewrite: a.ts'] }
+  expect(postFields(ready)).toEqual({ ask: false, re: [3, 7], uncovered: ['the sheet'], answers: { F1: { status: 'fixed', evidence: 'e' } }, declares: ['rewrite: a.ts'] })
+  expect(postFields({ ask: 'yes', re: 3, uncovered: 'x', outcome: 'won', raised: {}, rulings: [], answers: [], declares: 'x' })).toEqual({})
+  // the verdict icon reads the recorded outcome, not the words, once the line has gone through parsePosts
+  const line = JSON.stringify({ seq: 1, agent: 'v', text: 'All good, I think', time: 't', to: [], outcome: 'fail', ask: true })
+  const [post] = parsePosts(line, {})
+  expect(post?.ask).toBe(true)
+  expect(verdictOf(post!)?.label).toBe('NOT PASSED')
 })
 
 test('a turn that runs past any count keeps what its steps were charged until it ends; only an ended agent\'s turn goes', () => {
@@ -1153,6 +1181,12 @@ test('guard regressions (#1-#4): parameter-expansion quote flip, unclosed quotes
   }
 })
 
+test('a member marks its own post a hand-back with --handback; one in another member\'s name is still refused', () => {
+  const worker = { role: 'worker' as const, last_read_seq: 0 }
+  expect(actsAsAnother('python3 /p/board.py /r/.swarm/x-20260101-000000 post parser --no-ask --handback "@coordinator half done"', 'parser', worker)).toBeUndefined()
+  expect(actsAsAnother('python3 /p/board.py /r/.swarm/x-20260101-000000 post lexer --no-ask --handback "@coordinator half done"', 'parser', worker)).toContain('acts only as itself')
+})
+
 test('guard and roster regressions (#5-#8): BOARD_CALL/actsAsAnother false positives, silent read-only exclusion, and duplicate landed accounting', () => {
   // #5: python without 3, --check-hash-based-pycs, and quoted case patterns in WRAPPER
   expect(boardCalls('python /p/board.py /r/.swarm/x-20260101-000000 show').map(c => c.action)).toEqual(['show'])
@@ -1408,14 +1442,11 @@ test('a wait on a substring process match is caught; an exact match or a single 
     'for i in $(seq 1 55); do pgrep -f "[x]codebuild" >/dev/null || break; sleep 10; done; ls build.sh',
     'while pgrep -f xcodebuild >/dev/null; do sleep 10; done',
     'until ! pgrep -lf xcodebuild; do :; done',
-    'sleep 30; pgrep -u me -f xcodebuild',
     // an -x in a comment, in the pattern or in a later command excuses nothing
     "while pgrep -f '[x]codebuild' # use -x later\ndo sleep 10; done",
     'while pgrep -f "xcodebuild -exportArchive"; do sleep 5; done',
     'while pgrep -f xcodebuild; do sleep 5; done; tar -xf a.tar',
     'while pgrep --full xcodebuild; do sleep 5; done',
-    // a long option's value is no pattern: the -f after it still counts
-    'sleep 1; pgrep --uid 1000 -f xcodebuild',
     'P=pgrep; while $P -f xcodebuild; do sleep 5; done; echo pgrep -f done',
     `sh -c 'while pgrep -f xcodebuild; do sleep 5; done'`,
     // a later value does not undo an earlier one, and a wrapper's own value is no command
@@ -1424,6 +1455,14 @@ test('a wait on a substring process match is caught; an exact match or a single 
     // an -x inside a valued option's attached value is no -x
     'while pgrep -ux -f xcodebuild; do sleep 1; done',
     'while pgrep -Gx -f xcodebuild; do sleep 1; done',
+    // a loop opened in a subshell, a group, an `if`, after `!` or `time`, or a function calling itself, still waits
+    '( while pgrep -f x; do sleep 1; done )',
+    '{ while pgrep -f x; do sleep 1; done; }',
+    'if true; then while pgrep -f x; do sleep 1; done; fi',
+    '! while pgrep -f x; do sleep 1; done',
+    'time while pgrep -f x; do sleep 1; done',
+    'f(){ pgrep -f x && { sleep 1; f; }; }; f',
+    'function f { pgrep -f x && sleep 1 && f; }; f',
   ]) expect([stuck, waitsOnLooseMatch(stuck)]).toEqual([stuck, true])
   for (const fine of [
     'while pgrep -x xcodebuild >/dev/null; do sleep 10; done',
@@ -1431,6 +1470,9 @@ test('a wait on a substring process match is caught; an exact match or a single 
     'pgrep -fl "xcodebuild -" | head -2; ./build.sh',
     'while kill -0 "$pid" 2>/dev/null; do sleep 5; done',
     'sleep 1; pgrep xcodebuild',
+    // one look after one sleep waits on nothing: no loop depends on the lookup
+    'sleep 30; pgrep -u me -f xcodebuild',
+    'sleep 1; pgrep --uid 1000 -f xcodebuild',
     // `sleep` as the pattern looked for is no wait
     'pgrep -fl sleep',
     'pgrep -f "while true" | head -1',
@@ -2141,4 +2183,148 @@ test('memberBee sprites stay on a crisp pixel grid with clean badge clearance an
       expect(svg).not.toContain('33%{transform:translateX(-1px)}66%{transform:translateX(1px)}')
     }
   }
+})
+
+test('SHELL-1/SHELL-5: a board call reads its action and run folder as the shell hands them to python', () => {
+  const run = '/project/.swarm/demo-20261116-101010'
+  for (const action of ['read', '"read"', "'read'"]) {
+    const [call] = boardCalls(`python3 /p/board.py ${run} ${action} coordinator`)
+    expect([call?.action, call?.rest]).toEqual(['read', 'read coordinator'])
+  }
+  // and a member's command that launches the board with an action it cannot read is refused, not passed
+  for (const action of ['re"ad"', '"read"x', '"read']) {
+    expect(actsAsAnother(`python3 /p/board.py ${run} ${action} coordinator`, 'parser', { role: 'worker', last_read_seq: 0 }), action).toContain('a board command is checked only when')
+  }
+  expect(boardCalls(`python3 /p/board.py "${run}" "post" parser "hello"`)[0]?.subarg).toBe('parser')
+  // a quote that does not close around the whole action word, or that glues more word to it, is no action: fail closed
+  for (const action of ['"read"x', '"read\'', 're"ad"', '"re ad"', '"read']) expect(boardCalls(`python3 /p/board.py ${run} ${action} coordinator`), action).toEqual([])
+  // the run folder is one literal word however it is quoted: `\$` in double quotes is a dollar sign
+  const dollars = '/tmp/a$b/.swarm/demo-20261116-101010'
+  for (const folder of [`"/tmp/a\\$b/.swarm/demo-20261116-101010"`, `'${dollars}'`, `/tmp/a\\$b/.swarm/demo-20261116-101010`]) {
+    expect(boardCalls(`python3 /p/board.py ${folder} read parser`)[0]?.dir, folder).toBe(dollars)
+  }
+  // a backslash that escapes nothing in double quotes stays a backslash
+  expect(boardCalls('python3 /p/board.py "/tmp/a\\b/.swarm/demo-20261116-101010" read parser')[0]?.dir).toBe('/tmp/a\\b/.swarm/demo-20261116-101010')
+})
+
+test('a held board script starts a run only when its own action is init', () => {
+  expect(runsHeldInit('S=/p/board.py; python3 $S /project/.swarm/next init "Next"')).toBe(true)
+  expect(runsHeldInit('S=/p/board.py; uv run $S /project/.swarm/next init "Next"')).toBe(true)
+  for (const command of ['S=/p/board.py; python3 $S /project/.swarm/next post coordinator init', 'S=/p/board.py; python3 $S init status', 'S=/p/board.py; python3 $S /project/.swarm/init status',
+    'S=/p/board.py; python3 $S /project/.swarm/next post coordinator "init"', 'S=/p/board.py; echo $S x init']) expect(runsHeldInit(command), command).toBe(false)
+})
+
+test('SHELL-2: a sleep beside a process lookup is no wait unless a loop depends on the lookup', () => {
+  for (const once of ['sleep 30; pgrep -u me -f xcodebuild', 'sleep 1; pgrep --uid 1000 -f xcodebuild', 'sleep 2 && pgrep -fl xcodebuild | head -1']) {
+    expect(waitsOnLooseMatch(once), once).toBe(false)
+  }
+  for (const waits of ['while sleep 1; do pgrep -f xcodebuild || break; done', 'until ! pgrep -f xcodebuild; do :; done',
+    "while true; do sh -c 'pgrep -f xcodebuild' || break; sleep 1; done"]) {
+    expect(waitsOnLooseMatch(waits), waits).toBe(true)
+  }
+})
+
+test('SHELL-3: only a merge of HEAD into itself is no commit and no move; any other fast-forward still moves the shared branch', async () => {
+  for (const line of ['merge --ff-only HEAD', 'merge --ff-only @', 'merge --ff-only HEAD HEAD', 'merge --ff-only -m note HEAD', 'merge --ff-only -- HEAD']) {
+    expect(makesCommit(line.split(' ')[0]!, line.split(' ').slice(1)), line).toBe(false)
+  }
+  for (const line of ['merge HEAD', 'merge --ff HEAD', 'merge --ff-only HEAD topic', 'merge --ff-only topic', 'merge --ff-only HEAD~1', 'merge --ff-only --no-ff HEAD',
+    'merge --ff-only', 'merge --ff-only HEAD --ff', 'merge --ff-only -m HEAD', 'merge --ff-only origin/HEAD']) {
+    expect(makesCommit(line.split(' ')[0]!, line.split(' ').slice(1)), line).toBe(true)
+  }
+  const $ = mockGuardEngine()
+  expect(await commitsInSharedCheckout($, 'git merge --ff-only HEAD', '/project/sub')).toBe(false)
+  expect(await commitsInSharedCheckout($, 'git merge --ff-only topic', '/project/sub')).toBe(true)
+  expect(await commitsInSharedCheckout($, 'git pull --ff-only', '/project/sub')).toBe(true)
+})
+
+test('SHELL-4: the words an echo or printf prints are no program, and what a shell is handed still is', async () => {
+  const $ = mockGuardEngine()
+  const printed = ["echo sh -c 'git commit -m x'", "echo eval 'git commit -m x'", "printf '%s\\n' bash -c 'git commit -m x'", "echo watch 'git commit -m x'",
+    "FOO=1 echo sh -c 'git commit -m x'", "command echo sh -c 'git commit -m x'"]
+  for (const line of printed) {
+    expect(scriptsRun(line), line).toEqual([line])
+    expect(await commitsInSharedCheckout($, line, '/project/sub'), line).toBe(false)
+  }
+  // an executable position is read as before: a pipe into a shell, a substitution, eval, a function or alias named echo
+  for (const line of ["echo x | sh -c 'git commit -m x'", 'echo $(git commit -m x)', 'echo `git commit -m x`', "echo hi; eval 'git commit -m x'",
+    "echo hi && sh -c 'git commit -m x'", "echo() { sh -c 'git commit -m x'; }; echo hi", "alias echo='sh -c'; echo 'git commit -m x'",
+    'echo() { eval "$@"; }; echo git commit -m x', "echo \"$(sh -c 'git commit -m x')\"", "echo sh -c 'git commit -m x' | sh"]) {
+    expect(await commitsInSharedCheckout($, line, '/project/sub'), line).toBe(true)
+  }
+  expect(scriptsRun("echo x | sh -c 'git commit -m x'")).toContain('git commit -m x')
+  expect(scriptsRun("echo hi; eval 'git commit -m x'")).toContain('git commit -m x')
+  // a sourced file may make echo or printf anything: what they print is read as a program again
+  for (const line of ["source defs.sh; echo eval 'git commit -m x'", ". ./defs.sh && printf '%s' sh -c 'git commit -m x'", "if true; then . defs; fi; echo eval 'git commit -m x'"]) {
+    expect(scriptsRun(line), line).toContain('git commit -m x')
+    expect(await commitsInSharedCheckout($, line, '/project/sub'), line).toBe(true)
+  }
+  // a source behind a wrapper or a quote, and a builtin turned off or a name pointed elsewhere, make the printer anything too
+  for (const line of ["builtin source defs.sh; echo eval 'git commit -m x'", "command . ./defs.sh; echo eval 'git commit -m x'",
+    "eval '. ./defs.sh'; echo eval 'git commit -m x'", "enable -n echo; hash -p /bin/sh echo; echo -c 'git commit -m x'",
+    "functions[echo]='eval \"$*\"'; echo 'git commit -m x'", "BASH_ALIASES[echo]=eval; echo 'git commit -m x'",
+    `BASH_ENV=./defs.sh bash -c "echo eval 'git commit -m x'"`]) {
+    expect(await commitsInSharedCheckout($, line, '/project/sub'), line).toBe(true)
+  }
+  expect(scriptsRun("builtin source defs.sh; echo eval 'git commit -m x'")).toContain('git commit -m x')
+  expect(scriptsRun(`BASH_ENV=./defs.sh bash -c "echo eval 'git commit -m x'"`)).toContain('git commit -m x')
+  expect(scriptsRun("git hash-object x; echo sh -c 'git commit -m x'")).toEqual(["git hash-object x; echo sh -c 'git commit -m x'"])
+  expect(scriptsRun("../defs.sh; echo eval 'git commit -m x'")).toEqual(["../defs.sh; echo eval 'git commit -m x'"])
+  expect(scriptsRun("./defs.sh; echo eval 'git commit -m x'")).toEqual(["./defs.sh; echo eval 'git commit -m x'"])
+  // a sourced file alone refuses nothing that names no commit where a printer could run it
+  for (const line of ['source x && git log | grep merge', '. ./env.sh && echo done', ". ./env.sh && git -C /tmp/wt commit -m x"]) {
+    expect(await commitsInSharedCheckout($, line, '/project/sub'), line).toBe(false)
+  }
+})
+
+test('BUDGET-1: a small figure counts as a budget only where its own clause asks for one', () => {
+  expect(figuresIn('raise the 5,000-token cap to 8,000')).toEqual([5_000, 8_000])
+  expect(figuresIn('set the token budget to 6000')).toEqual([6_000])
+  expect(figuresIn('lower the limit to 800 tokens')).toEqual([800])
+  // an amount to add stands right after "by" and is no total; incrementsIn holds it for `budget=+N`
+  for (const text of ['bump the budget by 2k tokens', 'raise it by 500k', 'increase the cap by 20,000', 'extend the budget by 1.5M']) expect(figuresIn(text), text).toEqual([])
+  expect([incrementsIn('bump the budget by 2k tokens'), incrementsIn('raise it by 500k'), incrementsIn('extend the budget by 1.5M')]).toEqual([[2_000], [500_000], [1_500_000]])
+  expect(figuresIn('set the budget to 2k tokens')).toEqual([2_000])
+  expect(figuresIn('limit of 2k')).toEqual([2_000])
+  expect(incrementsIn('set the budget to 2M')).toEqual([])
+  for (const text of ['split the work by 200k lines', "don't raise it by 500k", 'group by 8,000 tokens']) expect(incrementsIn(text), text).toEqual([])
+  expect(figuresIn('give it 3M and cap it at 8,000 tokens')).toEqual([3_000_000, 8_000])
+  // an incidental small number, or one in another sentence than the request, is no budget
+  for (const text of ['use 3 workers on #1361 and 0.7 lambda', 'wait 5 minutes', 'raise the budget, then use 3 workers', 'it took 8,000 tokens to read; cap the workers at 5',
+    'the limit of 5 retries', 'budget is fine. Use 8,000 lines of context', "don't raise the cap to 8,000", 'do not set the budget to 6000 tokens']) {
+    expect(figuresIn(text), text).toEqual([])
+  }
+})
+
+test('BUDGET-2: a figure with another unit, or an increment with no budget in it, authorises nothing', () => {
+  for (const text of ['Raise the timeout by 5,000 ms', 'raise the timeout by 5,000', 'increase it by 5,000 ms', 'raise the budget by 20,000 lines', 'extend the cap by 50%']) expect(incrementsIn(text), text).toEqual([])
+  expect([incrementsIn('raise the budget by 5,000'), incrementsIn('raise it by 500k'), incrementsIn('raise the timeout by 5,000 tokens')]).toEqual([[5_000], [500_000], [5_000]])
+  for (const text of ['Set the limit to 2,000 rows', 'set the cap to 3,000 files', 'limit of 2k lines']) expect(figuresIn(text), text).toEqual([])
+  for (const text of ['set the limit to 20,000 rows', 'wait 30,000 ms', 'cap it at 50,000 lines']) expect(figuresIn(text), text).toEqual([])
+  expect([figuresIn('set the budget to 20,000'), figuresIn('set the limit to 20,000 tokens')]).toEqual([[20_000], [20_000]])
+  expect([figuresIn('Set the token limit to 2,000'), figuresIn('set the budget to 3M'), figuresIn('set the limit to 2,000 tokens')]).toEqual([[2_000], [3_000_000], [2_000]])
+})
+
+test('a closed run names each member\'s last report by the post\'s fields, and by its first word only when it has none', () => {
+  const reports = [
+    // the kind decides, whatever the words say
+    { seq: 1, agent: 'w', text: 'Parser done.', time: 't', kind: 'ready' },
+    { seq: 2, agent: 'w2', text: 'READY after all? No, withdrawing.', time: 't', kind: 'revise' },
+    // a post the coordinator wrote about another member is no report of the coordinator's
+    { seq: 3, agent: 'coordinator', text: 'READY inv\nConfirmed inv\'s finding #1.', time: 't', kind: 'ready', subject: 'inv' },
+    // legacy: a post with neither field is read by its first word
+    { seq: 4, agent: 'old', text: 'READY\ndone', time: 't' },
+    // a plain post of 0.4.12 on (it has `ask`) is no report, whatever its first word
+    { seq: 5, agent: 'plain', text: 'FINDING: the lexer drops tabs', time: 't', ask: false },
+  ].map(post => JSON.stringify(post)).join('\n')
+  const ended = parse('/project/.swarm/demo-20261116-101010', reports, JSON.stringify({
+    title: 'Closed', closed: true,
+    members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, w: { role: 'worker', last_read_seq: 0 }, w2: { role: 'worker', last_read_seq: 0 },
+      inv: { role: 'worker', profile: 'investigator', last_read_seq: 0 }, old: { role: 'worker', last_read_seq: 0 },
+      plain: { role: 'worker', profile: 'investigator', last_read_seq: 0 } },
+  }), [], 300)
+  expect(ended.members.map(m => [m.name, m.detail])).toEqual([
+    ['coordinator', ''], ['w', 'Last report: READY (#1)'], ['w2', 'Last report: REVISE (#2)'], ['inv', 'No outcome recorded'], ['old', 'Last report: READY (#4)'],
+    ['plain', 'No outcome recorded'],
+  ])
 })

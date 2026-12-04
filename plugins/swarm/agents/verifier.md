@@ -24,12 +24,12 @@ The board is the only place the team talks. Every member can read it, so write f
 - Post: pass the text on stdin with a quoted heredoc, so the shell expands nothing in it:
 
   ```
-  BOARD post <your-name> <<'EOF'
+  BOARD post <your-name> --ask <<'EOF'
   @parser parser.test.ts:41 fails: expected parseDate("") to throw, got Invalid Date. Command: npm test -- parser
   EOF
   ```
 
-- Give a verdict with the `verdict` action, never in a post: its fields are on the tool, and with the BOARD command the same JSON object goes on stdin:
+- Give a verdict with the `verdict` action, never in a post: its fields are on the tool, and with the BOARD command the same JSON object goes on stdin. `re` (CLI `--re=N[,N]`) names the questions the verdict answers:
 
   ```
   BOARD verdict <your-name> <<'EOF'
@@ -37,9 +37,9 @@ The board is the only place the team talks. Every member can read it, so write f
   EOF
   ```
 
-- The board tool (`mcp__swarm__board`) runs the same commands under your own name: action `read`, `show` (with `member` or `seq`), `post` (with `text`), `verdict` and `status`. Use it first; when it is missing or goes unanswered, use the BOARD command.
+- The board tool (`mcp__swarm__board`) runs the same commands under your own name: action `read`, `show` (with `member` or `seq`), `post` (with `text` and `ask`, and `re` when answering), `verdict` and `status`. Use it first; when it is missing or goes unanswered, use the BOARD command.
 - A post reaches the members it mentions: `@name`, `@group`, or `@all`. A post with no mention wakes nobody.
-- Cite `re #N` when answering a question post so the board clears the right question. In native mode, never use `SendMessage` to coordinate with peers; respond with `SendMessage` only when Claude sends a native shutdown request.
+- Every `post` says whether it asks: `--ask` only when it needs an answer from the member it addresses, else `--no-ask` (tool field `ask`, required). Answer a question with `--re=N` (tool field `re: [N]`): only that closes a question. In native mode, never use `SendMessage` to coordinate with peers; respond with `SendMessage` only when Claude sends a native shutdown request.
 
 ## How you work
 

@@ -2,8 +2,8 @@
 // as the shell runs it. Needs the engine only for the file system and git.
 import type { EngineInterface } from 'claude-code'
 
-import { boardCalls, CASE_PATTERN, closesAfter, COMMITTING, GIT_BUILTINS, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, RUNNERS, scanShell, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, UNREAD, unwrap, withoutRedirects } from './command'
-import type { Roster } from './roster'
+import { boardCalls, CASE_PATTERN, closesAfter, COMMITTING, PRINTERS, printersMayRun, GIT_BUILTINS, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, RUNNERS, scanShell, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
+import { pathCovers, type Roster } from './roster'
 
 export function normalizePath(p: string): string {
   const isAbs = p.startsWith('/')
@@ -413,6 +413,9 @@ async function inspectBash($: EngineInterface, command: string, cwd: string, che
       }
       return !checkLimit && NAMES_COMMIT.test(`git ${args.join(' ')}`) ? HIT : end(here)
     }
+    // A file the line sources, or a rebinding of the name (`enable -n`, `hash -p`, zsh's `functions[echo]=`), may make
+    // `echo` or `printf` run what they print: one that names a commit is refused.
+    if (!checkLimit && PRINTERS.includes(name) && printersMayRun(command) && NAMES_COMMIT.test(args.join(' '))) return HIT
     // A command this does not know (or a strict wrapper whose flag could not be read) that runs git or a shell after
     // it is a commit when it names one, when its shell script commits, or when its further words come from its input.
     if (!checkLimit && !INERT.has(name)) {
@@ -661,6 +664,15 @@ async function inspectBash($: EngineInterface, command: string, cwd: string, che
 
 // pgrep's options that take a value of their own: the word after one is no pattern and no flag.
 const PGREP_VALUED = 'dFgGPstuU'
+// A loop keyword in command position anywhere (in a subshell, a group, an `if`, after `!` or `time`), or a function
+// definition; fails closed, as the statement reading misses those forms.
+// Matches "( while", "{ until", "then for", "! while", "time while", "f(){", "function f"; rejects "sleep 1; pgrep -f x".
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5B%28%7B%21%3B%26%7C%5Cn%5D%7C%5Cb%28%3F%3Atime%7Cthen%7Cdo%7Celse%29%5Cs%29%5Cs%2A%28%3F%3Awhile%7Cuntil%7Cfor%7Cselect%29%5Cb%7C%5B%5Cw.-%5D%5Cs%2A%5C%28%5Cs%2A%5C%29%7C%5Cbfunction%5Cs&flags=gm&testString=%28%20while%20pgrep%0A%7B%20until%20x%0Aif%20a%3B%20then%20for%20i%0A%21%20while%20x%0Atime%20while%20x%0Af%28%29%7B%20x%3B%20%7D%0Afunction%20f%0Asleep%201%3B%20pgrep%20-f%20x
+const LOOP_OR_FUNCTION = /(?:^|[({!;&|\n]|\b(?:time|then|do|else)\s)\s*(?:while|until|for|select)\b|[\w.-]\s*\(\s*\)|\bfunction\s/
+// A word of a function's head, before its body's first command.
+// Matches "function", "f()", "f(){", "()", "f()(", "{" and "("; rejects "pgrep" and "(x)".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Afunction%7C%5B%5Cw.%3A-%5D%2A%5C%28%5C%29%5B%7B%28%5D%3F%7C%5B%7B%28%5D%29%24&flags=gm&testString=function%0Af%28%29%0Af%28%29%7B%0A%28%29%0Af%28%29%28%0A%7B%0A%28%0Apgrep%0A%28x%29
+const FUNCTION_HEAD = /^(?:function|[\w.:-]*\(\)[{(]?|[{(])$/
 const assignment = /^([A-Za-z_]\w*)=([\s\S]*)$/
 const variableWord = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})$/
 
@@ -745,22 +757,34 @@ export function hasHiddenBoardLimit(command: string): boolean {
 }
 
 /**
- * Whether a command waits (a loop or a sleep) on a `pgrep -f` that is not exact (`-x`). Such a pattern matches any
- * command line that contains it, so a wait for `xcodebuild` never ends while an `xcodebuildmcp` server runs.
- * Read off the words of every script the command runs. A wait is a `sleep` run as a command or a statement that
- * opens a loop, not the word in an argument. `-f` counts wherever it stands; `-x` only before the pattern, so one in
- * the pattern, in a comment or in a later command excuses nothing.
+ * Whether a command waits on a `pgrep -f` that is not exact (`-x`). Such a pattern matches any command line that
+ * contains it, so a wait for `xcodebuild` never ends while an `xcodebuildmcp` server runs.
+ * Read off the words of every script the command runs. A wait that depends on the lookup is a loop (`while`, `until`,
+ * `for`, `select`) or a function, which can call itself: a `sleep` beside a lookup counts as one when the command opens
+ * a loop anywhere or defines a function. A lone `sleep` and a lone lookup with neither are two commands, one look.
+ * `-f` counts wherever it stands; `-x` only before the
+ * pattern, so one in the pattern, in a comment or in a later command excuses nothing.
  */
 export function waitsOnLooseMatch(command: string): boolean {
-  if (!/\b(?:sleep|while|until)\b/.test(command)) return false
-  let waits = false
+  // A command cut short while read is refused whole, whatever words it holds: `sleep` still lets it through to that.
+  if (!/\b(?:sleep|while|until|for|select)\b/.test(command)) return false
+  let loops = false
   let loose = false
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return true
+  // A loop opened anywhere, or a function that can call itself, turns a `sleep` beside the lookup into a wait.
+  if (/\bsleep\b/.test(command) && LOOP_OR_FUNCTION.test(command)) loops = true
   for (const { text, words } of statements) {
-    const at = executableIndex(words)
+    const start = executableIndex(words)
+    // The lookup that opens a function's body (`f(){ pgrep`, `function f { pgrep`) is read past the head: the name
+    // after `function` and every head word.
+    const body = words.slice(start).findIndex((word, i, all) => !FUNCTION_HEAD.test(word) && all[i - 1] !== 'function')
+    const at = body < 0 ? words.length : start + body
     const names = expand(words[at] ?? '').map(word => word.replace(/^.*\//, ''))
-    if (names.includes('sleep') || /^\s*(?:while|until)\b/.test(text)) waits = true
+    // A statement that opens a loop is a wait that can depend on the lookup; a `sleep` beside it is no wait of its own.
+    // Matches "while pgrep -f x", "until ! pgrep -f x", "for i in 1 2", "select a in b"; rejects "sleep 1" and "echo while".
+    // https://regex101.com/?flavor=javascript&regex=%5E%5Cs%2A%28%3F%3Awhile%7Cuntil%7Cfor%7Cselect%29%5Cb&flags=gm&testString=while%20pgrep%20-f%20x%0Auntil%20%21%20pgrep%20-f%20x%0Afor%20i%20in%201%202%0Aselect%20a%20in%20b%0Asleep%201%0Aecho%20while
+    if (/^\s*(?:while|until|for|select)\b/.test(text)) loops = true
     if (names.includes('pgrep') || names.includes('pkill')) {
       let full = false
       let exact = false
@@ -791,7 +815,7 @@ export function waitsOnLooseMatch(command: string): boolean {
       if (full && !exact) loose = true
     }
   }
-  return waits && loose
+  return loose && loops
 }
 
 // The board commands a member may type in Bash: reading, and its own posts and reports, as the board tool takes
@@ -945,3 +969,13 @@ export function actsAsAnother(
   return undefined
 }
 
+export function parsePaths(raw?: string): string[] {
+  return (raw ?? '')
+    .split(',')
+    .map(p => p.trim().replace(TRAILING_SLASHES, ''))
+    .filter(Boolean)
+}
+
+export function pathsOverlap(a: string[], b: string[]): boolean {
+  return a.some(pa => b.some(pb => pathCovers(pa, pb) || pathCovers(pb, pa)))
+}

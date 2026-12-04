@@ -24,28 +24,22 @@ import time
 import uuid
 
 sys.dont_write_bytecode = True
-from board import atomic_write, verdict_word, dependencies, latest_reports, ledger, load, load_state, private, readiness, save, shown, unfenced, withdrawn_in
-
-GIT_ENV_STRIP = {
-    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
-}
-
+from common import GIT_ENV_STRIP, atomic_write, clean_env, git  # noqa: F401,E402  (re-exported: tests patch these names here)
+from board import verdict_word, dependencies, latest_reports, ledger, load, load_state, private, readiness, save, shown, unfenced, withdrawn_in
 
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
-
-
-def clean_env():
-    return {k: v for k, v in os.environ.items() if k not in GIT_ENV_STRIP}
 
 
 def linked_worktrees(root):
     """Registered linked worktrees inside the repository, as paths Git names them from its root: they are other
     checkouts, not this one's source."""
-    out = git(root, "worktree", "list", "--porcelain", optional=True) or b""
+    # NUL-ended records: a path may hold a newline. Git before 2.36 has no -z, and its newline form still serves the rest.
+    out, end = git(root, "worktree", "list", "--porcelain", "-z", optional=True), b"\0"
+    if out is None:
+        out, end = git(root, "worktree", "list", "--porcelain", optional=True) or b"", b"\n"
     top = Path(os.fsdecode(root)).resolve()
     inside = []
-    for line in out.split(b"\n"):
+    for line in out.split(end):
         if line.startswith(b"worktree "):
             try:
                 rel = Path(os.fsdecode(line[9:])).resolve().relative_to(top)
@@ -83,25 +77,6 @@ def stage_verified(root, skip, index):
 def in_worktree(name, worktrees):
     parts = name.rstrip(b"/").split(b"/")
     return any(parts[:len(w)] == w for w in worktrees)
-
-
-def git(path, *args, optional=False, index=None, data=None):
-    try:
-        # Git translates its messages; toplevel() reads one, so they are asked for untranslated.
-        env = clean_env()
-        env["LC_ALL"] = "C"
-        if index:  # an index of the caller's own, the repository's left as it is
-            env["GIT_INDEX_FILE"] = index
-        result = subprocess.run(["git", "-C", str(path), *args], capture_output=True, env=env, input=data)
-    except FileNotFoundError:
-        if optional:
-            return None
-        raise ValueError("Git is required for isolated verification") from None
-    if result.returncode == 0:
-        return result.stdout
-    if optional:
-        return None
-    raise ValueError(result.stderr.decode(errors="replace").strip() or "git failed")
 
 
 def trial_merge(project, base, revision, others):
@@ -481,7 +456,7 @@ INDENT_SENSITIVE = re.compile(r"(\.(py|pyi|ya?ml|mk|mdx?|coffee|haml|pug|slim)$)
 # Lockfiles and build output are written by tools: never a worker's choice of formatting.
 GENERATED = re.compile(r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Cargo\.lock|uv\.lock)$"
                        r"|\.min\.js$|(^|/)(dist|build)/")
-SOURCE_GLOBS = ("*.py", "*.pyi", "*.ts", "*.tsx", "*.js", "*.jsx", "*.mjs", "*.cjs")
+SOURCE_GLOBS = ("*.py", "*.pyi", "*.ts", "*.tsx", "*.js", "*.jsx", "*.mjs", "*.cjs", "*.swift", "*.rs", "*.go")
 # Every setting that changes the shape of diff or grep output is pinned, so that no configuration of the user's or the
 # repository's can make the parser below see nothing and pass a broken change.
 GIT_PINNED = ("-c", "color.ui=never", "-c", "color.diff=never", "-c", "color.grep=never", "-c", "diff.noprefix=false",
@@ -492,6 +467,15 @@ PY_DEFINITION = re.compile(r"(?:async\s+)?(?:def|class)\s+([A-Za-z]\w*)\b", re.A
 TS_EXPORT = re.compile(r"\s*export\s+(?:(?:default|declare|async|abstract)\s+)*(?:function\s*\*?\s*|class\s+|"
                        r"(?:const\s+enum|const|let|var|enum|type|interface)\s+)([A-Za-z_$][\w$]*)\b", re.ASCII)
 NAME = r"[A-Za-z_$][\w$]*"
+# Unindented lines only (top level). Swift: not private/fileprivate, which no modifier below matches. Rust: `pub`, also
+# `pub(crate)`. Go: a capital letter is the export, and a method (`func (r T) Name`) does not match.
+DEFINITIONS = {
+    ".swift": re.compile(r"(?:(?:public|open|internal|final|indirect|@\w+(?:\([^)]*\))?)\s+)*"
+                         r"(?:func|class|struct|enum|protocol|actor|typealias|let|var)\s+([A-Za-z_]\w*)\b", re.ASCII),
+    ".rs": re.compile(r"pub(?:\([^)]*\))?\s+(?:(?:async|unsafe|const|extern(?:\s+\"[^\"]*\")?)\s+)*"
+                      r"(?:fn|struct|enum|trait|type|const|static(?:\s+mut)?|mod)\s+([A-Za-z_]\w*)\b", re.ASCII),
+    ".go": re.compile(r"(?:func|type|var|const)\s+([A-Z]\w*)\b", re.ASCII),
+}
 
 
 def _bare(value):
@@ -500,11 +484,17 @@ def _bare(value):
     return (value[2:] if value.startswith("./") else value).rstrip(",;.:)`'\"")
 
 
+def _structured(source):
+    """Whether SOURCE declares by its fields, each target exact: a READY posted with the ready action's, or the
+    coordinator's --allow lines as `check_hygiene` passes them."""
+    return isinstance(source, dict) and "answers" in source
+
+
 def _declarations(source):
     """(KIND, target) for each declaration SOURCE makes: a READY posted with the ready action's fields by its
     `declares` alone, each `KIND: target` as `allowances` writes them; a text, an older READY's or the coordinator's
     allowances, by its lines: the symbol for REMOVED, for the others the rest of the line, which may go on to say why."""
-    if isinstance(source, dict) and "answers" in source:
+    if _structured(source):
         for line in source.get("declares", []):
             kind, _, value = line.partition(": ")
             yield kind, value[2:] if value.startswith("./") else value
@@ -525,8 +515,8 @@ def declared(*sources):
 
 
 def meant(lines, paths):
-    """The files among PATHS that the declarations LINES name: each line means one file, the longest path it begins
-    with, so `cfg test.txt` is that file and not `cfg`."""
+    """The files among PATHS that the prose declarations LINES name: each line means one file, the longest path it
+    begins with, so `cfg test.txt` is that file and not `cfg`."""
     files = set()
     for line in lines:
         fits = [path for path in paths if re.match(re.escape(path) + r"(?:$|[\s,;:)`'\"])", line)]
@@ -540,7 +530,7 @@ def is_python(name):
 
 
 def defined_symbol(name, line):
-    match = (PY_DEFINITION if is_python(name) else TS_EXPORT).match(line)
+    match = DEFINITIONS.get(posixpath.splitext(name)[1], PY_DEFINITION if is_python(name) else TS_EXPORT).match(line)
     return match[1] if match else None
 
 
@@ -559,6 +549,14 @@ def gives(clause, symbol):
     """Whether an import or export CLAUSE gives out the name SYMBOL: `sym`, `type sym` or `other as sym`, never
     `sym as other`."""
     return any(part.split()[-1:] == [symbol] for part in re.sub(r"#[^\n]*|[()\\]", " ", clause).split(","))
+
+
+def takes(clause, symbol):
+    """Whether an import CLAUSE takes the name SYMBOL from its module: `sym`, `type sym`, `sym as other` or a default
+    import bound as `sym`, never `other as sym`, whose local name is no binding of the module's. A comment between the
+    names is dropped first: one left in front of a name would hide it."""
+    return any(re.sub(r"^type\s+", "", part.strip()).split()[:1] == [symbol]
+               for part in re.sub(r"#[^\n]*|//[^\n]*|/\*.*?\*/|[(){}\\]", " ", clause, flags=re.S).split(","))
 
 
 def alt_stems(definition, stem):
@@ -606,24 +604,30 @@ def ts_imports(source, symbol, stem=None, importer=None, definition=None):
                                    % (NAME, NAME, NAME), source, re.ASCII):
         if stems is not None and not _ts_path_matches(path, stems, importer, definition):
             continue
-        if mentions(clause, symbol):
+        if takes(clause, symbol):
             return True
         space = re.search(r"\*\s*as\s+(%s)" % NAME, clause, re.ASCII)  # `import * as api from './lib'`, then `api.sym`
         if stems is not None and space and re.search(
                 r"(?<![\w$.])%s\s*\??\.\s*%s(?![\w$])" % (re.escape(space[1]), sym), source, re.ASCII):
             return True
-    if stems is not None:
-        return False
-    # const { sym } = require('x') / const { sym } = await import('x')
-    for clause in re.findall(r"(?:const|let|var)\s*\{([^}]*)\}\s*=\s*(?:require|await\s+import)\s*\(", source, re.ASCII):
-        if mentions(clause, symbol):
+    def named(argument):
+        """Whether a `require(...)` or `import(...)` ARGUMENT can be the defining module: with STEM, only a literal path to it."""
+        literal = re.fullmatch(r"\s*['\"]([^'\"]*)['\"]\s*", argument)
+        return stems is None or (literal is not None and _ts_path_matches(literal[1], stems, importer, definition))
+
+    # const { sym } = require('x') / const { sym } = await import('x'), but not `{ other: sym }`
+    for clause, argument in re.findall(r"(?:const|let|var)\s*\{([^}]*)\}\s*=\s*(?:require|await\s+import)\s*\(([^)]*)",
+                                       source, re.ASCII):
+        if named(argument) and takes(clause.replace(":", " "), symbol):
             return True
     # require('x').sym / (await import('x')).sym
-    if re.search(r"(?:require|import)\s*\([^)]*\)\)?\s*\??\.\s*%s(?![\w$])" % sym, source, re.ASCII):
+    if any(named(argument) for argument in re.findall(r"(?:require|import)\s*\(([^)]*)\)\)?\s*\??\.\s*%s(?![\w$])" % sym,
+                                                      source, re.ASCII)):
         return True
-    # The names bound to whole modules: `import * as X`, `export * as X`, `const X = require(...)`.
-    spaces = (re.findall(r"\*\s+as\s+(%s)\s+from\s*['\"]" % NAME, source, re.ASCII)
-              + re.findall(r"(?:const|let|var)\s+(%s)\s*=\s*(?:require|await\s+import)\s*\(" % NAME, source, re.ASCII))
+    # The names bound to whole modules: `import * as X`, `export * as X` (with STEM, read above), `const X = require(...)`.
+    spaces = ([] if stems is not None else re.findall(r"\*\s+as\s+(%s)\s+from\s*['\"]" % NAME, source, re.ASCII)) + [
+        name for name, argument in re.findall(r"(?:const|let|var)\s+(%s)\s*=\s*(?:require|await\s+import)\s*\(([^)]*)" % NAME,
+                                              source, re.ASCII) if named(argument)]
     return any(re.search(r"(?<![\w$.])%s\s*\??\.\s*%s(?![\w$])" % (re.escape(space), sym), source, re.ASCII)
                for space in spaces)
 
@@ -670,7 +674,7 @@ def py_imports(source, symbol, definition, exact=False, importer=None):
             if py_matches(module):
                 return True
             continue
-        if mentions(clause, symbol) and (not exact or py_matches(module)):
+        if takes(clause, symbol) and (not exact or py_matches(module)):
             return True
         for part in clause.split(","):  # `from pkg import api [as a]`: only the defining module binds `a.sym`
             imported = re.fullmatch(r"\s*(\w+)(?:\s+as\s+(\w+))?\s*", part, re.ASCII)
@@ -686,10 +690,84 @@ def py_imports(source, symbol, definition, exact=False, importer=None):
                for name in bound)
 
 
-def imports_symbol(name, source, symbol, definition, exact=False):
+def use_paths(tree):
+    """The full paths (lists of segments) a Rust `use` tree names: `crate::{a, b::{c}}` gives crate/a and crate/b/c."""
+    if "{" not in tree:
+        yield [part.strip() for part in tree.split("::") if part.strip()]
+        return
+    prefix, _, rest = tree.partition("{")
+    parts, depth, start, inner = [], 0, 0, rest[:rest.rfind("}")] if "}" in rest else rest
+    for index, char in enumerate(inner + ","):
+        depth += char == "{"
+        depth -= char == "}"
+        if char == "," and depth == 0:
+            parts.append(inner[start:index])
+            start = index + 1
+    for part in parts:
+        for path in use_paths(part):
+            yield [seg.strip() for seg in prefix.split("::") if seg.strip()] + path
+
+
+def refers_to(name, code, symbol, definition, exact=False, package=None, redefined=()):
+    """Whether a Swift, Rust or Go file (CODE, comments dropped) refers to SYMBOL removed from DEFINITION. Swift: any
+    mention in another file, as every file of a module sees the others. Rust: a `use` naming it or `path::Name`. Go: a
+    bare mention in a file of the same folder (one package), or `.Name` from another folder. With EXACT (another file
+    defines the name too) Rust and Go need the defining module: `module::Name` or a `use` path with the module
+    before the name; Go `package.Name` from another folder (PACKAGE, else the folder's name) and a bare mention in the
+    folder itself; neither when the folder is among REDEFINED, the folders that define the name now (outside a test file)."""
+    sym = re.escape(symbol)
+    if name == definition:
+        return False
+    if name.endswith(".rs"):
+        clauses = re.findall(r"\buse\b([^;]*);", code)
+        uses = (re.sub(r"\bas\s+\w+", "", clause) for clause in clauses)
+        # shortcut: a glob counts when it ends in the file's module (`crate` for lib.rs/main.rs); it fails closed, so it may
+        # over-refuse a glob of a same-named module elsewhere. --allow removed:<symbol> waives it.
+        parts = definition[:-3].split("/")
+        module = {"crate"} if parts[-1] in ("lib", "main") else {parts[-2] if parts[-1] == "mod" and len(parts) > 1 else parts[-1]}
+        globs = (g for clause in clauses for g in re.findall(r"(\w+)\s*::\s*\*", clause))
+        if exact:
+            return (any(len(path) > 1 and path[-1] == symbol and path[-2] in module for use in uses for path in use_paths(use))
+                    or any(m[1] in module for m in re.finditer(r"(\w+)\s*::\s*%s(?!\w)" % sym, code, re.ASCII))
+                    or any(g in module for g in globs))
+        return (any(mentions(clause, symbol) for clause in uses) or re.search(r"::\s*%s(?!\w)" % sym, code, re.ASCII) is not None
+                or any(g in module for g in globs))
+    if name.endswith(".go"):
+        folder = posixpath.dirname(definition)
+        if exact and folder in redefined:  # a Go package is its folder: another of its files still defines the name
+            return False
+        bare = re.search(r"(?<![\w.])%s(?!\w)" % sym, code, re.ASCII) is not None
+        if posixpath.dirname(name) == folder:
+            return bare
+        if not exact:
+            return re.search(r"\.\s*%s(?!\w)" % sym, code, re.ASCII) is not None
+        qualifier = package or posixpath.basename(folder)
+        return bool(qualifier) and re.search(r"(?<![\w.])%s\s*\.\s*%s(?!\w)" % (re.escape(qualifier), sym), code, re.ASCII) is not None
+    return mentions(code, symbol)
+
+
+# Strings first, so a `//` inside one starts no comment; one pass, an unclosed `/*` is a comment to the end of the file.
+COMMENTS = r'(%s)|/\*(?s:.*?)(?:\*/|\Z)|//[^\n]*'
+
+
+def strip_comments(name, code):
+    """CODE of the Swift, Rust or Go file NAME without its comments, strings kept (Go raw strings, Swift triple-quoted blocks)."""
+    strings = r'"(?:\\.|[^"\\\n])*"'
+    if name.endswith(".go"):
+        strings += "|`[^`]*`"
+    elif name.endswith(".swift"):
+        strings = r'"""(?s:.*?)(?:"""|\Z)|' + strings
+    return re.sub(COMMENTS % strings, lambda m: m[1] or "", code)
+
+
+def imports_symbol(name, source, symbol, definition, exact=False, package=None, redefined=()):
     """Whether file NAME, holding SOURCE, plausibly refers to SYMBOL removed from the file DEFINITION. With EXACT,
     only an import that names the defining module counts: for a symbol another file defines too."""
     code = "\n".join("" if comment_only(name, line) else line for line in source.split("\n"))
+    if name.endswith((".swift", ".rs", ".go")):
+        code = strip_comments(name, code)
+        # Swift cannot name the module a mention comes from where a namesake is defined elsewhere: satisfied.
+        return not (exact and name.endswith(".swift")) and refers_to(name, code, symbol, definition, exact, package, redefined)
     if is_python(name):
         return py_imports(code, symbol, definition, exact, importer=name)
     stem = re.sub(r"(\.d)?\.[cm]?[jt]sx?$", "", definition.rsplit("/", 1)[-1])
@@ -697,11 +775,30 @@ def imports_symbol(name, source, symbol, definition, exact=False):
     return ts_imports(code, symbol, stems if exact else None, importer=name, definition=definition)
 
 
-def removed_public_symbols(diff, moved=None):
+def go_block_names(lines, number):
+    """The capitalised names line NUMBER (1-based) of the Go file LINES declares inside a top-level `var (`, `const (` or
+    `type (` block: the nearest unindented line above it must open one."""
+    declared = re.match(r"\t([A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*)*)", lines[number - 1])
+    for index in range(number - 2, -1, -1):
+        above = lines[index]
+        if above[:1] not in (" ", "\t", ""):
+            return [n for n in re.findall(r"\w+", declared[1]) if n[0].isupper()] if declared and re.match(
+                r"(?:var|const|type)\s*\(", above) else []
+    return []
+
+
+def removed_public_symbols(diff, moved=None, source=None):
     """{symbol: the files it was removed from} for the public symbols a unified diff removes. One the same file defines
     again (a changed signature) is not removed from it; one a file loses and only another file defines is put in
-    MOVED, when given, with the files it left."""
-    removed, added, old, new, in_hunk = {}, {}, "", "", False
+    MOVED, when given, with the files it left. SOURCE(side, path), when given, gives the lines of the old or new file, which
+    tells whether an indented Go line is declared in a var/const/type block."""
+    removed, added, old, new, in_hunk, old_n, new_n = {}, {}, "", "", False, 0, 0
+
+    def symbols(path, text, number, side):
+        if found := defined_symbol(path, text):
+            return [found]
+        lines = source(side, path) if source and path.endswith(".go") and text.startswith("\t") else None
+        return go_block_names(lines, number) if lines and number <= len(lines) else []
     for line in diff.split("\n"):
         # A file's headers come before its first hunk: inside one, `--- x` is a removed line `-- x`.
         if line.startswith("diff --git "):
@@ -709,17 +806,20 @@ def removed_public_symbols(diff, moved=None):
             in_hunk = False
         elif line.startswith("@@ "):
             in_hunk = True
+            old_n, new_n = map(int, re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", line).groups())
         # An unquoted Git patch header ends in a tab when its path has spaces.
         elif not in_hunk and (header := re.fullmatch(r"--- (?:a/([^\t]+)\t?|/dev/null)", line)):
             old = header[1] or ""
         elif not in_hunk and (header := re.fullmatch(r"\+\+\+ (?:b/([^\t]+)\t?|/dev/null)", line)):
             new = header[1] or ""
         elif in_hunk and line.startswith("-") and old:
-            if symbol := defined_symbol(old, line[1:]):
+            for symbol in symbols(old, line[1:], old_n, "old"):
                 removed.setdefault(symbol, []).append(old)
+            old_n += 1
         elif in_hunk and line.startswith("+") and new:
-            if symbol := defined_symbol(new, line[1:]):
+            for symbol in symbols(new, line[1:], new_n, "new"):
                 added.setdefault(symbol, set()).add(new)
+            new_n += 1
     left = {symbol: [name for name in dict.fromkeys(names) if name not in added.get(symbol, ())]
             for symbol, names in removed.items()}
     if moved is not None:
@@ -727,14 +827,31 @@ def removed_public_symbols(diff, moved=None):
     return {symbol: names for symbol, names in left.items() if names and symbol not in added}
 
 
-def caller_issues(root, revisions, excluded, allowed):
+def caller_issues(root, revisions, excluded, allowed, known=None):
     """A line for each file that still imports a public symbol the candidate removes. ALLOWED symbols are declared."""
     spec = ["--", *(":(top)" + glob for glob in SOURCE_GLOBS), *excluded]
     moved = {}
+
+    cache = {}  # one read for each (side, path): a Go diff asks about every changed line of a file
+
+    def source(side, path):
+        if (side, path) not in cache:
+            cache[side, path] = read(side, path)
+        return cache[side, path]
+
+    def read(side, path):
+        if side == "old" or len(revisions) > 1:
+            data = git(root, "cat-file", "-p", f"{revisions[0] if side == 'old' else revisions[1]}:{path}", optional=True)
+        else:
+            data = (root / path).read_bytes() if (root / path).is_file() else None
+        return None if data is None else data.decode(errors="replace").split("\n")
     removed = removed_public_symbols(git(
         root, *GIT_PINNED, "diff", "--no-ext-diff", "--no-color", "--no-textconv", "--no-renames", "--src-prefix=a/",
-        "--dst-prefix=b/", "--unified=0", *revisions, *spec).decode(errors="replace"), moved)
-    removed = {symbol: names for symbol, names in {**moved, **removed}.items() if symbol not in allowed}
+        "--dst-prefix=b/", "--unified=0", *revisions, *spec).decode(errors="replace"), moved, source)
+    removed = {**moved, **removed}
+    if known is not None:
+        known.update(removed)
+    removed = {symbol: names for symbol, names in removed.items() if symbol not in allowed}
     if not removed:
         return []
     # One grep for every removed symbol. Exit status 1 is "no match"; anything else is an error, never a pass.
@@ -768,7 +885,7 @@ def caller_issues(root, revisions, excluded, allowed):
                     or re.search(r"^%s[ \t]*(?::[^=\n]*)?=" % sym, code, re.M | re.ASCII) is not None)
         return any(gives(clause, symbol) for clause in re.findall(r"^export\s*(?:type\s*)?\{([^}]*)\}", code, re.M | re.ASCII))
 
-    by_symbol, elsewhere = {}, set()
+    by_symbol, elsewhere, redefined = {}, set(), {}
     for symbol, origin in ((symbol, origin) for symbol, names in removed.items() for origin in names):
         # The module still gives the name out (an alias, a re-export): its importers are not broken.
         if provides(origin, symbol):
@@ -780,12 +897,15 @@ def caller_issues(root, revisions, excluded, allowed):
         # left is asked for itself.
         if symbol in moved or any(defined_symbol(name, text) == symbol for name, _, text in found):
             elsewhere.add((symbol, origin))
+            redefined[symbol] = {posixpath.dirname(n) for n, _, t in found if n.endswith(".go") and not n.endswith("_test.go")
+                                 and defined_symbol(n, t) == symbol}  # a test file is outside the package's build
         if found:
             by_symbol[symbol, origin] = found
     total = sum(map(len, by_symbol.values()))
     if total > MAX_REFERENCE_HITS:
         return ["%d references to removed public symbols (%s) are more than the %d this check reads; check the callers "
-                "by hand, then declare each symbol with a `REMOVED: <symbol>` line in the READY report"
+                "by hand, then declare each symbol with `--declare=removed:<symbol>` on the BOARD ready command (the board "
+                "tool's `declares`: [\"removed:<symbol>\"])"
                 % (total, ", ".join(dict.fromkeys(symbol for symbol, _ in by_symbol)), MAX_REFERENCE_HITS)]
     issues, sources, named = [], {}, set()
     for (symbol, origin), found in by_symbol.items():
@@ -794,15 +914,20 @@ def caller_issues(root, revisions, excluded, allowed):
                 continue
             if name not in sources:
                 sources[name] = (root / name).read_text(encoding="utf-8", errors="replace")
-            if imports_symbol(name, sources[name], symbol, origin, (symbol, origin) in elsewhere):
+            package = None
+            if origin.endswith(".go"):  # Go's qualifier is the package clause of the file the symbol left
+                package = next((m[1] for line in source("old", origin) or () if (m := re.match(r"package\s+(\w+)", line))), None)
+            if imports_symbol(name, sources[name], symbol, origin, (symbol, origin) in elsewhere, package,
+                              redefined.get(symbol, ())):
                 named.add((name, symbol))
                 issues.append('%s:%s still refers to "%s", which the candidate removes from %s: update or remove this caller, '
-                              "or declare `REMOVED: %s` in the READY report if the reference is to another %s"
+                              "or declare it with `--declare=removed:%s` on the BOARD ready command (the board tool's `declares`) if the reference "
+                              "is to another %s"
                               % (name, number, symbol, origin, symbol, symbol))
     return issues
 
 
-def hygiene_issues(root, base, commit, reports, skip):
+def hygiene_issues(root, base, commit, reports, skip, removed=None, paths_out=None):
     """What is wrong with the shape of the candidate's change against BASE, one line for each defect: a file rewritten
     whole, a trailing newline lost, formatting mixed with real changes, a removed public symbol something still
     imports. COMMIT is the candidate's, or None when the candidate is the checkout's own files. REPORTS are the READY
@@ -838,8 +963,12 @@ def hygiene_issues(root, base, commit, reports, skip):
                                                   "--", ":/", *excluded).split(b"\0") if name}
     # Whitespace only: the file has a change, and it disappears under -w.
     blank = {name for name, (added, deleted) in changed.items() if added + deleted and not sum(unspaced.get(name, (0, 0)))}
-    allowed, issues = declared(*reports), []
-    rewritten, unended, respaced = (meant(allowed[kind], set(changed) | new) for kind in ("REWRITE", "NEWLINE", "REFORMAT"))
+    allowed, issues, paths = declared(*reports), [], set(changed) | new
+    if paths_out is not None:
+        paths_out.update(paths)
+    # A structured target names its file exactly; only a prose line goes on to say why, and is read by `meant`.
+    prose = declared(*(report for report in reports if not _structured(report)))
+    rewritten, unended, respaced = (allowed[kind] & paths | meant(prose[kind], paths) for kind in ("REWRITE", "NEWLINE", "REFORMAT"))
     for name, (_, deleted) in sorted(changed.items()):
         if name in new:
             continue
@@ -850,20 +979,21 @@ def hygiene_issues(root, base, commit, reports, skip):
         if (name not in blank and deleted and lines >= REWRITE_MIN_LINES and deleted / lines > REWRITE_MAX_DELETED_RATIO
                 and name not in rewritten):
             issues.append("%s lost %d of its %d lines (%d%%): that is a rewrite. Restore the file and make only the intended "
-                          "change with targeted edits, or declare `REWRITE: %s` in the READY report if the task is to rewrite it"
+                          "change with targeted edits, or declare it with `--declare=rewrite:%s` on the BOARD ready command (the board tool's `declares`) if the task is "
+                          "to rewrite it"
                           % (name, deleted, lines, round(100 * deleted / lines), name))
         if (old.endswith(b"\n") and now and b"\0" not in now and not now.endswith(b"\n")
                 and name not in unended):
-            issues.append("%s lost the newline at its end: put it back, or declare `NEWLINE: %s` in the READY report if "
-                          "the file is meant to end without one" % (name, name))
+            issues.append("%s lost the newline at its end: put it back, or declare it with `--declare=newline:%s` on the BOARD ready command (the board "
+                          "tool's `declares`) if the file is meant to end without one" % (name, name))
     reformatted = sorted(name for name in blank if not INDENT_SENSITIVE.search(name) and not GENERATED.search(name)
                          and name not in respaced)
     real = sorted({name for name in changed if name not in blank or INDENT_SENSITIVE.search(name)} | new)
     if reformatted and real:
         issues.append("%s changed in whitespace only, beside real changes (%s): revert the formatting there, or declare "
-                      "each with a `REFORMAT: <path>` line in the READY report if it is meant"
+                      "each with `--declare=reformat:<path>` on the BOARD ready command (the board tool's `declares`) if it is meant"
                       % (", ".join(reformatted), ", ".join(real[:5]) + (" and more" if len(real) > 5 else "")))
-    return issues + caller_issues(root, revisions, excluded, allowed["REMOVED"])
+    return issues + caller_issues(root, revisions, excluded, allowed["REMOVED"], removed)
 
 
 def allowances(given):
@@ -892,8 +1022,17 @@ def check_hygiene(run, root, base, commit, recorded, skip, allowed=()):
                     if name not in recorded and post.get("revision")
                     and git(root, "merge-base", "--is-ancestor", post["revision"], commit, optional=True) is not None
                     and git(root, "merge-base", "--is-ancestor", post["revision"], base, optional=True) is None}
-    sources = [*(post for post in posts if post["seq"] in reports), "\n".join(allowed)]
-    issues = hygiene_issues(root, base, commit, sources, skip)
+    sources = [*(post for post in posts if post["seq"] in reports), {"answers": {}, "declares": list(allowed)}]
+    removed, paths = {}, set()
+    issues = hygiene_issues(root, base, commit, sources, skip, removed, paths)
+    # An allowance waives what it names exactly: one naming nothing the candidate changed would waive nothing, silently.
+    for line in allowed:
+        kind, _, target = line.partition(": ")
+        target = target[2:] if target.startswith("./") else target
+        if target not in (removed if kind == "REMOVED" else paths):
+            raise ValueError("--allow %s:%s names nothing the candidate %s: the target must be exactly one %s, with nothing "
+                             "after it (no reason, no quotes)" % (kind.lower(), target, "removes" if kind == "REMOVED" else "changes",
+                                                                  "removed symbol" if kind == "REMOVED" else "changed path"))
     if issues:
         raise ValueError("the candidate is not ready for a verifier:\n- %s\nSend each to its worker; a new READY and a new "
                          "`prepare` follow the fix. One you have checked yourself, such as a caller a passing type check "
@@ -951,12 +1090,17 @@ def stands(run, candidate):
                 and source_digest(project, head=before) == candidate["digest"])
 
 
+def is_active_verifier(run, verifier):
+    """Whether VERIFIER is a verifier still on the roster: the one test for a pass `test` leaves standing and the one
+    `accept` takes, so a retired verifier's pass is neither kept from its successor nor accepted."""
+    member = load_state(run)["members"].get(verifier.lstrip("@").lower(), {})
+    return member.get("role") == "verifier" and not member.get("killed")
+
+
 def active_verifier(run, verifier):
-    verifier = verifier.lstrip("@").lower()
-    if not verifier:
+    if not verifier.lstrip("@"):
         raise ValueError("no passing verification for this candidate")
-    member = load_state(run)["members"].get(verifier, {})
-    if member.get("role") != "verifier" or member.get("killed"):
+    if not is_active_verifier(run, verifier):
         raise ValueError("an active verifier must run the checks")
 
 
@@ -1095,7 +1239,10 @@ def prepare(run, project, mode, checks, onto=None, subset=None, baseline=False, 
                              and Path(str(previous.get("path"))).is_dir()
                              and source_digest(Path(previous["path"]), pointers=True) == previous.get("digest")
                              # Every file, as `test` reads it: a checkout it refuses is no candidate to keep.
-                             and (previous.get("exact") is None or source_digest(Path(previous["path"])) == previous["exact"]))
+                             and (previous.get("exact") is None or source_digest(Path(previous["path"])) == previous["exact"])
+                             # Every writer's commit, one registered since included: equal trees hold no empty commit.
+                             and all(git(project, "merge-base", "--is-ancestor", revision, previous["commit"], optional=True)
+                                     is not None for _, revision in recorded.values() if revision))
             else:
                 unchanged = isinstance(previous, dict) and all(previous.get(key) == candidate[key] for key in ("digest", "exact"))
             if (keep_standing and unchanged and isinstance(previous.get("candidate"), str)
@@ -1730,7 +1877,7 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
             raise ValueError("this candidate was accepted; prepare a new candidate to test again")
         check_inputs(run, candidate)  # before anything is cleared: a test that cannot run voids nothing
         passed_by = candidate.get("verified_by")
-        if passed_by and passed_by != verifier:
+        if passed_by and passed_by != verifier and is_active_verifier(run, passed_by):
             # Every verifier is sent the same candidate. A second test would take the pass from the verifier that
             # earned it before that one has posted its line, which the board then refuses as no longer its own.
             print(f"Candidate {identifier} already passed: @{passed_by} verified it, and nothing it holds has changed since. "
@@ -2308,7 +2455,11 @@ def commit(run, project, identifier, message):
             candidate["landed"] = revision
             try:
                 save_candidate(run, candidate)
-            except OSError as error:
+                # The run's start too, as `accept` keeps it: the next `prepare` replaces verification.json, READY or not.
+                state = load_state(run)
+                state["start"] = revision
+                save(run, state)
+            except (OSError, ValueError) as error:
                 # The commit is published and its recovery record gone: failing here would hide a landing that happened.
                 # Without the note, the next dispatch prepares a candidate anew, which is the only cost.
                 print(f"note: the commit landed, but its id could not be noted on the candidate ({error})", file=sys.stderr)
@@ -2414,6 +2565,11 @@ def accept(run, project, identifier):
             guidance = landing(run, project, identifier)
         state, posts = load(run)
         state["accepted_seq"] = len(posts)  # the board counts failed verification cycles from here again
+        # What landed is where the run's work starts now, as `ready` keeps it; no READY may come before the next `prepare`.
+        landed = candidate["commit"] if candidate["mode"] == "isolated" else (
+            candidate.get("landed") or (git(project, "rev-parse", "--verify", "-q", "HEAD", optional=True) or b"").decode().strip())
+        if landed:
+            state["start"] = landed
         save(run, state)
         candidate["accepted"] = True
         save_candidate(run, candidate)

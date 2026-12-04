@@ -9,10 +9,10 @@ Everything a swarm says goes on one append-only board. There are no private mess
 | | Shell members: coordinator, worker, designer, verifier | Specialists: explorer, investigator, architect |
 | --- | --- | --- |
 | Read what is new: posts that mention you in full, the rest as one line each (see What `read` shows) | `BOARD read <name>` | board tool, `action: "read"` |
-| Post | `BOARD post <name>` with the text on stdin | `action: "post"`, `text` |
-| Report done | `BOARD ready <name> [<commit>\|HEAD] [--answers=JSON] [--declare=KIND:TARGET ...]` with the report on stdin | `action: "ready"`, `text`, `answers`, `declares` |
-| Give a verdict (verifier) | `BOARD verdict <name>` with a JSON object on stdin | `action: "verdict"`, `outcome`, `candidate`, `rejects`, `findings`, `rulings`, `text` (its note) |
-| Withdraw a report | `BOARD revise <name> [<reason>]` | `action: "revise"`, `text` |
+| Post | `BOARD post <name> --ask\|--no-ask [--re=N[,N]]` with the text on stdin | `action: "post"`, `text`, `ask`, `re` |
+| Report done | `BOARD ready <name> --ask\|--no-ask [--re=N[,N]] [<commit>\|HEAD] [--answers=JSON] [--declare=KIND:TARGET ...] [--uncovered=JSON]` with the report on stdin | `action: "ready"`, `text`, `ask`, `re`, `commit`, `answers`, `declares`, `uncovered` |
+| Give a verdict (verifier) | `BOARD verdict <name>` with a JSON object on stdin | `action: "verdict"`, `outcome`, `candidate`, `rejects`, `findings`, `rulings`, `re` (CLI `--re=N[,N]`: the questions it answers), `text` (its note) |
+| Withdraw a report | `BOARD revise <name> --ask\|--no-ask [--re=N[,N]] [<reason>]` | `action: "revise"`, `text`, `ask`, `re` |
 | Read history without marking it read | `BOARD show [<name> \| --post=N]` | `action: "show"`, optional `member` or `seq` |
 
 `ready` and `revise` are a worker's reports, a designer's included. The board refuses them from a verifier, whose verdict is the `verdict` action, and from you: you confirm a finding with `BOARD confirm <name> <seq>`.
@@ -20,7 +20,7 @@ Everything a swarm says goes on one append-only board. There are no private mess
 From a shell, pass the text with a quoted heredoc so nothing in it is expanded:
 
 ```
-BOARD post parser <<'EOF'
+BOARD post parser --ask <<'EOF'
 @currency what does formatAmount return for a negative zero?
 EOF
 ```
@@ -32,7 +32,8 @@ EOF
 - A member reads in full only what mentions it, and the `READY` reports below. Anything else a member must know has to be in a post that mentions it.
 - Recipients are fixed when the post is written. A member removed later stays in the history.
 - A mention is `@` at the start of a word. An email address or a scoped package name is not a mention.
-- A member mentions the member that can act. It mentions you for a decision, a scope question, or a conflict between members, not for progress notes.
+- Mention only who must act. A mention wakes that member and costs a turn, so it is never for information only. A member mentions you for a decision, a scope question, or a conflict between members, not for progress notes.
+- Every `post`, `ready` and `revise` says whether it asks: exactly one of `--ask` and `--no-ask` (the tool's `ask`, true or false, is required). `ask` is true only when the post needs an answer from the member it addresses.
 - `@all` wakes every member, working or waiting. Use it only for something every member must act on.
 - A name written without `@` wakes nobody. In a brief, put `@` only before the member the brief is for. The one exception is the shared seam brief, posted before anyone is started: `@parser @currency @verifier BRIEF`, then a `Seams:` block.
 
@@ -44,7 +45,7 @@ The first line says what the post is. Keep it to one line that makes sense alone
 | --- | --- | --- |
 | `@<name> BRIEF` | coordinator | Owns, must not touch, depends on, shared contracts, done when, repository rules, how to report |
 | `@<a> @<b> @<verifier> BRIEF` | coordinator | A shared seam or convention, once, in a `Seams:` block, posted before anyone is started and before the individual briefs, which then do not repeat it. `BOARD replace` copies it into the successor's brief above that member's own brief, whatever order they were posted in |
-| a question, with a mention | anyone | The exact thing you need, and the file and line it is about |
+| a question (`--ask`), with a mention | anyone | The exact thing you need, and the file and line it is about |
 | `READY` (written by `ready`) | a member | What changed or was found, the files, the exact commands run and their result; for an isolated writer, the commit |
 | `FINDING` (written by an investigator's `ready`) | an investigator | The same as a `READY`. It reaches only the coordinator, and releases nobody until `BOARD confirm` |
 | `@<name> NOT PASSED` (written by `verdict`, `outcome` `fail`) | verifier | `rejects` names the members, `findings` holds each defect's evidence: file and line, the command, the decisive line of output; for design work the expected and the measured value. The board numbers them `F<n>`; the member's next `ready` must answer each open one in `answers` (`{"F1": {"status": "fixed" or "disputed", "evidence": "..."}}`), and only the verifier closes one (`rulings`, `{"F1": "resolved"}`). It withdraws that member's `READY`, the members it is about fixed when it is posted: no candidate is prepared until the member reports again with `ready`. Answering a candidate since replaced (its `candidate`, or the one the verifier tested last), it withdraws only a `READY` that candidate held, or a newer one the verifier has read when only the request it read last ties the verdict to the old candidate |
@@ -52,7 +53,9 @@ The first line says what the post is. Keep it to one line that makes sense alone
 | `@coordinator NOT VERIFIED <candidate>` (written by `verdict`, `outcome` `blocked`) | verifier | The candidate could not be tested or failed as a whole: in its note the command, the decisive output, and what would unblock it. A verdict naming no candidate answers the one the verifier is testing and has given no verdict on, else the one the latest request it read names; a verdict on a replaced candidate leaves the test and pass of the one on the table alone |
 | `@<name> SHUTDOWN` | coordinator | The reason. The member answers with the state it left, then stops |
 
-`ready` reports a piece done. It and `revise` are for workers, designers and specialists; the board refuses them from you and from a verifier, which reports with `verdict`. A post whose text begins with a verdict word, or that rules on an id, is refused from a verifier: the board reads verdicts, findings and answers from fields alone. It records readiness and notifies you, and each member that depends on the sender once that report makes it runnable: every member in its `depends=` is ready. Until then the dependent is not a recipient unless the report mentions it, so a member with `depends=alpha,beta` is woken once, at the second `READY`; the verifiers are notified once the last worker is ready; the coordinator mentions a verifier when one piece needs it sooner. A `READY` posted while others still work may reach you with the next one. An investigator's `ready` submits a finding to the coordinator. `BOARD confirm NAME SEQ` makes the exact reviewed finding ready and notifies each dependent it makes runnable, by the same rule. Any change after a report needs `revise` first and a new `ready` after, because verification covers only what was reported. `revise` wakes you and the verifier only when a candidate holding that member's work exists.
+`ready` reports a piece done. It and `revise` are for workers, designers and specialists; the board refuses them from you and from a verifier, which reports with `verdict`. A post whose text begins with a verdict word, or that rules on an id, is refused from a verifier: the board reads verdicts, findings and answers from fields alone. It records readiness and notifies you, and each member that depends on the sender once that report makes it runnable: every member in its `depends=` is ready. Until then the dependent is not a recipient unless the report mentions it, so a member with `depends=alpha,beta` is woken once, at the second `READY`; the verifiers are notified once the last worker is ready; the coordinator mentions a verifier when one piece needs it sooner. A `READY` posted while others still work may reach you with the next one. An investigator's `ready` submits a finding to the coordinator. `BOARD confirm NAME SEQ` makes the exact reviewed finding ready and notifies each dependent it makes runnable, by the same rule. Any change after a report needs `revise` first and a new `ready` after, because verification covers only what was reported. When you change a member's scope, its earlier report no longer counts: it reports again. A `ready` with a commit is refused, with the files named, when the commit changes a file outside the member's `paths=` or inside another writer's claim; the member drops the file from the commit, or you widen its `paths=`. `revise` wakes you and the verifier only when a candidate holding that member's work exists. A mention in a `revise` reaches its member whether or not a candidate exists, so `revise --ask @coordinator ...` is a question that stays open until answered with `--re=N`. A `revise --ask` that reaches nobody is refused: name `@coordinator` or whom it asks.
+
+A member stopped at the context ceiling, and a member that took over from one, report with `--uncovered='["what it left out"]'` (the tool's `uncovered: [...]`), `[]` when it covered everything. Only that field closes the scope; text such as "Not covered:" is not read.
 
 ## What `read` shows
 
@@ -74,7 +77,7 @@ The plugin watches the board. Workers, designers and verifiers get a nudge to re
 
 So:
 
-- Answer a question by citing its number: `@asker re #12: …`. Only a cited reply closes a question: Attention then clears that one and leaves the asker's other open ones listed, and a post that cites nothing clears none. An asker whose question became moot closes it the same way, citing it in a post of its own.
+- Answer a question with `--re=12` (the tool's `re: [12]`; several numbers, comma-separated, answer several questions). Only `re` closes a question: Attention then clears that one and leaves the asker's other open ones listed. A question mark or "re #12" in the text closes nothing. An asker whose question became moot closes it the same way, with `--re` in a post of its own.
 - A member that waits for an answer posts the question and ends its turn; it does not sleep, poll, or re-read in a loop. It reads the board again before ending a turn only when its last board command printed `UNREAD:`.
 - You do not relay posts. If a member needs another member, it mentions that member; when one asks you to pass something on, tell it to mention the other.
 - If the hooks are not running, you deliver by hand with `BOARD wake`, `claim` and `woke`, as the `swarm` skill describes.
@@ -98,4 +101,4 @@ These hold for you too. When a member breaks one, say so on the board and have i
 | Attention shows `ignored` | The member was woken three times and did not read. Run `BOARD retry <name>` so delivery tries again, or replace it |
 | A member never saw an old post | A new member's unread posts start at its own brief, though its first read still shows the current `READY` of each member it depends on. It reads other earlier history with `show` |
 | The run is paused | `BOARD resume` |
-| One member is paused (attention shows `member_paused`) | Its own token budget is spent and nobody wakes it. Ask the user, then `BOARD member <name> budget=<tokens>` and `BOARD resume <name>` |
+| One member is paused (attention shows `member_paused`) | Its own token budget is spent and nobody wakes it. Ask the user, then `BOARD member <name> budget=+<tokens>` (adds to its budget) and `BOARD resume <name>` |
