@@ -25,7 +25,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import GIT_ENV_STRIP, atomic_write, clean_env, git  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import verdict_word, dependencies, latest_reports, ledger, load, load_state, private, readiness, save, shown, unfenced, withdrawn_in
+from board import detached, event, verdict_word, dependencies, latest_reports, ledger, load, load_state, private, readiness, save, shown, unfenced, withdrawn_in
 
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
 
@@ -281,6 +281,10 @@ def lock_directory(project, run):
     return Path(os.fsdecode(git_dir.rstrip(b"\n"))) if git_dir else Path(run).parent
 
 
+class LockBusy(ValueError):
+    """The verification lock was not taken in time: told apart from a refusal inside the locked action."""
+
+
 @contextmanager
 def verification_lock(directory, wait=0):
     """Held for one verification action in the checkout. Refused at once when another holds it, or after WAIT seconds
@@ -294,7 +298,7 @@ def verification_lock(directory, wait=0):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise ValueError("another verification action is already running in this checkout") from None
+                    raise LockBusy("another verification action is already running in this checkout") from None
             if not told:
                 print("Waiting for the verification action running in this checkout (another verifier's test?) to end. "
                       "This is no result: post no verdict on it", file=sys.stderr, flush=True)
@@ -386,6 +390,37 @@ def check_no_checks(run, recorded):
                          + ", ".join("@" + name for name in coders))
 
 
+CHECK_CLASSES = ("compile", "unit", "integration", "hygiene")
+CHECK_CLASS = re.compile(r"^(compile|unit|integration|hygiene):(?!:)(.*)$", re.S)
+
+
+def split_check(value):
+    """(class, command) of one `--check` value: `unit:npm test` is a unit check, and a value with no class prefix (or
+    one like `unit::x`, a command of its own) is an integration check, whole."""
+    found = CHECK_CLASS.match(value)
+    cls, command = (found.group(1), found.group(2)) if found else ("integration", value)
+    if not command.strip():
+        raise ValueError("each verification check must be a nonempty command")
+    return cls, command
+
+
+def planned_checks(quick, checks):
+    """(commands, classes) a candidate records for these `--quick-check` and `--check` values: quick ones first, as
+    compile checks and never parsed, then each command once, its first occurrence keeping its class."""
+    if any(not command.strip() for command in quick):
+        raise ValueError("each verification check must be a nonempty command")
+    found = {}
+    for cls, command in [*(("compile", command) for command in quick), *map(split_check, checks)]:
+        found.setdefault(command, cls)
+    return list(found), list(found.values())
+
+
+def classes_of(candidate):
+    """The class of each of CANDIDATE's checks; a record from before classes were kept holds integration checks."""
+    classes = candidate.get("classes")
+    return classes if isinstance(classes, list) else ["integration"] * len(candidate.get("checks") or [])
+
+
 def check_checks_field(run, candidate, recorded):
     # An empty list passes only when `prepare --no-checks` asked for it: a candidate that lost its commands does not.
     deliberate = candidate.get("no_checks") is True and candidate.get("checks") == []
@@ -394,6 +429,10 @@ def check_checks_field(run, candidate, recorded):
     elif (not isinstance(candidate.get("checks"), list) or not candidate["checks"]
           or any(not isinstance(check, str) or not check.strip() for check in candidate["checks"])):
         raise ValueError("the candidate is missing verification commands; prepare a new candidate")
+    classes = candidate.get("classes", classes_of(candidate))
+    if (not isinstance(classes, list) or len(classes) != len(candidate["checks"])
+            or any(cls not in CHECK_CLASSES for cls in classes)):
+        raise ValueError("the candidate's check classes do not match its commands; prepare a new candidate")
 
 
 def subset_of(candidate):
@@ -1065,7 +1104,11 @@ def same_plan(plan, candidate):
             given[key].append(value if equals else rest.pop(0) if rest else "")
         else:
             flags.add(key)
-    return (plan[0] == candidate.get("mode") and given["--quick-check"] + given["--check"] == (candidate.get("checks") or [])
+    try:
+        checks = planned_checks(given["--quick-check"], given["--check"])
+    except ValueError:
+        return False
+    return (plan[0] == candidate.get("mode") and checks == (candidate.get("checks") or [], classes_of(candidate))
             and ("--no-checks" in flags) == bool(candidate.get("no_checks"))
             and (given["--base"] or [None])[-1] == candidate.get("onto")
             and list(allowances(given["--allow"] or None)) == list(candidate.get("allowed") or [])
@@ -1104,13 +1147,260 @@ def active_verifier(run, verifier):
         raise ValueError("an active verifier must run the checks")
 
 
-def prepare(run, project, mode, checks, onto=None, subset=None, baseline=False, allowed=(), keep_standing=False):
-    """CHECKS is None for a candidate with nothing a command could test, such as a designer's assets.
+def isolated_base(project, onto, recorded):
+    """The commit an isolated candidate is built on, the checkout's branch and its top folder, with a note on stderr
+    for each member that did not branch from that commit."""
+    base = git(project, "rev-parse", "--verify", (onto or "HEAD") + "^{commit}").decode().strip()
+    branch = git(project, "symbolic-ref", "-q", "HEAD", optional=True)
+    # A member that branched from somewhere else brings that history into the candidate with it: what is
+    # tested is then neither the base nor the member's own branch. Said, not refused: it can be meant.
+    astray = [name for name, (_, revision) in recorded.items() if revision
+              and git(project, "merge-base", "--is-ancestor", base, revision, optional=True) is None]
+    if astray:
+        print("note: %s did not branch from the candidate's base %s%s. If the members branched from another "
+              "ref, prepare again with --base <that ref>" % (", ".join("@" + name for name in astray), base[:12],
+                                                            "" if onto else " (the checkout's HEAD)"), file=sys.stderr)
+    root = Path(os.fsdecode(git(project, "rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve()
+    return base, branch, root
+
+
+def merge_members(integration, recorded):
+    """Merge each recorded member's commit into the INTEGRATION checkout, in the order recorded."""
+    for name, (_, revision) in recorded.items():
+        if revision:
+            # The merge commit lands on the user's branch at acceptance, so it is made under the
+            # repository's own identity and signing settings, never under one of Swarm's.
+            try:
+                git(integration, "merge", "--no-autostash", "--no-edit", "--no-ff", revision)
+            except ValueError as error:
+                raise ValueError(f"could not merge @{name}'s commit {revision[:12]}: {error}. If Git asks for an identity "
+                                 "or a signing key, configure it for this repository, then prepare again") from None
+
+
+def check_integration_checkout(integration, run_data):
+    """Refuse an INTEGRATION checkout whose files or executable bits differ from its commit after merging."""
+    # The fingerprint is of the checkout's files, and later ones are compared with it: they stand for the commit
+    # only if these are the commit's. A hook that rewrote one after a merge would pass what never lands.
+    unlike = pending_changes(integration, run_data)
+    if unlike:
+        raise ValueError("the integration checkout differs from its commit after merging, in %s (a post-merge or "
+                         "post-checkout hook?), so the checks would read files the commit does not hold. Stop "
+                         "the hook from writing tracked or new files, then prepare again"
+                         % ", ".join(shown(os.fsdecode(name)) for name in unlike[:5]))
+    # With core.filemode=false that status sees no executable bit, and neither does acceptance's merge: a
+    # check that needs the bit would pass here on a mode the commit never brings.
+    flipped = mode_drift(integration)
+    if flipped and keeps_modes(integration):
+        raise ValueError("the integration checkout's executable bit differs from the mode its commit records, in %s "
+                         "(a post-merge or post-checkout hook, with core.filemode false?), so the checks would read "
+                         "a mode the commit does not hold. Record the mode in the worker's commit with `git add "
+                         "--chmod`, or stop the hook from changing it, then prepare again"
+                         % ", ".join(map(shown, sorted(flipped)[:5])))
+
+
+def check_withdrawn(run, integration, commit, base, recorded):
+    """Refuse a candidate that holds a retired member's commit that had not passed."""
+    # Whatever chain it came down: `ready` reads only the members a worker waits for.
+    state, posts = read_board(run)
+    try:
+        held = withdrawn_in(integration, state["members"], state["members"], posts, commit, base)
+    except SystemExit as error:
+        raise ValueError(str(error)) from None
+    if held:
+        raise ValueError("the candidate holds @%s's commit %s, which had not passed when @%s was retired; it came in with "
+                         "%s. Have that work rebuilt without it, then prepare again" % (
+                             held[0], held[1][:12], held[0], ", ".join(
+                                 "@" + name for name, (_, revision) in recorded.items() if revision and git(
+                                     integration, "merge-base", "--is-ancestor", held[1], revision, optional=True) is not None)
+                             or "a member's commit"))
+
+
+def check_candidate_diff(integration, base, commit, recorded, run_data):
+    """Refuse a candidate whose changes from BASE touch Swarm's run data or update a submodule."""
+    diff = git(integration, "diff", "--no-renames", "--ignore-submodules=none", "--raw", "-z", base, commit).split(b"\0")
+    for meta, name in zip(diff[::2], diff[1::2]):
+        # The fingerprint leaves the project's .swarm folder out, so a commit that writes there would be
+        # merged into the board's own folder at acceptance without ever having been tested.
+        if is_run_data(name, run_data):
+            raise ValueError("%s changes %s, which is Swarm's run data and no source. Its commit must leave the "
+                             "project's .swarm folder alone" % (
+                                 ", ".join("@" + member for member, (_, revision) in recorded.items() if revision
+                                           and git(integration, "diff", "--no-renames", "--name-only", "-z", base, revision,
+                                                   "--", ":(top,literal)" + os.fsdecode(name), optional=True))
+                                 or "a member's commit", shown(name)))
+        if b"160000" in meta.lstrip(b":").split()[:2]:
+            raise ValueError(f"cannot verify submodule update at {shown(name)} in isolated mode; "
+                             "land submodule pointer changes by hand")
+
+
+def integrate(run, project, integration, base, root, recorded, allowed):
+    """Build the INTEGRATION checkout of an isolated candidate on BASE and check it: (its commit, the project folder
+    in it)."""
+    git(project, "worktree", "add", "--detach", str(integration), base)
+    merge_members(integration, recorded)
+    commit = git(integration, "rev-parse", "HEAD").decode().strip()
+    _, run_data = repository(project)
+    check_integration_checkout(integration, run_data)
+    check_withdrawn(run, integration, commit, base, recorded)
+    check_candidate_diff(integration, base, commit, recorded, run_data)
+    work = integration / project.relative_to(root)
+    if not work.is_dir():
+        raise ValueError("the requested project directory is missing in the candidate")
+    check_hygiene(run, integration, base, commit, recorded, [run_data], allowed)
+    return commit, work
+
+
+def candidate_record(run, identifier, project, work, mode, placed, checks, classes, recorded, entries, subset, baseline,
+                     allowed):
+    """The record of a new candidate, its fingerprints taken now; ENTRIES fills with each source entry's. PLACED holds
+    its base, onto, commit, branch and integration checkout."""
+    base, onto, commit, branch, integration = (placed[key] for key in ("base", "onto", "commit", "branch", "integration"))
+    candidate = {
+        "candidate": identifier, "project": str(project), "path": str(work),
+        "mode": mode, "base": base, "onto": onto, "commit": commit, "checks": checks or [], "no_checks": checks is None,
+        "classes": list(classes) if classes is not None else ["integration"] * len(checks or []),
+        "branch": os.fsdecode(branch).strip() if branch else None,
+        "worktree": str(integration) if integration else None,
+        "inputs": recorded,
+        "digest": source_digest(work, pointers=mode == "isolated", entries=entries if mode == "shared" else None),
+        # Every file as prepared: the digest reads a clean submodule of an isolated checkout as its commit, so one
+        # filled in afterwards, with files the landed commit will not bring, would go unseen.
+        "exact": source_digest(work, entries=entries) if mode == "isolated" else None,
+        "partial": subset is not None, "members": sorted(recorded), "baseline": baseline,
+        # The policy it was prepared under: a later `limit detached_checks=` takes effect at the next candidate.
+        "detached": detached(load_state(run)),
+    }
+    if allowed:  # the record of what the coordinator let through, for the verifier's report and the export
+        candidate["allowed"] = list(allowed)
+    return candidate
+
+
+def shared_hygiene(run, project, recorded, allowed):
+    """Check a shared candidate's files against the checkout's HEAD, when there is one."""
+    # A shared candidate is the checkout's own files, compared with its HEAD. Outside a repository, or in one
+    # with no commit yet, there is nothing to compare them with. Scanned after the fingerprint above was
+    # taken: an edit made since is one `test` refuses, so no source passes that this scan did not read.
+    found = repository(project)
+    if found is not None and git(project, "rev-parse", "--verify", "-q", "HEAD^{commit}", optional=True):
+        check_hygiene(run, found[0], "HEAD", None, recorded, not_source(found), allowed)
+
+
+def read_previous(run):
+    """The candidate on the table as verification.json holds it; None when there is none to read."""
+    try:
+        with (run / "verification.json").open(encoding="utf-8") as file:
+            return json.load(file)
+    except (OSError, ValueError):
+        return None
+
+
+def unchanged_since(project, mode, previous, candidate, commit, recorded):
+    """Whether the PREVIOUS candidate holds the same files as CANDIDATE, its checkout still as prepared."""
+    if mode == "isolated":
+        # Both fingerprints hold the commit, and a merge made again is a new commit of the same files: the
+        # tree says whether they are the same, and the checkout the pass was tested in must still be there, as prepared.
+        def tree(commit):
+            return isinstance(commit, str) and git(project, "rev-parse", "--verify", "-q", commit + "^{tree}", optional=True)
+
+        return (isinstance(previous, dict) and (tree(previous.get("commit")) or None) == tree(commit)
+                and Path(str(previous.get("path"))).is_dir()
+                and source_digest(Path(previous["path"]), pointers=True) == previous.get("digest")
+                # Every file, as `test` reads it: a checkout it refuses is no candidate to keep.
+                and (previous.get("exact") is None or source_digest(Path(previous["path"])) == previous["exact"])
+                # Every writer's commit, one registered since included: equal trees hold no empty commit.
+                and all(git(project, "merge-base", "--is-ancestor", revision, previous["commit"], optional=True)
+                        is not None for _, revision in recorded.values() if revision))
+    return isinstance(previous, dict) and all(previous.get(key) == candidate[key] for key in ("digest", "exact"))
+
+
+def stands_again(previous, candidate, recorded):
+    """Whether the unchanged PREVIOUS candidate is CANDIDATE again: not accepted, with the same settings and reports."""
+    same = ("mode", "project", "base", "onto", "checks", "no_checks", "baseline", "partial")
+    return (isinstance(previous.get("candidate"), str)
+            and not previous.get("accepted")
+            and all(previous.get(key) == candidate[key] for key in same)
+            and classes_of(previous) == candidate["classes"]
+            and previous.get("allowed", []) == candidate.get("allowed", [])
+            and isinstance(previous.get("members"), list) and previous.get("inputs") == {
+                name: report for name, report in recorded.items() if name in previous["members"]})
+
+
+def supersede(run, project, mode, previous, candidate, entries):
+    """Record on CANDIDATE the PREVIOUS one it replaces: (the comparison of their source entries, {} when unknown)."""
+    earlier = previous.get("superseded") if isinstance(previous.get("superseded"), list) else []
+    # With its commit: `prune` removes a checkout left behind only while it is still on the commit made for it.
+    candidate["superseded"] = [*earlier, {"candidate": previous["candidate"], "inputs": previous.get("inputs"),
+                                          "commit": previous.get("commit")}]
+    old_entries = sources_of(run, previous)
+    if (isinstance(old_entries, dict) and previous.get("mode") == mode
+            and previous.get("project") == str(project)):
+        changed = sorted(name for name in old_entries.keys() | entries.keys()
+                         if old_entries.get(name) != entries.get(name))
+        return {"previous_candidate": previous["candidate"], "changed_files": changed[:20],
+                "changed_file_count": len(changed)}
+    return {}
+
+
+def record_candidate(run, identifier, entries, candidate):
+    """Write the new candidate's source entries, then the candidate itself."""
+    # Apart from the candidate's record, which each verifier attempt rewrites: this never changes. Only the
+    # next candidate's comparison reads it, so a failed write costs that comparison, never this candidate.
+    try:
+        atomic_write(run / SOURCES_FILE, json.dumps({"candidate": identifier, "entries": entries}))
+    except OSError as error:
+        print(f"note: the next candidate will not list the files it changes: {error}", file=sys.stderr)
+    save_candidate(run, candidate)
+
+
+def settle_candidate(run, project, mode, subset, keep_standing, identifier, candidate, recorded, entries, commit):
+    """Under the board lock: keep the candidate on the table or record CANDIDATE. (The previous candidate, the
+    standing one or None, the comparison with the one replaced.)"""
+    current_inputs = inputs(run, mode, subset)
+    check_checks_field(run, candidate, current_inputs)
+    if current_inputs != recorded:
+        raise ValueError("worker readiness changed; prepare and test a new candidate")
+    previous = read_previous(run)
+    # The same files, checks and reports of the same workers as the candidate on the table: a READY that
+    # changed nothing it holds (a follow-up worker's, or a second one racing the first) makes no new candidate,
+    # so a pass that stands is not thrown away and the verifier is not sent to test the same thing twice.
+    unchanged = unchanged_since(project, mode, previous, candidate, commit, recorded)
+    standing, comparison = None, {}
+    if keep_standing and unchanged and stands_again(previous, candidate, recorded):
+        standing = previous
+    # The candidates this one replaces, with the reports each held: a verdict on one of them that arrives
+    # late is the board's to tell from a verdict on this one.
+    elif isinstance(previous, dict) and isinstance(previous.get("candidate"), str):
+        comparison = supersede(run, project, mode, previous, candidate, entries)
+    if standing is None:
+        record_candidate(run, identifier, entries, candidate)
+    return previous, standing, comparison
+
+
+def remove_integration(project, integration):
+    """Remove the INTEGRATION checkout when there is one."""
+    if integration is not None and integration.exists():
+        git(project, "worktree", "remove", "--force", str(integration), optional=True)
+
+
+def drop_stale(run, project, previous):
+    """Remove the checkout of the PREVIOUS candidate this one supersedes, unless it holds work of its own."""
+    # The candidate this one supersedes leaves its checkout behind. An accepted one is the record of what was
+    # tested and stays, and nothing outside this run's folder is ever removed.
+    stale = Path(previous.get("worktree") or "") if isinstance(previous, dict) and not previous.get("accepted") else None
+    if stale and stale.parent == run and stale.name.startswith("integration-") and stale.exists() \
+            and not remove_checkout(project, stale, previous.get("commit")):
+        print(f"The checkout of the candidate this one replaces is kept at {stale}: it holds changes, files or commits of its own, "
+              "which removing it would lose", file=sys.stderr)
+
+
+def prepare(run, project, mode, checks, onto=None, subset=None, baseline=False, allowed=(), keep_standing=False,
+            classes=None):
+    """CHECKS is None for a candidate with nothing a command could test, such as a designer's assets. CLASSES names
+    each check's class (integration when not given).
     KEEP_STANDING leaves the candidate on the table in place when this one would be the same thing again.
     ONTO names the commit an isolated candidate is built on when that is not the checkout's own HEAD.
     SUBSET names the workers of a partial candidate, which is tested and never accepted."""
     identifier = uuid.uuid4().hex[:16]
-    standing = None
     with board_lock(run):
         recorded = inputs(run, mode, subset)
         if checks is None:
@@ -1120,177 +1410,27 @@ def prepare(run, project, mode, checks, onto=None, subset=None, baseline=False, 
     base = commit = branch = None
     try:
         if mode == "isolated":
-            base = git(project, "rev-parse", "--verify", (onto or "HEAD") + "^{commit}").decode().strip()
-            branch = git(project, "symbolic-ref", "-q", "HEAD", optional=True)
-            # A member that branched from somewhere else brings that history into the candidate with it: what is
-            # tested is then neither the base nor the member's own branch. Said, not refused: it can be meant.
-            astray = [name for name, (_, revision) in recorded.items() if revision
-                      and git(project, "merge-base", "--is-ancestor", base, revision, optional=True) is None]
-            if astray:
-                print("note: %s did not branch from the candidate's base %s%s. If the members branched from another "
-                      "ref, prepare again with --base <that ref>" % (", ".join("@" + name for name in astray), base[:12],
-                                                                    "" if onto else " (the checkout's HEAD)"), file=sys.stderr)
-            root = Path(os.fsdecode(git(project, "rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve()
+            base, branch, root = isolated_base(project, onto, recorded)
             integration = run / f"integration-{identifier}"
-            git(project, "worktree", "add", "--detach", str(integration), base)
-            for name, (_, revision) in recorded.items():
-                if revision:
-                    # The merge commit lands on the user's branch at acceptance, so it is made under the
-                    # repository's own identity and signing settings, never under one of Swarm's.
-                    try:
-                        git(integration, "merge", "--no-autostash", "--no-edit", "--no-ff", revision)
-                    except ValueError as error:
-                        raise ValueError(f"could not merge @{name}'s commit {revision[:12]}: {error}. If Git asks for an identity "
-                                         "or a signing key, configure it for this repository, then prepare again") from None
-            commit = git(integration, "rev-parse", "HEAD").decode().strip()
-            _, run_data = repository(project)
-            # The fingerprint is of the checkout's files, and later ones are compared with it: they stand for the commit
-            # only if these are the commit's. A hook that rewrote one after a merge would pass what never lands.
-            unlike = pending_changes(integration, run_data)
-            if unlike:
-                raise ValueError("the integration checkout differs from its commit after merging, in %s (a post-merge or "
-                                 "post-checkout hook?), so the checks would read files the commit does not hold. Stop "
-                                 "the hook from writing tracked or new files, then prepare again"
-                                 % ", ".join(shown(os.fsdecode(name)) for name in unlike[:5]))
-            # With core.filemode=false that status sees no executable bit, and neither does acceptance's merge: a
-            # check that needs the bit would pass here on a mode the commit never brings.
-            flipped = mode_drift(integration)
-            if flipped and keeps_modes(integration):
-                raise ValueError("the integration checkout's executable bit differs from the mode its commit records, in %s "
-                                 "(a post-merge or post-checkout hook, with core.filemode false?), so the checks would read "
-                                 "a mode the commit does not hold. Record the mode in the worker's commit with `git add "
-                                 "--chmod`, or stop the hook from changing it, then prepare again"
-                                 % ", ".join(map(shown, sorted(flipped)[:5])))
-            # Whatever chain it came down: `ready` reads only the members a worker waits for.
-            state, posts = read_board(run)
-            try:
-                held = withdrawn_in(integration, state["members"], state["members"], posts, commit, base)
-            except SystemExit as error:
-                raise ValueError(str(error)) from None
-            if held:
-                raise ValueError("the candidate holds @%s's commit %s, which had not passed when @%s was retired; it came in with "
-                                 "%s. Have that work rebuilt without it, then prepare again" % (
-                                     held[0], held[1][:12], held[0], ", ".join(
-                                         "@" + name for name, (_, revision) in recorded.items() if revision and git(
-                                             integration, "merge-base", "--is-ancestor", held[1], revision, optional=True) is not None)
-                                     or "a member's commit"))
-            diff = git(integration, "diff", "--no-renames", "--ignore-submodules=none", "--raw", "-z", base, commit).split(b"\0")
-            for meta, name in zip(diff[::2], diff[1::2]):
-                # The fingerprint leaves the project's .swarm folder out, so a commit that writes there would be
-                # merged into the board's own folder at acceptance without ever having been tested.
-                if is_run_data(name, run_data):
-                    raise ValueError("%s changes %s, which is Swarm's run data and no source. Its commit must leave the "
-                                     "project's .swarm folder alone" % (
-                                         ", ".join("@" + member for member, (_, revision) in recorded.items() if revision
-                                                   and git(integration, "diff", "--no-renames", "--name-only", "-z", base, revision,
-                                                           "--", ":(top,literal)" + os.fsdecode(name), optional=True))
-                                         or "a member's commit", shown(name)))
-                if b"160000" in meta.lstrip(b":").split()[:2]:
-                    raise ValueError(f"cannot verify submodule update at {shown(name)} in isolated mode; "
-                                     "land submodule pointer changes by hand")
-            work = integration / project.relative_to(root)
-            if not work.is_dir():
-                raise ValueError("the requested project directory is missing in the candidate")
-            check_hygiene(run, integration, base, commit, recorded, [run_data], allowed)
+            commit, work = integrate(run, project, integration, base, root, recorded, allowed)
         entries = {}
-        candidate = {
-            "candidate": identifier, "project": str(project), "path": str(work),
-            "mode": mode, "base": base, "onto": onto, "commit": commit, "checks": checks or [], "no_checks": checks is None,
-            "branch": os.fsdecode(branch).strip() if branch else None,
-            "worktree": str(integration) if integration else None,
-            "inputs": recorded,
-            "digest": source_digest(work, pointers=mode == "isolated", entries=entries if mode == "shared" else None),
-            # Every file as prepared: the digest reads a clean submodule of an isolated checkout as its commit, so one
-            # filled in afterwards, with files the landed commit will not bring, would go unseen.
-            "exact": source_digest(work, entries=entries) if mode == "isolated" else None,
-            "partial": subset is not None, "members": sorted(recorded), "baseline": baseline,
-        }
-        if allowed:  # the record of what the coordinator let through, for the verifier's report and the export
-            candidate["allowed"] = list(allowed)
+        placed = {"base": base, "onto": onto, "commit": commit, "branch": branch, "integration": integration}
+        candidate = candidate_record(run, identifier, project, work, mode, placed, checks, classes, recorded, entries,
+                                     subset, baseline, allowed)
         if mode != "isolated":
-            # A shared candidate is the checkout's own files, compared with its HEAD. Outside a repository, or in one
-            # with no commit yet, there is nothing to compare them with. Scanned after the fingerprint above was
-            # taken: an edit made since is one `test` refuses, so no source passes that this scan did not read.
-            found = repository(project)
-            if found is not None and git(project, "rev-parse", "--verify", "-q", "HEAD^{commit}", optional=True):
-                check_hygiene(run, found[0], "HEAD", None, recorded, not_source(found), allowed)
-        comparison = {}
+            shared_hygiene(run, project, recorded, allowed)
         with board_lock(run):
-            current_inputs = inputs(run, mode, subset)
-            check_checks_field(run, candidate, current_inputs)
-            if current_inputs != recorded:
-                raise ValueError("worker readiness changed; prepare and test a new candidate")
-            try:
-                with (run / "verification.json").open(encoding="utf-8") as file:
-                    previous = json.load(file)
-            except (OSError, ValueError):
-                previous = None
-            # The same files, checks and reports of the same workers as the candidate on the table: a READY that
-            # changed nothing it holds (a follow-up worker's, or a second one racing the first) makes no new candidate,
-            # so a pass that stands is not thrown away and the verifier is not sent to test the same thing twice.
-            same = ("mode", "project", "base", "onto", "checks", "no_checks", "baseline", "partial")
-            if mode == "isolated":
-                # Both fingerprints hold the commit, and a merge made again is a new commit of the same files: the
-                # tree says whether they are the same, and the checkout the pass was tested in must still be there, as prepared.
-                def tree(commit):
-                    return isinstance(commit, str) and git(project, "rev-parse", "--verify", "-q", commit + "^{tree}", optional=True)
-
-                unchanged = (isinstance(previous, dict) and (tree(previous.get("commit")) or None) == tree(commit)
-                             and Path(str(previous.get("path"))).is_dir()
-                             and source_digest(Path(previous["path"]), pointers=True) == previous.get("digest")
-                             # Every file, as `test` reads it: a checkout it refuses is no candidate to keep.
-                             and (previous.get("exact") is None or source_digest(Path(previous["path"])) == previous["exact"])
-                             # Every writer's commit, one registered since included: equal trees hold no empty commit.
-                             and all(git(project, "merge-base", "--is-ancestor", revision, previous["commit"], optional=True)
-                                     is not None for _, revision in recorded.values() if revision))
-            else:
-                unchanged = isinstance(previous, dict) and all(previous.get(key) == candidate[key] for key in ("digest", "exact"))
-            if (keep_standing and unchanged and isinstance(previous.get("candidate"), str)
-                    and not previous.get("accepted")
-                    and all(previous.get(key) == candidate[key] for key in same)
-                    and previous.get("allowed", []) == candidate.get("allowed", [])
-                    and isinstance(previous.get("members"), list) and previous.get("inputs") == {
-                        name: report for name, report in recorded.items() if name in previous["members"]}):
-                standing = previous
-            # The candidates this one replaces, with the reports each held: a verdict on one of them that arrives
-            # late is the board's to tell from a verdict on this one.
-            elif isinstance(previous, dict) and isinstance(previous.get("candidate"), str):
-                earlier = previous.get("superseded") if isinstance(previous.get("superseded"), list) else []
-                # With its commit: `prune` removes a checkout left behind only while it is still on the commit made for it.
-                candidate["superseded"] = [*earlier, {"candidate": previous["candidate"], "inputs": previous.get("inputs"),
-                                                      "commit": previous.get("commit")}]
-                old_entries = sources_of(run, previous)
-                if (isinstance(old_entries, dict) and previous.get("mode") == mode
-                        and previous.get("project") == str(project)):
-                    changed = sorted(name for name in old_entries.keys() | entries.keys()
-                                     if old_entries.get(name) != entries.get(name))
-                    comparison = {"previous_candidate": previous["candidate"], "changed_files": changed[:20],
-                                  "changed_file_count": len(changed)}
-            if standing is None:
-                # Apart from the candidate's record, which each verifier attempt rewrites: this never changes. Only the
-                # next candidate's comparison reads it, so a failed write costs that comparison, never this candidate.
-                try:
-                    atomic_write(run / SOURCES_FILE, json.dumps({"candidate": identifier, "entries": entries}))
-                except OSError as error:
-                    print(f"note: the next candidate will not list the files it changes: {error}", file=sys.stderr)
-                save_candidate(run, candidate)
+            previous, standing, comparison = settle_candidate(run, project, mode, subset, keep_standing, identifier,
+                                                              candidate, recorded, entries, commit)
         if standing is not None:
-            if integration is not None and integration.exists():
-                git(project, "worktree", "remove", "--force", str(integration), optional=True)
+            remove_integration(project, integration)
             print(json.dumps({"candidate": standing["candidate"], "path": standing.get("path"), "commit": standing.get("commit"),
                               "digest": standing["digest"], "partial": standing.get("partial", False), "standing": True}))
             return
     except BaseException:  # an interrupt too: a half-built integration worktree is never left behind
-        if integration is not None and integration.exists():
-            git(project, "worktree", "remove", "--force", str(integration), optional=True)
+        remove_integration(project, integration)
         raise
-    # The candidate this one supersedes leaves its checkout behind. An accepted one is the record of what was
-    # tested and stays, and nothing outside this run's folder is ever removed.
-    stale = Path(previous.get("worktree") or "") if isinstance(previous, dict) and not previous.get("accepted") else None
-    if stale and stale.parent == run and stale.name.startswith("integration-") and stale.exists() \
-            and not remove_checkout(project, stale, previous.get("commit")):
-        print(f"The checkout of the candidate this one replaces is kept at {stale}: it holds changes, files or commits of its own, "
-              "which removing it would lose", file=sys.stderr)
+    drop_stale(run, project, previous)
     print(json.dumps({"candidate": identifier, "path": str(work), "commit": commit,
                       "digest": candidate["digest"], "partial": candidate["partial"], **comparison}))
 
@@ -1375,8 +1515,9 @@ def check_output(process, command, timeout, output):
     return process.returncode
 
 
-def run_check(command, cwd, timeout, output=None, *, output_dir=None):
-    """Run a check in its own process group, streaming combined output to a bounded log when supplied."""
+def run_check(command, cwd, timeout, output=None, *, output_dir=None, on_start=None):
+    """Run a check in its own process group, streaming combined output to a bounded log when supplied. ON_START is
+    called with the process as soon as it runs."""
     def interrupted(number, _frame):
         raise SystemExit(128 + number)
 
@@ -1393,6 +1534,8 @@ def run_check(command, cwd, timeout, output=None, *, output_dir=None):
                                    stdout=None if output is None else subprocess.PIPE,
                                    stderr=None if output is None else subprocess.STDOUT,
                                    env=env, start_new_session=True)
+        if on_start is not None:
+            on_start(process)
         if output is not None:
             return check_output(process, command, timeout, output)
         returncode = process.wait(timeout=timeout)
@@ -1858,13 +2001,125 @@ def untracked_sources(project):
             if name and not in_worktree(name, skip)}
 
 
-def test_candidate(run, project, identifier, verifier, timeout_arg=None):
-    verifier = verifier.lstrip("@").lower()
+def check_timeouts(timeout_arg=None):
+    """(seconds one check may take, seconds the whole attempt may take)."""
     timeout = (positive_timeout(timeout_arg, "--timeout") if timeout_arg is not None else positive_timeout(
         os.environ.get("SWARM_VERIFY_TIMEOUT", "").strip() or str(DEFAULT_CHECK_TIMEOUT), "SWARM_VERIFY_TIMEOUT"))
     attempt_timeout = positive_timeout(
         os.environ.get("SWARM_VERIFY_ATTEMPT_TIMEOUT", "").strip() or str(max(DEFAULT_ATTEMPT_TIMEOUT, timeout)),
         "SWARM_VERIFY_ATTEMPT_TIMEOUT")
+    return timeout, attempt_timeout
+
+
+def attempt_logs(run, candidate):
+    """(logs folder, attempt number, output folder) for one run of CANDIDATE's checks. Under the run folder, so inside
+    the project's .swarm folder: never in the candidate's checkout, where the fingerprint would read them, and never
+    staged by `commit`. An earlier attempt's logs stay."""
+    logs = run / "checks"
+    logs.mkdir(exist_ok=True)
+    number = reserve(logs, candidate["candidate"]) if candidate["checks"] else None
+    output_dir = run / "check-output" / f"{candidate['candidate']}-attempt{number:02d}" if number is not None else None
+    if output_dir is not None:
+        output_dir.mkdir(parents=True)
+    return logs, number, output_dir
+
+
+def exit_reason(code):
+    """Why a check that ended with CODE failed, or None for a pass. 126 and 127 are the shell's own: the command
+    could not be run, or was not found."""
+    if code == 0:
+        return None
+    if code in (126, 127):
+        return "cannot-run"
+    return "exit" if code > 0 else "signal"
+
+
+def run_one(command, cwd, log, limit, output_dir, on_start, detached):
+    """(exit code or None, reason) of COMMAND run once with its output in LOG. A process that cannot start is a
+    result only for detached checks; for `test` it stays the error it was."""
+    try:
+        with log.open("wb") as output:
+            code = run_check(command, cwd, limit, output, output_dir=output_dir, on_start=on_start)
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
+    except CheckOutputLimit:
+        return None, "output-limit"
+    except OSError:
+        if not detached:
+            raise
+        return None, "spawn-error"
+    return code, exit_reason(code)
+
+
+def abort_note(reason, timeout, remaining):
+    """What `test` says of a check it cut short, or None."""
+    if reason == "timeout":
+        return f"timed out after {timeout:g}s" if timeout <= remaining else "timed out at the attempt deadline"
+    if reason == "output-limit":
+        return f"output exceeded {MAX_CHECK_OUTPUT >> 20} MiB"
+    return None
+
+
+def show_check(log, returncode, note, elapsed):
+    """What `test` prints of one check that ran: its end, and the lines of its log worth reading."""
+    size, count = log.stat().st_size, lines_in(log)
+    shown_lines, tail = excerpt(log, count, *(
+        (FAIL_LINES, FAIL_BYTES) if returncode != 0 else
+        (WHOLE_LINES, WHOLE_BYTES) if count <= WHOLE_LINES and size <= WHOLE_BYTES else (PASS_LINES, PASS_BYTES)))
+    print("%s in %.1fs, %d lines (%d bytes) of output, log: %s" % (
+        note.capitalize() if returncode is None else f"Exit {returncode}", elapsed, count, size, log), flush=True)
+    if tail:
+        # As bytes: the output may hold what the terminal's encoding cannot.
+        sys.stdout.buffer.write(tail.encode() + b"\n")
+        sys.stdout.buffer.flush()
+    if returncode != 0:
+        print(f"(the last {shown_lines} of {count} lines; Grep the log for the rest, then Read the lines you need: {log})",
+              flush=True)
+
+
+def skipped_checks(commands, classes):
+    """The results of checks never run, the attempt's deadline having passed."""
+    return [{"command": command, "class": cls, "exit": None, "seconds": 0, "log": None, "reason": "deadline"}
+            for command, cls in zip(commands, classes)]
+
+
+def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=None, *, detached=False):
+    """Each of CANDIDATE's checks run once in its checkout, in order, until DEADLINE: (results, {index: what cut that
+    check short}). A result is {command, class, exit, seconds, log, reason}, reason None for a pass. ON_START is called
+    with each check's process as it starts and with None as it ends. DETACHED prints nothing: `test` shows each one."""
+    results, aborted = [], {}
+    commands, classes = candidate["checks"], classes_of(candidate)
+    for index, command in enumerate(commands):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            results.extend(skipped_checks(commands[index:], classes[index:]))
+            break
+        if not detached:
+            print(f"$ {command}", flush=True)
+        log = logs / log_name(candidate["candidate"], number, index + 1)
+        started = time.monotonic()
+        returncode, reason = run_one(command, candidate["path"], log, min(timeout, remaining), output_dir, on_start, detached)
+        elapsed = time.monotonic() - started
+        if on_start is not None:
+            on_start(None)
+        note = abort_note(reason, timeout, remaining)
+        if note:
+            aborted[index] = note
+        if not detached:
+            show_check(log, returncode, note, elapsed)
+        results.append({"command": command, "class": classes[index], "exit": returncode, "seconds": round(elapsed, 3),
+                        "log": str(log) if log.exists() else None, "reason": reason})
+    return results, aborted
+
+
+def ran_of(results):
+    """(command, exit code, log) of each check that ran, as the baseline comparison reads them."""
+    return [(result["command"], result["exit"], Path(result["log"])) for result in results if result["reason"] != "deadline"]
+
+
+def test_candidate(run, project, identifier, verifier, timeout_arg=None):
+    verifier = verifier.lstrip("@").lower()
+    timeout, attempt_timeout = check_timeouts(timeout_arg)
     deadline = time.monotonic() + attempt_timeout
     timing = os.environ.get("SWARM_VERIFY_TIMINGS") == "1"
     started_attempt = time.monotonic()
@@ -1872,6 +2127,9 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
     attempt = uuid.uuid4().hex
     with board_lock(run):
         candidate = candidate_for(run, project, identifier)
+        if "check" in candidate:
+            raise ValueError("candidate %s's checks run detached (state %s): review it and post your verdict; test runs "
+                             "nothing here" % (identifier, (candidate["check"] or {}).get("state")))
         active_verifier(run, verifier)
         if candidate.get("accepted"):
             raise ValueError("this candidate was accepted; prepare a new candidate to test again")
@@ -1904,47 +2162,10 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
     started_checks = time.monotonic()
     if timing:
         print(f"Verification setup and source validation: {started_checks - started_attempt:.2f}s")
-    # Under the run folder, so inside the project's .swarm folder: never in the candidate's checkout, where the
-    # fingerprint would read them, and never staged by `commit`. An earlier attempt's logs stay.
-    logs = run / "checks"
-    logs.mkdir(exist_ok=True)
-    number = reserve(logs, identifier) if candidate["checks"] else None
-    output_dir = run / "check-output" / f"{identifier}-attempt{number:02d}" if number is not None else None
-    if output_dir is not None:
-        output_dir.mkdir(parents=True)
-    failed, waived, ran, aborted = [], [], [], {}
-    for index, command in enumerate(candidate["checks"], 1):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            failed.extend(f"{skipped} (not run: attempt deadline reached)" for skipped in candidate["checks"][index - 1:])
-            break
-        print(f"$ {command}", flush=True)
-        log = logs / log_name(identifier, number, index)
-        started = time.monotonic()
-        try:
-            with log.open("wb") as output:
-                returncode = run_check(command, candidate["path"], min(timeout, remaining), output, output_dir=output_dir)
-        except subprocess.TimeoutExpired:
-            returncode = None
-            aborted[index - 1] = f"timed out after {timeout:g}s" if timeout <= remaining else "timed out at the attempt deadline"
-        except CheckOutputLimit as error:
-            returncode = None
-            aborted[index - 1] = str(error)
-        elapsed, size, count = time.monotonic() - started, log.stat().st_size, lines_in(log)
-        shown_lines, tail = excerpt(log, count, *(
-            (FAIL_LINES, FAIL_BYTES) if returncode != 0 else
-            (WHOLE_LINES, WHOLE_BYTES) if count <= WHOLE_LINES and size <= WHOLE_BYTES else (PASS_LINES, PASS_BYTES)))
-        print("%s in %.1fs, %d lines (%d bytes) of output, log: %s" % (
-            aborted[index - 1].capitalize() if returncode is None else f"Exit {returncode}", elapsed, count, size, log),
-            flush=True)
-        if tail:
-            # As bytes: the output may hold what the terminal's encoding cannot.
-            sys.stdout.buffer.write(tail.encode() + b"\n")
-            sys.stdout.buffer.flush()
-        if returncode != 0:
-            print(f"(the last {shown_lines} of {count} lines; Grep the log for the rest, then Read the lines you need: {log})",
-                  flush=True)
-        ran.append((command, returncode, log))
+    logs, number, output_dir = attempt_logs(run, candidate)
+    results, aborted = run_checks(candidate, logs, number, output_dir, timeout, deadline)
+    failed = [f"{result['command']} (not run: attempt deadline reached)" for result in results if result["reason"] == "deadline"]
+    waived, ran = [], ran_of(results)
     # The base is asked only once every check has run here: its replay of the earlier checks may write what a later
     # check reads outside the checkout. Once for the attempt, however many checks failed.
     verdicts = (same_on_base(run, project, candidate, ran, timeout, deadline, output_dir)
@@ -2005,6 +2226,188 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
         print("Allowed by the coordinator at prepare, past the diff guards; name each in your report: "
               + "; ".join(candidate["allowed"]))
     print(f"VERIFIED {identifier} {candidate['commit'] or candidate['digest']}")
+
+
+# Detached checks (`checks`): the board's waiter runs a candidate's checks with no verifier, and the outcome is a field
+# of the candidate's record, `check`, which the board reads. Nothing here reads what a check printed.
+RUNNING_FILE = ".checks-running.json"  # the process running a candidate's checks, for the board to stop it by
+RETRIED = ("spawn-error", "lock-wait")  # causes worth one more try; every other one is final
+OUTCOMES = (("infrastructure", ("cannot-run", "spawn-error")),
+            ("code-failure", ("exit", "signal", "output-limit", "failing-before")),
+            ("timeout", ("timeout", "deadline")))  # most decisive first
+
+
+class Stale(Exception):
+    """The checks are no longer this process's to record (another token, another state, another candidate, a closed
+    run): exit 3, and nothing written."""
+
+
+def interrupted(number, _frame):
+    raise SystemExit(128 + number)
+
+
+def settle(results, verdicts, before):
+    """Mark each failed result the baseline waived (VERDICTS, as `same_on_base` gives them), or that failed on the
+    starting commit too (BEFORE, as `started_failing` gives it), as `test` tells them apart."""
+    for index, result in enumerate(results):
+        if result["reason"] not in ("exit", "signal", "cannot-run"):
+            continue
+        if verdicts.get(index, (False,))[0]:
+            result["reason"] = "waived"
+        elif result["command"] in before:
+            result["reason"], result["start_log"] = "failing-before", before[result["command"]]
+
+
+def outcome(results, cause=None):
+    """(state, reason) of a run of the checks: CAUSE, a reason of the whole run, makes it infrastructure; otherwise
+    infrastructure > code-failure > timeout > green, the reason that of the first result of the winning kind."""
+    if cause:
+        return "infrastructure", cause
+    for state, reasons in OUTCOMES:
+        first = next((result["reason"] for result in results if result["reason"] in reasons), None)
+        if first:
+            return state, first
+    return "green", None
+
+
+def failing_class(results):
+    return next((result["class"] for result in results if result["reason"] not in (None, "waived")), None)
+
+
+def check_event(run, candidate):
+    check = candidate["check"]
+    seconds = check["finished"] - check["started"] if check.get("finished") and check.get("started") else None
+    event(run, "check", candidate=candidate["candidate"], state=check["state"], token=check["token"], seconds=seconds,
+          reason=check.get("reason"), tries=check.get("tries"), **{"class": failing_class(check.get("results") or [])})
+
+
+def checks_in(run, project, identifier, token, state):
+    """The candidate whose checks are TOKEN's and in STATE, read under the board's lock; Stale otherwise."""
+    try:
+        candidate = candidate_for(run, project, identifier)
+    except ValueError as error:
+        raise Stale(str(error)) from None
+    if load_state(run).get("closed"):
+        raise Stale("the run is closed")
+    check = candidate.get("check")
+    if not isinstance(check, dict) or check.get("token") != token:
+        raise Stale("the checks of candidate %s are no longer token %s" % (identifier, token))
+    if check.get("state") != state:
+        raise Stale("the checks of candidate %s are %s, not %s" % (identifier, check.get("state"), state))
+    return candidate
+
+
+def mark_running(run, identifier, token, process):
+    """Who runs the checks: this process, the waiter's session it is in, and the running check's own group."""
+    atomic_write(run / RUNNING_FILE, json.dumps({"candidate": identifier, "token": token, "pid": os.getpid(),
+                                                 "pgid": os.getpgid(0), "check_pgid": None if process is None else process.pid}))
+
+
+def unmark_running(run, token):
+    """Remove the file only while it is this process's own: a duplicate run of the same token that came to nothing
+    leaves the one that runs alone."""
+    path = run / RUNNING_FILE
+    try:
+        mark = json.loads(path.read_text(encoding="utf-8"))
+        if mark.get("token") == token and mark.get("pid") == os.getpid():
+            path.unlink()
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def conclude(run, candidate, state, reason, results):
+    """Record how a run of CANDIDATE's checks ended, under the board's lock: STATE, or for a cause worth one more try
+    on the first, the checks queued again under a fresh token. The exit code: 0, or 4 for queued again."""
+    check = candidate["check"]
+    if state == "infrastructure" and reason in RETRIED and check.get("tries", 1) < 2:
+        check.update(state="queued", tries=2, token=uuid.uuid4().hex, results=[], reason=reason, started=None, finished=None)
+    else:
+        check.update(state=state, reason=reason, results=results, finished=time.time())
+    save_candidate(run, candidate)
+    check_event(run, candidate)
+    print(json.dumps({"candidate": candidate["candidate"], "token": check["token"], "state": check["state"],
+                      "reason": check["reason"]}))
+    return 4 if check["state"] == "queued" else 0
+
+
+def dirty(candidate, untracked_before):
+    """Whether the checks changed what they read: new untracked sources, another commit, or other files."""
+    work, isolated = Path(candidate["path"]), candidate["mode"] == "isolated"
+    if untracked_sources(work) - untracked_before:
+        return True
+    if isolated and git(work, "rev-parse", "HEAD").decode().strip() != candidate["commit"]:
+        return True
+    if source_digest(work, pointers=isolated) != candidate["digest"]:
+        return True
+    return candidate.get("exact") is not None and source_digest(work) != candidate["exact"]
+
+
+def superseded(run, candidate):
+    """Whether the reports CANDIDATE holds are no longer the workers' latest: its checks decide nothing of them."""
+    try:
+        return candidate["inputs"] != inputs(run, candidate["mode"], subset_of(candidate), among=candidate.get("members"))
+    except ValueError:
+        return True
+
+
+def detached_checks(run, project, identifier, token):
+    """Run the queued checks TOKEN names, with the verification lock held, and record their outcome. The exit code."""
+    timeout, attempt_timeout = check_timeouts()
+    deadline = time.monotonic() + attempt_timeout
+    with board_lock(run):
+        candidate = checks_in(run, project, identifier, token, "queued")
+        if superseded(run, candidate):  # a READY came while they waited for the lock: run nothing nobody will use
+            return conclude(run, candidate, "infrastructure", "superseded", [])
+        candidate["check"].update(state="running", started=time.time())
+        save_candidate(run, candidate)
+        mark_running(run, identifier, token, None)
+    check_event(run, candidate)
+    untracked_before = untracked_sources(Path(candidate["path"]))
+    logs, number, output_dir = attempt_logs(run, candidate)
+    results, _ = run_checks(candidate, logs, number, output_dir, timeout, deadline,
+                            lambda process: mark_running(run, identifier, token, process), detached=True)
+    verdicts = (same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir)
+                if candidate.get("baseline") else {})
+    settle(results, verdicts, started_failing(run, candidate, project))
+    # Before the outcome: checks that changed what they read say nothing of the work, whatever they exited.
+    cause = "dirty" if dirty(candidate, untracked_before) else None
+    with board_lock(run):
+        candidate = checks_in(run, project, identifier, token, "running")
+        if cause is None and superseded(run, candidate):
+            cause = "superseded"
+        return conclude(run, candidate, *outcome(results, cause), results)
+
+
+def lock_waited(run, project, identifier, token):
+    """The queued checks TOKEN names, which did not get the verification lock in time: queued again once, then
+    infrastructure. The exit code."""
+    with board_lock(run):
+        return conclude(run, checks_in(run, project, identifier, token, "queued"), "infrastructure", "lock-wait", [])
+
+
+def checks_action(run, project, identifier, token):
+    """`verify.py RUN PROJECT checks CANDIDATE --token=TOKEN`, run by the board's waiter alone. The exit code: 0 for an
+    outcome recorded, 4 for queued again, 3 for stale (nothing written), 128+n for a signal (nothing written: the
+    process that sent it records the checks)."""
+    previous = {number: signal.signal(number, interrupted) for number in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        with board_lock(run):
+            # Named before the wait for the lock, which can last an hour: a kill or close meanwhile stops this
+            # process, and one that came first leaves the checks no longer queued.
+            checks_in(run, project, identifier, token, "queued")
+            mark_running(run, identifier, token, None)
+        try:
+            with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT):
+                return detached_checks(run, project, identifier, token)
+        except LockBusy:
+            return lock_waited(run, project, identifier, token)
+    except Stale as error:
+        print(f"stale: {error}", file=sys.stderr)
+        return 3
+    finally:
+        unmark_running(run, token)
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 def stray_submodules(root):
@@ -2477,6 +2880,9 @@ def accept(run, project, identifier):
             raise ValueError("candidate %s holds only %s: a partial candidate tests pieces early and is never accepted. "
                              "Prepare one without --members once every worker is ready"
                              % (identifier, ", ".join("@" + name for name in candidate["members"])))
+        if "check" in candidate and (candidate["check"] or {}).get("state") != "green":
+            raise ValueError("candidate %s's checks are %s, not green: nothing a pass says can be accepted"
+                             % (identifier, (candidate["check"] or {}).get("state")))
         if not candidate.get("verified_by"):
             raise ValueError("no passing verification for this candidate: a verifier's NOT PASSED or NOT VERIFIED "
                              "withdraws an earlier pass, so have the verifier run the test again")
@@ -2581,6 +2987,20 @@ def accept(run, project, identifier):
         print(f"Integration checkout retained at {integration}")
 
 
+def typed_after(argv, action):
+    """ARGV's words after its action: the action is the word after the run and project folders (argv[3]), so a folder
+    named like an action (`verify.py test/.swarm/r test test c1 v`) is never taken for it."""
+    return argv[argv.index(action, 3) + 1:]
+
+
+def log_command(run, action, typed):
+    """The command as typed, in the run's debug log beside board.py's own (tool="verify" tells them apart): written before
+    the verification lock is taken, so a refused busy command shows too. recover-index is a repair, not a step: unlogged."""
+    if action != "recover-index":
+        event(run, "command", tool="verify", command=action,
+              args=[arg if len(arg) <= 160 else arg[:160] + "…" for arg in typed[:8]])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("run", type=Path)
@@ -2608,6 +3028,10 @@ def main():
     test.add_argument("candidate")
     test.add_argument("verifier")
     test.add_argument("--timeout", help="per-check timeout in seconds (overrides SWARM_VERIFY_TIMEOUT)")
+    detached = actions.add_parser("checks", allow_abbrev=False,
+                                  help="run a candidate's queued checks with no verifier (the board's waiter alone runs it)")
+    detached.add_argument("candidate")
+    detached.add_argument("--token", required=True)
     actions.add_parser("accept", allow_abbrev=False).add_argument("candidate")
     landed = actions.add_parser("commit", allow_abbrev=False)
     landed.add_argument("candidate")
@@ -2619,16 +3043,19 @@ def main():
     if run.parent != (project / ".swarm").resolve() or not (run / "members.json").is_file():
         raise ValueError("expected an initialized Swarm run in the specified project")
     private(run)
+    log_command(run, args.action, typed_after(sys.argv, args.action))
+    if args.action == "checks":
+        sys.exit(checks_action(run, project, args.candidate, args.token))
     planned = False
     with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT if args.action == "test" else 0):
         if args.action == "prepare":
             quick = list(dict.fromkeys(args.quick_check or []))
+            raw = args.check or []
             # Quick ones first: the cheapest failure is found first, and one list is what a candidate records.
-            args.check = [*quick, *(check for check in args.check or [] if check not in quick)] or None
+            commands, classes = planned_checks(quick, raw)
+            args.check = commands or None
             if bool(args.check) == args.no_checks:
                 raise ValueError("prepare takes --check or --quick-check commands, or --no-checks, and not both")
-            if any(not check.strip() for check in args.check or []):
-                raise ValueError("each verification check must be a nonempty command")
             if args.base is not None and args.mode != "isolated":
                 raise ValueError("--base is for an isolated candidate; a shared one is the checkout as it stands")
             if args.base is not None and (not args.base.strip() or args.base.startswith("-")):
@@ -2653,7 +3080,8 @@ def main():
                 # candidate from it, so no turn of the coordinator's is spent on a step the board's state decides.
                 plan = [args.mode]
                 plan.extend("--quick-check=" + check for check in quick)
-                plan.extend("--check=" + check for check in args.check or [] if check not in quick)
+                # As given, class and all: `same_plan` and the next prepare parse it as this one did.
+                plan.extend("--check=" + check for check in raw if split_check(check)[1] not in quick)
                 if args.no_checks:
                     plan.append("--no-checks")
                 if args.base is not None:
@@ -2680,7 +3108,7 @@ def main():
                         print("START CHECK `%s` left files changed in the folder: %s" % (command, ", ".join(entry["changed"])))
             if not planned:
                 prepare(run, project, args.mode, None if args.no_checks else args.check, args.base, subset,
-                        args.baseline_diff, allowed, args.keep_standing)
+                        args.baseline_diff, allowed, args.keep_standing, classes)
         elif args.action == "test":
             test_candidate(run, project, args.candidate, args.verifier, args.timeout)
         elif args.action == "commit":

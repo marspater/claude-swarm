@@ -1,5 +1,5 @@
 // How board text is shown: cleaned of what a drawing refuses, labelled by its first line, cut to a size.
-import type { FindingAnswer, Post, PostKind, Ruling, VerdictOutcome } from '../types'
+import type { Cause, FindingAnswer, Post, PostKind, Ruling, VerdictOutcome } from '../types'
 
 export const compact = (tokens: number) =>
   tokens >= 999_500 ? `${(tokens / 1e6).toFixed(1)}M` : tokens >= 1000 ? `${Math.round(tokens / 1000)}k` : String(tokens)
@@ -202,13 +202,40 @@ export const OUTCOME_WORDS = Object.freeze({ pass: 'VERIFIED', fail: 'NOT PASSED
 export const KIND_WORDS = Object.freeze({ ready: 'READY', revise: 'REVISE', finding: 'FINDING' } as const satisfies Record<PostKind, string>)
 export const RULINGS = Object.freeze(['resolved', 'open'] as const satisfies readonly Ruling[])
 export const ANSWER_STATUSES = Object.freeze(['fixed', 'disputed'] as const satisfies readonly FindingAnswer['status'][])
+// What a verdict's finding came from: board.py's CAUSES, kept equal by tests/parity.json.
+const CAUSE_LIST = ['compile', 'unit', 'integration', 'seam', 'hygiene', 'spec-miss', 'design', 'review', 'infra'] as const satisfies readonly Cause[]
+// Every Cause is listed: one types/index.d.ts adds and the list leaves out fails to compile here.
+true satisfies [Cause] extends [(typeof CAUSE_LIST)[number]] ? true : never
+export const CAUSES = Object.freeze(CAUSE_LIST)
+const BRIEF = 'BRIEF'
+
+/**
+ * The members a post briefs, comma-joined, '' for none. A post of 0.4.12 on (it has `ask`) by its `brief` field (one name
+ * is that member's own brief, several a shared one), or a 0.4.12 post by the `addressed` list it persisted; an older one
+ * by its BRIEF heading, addressed to the first @mention of that line, as board.py's briefed reads it. Legacy wording read
+ * on purpose (tests/parity.json `brief`).
+ */
+export function briefOf(post: Pick<Post, 'text' | 'ask' | 'brief' | 'addressed'>): string {
+  if (post.ask !== undefined) return post.brief !== undefined ? post.brief.split(',').filter(Boolean).join(',') : (post.addressed ?? []).join(',')
+  const head = post.text.split('\n', 1)[0] ?? ''
+  if (kindOf(head)?.label !== BRIEF) return ''
+  return [...head.matchAll(MENTION)][0]?.[1]?.toLowerCase() ?? ''
+}
+
+/** A post's chip as its first line labels it, save that only the board's fields (`brief`, or 0.4.12's `addressed`) make a post of 0.4.12 on a brief. */
+export function headingOf(post: Pick<Post, 'text' | 'ask' | 'brief' | 'addressed'>): ReturnType<typeof kindOf> {
+  const kind = kindOf(post.text)
+  if (post.ask === undefined) return kind
+  if (post.brief || post.addressed?.length) return kindOf(BRIEF)
+  return kind?.label === BRIEF ? undefined : kind
+}
 
 // What a post is, as the feed labels it: a verdict action's post by its recorded outcome, any other by kindOf, save
 // that a pass of a partial candidate says so and names the workers it covered, in a tone of its own, since it is not
 // the run's pass.
 export function verdictOf(post: Post):
   (NonNullable<ReturnType<typeof kindOf>> & { covered?: string[] }) | undefined {
-  const kind = kindOf(post.outcome ? OUTCOME_WORDS[post.outcome] : post.text)
+  const kind = post.outcome ? kindOf(OUTCOME_WORDS[post.outcome]) : headingOf(post)
   if (kind?.label !== 'VERIFIED' || post.partial !== true) return kind
   const covered = post.members ?? []
   return { label: 'PARTIAL PASS', color: 'warning', covered }
@@ -220,8 +247,13 @@ export function stripKind(text: string): string {
 }
 
 // A post's body under a header that shows its kind as a chip. The word goes only when the chip really shows it:
-// a kind word on line two is prose to the board and to kindOf, so it stays in the body.
-export const chipped = (post: Post, text = bodyOf(post)) => (kindOf(post.text) ? stripKind(text) : text).replace(/^\n+/, '')
+// a kind word on line two is prose to the board and to kindOf, so it stays in the body, as does a word the post's
+// heading does not show (a leading READY on a post the board recorded as a brief).
+const showsOwnWord = (post: Post): boolean => {
+  const own = kindOf(post.text)?.label
+  return own !== undefined && headingOf(post)?.label === own
+}
+export const chipped = (post: Post, text = bodyOf(post)) => (showsOwnWord(post) ? stripKind(text) : text).replace(/^\n+/, '')
 
 // A post as the feed shows it: the header already names the recipients and the kind, and a full
 // commit id is noise, so the body starts at what the post says.

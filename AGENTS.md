@@ -9,9 +9,9 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
 ## Repository Map
 
 - **Python engine (`plugins/swarm/skills/swarm/scripts/`)**
-  - `board.py`: CLI and state machine for `.swarm/<run>/` (`board.jsonl`, `members.json`, `events.jsonl`) — posts, `@mentions`, unread cursors, budgets, wakes, verdicts, attention, export, pruning, and `stats` (`board.py <project>/.swarm stats [--runs=N] [--json]`: tokens by role and wake cause per run, archived runs included).
+  - `board.py`: CLI and state machine for `.swarm/<run>/` (`board.jsonl`, `members.json`, `events.jsonl`) — posts, `@mentions`, unread cursors, budgets, wakes, verdicts, attention, export, pruning, and `stats` (`board.py <project>/.swarm stats [--runs=N] [--json]`: tokens by role and wake cause per run, archived runs included; also causes, coordinator turns (decided/relayed/noop), candidates, verifier starts, READY-to-verdict seconds, replaced members and widened claims).
   - `common.py`: what both engine modules use and neither owns (`git`, `clean_env`, `atomic_write`); it imports neither.
-  - `verify.py`: integrated candidate preparation, start checks (`start-checks.json`), per-checkout verification lock (`<git dir>/.verification.lock`), tests, acceptance, and integration checkout cleanup.
+  - `verify.py`: integrated candidate preparation, detached checks (`verify.py … checks`, run by the `board.py checks --owed` waiter holding `<run>/.checks-waiter`; the `check` record in `verification.json`, `.checks-running.json`, restart recovery after `load`, `stop_checks` from `kill`/`close`/supersede; no `policy` in `members.json` reads as `detached_checks=off`), start checks (`start-checks.json`), per-checkout verification lock (`<git dir>/.verification.lock`), tests, acceptance, and integration checkout cleanup.
 - **TypeScript hooks & live pane (`plugins/swarm/hooks/`, `plugins/swarm/types/`)**
   - `hooks/hooks.json` → `hooks/register.tsx`: Claude Code hooks, `mcp__swarm__board` tool, Swarm Board pane, `/swarm-board`, and `/swarm-kill`.
   - Pure helpers (keep policy, parsing, and derivation here so `bun test` covers them directly):
@@ -25,6 +25,7 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
     - `view.tsx`: pane pieces drawn from props and the band shortcut; holds no atom.
     - `models.ts`: agent types, `LATEST` model table, effort sizing, and advisor restrictions.
     - `advisor.ts`: outgoing Messages advisor filtering.
+    - `turns.ts`: what a coordinator turn did (`decided`, `relayed`, `noop`) from the calls it ran, for the `coordinator-turn` event.
     - `graph.ts`, `hive.ts`, `palette.ts`, `motion.ts`: `@mention` graph SVG, member bee sprites, theme palette, and animation timing.
   - `types/index.d.ts`: shared TypeScript domain types (`Post`, `Member`, `Swarm`, verdicts, findings, attention).
 - **Agents & skills (`plugins/swarm/agents/`, `plugins/swarm/skills/`)**
@@ -34,7 +35,7 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
   - Role skills (`implementing`, `verifying`, `design-craft`, `exploring`, `investigating`, `architecting`): preloaded (`user-invocable: false`).
 - **Tests, contracts & manifests**
   - `tests/check.py`: change-aware check selector and runner (`RULES` maps paths to checks).
-  - `tests/parity.json`: cross-language contract vectors checked by both Python and TypeScript (`targets`, `quoted`, `question`, `kind`, `actions`, `effort`, `defaults`, `edges`, `outcomes`, `rulings`, `answers`, `covers`, `context`, `latest`, `kinds`, `report`); both sides assert the exact key set and that no block is empty.
+  - `tests/parity.json`: cross-language contract vectors checked by both Python and TypeScript (`targets`, `quoted`, `question`, `kind`, `actions`, `effort`, `defaults`, `edges`, `outcomes`, `rulings`, `answers`, `covers`, `context`, `latest`, `kinds`, `report`, `causes`, `decided_actions`, `relayed_actions`, `brief`); both sides assert the exact key set and that no block is empty.
   - `tests/engine.py`: in-process `board.py` harness for fast local tests (`SWARM_TEST_PROCESSES=1` runs real subprocesses like CI).
   - `tests/test_board.py`, `tests/test_verify.py`: Python engine suites.
   - `hooks/units.test.ts`, `hooks/graph.test.tsx`: pure TS/TSX tests run via Bun (`bunfig.toml` + `hooks/testing-shim.ts`).
@@ -108,7 +109,7 @@ SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --only py
 
 - **Prove every regression**: Verify a new regression test fails when its fix is reverted before calling it done. Test the revert in a scratch copy (`rsync` `plugins/swarm` and symlink `node_modules`) — never `git stash` in this checkout.
 - **Reloading local plugin edits**: Claude Code loads the plugin directly from `plugins/swarm` (not the cache path), but changes take effect only on session restart or `/reload-plugins`. If Bash calls are unexpectedly refused right after reloading, inspect uncommitted edits in `hooks/guard.ts` and `hooks/command.ts` first.
-- **Debugging runs**: Check `<run>/events.jsonl` (records board commands, posts, model steps/models, turn ends, advisor calls, and compaction decisions) and run `board.py <run> export` to inspect `summary.md`.
+- **Debugging runs**: Check `<run>/events.jsonl` (records board commands, posts, model steps/models, turn ends, advisor calls, compaction decisions, `verify.py` command events and the coordinator-turn event) and run `board.py <run> export` to inspect `summary.md`.
 - **Never run a live Swarm session in this checkout**: `accept` commits uncommitted changes in the repo. Always run live Swarm sessions in a dedicated checkout.
 
 ## Parallel Work & Shipping

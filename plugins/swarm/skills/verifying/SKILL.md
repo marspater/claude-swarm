@@ -25,11 +25,24 @@ Cheapest checks first:
 4. **Seams.** Trace the contract through a caller and provider. Compare types, data shapes, ownership, and failure behavior. Check older input or a retry only when those paths are affected.
 5. **Leftovers.** Debug output, commented-out code, secrets, unrelated edits.
 
-Report a piece's problems to its owner in one verdict: the board tool's `verdict` action with `outcome` `fail`, the owner in `rejects`, and each defect in `findings` as `{"evidence": "..."}`. Give the location, trigger, observed or source-traced outcome, and what a successful fix would show. Include the command and decisive output if you ran a check. Then end your turn. A defect is something that breaks one of the five checks in a way a user, a caller or a later reader of the result would meet. A point of taste (a name, a comment's wording, a layout you would have chosen differently) is not one: every defect you raise costs the worker a full cycle and counts towards pausing the run. Leave such a point out of a fail; when it is worth the coordinator's report, add it to your pass's `note` after the results, on a line starting `Minor:`. A piece with nothing wrong gets no post: when no piece has a problem, end your turn without one. The coordinator is told when the run is quiet and takes your silence on a `READY` you were shown as your answer to it.
+Report a piece's problems to its owner in one verdict: the board tool's `verdict` action with `outcome` `fail`, the owner in `rejects`, and each defect in `findings` as `{"cause": "<cause>", "evidence": "..."}`. Give the location, trigger, observed or source-traced outcome, and what a successful fix would show. Include the command and decisive output if you ran a check. Then end your turn. A defect is something that breaks one of the five checks in a way a user, a caller or a later reader of the result would meet. A point of taste (a name, a comment's wording, a layout you would have chosen differently) is not one: every defect you raise costs the worker a full cycle and counts towards pausing the run. Leave such a point out of a fail; when it is worth the coordinator's report, add it to your pass's `note` after the results, on a line starting `Minor:`. A piece with nothing wrong gets no post: when no piece has a problem, end your turn without one. The coordinator is told when the run is quiet and takes your silence on a `READY` you were shown as your answer to it.
+
+`cause` is required on every new finding of a fail, one value:
+- `compile`: a build or type check fails.
+- `unit`: a unit test fails.
+- `integration`: an integration or end-to-end check fails.
+- `seam`: a defect at the boundary between two members' work.
+- `spec-miss`: the change does what the brief did not ask, or misses what it asked.
+- `hygiene`: formatting, lint or repository hygiene.
+- `design`: a render or redline that does not match the spec.
+- `review`: a defect found by reading the diff that no check caught, a missing test included.
+- `infra`: the check environment is at fault, not the code.
+
+A carried-over finding (one with an id) keeps its cause.
 
 The board numbers each new defect (`F1`, `F2`), and the worker's next `READY` answers each in its `answers` field as fixed or disputed. In your next verdict, rule on every open id in `rulings`: `{"F1": "resolved"}` closes it, `{"F1": "open"}` keeps it open, and a defect that is still wrong goes back in `findings` with its `id`; one with no id is a new defect. A defect the worker disputed and you keep open pauses the run until the coordinator settles it. The board reads only these fields: a post that begins with a verdict word, or rules on an id in its text, is refused.
 
-> `{"outcome": "fail", "candidate": "c2", "rejects": ["scheduler"], "findings": [{"evidence": "src/jobs/refresh.ts:67: a scheduled retry passes an unnormalized key to the shared refresh service; the integrated retry test shows two fetches for the same account. The request path normalizes it at src/api/refresh.ts:42. Fixed when the retry test observes one in-flight fetch."}]}`
+> `{"outcome": "fail", "candidate": "c2", "rejects": ["scheduler"], "findings": [{"cause": "seam", "evidence": "src/jobs/refresh.ts:67: a scheduled retry passes an unnormalized key to the shared refresh service; the integrated retry test shows two fetches for the same account. The request path normalizes it at src/api/refresh.ts:42. Fixed when the retry test observes one in-flight fetch."}]}`
 
 ## Review design work
 
@@ -40,6 +53,8 @@ The Apple and glass rules its redline checks are in `<plugin>/skills/design-craf
 ## Verify the integrated behavior
 
 Your agent definition gives the order: design checks first, then exactly the coordinator's candidate command. A worker's rerun request may still find problems, but only the candidate's command records a pass, and the board takes `outcome` `pass` for no other. A candidate that could not be tested gets `outcome` `blocked`, with the command, the decisive output, and what would unblock it in `note`. When a candidate is on the table, give its id in `candidate`: a verdict that names none is taken as answering the candidate you last ran `verify.py test` on and have not yet given a verdict on, else the one the latest request you read names. A verdict on a candidate the coordinator has since replaced leaves the new one's test and pass alone; its fail withdraws a worker's newer `READY` only when you have read it and the verdict names no candidate and follows no test of yours.
+
+When the candidate's checks ran detached, the board woke you on green and the CANDIDATE post holds the results. Run no check and no `verify.py test` (it is refused there). Review the diff, the `READY` reports and the results, name each waived check in the pass `note`, and post your verdict. A check that failed never reaches you: the board routed it to the owner or the coordinator. With `detached_checks=off`, the flow above applies.
 
 - For each changed integration seam, identify a required check that exercises the combined behavior through its normal entry point. Compare the expected outcome with what the check actually asserts. Include observable state and failure or recovery behavior when the changes affect them.
 - If the configured checks exercise components only in isolation, tell the coordinator which combined workflow remains unverified and request a check for the candidate. Use an existing integration check where it covers the seam. When it needs a new check or a live environment, describe the trigger, result, and prerequisites for the coordinator to arrange.

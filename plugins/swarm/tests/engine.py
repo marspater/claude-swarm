@@ -20,7 +20,8 @@ BOARD = os.path.join(SCRIPTS, "board.py")
 
 def asking(args):
     """ARGS (DIR COMMAND ...) with --no-ask added to a post, ready or revise that gives neither --ask nor --no-ask: the
-    board refuses one that does not say whether it asks, and a test that is not about questions says it does not."""
+    board refuses a post or a revise that does not say whether it asks, and a test that is not about questions says it
+    does not. A test of a ready with neither runs board.py as a process."""
     args = [str(arg) for arg in args]
     if args[1:2] in (["post"], ["ready"], ["revise"]) and not {"--ask", "--no-ask"} & set(args):
         args.append("--no-ask")

@@ -1,6 +1,6 @@
 # swarm
 
-A Claude Code plugin that runs a team of named agents on one task. The agents split the task, work on the pieces at the same time, and coordinate on one shared message board. A verifier reviews the diffs and runs the tests before you see the result. It is modelled on the `/swarm` command of Google Antigravity.
+A Claude Code plugin that runs a team of named agents on one task. The agents split the task, work on the pieces at the same time, and coordinate on one shared message board. A verifier reviews the diffs and runs the tests before you see the result. The plan's checks run outside any model turn, named by class (`unit:`, `integration:`, `compile:`, `hygiene:`): a red check goes to the owning worker without starting the verifier, and the verifier starts only on green (`detached_checks=off` restores the old flow). It is modelled on the `/swarm` command of Google Antigravity.
 
 Use it when a task divides cleanly across separate files, packages, test suites or questions. Every worker is its own agent, so a swarm uses quota much faster than one conversation.
 

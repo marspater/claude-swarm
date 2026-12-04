@@ -26,8 +26,9 @@ export type BoardInput = {
   re?: unknown
   uncovered?: unknown
   handback?: unknown
+  brief?: string
 }
-export const BOARD_FIELDS = ['member', 'seq', 'text', 'commit', 'title', 'name', 'newName', 'options', 'out', 'outcome', 'candidate', 'rejects', 'findings', 'rulings', 'answers', 'declares', 'ask', 're', 'uncovered', 'handback'] as const
+export const BOARD_FIELDS = ['member', 'seq', 'text', 'commit', 'title', 'name', 'newName', 'options', 'out', 'outcome', 'candidate', 'rejects', 'findings', 'rulings', 'answers', 'declares', 'ask', 're', 'uncovered', 'handback', 'brief'] as const
 // A verdict's fields, a READY's and a post's, each to the one action that takes it: the board reads these, never the words of the text.
 export const FIELD_ACTION = {
   outcome: 'verdict', candidate: 'verdict', rejects: 'verdict', findings: 'verdict', rulings: 'verdict', answers: 'ready', declares: 'ready', uncovered: 'ready',
@@ -36,7 +37,7 @@ export const FIELD_ACTION = {
 // The actions that write a post, each of which says whether it asks something: the board reads `ask` and `re`, never the words.
 const QUESTION_ACTIONS: ReadonlySet<string> = new Set(['post', 'ready', 'revise'])
 /**
- * The `--ask`/`--no-ask` and `--re` a post, a READY or a REVISE carries, and the `--re` of a verdict, which never asks;
+ * The `--ask`/`--no-ask` and `--re` a post, a READY or a REVISE carries (a READY may leave `ask` out), and the `--re` of a verdict, which never asks;
  * or why the call is refused before anything runs.
  */
 export function questionArgs(e: BoardInput): string[] | { deny: string } {
@@ -44,12 +45,16 @@ export function questionArgs(e: BoardInput): string[] | { deny: string } {
   if (!QUESTION_ACTIONS.has(e.action) && !(isVerdict && e.ask === undefined)) {
     return e.ask === undefined && e.re === undefined ? [] : { deny: 'ask belongs to the post, ready and revise actions, and re to those and verdict.' }
   }
-  if (!isVerdict && typeof e.ask !== 'boolean') return { deny: `${e.action} needs ask: true when the post needs an answer from its addressee, false when it does not.` }
-  if (e.re !== undefined && (!Array.isArray(e.re) || e.re.some((seq: unknown) => typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1))) {
-    return { deny: 're is the list of post numbers this one answers, such as [4, 7].' }
-  }
+  // A READY that leaves `ask` out is passed on with neither flag: the board stores it as asking nothing.
+  const isBareReady = e.action === 'ready' && e.ask === undefined
+  if (!isVerdict && !isBareReady && typeof e.ask !== 'boolean') return { deny: `${e.action} needs ask: true when the post needs an answer from its addressee, false when it does not.` }
+  if (!isPostList(e.re)) return { deny: 're is the list of post numbers this one answers, such as [4, 7].' }
   const replies = Array.isArray(e.re) && e.re.length ? [`--re=${e.re.join(',')}`] : []
-  return isVerdict ? replies : [e.ask ? '--ask' : '--no-ask', ...replies]
+  return isVerdict || isBareReady ? replies : [e.ask ? '--ask' : '--no-ask', ...replies]
+}
+/** Whether `re` is left out or a list of post numbers (positive safe integers). */
+function isPostList(re: unknown): boolean {
+  return re === undefined || (Array.isArray(re) && re.every((seq: unknown) => typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 1))
 }
 type ActionField = keyof typeof FIELD_ACTION
 // Object.keys types its keys as string[]; these are FIELD_ACTION's own, so they are its key type.
@@ -80,7 +85,7 @@ export function showArgs(e: BoardInput): string[] | { deny: string } {
 // What each of the coordinator's actions needs and may take, beside its action; board.py checks the values.
 export const COORDINATOR_TAKES: Record<string, [needs: string[], may: string[]]> = {
   init: [['name', 'title'], []], member: [['name'], ['options']], limit: [[], ['options']], dispatch: [[], []], plan: [[], []], attention: [[], []],
-  post: [['text', 'ask'], ['re']], read: [[], []], show: [[], ['member', 'seq']], confirm: [['name', 'seq'], []], retry: [['name'], []],
+  post: [['text', 'ask'], ['re', 'brief']], read: [[], []], show: [[], ['member', 'seq']], confirm: [['name', 'seq'], []], retry: [['name'], []],
   replace: [['name', 'newName'], ['options']], pause: [[], ['text']], resume: [[], ['name']], status: [[], []], close: [[], ['text']],
   export: [[], ['out']],
 }

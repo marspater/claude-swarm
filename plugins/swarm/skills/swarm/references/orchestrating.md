@@ -104,7 +104,7 @@ A member starts with nothing but its brief and the first two lines (`@name BRIEF
 - **Owns:** exact paths, or the exact question.
 - **Must not touch:** everything else, and who owns the neighbouring pieces, named without `@`: a mention delivers the whole brief to that member too, for nothing it must do.
 - **Depends on:** the members whose `READY` it must wait for, or `nothing`.
-- **Seams:** any contract it shares with another piece. When two or more members share one, post it once, before anyone is started and before the individual briefs: a post whose first line addresses those members and the verifier and ends in BRIEF (`@parser @currency @verifier BRIEF`), then a `Seams:` block. The individual briefs then do not repeat it, and each still writes only its own member's name with `@`. The shared post goes first because a mention wakes a started member; `BOARD replace` copies it into a successor's brief.
+- **Seams:** any contract it shares with another piece. When two or more members share one, post it once, before anyone is started and before the individual briefs: a post whose first line addresses those members and the verifier and ends in BRIEF (`@parser @currency @verifier BRIEF`), then a `Seams:` block. The individual briefs then do not repeat it, and each still writes only its own member's name with `@`. Post it with `--brief=parser,currency,verifier` (tool field `brief`, a comma list or a group name), naming every member it binds. The shared post goes first because a mention wakes a started member; `BOARD replace` copies it into a successor's brief beside its own.
 - **Done when:** a check the member can run and see pass. "Works correctly" is not a check.
 - **Repository rules:** the user's standing instructions that apply, such as commit-message rules. State the few rules that apply in the seam post. Do not send every member to read the project's guides (`AGENTS.md`, an architecture document): each member pays for the same files again. When several members need the same background (a protocol, an interface map, where things are), have one read-only member distil it first: the board keeps an explorer's or architect's `READY` report as `<run>/context/<name>.md`, and each brief names that file in place of the sources.
 - **How to report:** `BOARD ready <name> --no-ask`, or the board tool's `ready` action (`ask: false`) for a specialist. A verifier reports with the `verdict` action: the board refuses it `ready`.
@@ -118,7 +118,7 @@ A member starts with nothing but its brief and the first two lines (`@name BRIEF
 - A waiting member costs nothing. A member that polls or chats does. Briefs should make chatter unnecessary.
 - A build or test suite that only one checkout can run at a time (a shared build folder, a machine-wide lock) makes parallel workers queue while each one's cache goes cold. Give each worktree its own build output where the tool allows it (`-derivedDataPath`, `CARGO_TARGET_DIR`); in a shared checkout, brief workers not to commit (one commit follows `VERIFY accept`; bare `git commit` is refused), to run only narrow fast checks for their piece (if even a filtered test triggers the whole build, skip it and name it in `READY` for the verifier), and never to invent a build lock or queue (an isolated agent is also refused a command built around `trap`).
 - `@all` wakes everyone. Use it for a change every member must act on, such as a shared contract that moved.
-- If you need the user's decision, run `BOARD pause <reason>` so the monitor stops calling you, and `BOARD resume` when they answer.
+- If you need the user's decision, run `BOARD pause <reason>` (not for the approval of the plan before any member starts: that wait is no pause) so the monitor stops calling you, and `BOARD resume` when they answer.
 - If the run is clearly going wrong (members undoing each other, the same defect failing verification twice), stop and tell the user rather than adding members.
 
 ## What goes wrong
@@ -131,3 +131,10 @@ A member starts with nothing but its brief and the first two lines (`@name BRIEF
 | You are reading every post and relaying it | Members are not mentioning each other | Tell them to mention the member they need; the plugin delivers mentions |
 | The board fills with long reports | Reports are pasted content | Ask for paths and line numbers; full detail stays in the files |
 | You started fixing something yourself | The coordinator did technical work | Stop; brief a worker. Your context is the one the run cannot afford to lose |
+
+## Detached checks
+
+- Name checks by class in the plan: `--check=unit:<cmd>`, `--check=hygiene:<cmd>`; a bare `--check` is integration and `--quick-check` is compile. The class is the cause on a routed failure.
+- With `detached_checks=on` (the default for a new run; absent in `members.json` reads as off) the board runs the checks after `prepare`, outside any model turn. A held verifier (`after_checks=1`, or any verifier under the policy) starts on green only.
+- A `check` wake: the checks are green or ended in a state needing you. Green: start the verifier. `route` wake: a red check with no single owner; assign it. Timeout or infrastructure: `BOARD checks` runs them again.
+- `detached_checks=off`: the verifier runs `verify.py test` as before.
