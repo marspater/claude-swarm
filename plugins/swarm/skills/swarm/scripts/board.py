@@ -1408,8 +1408,10 @@ def brief_target(sender, given, members):
     names = []
     for typed in given[0].split(","):
         name = typed.strip().lstrip("@").lower()
-        # The whole word is a name: `parser/typo` must not resolve to the `@parser` that `targets` finds inside it.
-        found = [] if not NAME.fullmatch(name) else [name] if name in members else [n for n in targets("@" + name, members, sender=sender) if n != COORDINATOR]
+        # A registered member by its own name, even one older than today's naming rule (`member` keeps those); any other
+        # word must be a whole name, so `parser/typo` never resolves to the `@parser` that `targets` finds inside it.
+        found = [name] if name in members else [] if not NAME.fullmatch(name) else [
+            n for n in targets("@" + name, members, sender=sender) if n != COORDINATOR]
         if not name or name == COORDINATOR or not found or any(members[n].get("killed") for n in found):
             sys.exit("--brief names registered members that are still active, not %r. Nothing was posted" % typed)
         names += [n for n in found if n not in names]

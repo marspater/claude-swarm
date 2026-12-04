@@ -505,6 +505,12 @@ class VerifyRegressions(unittest.TestCase):
             run(*post, "verdict", "v", text=passing(line))
             run(*gate, "accept", cand["candidate"])
 
+    def test_a_folder_named_like_an_action_is_not_logged_as_an_argument(self):
+        sys.path.insert(0, str(SCRIPTS))
+        import verify  # noqa: E402
+        assert verify.typed_after(["verify.py", "test/.swarm/r", "test", "test", "c1", "v"], "test") == ["c1", "v"]
+        assert verify.typed_after(["verify.py", "r", "p", "accept", "c1"], "accept") == ["c1"]
+
     def test_every_gate_action_leaves_one_command_event_even_when_refused(self):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()

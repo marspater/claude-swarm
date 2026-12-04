@@ -3517,12 +3517,18 @@ class BoardRegressions(unittest.TestCase):
         assert posts[-1]["brief"] == "b,a" and sorted(posts[-1]["to"]) == ["a", "b"], posts[-1]
         run(d, "post", "coordinator", "--brief=money", stdin="the money type")  # a group is resolved to its members
         assert board_posts(d)[-1]["brief"] == "a,b", board_posts(d)[-1]
-        for given in ("a,nobody", "a,gone", "a,coordinator", ",", "a,", "a/typo", "money.x"):
+        state = saved(d)  # a member registered before names had to end in a letter or digit is briefed by its name
+        state["members"]["legacy_"] = {"role": "worker", "last_read_seq": 0}
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        run(d, "post", "coordinator", "--brief=legacy_", stdin="the old parser")
+        assert board_posts(d)[-1]["brief"] == "legacy_", board_posts(d)[-1]
+        for given in ("a,nobody", "a,gone", "a,coordinator", ",", "a,", "a/typo", "money.x", "legacy_/x"):
             code, _, err = engine.board(d, "post", "coordinator", "--no-ask", "--brief=" + given, stdin="x")
             assert code and "brief" in err and "Nothing was posted" in err, (given, err)
         code, _, err = engine.board(d, "post", "coordinator", "--no-ask", "--brief=a,probe", stdin="Run `git diff` first.")
         assert code and "@probe has no shell" in err, err  # each member a shared brief is for runs its orders
-        assert len(board_posts(d)) == 2
+        assert len(board_posts(d)) == 3
 
     def test_replace_carries_a_shared_brief_field_beside_the_own_one(self):
         d = self.init_run()

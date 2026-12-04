@@ -2581,6 +2581,12 @@ def accept(run, project, identifier):
         print(f"Integration checkout retained at {integration}")
 
 
+def typed_after(argv, action):
+    """ARGV's words after its action: the action is the word after the run and project folders (argv[3]), so a folder
+    named like an action (`verify.py test/.swarm/r test test c1 v`) is never taken for it."""
+    return argv[argv.index(action, 3) + 1:]
+
+
 def log_command(run, action, typed):
     """The command as typed, in the run's debug log beside board.py's own (tool="verify" tells them apart): written before
     the verification lock is taken, so a refused busy command shows too. recover-index is a repair, not a step: unlogged."""
@@ -2627,7 +2633,7 @@ def main():
     if run.parent != (project / ".swarm").resolve() or not (run / "members.json").is_file():
         raise ValueError("expected an initialized Swarm run in the specified project")
     private(run)
-    log_command(run, args.action, sys.argv[sys.argv.index(args.action) + 1:])
+    log_command(run, args.action, typed_after(sys.argv, args.action))
     planned = False
     with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT if args.action == "test" else 0):
         if args.action == "prepare":

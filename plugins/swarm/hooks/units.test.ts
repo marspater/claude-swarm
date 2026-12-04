@@ -2377,15 +2377,18 @@ test('a verify.py command is read for its action as the guard reads it, and only
   expect(verifyCalls('X=`python3 /p/verify.py ' + run + ' /project accept c1`')).toEqual(['accept'])
   expect(verifyCalls(`echo "$(echo $(python3 /p/verify.py ${run} /project commit c1))"`)).toEqual(['commit'])
   expect(verifyCalls(`echo '$(python3 /p/verify.py ${run} /project accept c1)'`)).toEqual([])
-  // after `||` the shell runs it only when the left failed, and the line succeeded; `&&` runs both
+  // after `||` it runs when the left failed, which a successful line cannot rule out; after `true` or `:` never
+  expect(verifyCalls(`false || python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
+  expect(verifyCalls(`python3 /p/board.py ${run} status || python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
+  expect(verifyCalls(`: || python3 /p/verify.py ${run} /project accept c1`)).toEqual([])
   expect(verifyCalls(`true || python3 /p/verify.py ${run} /project accept c1`)).toEqual([])
   expect(verifyCalls(`true || X=$(python3 /p/verify.py ${run} /project accept c1)`)).toEqual([])
   expect(verifyCalls(`cd /project && python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
   expect(verifyCalls(`true || echo no; python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
   // a turn's record reads board.py by the same rule
-  // a statement before `;`, `|` or `&&` ran, and counts; one after `||` ran only if the left failed, and does not
+  // a statement before `;`, `|`, `&&` or `||` ran, and counts; one after `||` counts unless the left never fails
   expect(turnCalls(`R=$(python3 /p/board.py ${run} status) && python3 /p/verify.py ${run} /project prepare shared || python3 /p/board.py ${run} post coordinator`))
-    .toEqual(['board status', 'verify prepare'])
+    .toEqual(['board status', 'verify prepare', 'board post'])
   expect(turnCalls(`python3 /p/board.py ${run} member w paths=a; python3 /p/board.py ${run} read coordinator`)).toEqual(['board member', 'board read'])
   expect(turnCalls(`python3 /p/board.py ${run} dispatch; python3 /p/verify.py ${run} /project accept c1`)).toEqual(['board dispatch', 'verify accept'])
   expect(turnCalls(`python3 /p/verify.py ${run} /project accept c1 | tail -1`)).toEqual(['verify accept'])

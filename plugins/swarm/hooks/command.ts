@@ -738,18 +738,25 @@ export function boardCalls(command: string): ParsedBoardCall[] {
 // verify.py's words before its action: the script, the run folder, the project folder.
 const VERIFY_LEAD = 3
 
+// Commands that always exit 0: what follows them after `||` never runs.
+const NEVER_FAILS: ReadonlySet<string> = new Set(['true', ':'])
+
 /**
  * The statements a command line ran, each as its plain text (a substitution masked), then the statements of its
  * substitutions at any depth, read by the same rule: `$(…)` and backticks, never quoted text. A statement before `;`, `|`
  * or `&&` ran whether or not it succeeded, and a call that ran is what a turn's record counts: dropping it would log a
- * turn that changed the board as one that did nothing. One right after `||` is left out with its substitutions: the
- * shell runs it only when the one before failed, and the line succeeded. shortcut: a group or a compound
+ * turn that changed the board as one that did nothing. One right after `||` runs when the one before failed, which
+ * the line's own success cannot rule out (`false || accept` succeeds by running it): it counts, unless the one before
+ * is `true` or `:`, which never fail, so the shell provably skips it. shortcut: a group or a compound
  * (`{ a; b; }`, `if …; then …; fi`) is read as flat statements; read the groups if a turn's record ever needs it.
  */
 export function ranStatements(command: string): string[] {
   const statements = scanShell(command)
-  return statements.flatMap((s, at) =>
-    statements[at - 1]?.next === '||' ? [] : [s.plain ?? s.text, ...(s.inner ?? []).flatMap(ranStatements)])
+  return statements.flatMap((s, at) => {
+    const before = statements[at - 1]
+    const isSkipped = before?.next === '||' && NEVER_FAILS.has((before.plain ?? before.text).trim())
+    return isSkipped ? [] : [s.plain ?? s.text, ...(s.inner ?? []).flatMap(ranStatements)]
+  })
 }
 
 /** The action of a statement that runs verify.py: the first word after the run and project folders that is no option. */
