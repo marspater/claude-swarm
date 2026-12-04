@@ -2069,6 +2069,13 @@ def verdict_rejects(given, outcome):
     return rejects
 
 
+def finding_revision(revision, what):
+    """The REVISION of finding WHAT, checked to be a full commit id, in lower case."""
+    if not isinstance(revision, str) or not COMMIT.fullmatch(revision.lower()):
+        raise ValueError("%s's revision is the full commit id it was judged on" % what)
+    return revision.lower()
+
+
 def finding_record(entry, what):
     """One entry of a verdict's findings, WHAT by its place, checked for shape: (its status, {"evidence", "id" when
     given, "revision" and "cause" when given}). A resolved one names the id it closes."""
@@ -2079,11 +2086,8 @@ def finding_record(entry, what):
     record = {"evidence": evidence(entry.get("evidence"), what)}
     if entry.get("id") is not None:
         record["id"] = finding_id(entry["id"], what + "'s id")
-    revision = entry.get("revision")
-    if revision is not None:
-        if not isinstance(revision, str) or not COMMIT.fullmatch(revision.lower()):
-            raise ValueError("%s's revision is the full commit id it was judged on" % what)
-        record["revision"] = revision.lower()
+    if entry.get("revision") is not None:
+        record["revision"] = finding_revision(entry["revision"], what)
     if entry.get("cause") is not None:
         record["cause"] = one_of(entry["cause"], CAUSES, what + "'s cause")
     if status == "resolved" and "id" not in record:

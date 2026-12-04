@@ -48,11 +48,13 @@ export function questionArgs(e: BoardInput): string[] | { deny: string } {
   // A READY that leaves `ask` out is passed on with neither flag: the board stores it as asking nothing.
   const isBareReady = e.action === 'ready' && e.ask === undefined
   if (!isVerdict && !isBareReady && typeof e.ask !== 'boolean') return { deny: `${e.action} needs ask: true when the post needs an answer from its addressee, false when it does not.` }
-  if (e.re !== undefined && (!Array.isArray(e.re) || e.re.some((seq: unknown) => typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1))) {
-    return { deny: 're is the list of post numbers this one answers, such as [4, 7].' }
-  }
+  if (!isPostList(e.re)) return { deny: 're is the list of post numbers this one answers, such as [4, 7].' }
   const replies = Array.isArray(e.re) && e.re.length ? [`--re=${e.re.join(',')}`] : []
   return isVerdict || isBareReady ? replies : [e.ask ? '--ask' : '--no-ask', ...replies]
+}
+/** Whether `re` is left out or a list of post numbers (positive safe integers). */
+function isPostList(re: unknown): boolean {
+  return re === undefined || (Array.isArray(re) && re.every((seq: unknown) => typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 1))
 }
 type ActionField = keyof typeof FIELD_ACTION
 // Object.keys types its keys as string[]; these are FIELD_ACTION's own, so they are its key type.

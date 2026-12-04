@@ -2214,6 +2214,18 @@ async function bashLimitDenial($: EngineInterface, command: string, calls: Parse
  * runs and 43 steps with a team deployed and was never compacted, five idle minutes included.
  */
 const NOT_BRIEFED = 'no member has started, and not every member has its own brief on the board'
+/**
+ * Before any member starts, only once what the conversation alone knew is on the board: every live member's own
+ * brief (the post's `brief` field names it alone; a shared one is not its brief). The roster holds the plan and
+ * the limits. No field holds a question open with the user: the compaction's instructions keep those.
+ */
+function awaitsBriefs(dir: string, members: Roster): boolean {
+  const team = Object.entries(members).filter(([name]) => name !== 'coordinator')
+  if (team.some(([, member]) => Boolean(member.id))) return false
+  const board = snapshot?.dir === dir && (snapshot.posts[0]?.seq ?? 1) === 1 ? snapshot.posts : []
+  const live = team.filter(([, member]) => member.killed !== '1')
+  return !live.length || !live.every(([name]) => board.some(post => briefOf(post) === name))
+}
 async function owesRunCompaction($: EngineInterface, dir: string): Promise<boolean> {
   const epoch = sessionEpoch
   // Why no compaction is owed now, or '' when one may be. Asked again after the usage is read: the run may have
@@ -2227,15 +2239,7 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
     if (halted) return 'the run is paused'
     if (owed.count) return 'posts wait unread'
     if (specialistWakes.length) return 'a wake waits to be relayed'
-    // Before any member starts, only once what the conversation alone knew is on the board: every live member's own
-    // brief (the post's `brief` field names it alone; a shared one is not its brief). The roster holds the plan and
-    // the limits. No field holds a question open with the user: the compaction's instructions keep those.
-    const team = Object.entries(ownedRoster.members).filter(([name]) => name !== 'coordinator')
-    if (!team.some(([, member]) => Boolean(member.id))) {
-      const board = snapshot?.dir === dir && (snapshot.posts[0]?.seq ?? 1) === 1 ? snapshot.posts : []
-      const live = team.filter(([, member]) => member.killed !== '1')
-      if (!live.length || !live.every(([name]) => board.some(post => briefOf(post) === name))) return NOT_BRIEFED
-    }
+    if (awaitsBriefs(dir, ownedRoster.members)) return NOT_BRIEFED
     // One compaction per idle stretch: a conversation that stays long after it is not compacted again at every poll.
     return compactedAt === coordinatorTurnsEnded ? 'one was asked for since the coordinator\'s last turn' : ''
   }
@@ -2541,7 +2545,7 @@ async function advised(
   // entry, and a host with no `usage` gives none: no figure of the advisor's can be read, and its calls say so. Seen
   // live: an Opus member's 41-second Opus advisor call was logged with no charge and no word of why.
   const agent = agents.find(one => one.id === agentId)
-  const perModel = (agent as { usage?: Parameters<typeof advisorSpent>[0] } | undefined)?.usage
+  const perModel = (agent as { usage?: NonNullable<Parameters<typeof advisorSpent>[0]> } | undefined)?.usage
   const isUnreported = perModel === undefined || !model || familyOf(model) === familyOf(ownModel)
   for (const use of consults) {
     logEvent($, dir, 'advisor', {
@@ -2746,6 +2750,28 @@ function reportsOnly(e: { agentId?: string; tool: string; command?: unknown }): 
   const reports = boardCalls(said)
   return !!reports.length && reports.every(c => PAUSE_REPORTS.has(c.action) && !c.piped) &&
     splitShellSegments(said).length === reports.length && substitutions(said).length === 0 && !writesFile(said)
+}
+/** Why a member's call is refused when the guard that should have checked it failed; undefined lets it through. */
+function uncheckedMemberCall(agentId: string, e: { readonly agentId?: string; readonly tool: string; readonly command?: unknown }): string | undefined {
+  // The parser may be what failed: a report it cannot read is no report.
+  let reporting = false
+  try { reporting = reportsOnly(e) } catch { /* refused below as any other call */ }
+  const stopped = stoppedMember(agentId, reporting)
+  if (stopped) return stopped
+  if (halted && agentRuns.get(agentId) === halted.dir && !reporting) {
+    return `This Swarm run is ${halted.why}, so this tool call was not run. ${HAND_BACK} The coordinator decides what happens when the run resumes.`
+  }
+  // A check that failed or ran out of time lets no known member edit or run arbitrary Bash unchecked; only safe
+  // own-member board commands pass so it can report.
+  const address = teammates.get(agentId)
+  const found = Object.entries(ownedRoster?.members ?? {}).find(([name, member]) => name !== 'coordinator' && member.id !== undefined && (member.id === agentId || member.id === address))
+  const isMember = agentRuns.has(agentId) || found !== undefined
+  const command = e.tool === 'Bash' ? String(e.command) : ''
+  if (isMember && (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit' ||
+      (e.tool === 'Bash' && !isSafeMemberBoardBash(command, found?.[0], found?.[1])))) {
+    return 'Swarm could not check this call against the run\'s roster in time, so it was refused. Try it once more; if it is refused again, report this sentence to the coordinator.'
+  }
+  return undefined
 }
 /** True when a command, outside its quotes, opens a file to write: any `>` but a descriptor copy such as `2>&1`, or `<>`. */
 const writesFile = (command: string) =>
@@ -3951,26 +3977,8 @@ export const register: Register = on => {
       if (next.called) return next(e)
       // The coordinator's budget is the user's: a command that could set it is not run unchecked.
       if (e.agentId === undefined && e.tool === 'Bash' && mayLimit(String(e.command))) return { deny: BUDGET_NEEDS_PLAIN_ARGS }
-      if (e.agentId !== undefined) {
-        // The parser may be what failed: a report it cannot read is no report.
-        let reporting = false
-        try { reporting = reportsOnly(e) } catch { /* refused below as any other call */ }
-        const stopped = stoppedMember(e.agentId, reporting)
-        if (stopped) return { deny: stopped }
-        if (halted && agentRuns.get(e.agentId) === halted.dir && !reporting) {
-          return { deny: `This Swarm run is ${halted.why}, so this tool call was not run. ${HAND_BACK} The coordinator decides what happens when the run resumes.` }
-        }
-        // A check that failed or ran out of time lets no known member edit or run arbitrary Bash unchecked; only safe
-        // own-member board commands pass so it can report.
-        const address = teammates.get(e.agentId)
-        const found = Object.entries(ownedRoster?.members ?? {}).find(([name, member]) => name !== 'coordinator' && member.id !== undefined && (member.id === e.agentId || member.id === address))
-        const isMember = agentRuns.has(e.agentId) || found !== undefined
-        const command = e.tool === 'Bash' ? String(e.command) : ''
-        if (isMember && (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit' ||
-            (e.tool === 'Bash' && !isSafeMemberBoardBash(command, found?.[0], found?.[1])))) {
-          return { deny: 'Swarm could not check this call against the run\'s roster in time, so it was refused. Try it once more; if it is refused again, report this sentence to the coordinator.' }
-        }
-      }
+      const denied = e.agentId === undefined ? undefined : uncheckedMemberCall(e.agentId, e)
+      if (denied) return { deny: denied }
       return next(e)
     })()
     // The check failed, so whether the call read the board alone is unknown: any call but the final report is work.
@@ -4039,7 +4047,7 @@ export const register: Register = on => {
         typeof init.body !== 'string') return next(e)
     const header = Object.entries(init.headers ?? {}).find(([key]) => key.toLowerCase() === 'x-claude-code-agent-id')
     const id = header?.[1]
-    const dir = (id && agentRuns.get(id)) || ownedPath
+    const dir: string = (id && agentRuns.get(id)) || ownedPath
     if (!dir) return next(e)
     // The coordinator's own request with no advisor has nothing to filter: no roster read can refuse it.
     if (!id && !init.body.includes('"advisor')) return next(e)
