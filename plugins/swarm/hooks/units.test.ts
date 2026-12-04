@@ -2296,6 +2296,15 @@ test('BUDGET-1: a small figure counts as a budget only where its own clause asks
   }
 })
 
+test('BUDGET-2: a figure with another unit, or an increment with no budget in it, authorises nothing', () => {
+  for (const text of ['Raise the timeout by 5,000 ms', 'raise the timeout by 5,000', 'increase it by 5,000 ms', 'raise the budget by 20,000 lines', 'extend the cap by 50%']) expect(incrementsIn(text), text).toEqual([])
+  expect([incrementsIn('raise the budget by 5,000'), incrementsIn('raise it by 500k'), incrementsIn('raise the timeout by 5,000 tokens')]).toEqual([[5_000], [500_000], [5_000]])
+  for (const text of ['Set the limit to 2,000 rows', 'set the cap to 3,000 files', 'limit of 2k lines']) expect(figuresIn(text), text).toEqual([])
+  for (const text of ['set the limit to 20,000 rows', 'wait 30,000 ms', 'cap it at 50,000 lines']) expect(figuresIn(text), text).toEqual([])
+  expect([figuresIn('set the budget to 20,000'), figuresIn('set the limit to 20,000 tokens')]).toEqual([[20_000], [20_000]])
+  expect([figuresIn('Set the token limit to 2,000'), figuresIn('set the budget to 3M'), figuresIn('set the limit to 2,000 tokens')]).toEqual([[2_000], [3_000_000], [2_000]])
+})
+
 test('a closed run names each member\'s last report by the post\'s fields, and by its first word only when it has none', () => {
   const reports = [
     // the kind decides, whatever the words say

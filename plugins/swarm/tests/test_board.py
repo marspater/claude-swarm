@@ -4147,6 +4147,31 @@ class BoardRegressions(unittest.TestCase):
         assert set(git("log", "--first-parent", "--no-merges", "--format=", "--name-only", rev, "--not", again["base"],
                        *again["except"]).split()) == {"piece.txt", "second.txt"}
 
+    def test_ready_counts_a_cherry_picked_sibling_commit_as_the_members_own(self):
+        project, commit = self.git_project()
+
+        def git(*args):
+            return subprocess.run(["git", "-C", project, *args], check=True, capture_output=True, text=True).stdout.strip()
+
+        d = run(os.path.join(project, ".swarm", "reg"), "init", "Pick").strip()
+        run(d, "member", "sib")
+        run(d, "member", "piece")
+        sibling = commit("sib", "main", "b.txt", "sibling\n")  # E: the commit another member reports
+        commit("piece", "main", "p.txt", "own\n")
+        git("cherry-pick", sibling)  # a new commit by the member: same change, other id, merge base before E
+        rev = git("rev-parse", "HEAD")
+        git("switch", "-q", "main")
+        run(d, "ready", "sib", sibling, stdin="sibling")
+        run(d, "ready", "piece", rev, stdin="piece")
+        post = json.loads(run(d, "show", "--post=2", "--json"))
+        assert sibling not in post.get("except", []), post  # E is not held by the report, its copy is
+        # What a consumer diffs from: `base`, `except` and `revision` of the post, as the pane does.
+        names = None
+        for point in (post["base"], *post.get("except", [])):
+            found = set(git("diff", "--no-renames", "--name-only", "%s...%s" % (point, post["revision"])).split())
+            names = found if names is None else names & found
+        assert names == {"p.txt", "b.txt"}, (post, names)
+
     def test_a_post_keeps_only_the_optional_fields_that_are_what_they_say(self):
         sys.path.insert(0, os.path.dirname(BOARD))
         import board  # noqa: E402
@@ -5761,6 +5786,20 @@ class EngineRegressions(unittest.TestCase):
         archived_path = os.path.abspath(os.path.join(swarm, "archive", os.path.basename(d)))
         assert os.path.isdir(archived_path) and not os.path.exists(d)
         assert run(swarm, "agent-run", key, "agent-archived-1").strip() == archived_path
+
+    def test_documented_ready_heredoc_is_stored_as_a_real_process(self):
+        # agents/worker.md: `BOARD ready <your-name> --no-ask` with the report on stdin. engine.board adds --no-ask by
+        # default, so run the documented form itself as a process: no flag is refused, the documented one is stored.
+        d, _ = self._fresh()
+        run(d, "member", "w")
+        def cli(*args):
+            return subprocess.run([sys.executable, BOARD, d, *args], input="all done\n", capture_output=True, text=True)
+        bare = cli("ready", "w")
+        assert bare.returncode and "exactly one of the two" in bare.stderr and "ready w --no-ask" in bare.stderr, bare
+        done = cli("ready", "w", "--no-ask")
+        assert done.returncode == 0, done
+        post = json.loads(run(d, "show", "--post=1", "--json"))
+        assert post["text"].startswith("READY") and post["ask"] is False, post
 
 
 if __name__ == "__main__":

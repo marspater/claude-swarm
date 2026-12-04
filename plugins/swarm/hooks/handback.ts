@@ -32,10 +32,14 @@ export const HANDBACK_MIN = 400
 const HANDBACK_PART = 11_000
 
 // A hand-back's sender and body, the body untrimmed (callers trim it: a `\s*` on each side of a lazy group backtracks
-// quadratically on a long blank run, S8786). Matches '<agent-message from="w1"> [Subagent hand-back] done </agent-message>'
-// → ("w1", " done "); rejects a message with no hand-back marker.
-// https://regex101.com/?flavor=javascript&regex=%3Cagent-message%20from%3D%22%28%5B%5E%22%5D%2B%29%22%3E%5Cs%2A%5C%5BSubagent%20hand-back%5C%5D%28%5B%5Cs%5CS%5D%2A%3F%29%3C%5C%2Fagent-message%3E&flags=gm&testString=%3Cagent-message%20from%3D%22w1%22%3E%20%5BSubagent%20hand-back%5D%20done%20%3C%2Fagent-message%3E%0A%3Cagent-message%20from%3D%22w1%22%3Edone%3C%2Fagent-message%3E
-export const HANDBACK = /<agent-message from="([^"]+)">\s*\[Subagent hand-back\]([\s\S]*?)<\/agent-message>/
+// quadratically on a long blank run, S8786). The host indents every line of the report and closes the frame at column
+// zero, so a closer the report quotes is never taken for it: the body ends at the first closer that starts a line, or,
+// with none (an inline frame), at a closer no line-start closer follows. Matches
+// '<agent-message from="w1"> [Subagent hand-back] done </agent-message>' → ("w1", " done ");
+// '<agent-message from="w1">\n[Subagent hand-back]\n  quotes </agent-message> here\n</agent-message>' → ("w1", "\n  quotes </agent-message> here");
+// rejects a message with no hand-back marker.
+// https://regex101.com/?flavor=javascript&regex=%3Cagent-message%20from%3D%22%28%5B%5E%22%5D%2B%29%22%3E%5Cs%2A%5C%5BSubagent%20hand-back%5C%5D%28%5B%5Cs%5CS%5D%2A%3F%29%28%3F%3A%5Cn%3C%5C%2Fagent-message%3E%7C%3C%5C%2Fagent-message%3E%28%3F%21%5B%5Cs%5CS%5D%2A%5Cn%3C%5C%2Fagent-message%3E%29%29&flags=g&testString=%3Cagent-message%20from%3D%22w1%22%3E%20%5BSubagent%20hand-back%5D%20done%20%3C%2Fagent-message%3E%0A%3Cagent-message%20from%3D%22w1%22%3E%0A%5BSubagent%20hand-back%5D%0A%20%20quotes%20%3C%2Fagent-message%3E%20here%0A%3C%2Fagent-message%3E
+export const HANDBACK = /<agent-message from="([^"]+)">\s*\[Subagent hand-back\]([\s\S]*?)(?:\n<\/agent-message>|<\/agent-message>(?![\s\S]*\n<\/agent-message>))/
 
 const HANDBACK_FRAME = /^The text below is the final report of a subagent[\s\S]*?The report follows:[ \t]*\n?/
 

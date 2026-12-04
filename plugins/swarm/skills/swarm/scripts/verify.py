@@ -714,7 +714,7 @@ def refers_to(name, code, symbol, definition, exact=False, package=None, redefin
     bare mention in a file of the same folder (one package), or `.Name` from another folder. With EXACT (another file
     defines the name too) Rust and Go need the defining module: `module::Name` or a `use` path with the module
     before the name; Go `package.Name` from another folder (PACKAGE, else the folder's name) and a bare mention in the
-    folder itself unless that folder is among REDEFINED, the folders that define the name now."""
+    folder itself; neither when the folder is among REDEFINED, the folders that define the name now (outside a test file)."""
     sym = re.escape(symbol)
     if name == definition:
         return False
@@ -734,9 +734,11 @@ def refers_to(name, code, symbol, definition, exact=False, package=None, redefin
                 or any(g in module for g in globs))
     if name.endswith(".go"):
         folder = posixpath.dirname(definition)
+        if exact and folder in redefined:  # a Go package is its folder: another of its files still defines the name
+            return False
         bare = re.search(r"(?<![\w.])%s(?!\w)" % sym, code, re.ASCII) is not None
         if posixpath.dirname(name) == folder:
-            return bare and not (exact and folder in redefined)
+            return bare
         if not exact:
             return re.search(r"\.\s*%s(?!\w)" % sym, code, re.ASCII) is not None
         qualifier = package or posixpath.basename(folder)
@@ -895,7 +897,8 @@ def caller_issues(root, revisions, excluded, allowed, known=None):
         # left is asked for itself.
         if symbol in moved or any(defined_symbol(name, text) == symbol for name, _, text in found):
             elsewhere.add((symbol, origin))
-            redefined[symbol] = {posixpath.dirname(n) for n, _, t in found if n.endswith(".go") and defined_symbol(n, t) == symbol}
+            redefined[symbol] = {posixpath.dirname(n) for n, _, t in found if n.endswith(".go") and not n.endswith("_test.go")
+                                 and defined_symbol(n, t) == symbol}  # a test file is outside the package's build
         if found:
             by_symbol[symbol, origin] = found
     total = sum(map(len, by_symbol.values()))
@@ -2452,7 +2455,11 @@ def commit(run, project, identifier, message):
             candidate["landed"] = revision
             try:
                 save_candidate(run, candidate)
-            except OSError as error:
+                # The run's start too, as `accept` keeps it: the next `prepare` replaces verification.json, READY or not.
+                state = load_state(run)
+                state["start"] = revision
+                save(run, state)
+            except (OSError, ValueError) as error:
                 # The commit is published and its recovery record gone: failing here would hide a landing that happened.
                 # Without the note, the next dispatch prepares a candidate anew, which is the only cost.
                 print(f"note: the commit landed, but its id could not be noted on the candidate ({error})", file=sys.stderr)

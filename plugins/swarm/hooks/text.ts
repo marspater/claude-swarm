@@ -344,7 +344,7 @@ export function fenced(text: string): string {
  */
 export function figuresIn(text: string): number[] {
   return scanFigures(text).filter(({ value, index, length }) => !isIncrement(text, index) &&
-    (value >= BUDGET_FLOOR || asksSmallBudget(text, index, length, value))).map(({ value }) => value)
+    (value >= BUDGET_FLOOR ? !OTHER_UNIT_AFTER.test(text.slice(index + length)) : asksSmallBudget(text, index, length, value))).map(({ value }) => value)
 }
 
 /** The amounts a text asks to add ("raise it by 500k", "bump the budget by 2k tokens"): what `budget=+N` may carry. */
@@ -353,7 +353,9 @@ export function incrementsIn(text: string): number[] {
     if (!isIncrement(text, index)) return false
     const before = text.slice(0, index).split(CLAUSE_END).pop() ?? ''
     const after = text.slice(index + length).split(CLAUSE_END)[0] ?? ''
-    if (!value || !RAISING.test(before) || LIFT_BUDGET_NEGATION.test(before + after)) return false
+    if (!value || !RAISING.test(before) || LIFT_BUDGET_NEGATION.test(before + after) || OTHER_UNIT_AFTER.test(after)) return false
+    // Budget intent: a budget noun, a token count, or "it" as the thing raised; "raise the timeout by 5,000" has none.
+    if (!BUDGET_NOUN.test(before + after) && !TOKEN_UNIT_AFTER.test(after) && !RAISE_IT.test(before)) return false
     return value >= BUDGET_NOUN_FLOOR || TOKEN_UNIT_AFTER.test(after)
   }).map(({ value }) => value)
 }
@@ -397,6 +399,12 @@ const BUDGET_NOUN = /\b(?:budget|cap|limit|ceiling|allowance)\b/i
 // What stands right after a token count: "-token", " tokens". Matches "-token cap" and " tokens"; rejects " workers".
 // https://regex101.com/?flavor=javascript&regex=%5E%5Cs%2A-%3F%5Cs%2Atokens%3F%5Cb&flags=gim&testString=-token%20cap%0A%20tokens%0A%20workers
 const TOKEN_UNIT_AFTER = /^\s*-?\s*tokens?\b/i
+// What stands right after a figure that counts something other than tokens. Matches " ms", "%" and " rows"; rejects " tokens" and " workers".
+// https://regex101.com/?flavor=javascript&regex=%5E%5Cs%2A%28%3F%3Ams%7Cmsecs%3F%7Cmilliseconds%3F%7Cs%7Csecs%3F%7Cseconds%3F%7Cmins%3F%7Cminutes%3F%7Chours%3F%7Cdays%3F%7C%25%7Cpercent%7C%5Bkmgt%5Db%7Cbytes%3F%7Crows%3F%7Clines%3F%7Cfiles%3F%7Cretries%7Cattempts%3F%29%28%3F%21%5B%5Cw%5D%29&flags=gim&testString=%20ms%0A%25%0A%20rows%0A%20tokens%0A%20workers
+const OTHER_UNIT_AFTER = /^\s*(?:ms|msecs?|milliseconds?|s|secs?|seconds?|mins?|minutes?|hours?|days?|%|percent|[kmgt]b|bytes?|rows?|lines?|files?|retries|attempts?)(?!\w)/i
+// What names "it" as the thing raised. Matches "raise it by" and "bump it up by"; rejects "raise the timeout by".
+// https://regex101.com/?flavor=javascript&regex=%5Cb%28%3F%3Araise%7Cbump%7Cincrease%7Cextend%7Cboost%29%5Cs%2Bit%5Cb&flags=gim&testString=raise%20it%20by%0Abump%20it%20up%20by%0Araise%20the%20timeout%20by
+const RAISE_IT = /\b(?:raise|bump|increase|extend|boost)\s+it\b/i
 // What stands right before a figure that a budget noun gives: "cap to ", "budget: ", "limit of ", "budget by ".
 // Matches "raise the cap to " and "set the budget "; rejects "use 3 workers and the cap of the " (words follow the noun).
 // https://regex101.com/?flavor=javascript&regex=%5Cb%28%3F%3Abudget%7Ccap%7Climit%7Cceiling%7Callowance%29%28%3F%3A%5Cs%2B%28%3F%3Ato%7Cof%7Cat%7Cis%7Cby%29%7C%5Cs%2A%5B%3D%3A%5D%29%2A%5Cs%2A%24&flags=gim&testString=raise%20the%20cap%20to%20%0Aset%20the%20budget%20%0Ause%203%20workers%20and%20the%20cap%20of%20the
@@ -411,7 +419,7 @@ function asksSmallBudget(text: string, index: number, length: number, value: num
   const after = text.slice(index + length).split(CLAUSE_END)[0] ?? ''
   if (!value || !BUDGET_NOUN.test(before + after) || LIFT_BUDGET_NEGATION.test(before + after)) return false
   if (TOKEN_UNIT_AFTER.test(after)) return true
-  return value >= BUDGET_NOUN_FLOOR && BUDGET_NOUN_BEFORE.test(before)
+  return value >= BUDGET_NOUN_FLOOR && BUDGET_NOUN_BEFORE.test(before) && !OTHER_UNIT_AFTER.test(after)
 }
 
 const LIFT_BUDGET_CLAUSE = /\b(?:no\s+(?:token\s+)?budget(?!\s+(?:(?:currently|now|still|yet|anymore|any\s+more|at\s+all)\s+)*(?:changes?|increases?|raises?|bumps?|hikes?|extensions?|expansions?|adjustments?|overrides?|left|remaining|available|headroom|room)\b)|(?:unlimited|uncapped)\s+(?:token\s+)?budget|(?:lift|remove|clear|disable|drop|zero(?:\s+out)?)\s+(?:the\s+|any\s+|this\s+|run['’]?s\s+)?(?:token\s+)?budget|(?:set\s+)?(?:the\s+)?(?:token\s+)?budget\s*(?:to|=)\s*(?:0+(?![\d.,])|unlimited|none|off|zero))\b|\bbudget\s*=[ \t]*(?=$|[,.;!?)'"])/i

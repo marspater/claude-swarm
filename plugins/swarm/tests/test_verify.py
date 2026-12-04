@@ -839,6 +839,42 @@ class VerifyRegressions(unittest.TestCase):
                 landed = g("rev-parse", "HEAD")  # isolated: the candidate's merge commit, fast-forwarded in
                 assert json.loads((Path(board) / "members.json").read_text()).get("start") == landed, mode
 
+    def test_a_shared_commit_stays_the_runs_start_when_a_prepare_replaces_its_candidate_before_any_ready(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+
+            def g(*args):
+                return subprocess.run(["git", "-C", str(proj), *args], check=True, capture_output=True, text=True,
+                                      env=NO_GIT_ENV).stdout.strip()
+            g("init", "-b", "main")
+            for setting in (("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")):
+                g("config", *setting)
+            (proj / "app.txt").write_text("ok\n")
+            (proj / "other.txt").write_text("o\n")
+            g("add", ".")
+            g("commit", "-m", "init")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Shared landing")
+            post = [sys.executable, SCRIPTS / "board.py", board]
+            gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+            run(*post, "member", "w")
+            run(*post, "member", "v", "role=verifier")
+            (proj / "app.txt").write_text("changed\n")
+            run(*post, "ready", "w", text="done")
+            cand = json.loads(run(*gate, "prepare", "shared", "--check", "true"))["candidate"]
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", cand, "v").splitlines()[-1]))
+            run(*gate, "accept", cand)
+            run(*gate, "commit", cand, "-m", "land")
+            landed = g("rev-parse", "HEAD")
+            # The next prepare, with no READY since the landing, replaces verification.json and its `landed`.
+            json.loads(run(*gate, "prepare", "shared", "--check", "true"))
+            # A commit on the project branch is held to w's claim for what it changes after the landing, not app.txt.
+            run(*post, "member", "w", "paths=other.txt")
+            g("switch", "-q", "--detach")  # no branch to guess a start from, and HEAD holds the commit
+            (proj / "other.txt").write_text("next\n")
+            g("commit", "-q", "-am", "next")
+            run(*post, "ready", "w", g("rev-parse", "HEAD"), text="next")
+            assert json.loads((Path(board) / "members.json").read_text()).get("start") == landed
+
     def test_every_check_runs_and_two_verdicts_on_one_candidate_are_one_failure(self):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
@@ -3005,6 +3041,20 @@ class DiffHygiene(unittest.TestCase):
         assert bare.returncode == 0, bare.stderr
         qualified = self._prepare({"pkg/lib.go": lib, "cmd/app.go": "package main\n\nvar n = pkg.Helper()\n"}, gone)
         assert qualified.returncode and "cmd/app.go:3" in qualified.stderr, qualified.stderr
+
+    def test_a_go_export_moved_within_its_package_is_no_removal(self):
+        old = "package api\n\nfunc Parse() int { return 1 }\n\nfunc kept() {}\n"
+        files = {"api/old.go": old, "cmd/main.go": "package main\n\nvar n = api.Parse()\n"}
+        gone = {"api/old.go": "package api\n\nfunc kept() {}\n"}
+        # Moved to another file of the same folder: `api.Parse` still resolves.
+        moved = self._prepare(files, {**gone, "api/new.go": "package api\n\nfunc Parse() int { return 1 }\n"})
+        assert moved.returncode == 0, moved.stderr
+        # Removed with the external caller left: refused.
+        self._removed_symbol_case(files, gone, "Parse", "cmd/main.go:3")
+        # Defined only in another package (or a test file of its own) now: `api.Parse` is still broken.
+        for there in ("other/new.go", "api/old_test.go"):
+            refused = self._prepare({**files, "other/doc.go": "package other\n"}, {**gone, there:"package %s\n\nfunc Parse() int { return 1 }\n" % there.split("/")[0]})
+            assert refused.returncode and "cmd/main.go:3" in refused.stderr, (there, refused.stderr)
 
     def test_a_commented_out_mention_is_no_reference_in_swift_rust_or_go(self):
         for name, lib, gone, comment, live in (

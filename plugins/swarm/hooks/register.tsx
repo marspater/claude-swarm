@@ -1855,18 +1855,21 @@ async function mirrorHandback($: EngineInterface, e: Delivery, end: TurnEnd): Pr
   const shown = snapshot
   const others = shown?.dir === end.dir && shown.members.some(m => m.role !== 'coordinator' && m.name !== end.name && m.status === 'working')
   const back = { e, end, body, report: unframed(body), others }
+  // Words that ask something are posted as `postHandback` posts them (the same reading of the words, for the same
+  // reason): kept in a file, the question would wait unseen.
+  const asks = hasQuestion(back.report)
   const write = closingWrite(end)
-  if (write) {
+  if (write && !asks) {
     return keepHandback($, back, write.seq, true, kept => `@${end.name} reported on the board in post #${write.seq}. Its closing words are kept whole in ${kept}, not on the board: read them there only if that post leaves something open.`)
   }
   // Seen live: a member woken only to read posted "No change since my last report" as a hand-back. A turn that ran
   // board reads and nothing else has nothing new to report: its words are kept beside its newest post, never posted.
-  // One with no post of its own, or that read nothing, is heard as before: its words may be all it has said.
-  // Words that ask something are posted as `postHandback` posts them (the same reading of the words, for the same
-  // reason): kept in a file, the question would wait unseen.
+  // One with no post of its own, or that read nothing, is heard as before: its words may be all it has said. Nor one
+  // asked a question (a post with `ask`, to it, from another) since its own newest post: its words may be the answer.
   const newest = end.posts.findLast(post => post.agent === end.name)?.seq
+  const isAsked = newest !== undefined && end.posts.some(post => post.seq > newest && post.ask === true && post.agent !== end.name && post.to.includes(end.name))
   // A turn of the member's that started since the flag was taken makes it no longer certainly this end's: heard.
-  if (end.readsOnly && memberTurns.get(end.from) === end.turn && newest !== undefined && !hasQuestion(back.report)) {
+  if (end.readsOnly && memberTurns.get(end.from) === end.turn && newest !== undefined && !asks && !isAsked) {
     return keepHandback($, back, newest, false, kept => `@${end.name} ran no tool but board reads in its last turn, so it has nothing new on the board. Its closing words are kept whole in ${kept}: read them there only if you need them.`)
   }
   return postHandback($, back)
@@ -1929,8 +1932,10 @@ async function postParts($: EngineInterface, end: TurnEnd, report: string, asks:
   for (const [part, text] of parts.entries()) {
     if (end.owner !== generation || isEnding) return undefined
     const label = parts.length > 1 ? ` (part ${part + 1} of ${parts.length})` : ''
-    // Every part carries the same flags: the question may sit in any of them, and each is a part of the hand-back.
-    const posted = await boardCommand($, end.dir, ['post', end.name, asks ? '--ask' : '--no-ask', '--handback'],
+    // One question, one open ask: only the last part carries it, so a report whose later part the board did not take
+    // (said whole to the coordinator instead) leaves no question open on the part that went up.
+    const isAsking = asks && part === parts.length - 1
+    const posted = await boardCommand($, end.dir, ['post', end.name, isAsking ? '--ask' : '--no-ask', '--handback'],
       `${HANDBACK_POST}${label}: @${end.name}'s turn ended with this report in no board post, so Swarm put it here.\n${fenced(text)}`)
     const seq = POSTED.exec(posted.stdout)?.[1]
     if (posted.exitCode !== 0 || !seq) return undefined
@@ -2065,6 +2070,23 @@ const BUDGET_IS_USERS = 'Nothing changed: the budget is the user\'s to set, and 
 const BUDGET_NEEDS_PLAIN_ARGS = 'Nothing ran: set run limits with the board tool or a direct board command with literal options.'
 const SHELL_LIMIT_EXPANSION = /[$`*?\[\]{}]/
 const allowsBudgetFigure = (asked: number, plus = false) => asked === 0 ? userLiftedBudget : (plus ? userIncrements : userFigures).has(asked)
+/** The increments (`budget=+N`) a `limit` call's OPTIONS add, each once: the board applies only the last `budget=`. */
+const incrementsAsked = (options: string[]) => [...new Set(options.flatMap(option => {
+  const asked = /^budget=(.*)$/s.exec(option.trim())?.[1]
+  return asked?.trim().startsWith('+') ? [Number(asked)] : []
+}))]
+/**
+ * Takes the user's word for each increment ASKED as it is used: "raise it by 500k" is one raise, not every later one
+ * of that size. Taken in the same synchronous step as the check, so two calls at once cannot both use one word; false,
+ * taking none, when one is no longer held or one amount is asked twice. A total needs no taking: writing it again sets
+ * the same budget. Given back (`giveIncrements`) only when the write did not happen.
+ */
+function takeIncrements(asked: number[]): boolean {
+  if (new Set(asked).size !== asked.length || !asked.every(amount => userIncrements.has(amount))) return false
+  asked.forEach(amount => userIncrements.delete(amount))
+  return true
+}
+const giveIncrements = (taken: number[]) => taken.forEach(amount => userIncrements.add(amount))
 /**
  * Whether the coordinator may set this budget: one no higher than the one that stands, or the total the user wrote.
  * "Raise it by 500k" names no total, so the coordinator asks for one: a raise it could apply would apply again.
@@ -2166,10 +2188,8 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
     decided({ stage: Stage.notOwed, why: shortOfThreshold(held), held, least })
     return false
   }
-  compactedRun = dir
-  compactedAt = coordinatorTurnsEnded
   decided({ stage: Stage.owed, held, least })
-  owedCompaction = { epoch: sessionEpoch, tries: 0, isAsked: false, run: dir, instructions: runCompact(dir, snapshot?.title ?? '', $.plugin.root) }
+  owedCompaction = { epoch: sessionEpoch, tries: 0, isAsked: false, run: dir, turns: coordinatorTurnsEnded, instructions: runCompact(dir, snapshot?.title ?? '', $.plugin.root) }
   $.ui.toast(`Swarm: compacting the coordinator's conversation (about ${compact(held)} tokens). The team is deployed and the board holds the briefs, so every later wake reads less.`)
   return true
 }
@@ -2257,7 +2277,9 @@ async function killRun($: EngineInterface, reason: string): Promise<{ text: stri
 // runs, so a refused one is asked again twice at most. A new run, bound or started, cancels it.
 // RUN is the run whose compaction it is, set for a run's own and never for a kill's: its outcome is logged there even
 // once the conversation has let go of that run.
-let owedCompaction: { epoch: number; tries: number; isAsked: boolean; run?: string; instructions?: string } | undefined
+// A run's compaction carries its run and the count of coordinator turns ended when it was owed (TURNS): the idle
+// stretch that one compaction per stretch counts against.
+let owedCompaction: { epoch: number; tries: number; isAsked: boolean; run?: string; turns?: number; instructions?: string } | undefined
 const COMPACTION_RETRY_MS = 1000
 const COMPACTION_RETRIES = 2
 /** Owes the compaction to this session; it runs once no coordinator turn is running, or at the end of the one that is. */
@@ -2299,9 +2321,20 @@ function compactOwed($: EngineInterface): void {
     },
   )
 }
+/**
+ * A run's compaction that ended for good (it stood, was vetoed, or stopped) marks its idle stretch and its run: none
+ * again in that stretch, and the next only once the conversation is HEAVY. One that failed in a way that may pass marks
+ * neither, so its retry after the cooldown is owed on the same stretch and threshold.
+ */
+function settledCompaction(owed: OwedCompaction): void {
+  if (owed.run === undefined || owed.turns === undefined) return
+  compactedRun = owed.run
+  compactedAt = owed.turns
+}
 /** A compaction that stood (SKIP undefined) or that a hook vetoed, which is final. */
 function compacted($: EngineInterface, owed: OwedCompaction, route: Route, skip: string | undefined): void {
   if (owedCompaction === owed) owedCompaction = undefined
+  settledCompaction(owed)
   // One that stood clears an earlier failure that may pass: a later one is asked once more again.
   if (skip === undefined && compactionRetry?.epoch === owed.epoch) compactionRetry = undefined
   // Only a kill's compaction ends the run's hold on the conversation: one made mid-run keeps coordinating.
@@ -2354,8 +2387,10 @@ async function compactByCommand($: EngineInterface, owed: OwedCompaction, instru
   const isTemporary = (!outcome && !isThrown && answered === undefined) || isCoordinatorBusy
   const why = outcome?.error ?? answered ?? 'the /compact command raised no compaction in time'
   const stopped = !isTemporary || compactionRetry?.epoch === owed.epoch
-  if (stopped) compactionStopped = { epoch: owed.epoch, why }
-  else {
+  if (stopped) {
+    compactionStopped = { epoch: owed.epoch, why }
+    settledCompaction(owed)
+  } else {
     const retry = { epoch: owed.epoch, isCooling: true }
     compactionRetry = retry
     $.clock.after(COMPACTION_COOLDOWN_MS, () => { retry.isCooling = false })
@@ -3216,7 +3251,10 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
     : [action]
   // The same record a board command typed in Bash makes, so everything that follows one follows this too.
   const call: ParsedBoardCall = { dir, action, subarg: /^@?[\w-]+$/.test(args[1] ?? '') ? args[1]!.replace(/^@/, '').toLowerCase() : undefined, rest: args.join(' '), piped: false }
-  return pauseAware($, [call], undefined, async () => {
+  const increments = action === 'limit' ? incrementsAsked(options) : []
+  if (!takeIncrements(increments)) return { deny: BUDGET_IS_USERS }
+  // A write the board refused (an error exit) applied nothing: the user's word is kept for the retry.
+  const done = await pauseAware($, [call], undefined, async () => {
     const answer = await boardAnswer($, dir, args, action === 'post' ? text : undefined, e, () => void refresh($))
     // A whole-board show cut to its newest page printed none of the older posts: they are not marked as seen.
     // Nor is a read that stopped at a page with more to come the end of what the coordinator is owed.
@@ -3224,7 +3262,12 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
     // The roster sync and a new run's bind come first: what is owed then is this run's and current.
     const ran = await boardCallsRan($, undefined, [call], 'result' in answer ? answer.result : '', answer)
     return coordinatorNotes($, [call], false, answer, ran, isCut)
+  }).catch(error => {
+    giveIncrements(increments)
+    throw error
   })
+  if ('deny' in done && done.deny !== undefined) giveIncrements(increments)
+  return done
 }
 
 
@@ -3507,6 +3550,10 @@ export const register: Register = on => {
 
   // Every refusal of this hook and of its fallback is in the run's debug log.
   on('tool.call', async ($, e, next) => {
+    // The user's word for each increment a coordinator's command adds, taken as it runs (see `takeIncrements`), and the
+    // run's budget before it.
+    let increments: number[] = []
+    let budgetBefore = 0
     const answer = await (async () => {
       // A plugin-issued stop is part of retiring a late spawn, including during the coordinator's kill turn.
       if (e.tool === 'TaskStop' && typeof e.task_id === 'string' && cancelledSpawns.has(e.task_id)) return next(e)
@@ -3545,6 +3592,10 @@ export const register: Register = on => {
       if (e.agentId === undefined && e.tool === 'Bash') {
         const deny = await bashLimitDenial($, command, calls)
         if (deny) return { deny }
+        const asked = calls.filter(c => c.action === 'limit').flatMap(c => incrementsAsked(limitOptions(c)))
+        if (!takeIncrements(asked)) return { deny: BUDGET_IS_USERS }
+        increments = asked
+        if (increments.length) budgetBefore = await standingBudget($, read($, run))
       }
       const isCoordinatorBg = e.agentId === undefined && (e.tool === 'Monitor' || (e.tool === 'Bash' && e.run_in_background === true))
       const isMemberGuard = e.agentId !== undefined && (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit' || e.tool === 'Bash')
@@ -3567,6 +3618,11 @@ export const register: Register = on => {
           }
           if (activeDir && (!ownedRoster || ownedRoster.dir !== activeDir)) {
             await syncOwnedState($, activeDir, undefined, undefined, owner).catch(() => undefined)
+          }
+          // A member this module placed in the run, whose roster cannot be read: its name, paths and own board commands
+          // cannot be checked, so nothing passes. The board tool is not guarded here and stays its way to report.
+          if (activeDir && e.agentId !== undefined && agentRuns.get(e.agentId) === activeDir && !(ownedRoster?.dir === activeDir && ownedRoster.members)) {
+            return { deny: 'Swarm could not read the run\'s roster to check this call, so it was refused. Report this sentence to the coordinator with the board tool.' }
           }
           if (activeDir && ownedRoster && ownedRoster.dir === activeDir && (e.agentId !== undefined || !ownedRoster.closed)) {
             if (e.agentId === undefined) {
@@ -3733,6 +3789,11 @@ export const register: Register = on => {
     // A refused call is still work the turn tried: its closing words are no "nothing new" (see `mirrorHandback`).
     // The member's final report, let through above, is what such a turn ends on and changes nothing here.
     if (e.agentId !== undefined && answer.deny !== undefined) boardReadsOnly.delete(e.agentId)
+    // Kept for a retry only when the write cannot have happened: the command was refused, or failed with the run's
+    // budget as it was. The exit status is the whole command's, so a failure after a raise that applied keeps nothing.
+    // shortcut: the run read is the one this conversation drives; a raise of another run in the same failed command
+    // gives the word back. Upgrade if a coordinator is seen raising a run it does not drive.
+    if (increments.length && (answer.deny !== undefined || (answer.isError && await standingBudget($, read($, run)) === budgetBefore))) giveIncrements(increments)
     logRefusal($, e.agentId, e.tool, answer)
     return answer
   }).catch(async ($, e, next) => {
@@ -3894,6 +3955,16 @@ export const register: Register = on => {
         paused?: string
       } & BudgetState
       const stateOf = async (dir: string) => JSON.parse(await $.fs.read(`${dir}/members.json`)) as RunState
+      // The start's own refusals, read again on the roster once the agent exists: the run paused or its budget spent,
+      // or the member paused, while it started.
+      const isHeld = (state: RunState, member: Roster[string]) => Boolean(state.paused || member.paused) ||
+        (budgetOf(state) > 0 && tokensUsed(state.usage?.tokens) >= budgetOf(state))
+      // Stopped, not retired: a pause or a spent budget passes, and the member may start or resume again after it.
+      const stopHeld = async (id: string) => {
+        const wasRetired = cancelledSpawns.has(id)
+        await retireLateSpawn($, id)
+        if (!wasRetired) cancelledSpawns.delete(id)
+      }
       const recordedAddress = async (dir: string, args: string[], current: () => boolean) => {
         const result = await boardCommand($, dir, args).catch(() => undefined)
         if (!current()) return false
@@ -4045,6 +4116,10 @@ export const register: Register = on => {
           if (epoch !== sessionEpoch || requestedUnder !== generation || isEnding || killedRun === owned ||
             !fresh || fresh.closed || !currentEntry || currentEntry.killed || (isUnrecorded && currentEntry.id)) {
             await retireLateSpawn($, again.agentId, again.teammateId)
+            return { model: again.model }
+          }
+          if (isHeld(fresh, currentEntry)) {
+            await stopHeld(again.agentId)
             return { model: again.model }
           }
         }
@@ -4234,6 +4309,10 @@ export const register: Register = on => {
           const assignment = memberNamed(fresh?.members ?? {}, named)
           if (!launchIsCurrent() || !fresh || fresh.closed || !assignment || assignment.killed || assignment.id !== member.id) {
             await retireLateSpawn($, started.agentId, started.teammateId)
+            return { model: started.model }
+          }
+          if (isHeld(fresh, assignment)) {
+            await stopHeld(started.agentId)
             return { model: started.model }
           }
           const hasIsolation = spawnIsolations.has(e.tool_use_id)
