@@ -4992,6 +4992,37 @@ class DetachedChecks(unittest.TestCase):
         self.assertEqual(refused.returncode, 1, refused.stderr)
         self.assertIn("no passing verification for this candidate", refused.stderr)
 
+    def test_detached_checks_refuse_dirty_sources_before_starting(self):
+        board, cand = self._run("touch should_not_run.txt; exit 1")
+        token = self._queue(board)
+        proj = self.root / "proj"
+        (proj / "file.txt").write_text("edited before checks\n", encoding="utf-8")
+        done = self._checks(cand, token)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        check = self._check(board)
+        self.assertEqual((check["state"], check["reason"], check["results"]), ("infrastructure", "dirty", []))
+        self.assertFalse((proj / "should_not_run.txt").exists())
+
+    def test_detached_checks_track_check_pgid_during_baseline_replay(self):
+        verify = self._verify()
+        board, cand = self._run("exit 1")
+        proj = self.root / "proj"
+        candidate = verify.candidate_for(board, proj, cand)
+        head = subprocess.check_output(["git", "-C", str(proj), "rev-parse", "HEAD"], text=True).strip()
+        candidate["baseline"] = True
+        candidate["worktree"] = str(proj)
+        candidate["base"] = head
+        candidate["commit"] = head
+        log = board / "fail.log"
+        log.write_text("failed\n", encoding="utf-8")
+        seen = []
+        with tempfile.TemporaryDirectory(dir=board) as out_dir:
+            verify.same_on_base(board, proj, candidate, [("echo base-replay && exit 1", 1, log)],
+                                30, time.monotonic() + 30, Path(out_dir), on_start=seen.append)
+        self.assertEqual(len(seen), 2)
+        self.assertIsNotNone(seen[0])
+        self.assertIsNone(seen[1])
+
 
 if __name__ == "__main__":
     unittest.main()

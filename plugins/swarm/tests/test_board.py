@@ -6946,6 +6946,102 @@ class DetachedChecks(unittest.TestCase):
         routes = [e for e in board_events(d) if e["kind"] == "route"]
         assert [(e["finding"], e["to"], e["why"]) for e in routes] == [("F%d" % n, "w", "one-owner") for n in (1, 2, 3)], routes
 
+    def test_routing_requires_attribution_for_every_failing_result(self):
+        d, project, git = self._git_project()
+        run(d, "member", "w1")
+        run(d, "member", "w2")
+        one = self._commit(git, project, "w1", ["a.py"], "w1 change")
+        two = self._commit(git, project, "w2", ["b.py"], "w2 change")
+        run(d, "ready", "w1", one, stdin="done")
+        run(d, "ready", "w2", two, stdin="done")
+        module = board_module()
+        _, posts = module.load(d)
+        seqs = {p["agent"]: p["seq"] for p in posts if p.get("kind") == "ready"}
+        cand = {"candidate": "c1", "path": project, "inputs": {"w1": [seqs["w1"], one], "w2": [seqs["w2"], two]}}
+        a_log = self._log(d, "a.log", "a.py:1: AssertionError")
+        a2_log = self._log(d, "a2.log", "a.py:9: AssertionError")
+        b_log = self._log(d, "b.log", "b.py:2: AssertionError")
+        none_log = self._log(d, "none.log", "1 failed, no file named")
+        readme_log = self._log(d, "readme.log", "README.md:1: missing heading")
+        res = lambda log: {"log": log, "reason": "exit", "class": "unit"}
+        assert module.route_of(d, cand, [res(a_log), res(a2_log)], posts) == ("w1", "one-owner", ["a.py"])
+        assert module.route_of(d, cand, [res(a_log), res(none_log)], posts) == (None, "no-owner", [])
+        assert module.route_of(d, cand, [res(a_log), res(readme_log)], posts) == (None, "unchanged-file", [])
+        assert module.route_of(d, cand, [res(a_log), res(b_log)], posts) == (None, "many-owners", ["a.py", "b.py"])
+
+    def test_delayed_code_failure_discarded_when_ready_moved_on(self):
+        d, project, git = self._git_project()
+        run(d, "member", "w")
+        c1 = self._commit(git, project, "w", ["a.py"], "ready 1")
+        run(d, "ready", "w", c1, stdin="ready 1")
+        seq1 = max(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
+        put_table(d, {"candidate": "c1", "project": project, "path": project, "digest": "d1",
+                      "mode": "isolated", "inputs": {"w": [seq1, c1]}, "checks": ["pytest"]})
+        log = self._log(d, "fail.log", "a.py:1: AssertionError")
+        self._check(d, "code-failure", [{"command": "pytest", "class": "unit", "exit": 1, "seconds": 0.5,
+                                         "log": log, "reason": "exit"}])
+        c2 = self._commit(git, project, "w", ["a.py"], "ready 2")
+        module = board_module()
+        with mock.patch.object(module, "spawn_checks"), mock.patch("sys.stdin", io.StringIO("ready 2")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "ready", "w", c2, "--no-ask"])
+        run(d, "checks", "--owed")
+        assert not [p for p in board_posts(d) if p.get("outcome") == "fail"], board_posts(d)
+        check = table(d)["check"]
+        assert (check["state"], check["reason"]) == ("infrastructure", "superseded"), check
+
+    def test_green_reuse_delivers_candidate_to_replacement_verifier(self):
+        d, project, git = self._git_project()
+        run(d, "member", "w")
+        run(d, "member", "v1", "role=verifier")
+        commit = self._commit(git, project, "w", ["a.py"], "work")
+        run(d, "ready", "w", commit, stdin="done")
+        cand = self._prepare(d, project, "isolated", "--check", "true")
+        token = self._check(d, "green", [{"command": "true", "class": "integration", "exit": 0, "seconds": 0.1,
+                                          "log": "/tmp/ok.log", "reason": None}])
+        run(d, "checks", "--owed")
+        green_posts = [p for p in board_posts(d) if p.get("requests") == cand]
+        assert len(green_posts) == 1 and "v1" in green_posts[0]["to"], green_posts
+        subprocess.run([sys.executable, VERIFY, d, project, "prepare", "isolated", "--when-ready", "--check", "true"],
+                       check=True, capture_output=True, text=True)
+        run(d, "replace", "v1", "v2")
+        all_cand = [p for p in board_posts(d) if p.get("requests") == cand]
+        assert len(all_cand) == 2, all_cand
+        assert "v2" in all_cand[1]["to"] and "v1" not in all_cand[1]["to"], all_cand[1]
+        assert all_cand[1]["check"]["token"] == token and all_cand[1]["check"]["state"] == "green", all_cand[1]
+
+    def test_restart_recovery_stops_surviving_check_process_group(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project)
+        old = self._check(d, "running", [])
+        orphan_pid = int(subprocess.check_output([
+            sys.executable, "-c",
+            "import subprocess; p = subprocess.Popen(['sleep', '30'], start_new_session=True); print(p.pid)"
+        ], text=True).strip())
+        self.addCleanup(lambda: subprocess.run(["kill", "-9", str(orphan_pid)], capture_output=True))
+        with open(os.path.join(d, ".checks-running.json"), "w", encoding="utf-8") as f:
+            json.dump({"candidate": cand, "token": old, "pid": 2 ** 22 + 7, "pgid": 2 ** 22 + 7, "check_pgid": orphan_pid}, f)
+        module, started = board_module(), []
+        with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "show"])
+        until(lambda: gone(orphan_pid), 5)
+        assert gone(orphan_pid)
+        assert not os.path.exists(os.path.join(d, ".checks-running.json"))
+        check = table(d)["check"]
+        assert (check["state"], check["reason"]) == ("queued", "recovered") and check["token"] != old, check
+        # If recovery cannot confirm the old group ended, it reports an infrastructure failure instead of requeueing.
+        old2 = self._check(d, "running", [])
+        with open(os.path.join(d, ".checks-running.json"), "w", encoding="utf-8") as f:
+            json.dump({"candidate": cand, "token": old2, "pid": 2 ** 22 + 7, "pgid": 2 ** 22 + 7, "check_pgid": 2 ** 22 + 8}, f)
+        with mock.patch.object(module, "stop_recovered_group", return_value=False), \
+             mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "show"])
+        check2 = table(d)["check"]
+        assert (check2["state"], check2["reason"], check2["token"]) == ("infrastructure", "crashed", old2), check2
+
 
 if __name__ == "__main__":
     unittest.main()

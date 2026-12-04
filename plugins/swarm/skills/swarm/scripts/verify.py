@@ -1805,7 +1805,7 @@ def record_baseline(run, name, add=True):
             pass
 
 
-def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_output):
+def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_output, on_start=None):
     """{index in RAN: (whether that failed check fails on the candidate's base in the same way, why)}. RAN is every
     check as it ended here: (command, exit code, log). The base runs them once, in order, up to the last one in
     question, so what an earlier check sets up is there on both sides. The same exit code is not enough: the candidate
@@ -1858,11 +1858,15 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             raise subprocess.TimeoutExpired(command, 0)
-                        on_base = run_check(command, work, min(timeout, remaining), output, output_dir=output_dir)
+                        on_base = run_check(command, work, min(timeout, remaining), output, output_dir=output_dir,
+                                            on_start=on_start)
                 except subprocess.TimeoutExpired:
                     on_base = None
                 except CheckOutputLimit:
                     on_base, overran = None, True
+                finally:
+                    if on_start is not None:
+                        on_start(None)
                 here, there = printed(log), printed(base_log)
                 if on_base != returncode or here is None or here != there:
                     diverged = command
@@ -2358,15 +2362,24 @@ def detached_checks(run, project, identifier, token):
         candidate = checks_in(run, project, identifier, token, "queued")
         if superseded(run, candidate):  # a READY came while they waited for the lock: run nothing nobody will use
             return conclude(run, candidate, "infrastructure", "superseded", [])
+        try:
+            changed = dirty(candidate, untracked_sources(Path(candidate["path"])))
+        except (OSError, ValueError):
+            changed = True
+        if changed:
+            return conclude(run, candidate, "infrastructure", "dirty", [])
         candidate["check"].update(state="running", started=time.time())
         save_candidate(run, candidate)
         mark_running(run, identifier, token, None)
     check_event(run, candidate)
     untracked_before = untracked_sources(Path(candidate["path"]))
     logs, number, output_dir = attempt_logs(run, candidate)
-    results, _ = run_checks(candidate, logs, number, output_dir, timeout, deadline,
-                            lambda process: mark_running(run, identifier, token, process), detached=True)
-    verdicts = (same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir)
+
+    def on_start(process):
+        mark_running(run, identifier, token, process)
+
+    results, _ = run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start, detached=True)
+    verdicts = (same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir, on_start=on_start)
                 if candidate.get("baseline") else {})
     settle(results, verdicts, started_failing(run, candidate, project))
     # Before the outcome: checks that changed what they read say nothing of the work, whatever they exited.

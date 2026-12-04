@@ -633,6 +633,53 @@ def queue_checks(d, table):
         print("candidate %s was prepared, but its checks could not be started: run checks to try again" % table.get("candidate"))
 
 
+def group_alive(pgid):
+    """Whether any process in PGID still exists."""
+    if not foreign_group(pgid):
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # EPERM or similar: cannot establish that the group ended
+
+
+def stop_recovered_group(d, running):
+    """Stop any surviving waiter or check process group recorded in RUNNING; True when no live check remains."""
+    pid, pgid, inner = running.get("pid"), running.get("pgid"), running.get("check_pgid")
+    pid_alive = False
+    if type(pid) is int and foreign_group(pgid):
+        with contextlib.suppress(OSError):
+            pid_alive = os.getpgid(pid) == pgid
+    if pid_alive:
+        signal_group(pgid, signal.SIGTERM)
+    if group_alive(inner):
+        signal_group(inner, signal.SIGTERM)
+    deadline = time.monotonic() + STOP_WAIT_S
+    while (group_alive(inner) or pid_alive) and time.monotonic() < deadline:
+        time.sleep(STOP_POLL_S)
+        if pid_alive:
+            try:
+                pid_alive = os.getpgid(pid) == pgid
+            except OSError:
+                pid_alive = False
+    if group_alive(inner):
+        signal_group(inner, signal.SIGKILL)
+    if pid_alive:
+        signal_group(pgid, signal.SIGKILL)
+    deadline = time.monotonic() + 0.5
+    while (group_alive(inner) or pid_alive) and time.monotonic() < deadline:
+        time.sleep(STOP_POLL_S)
+        if pid_alive:
+            try:
+                pid_alive = os.getpgid(pid) == pgid
+            except OSError:
+                pid_alive = False
+    return not group_alive(inner) and not pid_alive
+
+
 def recover_checks(d, state, posts):
     """After a restart: a check queued or running with no waiter is queued again and its waiter started; one that ended
     with no post of its outcome gets a waiter that posts it. Never ends one."""
@@ -648,6 +695,16 @@ def recover_checks(d, state, posts):
                 spawn_checks(d)
         return
     if check["state"] == "running":
+        running = running_record(d)
+        if running.get("token") == check.get("token") and not stop_recovered_group(d, running):
+            end_check(d, table, "crashed")
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(d, CHECKS_RUNNING))
+            with contextlib.suppress(OSError):
+                spawn_checks(d)
+            return
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(d, CHECKS_RUNNING))
         check.update(state="queued", token=uuid.uuid4().hex, reason="recovered", queued=time.time(), started=None, results=[])
         write_table(d, table)
         check_event(d, table.get("candidate"), check)
@@ -783,21 +840,34 @@ def changes_by_worker(d, table, posts):
 def route_of(d, table, failing, posts):
     """(owner or None, why, the named files the owners changed) for a code failure. Fails closed: whatever cannot be
     read sends it to the coordinator."""
-    if any(result.get("reason") == "failing-before" for result in failing):
+    if not failing or any(result.get("reason") == "failing-before" for result in failing):
         return None, "no-owner", []
     try:
-        mentioned = mentioned_paths(table, failing)
         changed = changes_by_worker(d, table, posts)
-        hit = sorted(mentioned & set(changed))
-        known = any(os.path.isfile(os.path.join(table["path"], path)) for path in mentioned)
+        all_hits, all_owners = set(), set()
+        unattributed_known, unattributed_missing = False, False
+        for result in failing:
+            mentioned = mentioned_paths(table, [result])
+            hit = mentioned & set(changed)
+            if not hit:
+                if any(os.path.isfile(os.path.join(table["path"], path)) for path in mentioned):
+                    unattributed_known = True
+                else:
+                    unattributed_missing = True
+                continue
+            all_hits.update(hit)
+            all_owners.update(name for path in hit for name in changed[path])
     except Exception:  # fail closed: an unreadable log or range routes to the coordinator
         return None, "no-owner", []
-    if not hit:
-        return None, "unchanged-file" if known else "no-owner", []
-    owners = {name for path in hit for name in changed[path]}
-    if len(owners) == 1:
-        return owners.pop(), "one-owner", hit
-    return None, "many-owners", hit
+    if len(all_owners) > 1:
+        return None, "many-owners", sorted(all_hits)
+    if unattributed_missing:
+        return None, "no-owner", []
+    if unattributed_known:
+        return None, "unchanged-file", []
+    if len(all_owners) == 1:
+        return all_owners.pop(), "one-owner", sorted(all_hits)
+    return None, "no-owner", []
 
 
 ROUTE_WHY = {"no-owner": "the logs name no file a worker changed, or the check failed before any work",
@@ -3823,6 +3893,18 @@ def main(argv):
                 state.pop("owed_dispatch")
                 save(d, state)
             if made and detached_for(table, state) and table.get("checks") and not table.get("no_checks"):
+                if isinstance(table.get("check"), dict) and table["check"].get("state") == "green":
+                    asked = {name for p in posts if p.get("requests") == table["candidate"] for name in p.get("to", ())}
+                    waiting = [name for name in verifiers if name not in asked]
+                    if not waiting:
+                        print("candidate %s was prepared; its checks are %s" % (table.get("candidate"), table["check"].get("state")))
+                        return "done"
+                    mark = {"candidate": table.get("candidate"), "token": table["check"].get("token"), "state": "green"}
+                    post = green_post(table, mark, recipients=waiting, told=author == COORDINATOR)
+                    posts.append(post)
+                    print("candidate %s was prepared; its green checks were posted to %s" % (
+                        table.get("candidate"), ", ".join("@" + name for name in waiting)))
+                    return "done"
                 queue_checks(d, table)  # the checks run in a waiter, and only their outcome is posted
                 return "done"
             if made:
@@ -3971,6 +4053,13 @@ def main(argv):
             if (not check or check.get("state") in LIVE_CHECK or check.get("reason") in UNPOSTED
                     or any(isinstance(p.get("check"), dict) and p["check"].get("token") == check.get("token") for p in posts)):
                 return
+            if check.get("state") == "code-failure":
+                import verify  # late: verify.py imports this module
+                if verify.superseded(verify.Path(os.path.abspath(d)), table):
+                    check.update(state="infrastructure", reason="superseded")
+                    write_table(d, table)
+                    check_event(d, table.get("candidate"), check)
+                    return
             mark = {"candidate": table.get("candidate"), "token": check.get("token"), "state": check.get("state")}
             if mark["state"] == "green":
                 post = green_post(table, mark)
@@ -3984,16 +4073,17 @@ def main(argv):
                                         os.path.abspath(d)), [COORDINATOR], told=False, check=mark)
             posts.append(post)
 
-        def green_post(table, mark):
+        def green_post(table, mark, recipients=None, told=False):
             """The one CANDIDATE post of green checks: every verifier, and the coordinator when one of them has no agent
             to wake (or there is none), since it starts them."""
-            verifiers = [name for name, entry in members.items() if entry.get("role") == "verifier" and not entry.get("killed")]
+            verifiers = ([name for name, entry in members.items() if entry.get("role") == "verifier" and not entry.get("killed")]
+                         if recipients is None else recipients)
             to = verifiers + ([COORDINATOR] if not verifiers or any(not members[n].get("id") for n in verifiers) else [])
             lines = "\n".join(map(result_line, table["check"].get("results") or []))
             return post_message(COORDINATOR, "%s CANDIDATE %s (path %s, digest %s): its checks ran detached.\n%s\nThe checks "
                                 "passed: run nothing. Review the diff and the READY reports, then post your verdict." % (
                                     " ".join("@" + name for name in to), mark["candidate"], table.get("path"),
-                                    table.get("digest"), lines), to, told=False, requests=mark["candidate"], check=mark)
+                                    table.get("digest"), lines), to, told=told, requests=mark["candidate"], check=mark)
 
         def route_post(table, mark):
             """A code failure, sent to the one worker whose change the logs name, else to the coordinator."""
