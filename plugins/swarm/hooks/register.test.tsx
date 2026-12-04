@@ -407,6 +407,9 @@ test('the owning conversation retries failed wakes, acknowledges only the delive
       parser.wake_claim = { seq: Number(seq), attempts: (parser.wake_claim?.attempts ?? 0) + 1, until: (clock.now() + 15000) / 1000 }
       stdout = token
     }
+    if (action === 'attention') {
+      stdout = JSON.stringify({ items: [], members: {}, quiet: { key: '3::', waiting_on: [] } })
+    }
     if (action === 'woke') {
       marks.push(`woke ${name} ${address} ${seq}`)
       roster.members.parser.last_nudged_seq = Number(address)
@@ -444,13 +447,13 @@ test('the owning conversation retries failed wakes, acknowledges only the delive
   await clock.advance(40000)
   expect(sends.length).toBe(2)
   expect(prompts.length).toBe(1)
-  expect(prompts[0]).toContain('Every member is waiting')
+  expect(prompts[0]).toContain('The run is idle')
   await clock.advance(40000)
   expect(prompts.length).toBe(1)
   // a pause that reaches the roster with nobody told is told once; no stall is called on a paused or closed run
   roster.paused = 'waiting for the user'
   await clock.advance(40000)
-  expect(prompts.map(text => text.split('\n')[0])).toEqual(['Swarm: Run needs attention', 'Swarm: Run paused'])
+  expect(prompts.map(text => text.split('\n')[0])).toEqual(['Swarm: Run is idle', 'Swarm: Run paused'])
   roster.closed = true
   await clock.advance(40000)
   expect(prompts.length).toBe(2)
@@ -502,7 +505,7 @@ test('the Swarm board and kill commands register as immediate, and the board com
     presentation: { isFullscreen: true, columns: 80 },
   })
 
-  expect(registered).toEqual([['swarm-board', true], ['swarm-kill', true]])
+  expect(registered).toEqual([['swarm-board', true], ['swarm-kill', true], ['swarm-approve', true]])
   expect(actions).toEqual(['open:swarm', 'open:swarm'])
   expect(result.text).toBeUndefined()
   expect(result.context).toBeUndefined()
@@ -1358,7 +1361,8 @@ test('a specialist whose run ends while its start reads the board is not started
     return { value: JSON.stringify({ title: 'Demo', members: { coordinator: {}, probe: { role: 'worker', profile: 'investigator', writes: '0' } } }) }
   })
   on('process.run', (_, e) => ({ value: { exitCode: e.argv[3] === 'locate' ? 4 : 0, stdout: e.argv[3] === 'restore' ? run : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
-  on('agent.list', () => ({ value: [] as never }))
+  let agents: unknown[] = []
+  on('agent.list', () => ({ value: agents as never }))
   on('agent.spawn', () => {
     spawned++
     return { model: 'opus', agentId: 'probe-address' }
@@ -6789,7 +6793,8 @@ test('/swarm-kill during the coordinator\'s turn retires the run at once, ends t
     ;(state.members as Record<string, Record<string, string>>).alice!.killed = '1'
     return answer('killed: 1 member(s) retired, run closed\n@alice alice-1\n')
   })
-  on('agent.list', () => ({ value: [] as never }))
+  let agents: unknown[] = []
+  on('agent.list', () => ({ value: agents as never }))
   on('tool.call', () => ({ result: {} }))
   const compacted: (string | undefined)[] = []
   on('session.compact', (_, e) => {
@@ -7167,7 +7172,8 @@ test('a coordinator turn that ends while /swarm-kill gathers its diagnostics is 
     ;(state.members as Record<string, Record<string, string>>).alice!.killed = '1'
     return answer('killed: 1 member(s) retired, run closed\n@alice alice-1\n')
   })
-  on('agent.list', () => ({ value: [] as never }))
+  let agents: unknown[] = []
+  on('agent.list', () => ({ value: agents as never }))
   on('tool.call', () => ({ result: {} }))
   const compacted: (string | undefined)[] = []
   on('session.compact', (_, e) => {
@@ -7233,7 +7239,8 @@ const handedBack = ($: Engine, id: string) => $.prompt.submit({ text: `Another C
 
 test('the compaction after /swarm-kill waits for a coordinator turn that started before it ran, and comes once', async ($, on) => {
   const { compacted } = killable(on, { alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 } })
-  on('agent.list', () => ({ value: [] as never }))
+  let agents: unknown[] = []
+  on('agent.list', () => ({ value: agents as never }))
   const clock = mock.clock(on)
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
   await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
@@ -7254,7 +7261,8 @@ test('the compaction after /swarm-kill waits for a coordinator turn that started
 
 test('the compaction after /swarm-kill is skipped once another session has begun', async ($, on) => {
   const { compacted } = killable(on, { alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 } })
-  on('agent.list', () => ({ value: [] as never }))
+  let agents: unknown[] = []
+  on('agent.list', () => ({ value: agents as never }))
   const clock = mock.clock(on)
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
   await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
@@ -7294,7 +7302,8 @@ test('/swarm-kill drops what a native teammate sends under either identity, a te
 test('/swarm-kill takes the retired agents from its own answer when the roster cannot be read after it, and says what it could not check', async ($, on) => {
   // the roster cannot be read from the kill on
   const { seen } = killable(on, { alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 } }, state => state.closed === true)
-  on('agent.list', () => ({ value: [] as never }))
+  let agents: unknown[] = []
+  on('agent.list', () => ({ value: agents as never }))
   const clock = mock.clock(on)
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
   await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
@@ -7477,7 +7486,8 @@ test('a kill whose session ended while it read the roster leaves the next sessio
   const { compacted } = killable(on, { alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 } }, undefined, {
     hold: (path, state) => isHeld && state.closed === true && path.endsWith('/members.json') ? roster.wait() : undefined,
   })
-  on('agent.list', () => ({ value: [] as never }))
+  let agents: unknown[] = []
+  on('agent.list', () => ({ value: agents as never }))
   const clock = mock.clock(on)
   await settle(clock, $)
   isHeld = true
@@ -7515,7 +7525,8 @@ for (const refusals of [1, 3]) test(`a compaction the host refuses is asked agai
   const { compacted, seen } = killable(on, { alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 } }, undefined, {
     compact: () => { if (refused++ < refusals) throw new Error('a turn is running'); return undefined },
   })
-  on('agent.list', () => ({ value: [] as never }))
+  let agents: unknown[] = []
+  on('agent.list', () => ({ value: agents as never }))
   const clock = mock.clock(on)
   await settle(clock, $)
   await killCommand($)
@@ -7526,7 +7537,8 @@ for (const refusals of [1, 3]) test(`a compaction the host refuses is asked agai
 
 test('a kill the board committed before it failed is finished from the roster', async ($, on) => {
   const { compacted } = killable(on, { alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 } }, undefined, { failsAfterClosing: true })
-  on('agent.list', () => ({ value: [] as never }))
+  let agents: unknown[] = []
+  on('agent.list', () => ({ value: agents as never }))
   const clock = mock.clock(on)
   await settle(clock, $)
   const killed = await killCommand($)
@@ -7560,7 +7572,8 @@ test('a compaction an old kill still owes is cancelled by a new run', async ($, 
   const { compacted } = killable(on, { alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 } }, undefined, {
     compact: () => { if (refused++ < 1) throw new Error('a turn is running'); return undefined },
   })
-  on('agent.list', () => ({ value: [] as never }))
+  let agents: unknown[] = []
+  on('agent.list', () => ({ value: agents as never }))
   on('command.run', () => ({ text: '' }))
   const clock = mock.clock(on)
   await settle(clock, $)
@@ -7574,7 +7587,8 @@ test('a compaction an old kill still owes is cancelled by a new run', async ($, 
 
 test('/clear leaves nothing of a kill to the next conversation', async ($, on) => {
   const { compacted } = killable(on, { alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 } })
-  on('agent.list', () => ({ value: [] as never }))
+  let agents: unknown[] = []
+  on('agent.list', () => ({ value: agents as never }))
   const clock = mock.clock(on)
   await settle(clock, $)
   await $.turn.start({ text: 'Continue coordinating', turnId: 'c1' })
@@ -7590,7 +7604,8 @@ test('/clear leaves nothing of a kill to the next conversation', async ($, on) =
 
 test('a process scan that failed with nothing listed is reported as not made', async ($, on) => {
   killable(on, { alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 } }, undefined, { lsofFails: true })
-  on('agent.list', () => ({ value: [] as never }))
+  let agents: unknown[] = []
+  on('agent.list', () => ({ value: agents as never }))
   const clock = mock.clock(on)
   await settle(clock, $)
   expect((await killCommand($)).text).toContain('the process list could not be read')
@@ -8082,6 +8097,7 @@ test('#9: no askStall while all workers unstarted, unmet depends excluded from u
         members: {
           arch: { type: 'architect', model: 'fable', effort: 'high', depends: ['builder'], owns: '', ready: false, blocked_on: archBlockedOn, asked: 0, unreachable: false },
         },
+        quiet: agents.length ? { key: '2::', waiting_on: [] } : null,
       }))
     }
     return answer(board(e))
@@ -8115,9 +8131,9 @@ test('#9: no askStall while all workers unstarted, unmet depends excluded from u
   expect(relayPrompt).toContain('@scout')
   expect(relayPrompt).not.toContain('@arch')
 
-  // Later, when askStall fires while the same relay is still pending (keyToRelay === relayPrompted), relayNotice is NOT duplicated
+  // Later, when idle fires while the same relay is still pending (keyToRelay === relayPrompted), relayNotice is NOT duplicated
   await clock.advance(65_000)
-  const stallPrompt = seen.prompts.find(p => p.includes('Every member is waiting'))
+  const stallPrompt = seen.prompts.find(p => p.includes('The run is idle'))
   expect(stallPrompt).toBeDefined()
   expect(stallPrompt).not.toContain('Relay these Swarm board wakes')
 
@@ -8197,15 +8213,15 @@ test('token-economy #1 & #2: auto-injects roster model on spawn and registers co
   // #2: compressed board schema preserves isDeferred: false, all 10 properties and 19 actions
   expect(boardSpec).toBeDefined()
   expect(boardSpec!.isDeferred).toBe(false)
-  expect(Object.keys(boardSpec!.inputSchema.properties).sort()).toEqual(['action', 'answers', 'ask', 'brief', 'candidate', 'commit', 'declares', 'findings', 'handback', 'member', 'name', 'newName', 'options', 'out', 'outcome', 're', 'rejects', 'rulings', 'seq', 'text', 'title', 'uncovered'])
-  expect(boardSpec!.inputSchema.properties.action!.enum!.length).toBe(20)
+  expect(Object.keys(boardSpec!.inputSchema.properties).sort()).toEqual(['action', 'answers', 'ask', 'brief', 'candidate', 'commit', 'declares', 'findings', 'handback', 'member', 'name', 'needs', 'newName', 'options', 'out', 'outcome', 'paths', 're', 'rejects', 'rulings', 'seq', 'text', 'title', 'uncovered'])
+  expect(boardSpec!.inputSchema.properties.action!.enum!.length).toBe(21)
   // a verdict's finding names its root cause from the closed set, and the schema takes no other value
   expect(JSON.stringify(boardSpec!.inputSchema.properties.findings)).toContain('"cause":{"enum":["compile","unit","integration","seam","hygiene","spec-miss","design","review","infra"]')
   expect(boardSpec!.inputSchema.properties.action!.enum).toContain('dispatch')
   const totalDescLen = boardSpec!.description.length + Object.values(boardSpec!.inputSchema.properties).reduce((n, p) => n + (p.description?.length ?? 0), 0)
   // 0.4.12 added what ask, re and uncovered mean (about 160 characters): a post's question is a field, never its words
   // 0.4.13 added `brief` (about 30 characters): whom a post briefs is a field, never its heading
-  expect(totalDescLen).toBeLessThan(715)
+  expect(totalDescLen).toBeLessThan(760)
 
   // #1: omitting model auto-injects roster's opus model; explicit wrong model is still denied
   const baseSpawn = {
@@ -8580,7 +8596,8 @@ test('CR3-4 & CR3-5: replay without usage retries failed END charge, and cross-s
 test('CR3-6: /swarm-kill compaction resets sawSwarmCommand so a later memory-started init gets initNotes', async ($, on) => {
   // CR3-6: /swarm:swarm -> /swarm-kill (compacted) -> memory-started init gets initNotes again
   killable(on, { alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 } })
-  on('agent.list', () => ({ value: [] as never }))
+  let agents: unknown[] = []
+  on('agent.list', () => ({ value: agents as never }))
   on('command.run', () => ({ text: '' }))
   const clock = mock.clock(on)
   await settle(clock, $)
@@ -10644,7 +10661,8 @@ test('a compaction refused because a coordinator turn began is asked again after
       throw new Error('a turn is running')
     },
   })
-  on('agent.list', () => ({ value: [] as never }))
+  let agents: unknown[] = []
+  on('agent.list', () => ({ value: agents as never }))
   const clock = mock.clock(on)
   await settle(clock, $)
   await killCommand($)
@@ -11440,6 +11458,131 @@ test('a mounted pane\'s checks age keeps time while the checks run and nothing e
   expect(after).toContain(`checks running ${Math.floor(clock.now() / 1000 - started)}s`)
   expect(after).not.toBe(before)
   await ui.unmount()
+})
+
+test('M2: wake_on_turn_end=off drops routine task-notification and passes peer hand-back', async ($, on) => {
+  const newPolicy = { wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '', accept: 'coordinator', close: 'coordinator' }
+  const state = {
+    title: 'M2 turn-end',
+    policy: newPolicy,
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      parser: { role: 'worker', id: 'a1', last_read_seq: 1 },
+    },
+  }
+  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [
+    { agent: 'coordinator', to: ['parser'], text: '@parser BRIEF', ask: false },
+    { agent: 'parser', to: ['coordinator'], text: 'READY\ndone', ask: false, kind: 'ready' },
+  ]
+  const { seen, answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state) })
+  on('tool.call', () => ({ result: {} }))
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {}, policy: newPolicy, quiet: null }))
+    return answer(board(e))
+  })
+  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'completed' }] as never }))
+  on('fs.write', () => ({ value: undefined }))
+  mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+
+  // Task notification after READY -> dropped, no wake event
+  await $.turn.start({ text: '', turnId: 'p1', agentId: 'a1' } as never)
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" ready parser --no-ask`, agentId: 'a1' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'p1', reason: 'answer', agentId: 'a1' } as never)
+  const dropped = await $.prompt.submit({
+    text: '<task-notification><task-id>a1</task-id><status>completed</status></task-notification>',
+    origin: { kind: 'task-notification' }, wait: false,
+  })
+  expect(dropped.drop).toBeDefined()
+
+  // Peer hand-back whose words become a HAND-BACK post -> passes, wake trigger member
+  await $.turn.start({ text: '', turnId: 'p2', agentId: 'a1' } as never)
+  await toolCall($, { tool: 'Bash', command: 'npm test', agentId: 'a1' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'p2', reason: 'answer', agentId: 'a1' } as never)
+  const passed = await $.prompt.submit({
+    text: '<agent-message from="a1">\nParser hit an unexpected edge case.\n</agent-message>',
+    origin: { kind: 'peer' }, wait: false,
+  })
+  expect(passed.drop).toBeUndefined()
+  expect(seen.commands.some(c => c.startsWith('event wake ') && c.includes('"trigger":"member"'))).toBe(true)
+})
+
+test('M2: spawn wake once per set, idle wake on two consecutive quiet polls, approval wake, engine-close wake, /swarm-approve, and board tool grant/needs', async ($, on) => {
+  const newPolicy = { wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '', accept: 'user', close: 'coordinator' }
+  const state: Record<string, unknown> & { members: Record<string, Record<string, unknown>>; closed?: boolean } = {
+    title: 'M2 wakes',
+    policy: newPolicy,
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      parser: { role: 'worker', last_read_seq: 0 },
+    },
+  }
+  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [
+    { agent: 'coordinator', to: ['parser'], text: '@parser BRIEF', ask: false },
+  ]
+  let items: Record<string, unknown>[] = [{ kind: 'unstarted', member: 'parser', seq: 1, text: 'start parser' }]
+  let quiet: { key: string; waiting_on: string[] } | null = null
+  let closedBy: string | null = null
+  const { seen, answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state) })
+  on('tool.call', () => ({ result: {} }))
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'attention') {
+      return answer(JSON.stringify({ items, members: {}, policy: newPolicy, quiet, closed_by: closedBy }))
+    }
+    if (e.argv[3] === 'approve') return answer(`approved ${e.argv[4]}\n`)
+    if (e.argv[3] === 'grant') return answer('granted @parser paths=src/a.ts\n')
+    return answer(board(e))
+  })
+  let agents: unknown[] = []
+  on('agent.list', () => ({ value: agents as never }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+
+  // Spawn wake fires once for unstarted runnable member
+  await clock.advance(2000)
+  expect(seen.commands.filter(c => c.startsWith('event wake ') && c.includes('"trigger":"spawn"')).length).toBe(1)
+  await clock.advance(10_000)
+  expect(seen.commands.filter(c => c.startsWith('event wake ') && c.includes('"trigger":"spawn"')).length).toBe(1)
+
+  // One-poll gap -> no idle wake; two consecutive quiet polls -> one idle wake
+  items = []
+  quiet = { key: '1::', waiting_on: ['review'] }
+  state.title = 'M2 wakes q1'
+  await clock.advance(2000)
+  quiet = null
+  state.title = 'M2 wakes q2'
+  await clock.advance(2000)
+  expect(seen.commands.filter(c => c.includes('"trigger":"idle"')).length).toBe(0)
+  quiet = { key: '1::', waiting_on: ['review'] }
+  state.title = 'M2 wakes q3'
+  await clock.advance(2000)
+  await clock.advance(2000)
+  expect(seen.commands.filter(c => c.startsWith('event wake ') && c.includes('"trigger":"idle"')).length).toBe(1)
+  expect(seen.commands.filter(c => c.startsWith('event idle ')).length).toBe(1)
+
+  // /swarm-approve accept runs approve accept
+  await $.command.run({ command: 'swarm-approve', args: 'accept' } as never)
+  expect(seen.toasts.some(t => t.includes('approved accept'))).toBe(true)
+
+  // Board tool grant & needs (needs denied without ask)
+  state.members.parser!.id = 'a1'
+  agents = [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' }]
+  await clock.advance(2000)
+  const deniedNeeds = await toolCall($, { tool: 'mcp__swarm__board', action: 'post', text: 'need file', ask: false, needs: ['src/b.ts'], agentId: 'a1' })
+  expect((deniedNeeds as { deny?: string }).deny).toContain('ask: true')
+  const grantRes = await toolCall($, { tool: 'mcp__swarm__board', action: 'grant', name: 'parser', paths: 'src/a.ts' })
+  expect((grantRes as { result?: string }).result).toContain('granted @parser')
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c1', reason: 'answer' })
+
+  // Engine close wakes once with trigger approval
+  state.closed = true
+  closedBy = 'engine'
+  for (let i = 0; i < 6; i++) await clock.advance(2000)
+  expect(seen.commands.filter(c => c.startsWith('event wake ') && c.includes('"trigger":"approval"') && c.includes('"source":"close"')).length).toBe(1)
 })
 
 test('the pane shows the checks and their age on every surface, read again when the candidate\'s record changes', async ($, on) => {

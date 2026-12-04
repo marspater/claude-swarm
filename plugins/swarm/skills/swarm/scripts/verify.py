@@ -25,7 +25,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import GIT_ENV_STRIP, atomic_write, clean_env, git  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import detached, event, verdict_word, dependencies, latest_reports, ledger, load, load_state, private, readiness, save, shown, unfenced, withdrawn_in
+from board import close_by_policy, detached, event, policy_of, verdict_word, dependencies, latest_reports, ledger, load, load_state, private, readiness, save, shown, unfenced, withdrawn_in
 
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
 
@@ -2913,6 +2913,7 @@ def recover_index(run, project, identifier):
 
 def commit(run, project, identifier, message):
     """Land the immutable verified tree, and publish its index only after the ref update succeeds."""
+    nothing_to_commit = False
     with tempfile.TemporaryDirectory() as scratch:
         with board_lock(run):
             candidate = candidate_for(run, project, identifier)
@@ -3023,7 +3024,10 @@ def commit(run, project, identifier, message):
             if tree == (git(root, "rev-parse", "-q", "--verify", "HEAD^{tree}", optional=True) or b"").decode().strip():
                 publish_index(root, live, original, private, parent, ref, None, lock_owner(run))
                 print("Nothing to commit: HEAD already holds the verified files")
-                return
+                nothing_to_commit = True
+        if nothing_to_commit:
+            close_by_policy(run)
+            return
         # Release the board lock for hooks and signing, which can block on a build or user input.
         msg = pending_commit_hooks(root, private, scratch, message)
         if git(root, "write-tree", index=private).decode().strip() != tree:
@@ -3061,6 +3065,7 @@ def commit(run, project, identifier, message):
             commit_hook(root, "post-commit")
         except (OSError, ValueError) as error:
             print(f"Post-commit hook failed: {error}", file=sys.stderr)
+        close_by_policy(run)
 
 
 def accept(run, project, identifier):
@@ -3098,6 +3103,9 @@ def accept(run, project, identifier):
             raise ValueError("the candidate's checkout changed since it was prepared (a submodule filled in or emptied?); "
                              "prepare and test a new candidate")
         state, posts = load(run)
+        if policy_of(state)["accept"] == "user" and (state.get("approved") or {}).get("accept") != identifier:
+            raise ValueError(f"accept is the user's under this run's policy: tell them candidate {identifier} passed; "
+                             f"they approve it by typing /swarm-approve accept")
         verifier = candidate["verified_by"]
         expected_line = f"VERIFIED {identifier} {candidate.get('commit') or candidate.get('digest')}"
         latest_input_seq = max((seq for seq, _ in candidate["inputs"].values()), default=0)
@@ -3160,6 +3168,9 @@ def accept(run, project, identifier):
             landing_guards(found)
             guidance = landing(run, project, identifier)
         state, posts = load(run)
+        if policy_of(state)["accept"] == "user" and (state.get("approved") or {}).get("accept") != identifier:
+            raise ValueError(f"accept is the user's under this run's policy: tell them candidate {identifier} passed; "
+                             f"they approve it by typing /swarm-approve accept")
         state["accepted_seq"] = len(posts)  # the board counts failed verification cycles from here again
         # What landed is where the run's work starts now, as `ready` keeps it; no READY may come before the next `prepare`.
         landed = candidate["commit"] if candidate["mode"] == "isolated" else (

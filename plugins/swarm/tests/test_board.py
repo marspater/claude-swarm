@@ -3217,17 +3217,17 @@ class BoardRegressions(unittest.TestCase):
         assert mine["detached_reruns"] == 0, mine  # its policy is not detached_checks=on
         assert mine["replaced"] == 1, mine
         assert mine["widened"] == 1, mine
-        assert mine["policy"] == {"gate": "on"}, mine
+        assert mine["policy"].get("gate") == "on", mine
         empty = next(r for r in out["runs"] if r["name"] == os.path.basename(bare))
         assert (empty["causes"], empty["candidates"], empty["verifier_starts"], empty["ready_to_verdict_seconds"],
                 empty["replaced"], empty["widened"]) == ({}, 0, 0, [], 0, 0), empty
         assert empty["turns"] == {"decided": 0, "relayed": 0, "noop": 0, "by_wake": {}}, empty
-        assert empty["policy"] == {"detached_checks": "on", "gate": "off"}, empty  # what init writes from 0.5.1 on
+        assert {"detached_checks": "on", "gate": "off"}.items() <= empty["policy"].items(), empty  # what init writes from 0.5.1 on
         assert empty["check_failures"] == {}, empty
         assert empty["verifier_starts_saved"] == 0, empty
         assert empty["detached_reruns"] == 1, empty
         old = next(r for r in out["runs"] if r["name"] == os.path.basename(legacy_run))
-        assert "policy" not in old, old
+        assert {"detached_checks": "off", "wake_on_ready": "on"}.items() <= old["policy"].items(), old
         assert "tokens by wake cause" in run(self.swarm, "stats")  # the table still prints
 
     def test_an_archived_run_still_exports_into_its_project(self):
@@ -4246,7 +4246,13 @@ class BoardRegressions(unittest.TestCase):
         # A kind of vector added to the file and checked here by nobody would let drift through unseen.
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "kinds",
                                 "rulings", "answers", "covers", "context", "latest", "report", "causes", "decided_actions",
-                                "relayed_actions", "brief"}, sorted(vectors)
+                                "relayed_actions", "brief", "policy", "wakes"}, sorted(vectors)
+        for key, val in vectors["policy"]["new"].items():
+            assert board.POLICY[key][1] == val, (key, val)
+        for key, val in vectors["policy"]["legacy"].items():
+            assert board.POLICY[key][2] == val, (key, val)
+        for case in vectors["wakes"]:
+            assert board.wakes_coordinator(case["occasion"]) == case["expect"], case
         assert board.CAUSES == tuple(vectors["causes"]), vectors["causes"]  # the closed set a new finding's cause is one of
         # the board actions the hooks sort a coordinator turn by are this board's own commands
         for listed in (vectors["decided_actions"]["board"], vectors["relayed_actions"]["board"]):
@@ -6331,19 +6337,21 @@ class DetachedChecks(unittest.TestCase):
     def test_policy_comes_from_init_and_limit_and_reads_off_when_absent(self):
         d, _ = self._fresh("detached_checks=on", "detached_checks=off")
         assert saved(d)["title"] == "Detached", saved(d)["title"]
-        assert saved(d)["policy"] == {"detached_checks": "off", "gate": "off"}, saved(d)  # the last one wins
+        assert {"detached_checks": "off", "gate": "off"}.items() <= saved(d)["policy"].items(), saved(d)  # the last one wins
         d2, _ = self._fresh(name="plain")
-        assert saved(d2)["policy"] == {"detached_checks": "on", "gate": "off"}, saved(d2)
+        assert {"detached_checks": "on", "gate": "off"}.items() <= saved(d2)["policy"].items(), saved(d2)
         middle = run(os.path.join(os.path.dirname(d2), "mid"), "init", "a", "detached_checks=off", "b").strip()
-        assert (saved(middle)["title"], saved(middle)["policy"]) == ("a detached_checks=off b", {"detached_checks": "on", "gate": "off"})
+        assert saved(middle)["title"] == "a detached_checks=off b"
+        assert {"detached_checks": "on", "gate": "off"}.items() <= saved(middle)["policy"].items()
         whole = run(os.path.join(os.path.dirname(d2), "one"), "init", "Gate run detached_checks=off").strip()  # one argument
-        assert (saved(whole)["title"], saved(whole)["policy"]) == ("Gate run", {"detached_checks": "off", "gate": "off"}), saved(whole)
+        assert saved(whole)["title"] == "Gate run", saved(whole)
+        assert {"detached_checks": "off", "gate": "off"}.items() <= saved(whole)["policy"].items(), saved(whole)
         out = run(d, "limit", "detached_checks=on")  # no --raise: no budget changes
-        assert saved(d)["policy"] == {"detached_checks": "on", "gate": "off"}, saved(d)
+        assert {"detached_checks": "on", "gate": "off"}.items() <= saved(d)["policy"].items(), saved(d)
         assert "policy: detached_checks=on" in out, out
         code, _, err = engine.board(d, "limit", "detached_checks=maybe")
         assert code, err
-        assert "invalid or repeated option" in err, err
+        assert "detached_checks takes on/off" in err, err
         roster = saved(d)
         del roster["policy"]  # a run started before 0.5.0
         with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
@@ -6613,7 +6621,7 @@ class DetachedChecks(unittest.TestCase):
         assert board_posts(d)[-1].get("requests") == found["candidate"]
         assert "run exactly" in board_posts(d)[-1]["text"]
         assert "check" not in table(d), table(d)
-        assert saved(d)["policy"] == {"detached_checks": "on", "gate": "off"}, table(d)
+        assert {"detached_checks": "on", "gate": "off"}.items() <= saved(d)["policy"].items(), table(d)
 
     def test_restart_recovery_queues_a_running_check_again_and_starts_its_waiter(self):
         d, project = self._fresh()
@@ -7079,10 +7087,10 @@ class GateBoardTests(unittest.TestCase):
 
     def test_policy_and_default_off(self):
         d_def, project, git = self._git_project(extra="")
-        assert saved(d_def)["policy"] == {"detached_checks": "on", "gate": "off"}
+        assert {"detached_checks": "on", "gate": "off"}.items() <= saved(d_def)["policy"].items()
         assert saved(d_def)["title"] == "Gates"
         d, _, _ = self._git_project(extra="gate=on detached_checks=off")
-        assert saved(d)["policy"] == {"detached_checks": "off", "gate": "on"}
+        assert {"detached_checks": "off", "gate": "on"}.items() <= saved(d)["policy"].items()
         assert saved(d)["title"] == "Gates"
         run(d, "limit", "gate=off")
         assert saved(d)["policy"]["gate"] == "off"
@@ -7388,6 +7396,156 @@ class GateBoardTests(unittest.TestCase):
             module.main([BOARD, d4, "ready", "w", c4b, "--no-ask"])
         until(lambda: table(d4)["check"]["reason"] == "superseded", 10)
         assert table(d4)["check"]["state"] == "infrastructure"
+
+
+class M2BoardTests(unittest.TestCase):
+    """M2 (0.5.2): policy table, grant, post --needs + auto_grant, approve, land, close_run, quiet, stats."""
+
+    def _git_project(self, extra=""):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        project = temp.name
+
+        def git(*args):
+            return subprocess.run(["git", "-C", project, *args], check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q", "-b", "main")
+        for key, value in (("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")):
+            git("config", key, value)
+        os.makedirs(os.path.join(project, "src"), exist_ok=True)
+        os.makedirs(os.path.join(project, ".github", "workflows"), exist_ok=True)
+        for name in ("src/a.py", "src/b.py", "src/c.py", "src/d.py", "src/e.py", "src/f.py", "package.json", ".github/workflows/x.yml"):
+            with open(os.path.join(project, name), "w") as f:
+                f.write("one\n")
+        git("add", ".")
+        git("commit", "-q", "-m", "init")
+        d = run(os.path.join(project, ".swarm", "m2"), "init", "M2 run", *(extra.split() if extra else ())).strip()
+        return d, project, git
+
+    def test_policy_init_limit_and_legacy_reads(self):
+        d, project, _ = self._git_project("wake_on_ready=on accept=user close=preapproved")
+        pol = saved(d)["policy"]
+        assert pol["wake_on_ready"] == "on" and pol["accept"] == "user" and pol["close"] == "preapproved", pol
+        assert pol["wake_on_turn_end"] == "off" and pol["auto_grant"] == "off", pol
+        # Bad value refuses with no folder made.
+        bad_dir = os.path.join(project, ".swarm", "bad")
+        code, _, err = engine.board(bad_dir, "init", "Bad", "accept=nobody")
+        assert code != 0 and "accept takes" in err and not os.path.exists(bad_dir)
+        # limit refuses accept/close, allows other policy keys.
+        code2, _, err2 = engine.board(d, "limit", "accept=preapproved")
+        assert code2 != 0 and "do not change with limit" in err2
+        run(d, "limit", "auto_grant=on", "protected=docs/*.md")
+        assert saved(d)["policy"]["auto_grant"] == "on" and saved(d)["policy"]["protected"] == "docs/*.md"
+        # Legacy roster reads legacy defaults.
+        legacy = saved(d)
+        del legacy["policy"]
+        assert board_module().policy_of(legacy)["wake_on_ready"] == "on"
+        assert board_module().policy_of(legacy)["accept"] == "coordinator"
+
+    def test_grant_and_post_needs_auto_grant_off_and_on(self):
+        d, project, _ = self._git_project()
+        run(d, "member", "w1", "paths=src/a.py")
+        run(d, "member", "w2", "paths=src/b.py")
+        # auto_grant=off: --needs on unclaimed file does not widen, wakes coordinator.
+        run(d, "post", "w1", "--ask", "--needs=src/c.py", stdin="need c.py")
+        assert saved(d)["members"]["w1"]["paths"] == "src/a.py"
+        att = json.loads(run(d, "attention", "--json"))
+        assert att["coordinator_wake"]["trigger"] == "unread", att
+        # coordinator grant widens, posts kind=grant with re, increments stats.widened.
+        run(d, "grant", "w1", "paths=src/c.py", "--re=1")
+        assert saved(d)["members"]["w1"]["paths"] == "src/a.py,src/c.py"
+        gpost = board_posts(d)[-1]
+        assert gpost["kind"] == "grant" and gpost["re"] == [1] and gpost["to"] == ["w1"], gpost
+        st = json.loads(run(os.path.join(project, ".swarm"), "stats", "--json"))["runs"][0]
+        assert st["widened"] == 1 and st["grants"] == {"engine": 0, "coordinator": 1}, st
+
+        # auto_grant=on: unclaimed existing file granted automatically; request gets granted:true, coordinator_wake null.
+        run(d, "limit", "auto_grant=on")
+        run(d, "read", "coordinator")
+        run(d, "post", "w1", "--ask", "--needs=src/d.py", stdin="need d.py")
+        assert saved(d)["members"]["w1"]["paths"] == "src/a.py,src/c.py,src/d.py"
+        req_post = board_posts(d)[-2]
+        assert req_post["granted"] is True and board_posts(d)[-1]["kind"] == "grant", board_posts(d)[-2:]
+        assert json.loads(run(d, "attention", "--json"))["coordinator_wake"] is None
+
+        # Refused reasons: claimed, protected (package.json & .github/workflows/x.yml), broad (.), not-a-file (src), too-many (>5).
+        for bad_needs, expected_why in (
+            ("src/b.py", "claimed"),
+            ("package.json", "protected"),
+            (".github/workflows/x.yml", "protected"),
+            (".", "broad"),
+            ("src", "not-a-file"),
+            ("src/a.py,src/c.py,src/d.py,src/e.py,src/f.py,README.md", "too-many"),
+        ):
+            before = saved(d)["members"]["w1"]["paths"]
+            run(d, "post", "w1", "--ask", "--needs=" + bad_needs, stdin="need " + bad_needs)
+            assert saved(d)["members"]["w1"]["paths"] == before
+            last_p = board_posts(d)[-1]
+            assert "granted" not in last_p
+            att_now = json.loads(run(d, "attention", "--json"))
+            assert att_now["coordinator_wake"] == {"seq": last_p["seq"], "trigger": "unread"}, (bad_needs, att_now)
+            trans = [e for e in board_events(d) if e["kind"] == "transition" and e.get("what") == "grant-refused"][-1]
+            assert trans["why"] == expected_why, (bad_needs, trans)
+
+    def test_owes_prepare_notice_quiet_and_approve(self):
+        d, project, _ = self._git_project("accept=user close=user")
+        run(d, "member", "w")
+        # quiet is null while .checks-waiter is held, .dispatch-waiter is held, or wake_claim is valid.
+        assert json.loads(run(d, "attention", "--json"))["quiet"] is not None
+        with open(os.path.join(d, ".checks-waiter"), "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            assert json.loads(run(d, "attention", "--json"))["quiet"] is None
+        with open(os.path.join(d, ".dispatch-waiter"), "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            assert json.loads(run(d, "attention", "--json"))["quiet"] is None
+        # ready with no plan sets owes_prepare: true.
+        run(d, "ready", "w", stdin="done")
+        assert board_posts(d)[-1].get("owes_prepare") is True
+        # close under close=user refused; approve close closes.
+        code, _, err = engine.board(d, "close")
+        assert code != 0 and "/swarm-approve close" in err
+        code2, _, err2 = engine.board(d, "approve", "accept")
+        assert code2 != 0 and "no candidate is ready" in err2
+        run(d, "read", "coordinator")
+        run(d, "approve", "close")
+        assert saved(d)["closed"] is True and saved(d)["closed_by"] == "user"
+
+    def test_accept_preapproved_shared_and_isolated_end_to_end(self):
+        # Shared checkout end-to-end with real verify.py: verdict pass -> accepted:true, one approval {what:commit} post.
+        d, project, git = self._git_project("detached_checks=off accept=preapproved close=preapproved")
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        with open(os.path.join(project, "src/a.py"), "w") as f:
+            f.write("two\n")
+        run(d, "ready", "w", stdin="done")
+        cand = json.loads(subprocess.check_output([
+            sys.executable, VERIFY, d, project, "prepare", "shared", "--check", "true"], text=True))["candidate"]
+        subprocess.run([sys.executable, VERIFY, d, project, "test", cand, "v"], check=True, capture_output=True)
+        verdict = json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}})
+        subprocess.run([sys.executable, BOARD, d, "verdict", "v"], input=verdict, text=True, check=True, capture_output=True)
+        with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
+            tbl = json.load(f)
+        assert tbl.get("accepted") is True, tbl
+        approvals = [p for p in board_posts(d) if p.get("approval")]
+        assert len(approvals) == 1 and approvals[0]["approval"] == {"what": "commit", "candidate": cand}, approvals
+        att = json.loads(run(d, "attention", "--json"))
+        assert att["coordinator_wake"] == {"seq": approvals[0]["seq"], "trigger": "approval"}, att
+
+        # Isolated checkout with accept=preapproved, close=preapproved -> closes automatically.
+        d2, project2, git2 = self._git_project("detached_checks=off accept=preapproved close=preapproved")
+        run(d2, "member", "w")
+        run(d2, "member", "v", "role=verifier")
+        with open(os.path.join(project2, "src/a.py"), "w") as f:
+            f.write("two\n")
+        git2("add", "src/a.py")
+        git2("commit", "-q", "-m", "w change")
+        c2 = git2("rev-parse", "HEAD")
+        run(d2, "ready", "w", c2, stdin="done")
+        cand2 = json.loads(subprocess.check_output([
+            sys.executable, VERIFY, d2, project2, "prepare", "isolated", "--check", "true"], text=True))["candidate"]
+        subprocess.run([sys.executable, VERIFY, d2, project2, "test", cand2, "v"], check=True, capture_output=True)
+        verdict2 = json.dumps({"outcome": "pass", "candidate": cand2, "rejects": [], "findings": [], "rulings": {}})
+        subprocess.run([sys.executable, BOARD, d2, "verdict", "v"], input=verdict2, text=True, check=True, capture_output=True)
+        assert saved(d2).get("closed") is True and saved(d2).get("closed_by") == "engine"
 
 
 if __name__ == "__main__":

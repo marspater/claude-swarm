@@ -5228,5 +5228,69 @@ class GateChecks(unittest.TestCase):
         self.assertEqual((g5["state"], g5["reason"]), ("infrastructure", "lock-wait"))
 
 
+class M2AcceptClosePolicy(unittest.TestCase):
+    """M2 (0.5.2): accept=user gate in verify.accept and close=preapproved in verify.commit."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+
+    def _setup(self, policy_args):
+        proj = self.root / ("p" + str(len(list(self.root.iterdir()))))
+        proj.mkdir()
+        VerifyRegressions._init_git(self, proj)
+        board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "m2", "init", "M2", *policy_args)).resolve()
+        run(sys.executable, SCRIPTS / "board.py", board, "member", "w")
+        run(sys.executable, SCRIPTS / "board.py", board, "member", "v", "role=verifier")
+        (proj / "file.txt").write_text("changed\n", encoding="utf-8")
+        run(sys.executable, SCRIPTS / "board.py", board, "ready", "w", text="done")
+        vbase = [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj)]
+        cand = json.loads(run(*vbase, "prepare", "shared", "--check", "true"))["candidate"]
+        run(*vbase, "test", cand, "v")
+        verdict = json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}})
+        subprocess.run([sys.executable, str(SCRIPTS / "board.py"), str(board), "verdict", "v"],
+                       input=verdict, text=True, check=True, capture_output=True)
+        return proj, board, vbase, cand
+
+    def test_accept_under_user_policy_and_commit_close_by_policy(self):
+        # 1. accept=user refused without approval, refused for wrong candidate, accepted with approval; close=preapproved closes on commit
+        proj, board, vbase, cand = self._setup(["detached_checks=off", "accept=user", "close=preapproved"])
+        r1 = subprocess.run([*vbase, "accept", cand], capture_output=True, text=True)
+        self.assertEqual(r1.returncode, 1)
+        self.assertIn("/swarm-approve accept", r1.stderr)
+        state = json.loads((board / "members.json").read_text())
+        state["approved"] = {"accept": "other-cand"}
+        (board / "members.json").write_text(json.dumps(state))
+        r2 = subprocess.run([*vbase, "accept", cand], capture_output=True, text=True)
+        self.assertEqual(r2.returncode, 1)
+        state["approved"] = {"accept": cand}
+        (board / "members.json").write_text(json.dumps(state))
+        run(*vbase, "accept", cand)
+        out = run(*vbase, "commit", cand, "-m", "land m2")
+        self.assertIn("closed: by the run's policy", out)
+        after = json.loads((board / "members.json").read_text())
+        self.assertTrue(after.get("closed"))
+        self.assertEqual(after.get("closed_by"), "engine")
+
+        # 2. close=coordinator keeps run open after commit
+        proj2, board2, vbase2, cand2 = self._setup(["detached_checks=off", "close=coordinator"])
+        run(*vbase2, "accept", cand2)
+        run(*vbase2, "commit", cand2, "-m", "land m2 coord")
+        self.assertFalse(json.loads((board2 / "members.json").read_text()).get("closed"))
+
+        # 3. close=preapproved with open_gaps stays open and posts approval {what: close}
+        proj3, board3, vbase3, cand3 = self._setup(["detached_checks=off", "close=preapproved"])
+        run(sys.executable, SCRIPTS / "board.py", board3, "member", "helper", "writes=0")
+        st3 = json.loads((board3 / "members.json").read_text())
+        st3["members"]["helper"]["ceiling"] = "context"
+        (board3 / "members.json").write_text(json.dumps(st3))
+        run(*vbase3, "accept", cand3)
+        run(*vbase3, "commit", cand3, "-m", "land with gap")
+        self.assertFalse(json.loads((board3 / "members.json").read_text()).get("closed"))
+        posts = [json.loads(line) for line in (board3 / "board.jsonl").read_text().splitlines() if line.strip()]
+        self.assertTrue(any(p.get("approval") == {"what": "close"} for p in posts))
+
+
 if __name__ == "__main__":
     unittest.main()

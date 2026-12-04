@@ -26,6 +26,24 @@ export interface CandidateCheck {
   readonly tries: number
 }
 
+export type Policy = {
+  detached_checks?: 'on' | 'off'
+  gate?: 'on' | 'off'
+  wake_on_ready: 'on' | 'off'
+  wake_on_turn_end: 'on' | 'off'
+  wake_on_note: 'on' | 'off'
+  auto_grant: 'on' | 'off'
+  protected: string
+  accept: 'user' | 'coordinator' | 'preapproved'
+  close: 'user' | 'coordinator' | 'preapproved'
+}
+
+export type ApprovalNotice = {
+  what: 'accept' | 'commit' | 'close'
+  candidate?: string
+  why?: string
+}
+
 export type Post = {
   seq: number
   agent: string
@@ -71,6 +89,15 @@ export type Post = {
   route?: string
   /** A board post about a worker's failed READY gate. */
   gate?: { member: string; seq: number; commit: string; token: string; state: string }
+  /** Paths requested by an active writer beyond its paths=, and whether auto-grant granted them. */
+  needs?: string[]
+  granted?: true
+  /** A board post asking the coordinator or user for an approval/landing step. */
+  approval?: ApprovalNotice
+  /** Engine notice tag (prepare-failed, dispatch-stuck, resumed). */
+  notice?: string
+  /** Set on the team-completing READY when no plan is recorded. */
+  owes_prepare?: true
 }
 
 /** An open per-worker READY gate (queued or running), as `attention --json` reports it. */
@@ -151,6 +178,9 @@ export type Swarm = {
   check?: CandidateCheck | null
   /** Open per-worker READY gates (queued or running); empty when none or absent. */
   gates?: OpenGate[]
+  policy?: Policy
+  readyToAccept?: string | null
+  closedBy?: string | null
 }
 
 export type Tab = 'board' | 'attention' | 'members' | 'graph'
@@ -160,7 +190,7 @@ declare module 'claude-code' {
     mcp__swarm__board: {
       /** A member's actions, then the coordinator's. */
       action: 'read' | 'show' | 'post' | 'verdict' | 'ready' | 'revise' | 'status' |
-        'init' | 'member' | 'limit' | 'dispatch' | 'plan' | 'attention' | 'confirm' | 'retry' | 'replace' | 'pause' | 'resume' | 'close' | 'export'
+        'init' | 'member' | 'limit' | 'grant' | 'dispatch' | 'plan' | 'attention' | 'confirm' | 'retry' | 'replace' | 'pause' | 'resume' | 'close' | 'export'
       member?: string
       seq?: number
       text?: string
@@ -188,6 +218,10 @@ declare module 'claude-code' {
       /** member, limit, replace: `key=value` settings. */
       options?: string[]
       out?: string
+      /** grant: comma-separated paths. */
+      paths?: string
+      /** post with ask=true: files needed beyond paths=. */
+      needs?: string[]
     }
   }
 

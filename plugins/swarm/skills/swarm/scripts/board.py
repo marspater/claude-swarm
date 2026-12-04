@@ -356,6 +356,7 @@ ARG_COUNTS = {
     "pause": (0, None), "resume": (0, 1), "close": (0, 1), "kill": (0, None), "status": (0, 0), "account": (3, 6), "tail": (0, 1),
     "event": (1, 2), "checks": (0, 1),
     "prune": (0, 2), "sync": (1, 2), "export": (0, 1),
+    "grant": (2, 3), "approve": (1, 1),
 }
 READ_COMMANDS = {"show", "status", "plan", "attention", "wake", "export"}
 USAGE = __doc__.split("\n\n")[1]
@@ -501,8 +502,27 @@ def wait_for_gate(d, gate, deadline):
 # Detached checks (0.5.0). The plan's checks run in a waiter of their own (`checks --owed`) once a candidate is
 # prepared, outside every model turn. The outcome is the candidate's `check` in verification.json: the board writes
 # `queued` and the ends it causes itself (killed, superseded, crashed, spawn-error), verify.py `checks` the rest.
-POLICY_ARG = re.compile(r"(detached_checks|gate)=(on|off)")
-POLICY_TAIL = re.compile(r"(?<!\S)(detached_checks|gate)=(on|off)\Z")  # the last word of a title
+POLICY = {
+    "detached_checks": (("on", "off"), "on", "off"),
+    "gate": (("on", "off"), "off", "off"),
+    "wake_on_ready": (("on", "off"), "off", "on"),
+    "wake_on_turn_end": (("on", "off"), "off", "on"),
+    "wake_on_note": (("on", "off"), "off", "on"),
+    "auto_grant": (("on", "off"), "off", "off"),
+    "protected": (None, "", ""),
+    "accept": (("user", "coordinator", "preapproved"), "coordinator", "coordinator"),
+    "close": (("user", "coordinator", "preapproved"), "coordinator", "coordinator"),
+}
+INIT_ONLY_POLICY = {"accept", "close"}
+POLICY_ARG = re.compile(r"(%s)=(\S*)" % "|".join(POLICY))
+POLICY_TAIL = re.compile(r"(?<!\S)(%s)=(\S*)\Z" % "|".join(POLICY))
+PROTECTED_ROOT_SEGMENTS = {".git", ".github", ".swarm"}
+PROTECTED_BASENAMES = {"claude.md", "agents.md"}
+PROTECTED_ROOT_FILES = {
+    "package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "yarn.lock",
+    "bun.lock", "bun.lockb", "pyproject.toml", "poetry.lock", "uv.lock", "pipfile", "pipfile.lock",
+    "cargo.toml", "cargo.lock", "package.swift", "package.resolved", "go.mod", "go.sum", "go.work",
+}
 CHECKS_WAITER, CHECKS_RUNNING = ".checks-waiter", ".checks-running.json"
 GATE_WAITER_PREFIX, GATE_RUNNING_PREFIX = ".gate-waiter-", ".gate-running-"
 LIVE_CHECK = ("queued", "running")
@@ -516,16 +536,134 @@ LOG_TAIL = 64 << 10
 PATH_WORD = re.compile(r"[\w./-]+")
 
 
+def policy_of(state):
+    """Full policy dict for STATE: stored value first if valid, else the legacy default."""
+    stored = state.get("policy") if isinstance(state, dict) and isinstance(state.get("policy"), dict) else {}
+    resolved = {}
+    for key, (allowed, _new, legacy) in POLICY.items():
+        val = stored.get(key)
+        if allowed is None:
+            resolved[key] = val if isinstance(val, str) else legacy
+        else:
+            resolved[key] = val if val in allowed else legacy
+    return resolved
+
+
+def clean_protected(raw):
+    """Normalise a comma-separated protected= policy value."""
+    cleaned = []
+    for item in raw.split(","):
+        token = item.strip()
+        if not token:
+            continue
+        if token.startswith("/") or any(c in token for c in ("\n", "\r", "\0", "\\")):
+            raise ValueError("protected= takes relative paths or globs, separated by commas")
+        parts = [seg for seg in token.split("/") if seg not in ("", ".")]
+        if ".." in parts or not parts:
+            raise ValueError("protected= takes relative paths or globs, separated by commas")
+        cleaned.append("/".join(parts))
+    return ",".join(dict.fromkeys(cleaned))
+
+
+def is_protected(path, policy):
+    """Whether project-relative PATH matches the built-in protected set or policy.protected."""
+    import fnmatch
+    low = path.lower()
+    first, _, _ = low.partition("/")
+    if first in PROTECTED_ROOT_SEGMENTS or first.startswith(".claude"):
+        return True
+    if os.path.basename(low) in PROTECTED_BASENAMES:
+        return True
+    if "/" not in low and (low in PROTECTED_ROOT_FILES or low.endswith(".lock")):
+        return True
+    extra = policy.get("protected", "")
+    for entry in (extra.split(",") if extra else ()):
+        if not entry:
+            continue
+        if any(c in entry for c in "*?["):
+            if fnmatch.fnmatchcase(low, entry.lower()):
+                return True
+        elif path_covers(entry, path):
+            return True
+    return False
+
+
+def wakes_coordinator(occasion):
+    """Whether OCCASION wakes the coordinator, and under what trigger, or None. Mirrors hooks/roster.ts wakesCoordinator."""
+    on = occasion.get("on")
+    policy = occasion.get("policy") or {}
+    if on == "post":
+        post = occasion.get("post") or {}
+        if COORDINATOR not in (post.get("to") or ()):
+            return None
+        if post.get("approval"):
+            return "approval"
+        if post.get("check"):
+            return "route" if post.get("route") else "check"
+        if post.get("ask") is True:
+            return None if post.get("granted") is True else "unread"
+        if "ask" not in post:
+            return "unread"
+        if post.get("notice"):
+            return "unread"
+        if post.get("outcome"):
+            if post.get("outcome") == "pass" and policy.get("accept") == "preapproved" and post.get("partial") is not True:
+                return None
+            return "unread"
+        if post.get("handback") is True:
+            return "unread" if policy.get("wake_on_turn_end") == "on" else None
+        kind = post.get("kind")
+        if kind == "ready":
+            uncovered = post.get("uncovered")
+            if occasion.get("consult") or (isinstance(uncovered, list) and len(uncovered) > 0) or post.get("owes_prepare") is True or policy.get("wake_on_ready") == "on":
+                return "unread"
+            return None
+        if kind == "revise":
+            return "unread" if policy.get("wake_on_ready") == "on" else None
+        if kind == "finding":
+            return "unread"
+        if kind == "grant":
+            return None
+        return "unread" if policy.get("wake_on_note") == "on" else None
+    if on == "turn-end":
+        if policy.get("wake_on_turn_end") == "on":
+            return "member"
+        if occasion.get("status") != "completed":
+            return "member"
+        return "member" if occasion.get("handback") else None
+    if on == "unstarted":
+        return "spawn" if policy.get("wake_on_ready") == "off" else None
+    if on == "idle":
+        return "idle"
+    if on == "pause":
+        return "pause"
+    if on == "closed":
+        return "approval" if occasion.get("closed_by") == "engine" else None
+    return None
+
+
+def ready_to_accept(d):
+    """The candidate id on verification.json if it is ready to accept right now, else None."""
+    table = table_of(d)
+    if not table or table.get("accepted") or table.get("partial") or not table.get("verified_by"):
+        return None
+    check = table.get("check")
+    if isinstance(check, dict) and (check.get("state") != "green" or check.get("digest") != table.get("digest")):
+        return None
+    cand = table.get("candidate")
+    if not isinstance(cand, str) or stale_pass(d, table) is not None:
+        return None
+    return cand
+
+
 def detached(state):
     """Whether this run's checks run detached: a roster with no policy (a run started before 0.5.0) reads as off."""
-    policy = state.get("policy")
-    return isinstance(policy, dict) and policy.get("detached_checks") == "on"
+    return policy_of(state)["detached_checks"] == "on"
 
 
 def gate_on(state):
     """Whether this run's per-worker READY gates are enabled: absent policy or gate reads as off."""
-    policy = state.get("policy")
-    return isinstance(policy, dict) and policy.get("gate") == "on"
+    return policy_of(state)["gate"] == "on"
 
 
 def gate_waiter_running(d, name):
@@ -2725,8 +2863,35 @@ def attention(state, posts, d=None):
         {"member": name, "seq": g["seq"], "commit": g["commit"], "state": g["state"],
          "token": g["token"], "queued": g.get("queued"), "started": g.get("started")}
         for name in open_gates(state, posts) for g in [members[name]["gate"]]]
+    policy = policy_of(state)
+    rta = None if closed or d is None else ready_to_accept(d)
+    coord_seen = (members.get(COORDINATOR) or {}).get("last_read_seq", 0)
+    coord_wake = None
+    for post in reversed(posts):
+        if post["seq"] <= coord_seen:
+            break
+        trig = wakes_coordinator({
+            "on": "post", "post": post,
+            "consult": (members.get(post.get("agent")) or {}).get("consult") == "1",
+            "policy": policy})
+        if trig:
+            coord_wake = {"seq": post["seq"], "trigger": trig}
+            break
+    check_now = check_view(d, state)
+    has_claim = any(isinstance(m.get("wake_claim"), dict) and m["wake_claim"].get("until", 0) > time.time()
+                    for m in members.values())
+    if (closed or state.get("paused") or rta is not None or has_claim
+            or (d is not None and (waiter_running(d) or checks_running(d)))):
+        quiet = None
+    else:
+        last_seq = posts[-1]["seq"] if posts else 0
+        cand_id = check_now["candidate"] if isinstance(check_now, dict) else ""
+        check_state = check_now["state"] if isinstance(check_now, dict) else ""
+        quiet = {"key": "%d:%s:%s" % (last_seq, cand_id, check_state),
+                 "waiting_on": sorted({item["kind"] for item in items})}
     return {"items": items, "members": view, "sent": sent, "unread": unread, "unread_through": through,
-            "check": check_view(d, state), "gates": gates}
+            "check": check_now, "gates": gates, "policy": policy, "ready_to_accept": rta,
+            "coordinator_wake": coord_wake, "quiet": quiet, "closed_by": state.get("closed_by")}
 
 
 ROUTES_MAX_BYTES = 1_000_000
@@ -3319,7 +3484,11 @@ def run_stats(path):
         "verifier_starts": verifier_starts(members), "ready_to_verdict_seconds": ready_waits(posts),
         # `replace` marks the member it retires; a restart on a new agent (`spent_as`) is no replacement.
         "replaced": sum(1 for m in members.values() if m.get("replaced_by")),
-        "widened": sum(1 for e in log if e["kind"] == "command" and e.get("widened") is True),
+        "widened": sum(1 for e in log if (e["kind"] == "command" and e.get("widened") is True) or e["kind"] == "grant"),
+        "grants": {"engine": sum(1 for e in log if e["kind"] == "grant" and e.get("by") == "engine"),
+                   "coordinator": sum(1 for e in log if e["kind"] == "grant" and e.get("by") == COORDINATOR)},
+        "transitions": dict(Counter(e["what"] for e in log if e["kind"] == "transition" and e.get("what"))),
+        "idle_wakes": sum(1 for e in log if e["kind"] == "wake" and e.get("trigger") == "idle"),
         "gate_failures": gate_failures(posts),
         "gates": {"count": sum(1 for e in log if e["kind"] == "gate" and e.get("state") not in LIVE_CHECK),
                   "failed": sum(1 for e in log if e["kind"] == "gate" and e.get("state") == "code-failure"),
@@ -3327,7 +3496,7 @@ def run_stats(path):
                                       and isinstance(e.get("waited"), (int, float))), 3),
                   "seconds": round(sum(e["seconds"] for e in log if e["kind"] == "gate" and e.get("state") not in LIVE_CHECK
                                        and isinstance(e.get("seconds"), (int, float))), 3)},
-        **({"policy": state["policy"]} if "policy" in state else {}),
+        "policy": policy_of(state),
     }
 
 
@@ -3583,14 +3752,26 @@ def init_args(args):
     """(title, policy) from init's arguments: trailing policy tokens leave the title, last value per key wins."""
     title, found = " ".join(args).rstrip(), {}
     while (match := POLICY_TAIL.search(title)):
-        found.setdefault(match[1], match[2])
+        key, val = match[1], match[2]
+        allowed, _new, _legacy = POLICY[key]
+        if allowed is None:
+            try:
+                val = clean_protected(val)
+            except ValueError:
+                sys.exit("init: %s takes relative paths or globs, separated by commas" % key)
+        elif val not in allowed:
+            sys.exit("init: %s takes %s" % (key, "/".join(allowed)))
+        found.setdefault(key, val)
         title = title[:match.start()].rstrip()
-    return title, {"detached_checks": found.get("detached_checks", "on"), "gate": found.get("gate", "off")}
+    policy = {key: found.get(key, new_val) for key, (_allowed, new_val, _legacy) in POLICY.items()}
+    return title, policy
 
 
 def init(d, title, policy=None):
-    if policy is None or isinstance(policy, str):
-        policy = {"detached_checks": policy or "on", "gate": "off"}
+    if policy is None:
+        policy = {key: new_val for key, (_allowed, new_val, _legacy) in POLICY.items()}
+    elif isinstance(policy, str):
+        policy = {key: (policy if key == "detached_checks" else new_val) for key, (_allowed, new_val, _legacy) in POLICY.items()}
     parent, name = os.path.split(os.path.abspath(d))
     if os.path.basename(parent) != ".swarm":  # never write a "*" .gitignore anywhere else
         sys.exit("DIR must be <project>/.swarm/<swarm-name>")
@@ -3639,6 +3820,38 @@ def init(d, title, policy=None):
     print(d)
     print("note: the run pauses at %s tokens until the team is registered; `plan` then shows the budget allocated from it. "
           "The user names another with limit budget=<tokens>, or budget= for none" % f"{DEFAULT_BUDGET:,}", file=sys.stderr)
+
+
+def close_by_policy(d):
+    """Verify's entry after `commit` lands: close the run if open and policy.close == 'preapproved'."""
+    d = os.path.abspath(d)
+    with open(os.path.join(d, ".lock"), "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state, posts = load(d)
+        if state.get("closed") or policy_of(state)["close"] != "preapproved":
+            return False
+        members = state["members"]
+        gaps = open_gaps(members, posts)
+        if gaps:
+            event(d, "transition", what="close-refused", why="gaps")
+            post = {"seq": len(posts) + 1, "agent": COORDINATOR,
+                    "text": "@coordinator The run could not close automatically: open context-ceiling gaps remain.",
+                    "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "to": [COORDINATOR], "ask": False,
+                    "approval": {"what": "close"}}
+            state["pending_post"] = post
+            save(d, state)
+            append_post(d, post)
+            del state["pending_post"]
+            save(d, state)
+            return False
+        state["closed"] = True
+        state["closed_by"] = "engine"
+        state.pop("paused", None)
+        state.pop("paused_by", None)
+        save(d, state)
+        event(d, "transition", what="closed", by="engine")
+        print("closed: by the run's policy")
+        return True
 
 
 def main(argv):
@@ -3850,6 +4063,8 @@ def main(argv):
                     held = holding(members, True)
                 else:
                     held = held_verifiers(d, state)
+                    if not planned(d) and not state.get("closed"):
+                        post["owes_prepare"] = True
                 # A verifier that starts on green checks hears of the work from the CANDIDATE post that says so.
                 recipients = post["to"] = [name for name in recipients if name not in held]
             marked = progress(state, members[sender])
@@ -3882,6 +4097,62 @@ def main(argv):
                 print("UNREAD: %d post(s) address @%s from #%d on. Read them now: read %s"
                       % (len(owed), sender, owed[0], sender))
             return post
+
+        def close_run(by="engine"):
+            """Close the run under the already-held board lock unless open context-ceiling gaps remain."""
+            gaps = open_gaps(members, posts)
+            if gaps:
+                event(d, "transition", what="close-refused", why="gaps")
+                post = post_message(COORDINATOR, "@coordinator The run could not close automatically: open context-ceiling gaps remain.",
+                                    [COORDINATOR], save_roster=True, approval={"what": "close"})
+                posts.append(post)
+                return False
+            state["closed"] = True
+            state["closed_by"] = by
+            state.pop("paused", None)
+            state.pop("paused_by", None)
+            save(d, state)
+            event(d, "transition", what="closed", by=by)
+            print("closed: by the run's policy")
+            return True
+
+        def land(cand, by="engine"):
+            """Run `verify.py accept CAND` outside the board lock and post/close per policy."""
+            nonlocal state, posts, members
+            run_dir = os.path.abspath(d)
+            project = os.path.dirname(os.path.dirname(run_dir))
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify.py")
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            done = subprocess.run([sys.executable, "-B", script, run_dir, project, "accept", cand],
+                                  capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            state, posts = relocked()
+            members = state["members"]
+            if done.returncode != 0:
+                lines = [ln.strip() for ln in done.stderr.strip().splitlines() if ln.strip()]
+                why = lines[-1] if lines else "accept failed"
+                event(d, "transition", what="accept-refused", candidate=cand, why=why)
+                post = post_message(COORDINATOR, "@coordinator Candidate %s could not be accepted automatically (%s). "
+                                    "Resolve it, then run: verify.py %s %s accept %s" % (cand, why, run_dir, project, cand),
+                                    [COORDINATOR], approval={"what": "accept", "candidate": cand, "why": why})
+                posts.append(post)
+                return False
+            table = table_of(d) or {}
+            mode = table.get("mode") or "isolated"
+            event(d, "transition", what="accepted", candidate=cand, by=by, mode=mode)
+            if mode == "shared":
+                stdout = done.stdout.strip()
+                post = post_message(COORDINATOR, "@coordinator Candidate %s is accepted (shared checkout). Commit with:\n%s" % (cand, stdout),
+                                    [COORDINATOR], approval={"what": "commit", "candidate": cand})
+                posts.append(post)
+                event(d, "transition", what="commit-owed", candidate=cand)
+                return True
+            if policy_of(state)["close"] == "preapproved":
+                return close_run(by="engine")
+            post = post_message(COORDINATOR, "@coordinator Candidate %s landed. Close the run (close=coordinator) or "
+                                "ask the user to type /swarm-approve close (close=user), then report." % cand,
+                                [COORDINATOR], approval={"what": "close", "candidate": cand})
+            posts.append(post)
+            return True
 
         def judge_last_pass():
             """The last candidate and why its pass no longer holds, recorded for `export` once the run is closed."""
@@ -4110,7 +4381,7 @@ def main(argv):
                 poster = COORDINATOR if (waiter or author not in members or members[author].get("killed")) else author
                 told = [COORDINATOR, *(n for n in targets(why, members, sender=poster) if n not in (poster, COORDINATOR))]
                 post_message(poster, "@coordinator The planned candidate could not be prepared after this READY:\n" + why,
-                             told, told=not waiter and poster == author)
+                             told, told=not waiter and poster == author, notice="prepare-failed")
                 print("the planned candidate could not be prepared: " + why)
             return "failed"
 
@@ -4171,7 +4442,7 @@ def main(argv):
                         why = "the verification lock of this checkout stayed held for %d minutes" % (OWED_WAIT_S // 60)
                         owed["failed"] = why
                         post_message(COORDINATOR, "@coordinator The planned candidate is still not prepared: %s. Run "
-                                     "`dispatch` once it is free" % why, [COORDINATOR], save_roster=True)
+                                     "`dispatch` once it is free" % why, [COORDINATOR], save_roster=True, notice="dispatch-stuck")
                         return
                     fcntl.flock(lock, fcntl.LOCK_UN)
                     acquired = wait_for_gate(d, gate, deadline)
@@ -4632,7 +4903,21 @@ def main(argv):
         elif cmd == "limit":
             raising = "--raise" in args
             # Beside the limits: policy keys, no --raise.
-            policy = [(match[1], match[2]) for match in map(POLICY_ARG.fullmatch, args) if match]
+            policy_raw = [(match[1], match[2]) for match in map(POLICY_ARG.fullmatch, args) if match]
+            for key, val in policy_raw:
+                if key in INIT_ONLY_POLICY:
+                    sys.exit("accept= and close= are the user's terms for this run, set at init: they do not change with limit")
+            policy = []
+            for key, val in policy_raw:
+                allowed, _new, _legacy = POLICY[key]
+                if allowed is None:
+                    try:
+                        val = clean_protected(val)
+                    except ValueError:
+                        sys.exit("limit: %s takes relative paths or globs, separated by commas" % key)
+                elif val not in allowed:
+                    sys.exit("limit: %s takes %s" % (key, "/".join(allowed)))
+                policy.append((key, val))
             changes = assignments([arg for arg in args if arg != "--raise" and not POLICY_ARG.fullmatch(arg)], LIMITS)
             if re.fullmatch(r"\+[0-9]{1,15}", changes.get("budget", "")):
                 # An increment, applied here under the lock to the budget as saved now: a figure the pane worked out
@@ -4899,19 +5184,99 @@ def main(argv):
                 # accepted candidate asks for no test.
                 run_plan(COORDINATOR)
 
+        elif cmd == "grant":
+            name = known(args[0])
+            member = members[name]
+            if member.get("killed") or not writes(member):
+                sys.exit("@%s is not an active writer" % name)
+            replies, rest = replies_in(args[1:], posts)
+            given = assignments(rest, {"paths"})
+            if not given.get("paths", "").strip():
+                sys.exit("grant takes NAME paths=P[,P]")
+            if not claims(member):
+                sys.exit("@%s claims no paths=, so it already has every unclaimed file: nothing to grant" % name)
+            probe = {"role": member.get("role"), "paths": ""}
+            try:
+                validate_member(name, probe, {"paths": given["paths"]}, members)
+            except ValueError as error:
+                sys.exit(str(error))
+            requested = claims(probe)
+            if not requested:
+                sys.exit("grant takes NAME paths=P[,P]")
+            existing = claims(member)
+            added = [p for p in requested if not any(path_covers(c, p) for c in existing)]
+            if not added:
+                sys.exit("@%s's paths= already cover %s: nothing to grant" % (name, ", ".join(requested)))
+            probe["paths"] = ",".join(dict.fromkeys([*existing, *added]))
+            clash = claimed_twice(name, probe, members)
+            if clash:
+                sys.exit("@%s and @%s both claim %s. Only one writer may claim a path; give it to one of them"
+                         % (name, clash[0], clash[1]))
+            member["paths"] = probe["paths"]
+            validate_member(name, member, {"paths": member["paths"]}, members)
+            post_message(COORDINATOR, "@%s granted paths=%s; your paths= are now %s"
+                         % (name, ",".join(added), member["paths"]), [name],
+                         save_roster=True, kind="grant", **({"re": replies} if replies else {}))
+            event(d, "grant", member=name, paths=added, by=COORDINATOR, re=replies or None)
+            print("granted @%s paths=%s" % (name, ",".join(added)))
+
+        elif cmd == "approve":
+            what = args[0]
+            if what not in ("accept", "close"):
+                sys.exit("approve takes accept or close")
+            pol = policy_of(state)
+            if what == "accept":
+                if pol["accept"] != "user":
+                    sys.exit("accept is not the user's under this run's policy (accept=%s): nothing to approve" % pol["accept"])
+                cand = ready_to_accept(d)
+                if cand is None:
+                    sys.exit("no candidate is ready to accept")
+                state.setdefault("approved", {})["accept"] = cand
+                save(d, state)
+                event(d, "transition", what="approved", key="accept", candidate=cand)
+                print("approved accept %s" % cand)
+                land(cand, by="user")
+            else:
+                if pol["close"] != "user":
+                    sys.exit("close is not the user's under this run's policy (close=%s): nothing to approve" % pol["close"])
+                state.setdefault("approved", {})["close"] = True
+                save(d, state)
+                event(d, "transition", what="approved", key="close")
+                print("approved close")
+                close_run(by="user")
+
         elif cmd in {"post", "verdict"}:
             question = {}
+            needs = []
             if cmd == "post":  # the flags go anywhere among the arguments
                 ask, replies, args = question_flags(cmd, args, posts)
                 handback = "--handback" in args  # a member's closing report, posted by it or by the hooks for it
                 brief_flags = [arg[len(BRIEF_FLAG):] for arg in args if arg.startswith(BRIEF_FLAG)]
+                needs_flags = [arg[len("--needs="):] for arg in args if arg.startswith("--needs=")]
                 if "--brief" in args:  # with no `=`, its member would be read as the text
                     sys.exit("--brief takes the member as --brief=NAME. Nothing was posted")
-                args = [arg for arg in args if arg != "--handback" and not arg.startswith(BRIEF_FLAG)]
-                question = {"ask": ask, **({"re": replies} if replies else {}), **({"handback": True} if handback else {})}
+                if "--needs" in args:
+                    sys.exit("--needs takes paths as --needs=P[,P]. Nothing was posted")
+                if needs_flags:
+                    if not ask:
+                        sys.exit("--needs requires --ask. Nothing was posted")
+                    for raw_needs in needs_flags:
+                        if any(c in raw_needs for c in ("\n", "\r", "\0", "\\")):
+                            sys.exit("--needs cannot contain control characters or backslashes. Nothing was posted")
+                        for item in raw_needs.split(","):
+                            tok = item.strip()
+                            if tok and tok not in needs:
+                                needs.append(tok)
+                    if not needs:
+                        sys.exit("--needs requires at least one path. Nothing was posted")
+                args = [arg for arg in args if arg != "--handback" and not arg.startswith(BRIEF_FLAG) and not arg.startswith("--needs=")]
+                question = {"ask": ask, **({"re": replies} if replies else {}), **({"handback": True} if handback else {}),
+                            **({"needs": needs} if needs else {})}
                 if not args:
                     sys.exit("post takes the sender's name")
             else:  # a verdict answers posts it names, and never asks: `ask` stays False
+                if any(arg.startswith("--needs") for arg in args):
+                    sys.exit("--needs is only for post. Nothing was posted")
                 replies, args = replies_in(args, posts)
                 question = {"re": replies} if replies else {}
                 if len(args) != 1:
@@ -4920,6 +5285,8 @@ def main(argv):
             sender = known(args[0])
             if members[sender].get("killed"):
                 sys.exit(f"@{sender} has been retired")
+            if needs and (sender == COORDINATOR or not writes(members[sender])):
+                sys.exit("--needs is only for active writers. Nothing was posted")
             if cmd == "verdict" and members[sender].get("role") != "verifier":
                 sys.exit("only a verifier gives a verdict")
             text = " ".join(args[1:]).strip()
@@ -5110,8 +5477,75 @@ def main(argv):
                     verdict["paused_run"] = stuck  # on the post too: `resume` and `close` clear the state's
             if passed and (table_of(d) or {}).get("verified_by") != sender:
                 write_table(d, passed)  # a pass of green detached checks, recorded once nothing above refused it
-            post = post_message(sender, text, recipients, save_roster=bool(stuck) or done or should_void,
+            grant_added = []
+            grant_refused = None
+            if needs:
+                if COORDINATOR not in recipients:
+                    recipients.append(COORDINATOR)
+                pol = policy_of(state)
+                if pol["auto_grant"] == "on":
+                    project_dir = os.path.dirname(os.path.dirname(os.path.abspath(d)))
+                    own_claims = claims(members[sender])
+                    if len(needs) > 5:
+                        grant_refused = (needs[0], "too-many")
+                    elif not own_claims:
+                        grant_refused = (needs[0], "not-writer")
+                    else:
+                        cleaned_needs = []
+                        for raw_p in needs:
+                            if raw_p.startswith("/") or ".." in raw_p.split("/"):
+                                grant_refused = (raw_p, "broad")
+                                break
+                            segs = [s for s in raw_p.split("/") if s not in ("", ".")]
+                            if not segs:
+                                grant_refused = (raw_p, "broad")
+                                break
+                            if any(c in raw_p for c in "*?["):
+                                grant_refused = (raw_p, "pattern")
+                                break
+                            cleaned_p = "/".join(segs)
+                            if is_protected(cleaned_p, pol):
+                                grant_refused = (raw_p, "protected")
+                                break
+                            full_p = os.path.join(project_dir, cleaned_p)
+                            if os.path.islink(full_p) and not os.path.isfile(full_p):
+                                grant_refused = (raw_p, "not-a-file")
+                                break
+                            if not os.path.isfile(full_p):
+                                grant_refused = (raw_p, "not-a-file")
+                                break
+                            other_claim = any(
+                                n not in (sender, COORDINATOR) and writes(e)
+                                and any(path_covers(c, cleaned_p) or path_covers(cleaned_p, c) for c in claims(e))
+                                for n, e in members.items())
+                            if other_claim:
+                                grant_refused = (raw_p, "claimed")
+                                break
+                            if any(path_covers(c, cleaned_p) for c in own_claims):
+                                grant_refused = (raw_p, "covered")
+                                break
+                            cleaned_needs.append(cleaned_p)
+                        if grant_refused is None:
+                            grant_added = list(dict.fromkeys(cleaned_needs))
+                            members[sender]["paths"] = ",".join(dict.fromkeys([*own_claims, *grant_added]))
+                            question["granted"] = True
+            post = post_message(sender, text, recipients, save_roster=bool(stuck) or done or should_void or bool(grant_added),
                                 void_rejects=verdict.get("rejects", ()) if should_void else None, **verdict, **question)
+            if grant_added:
+                posts.append(post)
+                post_message(COORDINATOR, "@%s granted paths=%s; your paths= are now %s"
+                             % (sender, ",".join(grant_added), members[sender]["paths"]),
+                             [sender], kind="grant", re=[post["seq"]])
+                event(d, "grant", member=sender, paths=grant_added, by="engine", re=[post["seq"]])
+            elif grant_refused is not None:
+                event(d, "transition", what="grant-refused", member=sender, path=grant_refused[0],
+                      why=grant_refused[1], seq=post["seq"])
+            if passed:
+                pol = policy_of(state)
+                event(d, "transition", what="ready-to-accept", candidate=passed["candidate"],
+                      verifier=sender, accept=pol["accept"])
+                if pol["accept"] == "preapproved" and not passed.get("partial"):
+                    land(passed["candidate"], by="engine")
             # An answer that cites nothing closes nothing: said now, it is corrected in the same step.
             still = [(seq, asker) for seq, asker, asked in unanswered(members, [*posts, post])
                      if not word and asked == sender and asker in post["to"]]
@@ -5925,7 +6359,8 @@ def main(argv):
                     # No member has an address to wake. The pane's resume runs outside a coordinator turn.
                     return post_message(COORDINATOR, "@coordinator The run resumed before anyone started. "
                                         "Continue the existing plan and launch eligible members within the recorded "
-                                        "model limits. Swarm handles the advisor automatically.", [COORDINATOR], save_roster=True)
+                                        "model limits. Swarm handles the advisor automatically.", [COORDINATOR], save_roster=True,
+                                        notice="resumed")
                 if was_paused and halted:
                     return post_message(COORDINATOR, "%s The run is resumed. Go on from where the pause stopped you."
                                         % " ".join("@" + name for name in halted), halted, save_roster=True)
@@ -5970,6 +6405,9 @@ def main(argv):
                     print("@%s %s" % (name, members[name]["id"]))
 
         elif cmd == "close":
+            pol = policy_of(state)
+            if pol["close"] == "user" and not (state.get("approved") or {}).get("close"):
+                sys.exit("close is the user's under this run's policy: tell them the run is done; they close it by typing /swarm-approve close")
             owed = unread(COORDINATOR)
             if owed:
                 sys.exit("@coordinator has not read %d post(s) addressed to it, from #%d on. Run: read coordinator, then close"

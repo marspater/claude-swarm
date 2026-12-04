@@ -21,7 +21,7 @@ You own a bounded piece. Use its acceptance criteria to decide what to read, cha
 - No refactoring, renaming or reformatting beyond the lines you must change. No new dependency without asking.
 - Implement a shared contract exactly as the brief states it. If it cannot be met, ask before you diverge: the other side is building against the same words.
 - When the brief or repository calls for a test, or existing tests would miss the regression, put the new check alongside the closest existing test. For a bug fix, confirm the assertion catches the old behavior when practical.
-- Check compatibility, failure, and retries where the changed behavior touches them. Preserve existing behavior and tests outside the brief. A change needed outside your paths goes to its owner or the coordinator on the board.
+- Check compatibility, failure, and retries where the changed behavior touches them. Preserve existing behavior and tests outside the brief. A change needed outside your paths goes to its owner or the coordinator on the board. To request an unclaimed file outside your `paths=`, post with `--ask --needs=<file>[,<file>]` (tool field `needs`), naming files, not folders—a request in prose alone waits for the coordinator. A `grant` post answers it; read your updated `paths=` there.
 
 ## Build from a designer's spec
 

@@ -9,17 +9,17 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
 ## Repository Map
 
 - **Python engine (`plugins/swarm/skills/swarm/scripts/`)**
-  - `board.py`: CLI and state machine for `.swarm/<run>/` (`board.jsonl`, `members.json`, `events.jsonl`) — posts, `@mentions`, unread cursors, budgets, wakes, verdicts, attention, export, pruning, and `stats` (`board.py <project>/.swarm stats [--runs=N] [--json]`: tokens by role and wake cause per run, archived runs included; also causes, coordinator turns (decided/relayed/noop), candidates, verifier starts, READY-to-verdict seconds, replaced members and widened claims).
+  - `board.py`: CLI and state machine for `.swarm/<run>/` (`board.jsonl`, `members.json`, `events.jsonl`) — posts, `@mentions`, unread cursors, budgets, wakes (`wakes_coordinator`), policy (`POLICY`, `policy_of`), `grant`, hooks-only `approve`, `close_by_policy`, verdicts, attention (`attention --json` with `quiet`, `ready_to_accept`, `coordinator_wake`, `policy`, `closed_by`), export, pruning, and `stats` (`board.py <project>/.swarm stats [--runs=N] [--json]`: tokens by role and wake cause per run, archived runs included; also causes, coordinator turns (decided/relayed/noop), candidates, verifier starts, READY-to-verdict seconds, replaced members, widened claims, `grants`, `transitions`, `idle_wakes`, and `policy`).
   - `common.py`: what both engine modules use and neither owns (`git`, `clean_env`, `atomic_write`); it imports neither.
-  - `verify.py`: integrated candidate preparation, detached checks (`verify.py … checks`, run by the `board.py checks --owed` waiter holding `<run>/.checks-waiter`; the `check` record in `verification.json`, `.checks-running.json`, restart recovery after `load`, `stop_checks` from `kill`/`close`/supersede; no `policy` in `members.json` reads as `detached_checks=off`), start checks (`start-checks.json`), per-checkout verification lock (`<git dir>/.verification.lock`), tests, acceptance, and integration checkout cleanup.
+  - `verify.py`: integrated candidate preparation, detached checks (`verify.py … checks`, run by the `board.py checks --owed` waiter holding `<run>/.checks-waiter`; the `check` record in `verification.json`, `.checks-running.json`, restart recovery after `load`, `stop_checks` from `kill`/`close`/supersede; no `policy` in `members.json` reads as `detached_checks=off`), start checks (`start-checks.json`), per-checkout verification lock (`<git dir>/.verification.lock`), tests, acceptance (`accept=user` gate on `approved.accept`), `commit` calling `board.close_by_policy`, and integration checkout cleanup.
 - **TypeScript hooks & live pane (`plugins/swarm/hooks/`, `plugins/swarm/types/`)**
-  - `hooks/hooks.json` → `hooks/register.tsx`: Claude Code hooks, `mcp__swarm__board` tool, Swarm Board pane, `/swarm-board`, and `/swarm-kill`.
+  - `hooks/hooks.json` → `hooks/register.tsx`: Claude Code hooks, `mcp__swarm__board` tool, Swarm Board pane, `/swarm-board`, `/swarm-approve`, `/swarm-kill`, and `idle` wake (replacing `stall`).
   - Pure helpers (keep policy, parsing, and derivation here so `bun test` covers them directly):
     - `command.ts`: shell parsing, board/verify command detection, wake messages.
-    - `guard.ts`: fail-closed tool guards (shared-checkout commit guard, member identity, hidden `limit` checks).
-    - `roster.ts`: board, member, budget, attention, and token-ledger state derivation.
+    - `guard.ts`: fail-closed tool guards (shared-checkout commit guard, member identity, hidden `limit` checks, hooks-only `approve` refusal).
+    - `roster.ts`: board, member, budget, attention, wake (`wakesCoordinator`, `LEGACY_POLICY`), and token-ledger state derivation.
     - `text.ts`: fencing/quoting, `@mentions`, post kinds, verdicts, and clipping.
-    - `board-tool.ts`: the board tool's field tables (which action takes which field) and its argument builders.
+    - `board-tool.ts`: the board tool's field tables (which action takes which field, including `grant` `paths`/`re` and `post` `needs`) and its argument builders.
     - `runs.ts`: board commands, git and run-folder reads through `$`; the event log writer.
     - `handback.ts`: hand-back types, framing, and the closing-words file writer.
     - `view.tsx`: pane pieces drawn from props and the band shortcut; holds no atom.
@@ -35,7 +35,7 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
   - Role skills (`implementing`, `verifying`, `design-craft`, `exploring`, `investigating`, `architecting`): preloaded (`user-invocable: false`).
 - **Tests, contracts & manifests**
   - `tests/check.py`: change-aware check selector and runner (`RULES` maps paths to checks).
-  - `tests/parity.json`: cross-language contract vectors checked by both Python and TypeScript (`targets`, `quoted`, `question`, `kind`, `actions`, `effort`, `defaults`, `edges`, `outcomes`, `rulings`, `answers`, `covers`, `context`, `latest`, `kinds`, `report`, `causes`, `decided_actions`, `relayed_actions`, `brief`); both sides assert the exact key set and that no block is empty.
+  - `tests/parity.json`: cross-language contract vectors checked by both Python and TypeScript (`targets`, `quoted`, `question`, `kind`, `actions`, `effort`, `defaults`, `edges`, `outcomes`, `rulings`, `answers`, `covers`, `context`, `latest`, `kinds`, `report`, `causes`, `decided_actions`, `relayed_actions`, `brief`, `policy`, `wakes`); both sides assert the exact key set and that no block is empty.
   - `tests/engine.py`: in-process `board.py` harness for fast local tests (`SWARM_TEST_PROCESSES=1` runs real subprocesses like CI).
   - `tests/test_board.py`, `tests/test_verify.py`: Python engine suites.
   - `hooks/units.test.ts`, `hooks/graph.test.tsx`: pure TS/TSX tests run via Bun (`bunfig.toml` + `hooks/testing-shim.ts`).
@@ -83,6 +83,7 @@ SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --only py
 - **Decide on structured fields, never prose**: Engine and hook logic must read roster fields, post numbers, IDs, digests, and exit codes — never infer state from freeform post wording. A post says whether it asks (`ask`), what it answers (`re`) and what it left out (`uncovered`) in fields; a post without the `ask` key is a pre-0.4.12 post and the only thing still read by wording.
 - **Keep `tests/parity.json` in sync**: For any shared regex, parser rule, board action list, model default, effort mapping, or verdict/ruling/answer taxonomy, update both Python and TypeScript and append vectors to `tests/parity.json` as text (never rewrite with `json.dump`). Validate JSON before running checks.
 - **Model updates touch multiple places**: When changing model versions or defaults, keep `hooks/models.ts` (`LATEST`), `skills/swarm/scripts/board.py`, `agents/*.md` (`model:`), and `tests/parity.json` aligned.
+- **Policy, wakes & `approve`/`grant` invariants**: `policy_of(state)` fills every `POLICY` key with stored value first, else legacy defaults (an absent key reads as legacy); `wakes_coordinator` (`board.py`) and `wakesCoordinator` (`hooks/roster.ts`) are mirrored via `tests/parity.json` (`policy` and `wakes` blocks); `approve` is hooks-only (`/swarm-approve`); `close_by_policy` is called from `verify.py` `commit`; `kind: "grant"` is not a report kind (`KIND_WORDS`/parity `kinds`); `idle` replaced `stall`; and `attention --json` exposes `quiet`.
 
 ### Python Engine (`board.py`, `verify.py`)
 - **Python 3.8–3.15 compatibility**: CI runs Linux tests on Python 3.8 and 3.15 and macOS on 3.13. Avoid 3.9+ stdlib methods (`str.removeprefix`/`removesuffix`) and 3.10+ syntax (`X | Y` unions, `match`).

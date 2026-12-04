@@ -1,14 +1,14 @@
 import { expect, test } from 'claude-code/testing'
-import type { Post } from '../types'
+import type { Policy, Post } from '../types'
 import { filterAdvisor } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
-import { actsAsAnother, commitsInSharedCheckout, hasHiddenBoardLimit, resolveRealPath, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, commitsInSharedCheckout, hasHiddenBoardLimit, resolveRealPath, runsBoardApprove, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, END, advisorSpent, checkLabel, checkOf, isChecking, unreadWake, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, reportOf, statusOf, targets, tokensUsed } from './roster'
+import { CONTEXT_STOP, END, LEGACY_POLICY, advisorSpent, checkLabel, checkOf, isChecking, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
 import { asksLiftBudget, bodyOf, briefOf, CAUSES, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
@@ -629,6 +629,8 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     decided_actions?: { board: string[]; verify: string[] }
     relayed_actions?: { board: string[]; tools: string[] }
     brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief' | 'addressed'>; expect: string }[]
+    policy?: { new: Policy; legacy: Policy }
+    wakes?: { name: string; occasion: WakeOccasion; expect: string | null }[]
   }
   const bun = (globalThis as { Bun?: { file: (path: string) => { exists: () => Promise<boolean>; json: () => Promise<unknown> } } }).Bun
   if (bun === undefined) return
@@ -637,7 +639,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['actions', 'answers', 'brief', 'causes', 'context', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'kind', 'kinds', 'latest', 'outcomes', 'question', 'quoted', 'relayed_actions', 'report', 'rulings', 'targets'])
+  expect(Object.keys(parity).sort()).toEqual(['actions', 'answers', 'brief', 'causes', 'context', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'kind', 'kinds', 'latest', 'outcomes', 'policy', 'question', 'quoted', 'relayed_actions', 'report', 'rulings', 'targets', 'wakes'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   for (const [kind, size, expected] of parity.effort ?? []) expect([kind, size, sizedEffort(kind, size || undefined)]).toEqual([kind, size, expected])
@@ -671,6 +673,8 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     const posts = one.posts.map((post, index) => ({ seq: index + 1, time: '', ...post }) as Post)
     expect([one.posts, edgesOf(posts)]).toEqual([one.posts, one.expect])
   }
+  if (parity.policy) expect(LEGACY_POLICY).toEqual(parity.policy.legacy)
+  for (const one of parity.wakes ?? []) expect([one.name, wakesCoordinator(one.occasion)]).toEqual([one.name, one.expect])
 })
 
 test('a progress bar of any width draws a bounded number of notches, ten units apart at pane widths', () => {
@@ -2483,6 +2487,9 @@ test('verify.py checks is read in every spelling an agent may type it, and nothi
   ['python3 /p/board.py R checks --gate=w1', false],
   ] as const) expect([command, runsVerifyChecks(command)]).toEqual([command, expected])
   expect(hasHiddenBoardLimit('python3 /p/board.py /p/.swarm/r-20260101-000000 limit gate=on')).toBe(false)
+  expect(runsBoardApprove('python3 /p/board.py /p/.swarm/r-20260101-000000 approve accept')).toBe(true)
+  expect(runsBoardApprove('A=approve; python3 /p/board.py /p/.swarm/r $A close')).toBe(true)
+  expect(runsBoardApprove('python3 /p/board.py /p/.swarm/r status')).toBe(false)
 })
 
 test('a candidate\'s check is kept in its own shape, and its words for the pane come from its fields', () => {

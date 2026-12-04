@@ -27,12 +27,14 @@ export type BoardInput = {
   uncovered?: unknown
   handback?: unknown
   brief?: string
+  paths?: string
+  needs?: unknown
 }
-export const BOARD_FIELDS = ['member', 'seq', 'text', 'commit', 'title', 'name', 'newName', 'options', 'out', 'outcome', 'candidate', 'rejects', 'findings', 'rulings', 'answers', 'declares', 'ask', 're', 'uncovered', 'handback', 'brief'] as const
+export const BOARD_FIELDS = ['member', 'seq', 'text', 'commit', 'title', 'name', 'newName', 'options', 'out', 'outcome', 'candidate', 'rejects', 'findings', 'rulings', 'answers', 'declares', 'ask', 're', 'uncovered', 'handback', 'brief', 'paths', 'needs'] as const
 // A verdict's fields, a READY's and a post's, each to the one action that takes it: the board reads these, never the words of the text.
 export const FIELD_ACTION = {
   outcome: 'verdict', candidate: 'verdict', rejects: 'verdict', findings: 'verdict', rulings: 'verdict', answers: 'ready', declares: 'ready', uncovered: 'ready',
-  handback: 'post',
+  handback: 'post', needs: 'post',
 } as const satisfies Partial<Record<keyof BoardInput, 'verdict' | 'ready' | 'post'>>
 // The actions that write a post, each of which says whether it asks something: the board reads `ask` and `re`, never the words.
 const QUESTION_ACTIONS: ReadonlySet<string> = new Set(['post', 'ready', 'revise'])
@@ -84,7 +86,7 @@ export function showArgs(e: BoardInput): string[] | { deny: string } {
 
 // What each of the coordinator's actions needs and may take, beside its action; board.py checks the values.
 export const COORDINATOR_TAKES: Record<string, [needs: string[], may: string[]]> = {
-  init: [['name', 'title'], []], member: [['name'], ['options']], limit: [[], ['options']], dispatch: [[], []], plan: [[], []], attention: [[], []],
+  init: [['name', 'title'], []], member: [['name'], ['options']], limit: [[], ['options']], grant: [['name', 'paths'], ['re']], dispatch: [[], []], plan: [[], []], attention: [[], []],
   post: [['text', 'ask'], ['re', 'brief']], read: [[], []], show: [[], ['member', 'seq']], confirm: [['name', 'seq'], []], retry: [['name'], []],
   replace: [['name', 'newName'], ['options']], pause: [[], ['text']], resume: [[], ['name']], status: [[], []], close: [[], ['text']],
   export: [[], ['out']],

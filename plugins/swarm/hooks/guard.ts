@@ -756,6 +756,27 @@ export function hasHiddenBoardLimit(command: string): boolean {
   return false
 }
 
+// Why `board.py … approve` is refused to every agent: only the user's `/swarm-approve` command runs it.
+export const APPROVE_DENIAL = "approve is the user's: they type /swarm-approve accept|close"
+export function runsBoardApprove(command: string): boolean {
+  if (!/approve|board/.test(command)) return false
+  const file = 'board.py'
+  const { statements, isCut, expand } = possibleCommands(command)
+  if (isCut) return true
+  for (const { text, words, script } of statements) {
+    if (boardCalls(text).some(call => call.action === 'approve')) return true
+    const scriptAt = words.findIndex(word => expand(word).some(value => /(?:^|\/)board\.py$/.test(value) || globNames(value, file)))
+    if (scriptAt >= 0) {
+      const action = words[scriptAt + 2] ?? ''
+      if ((expand(action).includes('approve') || /[$`*?\[{]/.test(action)) &&
+          launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
+    } else if ((words.some(word => expand(word).includes('approve')) || /\bapprove\b/.test(text)) && launches(words, file, script)) {
+      return true
+    }
+  }
+  return false
+}
+
 // Why `verify.py … checks` is refused to every agent: the board's checks waiter alone runs it, with the token it queued.
 export const VERIFY_CHECKS_DENIAL = 'Nothing ran: verify.py checks is run by the board alone, for the checks it queued. To run checks again after a timeout or an infrastructure failure, the coordinator runs the board\'s checks action. An action this guard cannot read counts as checks: type the run, the project and the action as plain words.'
 const VERIFY_SCRIPT = 'verify.py'
