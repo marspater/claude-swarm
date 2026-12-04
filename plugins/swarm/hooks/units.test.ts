@@ -2460,6 +2460,8 @@ test('verify.py checks is read in every spelling an agent may type it, and nothi
   ['xargs python3 /p/verify.py R P < args', true],
   ["echo '/p/verify.py R P checks c --token=t' | xargs python3", true],
   ['python3 /p/verify.py $X test c1 v', true],
+  ["A='/run /project checks c1 --token=t1'; python3 /p/verify.py $A", true],
+  ['python3 /p/verify.py "$@"', true],
   ['python3 /p/verify.py R P chec c1', false],
   // a verify.py that is not the engine's, or a command that only names the file, runs no checks
   ['python3 scripts/verify.py input.json', false],

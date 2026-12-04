@@ -784,11 +784,13 @@ export function runsVerifyChecks(command: string): boolean {
     if (launches(words.map((word, i) => i === scriptAt ? VERIFY_SCRIPT : word), VERIFY_SCRIPT) === undefined) return false
     const after = words.slice(scriptAt + 1)
     const positionals = after.filter(word => !word.startsWith('-')).slice(0, VERIFY_ACTION_POSITIONALS)
+    // A word a variable, a substitution or a glob may spell or split may supply the action (`verify.py $A`).
+    const mayBeChecks = positionals.some(word =>
+      word.includes(UNREAD) || SPELLED.test(word) || expand(word).some(value => value.split(/\s+/).includes('checks')))
     // A missing action is one xargs may append; any other short line is not the engine's (`verify.py input.json`).
-    if (positionals.length < VERIFY_ACTION_POSITIONALS) return words.includes('xargs')
+    if (positionals.length < VERIFY_ACTION_POSITIONALS) return mayBeChecks || words.includes('xargs')
     // argparse reads past a `--`, so the action may stand anywhere after it; a literal unknown action is refused by it.
-    return after.includes('--') ||
-      positionals.some(word => word.includes(UNREAD) || SPELLED.test(word) || expand(word).some(value => value.split(/\s+/).includes('checks')))
+    return mayBeChecks || after.includes('--')
   })
 }
 
