@@ -1700,7 +1700,7 @@ async function refresh($: EngineInterface): Promise<void> {
     const notices: string[] = []
     const askRelay = keyToRelay !== '' && keyToRelay !== relayPrompted
     const answerThrough = owed.last > prompted && (askRelay || now - owed.since >= (isOwedRoutine ? ROUTINE_GRACE_MS : MENTION_GRACE_MS)) ? owed.last : 0
-    const askStall = !pending && !askRelay && !isChecking(full) && workers.length > 0 &&
+    const askStall = !pending && !askRelay && !isChecking(full) &&
       workers.some(member => member.status !== 'not started') &&
       workers.every(member => member.status !== 'working') && stalled !== progress && now - quietSince >= QUIET_MS
     // As for the pause: the clock first, then the revision, then the prompt with no wait between them.
@@ -3367,10 +3367,12 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   const dir = action === 'init' ? `${await $.session.cwd()}/.swarm/${e.name!.trim()}` : owned
   const shown = action === 'show' ? showArgs(e) : []
   if ('deny' in shown) return shown
+  const raiseFlag = needsRaise ? ['--raise'] : []
+  const briefFlag = briefed ? [`--brief=${briefed}`] : []
   const args = action === 'init' ? [action, e.title!.trim()]
     : action === 'member' || action === 'retry' ? [action, name, ...options]
-    : action === 'limit' ? [action, ...(needsRaise ? ['--raise'] : []), ...options]
-    : action === 'post' ? [action, 'coordinator', ...asked, ...(briefed ? [`--brief=${briefed}`] : [])]
+    : action === 'limit' ? [action, ...raiseFlag, ...options]
+    : action === 'post' ? [action, 'coordinator', ...asked, ...briefFlag]
     : action === 'read' ? [action, 'coordinator', `--max-bytes=${PAGE}`, '--attention']
     : action === 'show' ? shown
     : action === 'confirm' ? [action, name, String(e.seq)]
@@ -3855,7 +3857,7 @@ export const register: Register = on => {
           // Board and verify commands alike, in substitutions too, and none the shell skipped after `&&` or `||` (ranStatements).
           turnCalls(command).forEach(noteTurnCall)
           // A wake passed on to a member, or a registered member that may run started: work relayed, not decided.
-          const spawned = e.tool === 'Agent' ? memberNamed(ownedRoster?.members ?? {}, parseDescribedName(typeof e.description === 'string' ? e.description : undefined)) : undefined
+          const spawned = e.tool === 'Agent' ? memberNamed(ownedRoster?.members ?? {}, parseDescribedName(e.description)) : undefined
           if (isWakeRelay(e) || (spawned && !spawned.killed && !spawned.paused)) noteTurnCall(e.tool)
         } catch {
           // What the turn did is only logged: a parse that fails must not change the tool's result.
@@ -4932,7 +4934,10 @@ export const register: Register = on => {
       logEvent($, ownedRoster.dir, 'turn-end', { ...handing, outcome, ...(mirrored?.quiet && { dropped: true }), ...(mirrored?.kept && { kept: mirrored.kept }) })
     }
     // Said as it is: a turn that posted nothing has no report on the board, only its words in the file.
-    if (mirrored?.quiet) return dropped({ drop: `Swarm: a member handed back while others still work; ${mirrored.reported || !mirrored.kept ? 'its report is on the board' : `its closing words are kept in ${mirrored.kept}`}.` })
+    if (mirrored?.quiet) {
+      const where = mirrored.reported || !mirrored.kept ? 'its report is on the board' : 'its closing words are kept in ' + mirrored.kept
+      return dropped({ drop: `Swarm: a member handed back while others still work; ${where}.` })
+    }
     if (mirrored) e = { ...e, text: mirrored.text }
     // A member's hand-back or task notification that starts the coordinator's next turn is that turn's wake, not the
     // user's. Mid-turn it starts none, and a notice the monitor just submitted keeps its own name.
@@ -6068,7 +6073,8 @@ export const register: Register = on => {
         // The coordinator's conversation is this session's main one, and only for a run it drives or drove.
         const canOpenTalk = member.role === 'coordinator' ? hasMainTalk : member.id !== undefined && member.status !== 'killed'
         const hasActions = canOpenTalk || member.posts > 0 || member.role === 'coordinator'
-        const summaryLines = last ? bodyOf(last).split('\n').slice(0, headingOf(last) ? 2 : 1).filter(l => l.trim() !== '').join(' · ') : ''
+        const summaryCount = last && headingOf(last) ? 2 : 1
+        const summaryLines = last ? bodyOf(last).split('\n').slice(0, summaryCount).filter(l => l.trim() !== '').join(' · ') : ''
         const meta = [member.role === 'coordinator' ? '' : member.type, `${member.model} ${member.effort}`.trim()].filter(Boolean).join(' · ')
         // Allow for card border, padding, column gap, and the bee's width + inset when fitting name and model.
         const identityWidth = visualWidth(member.name) + 3 + .8 * visualWidth(meta)

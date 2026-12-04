@@ -28,7 +28,7 @@ export const CHECK_STATES = Object.freeze(['queued', 'running', 'green', 'code-f
 const CHECKS_WORKING: ReadonlySet<CheckState> = new Set(['queued', 'running'])
 const SECONDS_PER_MINUTE = 60
 const SECONDS_PER_HOUR = 3600
-const isCheckState = (value: unknown): value is CheckState => CHECK_STATES.some(state => state === value)
+const isCheckState = (value: unknown): value is CheckState => (CHECK_STATES as readonly unknown[]).includes(value)
 const seconds = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null
 const cleanOrNull = (value: unknown): string | null => typeof value === 'string' ? clean(value) : null
 

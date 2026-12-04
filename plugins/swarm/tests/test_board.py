@@ -2666,9 +2666,11 @@ class BoardRegressions(unittest.TestCase):
         assert "Status: closed, partial: user ended the audit." in summary, summary
         # The gap and the spend: a retirement before starting is in the Team table, not the closeout.
         lines = summary.split("## Run closeout\n\n", 1)[1].split("\n\n", 1)[0].split("\n")
-        assert len(lines) == 3 and "@state (report #%d) stopped at the context ceiling" % state in lines[0], lines
+        assert len(lines) == 3, lines
+        assert "@state (report #%d) stopped at the context ceiling" % state in lines[0], lines
         assert lines[1] == "- Not covered by @state (report #%d): the settings sheet." % state, lines
-        assert lines[2].startswith("- Where the budget went: @") and "(retired: user chose a team of five)" in summary, summary
+        assert lines[2].startswith("- Where the budget went: @"), summary
+        assert "(retired: user chose a team of five)" in summary, summary
         # 4. A member that finished its scope despite the ceiling leaves no gap.
         d = self.init_run()
         self._past_ceiling(d, "scout", "FINDING the retry never resets")
@@ -3221,7 +3223,8 @@ class BoardRegressions(unittest.TestCase):
                 empty["replaced"], empty["widened"]) == ({}, 0, 0, [], 0, 0), empty
         assert empty["turns"] == {"decided": 0, "relayed": 0, "noop": 0, "by_wake": {}}, empty
         assert empty["policy"] == {"detached_checks": "on"}, empty  # what init writes from 0.5.0 on
-        assert empty["check_failures"] == {} and empty["verifier_starts_saved"] == 0, empty
+        assert empty["check_failures"] == {}, empty
+        assert empty["verifier_starts_saved"] == 0, empty
         assert empty["detached_reruns"] == 1, empty
         old = next(r for r in out["runs"] if r["name"] == os.path.basename(legacy_run))
         assert "policy" not in old, old
@@ -3260,7 +3263,8 @@ class BoardRegressions(unittest.TestCase):
         def logged(*args, ok=True):
             run(d, "member", *args, ok=ok)
             line = [e for e in board_events(d) if e["kind"] == "command"][-1]
-            assert line["command"] == "member" and line["args"] == list(args), line
+            assert line["command"] == "member", line
+            assert line["args"] == list(args), line
             return line.get("widened", False)
         assert not logged("w", "paths=src/a")  # the first registration grants nothing
         assert not logged("w", "id=agent-w")
@@ -3549,7 +3553,8 @@ class BoardRegressions(unittest.TestCase):
         assert "Shared brief #1: Shared: the money type" in brief and "Owns: the parser" in brief, brief
         run(d, "replace", "solo", "solo-2")
         brief = run(d, "show", "solo-2")
-        assert "Shared brief" not in brief and "Owns: the crew work" in brief, brief
+        assert "Shared brief" not in brief, brief
+        assert "Owns: the crew work" in brief, brief
 
     def test_replace_reads_whom_a_brief_assigned_when_it_was_posted(self):
         d = self.init_run()
@@ -3585,7 +3590,8 @@ class BoardRegressions(unittest.TestCase):
         assert brief.index("Shared brief #2: Shared: the seam") < brief.index("Owns: the parser"), brief
         run(d, "replace", "b", "b-2")
         brief = run(d, "show", "b-2")
-        assert "Shared brief #2: Shared: the seam" in brief and "Owns: the parser" not in brief, brief
+        assert "Shared brief #2: Shared: the seam" in brief, brief
+        assert "Owns: the parser" not in brief, brief
         assert brief.count("the seam") == 1, brief  # a shared brief does not also stand in as the own one
 
     def test_a_shared_brief_names_each_member_once_and_reaches_them(self):
@@ -3597,7 +3603,8 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "gone", "killed=1")
         run(d, "post", "coordinator", "--brief=@B,a,b", stdin="the seam: tokens are UTF-8")
         posts = board_posts(d)
-        assert posts[-1]["brief"] == "b,a" and sorted(posts[-1]["to"]) == ["a", "b"], posts[-1]
+        assert posts[-1]["brief"] == "b,a", posts[-1]
+        assert sorted(posts[-1]["to"]) == ["a", "b"], posts[-1]
         run(d, "post", "coordinator", "--brief=money", stdin="the money type")  # a group is resolved to its members
         assert board_posts(d)[-1]["brief"] == "a,b", board_posts(d)[-1]
         state = saved(d)  # a member registered before names had to end in a letter or digit is briefed by its name
@@ -3608,9 +3615,12 @@ class BoardRegressions(unittest.TestCase):
         assert board_posts(d)[-1]["brief"] == "legacy_", board_posts(d)[-1]
         for given in ("a,nobody", "a,gone", "a,coordinator", ",", "a,", "a/typo", "money.x", "legacy_/x"):
             code, _, err = engine.board(d, "post", "coordinator", "--no-ask", "--brief=" + given, stdin="x")
-            assert code and "brief" in err and "Nothing was posted" in err, (given, err)
+            assert code, (given, err)
+            assert "brief" in err, (given, err)
+            assert "Nothing was posted" in err, (given, err)
         code, _, err = engine.board(d, "post", "coordinator", "--no-ask", "--brief=a,probe", stdin="Run `git diff` first.")
-        assert code and "@probe has no shell" in err, err  # each member a shared brief is for runs its orders
+        assert code, err
+        assert "@probe has no shell" in err, err  # each member a shared brief is for runs its orders
         assert len(board_posts(d)) == 3
 
     def test_replace_carries_a_shared_brief_field_beside_the_own_one(self):
@@ -3627,17 +3637,20 @@ class BoardRegressions(unittest.TestCase):
         # a shared brief posted after the own one does not take its place
         run(d, "replace", "lexer", "lexer-2")
         brief = run(d, "show", "lexer-2")
-        assert "Shared brief #4: Shared: the token stream" in brief and "Owns: the lexer" in brief, brief
+        assert "Shared brief #4: Shared: the token stream" in brief, brief
+        assert "Owns: the lexer" in brief, brief
         run(d, "replace", "currency", "currency-2")
         brief = run(d, "show", "currency-2")
-        assert brief.index("Shared brief #1:") < brief.index("Shared brief #4:") and "had no brief" not in brief, brief
+        assert brief.index("Shared brief #1:") < brief.index("Shared brief #4:"), brief
+        assert "had no brief" not in brief, brief
         assert brief.count("the token stream") == 1, brief  # a shared brief does not also stand in as the own one
         # a brief to a group of one is that member's own
         run(d, "member", "solo", "group=crew")
         run(d, "post", "coordinator", "--brief=crew", stdin="Owns: the crew work")
         run(d, "replace", "solo", "solo-2")
         brief = run(d, "show", "solo-2")
-        assert "Shared brief" not in brief and "Owns: the crew work" in brief, brief
+        assert "Shared brief" not in brief, brief
+        assert "Owns: the crew work" in brief, brief
 
     def test_replace_classifies_a_group_brief_field_by_whom_it_named(self):
         d = self.init_run()
@@ -3651,10 +3664,12 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "currency", "group=crew")  # joining one gives it no brief the group was given
         run(d, "replace", "parser", "parser-2")
         brief = run(d, "show", "parser-2")
-        assert "Shared brief #1: Shared: the money type" in brief and "Owns: the parser" in brief, brief
+        assert "Shared brief #1: Shared: the money type" in brief, brief
+        assert "Owns: the parser" in brief, brief
         run(d, "replace", "solo", "solo-2")
         brief = run(d, "show", "solo-2")
-        assert "Shared brief" not in brief and "Owns: the crew work" in brief, brief
+        assert "Shared brief" not in brief, brief
+        assert "Owns: the crew work" in brief, brief
 
     def test_a_brief_is_the_post_brief_field_and_only_the_coordinator_gives_one(self):
         d = self.init_run()
@@ -3664,18 +3679,23 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "gone", "killed=1")
         run(d, "post", "coordinator", "--brief=w", stdin="Owns: the lexer")
         posts = board_posts(d)
-        assert posts[-1]["brief"] == "w" and posts[-1]["to"] == ["w"], posts  # it reaches the member it is for
+        assert posts[-1]["brief"] == "w", posts
+        assert posts[-1]["to"] == ["w"], posts  # it reaches the member it is for
         words = [e.get("word") for e in board_events(d) if e["kind"] == "post"]
         assert words == ["BRIEF"], words
         for args in (("post", "w", "--brief=v"), ("post", "coordinator", "--brief=nobody"), ("post", "coordinator", "--brief=coordinator"),
                      ("post", "coordinator", "--brief=gone"), ("post", "coordinator", "--brief=w", "--brief=v"),
                      ("revise", "w", "--brief=w", "a reason"), ("ready", "w", "--brief=w"), ("post", "coordinator", "--brief", "w")):
             code, _, err = engine.board(d, *args, stdin="x")
-            assert code and "brief" in err and "Nothing was posted" in err, (args, err)
+            assert code, (args, err)
+            assert "brief" in err, (args, err)
+            assert "Nothing was posted" in err, (args, err)
         # The BRIEF word on a post with `ask` makes no brief: the field alone does.
         run(d, "post", "coordinator", stdin="@v BRIEF\nReview the lexer.")
         posts = board_posts(d)
-        assert len(posts) == 2 and "brief" not in posts[-1] and "addressed" not in posts[-1], posts
+        assert len(posts) == 2, posts
+        assert "brief" not in posts[-1], posts
+        assert "addressed" not in posts[-1], posts
         assert [e.get("word") for e in board_events(d) if e["kind"] == "post"] == ["BRIEF", ""]
 
     def test_a_verifier_briefed_by_the_field_starts_early_on_a_request(self):
@@ -6156,10 +6176,13 @@ class EngineRegressions(unittest.TestCase):
         def cli(*args):
             return subprocess.run([sys.executable, BOARD, d, *args], input="all done\n", capture_output=True, text=True)
         both = cli("ready", "w", "--ask", "--no-ask")
-        assert both.returncode and "exactly one of the two" in both.stderr and "ready w --no-ask" in both.stderr, both
+        assert both.returncode, both
+        assert "exactly one of the two" in both.stderr, both
+        assert "ready w --no-ask" in both.stderr, both
         # a post and a revise still say which: nothing in the action tells whether a reply is owed
         for bare in (cli("post", "w"), cli("revise", "w")):
-            assert bare.returncode and "exactly one of the two" in bare.stderr, bare
+            assert bare.returncode, bare
+            assert "exactly one of the two" in bare.stderr, bare
         for seq, flags in enumerate(([], ["--no-ask"]), 1):
             done = cli("ready", "w", *flags)
             assert done.returncode == 0, done
@@ -6167,7 +6190,8 @@ class EngineRegressions(unittest.TestCase):
             # the key itself, not its absence: a post without `ask` is read by its wording as one from before 0.4.12
             assert post["text"].startswith("READY") and post["ask"] is False, post
         asked = cli("ready", "w", "--ask")
-        assert asked.returncode == 0 and json.loads(run(d, "show", "--post=3", "--json"))["ask"] is True, asked
+        assert asked.returncode == 0, asked
+        assert json.loads(run(d, "show", "--post=3", "--json"))["ask"] is True, asked
 
 
 VERIFY = os.path.join(os.path.dirname(BOARD), "verify.py")
@@ -6318,7 +6342,8 @@ class DetachedChecks(unittest.TestCase):
         assert saved(d)["policy"] == {"detached_checks": "on"}, saved(d)
         assert "policy: detached_checks=on" in out, out
         code, _, err = engine.board(d, "limit", "detached_checks=maybe")
-        assert code and "invalid or repeated option" in err, err
+        assert code, err
+        assert "invalid or repeated option" in err, err
         roster = saved(d)
         del roster["policy"]  # a run started before 0.5.0
         with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
@@ -6329,13 +6354,16 @@ class DetachedChecks(unittest.TestCase):
         d, project = self._fresh()
         run(d, "member", "w")
         code, _, err = engine.board(d, "member", "w", "after_checks=1")
-        assert code and "after_checks= is a verifier's" in err, err
+        assert code, err
+        assert "after_checks= is a verifier's" in err, err
         run(d, "member", "v", "role=verifier", "after_checks=0")
         run(d, "member", "held", "role=verifier")
         code, _, err = engine.board(d, "member", "v", "after_checks=2")
-        assert code and "after_checks must be 0 or 1" in err, err
+        assert code, err
+        assert "after_checks must be 0 or 1" in err, err
         code, _, err = engine.board(d, "member", "v", "role=worker")
-        assert code and "after_checks= is a verifier's" in err, err
+        assert code, err
+        assert "after_checks= is a verifier's" in err, err
         run(d, "ready", "w", stdin="done")
         self._prepare(d, project)
         self._hold(d)
@@ -6371,25 +6399,33 @@ class DetachedChecks(unittest.TestCase):
         run(d, "checks", "--owed")
         posts = board_posts(d)
         assert not [p for p in posts if p.get("requests")], posts
-        assert posts[-1]["route"] == "no-owner" and posts[-1]["to"] == ["coordinator"], posts[-1]  # an unreadable log
+        assert posts[-1]["route"] == "no-owner", posts[-1]
+        assert posts[-1]["to"] == ["coordinator"], posts[-1]  # an unreadable log
         assert posts[-1]["check"] == {"candidate": cand, "token": red, "state": "code-failure"}, posts[-1]
         assert "outcome" not in posts[-1], posts[-1]
-        assert "@v" not in woken(d) and "@free" in woken(d), woken(d)
+        assert "@v" not in woken(d), woken(d)
+        assert "@free" in woken(d), woken(d)
         unstarted = [i["member"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "unstarted"]
-        assert "v" not in unstarted and "free" in unstarted, unstarted
+        assert "v" not in unstarted, unstarted
+        assert "free" in unstarted, unstarted
         seen = json.loads(run(d, "attention", "--json"))["check"]
         assert (seen["candidate"], seen["state"], seen["token"], seen["class"]) == (cand, "code-failure", red, "unit"), seen
         route = [e for e in board_events(d) if e["kind"] == "route"]
-        assert route[-1]["to"] == "coordinator" and route[-1]["finding"] is None and route[-1]["token"] == red, route
+        assert route[-1]["to"] == "coordinator", route
+        assert route[-1]["finding"] is None, route
+        assert route[-1]["token"] == red, route
         run(d, "ready", "w", stdin="again")  # a READY while it is red reaches no held verifier
-        assert "v" not in board_posts(d)[-1]["to"] and "free" in board_posts(d)[-1]["to"], board_posts(d)[-1]
+        assert "v" not in board_posts(d)[-1]["to"], board_posts(d)[-1]
+        assert "free" in board_posts(d)[-1]["to"], board_posts(d)[-1]
         green = self._check(d, "green", [{"command": "true", "class": "unit", "exit": 0, "seconds": 0.1,
                                           "log": "/tmp/check01.log", "reason": None}])
         run(d, "checks", "--owed")
         candidates = [p for p in board_posts(d) if p.get("requests") == cand]
         assert len(candidates) == 1, candidates
-        assert candidates[0]["check"]["token"] == green and "coordinator" in candidates[0]["to"], candidates
-        assert "v" in candidates[0]["to"] and "run nothing" in candidates[0]["text"], candidates
+        assert candidates[0]["check"]["token"] == green, candidates
+        assert "coordinator" in candidates[0]["to"], candidates
+        assert "v" in candidates[0]["to"], candidates
+        assert "run nothing" in candidates[0]["text"], candidates
         assert "unit `true`: exit 0" in candidates[0]["text"], candidates
         assert "@v" in woken(d), woken(d)
         count = len(board_posts(d))
@@ -6403,26 +6439,31 @@ class DetachedChecks(unittest.TestCase):
         run(d, "ready", "w", stdin="done")
         cand = self._prepare(d, project)
         code, _, err = engine.board(d, "checks")
-        assert code and "nothing to rerun: checks are not queued" in err, err
+        assert code, err
+        assert "nothing to rerun: checks are not queued" in err, err
         self._hold(d)
         for now in ("queued", "running", "green", "code-failure"):
             self._check(d, now)
             code, _, err = engine.board(d, "checks")
-            assert code and "nothing to rerun: checks are %s" % now in err, (now, err)
+            assert code, (now, err)
+            assert "nothing to rerun: checks are %s" % now in err, (now, err)
         old = self._check(d, "timeout", [{"command": "true", "class": "integration", "exit": None, "seconds": 0, "log": None,
                                           "reason": "deadline"}], reason="deadline", tries=2)
         run(d, "checks", "--owed")  # held by this test: the waiter that would post it is busy
         assert not [p for p in board_posts(d) if p.get("check")]
         items = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "checks"]
-        assert len(items) == 1 and "ended timeout (deadline)" in items[0]["text"], items
+        assert len(items) == 1, items
+        assert "ended timeout (deadline)" in items[0]["text"], items
         out = run(d, "checks")
         assert "checks of %s queued again" % cand in out, out
         check = table(d)["check"]
-        assert (check["state"], check["tries"], check["results"]) == ("queued", 1, []) and check["token"] != old, check
+        assert (check["state"], check["tries"], check["results"]) == ("queued", 1, []), check
+        assert check["token"] != old, check
         assert [e for e in board_events(d) if e["kind"] == "check"][-1]["token"] == check["token"]
         assert [e for e in board_events(d) if e["kind"] == "command"][-1]["command"] == "checks"  # the rerun is logged
         code, _, err = engine.board(d, "checks", "--now")
-        assert code and "checks takes no argument but --owed" in err, err
+        assert code, err
+        assert "checks takes no argument but --owed" in err, err
 
     def test_a_waiter_whose_verify_wrote_nothing_ends_the_check_instead_of_running_it_again(self):
         d, project = self._fresh()
@@ -6439,9 +6480,12 @@ class DetachedChecks(unittest.TestCase):
         with mock.patch.object(module, "run_verify_checks", nothing), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "checks", "--owed"])
         check = table(d)["check"]
-        assert len(calls) == 1 and (check["state"], check["reason"], check["token"]) == ("infrastructure", "crashed", token), check
+        assert len(calls) == 1, check
+        assert (check["state"], check["reason"], check["token"]) == ("infrastructure", "crashed", token), check
         posted = [p for p in board_posts(d) if p.get("check")]
-        assert len(posted) == 1 and posted[0]["to"] == ["coordinator"] and posted[0]["check"]["candidate"] == cand, posted
+        assert len(posted) == 1, posted
+        assert posted[0]["to"] == ["coordinator"], posted
+        assert posted[0]["check"]["candidate"] == cand, posted
         # A waiter that cannot be started ends the rerun's check at once, and is not tried again.
         with mock.patch.object(module, "spawn_checks", side_effect=OSError("no fork")), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "checks"])
@@ -6464,8 +6508,11 @@ class DetachedChecks(unittest.TestCase):
         run(d, "checks", "--owed")
         run(d, "checks", "--owed")
         posted = [p for p in board_posts(d) if p.get("check")]
-        assert len(posted) == 1 and posted[0]["to"] == ["coordinator"] and "route" not in posted[0], posted
-        assert "not a rejection of anyone's work" in posted[0]["text"] and "checks` runs them again" in posted[0]["text"], posted
+        assert len(posted) == 1, posted
+        assert posted[0]["to"] == ["coordinator"], posted
+        assert "route" not in posted[0], posted
+        assert "not a rejection of anyone's work" in posted[0]["text"], posted
+        assert "checks` runs them again" in posted[0]["text"], posted
         assert posted[0]["check"] == {"candidate": cand, "token": token, "state": "infrastructure"}, posted
         self._check(d, "infrastructure", reason="killed")  # one the board ended itself is no news to anyone
         run(d, "checks", "--owed")
@@ -6489,7 +6536,8 @@ class DetachedChecks(unittest.TestCase):
             self._check(d, now)
             assert "candidate %s's checks are %s" % (cand, now) in refused(), now
         self._check(d, "green", digest="0" * 64)  # green for another digest: today's refusal
-        assert "a pass names the candidate" in refused() and "by posting the pass again" in refused()
+        assert "a pass names the candidate" in refused()
+        assert "by posting the pass again" in refused()
         token = self._check(d, "green")
         with open(os.path.join(project, "late.py"), "w") as f:
             f.write("x = 1\n")
@@ -6497,10 +6545,13 @@ class DetachedChecks(unittest.TestCase):
         os.remove(os.path.join(project, "late.py"))
         assert "F9" in refused(rulings={"F9": "resolved"})  # refused after the pass's own checks: nothing recorded
         verdict(d, "v", "pass", candidate=cand)
-        assert table(d)["verified_by"] == "v" and table(d)["check"]["token"] == token, table(d)
-        assert board_posts(d)[-1]["outcome"] == "pass" and board_posts(d)[-1]["candidate"] == cand
+        assert table(d)["verified_by"] == "v", table(d)
+        assert table(d)["check"]["token"] == token, table(d)
+        assert board_posts(d)[-1]["outcome"] == "pass"
+        assert board_posts(d)[-1]["candidate"] == cand
         code, _, err = engine.board(d, "verdict", "v2", stdin=json.dumps({"outcome": "pass", "candidate": cand}))
-        assert code and "already passed by @v" in err, err
+        assert code, err
+        assert "already passed by @v" in err, err
         verdict(d, "v", "pass", candidate=cand)  # its own pass again: as before 0.5.0
         found = table(d)
         del found["check"]  # a 0.4.13 candidate that `test` passed
@@ -6523,8 +6574,10 @@ class DetachedChecks(unittest.TestCase):
             json.dump(["shared", "--no-checks"], f)
         run(d, "ready", "w", stdin="done")
         post = [p for p in board_posts(d) if p.get("requests")]
-        assert len(post) == 1 and "prepared with --no-checks: review, then post your verdict" in post[0]["text"], post
-        assert "run exactly" not in post[0]["text"] and "check" not in table(d), post
+        assert len(post) == 1, post
+        assert "prepared with --no-checks: review, then post your verdict" in post[0]["text"], post
+        assert "run exactly" not in post[0]["text"], post
+        assert "check" not in table(d), post
 
     def test_a_planned_candidate_queues_its_checks_and_posts_nothing(self):
         d, project = self._fresh()
@@ -6539,7 +6592,9 @@ class DetachedChecks(unittest.TestCase):
                 mock.patch.object(sys, "stdin", io.StringIO("done")):
             module.main([BOARD, d, "ready", "w", "--no-ask"])
         check = table(d)["check"]
-        assert check["state"] == "queued" and check["tries"] == 1 and check["digest"] == table(d)["digest"], check
+        assert check["state"] == "queued", check
+        assert check["tries"] == 1, check
+        assert check["digest"] == table(d)["digest"], check
         assert started == [d], started
         assert "its checks run detached" in out.getvalue(), out.getvalue()
         assert not [p for p in board_posts(d) if p.get("requests")]
@@ -6555,8 +6610,10 @@ class DetachedChecks(unittest.TestCase):
         put_table(d, found)
         with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "dispatch"])
-        assert board_posts(d)[-1].get("requests") == found["candidate"] and "run exactly" in board_posts(d)[-1]["text"]
-        assert "check" not in table(d) and saved(d)["policy"] == {"detached_checks": "on"}, table(d)
+        assert board_posts(d)[-1].get("requests") == found["candidate"]
+        assert "run exactly" in board_posts(d)[-1]["text"]
+        assert "check" not in table(d), table(d)
+        assert saved(d)["policy"] == {"detached_checks": "on"}, table(d)
 
     def test_restart_recovery_queues_a_running_check_again_and_starts_its_waiter(self):
         d, project = self._fresh()
@@ -6573,11 +6630,14 @@ class DetachedChecks(unittest.TestCase):
             module.main([BOARD, d, "show"])
         check = table(d)["check"]
         assert (check["state"], check["reason"], check["results"], check["finished"]) == ("queued", "recovered", [], None), check
-        assert check["token"] != old and check["tries"] == 1 and started == [d], (check, started)
+        assert check["token"] != old, (check, started)
+        assert check["tries"] == 1, (check, started)
+        assert started == [d], (check, started)
         assert [e for e in board_events(d) if e["kind"] == "check"][-1]["state"] == "queued"
         with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "show"])  # still no waiter: started again, the token kept
-        assert table(d)["check"]["token"] == check["token"] and len(started) == 2, started
+        assert table(d)["check"]["token"] == check["token"], started
+        assert len(started) == 2, started
         found = table(d)
         found["check"]["queued"] -= 120  # and a waiter never came: attention says so
         put_table(d, found)
@@ -6585,14 +6645,18 @@ class DetachedChecks(unittest.TestCase):
         with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(out):
             module.main([BOARD, d, "attention", "--json"])
         items = [i for i in json.loads(out.getvalue())["items"] if i["kind"] == "checks"]
-        assert len(items) == 1 and "no waiter runs them" in items[0]["text"], items
+        assert len(items) == 1, items
+        assert "no waiter runs them" in items[0]["text"], items
         # Then for real: the waiter runs verify.py once, for the new token alone.
         subprocess.run([sys.executable, BOARD, d, "checks", "--owed"], start_new_session=True, timeout=120,
                        stdin=subprocess.DEVNULL, capture_output=True)
         posted = [p for p in board_posts(d) if p.get("check")]
-        assert len(posted) == 1 and posted[0]["check"]["token"] == check["token"], posted
+        assert len(posted) == 1, posted
+        assert posted[0]["check"]["token"] == check["token"], posted
         done = table(d)["check"]
-        assert done["token"] == check["token"] and done["state"] == "green" and len(done["results"]) == 1, done
+        assert done["token"] == check["token"], done
+        assert done["state"] == "green", done
+        assert len(done["results"]) == 1, done
 
     def test_kill_stops_the_running_checks_and_every_waiter(self):
         d, project = self._fresh()
@@ -6698,12 +6762,16 @@ class DetachedChecks(unittest.TestCase):
         run(d, "ready", "w", stdin="first")  # no candidate on the table yet
         first = table(d)["candidate"]
         assert table(d)["check"]["state"] == "queued", table(d)
-        assert "v" not in last_ready()["to"] and "early" in last_ready()["to"], last_ready()
-        assert "@v" not in woken(d) and "@early" in woken(d), woken(d)
+        assert "v" not in last_ready()["to"], last_ready()
+        assert "early" in last_ready()["to"], last_ready()
+        assert "@v" not in woken(d), woken(d)
+        assert "@early" in woken(d), woken(d)
         self._check(d, "green")  # its checks passed; then a verdict sent the worker back
         run(d, "ready", "w", stdin="second")  # the table holds a green check of the candidate this READY moves past
-        assert table(d)["candidate"] != first and table(d)["check"]["state"] == "queued", table(d)
-        assert "v" not in last_ready()["to"] and "early" in last_ready()["to"], last_ready()
+        assert table(d)["candidate"] != first, table(d)
+        assert table(d)["check"]["state"] == "queued", table(d)
+        assert "v" not in last_ready()["to"], last_ready()
+        assert "early" in last_ready()["to"], last_ready()
         assert "@v" not in woken(d), woken(d)
 
     def test_an_outcome_whose_waiter_died_before_posting_it_is_posted_by_the_next_command(self):
@@ -6719,14 +6787,18 @@ class DetachedChecks(unittest.TestCase):
             until(lambda: [p for p in board_posts(d) if p.get("check")], 20)
             until(lambda: not board_module().checks_running(d), 10)
         posted = [p for p in board_posts(d) if p.get("check")]
-        assert len(posted) == 1 and posted[0]["requests"] == cand and posted[0]["check"]["token"] == token, posted
+        assert len(posted) == 1, posted
+        assert posted[0]["requests"] == cand, posted
+        assert posted[0]["check"]["token"] == token, posted
         red = self._check(d, "code-failure", [{"command": "false", "class": "unit", "exit": 1, "seconds": 0.1,
                                                "log": os.path.join(d, "no-such.log"), "reason": "exit"}])
         run(d, "show")
         until(lambda: [p for p in board_posts(d) if p.get("check", {}).get("token") == red], 20)
         until(lambda: not board_module().checks_running(d), 10)
         routed = [p for p in board_posts(d) if p.get("check", {}).get("token") == red]
-        assert len(routed) == 1 and routed[0]["route"] == "no-owner" and routed[0]["to"] == ["coordinator"], routed
+        assert len(routed) == 1, routed
+        assert routed[0]["route"] == "no-owner", routed
+        assert routed[0]["to"] == ["coordinator"], routed
 
     def test_queued_checks_of_a_candidate_moved_past_run_nothing(self):
         d, project = self._fresh()
@@ -6782,7 +6854,8 @@ class DetachedChecks(unittest.TestCase):
             fcntl.flock(gate, fcntl.LOCK_EX)
             done = subprocess.run([sys.executable, VERIFY, d, project, "checks", cand, "--token=" + old],
                                   capture_output=True, text=True, timeout=10)
-            assert done.returncode == 3 and "stale:" in done.stderr, done.stderr
+            assert done.returncode == 3, done.stderr
+            assert "stale:" in done.stderr, done.stderr
             assert not os.path.exists(os.path.join(d, ".checks-running.json"))
 
     def test_a_check_whose_verify_died_is_ended_and_its_command_stopped(self):
@@ -6803,7 +6876,9 @@ class DetachedChecks(unittest.TestCase):
         assert (check["state"], check["reason"], check["token"]) == ("infrastructure", "crashed", token), check
         assert not os.path.exists(os.path.join(d, ".checks-running.json"))
         posted = [p for p in board_posts(d) if p.get("check")]
-        assert len(posted) == 1 and posted[0]["to"] == ["coordinator"] and posted[0]["check"]["candidate"] == cand, posted
+        assert len(posted) == 1, posted
+        assert posted[0]["to"] == ["coordinator"], posted
+        assert posted[0]["check"]["candidate"] == cand, posted
 
     def test_routing_reads_the_failing_logs_against_each_workers_changes(self):
         d, project, git = self._git_project()
@@ -6847,8 +6922,10 @@ class DetachedChecks(unittest.TestCase):
             post = board_posts(d)[-1]
             assert (post["agent"], post["outcome"], post["rejects"], post["to"], post["route"]) == (
                 "coordinator", "fail", ["w"], ["w"], "one-owner"), post
-            assert post["findings"] == ["F%d" % round_] and post["raised"][0]["cause"] == "unit", post
-            assert post["check"]["token"] == token and post["candidate"] == "c%d" % round_, post
+            assert post["findings"] == ["F%d" % round_], post
+            assert post["raised"][0]["cause"] == "unit", post
+            assert post["check"]["token"] == token, post
+            assert post["candidate"] == "c%d" % round_, post
             assert "names a.py" in post["raised"][0]["evidence"], post
             rework = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "rework"]
             assert bool(rework) == (round_ >= 2), (round_, rework)
@@ -6858,7 +6935,8 @@ class DetachedChecks(unittest.TestCase):
                 # Only a verifier closes a finding: each READY answers every one the checks raised so far.
                 run(d, "ready", "w", commit, answers(**{"F%d" % n: ("fixed", "a.py:1") for n in range(1, round_ + 1)}),
                     stdin="fixed")
-        assert saved(d)["paused_by"] == "check" and "failed verification 3 times" in saved(d)["paused"], saved(d)
+        assert saved(d)["paused_by"] == "check", saved(d)
+        assert "failed verification 3 times" in saved(d)["paused"], saved(d)
         assert board_posts(d)[-1]["paused_run"] == saved(d)["paused"]
         assert "F3" in run(d, "read", "w")  # the engine's post reads, exports and resumes as a verdict's does
         with open(run(d, "export").strip(), encoding="utf-8") as f:

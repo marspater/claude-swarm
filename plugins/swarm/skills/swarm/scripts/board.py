@@ -90,6 +90,8 @@ _CITE = r"@[A-Za-z][A-Za-z0-9_-]*(?:['’]s)?[ \t]*\(?(?:(?:posts?|in)[ \t]+)?#[
 CITED = re.compile(r"(?:\b(?:from|per|see|by|in|of|via|cf\.?)[ \t]+|\()%s(?:[ \t]*(?:,|and|&)[ \t]*%s)*" % (_CITE, _CITE), re.IGNORECASE | re.ASCII)
 NAME = re.compile(r"[a-z](?:[a-z0-9_-]*[a-z0-9])?")  # ends in a letter or digit: "@name-" in prose is @name
 COORDINATOR = "coordinator"
+VERIFICATION_FILE = "verification.json"  # the candidate on the table, in a run folder
+BRIEF_FLAG = "--brief="
 WAKE_LEASE_SECONDS = 15
 WAKE_ATTEMPTS = 3
 REWORK_WARNING, REWORK_PAUSE = 2, 3  # failed verification cycles in a row
@@ -522,7 +524,7 @@ def detached(state):
 def table_of(d):
     """verification.json of run D as a dict, or None."""
     try:
-        with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
+        with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
             table = json.load(f)
     except (OSError, ValueError):
         return None
@@ -621,7 +623,7 @@ def queue_checks(d, table):
     """The made branch of a planned dispatch whose checks run detached: queued once per candidate, posted to nobody."""
     if "check" in table:
         print("candidate %s was prepared; its checks are %s" % (table.get("candidate"), table["check"].get("state")))
-        return "done"
+        return
     table["check"] = new_check(table)
     write_table(d, table)
     check_event(d, table.get("candidate"), table["check"])
@@ -629,7 +631,6 @@ def queue_checks(d, table):
         print("candidate %s was prepared; its checks run detached" % table.get("candidate"))
     else:
         print("candidate %s was prepared, but its checks could not be started: run checks to try again" % table.get("candidate"))
-    return "done"
 
 
 def recover_checks(d, state, posts):
@@ -1271,7 +1272,7 @@ def run_start(d, repo, start):
         except (OSError, ValueError):
             return {}
     start = start or read(verify.START_FILE).get("head")
-    landed = read("verification.json")
+    landed = read(VERIFICATION_FILE)
     landed = landed.get("accepted") and (landed.get("landed") or landed.get("commit"))
     found = [commit for commit in (start, landed) if isinstance(commit, str) and COMMIT.fullmatch(commit)
              and verify.git(repo, "cat-file", "-e", commit + "^{commit}", optional=True) is not None]
@@ -1610,7 +1611,7 @@ def held(candidate, members):
 def void_pass(d, members, rejected_names=()):
     """A verifier's rejection withdraws the pass of the candidate on the table: only a fresh test restores it. A NOT
     PASSED naming only workers a partial candidate does not hold leaves that candidate's pass alone."""
-    path = os.path.join(d, "verification.json")
+    path = os.path.join(d, VERIFICATION_FILE)
     try:
         with open(path, encoding="utf-8") as f:
             candidate = json.load(f)
@@ -1634,7 +1635,7 @@ def open_candidates(d):
     verification.json: the one on the table, unless it was accepted, and those it replaced, which hold no report once
     it was accepted, so a verdict on one withdraws nothing it was made of. ({} when none is on record.)"""
     try:
-        with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
+        with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
             candidate = json.load(f)
     except (FileNotFoundError, ValueError):
         candidate = None
@@ -1692,7 +1693,7 @@ def in_play(d, name, members, posts=()):
     POSTS, so only a verdict that reached the board counts, and a new READY ends it. Seen live: a verifier rejected a
     candidate on review alone, and the worker's REVISE woke it, and the coordinator, to answer that they were waiting."""
     try:
-        with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
+        with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
             candidate = json.load(f)
     except (OSError, ValueError):
         return False
@@ -1816,8 +1817,12 @@ def brief_target(sender, given, members):
         name = typed.strip().lstrip("@").lower()
         # A registered member by its own name, even one older than today's naming rule (`member` keeps those); any other
         # word must be a whole name, so `parser/typo` never resolves to the `@parser` that `targets` finds inside it.
-        found = [name] if name in members else [] if not NAME.fullmatch(name) else [
-            n for n in targets("@" + name, members, sender=sender) if n != COORDINATOR]
+        if name in members:
+            found = [name]
+        elif NAME.fullmatch(name):
+            found = [n for n in targets("@" + name, members, sender=sender) if n != COORDINATOR]
+        else:
+            found = []
         if not name or name == COORDINATOR or not found or any(members[n].get("killed") for n in found):
             sys.exit("--brief names registered members that are still active, not %r. Nothing was posted" % typed)
         names += [n for n in found if n not in names]
@@ -2476,7 +2481,7 @@ def attention(state, posts, d=None):
     candidate = None
     if d is not None:
         try:
-            with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
+            with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
                 candidate = json.load(f)
         except (OSError, ValueError):
             pass
@@ -3034,7 +3039,7 @@ def candidate_count(path):
     """How many candidates the run prepared: the one in verification.json and each it records as superseded, which
     `prepare` carries from one to the next. A standing candidate a plan kept is not counted twice."""
     try:
-        with open(os.path.join(path, "verification.json"), encoding="utf-8") as f:
+        with open(os.path.join(path, VERIFICATION_FILE), encoding="utf-8") as f:
             table = json.load(f)
     except (OSError, ValueError):
         return 0
@@ -3202,7 +3207,7 @@ def prune(root, args):
                 known = registered()
                 for run, state in runs:
                     try:
-                        with open(os.path.join(root, run, "verification.json"), encoding="utf-8") as f:
+                        with open(os.path.join(root, run, VERIFICATION_FILE), encoding="utf-8") as f:
                             candidate = json.load(f)
                     except (OSError, ValueError):
                         candidate = {}
@@ -3666,7 +3671,7 @@ def main(argv):
         def judge_last_pass():
             """The last candidate and why its pass no longer holds, recorded for `export` once the run is closed."""
             try:
-                with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
+                with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
                     candidate = json.load(f)
             except (OSError, ValueError):
                 candidate = None
@@ -3676,7 +3681,7 @@ def main(argv):
                 stale = stale_pass(d, candidate, bool(state.get("closed")))
                 if stale and not state.get("closed"):
                     candidate["stale"] = stale
-                    atomic_write(os.path.join(d, "verification.json"), json.dumps(candidate, indent=2))
+                    atomic_write(os.path.join(d, VERIFICATION_FILE), json.dumps(candidate, indent=2))
             return candidate, stale
 
         def waiting(member):
@@ -3733,7 +3738,7 @@ def main(argv):
             if not plan:
                 return None
             try:
-                with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
+                with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
                     standing_table = json.load(f)
             except (OSError, ValueError):
                 standing_table = None
@@ -3788,7 +3793,7 @@ def main(argv):
             made = json.loads(done.stdout.strip().split("\n")[-1]) if done.returncode == 0 else {}
             if made:
                 try:
-                    with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
+                    with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
                         table = json.load(f)
                 except (OSError, ValueError) as error:
                     table = error
@@ -3811,7 +3816,8 @@ def main(argv):
                 state.pop("owed_dispatch")
                 save(d, state)
             if made and detached_for(table, state) and table.get("checks") and not table.get("no_checks"):
-                return queue_checks(d, table)  # the checks run in a waiter, and only their outcome is posted
+                queue_checks(d, table)  # the checks run in a waiter, and only their outcome is posted
+                return "done"
             if made:
                 # Each verifier is asked once for a candidate, whichever dispatch reached it first: two dispatches can
                 # meet on one candidate, and a second test of it clears the first one's result. Read off the requests
@@ -4546,7 +4552,7 @@ def main(argv):
                          [new], save_roster=True, brief=new)
             print("spawn @%s as swarm:%s, then record its id" % (new, kind_of(entry)))
             try:
-                with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
+                with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
                     landed = json.load(f).get("accepted")
             except (OSError, ValueError, AttributeError):
                 landed = False
@@ -4561,10 +4567,10 @@ def main(argv):
             if cmd == "post":  # the flags go anywhere among the arguments
                 ask, replies, args = question_flags(cmd, args, posts)
                 handback = "--handback" in args  # a member's closing report, posted by it or by the hooks for it
-                brief_flags = [arg[len("--brief="):] for arg in args if arg.startswith("--brief=")]
+                brief_flags = [arg[len(BRIEF_FLAG):] for arg in args if arg.startswith(BRIEF_FLAG)]
                 if "--brief" in args:  # with no `=`, its member would be read as the text
                     sys.exit("--brief takes the member as --brief=NAME. Nothing was posted")
-                args = [arg for arg in args if arg != "--handback" and not arg.startswith("--brief=")]
+                args = [arg for arg in args if arg != "--handback" and not arg.startswith(BRIEF_FLAG)]
                 question = {"ask": ask, **({"re": replies} if replies else {}), **({"handback": True} if handback else {})}
                 if not args:
                     sys.exit("post takes the sender's name")
@@ -5027,9 +5033,10 @@ def main(argv):
                     # live: "This replaces the finding confirmed before" over a second pass that only added two.
                     before = next((post["seq"] for post in reversed(posts) if post["agent"] == sender
                                    and post.get("kind") in {"finding", "ready"}), None) if confirmed else None
+                    waits = (" Work built on #%d waits until the coordinator confirms #%d." % (before, len(posts) + 1)
+                             if before is not None and len(told) > 1 else "")
                     note = "" if before is None else "Current READY is #%d. Previous READY was #%d.%s\n" % (
-                        len(posts) + 1, before, " Work built on #%d waits until the coordinator confirms #%d." % (
-                            before, len(posts) + 1) if len(told) > 1 else "")
+                        len(posts) + 1, before, waits)
                     post_message(sender, "FINDING awaiting coordinator review\n" + note + report, told, kind="finding",
                                  **question, **cover)
                     return
@@ -5215,7 +5222,7 @@ def main(argv):
             current = readiness(members, posts)
 
             try:
-                with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
+                with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
                     table = json.load(f)
                 on_table = table.get("candidate") if isinstance(table, dict) else None
             except (OSError, ValueError):
@@ -5535,7 +5542,7 @@ def main(argv):
                 # A candidate, partial ones included, whose reports are all still current: a verifier asked to test it
                 # that has posted no verdict on it was stopped in the middle of that review.
                 try:
-                    with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
+                    with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
                         candidate = json.load(f)
                 except (OSError, ValueError):
                     candidate = None
@@ -5759,7 +5766,7 @@ def main(argv):
             lines += compaction_lines(log, cell) + refusal_lines(log, cell)
             lines += ["## Verification", ""]
             try:
-                with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
+                with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
                     candidate = json.load(f)
             except (OSError, ValueError):
                 candidate = None

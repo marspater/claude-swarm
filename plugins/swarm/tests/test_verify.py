@@ -531,7 +531,8 @@ class VerifyRegressions(unittest.TestCase):
             run(*gate, "commit", cand["candidate"], "-m", "m" * 200, ok=False)  # may refuse: still one event
             seen = logged()
             assert [c for c, _ in seen] == ["prepare", "test", "accept", "commit"], seen
-            assert seen[0][1][0] == "shared" and seen[1][1] == [cand["candidate"], "v"], seen
+            assert seen[0][1][0] == "shared", seen
+            assert seen[1][1] == [cand["candidate"], "v"], seen
             assert seen[3][1][2] == "m" * 160 + "\u2026", seen
             with (proj / ".swarm" / ".verification.lock").open("a") as held:
                 fcntl.flock(held, fcntl.LOCK_EX)  # busy: the refusal is logged all the same
@@ -4855,7 +4856,9 @@ class DetachedChecks(unittest.TestCase):
             done = self._checks(cand, self._queue(board), env)
             self.assertEqual(done.returncode, 0, done.stderr)
             check = self._check(board)
-            self.assertEqual((check["state"], check["reason"]), expected, command)
+            state, reason = expected
+            self.assertEqual(check["state"], state, command)
+            self.assertEqual(check["reason"], reason, command)
         # the check the attempt's deadline left unrun: no exit, no log
         self.assertEqual(check["results"][1], {"command": "true", "class": "integration", "exit": None, "seconds": 0,
                                                "log": None, "reason": "deadline"})
@@ -4890,7 +4893,7 @@ class DetachedChecks(unittest.TestCase):
         self.assertEqual(second, 0)
         final = self._check(board)
         self.assertEqual((final["state"], final["reason"], final["tries"]), ("infrastructure", "spawn-error", 2))
-        self.assertEqual(final["results"][0]["exit"], None)
+        self.assertIsNone(final["results"][0]["exit"])
         self.assertEqual(final["results"][0]["reason"], "spawn-error")
 
     def test_a_busy_verification_lock_is_tried_once_more(self):
@@ -4924,7 +4927,7 @@ class DetachedChecks(unittest.TestCase):
         self.assertEqual((check["state"], check["reason"]), ("code-failure", "failing-before"))
         self.assertEqual(check["results"][0]["class"], "compile")
         self.assertEqual(check["results"][0]["start_log"], record["checks"][lint]["log"])
-        self.assertEqual(check["results"][1]["reason"], None)
+        self.assertIsNone(check["results"][1]["reason"])
         self.assertEqual((board / "start-checks.json").read_text(), started)
 
     def test_a_token_changed_while_the_checks_run_writes_nothing(self):
