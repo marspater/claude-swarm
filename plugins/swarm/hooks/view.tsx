@@ -1,7 +1,7 @@
 // Pane pieces that hold no atom: drawn from props, and `openBoard`, which opens the pane; they live apart from the hooks.
 import type { EngineInterface, ResolveInput } from 'claude-code'
 
-import type { Post, Swarm } from '../types'
+import type { Milestone, MilestoneBoundary, Post, Swarm } from '../types'
 import { CLIP, counted, formatMarkdown, verdictOf } from './text'
 import { emblemStateOf, liveIndicator, memberAccents, memberHex, progressBar, semanticIcon, swarmEmblem, verdictIconOf } from './palette'
 import { graphHeight, graphWidth } from './graph'
@@ -395,6 +395,48 @@ export function GraphControls(
           height={6}
         />
       )}
+    </Box>
+  )
+}
+
+/** Pure milestone summary/list for the pane header and members tab; holds no atom. */
+export function MilestoneLine($: EngineInterface, e: ResolveInput, { milestones, boundary, tokensUsed, compacting, mode }: {
+  milestones?: readonly Milestone[]
+  boundary?: MilestoneBoundary | null
+  tokensUsed?: number
+  compacting?: boolean
+  mode: 'header' | 'list'
+}) {
+  if (!milestones || milestones.length === 0) return null
+  const { Box, Text } = $.ui.resolve(e)
+  if (mode === 'header') {
+    if (boundary) {
+      return (
+        <Text size="caption" color="warning" wrap="truncate-end">
+          {`milestone ${boundary.accepted} accepted · ${compacting ? 'compacting' : 'waiting at the boundary'}`}
+        </Text>
+      )
+    }
+    const idx = milestones.findIndex(m => m.stage === 'started')
+    const cur = idx >= 0 ? milestones[idx]! : milestones.at(-1)!
+    const num = idx >= 0 ? idx + 1 : milestones.length
+    return <Text size="caption" dimColor wrap="truncate-end">{`milestone ${cur.name} (${num}/${milestones.length})`}</Text>
+  }
+  return (
+    <Box flexDirection="column">
+      {milestones.map(m => {
+        const spent = m.stage === 'accepted' ? (m.spent ?? 0) : m.stage === 'started' ? Math.max(0, (tokensUsed ?? 0) - (m.spent_at_start ?? 0)) : 0
+        const row = m.stage === 'accepted'
+          ? `✓ ${m.name} landed ${(m.landed ?? '').slice(0, 7)}`
+          : m.stage === 'started'
+            ? `▶ ${m.name} used ${spent.toLocaleString()}${m.budget ? ` of ${m.budget.toLocaleString()}` : ''}`
+            : `· ${m.name} planned`
+        return (
+          <Text key={`ms-${m.name}`} size="caption" color={m.overrun ? 'warning' : undefined} dimColor={m.stage === 'planned'} wrap="truncate-end">
+            {`${row}${m.overrun ? ' (over budget)' : ''}`}
+          </Text>
+        )
+      })}
     </Box>
   )
 }

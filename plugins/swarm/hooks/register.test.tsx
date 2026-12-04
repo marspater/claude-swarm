@@ -8214,7 +8214,7 @@ test('token-economy #1 & #2: auto-injects roster model on spawn and registers co
   expect(boardSpec).toBeDefined()
   expect(boardSpec!.isDeferred).toBe(false)
   expect(Object.keys(boardSpec!.inputSchema.properties).sort()).toEqual(['action', 'answers', 'ask', 'brief', 'candidate', 'commit', 'dead_ends', 'declares', 'findings', 'handback', 'member', 'name', 'needs', 'newName', 'options', 'out', 'outcome', 'paths', 're', 'rejects', 'rulings', 'seq', 'text', 'title', 'uncovered'])
-  expect(boardSpec!.inputSchema.properties.action!.enum!.length).toBe(22)
+  expect(boardSpec!.inputSchema.properties.action!.enum!.length).toBe(23)
   // a verdict's finding names its root cause from the closed set, and the schema takes no other value
   expect(JSON.stringify(boardSpec!.inputSchema.properties.findings)).toContain('"cause":{"enum":["compile","unit","integration","seam","hygiene","spec-miss","design","review","infra"]')
   expect(boardSpec!.inputSchema.properties.action!.enum).toContain('dispatch')
@@ -11697,5 +11697,85 @@ test('M3: handover tool validation, stop prompt, context cap, guard, and pane ha
     || pathText !== undefined,
   ).toBe(true)
   expect(reads.some(p => p.includes('/handovers/'))).toBe(false)
+  await ui.unmount()
+})
+
+test('M4: milestone boundary compaction, spawn deny, --next guard, --raise guard, and MilestoneLine pane', async ($, on) => {
+  const recJson = JSON.stringify({ version: 1, member: 'coordinator', revision: 'abc', remaining_scope: ['phase b'] })
+  const state: Record<string, unknown> & {
+    title: string
+    policy: Record<string, string>
+    milestones: Record<string, unknown>[]
+    milestone_boundary: { accepted: string; next: string; record: string; landed: string } | null
+    paused?: string
+    paused_by?: string
+    members: Record<string, Record<string, unknown>>
+  } = {
+    title: 'M4',
+    policy: { wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '', accept: 'coordinator', close: 'coordinator', handover: 'on', milestone_compact: 'on' },
+    milestones: [
+      { name: 'a', scope: 'phase a', stage: 'accepted', landed: '1234567890abcdef', spent: 5000, budget: 10000 },
+      { name: 'b', scope: 'phase b', stage: 'planned', budget: 20000 },
+    ],
+    milestone_boundary: { accepted: 'a', next: 'b', record: 'handovers/coordinator-1.json', landed: '1234567890abcdef' },
+    paused: 'milestone a accepted',
+    paused_by: 'milestone-boundary',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      wb: { role: 'worker', milestone: 'b', milestone_held: '1', last_read_seq: 1 },
+    },
+  }
+  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [
+    { agent: 'coordinator', to: ['coordinator'], text: 'MILESTONE a accepted', milestone: { name: 'a', stage: 'accepted', next: 'b', landed: '1234567890abcdef', record: 'handovers/coordinator-1.json' } },
+  ]
+  const compactCalls: string[] = []
+  const { seen, answer, board } = owning(on, {
+    board: () => posts(...list),
+    roster: () => JSON.stringify(state),
+    read: p => p.endsWith('handovers/coordinator-1.json') ? recJson : undefined,
+  })
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({ value: [] as never }))
+  on('session.usage', () => ({ value: { context: { tokens: 12_345 } } as never }))
+  on('session.compact', (_, e) => {
+    compactCalls.push(String(e.instructions ?? ''))
+    return { messages: [{ role: 'assistant', text: 'compacted', toolUses: [] }] } as never
+  })
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {}, policy: state.policy, quiet: null }))
+    if (e.argv[3] === 'milestone' && e.argv[4] === '--next') {
+      state.milestone_boundary = null
+      state.paused = undefined
+      state.paused_by = undefined
+      state.milestones[1]!.stage = 'started'
+      state.members.wb!.milestone_held = undefined
+      list.push({ agent: 'coordinator', to: ['coordinator'], text: 'MILESTONE b started', milestone: { name: 'b', stage: 'started', record: 'handovers/coordinator-1.json' } })
+    }
+    return answer(board(e))
+  })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+
+  // Held member spawn denied; --next and --raise denied
+  expect((await $.agent.spawn({ tool_use_id: 'sp-b', description: '@wb: do b', subagentType: 'swarm:worker', prompt: 'Use the board.', provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false })).deny).toContain('belongs to milestone b')
+  expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" milestone --next` })).deny).toContain('compacting this conversation for milestone b')
+  expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" milestone a --raise budget=90000` })).deny).toBeDefined()
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c1', reason: 'answer' })
+
+  // Poll triggers boundary compaction -> --next -> milestone wake (no pause prompt)
+  await clock.advance(2000)
+  expect(compactCalls.some(c => c.includes(recJson))).toBe(true)
+  expect(seen.commands.some(c => c.includes('milestone --next --context=12345'))).toBe(true)
+  for (let i = 0; i < 6; i++) await clock.advance(2000)
+  expect(seen.commands.some(c => c.startsWith('event wake ') && c.includes('"trigger":"milestone"'))).toBe(true)
+  expect(seen.prompts.some(p => p.includes('Run paused'))).toBe(false)
+
+  // Pane shows MilestoneLine header and members rows
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /milestone b \(2\/2\)/ })).toBeDefined()
+  await ui.press({ key: 'tab-members' })
+  expect(await ui.find({ type: 'Text', text: /✓ a landed 1234567/ })).toBeDefined()
   await ui.unmount()
 })

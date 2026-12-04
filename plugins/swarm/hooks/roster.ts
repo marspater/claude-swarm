@@ -2,7 +2,7 @@
 // and the posts. Pure: nothing here touches the engine, so all of it is tested directly.
 import type { AgentInfo } from 'claude-code'
 
-import type { AttentionItem, CandidateCheck, CheckState, FindingAnswer, Member, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
+import type { AttentionItem, CandidateCheck, CheckState, FindingAnswer, Member, Milestone, MilestoneBoundary, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
 import { earlierEdgesOf } from './graph'
 import { ANSWER_STATUSES, KIND_WORDS, OUTCOME_WORDS, RULINGS, clean, mentions, verdictOf } from './text'
 
@@ -58,7 +58,31 @@ export const LEGACY_POLICY: Policy = {
   close: 'coordinator',
   handover: 'off',
   context_cap: '',
+  milestone_compact: 'off',
 }
+
+const ACCEPT_ORDER: Readonly<Record<Policy['accept'], number>> = { user: 0, coordinator: 1, preapproved: 2 }
+
+/** Stricter of policy.accept and the active milestone's accept. Mirrors board.py accept_policy. */
+export function acceptPolicy(state: {
+  policy?: Partial<Pick<Policy, 'accept'>>
+  milestones?: readonly Milestone[]
+  milestone_boundary?: MilestoneBoundary | null
+}): Policy['accept'] {
+  const rawBase = state.policy?.accept
+  const base: Policy['accept'] = rawBase === 'user' || rawBase === 'coordinator' || rawBase === 'preapproved' ? rawBase : 'coordinator'
+  const milestones = state.milestones ?? []
+  const active = state.milestone_boundary?.accepted
+    ? milestones.find(m => m.name === state.milestone_boundary?.accepted)
+    : milestones.find(m => m.stage === 'started')
+  const mAccept = active?.accept
+  if (mAccept && mAccept in ACCEPT_ORDER && ACCEPT_ORDER[mAccept] < ACCEPT_ORDER[base]) return mAccept
+  return base
+}
+
+/** Tokens spent since M started. */
+export const milestoneUsed = (state: BudgetState, m: Milestone): number =>
+  Math.max(0, tokensUsed(state.usage?.tokens) - (m.spent_at_start ?? 0))
 
 /** Token ceiling for KIND under optional CAP, or undefined. Mirrors board.py context_stop. */
 export function contextStop(kind: string, cap?: number): number | undefined {
@@ -71,7 +95,7 @@ export function contextStop(kind: string, cap?: number): number | undefined {
 const READ_ONLY_KINDS: ReadonlySet<string> = new Set(['explorer', 'architect', 'investigator'])
 
 export type WakeOccasion =
-  | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'partial'>; consult: boolean; ceiling?: boolean; policy: Policy }
+  | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'partial' | 'milestone'>; consult: boolean; ceiling?: boolean; policy: Policy }
   | { on: 'turn-end'; status: string; handback: boolean; policy: Policy }
   | { on: 'unstarted'; policy: Policy }
   | { on: 'idle' }
@@ -84,6 +108,7 @@ export function wakesCoordinator(occasion: WakeOccasion): string | null {
     const { post, consult, policy } = occasion
     if (!post.to.includes('coordinator')) return null
     if (post.approval) return 'approval'
+    if (post.milestone) return 'milestone'
     if (post.check) return post.route ? 'route' : 'check'
     if (post.ask === true) return post.granted === true ? null : 'unread'
     if (post.ask === undefined) return 'unread'
@@ -386,6 +411,8 @@ export type Roster = Record<
     handover?: number
     ceiling?: string
     dead_ends?: string[]
+    milestone?: string
+    milestone_held?: string
     id?: string
     killed?: string
     /** The members whose READY it waits for, comma-separated. */
@@ -526,7 +553,7 @@ export function statusOf(
 const fullCommit = (id: unknown): id is string => typeof id === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id)
 const names = (list: unknown) => Array.isArray(list) ? list.filter((name): name is string => typeof name === 'string').map(clean) : undefined
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
-type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'rulings' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'handback' | 'brief' | 'addressed' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare'
+type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'rulings' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'handback' | 'brief' | 'addressed' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'milestone'
 const isOutcome = (value: unknown): value is VerdictOutcome => typeof value === 'string' && Object.hasOwn(OUTCOME_WORDS, value)
 const isPostKind = (value: unknown): value is PostKind => typeof value === 'string' && Object.hasOwn(KIND_WORDS, value)
 const isRuling = (value: unknown): value is Ruling => RULINGS.some(ruling => ruling === value)
@@ -539,7 +566,7 @@ const isAnswer = (value: unknown): value is FindingAnswer =>
  * the wake rules decide on the rest (a verdict's outcome, a post's `ask`), never on its words.
  */
 export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields> {
-  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, answers, declares, ask, re, uncovered, handback, brief, addressed, check, route, gate, needs, granted, approval, notice, owes_prepare } = post
+  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, answers, declares, ask, re, uncovered, handback, brief, addressed, check, route, gate, needs, granted, approval, notice, owes_prepare, milestone } = post
   const kept: Pick<Post, KeptFields> = {}
   if (fullCommit(revision)) kept.revision = revision
   if (fullCommit(base)) {
@@ -595,6 +622,9 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
   }
   if (typeof notice === 'string' && notice) kept.notice = clean(notice)
   if (owes_prepare === true) kept.owes_prepare = true
+  if (milestone && typeof milestone === 'object' && typeof (milestone as { name?: unknown }).name === 'string' && ((milestone as { stage?: unknown }).stage === 'accepted' || (milestone as { stage?: unknown }).stage === 'started')) {
+    kept.milestone = milestone as Post['milestone']
+  }
   return kept
 }
 
@@ -745,6 +775,8 @@ export function parse(
       ...(isHeavy ? { isHeavy: true as const } : {}),
       ...(typeof member.handover === 'number' && Number.isInteger(member.handover) && member.handover > 0 ? { handover: member.handover } : {}),
       ...(typeof member.ceiling === 'string' ? { ceiling: member.ceiling } : {}),
+      ...(typeof member.milestone === 'string' && member.milestone ? { milestone: member.milestone } : {}),
+      ...(member.milestone_held === '1' ? { milestone_held: '1' as const } : {}),
       ...(isZombie ? { isZombie: true as const } : {}),
       ...(Array.isArray(member.spent_as) ? { spentAs: member.spent_as.filter((key): key is string => typeof key === 'string') } : {}),
       // The board counts over its whole journal; the posts read here are only the newest of a long board.
@@ -777,6 +809,8 @@ export function parse(
     policy: report?.policy ?? LEGACY_POLICY,
     readyToAccept: report?.ready_to_accept ?? null,
     closedBy: report?.closed_by ?? null,
+    ...(Array.isArray((state as { milestones?: Milestone[] }).milestones) ? { milestones: (state as { milestones?: Milestone[] }).milestones } : {}),
+    milestoneBoundary: (state as { milestone_boundary?: MilestoneBoundary | null }).milestone_boundary ?? null,
   }
 }
 

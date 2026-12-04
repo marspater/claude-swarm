@@ -38,6 +38,30 @@ export type Policy = {
   close: 'user' | 'coordinator' | 'preapproved'
   handover?: 'on' | 'off'
   context_cap?: string
+  milestone_compact?: 'on' | 'off'
+}
+
+export type Milestone = {
+  name: string
+  scope: string
+  budget?: number
+  accept?: 'user' | 'coordinator' | 'preapproved'
+  stage: 'planned' | 'started' | 'accepted'
+  base?: string
+  spent_at_start?: number
+  started_seq?: number
+  candidate?: string
+  landed?: string
+  spent?: number
+  record?: string
+  overrun?: boolean
+}
+
+export type MilestoneBoundary = {
+  accepted: string
+  next: string
+  record: string
+  landed: string
 }
 
 export type ApprovalNotice = {
@@ -100,6 +124,8 @@ export type Post = {
   notice?: string
   /** Set on the team-completing READY when no plan is recorded. */
   owes_prepare?: true
+  /** Post's milestone transition info. */
+  milestone?: { name: string; stage: 'accepted' | 'started'; next?: string | null; landed?: string; record?: string | null }
 }
 
 /** An open per-worker READY gate (queued or running), as `attention --json` reports it. */
@@ -152,6 +178,10 @@ export type Member = {
   ceiling?: string
   /** Dead ends recorded on the member for its successor. */
   dead_ends?: string[]
+  /** Milestone this member belongs to. */
+  milestone?: string
+  /** `'1'` when the member belongs to a milestone that has not started yet. */
+  milestone_held?: '1'
   /** Retired on the roster, but its underlying agent is still running. */
   isZombie?: boolean
   /** The usage keys of the addresses it ran under before its current one: its spend is theirs and its current key's. */
@@ -189,6 +219,8 @@ export type Swarm = {
   policy?: Policy
   readyToAccept?: string | null
   closedBy?: string | null
+  milestones?: Milestone[]
+  milestoneBoundary?: MilestoneBoundary | null
 }
 
 export type Tab = 'board' | 'attention' | 'members' | 'graph'
@@ -198,7 +230,7 @@ declare module 'claude-code' {
     mcp__swarm__board: {
       /** A member's actions, then the coordinator's. */
       action: 'read' | 'show' | 'post' | 'verdict' | 'ready' | 'revise' | 'handover' | 'status' |
-        'init' | 'member' | 'limit' | 'grant' | 'dispatch' | 'plan' | 'attention' | 'confirm' | 'retry' | 'replace' | 'pause' | 'resume' | 'close' | 'export'
+        'init' | 'member' | 'limit' | 'grant' | 'milestone' | 'dispatch' | 'plan' | 'attention' | 'confirm' | 'retry' | 'replace' | 'pause' | 'resume' | 'close' | 'export'
       member?: string
       seq?: number
       text?: string

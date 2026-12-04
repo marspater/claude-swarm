@@ -4245,10 +4245,12 @@ class BoardRegressions(unittest.TestCase):
             vectors = json.load(f)
         # A kind of vector added to the file and checked here by nobody would let drift through unseen.
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "kinds",
-                                "rulings", "answers", "covers", "context", "context_stop", "latest", "report", "causes", "decided_actions",
+                                "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "brief", "policy", "wakes"}, sorted(vectors)
         for case in vectors["context_stop"]:
             assert board.context_stop(case["kind"], case["cap"]) == case["stop"], case
+        for case in vectors["accept_policy"]:
+            assert board.accept_policy({"policy": case["policy"], "milestones": case["milestones"], "milestone_boundary": case["boundary"]}) == case["expect"], case
         for key, val in vectors["policy"]["new"].items():
             assert board.POLICY[key][1] == val, (key, val)
         for key, val in vectors["policy"]["legacy"].items():
@@ -7760,6 +7762,98 @@ class M3BoardTests(unittest.TestCase):
         assert mine["handovers"] == 1
         assert mine["workers"] == 1
         assert mine["reconstruction"] == [{"member": "w2", "predecessor": "w", "tokens": 350, "steps": 3, "shed": 180000}]
+
+
+class M4BoardTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.project = self.tmp.name
+        self.swarm = os.path.join(self.project, ".swarm")
+
+    def _git_init(self, extra=""):
+        git = lambda *a: subprocess.check_output(["git", "-C", self.project, *a], text=True).strip()
+        if not os.path.isdir(os.path.join(self.project, ".git")):
+            git("init", "-q")
+            git("config", "user.email", "t@t")
+            git("config", "user.name", "t")
+            with open(os.path.join(self.project, "a.py"), "w") as f:
+                f.write("zero\n")
+            git("add", "a.py")
+            git("commit", "-q", "-m", "init")
+        d = run(os.path.join(self.swarm, "m4"), "init", f"M4 {extra}".strip()).strip()
+        return d, git
+
+    def test_milestone_overrun_resume_and_next(self):
+        import hashlib
+        d, git = self._git_init("detached_checks=off")
+        run(d, "milestone", "a", "scope=first", "budget=1000")
+        run(d, "milestone", "b", "scope=second", "budget=5000")
+        run(d, "member", "wa", "milestone=a", "id=wa1")
+        run(d, "member", "wb", "milestone=b")
+        assert saved(d)["members"]["wb"].get("milestone_held") == "1"
+        code, _, err = engine.board(d, "started", "wb", "wb1", "wb1")
+        assert code != 0 and "belongs to milestone b" in err
+
+        res = json.loads(run(d, "account", "1" * 64, hashlib.sha256(b"swarm-agent:wa1").hexdigest(), "1200"))
+        assert res.get("milestone_paused") == "a"
+        st = saved(d)
+        assert st.get("paused_by") == "milestone-budget"
+        assert st["milestones"][0].get("overrun") is True
+        code_r, _, err_r = engine.board(d, "resume")
+        assert code_r != 0 and "raise it first" in err_r
+        code_nr, _, _ = engine.board(d, "milestone", "a", "budget=9000")
+        assert code_nr != 0  # needs --raise
+        run(d, "milestone", "a", "--raise", "budget=9000")
+        run(d, "resume")
+
+        # plan writes nothing on healthy run
+        import pathlib
+        before = [pathlib.Path(os.path.join(d, fn)).read_bytes() for fn in ("members.json", "board.jsonl", "events.jsonl")]
+        plan_out = run(d, "plan")
+        assert "milestone a started" in plan_out and "milestone b planned" in plan_out
+        after = [pathlib.Path(os.path.join(d, fn)).read_bytes() for fn in ("members.json", "board.jsonl", "events.jsonl")]
+        assert before == after
+
+        # land milestone a via verify.py commit -> boundary, handover record, bind takeover, --next
+        run(d, "member", "v", "role=verifier")
+        with open(os.path.join(self.project, "a.py"), "w") as f:
+            f.write("one\n")
+        run(d, "ready", "wa", stdin="done a")
+        cand = json.loads(subprocess.check_output([
+            sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project, "prepare", "shared", "--check", "true"], text=True))["candidate"]
+        subprocess.run([sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project, "test", cand, "v"], check=True, capture_output=True)
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        subprocess.run([sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project, "accept", cand], check=True, capture_output=True)
+        subprocess.run([sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project, "commit", cand, "-m", "land a"], check=True, capture_output=True)
+
+        st2 = saved(d)
+        assert st2.get("paused_by") == "milestone-boundary"
+        assert os.path.isfile(os.path.join(d, st2["milestone_boundary"]["record"]))
+        code_res2, _, _ = engine.board(d, "resume")
+        assert code_res2 != 0
+        # bind takeover allowed at boundary, refused after --next
+        run(d, "bind", "a" * 64)
+        run(d, "milestone", "--next", "--context=5000")
+        assert "milestone_boundary" not in saved(d)
+        assert saved(d)["members"]["wb"].get("milestone_held") is None
+        code_bind2, _, _ = engine.board(d, "bind", "b" * 64)
+        assert code_bind2 != 0
+        code_next2, _, _ = engine.board(d, "milestone", "--next")
+        assert code_next2 != 0
+        st_json = json.loads(run(self.swarm, "stats", "--json"))
+        mine = next(r for r in st_json["runs"] if r["name"] == os.path.basename(d))
+        assert len(mine["milestones"]) == 2 and mine["milestones"][0]["stage"] == "accepted" and mine["milestones"][1]["started_context"] == 5000
+
+    def test_cross_milestone_depends_and_accept_narrowing_refused(self):
+        d, _ = self._git_init("detached_checks=off accept=coordinator")
+        run(d, "milestone", "a", "scope=a")
+        run(d, "milestone", "b", "scope=b")
+        run(d, "member", "wa", "milestone=a")
+        code_dep, _, err_dep = engine.board(d, "member", "wb", "milestone=b", "depends=wa")
+        assert code_dep != 0 and "drop depends=" in err_dep
+        code_acc, _, err_acc = engine.board(d, "milestone", "c", "scope=c", "accept=preapproved")
+        assert code_acc != 0 and "never less" in err_acc
 
 
 if __name__ == "__main__":

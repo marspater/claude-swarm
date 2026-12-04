@@ -509,3 +509,16 @@ export const formatAttentionKind = (kind: string) => String(kind || 'note').repl
 const utf8Encoder = new TextEncoder()
 
 export const byteLength = (text: string) => utf8Encoder.encode(text).length
+
+/** Compaction instructions for a milestone boundary, keeping the record JSON verbatim (clipped at 8k). */
+export function milestoneCompact(recordJson: string, recordPath: string, nextName: string, acceptedName: string, pluginRoot: string): string {
+  const clipped = recordJson.length > 8000 ? `${recordJson.slice(0, 7999)}…` : recordJson
+  return [
+    `Compact for milestone ${nextName} after milestone ${acceptedName} landed.`,
+    'Keep the user\'s task, instructions, limits and preferences in their own words.',
+    `Keep the handover record at ${recordPath} verbatim:`,
+    clipped,
+    `Leave out milestone ${acceptedName}'s work beyond the record, file contents, tool output and whatever the board holds.`,
+    `on the next wake read the board, then the record at ${recordPath}, and Read ${pluginRoot}/skills/swarm/SKILL.md again`,
+  ].join('\n\n')
+}

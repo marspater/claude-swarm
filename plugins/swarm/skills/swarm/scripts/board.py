@@ -29,6 +29,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off]  prints the run folder i
        board.py DIR rearm TURN_MS ID...           after agent ID's turn of TURN_MS: wake it again for mentions it left unread
        board.py DIR pause [REASON]                 pause automation while awaiting a decision
        board.py DIR resume [NAME | --budget]       resume automation, or one member its own token budget paused; --budget lifts only a pause the budget set
+       board.py DIR milestone NAME| --next ...     define or update a milestone, or start the next milestone after compaction
        board.py DIR handover NAME                  write a handover record for NAME, reading optional {"dead_ends": [...]} on stdin
        board.py DIR bind KEY                       bind this run to a private lookup key
        board.py .swarm restore KEY                 find the run for a private lookup key
@@ -357,7 +358,7 @@ ARG_COUNTS = {
     "pause": (0, None), "resume": (0, 1), "close": (0, 1), "kill": (0, None), "status": (0, 0), "account": (3, 6), "tail": (0, 1),
     "event": (1, 2), "checks": (0, 1),
     "prune": (0, 2), "sync": (1, 2), "export": (0, 1),
-    "grant": (2, 3), "approve": (1, 1), "handover": (1, 1),
+    "grant": (2, 3), "approve": (1, 1), "handover": (1, 1), "milestone": (1, None),
 }
 READ_COMMANDS = {"show", "status", "plan", "attention", "wake", "export"}
 USAGE = __doc__.split("\n\n")[1]
@@ -427,7 +428,31 @@ def events_of(d):
     return found
 
 
+def hold_milestones(state):
+    """Derive member.milestone_held from state.milestones so it never drifts across saves."""
+    milestones = state.get("milestones") if isinstance(state.get("milestones"), list) else None
+    members = state.get("members") if isinstance(state.get("members"), dict) else {}
+    if not milestones:
+        for member in members.values():
+            if isinstance(member, dict):
+                member.pop("milestone_held", None)
+        return
+    started = {m.get("name") for m in milestones if isinstance(m, dict) and m.get("stage") == "started"}
+    for name, member in members.items():
+        if name == COORDINATOR or not isinstance(member, dict):
+            continue
+        if member.get("killed"):
+            member.pop("milestone_held", None)
+            continue
+        ms = member.get("milestone")
+        if ms and ms not in started:
+            member["milestone_held"] = "1"
+        else:
+            member.pop("milestone_held", None)
+
+
 def save(d, state):
+    hold_milestones(state)
     allocate(state)
     atomic_write(os.path.join(d, "members.json"), json.dumps(state, indent=1))
 
@@ -515,6 +540,7 @@ POLICY = {
     "close": (("user", "coordinator", "preapproved"), "coordinator", "coordinator"),
     "handover": (("on", "off"), "on", "off"),
     "context_cap": (None, "", ""),
+    "milestone_compact": (("on", "off"), "off", "off"),
 }
 CONTEXT_CAP = re.compile(r"[1-9][0-9]{4,6}")
 INIT_ONLY_POLICY = {"accept", "close"}
@@ -533,7 +559,7 @@ LIVE_CHECK = ("queued", "running")
 RERUNNABLE = ("timeout", "infrastructure")
 FAILING = ("exit", "signal", "output-limit", "failing-before")  # a result that is a code failure, as verify.py records it
 UNPOSTED = ("killed", "superseded")  # ends the board itself caused: whoever caused them knows
-NO_RECOVERY = {"checks", "event", "account", "stats", "tail"}
+NO_RECOVERY = {"checks", "event", "account", "stats", "tail", "plan"}
 STOP_WAIT_S, STOP_POLL_S = 5, 0.1
 QUEUED_STALE_S = 60  # a check queued this long with no waiter: none was started, or none can be
 LOG_TAIL = 64 << 10
@@ -561,6 +587,30 @@ def cap(state):
     """Configured context_cap as int, or None when unset or handover is off."""
     val = policy_of(state).get("context_cap", "")
     return int(val) if CONTEXT_CAP.fullmatch(val) else None
+
+
+ACCEPT_ORDER = {"user": 0, "coordinator": 1, "preapproved": 2}
+
+
+def accept_policy(state):
+    """Stricter of policy.accept and the active milestone's accept. Mirrors hooks/roster.ts acceptPolicy."""
+    base = policy_of(state)["accept"]
+    milestones = state.get("milestones") if isinstance(state, dict) and isinstance(state.get("milestones"), list) else []
+    boundary = state.get("milestone_boundary") if isinstance(state, dict) and isinstance(state.get("milestone_boundary"), dict) else None
+    active = None
+    if boundary and boundary.get("accepted"):
+        active = next((m for m in milestones if isinstance(m, dict) and m.get("name") == boundary["accepted"]), None)
+    else:
+        active = next((m for m in milestones if isinstance(m, dict) and m.get("stage") == "started"), None)
+    m_accept = active.get("accept") if isinstance(active, dict) else None
+    if m_accept in ACCEPT_ORDER and ACCEPT_ORDER[m_accept] < ACCEPT_ORDER.get(base, 1):
+        return m_accept
+    return base
+
+
+def landed_commit(candidate):
+    """Return the landed commit of an accepted candidate dict, else None/False."""
+    return isinstance(candidate, dict) and candidate.get("accepted") and (candidate.get("landed") or candidate.get("commit"))
 
 
 def context_stop(kind, cap_val=None):
@@ -712,6 +762,100 @@ def write_handover(d, state, posts, name, reason, successor=None, ready=None, *,
     return record
 
 
+def land_milestone(d, state, posts, candidate, landed):
+    """Settle the started milestone if CANDIDATE landed a new commit for it. Called under board lock."""
+    milestones = state.get("milestones") if isinstance(state.get("milestones"), list) else None
+    if not milestones or not isinstance(candidate, dict):
+        return False
+    cur = next((m for m in milestones if isinstance(m, dict) and m.get("stage") == "started"), None)
+    if cur is None or not isinstance(landed, str) or not COMMIT.fullmatch(landed) or landed == cur.get("base"):
+        return False
+    inputs_map = candidate.get("inputs") if isinstance(candidate.get("inputs"), dict) else {}
+    members = state.get("members") or {}
+    if not any(isinstance(members.get(n), dict) and members[n].get("milestone") == cur.get("name") for n in inputs_map):
+        return False
+    _budget, total = budget_usage(state)
+    cur["stage"] = "accepted"
+    cur["candidate"] = candidate.get("candidate")
+    cur["landed"] = landed
+    cur["spent"] = total - (cur.get("spent_at_start") or 0)
+
+    ready_map = readiness(members, posts)
+    retired = []
+    for name, member in members.items():
+        if name == COORDINATOR or not isinstance(member, dict) or member.get("killed"):
+            continue
+        if member.get("milestone") == cur["name"]:
+            if name in ready_map and ready_map[name].get("revision"):
+                member["stood"] = ready_map[name]["revision"]
+            member["killed"] = "1"
+            member["why"] = "milestone %s accepted" % cur["name"]
+            member["retired_at"] = len(posts)
+            for pop_k in ("wake_claim", "told", "last_nudged_seq", "paused"):
+                member.pop(pop_k, None)
+            retired.append(name)
+
+    planned_list = [m for m in milestones if isinstance(m, dict) and m.get("stage") == "planned"]
+    nxt = planned_list[0] if planned_list else None
+    rec_rel = None
+    if nxt is not None:
+        meta = {}
+        write_handover(
+            d, state, posts, COORDINATOR, "milestone",
+            revision=landed,
+            remaining_scope=[m.get("scope", "") for m in planned_list],
+            milestone=cur["name"],
+            next_milestone={k: nxt.get(k) for k in ("name", "scope", "budget", "accept") if nxt.get(k) is not None},
+            swallow_error=False,
+            out=meta,
+        )
+        rec_rel = os.path.relpath(meta["path"], os.path.abspath(d))
+        cur["record"] = rec_rel
+        state["milestone_boundary"] = {
+            "accepted": cur["name"],
+            "next": nxt["name"],
+            "record": rec_rel,
+            "landed": landed,
+        }
+        if not state.get("paused") or state.get("paused_by") == "milestone-budget":
+            state["paused"] = "milestone %s accepted; milestone %s starts after the coordinator's conversation is compacted" % (cur["name"], nxt["name"])
+            state["paused_by"] = "milestone-boundary"
+
+    m_field = {
+        "name": cur["name"],
+        "stage": "accepted",
+        "next": nxt["name"] if nxt else None,
+        "landed": landed,
+        "record": rec_rel,
+    }
+    if nxt is not None:
+        text = "MILESTONE %s accepted: candidate %s landed as %s. Next: %s (%s). Handover record: %s. The run waits at the boundary until milestone --next." % (
+            cur["name"], candidate.get("candidate"), landed, nxt["name"], nxt.get("scope", ""), rec_rel)
+    else:
+        text = "MILESTONE %s accepted: candidate %s landed as %s. It was the last milestone." % (
+            cur["name"], candidate.get("candidate"), landed)
+    post = {
+        "seq": len(posts) + 1,
+        "agent": COORDINATOR,
+        "text": text,
+        "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "to": [COORDINATOR],
+        "ask": False,
+        "milestone": m_field,
+    }
+    state["pending_post"] = post
+    save(d, state)
+    append_post(d, post)
+    del state["pending_post"]
+    save(d, state)
+    event(d, "milestone", name=cur["name"], stage="accepted", candidate=candidate.get("candidate"),
+          landed=landed, spent=cur["spent"], record=rec_rel, retired=retired,
+          next=nxt["name"] if nxt else None)
+    print("MILESTONE %s accepted at %s%s" % (
+        cur["name"], landed, ("; the run waits at the boundary for %s" % nxt["name"]) if nxt else ""))
+    return True
+
+
 def clean_protected(raw):
     """Normalise a comma-separated protected= policy value."""
     cleaned = []
@@ -761,6 +905,8 @@ def wakes_coordinator(occasion):
             return None
         if post.get("approval"):
             return "approval"
+        if post.get("milestone"):
+            return "milestone"
         if post.get("check"):
             return "route" if post.get("route") else "check"
         if post.get("ask") is True:
@@ -1662,7 +1808,7 @@ PROFILES = {*READ_ONLY, "designer"}
 FAMILIES = ("haiku", "sonnet", "opus", "fable")
 LIMITS = {"max_effort", "advisor", "max_workers", "max_members", "budget", "member_budget", *FAMILIES}
 INHERITED = ("role", "group", "profile", "writes", "depends", "after", "owns", "paths", "model", "effort", "consult", "size", "reviews",
-             "after_checks")
+             "after_checks", "milestone")
 MEMBER_FIELDS = {*INHERITED, "backend", "id", "killed", "isolated", "budget", "why"}  # why: the reason it was retired
 # The budget a run gets from its planned team, in charged tokens, until the user names one. A piece costs what its
 # type usually spends, times the size the coordinator read from the task and the effort it runs at.
@@ -1757,8 +1903,7 @@ def run_start(d, repo, start):
         except (OSError, ValueError):
             return {}
     start = start or read(verify.START_FILE).get("head")
-    landed = read(VERIFICATION_FILE)
-    landed = landed.get("accepted") and (landed.get("landed") or landed.get("commit"))
+    landed = landed_commit(read(VERIFICATION_FILE))
     found = [commit for commit in (start, landed) if isinstance(commit, str) and COMMIT.fullmatch(commit)
              and verify.git(repo, "cat-file", "-e", commit + "^{commit}", optional=True) is not None]
     if len(found) == 2 and is_ancestor(repo, found[0], found[1]):
@@ -2369,11 +2514,12 @@ def runnable(name, members, posts, ready, held=()):
     a verifier once every non-consultant worker is, once a worker its reviews= names is, or once a post after its
     brief asks it for an early review. Never a verifier HELD waits for the detached checks (held_verifiers)."""
     member = members[name]
-    if name in held:
+    if name in held or member.get("milestone_held") == "1":
         return False
     if member.get("role") != "verifier":
         return not unmet(member, members, ready)
-    if all(n in ready for n, e in team_of(members).items() if e.get("role") == "worker" and e.get("consult") != "1"):
+    if all(n in ready for n, e in team_of(members).items()
+           if e.get("role") == "worker" and e.get("consult") != "1" and e.get("milestone_held") != "1"):
         return True
     # With reviews= it reviews each named worker's READY as it arrives: one of them standing is work for it.
     watched = set(filter(None, member.get("reviews", "").split(",")))
@@ -3472,6 +3618,19 @@ def account(d, args):
     if paused:
         state["paused"], state["paused_by"] = spent(budget), "budget"
     result = {"title": state["title"], "total": total, "budget": budget, "paused": paused}
+    if not state.get("paused"):
+        for ms in (state.get("milestones") if isinstance(state.get("milestones"), list) else ()):
+            if isinstance(ms, dict) and ms.get("stage") == "started" and ms.get("budget"):
+                ms_used = total - (ms.get("spent_at_start") or 0)
+                if ms_used >= ms["budget"]:
+                    state["paused"] = ("milestone %s budget of %s spent; raise it with milestone %s "
+                                       "--raise budget=<tokens> (the user's figure), then resume"
+                                       % (ms["name"], f"{ms['budget']:,}", ms["name"]))
+                    state["paused_by"] = "milestone-budget"
+                    ms["overrun"] = True
+                    result["milestone_paused"] = ms["name"]
+                    event(d, "milestone", name=ms["name"], stage="overrun", budget=ms["budget"], used=ms_used)
+                break
     # Older runs stored only True for a recorded report, with no amount to echo on a retry.
     if type(turns[turn]) is int:
         result["accepted"] = turns[turn]
@@ -3482,7 +3641,7 @@ def account(d, args):
                 and own and used_by(state, member) >= own and not member.get("paused")):
             member["paused"] = spent(own)
             result["member_paused"] = name
-    if recorded or paused or "member_paused" in result:
+    if recorded or paused or "member_paused" in result or "milestone_paused" in result:
         save(d, state)
     if recorded:  # once the roster holds the charge: a retry after a failed save is this step's one line, not its second
         name = next((n for n, m in state["members"].items() if n != COORDINATOR and m.get("id") and actor in usage_keys(m)), actor)
@@ -3678,7 +3837,35 @@ def run_stats(path):
         "reconstruction": reconstruction_stats(members, log),
         "workers": sum(1 for name, m in members.items()
                        if name != COORDINATOR and m.get("role") == "worker" and (m.get("id") or m.get("spent_as"))),
+        "milestones": milestone_stats(state, log),
     }
+
+
+def milestone_stats(state, log):
+    """Per-milestone stats with started_context and end_context from events.jsonl."""
+    rows = []
+    for ms in (state.get("milestones") if isinstance(state.get("milestones"), list) else ()):
+        if not isinstance(ms, dict):
+            continue
+        name = ms.get("name")
+        start_ctx = next((e.get("context") for e in log
+                          if e.get("kind") == "milestone" and e.get("name") == name and e.get("stage") == "started"), None)
+        end_ctx = None
+        for ev in log:
+            if ev.get("kind") == "milestone" and ev.get("name") == name and ev.get("stage") == "accepted":
+                break
+            if ev.get("kind") == "step" and ev.get("actor") == COORDINATOR and type(ev.get("held")) is int:
+                end_ctx = ev["held"]
+        rows.append({
+            "name": name,
+            "stage": ms.get("stage"),
+            "budget": ms.get("budget"),
+            "spent": ms.get("spent"),
+            "started_context": start_ctx,
+            "end_context": end_ctx,
+            "overrun": bool(ms.get("overrun")),
+        })
+    return rows
 
 
 def reconstruction_stats(members, log):
@@ -4243,10 +4430,19 @@ def main(argv):
         state, posts = load(d, repair=lock_mode == fcntl.LOCK_EX)
         if lock_mode == fcntl.LOCK_EX and cmd not in NO_RECOVERY:
             recover_checks(d, state, posts)  # the next board command after a restart: the pane asks every 2 s
+        if lock_mode == fcntl.LOCK_EX and cmd not in (READ_COMMANDS | {"account", "event", "tail", "checks"}):
+            try:
+                with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as vf:
+                    vc = json.load(vf)
+            except (OSError, ValueError):
+                vc = None
+            landed = landed_commit(vc)
+            if landed and land_milestone(d, state, posts, vc, landed):
+                state, posts = load(d, repair=False)
         members = state["members"]
         budget, total = budget_usage(state)
         over_budget = bool(budget and total >= budget)
-        if state.get("closed") and cmd in {"member", "started", "replace", "post", "verdict", "limit", "retry", "pause", "resume", "handover"}:
+        if state.get("closed") and cmd in {"member", "started", "replace", "post", "verdict", "limit", "retry", "pause", "resume", "handover", "milestone"}:
             sys.exit("the run is closed")
 
         def unread(name):
@@ -4274,7 +4470,7 @@ def main(argv):
                 recipients = [name for name in recipients if name in named or subject not in dependencies(members[name])
                               or not unmet(members[name], members, current)]
                 post["to"] = recipients
-                if any(entry.get("role") == "worker" and entry.get("consult") != "1" and name not in current
+                if any(entry.get("role") == "worker" and entry.get("consult") != "1" and entry.get("milestone_held") != "1" and name not in current
                        for name, entry in team_of(members).items()):
                     # A verifier hears before the last READY only of the workers its reviews= names: reviewed while
                     # the worker's context is still warm, at the price of one verifier wake for each.
@@ -4463,7 +4659,7 @@ def main(argv):
                 # report or withdrawal posted since, is new work it does not see.
                 # An observer the candidate left out, by verify.observers' own rule, is no worker registered since.
                 left_out = [name for name, entry in team_of(members).items()
-                            if entry.get("role") == "worker" and entry.get("consult") != "1" and name not in held_in]
+                            if entry.get("role") == "worker" and entry.get("consult") != "1" and entry.get("milestone_held") != "1" and name not in held_in]
                 owing = {owner for found in ledger(state, posts).values() if found["open"] for owner in found["owners"]}
                 watching = verify.observers(members, [*(n for n in held_in if n in members), *left_out], owing)
                 is_new = (any(p["seq"] > state.get("accepted_seq", 0) and p.get("kind") in {"ready", "revise"} for p in posts)
@@ -4921,6 +5117,10 @@ def main(argv):
                 isolated = args[3].partition("=")[2]
             if member.get("killed") or name == COORDINATOR:
                 sys.exit("the assignment is no longer active")
+            if member.get("milestone_held") == "1":
+                cur_ms = next((m.get("name") for m in (state.get("milestones") or []) if m.get("stage") == "started"), "current")
+                sys.exit("@%s belongs to milestone %s, which starts once milestone %s is accepted, its commit has landed and `milestone --next` has run"
+                         % (name, member.get("milestone"), cur_ms))
             validate_member(name, member, {"id": address}, members)
             if member.get("id") == address:
                 dirty = False
@@ -4980,6 +5180,24 @@ def main(argv):
                 readdressed(state, member)
                 if "isolated" not in changes:
                     member.pop("isolated", None)
+            milestones = state.get("milestones") if isinstance(state.get("milestones"), list) else []
+            if "milestone" in changes:
+                ms_name = changes["milestone"]
+                if not ms_name:
+                    if milestones and member.get("role", "worker") == "worker":
+                        sys.exit("milestone= cannot be empty for a worker while milestones exist")
+                    member.pop("milestone", None)
+                else:
+                    target_ms = next((m for m in milestones if isinstance(m, dict) and m.get("name") == ms_name), None)
+                    if target_ms is None or target_ms.get("stage") == "accepted":
+                        sys.exit("milestone %s does not exist or was already accepted" % ms_name)
+                    if (changes.get("id") or member.get("id")) and target_ms.get("stage") != "started":
+                        sys.exit("@%s has an agent id and cannot move to milestone %s (stage %s)" % (name, ms_name, target_ms.get("stage")))
+            elif created and milestones and changes.get("role", member.get("role", "worker")) != "verifier":
+                default_ms = next((m["name"] for m in milestones if isinstance(m, dict) and m.get("stage") == "started"), None) or next(
+                    (m["name"] for m in milestones if isinstance(m, dict) and m.get("stage") == "planned"), None)
+                if default_ms:
+                    changes["milestone"] = default_ms
             if member.get("profile") in READ_ONLY and "profile" in changes and changes["profile"] not in READ_ONLY and "writes" not in changes:
                 member.pop("writes", None)  # a specialist turned worker or designer writes again unless told otherwise
             waited = set(dependencies(previous))
@@ -4996,6 +5214,11 @@ def main(argv):
                 if standing and "killed" not in previous:
                     member["stood"] = standing  # the commit that counted when it left: work built on it stays good
             validate_member(name, member, changes, members)
+            hold_milestones(state)
+            if changes.get("id") and member.get("milestone_held") == "1":
+                cur_ms = next((m.get("name") for m in (state.get("milestones") or []) if m.get("stage") == "started"), "current")
+                sys.exit("@%s belongs to milestone %s, which starts once milestone %s is accepted, its commit has landed and `milestone --next` has run"
+                         % (name, member.get("milestone"), cur_ms))
             if changes.get("id"):  # after validation, which takes any effort= as named: one left empty comes from the size
                 started_as(member)
             if changes.get("group") in {"", "-"}:
@@ -5009,6 +5232,11 @@ def main(argv):
                              "board.py DIR replace OLD NEW model=fable effort=medium")
                 if effort_of(member) != "medium":
                     sys.exit("a Fable investigator runs at medium effort")
+            if "depends" in changes or "milestone" in changes:
+                deps = dependencies(member)
+                if member.get("milestone"):
+                    if any(members.get(dep, {}).get("milestone") != member.get("milestone") for dep in deps if dep in members):
+                        sys.exit("a later milestone waits for the earlier one by itself: drop depends=")
             if "depends" in changes:
                 deps = dependencies(member)
                 member["depends"] = ",".join(deps)
@@ -5061,14 +5289,14 @@ def main(argv):
                          if name in soft(entry) and n not in through and not unmet(entry, members, through)]
                 old_members = {**members, name: previous}
                 old_ready = readiness(old_members, posts)
-                workers = {w for w, e in team_of(members).items() if e.get("role") == "worker" and e.get("consult") != "1"}
+                workers = {w for w, e in team_of(members).items() if e.get("role") == "worker" and e.get("consult") != "1" and e.get("milestone_held") != "1"}
                 # A member that never started and posted nothing held nothing the verifier has: a verifier addressed
                 # since the newest READY already has the work. Seen live: retiring one woke the verifier only to answer
                 # that nothing changes, and its hand-back woke the coordinator.
                 started = previous.get("id") or any(p["agent"] == name for p in posts)
                 newest = max((p["seq"] for p in through.values()), default=0)
                 if workers and workers <= through.keys() and any(
-                    e.get("role") == "worker" and e.get("consult") != "1" and w not in old_ready
+                    e.get("role") == "worker" and e.get("consult") != "1" and e.get("milestone_held") != "1" and w not in old_ready
                     for w, e in team_of(old_members).items()
                 ):
                     freed.extend(n for n, entry in team_of(members).items() if entry.get("role") == "verifier" and (
@@ -5275,6 +5503,162 @@ def main(argv):
                 print("  note: no token budget is set. `limit budget=<tokens>` pauses the run when it is spent")
             if len(team) > 1:
                 print("  note: a post to @all wakes all %d members for a turn each. Mention a name or a group when fewer need it" % len(team))
+            for ms in (state.get("milestones") if isinstance(state.get("milestones"), list) else ()):
+                if not isinstance(ms, dict):
+                    continue
+                ms_b = ms.get("budget")
+                if ms.get("stage") == "accepted":
+                    ms_u = ms.get("spent", 0)
+                elif ms.get("stage") == "started":
+                    ms_u = total - (ms.get("spent_at_start") or 0)
+                else:
+                    ms_u = 0
+                b_txt = (" budget %d, used %d" % (ms_b, ms_u)) if ms_b else ""
+                a_txt = (" accept %s" % ms["accept"]) if ms.get("accept") else ""
+                print("  milestone %s %s%s%s" % (ms["name"], ms["stage"], b_txt, a_txt))
+
+        elif cmd == "milestone":
+            if args[0] == "--next":
+                ctx_val = None
+                for extra_a in args[1:]:
+                    if re.fullmatch(r"--context=[0-9]{1,15}", extra_a):
+                        ctx_val = int(extra_a.partition("=")[2])
+                    else:
+                        sys.exit("milestone --next accepts only --context=N")
+                boundary = state.get("milestone_boundary")
+                if not isinstance(boundary, dict) or not boundary.get("next"):
+                    sys.exit("no milestone boundary is pending")
+                nxt_name = boundary["next"]
+                milestones = state.get("milestones") if isinstance(state.get("milestones"), list) else []
+                nxt = next((m for m in milestones if isinstance(m, dict) and m.get("name") == nxt_name), None)
+                if nxt is None:
+                    sys.exit("next milestone %s not found" % nxt_name)
+                if ctx_val is None:
+                    for ev in reversed(events_of(d)):
+                        if ev.get("kind") == "step" and ev.get("actor") == COORDINATOR and type(ev.get("held")) is int:
+                            ctx_val = ev["held"]
+                            break
+                nxt["stage"] = "started"
+                nxt["base"] = state.get("start")
+                nxt["spent_at_start"] = total
+                nxt["started_seq"] = len(posts)
+                rec_rel = boundary.get("record")
+                state.pop("milestone_boundary", None)
+                if state.get("paused_by") == "milestone-boundary":
+                    state.pop("paused", None)
+                    state.pop("paused_by", None)
+                seq_next = len(posts) + 1
+                event(d, "milestone", name=nxt_name, stage="started", context=ctx_val,
+                      base=nxt["base"], budget=nxt.get("budget"), seq=seq_next)
+                save(d, state)
+                unstarted = [n for n, m in members.items()
+                             if n != COORDINATOR and not m.get("killed") and m.get("milestone") == nxt_name and not m.get("id")]
+                m_list_str = " ".join("@" + n for n in unstarted) or "none"
+                rec_part = (" Handover record: %s." % rec_rel) if rec_rel else ""
+                post = {
+                    "seq": seq_next,
+                    "agent": COORDINATOR,
+                    "text": "MILESTONE %s started (%s). Start its members: %s.%s" % (
+                        nxt_name, nxt.get("scope", ""), m_list_str, rec_part),
+                    "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    "to": [COORDINATOR],
+                    "ask": False,
+                    "milestone": {"name": nxt_name, "stage": "started", "record": rec_rel},
+                }
+                state["pending_post"] = post
+                save(d, state)
+                append_post(d, post)
+                del state["pending_post"]
+                save(d, state)
+                print("milestone %s started: %s have no agent yet" % (nxt_name, m_list_str))
+            else:
+                if not state.get("start"):
+                    sys.exit("milestones need a Git project with a commit: each boundary is a commit")
+                ms_name = args[0]
+                if not NAME.fullmatch(ms_name):
+                    sys.exit("invalid milestone name: %s" % ms_name)
+                raising = "--raise" in args[1:]
+                given = assignments([a for a in args[1:] if a != "--raise"], {"scope", "budget", "accept"})
+                milestones = state.setdefault("milestones", [])
+                existing = next((m for m in milestones if isinstance(m, dict) and m.get("name") == ms_name), None)
+                if existing is not None and existing.get("stage") == "accepted":
+                    sys.exit("milestone %s was accepted; its record no longer changes" % ms_name)
+                if existing is None and not (given.get("scope") or "").strip():
+                    sys.exit("scope= is required when creating a milestone")
+                if "scope" in given:
+                    sc = plain(given["scope"], "scope", 500)
+                    if not sc or "\n" in sc:
+                        sys.exit("scope= must be a nonempty single line of at most 500 characters")
+                else:
+                    sc = existing["scope"]
+                if "budget" in given:
+                    b_raw = given["budget"]
+                    if b_raw in ("", "0"):
+                        new_budget = None
+                    elif re.fullmatch(r"[0-9]{1,15}", b_raw):
+                        new_budget = int(b_raw)
+                    else:
+                        sys.exit("budget= takes a non-negative integer token count (0 or empty clears it)")
+                else:
+                    new_budget = existing.get("budget") if existing else None
+                if "accept" in given:
+                    a_raw = given["accept"]
+                    if a_raw == "":
+                        new_accept = None
+                    elif a_raw in ACCEPT_ORDER:
+                        pol_accept = policy_of(state)["accept"]
+                        if ACCEPT_ORDER[a_raw] > ACCEPT_ORDER.get(pol_accept, 1):
+                            sys.exit("a milestone's accept= may ask for more approval than the run's policy (%s), never less" % pol_accept)
+                        new_accept = a_raw
+                    else:
+                        sys.exit("accept= takes user, coordinator, preapproved, or empty")
+                else:
+                    new_accept = existing.get("accept") if existing else None
+                if existing is not None and existing.get("stage") == "started":
+                    cur_b = existing.get("budget")
+                    used_ms = total - (existing.get("spent_at_start") or 0)
+                    if not raising and ((cur_b is not None and new_budget is None) or (new_budget is not None and (cur_b is None or new_budget > cur_b))):
+                        sys.exit("raising milestone %s's budget requires --raise (only with the user's figure)" % ms_name)
+                    if new_budget is not None and 0 < new_budget <= used_ms:
+                        sys.exit("milestone %s has used %d tokens, so budget=%d would pause it at once" % (ms_name, used_ms, new_budget))
+                if existing is None:
+                    is_first = len(milestones) == 0
+                    entry = {"name": ms_name, "scope": sc, "stage": "started" if is_first else "planned"}
+                    if new_budget is not None:
+                        entry["budget"] = new_budget
+                    if new_accept is not None:
+                        entry["accept"] = new_accept
+                    if is_first:
+                        entry["base"] = state["start"]
+                        entry["spent_at_start"] = total
+                        entry["started_seq"] = len(posts)
+                        for m_n, m_e in members.items():
+                            if m_n != COORDINATOR and not m_e.get("killed") and m_e.get("role", "worker") != "verifier" and not m_e.get("milestone"):
+                                m_e["milestone"] = ms_name
+                        event(d, "milestone", name=ms_name, stage="started", context=None,
+                              base=entry["base"], budget=new_budget, seq=None)
+                    milestones.append(entry)
+                else:
+                    existing["scope"] = sc
+                    if new_budget is None:
+                        existing.pop("budget", None)
+                    else:
+                        existing["budget"] = new_budget
+                    if new_accept is None:
+                        existing.pop("accept", None)
+                    else:
+                        existing["accept"] = new_accept
+                save(d, state)
+                if budget:
+                    total_ms_b = sum(m.get("budget") or 0 for m in milestones if isinstance(m, dict))
+                    if total_ms_b > budget:
+                        print("note: sum of milestone budgets (%d) exceeds run budget (%d)" % (total_ms_b, budget))
+                for ms in milestones:
+                    ms_b = ms.get("budget")
+                    ms_u = ms.get("spent", 0) if ms.get("stage") == "accepted" else (total - (ms.get("spent_at_start") or 0)) if ms.get("stage") == "started" else 0
+                    b_txt = (" budget %d, used %d" % (ms_b, ms_u)) if ms_b else ""
+                    a_txt = (" accept %s" % ms["accept"]) if ms.get("accept") else ""
+                    print("milestone %s %s%s%s" % (ms["name"], ms["stage"], b_txt, a_txt))
 
         elif cmd == "attention":
             if args and args != ["--json"]:
@@ -5543,10 +5927,10 @@ def main(argv):
             what = args[0]
             if what not in ("accept", "close"):
                 sys.exit("approve takes accept or close")
-            pol = policy_of(state)
             if what == "accept":
-                if pol["accept"] != "user":
-                    sys.exit("accept is not the user's under this run's policy (accept=%s): nothing to approve" % pol["accept"])
+                eff_accept = accept_policy(state)
+                if eff_accept != "user":
+                    sys.exit("accept is not the user's under this run's policy (accept=%s): nothing to approve" % eff_accept)
                 cand = ready_to_accept(d)
                 if cand is None:
                     sys.exit("no candidate is ready to accept")
@@ -5556,6 +5940,7 @@ def main(argv):
                 print("approved accept %s" % cand)
                 land(cand, by="user")
             else:
+                pol = policy_of(state)
                 if pol["close"] != "user":
                     sys.exit("close is not the user's under this run's policy (close=%s): nothing to approve" % pol["close"])
                 state.setdefault("approved", {})["close"] = True
@@ -5860,10 +6245,10 @@ def main(argv):
                 event(d, "transition", what="grant-refused", member=sender, path=grant_refused[0],
                       why=grant_refused[1], seq=post["seq"])
             if passed:
-                pol = policy_of(state)
+                eff_accept = accept_policy(state)
                 event(d, "transition", what="ready-to-accept", candidate=passed["candidate"],
-                      verifier=sender, accept=pol["accept"])
-                if pol["accept"] == "preapproved" and not passed.get("partial"):
+                      verifier=sender, accept=eff_accept)
+                if eff_accept == "preapproved" and not passed.get("partial"):
                     land(passed["candidate"], by="engine")
             # An answer that cites nothing closes nothing: said now, it is corrected in the same step.
             still = [(seq, asker) for seq, asker, asked in unanswered(members, [*posts, post])
@@ -6591,7 +6976,7 @@ def main(argv):
             path = binding_file(os.path.dirname(os.path.abspath(d)), args[0])
             if not RUN_NAME.fullmatch(os.path.basename(os.path.abspath(d))):
                 sys.exit("invalid run folder")
-            if state.get("binding") not in (None, args[0]):
+            if state.get("binding") not in (None, args[0]) and not state.get("milestone_boundary"):
                 sys.exit("another conversation owns this run")
             if state.get("closed"):
                 if state.get("binding") != args[0]:
@@ -6627,6 +7012,16 @@ def main(argv):
                     # The resume that follows a budget raise lifts only what the budget stopped.
                     sys.exit("the run is paused for another reason (%s), which a budget raise does not lift: it stays "
                              "paused until the coordinator resumes it" % state["paused"])
+                if state.get("paused_by") == "milestone-boundary":
+                    cur_b = state.get("milestone_boundary") or {}
+                    sys.exit("the run waits at the boundary after milestone %s: `milestone --next` starts %s (the hooks run it once the conversation is compacted)"
+                             % (cur_b.get("accepted", ""), cur_b.get("next", "the next milestone")))
+                started_ms = next((m for m in (state.get("milestones") or []) if isinstance(m, dict) and m.get("stage") == "started"), None)
+                if started_ms and started_ms.get("budget"):
+                    ms_used = total - (started_ms.get("spent_at_start") or 0)
+                    if ms_used >= started_ms["budget"]:
+                        sys.exit("milestone %s has used %d of its %d tokens: raise it first, milestone %s --raise budget=<tokens>"
+                                 % (started_ms["name"], ms_used, started_ms["budget"], started_ms["name"]))
                 if over_budget:
                     sys.exit(f"token budget spent ({total} of {budget}); raise it with limit before resuming")
                 # A pause refuses a member's next tool call, so one in the middle of its work ended its turn there
@@ -6640,7 +7035,8 @@ def main(argv):
                 # A verifier is told of the work once every worker is ready (see `ready`): before that it was not
                 # reviewing anything a pause could have stopped.
                 unverified = any(p["seq"] > verified_seq for n, p in ready.items() if members.get(n, {}).get("consult") != "1") and all(
-                    name in ready for name, entry in team_of(members).items() if entry.get("role") == "worker" and entry.get("consult") != "1")
+                    name in ready for name, entry in team_of(members).items()
+                    if entry.get("role") == "worker" and entry.get("consult") != "1" and entry.get("milestone_held") != "1")
                 # A candidate, partial ones included, whose reports are all still current: a verifier asked to test it
                 # that has posted no verdict on it was stopped in the middle of that review.
                 try:
@@ -6664,7 +7060,7 @@ def main(argv):
                         and (not p.get("rejects") or set(p["rejects"]) & set(candidate["inputs"])) for p in posts)
 
                 halted = [name for name, member in team_of(members).items() if member.get("id") and not member.get("paused")
-                          and name not in asking and (
+                          and member.get("milestone_held") != "1" and name not in asking and (
                     (member.get("role") == "worker" and name not in ready and not unmet(member, members, ready)
                      and reports.get(name, {}).get("kind") != "finding" and (not unread(name) or bool(member.get("told", {}).get("ended"))))
                     or (member.get("role") == "verifier" and (bool(member.get("told", {}).get("ended"))

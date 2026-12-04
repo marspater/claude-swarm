@@ -25,7 +25,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import GIT_ENV_STRIP, atomic_write, clean_env, git  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import close_by_policy, detached, event, policy_of, verdict_word, dependencies, latest_reports, ledger, load, load_state, private, readiness, save, shown, unfenced, withdrawn_in
+from board import accept_policy, close_by_policy, detached, event, land_milestone, policy_of, verdict_word, dependencies, latest_reports, ledger, load, load_state, private, readiness, save, shown, unfenced, withdrawn_in
 
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
 
@@ -337,6 +337,7 @@ def inputs(run, mode, subset=None, *, allow_closed=False, among=None):
     owing = {owner for finding in ledger(state, posts).values() if finding["open"] for owner in finding["owners"]}
     workers = [name for name, member in members.items()
                if member.get("role") == "worker" and not member.get("killed") and member.get("consult") != "1"
+               and member.get("milestone_held") != "1"
                and (among is None or name in among or (name not in ready and name in owing))]
     stray = sorted(set(subset or ()) - set(workers))
     if stray:
@@ -3053,9 +3054,10 @@ def commit(run, project, identifier, message):
             try:
                 save_candidate(run, candidate)
                 # The run's start too, as `accept` keeps it: the next `prepare` replaces verification.json, READY or not.
-                state = load_state(run)
+                state, posts = load(run)
                 state["start"] = revision
                 save(run, state)
+                land_milestone(run, state, posts, candidate, revision)
             except (OSError, ValueError) as error:
                 # The commit is published and its recovery record gone: failing here would hide a landing that happened.
                 # Without the note, the next dispatch prepares a candidate anew, which is the only cost.
@@ -3103,7 +3105,7 @@ def accept(run, project, identifier):
             raise ValueError("the candidate's checkout changed since it was prepared (a submodule filled in or emptied?); "
                              "prepare and test a new candidate")
         state, posts = load(run)
-        if policy_of(state)["accept"] == "user" and (state.get("approved") or {}).get("accept") != identifier:
+        if accept_policy(state) == "user" and (state.get("approved") or {}).get("accept") != identifier:
             raise ValueError(f"accept is the user's under this run's policy: tell them candidate {identifier} passed; "
                              f"they approve it by typing /swarm-approve accept")
         verifier = candidate["verified_by"]
@@ -3180,7 +3182,15 @@ def accept(run, project, identifier):
         save(run, state)
         candidate["accepted"] = True
         save_candidate(run, candidate)
+        milestone_note = ""
+        if candidate.get("mode") == "isolated" and candidate.get("commit"):
+            try:
+                land_milestone(run, *load(run), candidate, candidate["commit"])
+            except (OSError, ValueError) as error:
+                milestone_note = f"note: the candidate was accepted, but its milestone could not be settled ({error}); the next board command settles it"
     print(f"ACCEPTED {identifier} {candidate['commit'] or candidate['digest']}")
+    if milestone_note:
+        print(milestone_note, file=sys.stderr)
     if guidance:
         print(guidance)
     integration = candidate.get("worktree") or candidate["path"]

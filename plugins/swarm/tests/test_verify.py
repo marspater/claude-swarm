@@ -5292,5 +5292,71 @@ class M2AcceptClosePolicy(unittest.TestCase):
         self.assertTrue(any(p.get("approval") == {"what": "close"} for p in posts))
 
 
+class M4VerifyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+
+    def _git_project(self, extra=""):
+        proj = os.path.join(self.root, f"p{len(os.listdir(self.root))}")
+        os.makedirs(os.path.join(proj, "src"), exist_ok=True)
+        git = lambda *a: subprocess.check_output(["git", "-C", proj, *a], text=True).strip()
+        git("init", "-q")
+        git("config", "user.email", "t@t")
+        git("config", "user.name", "t")
+        with open(os.path.join(proj, "src", "a.py"), "w") as f:
+            f.write("zero\n")
+        git("add", "src/a.py")
+        git("commit", "-q", "-m", "init")
+        d = subprocess.check_output([
+            sys.executable, SCRIPTS / "board.py", os.path.join(proj, ".swarm", "m4"), "init", f"M4 {extra}".strip(),
+        ], text=True).strip()
+        return proj, d, git
+
+    def test_land_milestone_call_sites_and_held_inputs(self):
+        b = lambda d, *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
+        proj, d, git = self._git_project("detached_checks=off")
+        b(d, "milestone", "a", "scope=phase a")
+        b(d, "milestone", "b", "scope=phase b")
+        b(d, "member", "wa", "milestone=a")
+        b(d, "member", "wb", "milestone=b")
+        b(d, "member", "v", "role=verifier")
+        with open(os.path.join(proj, "src", "a.py"), "w") as f:
+            f.write("one\n")
+        b(d, "ready", "wa", text="done a")
+        cand = json.loads(subprocess.check_output([
+            sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "shared", "--check", "true"], text=True))["candidate"]
+        subprocess.run([sys.executable, SCRIPTS / "verify.py", d, proj, "test", cand, "v"], check=True, capture_output=True)
+        verdict = json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}})
+        subprocess.run([sys.executable, SCRIPTS / "board.py", d, "verdict", "v"], input=verdict, text=True, check=True, capture_output=True)
+        subprocess.run([sys.executable, SCRIPTS / "verify.py", d, proj, "accept", cand], check=True, capture_output=True)
+        assert json.loads((Path(d) / "members.json").read_text())["milestones"][0]["stage"] == "started"
+        subprocess.run([sys.executable, SCRIPTS / "verify.py", d, proj, "commit", cand, "-m", "land a"], check=True, capture_output=True)
+        st = json.loads((Path(d) / "members.json").read_text())
+        assert st["milestones"][0]["stage"] == "accepted"
+        assert st["milestone_boundary"]["next"] == "b"
+
+        proj2, d2, git2 = self._git_project("detached_checks=off")
+        b(d2, "milestone", "a", "scope=phase a")
+        b(d2, "milestone", "b", "scope=phase b")
+        b(d2, "member", "wa", "milestone=a")
+        b(d2, "member", "wb", "milestone=b")
+        b(d2, "member", "v", "role=verifier")
+        with open(os.path.join(proj2, "src", "a.py"), "w") as f:
+            f.write("iso\n")
+        git2("add", "src/a.py")
+        git2("commit", "-q", "-m", "iso change")
+        ci = git2("rev-parse", "HEAD")
+        b(d2, "ready", "wa", ci, text="done iso")
+        cand2 = json.loads(subprocess.check_output([
+            sys.executable, SCRIPTS / "verify.py", d2, proj2, "prepare", "isolated", "--check", "true"], text=True))["candidate"]
+        subprocess.run([sys.executable, SCRIPTS / "verify.py", d2, proj2, "test", cand2, "v"], check=True, capture_output=True)
+        verdict2 = json.dumps({"outcome": "pass", "candidate": cand2, "rejects": [], "findings": [], "rulings": {}})
+        subprocess.run([sys.executable, SCRIPTS / "board.py", d2, "verdict", "v"], input=verdict2, text=True, check=True, capture_output=True)
+        subprocess.run([sys.executable, SCRIPTS / "verify.py", d2, proj2, "accept", cand2], check=True, capture_output=True)
+        assert json.loads((Path(d2) / "members.json").read_text())["milestones"][0]["stage"] == "accepted"
+
+
 if __name__ == "__main__":
     unittest.main()
