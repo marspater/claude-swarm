@@ -11329,13 +11329,13 @@ async function checkRun($: Engine, on: On) {
     v: { role: 'verifier', last_read_seq: 0 },
   } }
   const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [{ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }]
-  const files = { check: null as Record<string, unknown> | null, verification: '' }
+  const files = { check: null as Record<string, unknown> | null, gates: [] as Record<string, unknown>[], verification: '' }
   const { seen, answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state), read: path => path.endsWith('/verification.json') ? files.verification : undefined })
   on('process.run', (_, e) => {
     const stdout = board(e)
     if (e.argv[3] === 'claim') return answer('a'.repeat(32))
     if (e.argv[3] === 'post') return answer(`posted #${list.length + 1} -> coordinator\n`)
-    return answer(e.argv[3] === 'attention' ? JSON.stringify({ items: [], members: {}, check: files.check }) : stdout)
+    return answer(e.argv[3] === 'attention' ? JSON.stringify({ items: [], members: {}, check: files.check, gates: files.gates }) : stdout)
   })
   on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'completed' }] as never }))
   on('session.send', () => ({ isDelivered: true }))
@@ -11370,6 +11370,22 @@ test('a failure the board routed to a worker wakes it as route', async ($, on) =
   list.push({ agent: 'coordinator', to: ['parser'], text: '@parser NOT PASSED', ask: false, outcome: 'fail', rejects: ['parser'], check: { ...CHECKED, state: 'code-failure' }, route: 'one-owner' })
   await clock.advance(2000)
   expect(wakes()).toContainEqual({ member: 'parser', trigger: 'route', source: '#2' })
+})
+
+test('a gate failure post to a worker wakes it with trigger gate and no coordinator wake', async ($, on) => {
+  const { list, clock, wakes } = await checkRun($, on)
+  list.push({ agent: 'coordinator', to: ['parser'], text: '@parser NOT PASSED', ask: false, outcome: 'fail', rejects: ['parser'], gate: { member: 'parser', seq: 1, commit: 'a'.repeat(40), token: 'gt1', state: 'code-failure' } })
+  await clock.advance(2000)
+  await clock.advance(12_000)
+  expect(wakes().filter(wake => (wake as { member: string }).member === 'coordinator')).toEqual([])
+  expect(wakes()).toContainEqual({ member: 'parser', trigger: 'gate', source: '#2' })
+})
+
+test('while gates are open, no stall wake fires even when every worker is idle', async ($, on) => {
+  const { files, clock, wakes } = await checkRun($, on)
+  files.gates = [{ member: 'parser', seq: 1, commit: 'a'.repeat(40), state: 'running', token: 'gt1', queued: 1, started: 2 }]
+  for (let i = 0; i < 6; i++) await clock.advance(12_000)
+  expect(wakes()).toEqual([])
 })
 
 // Checks still running are the run's work: the last READY waits as routine, nobody is called stalled, and a turn end

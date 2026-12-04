@@ -7,7 +7,7 @@ import { COMMITTING, COORDINATOR_READ, RUN, boardCalls, type ParsedBoardCall, ru
 import { VERIFY_CHECKS_DENIAL, actsAsAnother, blocksRelativeBoardLimit, runsVerifyChecks, commitsInSharedCheckout, hasHiddenBoardLimit, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
-import { CONTEXT_EARLY, CONTEXT_STOP, END, KEPT, advisorSpent, budgetOf, contextState, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, unreadWake } from './roster'
+import { CONTEXT_EARLY, CONTEXT_STOP, END, KEPT, advisorSpent, budgetOf, contextState, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, isGating, unreadWake } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf } from './palette'
 import { MEMBER_BEE_SIZE, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -1353,7 +1353,8 @@ async function deliver(
         const { isDelivered } = await $.session.send({ to: native ? teammateName(id) : { agentId: id }, text })
         if (isDelivered) {
           // A failure the board routed to this member is that wake's cause, by the post's `route` field.
-          logEvent($, dir, 'wake', { member: name, trigger: posts.find(post => post.seq === seq)?.route ? 'route' : 'mention', source: `#${seq}` })
+          const hit = posts.find(post => post.seq === seq)
+          logEvent($, dir, 'wake', { member: name, trigger: hit?.gate ? 'gate' : hit?.route ? 'route' : 'mention', source: `#${seq}` })
           await boardCommand($, dir, ['woke', name, String(seq), token])
         }
       } catch {
@@ -1376,7 +1377,7 @@ function moodOf(full: Swarm, agents: AgentInfo[]): Mood {
   const participants = new Set(full.members.filter(m => m.status === 'working' || m.status === 'coordinating')
     .map(m => m.role === 'coordinator' ? 'coordinator' : findAgent(agents, m.id)?.id ?? m.id))
   // Detached checks running are the run's work while no member works.
-  if (!participants.size && isChecking(full)) return 'verify'
+  if (!participants.size && (isChecking(full) || isGating(full))) return 'verify'
   if (!participants.size) {
     return full.attention.length > 0 || full.members.some(needsMemberAttention) ? 'attention' : 'sleep'
   }
@@ -1509,7 +1510,7 @@ async function refresh($: EngineInterface): Promise<void> {
     let full = snapshot
     // While detached checks work, every poll asks again though no file changed: `attention` restarts a dead waiter or
     // says none runs them, and the pane redraws, so its `checks running <age>` keeps time.
-    if (!full || isChecking(full) || key !== seen || board !== seenBoard || (attentionRetry > 0 && now >= attentionRetry)) {
+    if (!full || isChecking(full) || isGating(full) || key !== seen || board !== seenBoard || (attentionRetry > 0 && now >= attentionRetry)) {
       if (rosterText !== seenRoster) {
         strangers.clear()
         seenRoster = rosterText
@@ -1637,7 +1638,7 @@ async function refresh($: EngineInterface): Promise<void> {
         !full.attention.some(item => item.kind === 'question' && item.seq === post.seq)
     }) &&
       // Detached checks still running are work, as a working member is: their outcome comes as a post of its own.
-      (isChecking(full) || full.members.some(member => member.role !== 'coordinator' && member.status === 'working') ||
+      (isChecking(full) || isGating(full) || full.members.some(member => member.role !== 'coordinator' && member.status === 'working') ||
         // A verifier with an agent reviews these READY posts next and mentions the coordinator with what it found: one
         // wake, not two inspecting the same diff. One with no agent yet is the coordinator's to start, so it is not waited for.
         full.members.some(member => member.role === 'verifier' && member.id && member.status === 'waiting' &&
@@ -1700,7 +1701,7 @@ async function refresh($: EngineInterface): Promise<void> {
     const notices: string[] = []
     const askRelay = keyToRelay !== '' && keyToRelay !== relayPrompted
     const answerThrough = owed.last > prompted && (askRelay || now - owed.since >= (isOwedRoutine ? ROUTINE_GRACE_MS : MENTION_GRACE_MS)) ? owed.last : 0
-    const askStall = !pending && !askRelay && !isChecking(full) &&
+    const askStall = !pending && !askRelay && !isChecking(full) && !isGating(full) && workers.length > 0 &&
       workers.some(member => member.status !== 'not started') &&
       workers.every(member => member.status !== 'working') && stalled !== progress && now - quietSince >= QUIET_MS
     // As for the pause: the clock first, then the revision, then the prompt with no wait between them.
@@ -1906,7 +1907,7 @@ async function mirrorHandback($: EngineInterface, e: Delivery, end: TurnEnd): Pr
   const body = found[2]?.trim() ?? ''
   if (end.owner !== generation || isEnding) return undefined
   const shown = snapshot
-  const others = shown?.dir === end.dir && (isChecking(shown) || shown.members.some(m => m.role !== 'coordinator' && m.name !== end.name && m.status === 'working'))
+  const others = shown?.dir === end.dir && (isChecking(shown) || isGating(shown) || shown.members.some(m => m.role !== 'coordinator' && m.name !== end.name && m.status === 'working'))
   const back = { e, end, body, report: unframed(body), others }
   // Words that ask something are posted as `postHandback` posts them (the same reading of the words, for the same
   // reason): kept in a file, the question would wait unseen.
@@ -2023,7 +2024,7 @@ function repeatsBoard(e: Delivery & { readonly turnId?: string }, end: TurnEnd):
   // Only a post newer than its last wake, and one turn's end per post: a member that read its wake and posted
   // nothing exited silently, and one that ran again and posted nothing new left no news on the board.
   if (newest <= woken || (used?.seq === newest && used.kinds.has(e.origin.kind))) return false
-  const othersWork = isChecking(shown) || shown.members.some(m => m.role !== 'coordinator' && m.name !== name && m.status === 'working')
+  const othersWork = isChecking(shown) || isGating(shown) || shown.members.some(m => m.role !== 'coordinator' && m.name !== name && m.status === 'working')
   if (!othersWork || (owed.count !== 0 && !isOwedRoutine)) return false
   if (used?.seq === newest) used.kinds.add(e.origin.kind)
   else boardDrops.set(key, { seq: newest, kinds: new Set([e.origin.kind]) })

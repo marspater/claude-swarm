@@ -774,19 +774,19 @@ const SPELLED = /[$`*?[{]/
  * or split, or one left unread. A line with fewer words, or a command that only names the file, runs no checks.
  */
 export function runsVerifyChecks(command: string): boolean {
-  if (!/verify|checks/.test(command)) return false
+  if (!/verify|checks|gate/.test(command)) return false
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return true
   return statements.some(({ words, script }) => {
     const scriptAt = words.findIndex(word => expand(word).some(value => /(?:^|\/)verify\.py$/.test(value) || globNames(value, VERIFY_SCRIPT)))
-    // Not a word of its own: `checks` in a script that also names verify.py may reach it (`echo … | xargs python3`).
-    if (scriptAt < 0) return NAMES_VERIFY.test(script) && /\bchecks\b/.test(script) && launches(words, VERIFY_SCRIPT, script) !== undefined
+    // Not a word of its own: `checks` or `gate` in a script that also names verify.py may reach it (`echo … | xargs python3`).
+    if (scriptAt < 0) return NAMES_VERIFY.test(script) && /\b(?:checks|gate)\b/.test(script) && launches(words, VERIFY_SCRIPT, script) !== undefined
     if (launches(words.map((word, i) => i === scriptAt ? VERIFY_SCRIPT : word), VERIFY_SCRIPT) === undefined) return false
     const after = words.slice(scriptAt + 1)
     const positionals = after.filter(word => !word.startsWith('-')).slice(0, VERIFY_ACTION_POSITIONALS)
     // A word a variable, a substitution or a glob may spell or split may supply the action (`verify.py $A`).
     const mayBeChecks = positionals.some(word =>
-      word.includes(UNREAD) || SPELLED.test(word) || expand(word).some(value => value.split(/\s+/).includes('checks')))
+      word.includes(UNREAD) || SPELLED.test(word) || expand(word).some(value => value.split(/\s+/).some(w => w === 'checks' || w === 'gate')))
     // A missing action is one xargs may append; any other short line is not the engine's (`verify.py input.json`).
     if (positionals.length < VERIFY_ACTION_POSITIONALS) return mayBeChecks || words.includes('xargs')
     // argparse reads past a `--`, so the action may stand anywhere after it; a literal unknown action is refused by it.

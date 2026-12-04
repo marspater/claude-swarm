@@ -5024,5 +5024,209 @@ class DetachedChecks(unittest.TestCase):
         self.assertIsNone(seen[1])
 
 
+class GateChecks(unittest.TestCase):
+    """`verify.py … gate`: per-member compile/hygiene gates on isolated commits, lock-free while running."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+
+    @staticmethod
+    def _verify():
+        if str(SCRIPTS) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS))
+        import verify
+        return verify
+
+    def _project(self, *gates, name="proj"):
+        proj = self.root / name
+        proj.mkdir()
+        VerifyRegressions._init_git(self, proj)
+        board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "g", "init", "Gates")).resolve()
+        run(sys.executable, SCRIPTS / "board.py", board, "member", "w1")
+        run(sys.executable, SCRIPTS / "board.py", board, "member", "w2")
+        gate_args = [arg for g in gates for arg in ("--gate", g)]
+        if gate_args:
+            (board / "verification-plan.json").write_text(json.dumps(["isolated", "--check=true", *gate_args]))
+        return proj, board
+
+    @staticmethod
+    def _commit(proj, filename, content):
+        (proj / filename).write_text(content, encoding="utf-8")
+        subprocess.run(["git", "-C", str(proj), "add", filename], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(proj), "commit", "-q", "-m", filename], check=True, capture_output=True)
+        return subprocess.check_output(["git", "-C", str(proj), "rev-parse", "HEAD"], text=True).strip()
+
+    @staticmethod
+    def _queue_gate(board, member, commit, token=None):
+        token = token or os.urandom(16).hex()
+        state = json.loads((board / "members.json").read_text())
+        state["members"][member]["gate"] = {
+            "seq": 1, "commit": commit, "token": token, "state": "queued",
+            "queued": time.time(), "started": None, "finished": None,
+            "waited": None, "seconds": None, "reason": None, "results": []}
+        (board / "members.json").write_text(json.dumps(state))
+        return token
+
+    @staticmethod
+    def _gate_state(board, member):
+        return json.loads((board / "members.json").read_text())["members"][member]["gate"]
+
+    def test_split_gate_and_prepare_refusals(self):
+        verify = self._verify()
+        self.assertEqual(verify.split_gate("tsc --noEmit"), ("compile", "tsc --noEmit"))
+        self.assertEqual(verify.split_gate("hygiene:ruff check ."), ("hygiene", "ruff check ."))
+        self.assertEqual(verify.split_gate("pytest a.py::t"), ("compile", "pytest a.py::t"))
+        for bad in ("compile:", "compile:  ", "unit:pytest", "integration:npm test"):
+            with self.assertRaises(ValueError):
+                verify.split_gate(bad)
+        proj, board = self._project()
+        base = [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj)]
+        for args in (
+            ("prepare", "isolated", "--check", "true", "--gate", "tsc"),
+            ("prepare", "shared", "--when-ready", "--check", "true", "--gate", "tsc"),
+            ("prepare", "isolated", "--when-ready", "--check", "true", "--gate", "unit:pytest"),
+        ):
+            res = subprocess.run([*base, *args], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1, (args, res.stdout, res.stderr))
+
+    def test_plan_normalises_gates_same_plan_ignores_and_start_checks_run(self):
+        verify = self._verify()
+        proj, board = self._project()
+        base = [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj)]
+        base_head = subprocess.check_output(["git", "-C", str(proj), "rev-parse", "HEAD"], text=True).strip()
+        out = run(*base, "prepare", "isolated", "--when-ready", "--base", base_head, "--check", "true",
+                  "--gate", "false", "--gate", "hygiene:true", "--gate", "hygiene:false")
+        self.assertIn("START CHECK FAILS: `false`", out)
+        self.assertIn("START CHECK passes: `true`", out)
+        plan = json.loads((board / "verification-plan.json").read_text())
+        self.assertEqual([x for x in plan if x.startswith("--gate=")], ["--gate=compile:false", "--gate=hygiene:true"])
+        self.assertEqual(verify.plan_gates(plan), [("compile", "false"), ("hygiene", "true")])
+        cand = {"mode": "isolated", "checks": ["true"], "classes": ["integration"],
+                "no_checks": False, "onto": base_head, "allowed": [], "baseline": False}
+        self.assertTrue(verify.same_plan(plan, cand))
+        # Failing on the starting commit gives result reason failing-before in gate.
+        commit = self._commit(proj, "a.py", "x = 1\n")
+        token = self._queue_gate(board, "w1", commit)
+        res = subprocess.run([*base, "gate", "w1", "--token=" + token], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        gate = self._gate_state(board, "w1")
+        self.assertEqual(gate["state"], "code-failure")
+        self.assertEqual(gate["results"][0]["reason"], "failing-before")
+
+    def test_lock_free_while_running_and_waited_recorded(self):
+        verify = self._verify()
+        proj, board = self._project("sleep 2")
+        commit = self._commit(proj, "a.py", "x = 1\n")
+        token = self._queue_gate(board, "w1", commit)
+        proc = subprocess.Popen([sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj),
+                                 "gate", "w1", "--token=" + token],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(proc.wait)
+        running = board / ".gate-running-w1.json"
+        deadline = time.monotonic() + 15
+        while not (running.exists() and json.loads(running.read_text()).get("check_pgid")) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        with verify.verification_lock(verify.lock_directory(proj, board), 0):
+            pass  # lock is free while the gate runs
+        out, err = proc.communicate(timeout=20)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(json.loads(out)["state"], "green")
+
+        # Holding the lock for ~2s before the gate starts records waited >= 1.5 and seconds < waited.
+        proj2, board2 = self._project("true", name="proj2")
+        commit2 = self._commit(proj2, "b.py", "y = 1\n")
+        token2 = self._queue_gate(board2, "w1", commit2)
+        with verify.verification_lock(verify.lock_directory(proj2, board2), 0):
+            proc2 = subprocess.Popen([sys.executable, str(SCRIPTS / "verify.py"), str(board2), str(proj2),
+                                      "gate", "w1", "--token=" + token2],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(1.5)
+        out2, err2 = proc2.communicate(timeout=20)
+        self.assertEqual(proc2.returncode, 0, err2)
+        gate2 = self._gate_state(board2, "w1")
+        self.assertGreaterEqual(gate2["waited"], 1.4)
+        self.assertLess(gate2["seconds"], gate2["waited"])
+
+    def test_two_gates_run_side_by_side(self):
+        proj, board = self._project("sleep 2")
+        c1 = self._commit(proj, "a.py", "a = 1\n")
+        c2 = self._commit(proj, "b.py", "b = 1\n")
+        t1 = self._queue_gate(board, "w1", c1)
+        t2 = self._queue_gate(board, "w2", c2)
+        t0 = time.monotonic()
+        p1 = subprocess.Popen([sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj), "gate", "w1", "--token=" + t1],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p2 = subprocess.Popen([sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj), "gate", "w2", "--token=" + t2],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        _, err1 = p1.communicate(timeout=20)
+        _, err2 = p2.communicate(timeout=20)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(p1.returncode, 0, err1)
+        self.assertEqual(p2.returncode, 0, err2)
+        self.assertLess(elapsed, 4.0)
+
+    def test_older_commit_void_and_outcomes_and_sigterm(self):
+        proj, board = self._project("sleep 2")
+        c1 = self._commit(proj, "a.py", "a = 1\n")
+        t1 = self._queue_gate(board, "w1", c1)
+        p = subprocess.Popen([sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj), "gate", "w1", "--token=" + t1],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        running = board / ".gate-running-w1.json"
+        deadline = time.monotonic() + 15
+        while not (running.exists() and json.loads(running.read_text()).get("check_pgid")) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self._queue_gate(board, "w1", c1, token="newer-token")
+        _, err = p.communicate(timeout=20)
+        self.assertEqual(p.returncode, 3, err)
+        self.assertEqual(self._gate_state(board, "w1")["token"], "newer-token")
+        self.assertFalse((board / "gate-w1").exists())
+        self.assertFalse(running.exists())
+
+        # exit 2 -> code-failure; 127 -> cannot-run; stale gate-w1 directory replaced
+        proj2, board2 = self._project("exit 2", name="proj_exit2")
+        c2 = self._commit(proj2, "a.py", "a = 1\n")
+        (board2 / "gate-w1").mkdir()
+        t2 = self._queue_gate(board2, "w1", c2)
+        res2 = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board2), str(proj2), "gate", "w1", "--token=" + t2],
+                              capture_output=True, text=True)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertEqual(self._gate_state(board2, "w1")["state"], "code-failure")
+
+        (board2 / "verification-plan.json").write_text(json.dumps(["isolated", "--check=true", "--gate=no_such_cmd_xyz"]))
+        t3 = self._queue_gate(board2, "w1", c2)
+        res3 = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board2), str(proj2), "gate", "w1", "--token=" + t3],
+                              capture_output=True, text=True)
+        self.assertEqual(res3.returncode, 0, res3.stderr)
+        g3 = self._gate_state(board2, "w1")
+        self.assertEqual((g3["state"], g3["reason"]), ("infrastructure", "cannot-run"))
+
+        # SIGTERM mid-run writes no terminal state
+        (board2 / "verification-plan.json").write_text(json.dumps(["isolated", "--check=true", "--gate=sleep 10"]))
+        t4 = self._queue_gate(board2, "w1", c2)
+        p4 = subprocess.Popen([sys.executable, str(SCRIPTS / "verify.py"), str(board2), str(proj2), "gate", "w1", "--token=" + t4],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        run4 = board2 / ".gate-running-w1.json"
+        deadline = time.monotonic() + 15
+        while not (run4.exists() and json.loads(run4.read_text()).get("check_pgid")) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        p4.send_signal(signal.SIGTERM)
+        self.assertEqual(p4.wait(timeout=15), 128 + signal.SIGTERM)
+        self.assertEqual(self._gate_state(board2, "w1")["state"], "running")
+
+        # BUSY past wait -> infrastructure/lock-wait
+        from unittest import mock
+        verify = self._verify()
+        t5 = self._queue_gate(board2, "w1", c2)
+        with mock.patch.object(verify, "DEFAULT_ATTEMPT_TIMEOUT", 0.05), \
+             mock.patch.object(verify, "verification_lock", side_effect=verify.LockBusy("busy")):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = verify.gate_action(board2, proj2, "w1", t5)
+        self.assertEqual(rc, 0)
+        g5 = self._gate_state(board2, "w1")
+        self.assertEqual((g5["state"], g5["reason"]), ("infrastructure", "lock-wait"))
+
+
 if __name__ == "__main__":
     unittest.main()

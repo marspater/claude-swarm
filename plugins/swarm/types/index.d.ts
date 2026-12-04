@@ -69,6 +69,19 @@ export type Post = {
   /** A board post about a candidate's detached checks, and where a failed one was routed (`one-owner`, `no-owner`…). */
   check?: Pick<CandidateCheck, 'candidate' | 'token' | 'state'>
   route?: string
+  /** A board post about a worker's failed READY gate. */
+  gate?: { member: string; seq: number; commit: string; token: string; state: string }
+}
+
+/** An open per-worker READY gate (queued or running), as `attention --json` reports it. */
+export interface OpenGate {
+  readonly member: string
+  readonly seq: number
+  readonly commit: string
+  readonly state: string
+  readonly token: string
+  readonly queued: number | null
+  readonly started: number | null
 }
 
 export type MemberStatus =
@@ -136,6 +149,8 @@ export type Swarm = {
   tokens: Record<string, number>
   /** The current unaccepted candidate's detached checks; null for none. Absent in a state stored by an older version. */
   check?: CandidateCheck | null
+  /** Open per-worker READY gates (queued or running); empty when none or absent. */
+  gates?: OpenGate[]
 }
 
 export type Tab = 'board' | 'attention' | 'members' | 'graph'

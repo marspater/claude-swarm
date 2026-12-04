@@ -52,6 +52,10 @@ export function checkOf(value: unknown): CandidateCheck | null {
 export const isChecking = (swarm: Pick<Swarm, 'check' | 'isClosed'>): boolean =>
   !swarm.isClosed && Boolean(swarm.check && CHECKS_WORKING.has(swarm.check.state))
 
+/** Whether any worker's READY gate is queued or running on an open run. */
+export const isGating = (swarm: Pick<Swarm, 'gates' | 'isClosed'>): boolean =>
+  !swarm.isClosed && (swarm.gates?.length ?? 0) > 0
+
 const ageOf = (elapsed: number): string => {
   const whole = Math.max(0, Math.floor(elapsed))
   if (whole < SECONDS_PER_MINUTE) return `${whole}s`
@@ -367,6 +371,8 @@ export type Report = {
   through?: number
   /** The current unaccepted candidate's detached checks, unchecked as the board wrote them (see `checkOf`). Absent from an older board. */
   check?: unknown
+  /** Open per-worker READY gates, as `attention --json` reports them. Absent from an older board. */
+  gates?: unknown
 }
 
 // What a member that is not working is waiting for, in words.
@@ -444,7 +450,7 @@ export function statusOf(
 const fullCommit = (id: unknown): id is string => typeof id === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id)
 const names = (list: unknown) => Array.isArray(list) ? list.filter((name): name is string => typeof name === 'string').map(clean) : undefined
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
-type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'rulings' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'handback' | 'brief' | 'addressed' | 'check' | 'route'
+type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'rulings' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'handback' | 'brief' | 'addressed' | 'check' | 'route' | 'gate'
 const isOutcome = (value: unknown): value is VerdictOutcome => typeof value === 'string' && Object.hasOwn(OUTCOME_WORDS, value)
 const isPostKind = (value: unknown): value is PostKind => typeof value === 'string' && Object.hasOwn(KIND_WORDS, value)
 const isRuling = (value: unknown): value is Ruling => RULINGS.some(ruling => ruling === value)
@@ -457,7 +463,7 @@ const isAnswer = (value: unknown): value is FindingAnswer =>
  * the wake rules decide on the rest (a verdict's outcome, a post's `ask`), never on its words.
  */
 export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields> {
-  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, answers, declares, ask, re, uncovered, handback, brief, addressed, check, route } = post
+  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, answers, declares, ask, re, uncovered, handback, brief, addressed, check, route, gate } = post
   const kept: Pick<Post, KeptFields> = {}
   if (fullCommit(revision)) kept.revision = revision
   if (fullCommit(base)) {
@@ -497,6 +503,10 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
   const checked = checkOf(check)
   if (checked) kept.check = { candidate: checked.candidate, token: checked.token, state: checked.state }
   if (typeof route === 'string' && route) kept.route = clean(route)
+  if (isRecord(gate) && typeof gate.member === 'string' && typeof gate.seq === 'number' && Number.isSafeInteger(gate.seq) && typeof gate.commit === 'string' &&
+      typeof gate.token === 'string' && typeof gate.state === 'string') {
+    kept.gate = { member: clean(gate.member), seq: gate.seq, commit: clean(gate.commit), token: clean(gate.token), state: clean(gate.state) }
+  }
   return kept
 }
 
@@ -669,6 +679,11 @@ export function parse(
     budget: budgetOf(state),
     tokens: Object.fromEntries(entriesOf(state.usage?.tokens).map(([actor, count]) => [actor, positive(count)])),
     check: checkOf(report?.check),
+    gates: isClosed || !Array.isArray(report?.gates) ? [] : report.gates.filter(isRecord).flatMap(g =>
+      typeof g.member === 'string' && typeof g.seq === 'number' && Number.isSafeInteger(g.seq) && typeof g.commit === 'string' &&
+      typeof g.state === 'string' && typeof g.token === 'string'
+        ? [{ member: clean(g.member), seq: g.seq, commit: clean(g.commit), state: clean(g.state), token: clean(g.token),
+             queued: seconds(g.queued), started: seconds(g.started) }] : []),
   }
 }
 

@@ -501,9 +501,10 @@ def wait_for_gate(d, gate, deadline):
 # Detached checks (0.5.0). The plan's checks run in a waiter of their own (`checks --owed`) once a candidate is
 # prepared, outside every model turn. The outcome is the candidate's `check` in verification.json: the board writes
 # `queued` and the ends it causes itself (killed, superseded, crashed, spawn-error), verify.py `checks` the rest.
-POLICY_ARG = re.compile(r"detached_checks=(on|off)")
-POLICY_TAIL = re.compile(r"(?<!\S)detached_checks=(on|off)\Z")  # the last word of a title
+POLICY_ARG = re.compile(r"(detached_checks|gate)=(on|off)")
+POLICY_TAIL = re.compile(r"(?<!\S)(detached_checks|gate)=(on|off)\Z")  # the last word of a title
 CHECKS_WAITER, CHECKS_RUNNING = ".checks-waiter", ".checks-running.json"
+GATE_WAITER_PREFIX, GATE_RUNNING_PREFIX = ".gate-waiter-", ".gate-running-"
 LIVE_CHECK = ("queued", "running")
 RERUNNABLE = ("timeout", "infrastructure")
 FAILING = ("exit", "signal", "output-limit", "failing-before")  # a result that is a code failure, as verify.py records it
@@ -519,6 +520,71 @@ def detached(state):
     """Whether this run's checks run detached: a roster with no policy (a run started before 0.5.0) reads as off."""
     policy = state.get("policy")
     return isinstance(policy, dict) and policy.get("detached_checks") == "on"
+
+
+def gate_on(state):
+    """Whether this run's per-worker READY gates are enabled: absent policy or gate reads as off."""
+    policy = state.get("policy")
+    return isinstance(policy, dict) and policy.get("gate") == "on"
+
+
+def gate_waiter_running(d, name):
+    return lock_held(os.path.join(d, GATE_WAITER_PREFIX + name))
+
+
+def gate_running_record(d, name):
+    try:
+        with open(os.path.join(d, GATE_RUNNING_PREFIX + name + ".json"), encoding="utf-8") as f:
+            running = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return running if isinstance(running, dict) else {}
+
+
+def spawn_gate(d, name):
+    subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), os.path.abspath(d), "checks", "--gate=" + name],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def gate_event(d, name, gate_rec):
+    results = gate_rec.get("results") or []
+    first_cls = next((r.get("class") for r in results if isinstance(r, dict) and r.get("reason") not in (None, "waived")), None)
+    event(d, "gate", member=name, seq=gate_rec.get("seq"), commit=gate_rec.get("commit"),
+          token=gate_rec.get("token"), state=gate_rec.get("state"), waited=gate_rec.get("waited"),
+          seconds=gate_rec.get("seconds"), reason=gate_rec.get("reason"), **{"class": first_cls})
+
+
+def end_gate(d, state, name, reason):
+    entry = (state.get("members") or {}).get(name)
+    gate_rec = entry.get("gate") if isinstance(entry, dict) else None
+    if not isinstance(gate_rec, dict):
+        return
+    gate_rec.update(state="infrastructure", reason=reason, finished=time.time())
+    save(d, state)
+    gate_event(d, name, gate_rec)
+
+
+def plan_has_gates(d):
+    plan = planned(d)
+    return bool(plan and plan[0] == "isolated" and any(a.startswith("--gate=") for a in plan[1:]))
+
+
+def gated_ready(d, state, member, revision):
+    return gate_on(state) and bool(revision) and member.get("isolated") != "0" and plan_has_gates(d)
+
+
+def open_gates(state, posts):
+    """Members in readiness whose gate for that READY seq is still queued or running."""
+    if not gate_on(state):
+        return []
+    members = state.get("members") or {}
+    ready = readiness(members, posts)
+    waiting = []
+    for name, info in ready.items():
+        gate_rec = (members.get(name) or {}).get("gate")
+        if isinstance(gate_rec, dict) and gate_rec.get("seq") == info.get("seq") and gate_rec.get("state") in LIVE_CHECK:
+            waiting.append(name)
+    return waiting
 
 
 def table_of(d):
@@ -685,30 +751,56 @@ def recover_checks(d, state, posts):
     with no post of its outcome gets a waiter that posts it. Never ends one."""
     table = None if state.get("closed") else table_of(d)
     check = check_of(table)
-    if not check or checks_running(d):
+    if check and not checks_running(d):
+        if check.get("state") not in LIVE_CHECK:
+            # The waiter that ran it died before it posted. Not owe_checks: a spawn that fails must not end it again.
+            if check.get("reason") not in UNPOSTED and not any(
+                    isinstance(p.get("check"), dict) and p["check"].get("token") == check.get("token") for p in posts):
+                with contextlib.suppress(OSError):
+                    spawn_checks(d)
+        else:
+            if check["state"] == "running":
+                running = running_record(d)
+                if running.get("token") == check.get("token") and not stop_recovered_group(d, running):
+                    end_check(d, table, "crashed")
+                    with contextlib.suppress(OSError):
+                        os.remove(os.path.join(d, CHECKS_RUNNING))
+                    with contextlib.suppress(OSError):
+                        spawn_checks(d)
+                else:
+                    with contextlib.suppress(OSError):
+                        os.remove(os.path.join(d, CHECKS_RUNNING))
+                    check.update(state="queued", token=uuid.uuid4().hex, reason="recovered", queued=time.time(), started=None, results=[])
+                    write_table(d, table)
+                    check_event(d, table.get("candidate"), check)
+                    owe_checks(d, table)
+            else:
+                owe_checks(d, table)
+    if state.get("closed"):
         return
-    if check.get("state") not in LIVE_CHECK:
-        # The waiter that ran it died before it posted. Not owe_checks: a spawn that fails must not end it again.
-        if check.get("reason") not in UNPOSTED and not any(
-                isinstance(p.get("check"), dict) and p["check"].get("token") == check.get("token") for p in posts):
+    for name, member in (state.get("members") or {}).items():
+        if name == COORDINATOR or member.get("killed"):
+            continue
+        gate_rec = member.get("gate")
+        if not isinstance(gate_rec, dict) or gate_rec.get("state") not in LIVE_CHECK or gate_waiter_running(d, name):
+            continue
+        if gate_rec["state"] == "running":
+            running = gate_running_record(d, name)
+            if running.get("token") == gate_rec.get("token") and not stop_recovered_group(d, running):
+                end_gate(d, state, name, "crashed")
+                with contextlib.suppress(OSError):
+                    os.remove(os.path.join(d, GATE_RUNNING_PREFIX + name + ".json"))
+                continue
             with contextlib.suppress(OSError):
-                spawn_checks(d)
-        return
-    if check["state"] == "running":
-        running = running_record(d)
-        if running.get("token") == check.get("token") and not stop_recovered_group(d, running):
-            end_check(d, table, "crashed")
-            with contextlib.suppress(OSError):
-                os.remove(os.path.join(d, CHECKS_RUNNING))
-            with contextlib.suppress(OSError):
-                spawn_checks(d)
-            return
-        with contextlib.suppress(OSError):
-            os.remove(os.path.join(d, CHECKS_RUNNING))
-        check.update(state="queued", token=uuid.uuid4().hex, reason="recovered", queued=time.time(), started=None, results=[])
-        write_table(d, table)
-        check_event(d, table.get("candidate"), check)
-    owe_checks(d, table)
+                os.remove(os.path.join(d, GATE_RUNNING_PREFIX + name + ".json"))
+            gate_rec.update(state="queued", token=uuid.uuid4().hex, reason="recovered", queued=time.time(),
+                            started=None, finished=None, waited=None, seconds=None, results=[])
+            save(d, state)
+            gate_event(d, name, gate_rec)
+        try:
+            spawn_gate(d, name)
+        except OSError:
+            end_gate(d, state, name, "spawn-error")
 
 
 def signal_group(pgid, signum):
@@ -721,8 +813,8 @@ def foreign_group(pgid):
     return type(pgid) is int and pgid > 1 and pgid != os.getpgrp()
 
 
-def end_group(d, running):
-    """Stop the checks waiter's session that RUNNING (.checks-running.json) names; True when it was signalled."""
+def end_group(d, running, waiter_file=CHECKS_WAITER):
+    """Stop the waiter's session that RUNNING names; True when it was signalled."""
     pid, pgid, inner = running.get("pid"), running.get("pgid"), running.get("check_pgid")
     if type(pid) is not int or not foreign_group(pgid):
         return False
@@ -733,9 +825,10 @@ def end_group(d, running):
         return False
     signal_group(pgid, signal.SIGTERM)  # verify.py's handler ends the check's own session
     deadline = time.monotonic() + STOP_WAIT_S
-    while checks_running(d) and time.monotonic() < deadline:
+    waiter_path = os.path.join(d, waiter_file)
+    while lock_held(waiter_path) and time.monotonic() < deadline:
         time.sleep(STOP_POLL_S)
-    if checks_running(d):
+    if lock_held(waiter_path):
         signal_group(pgid, signal.SIGKILL)
         if foreign_group(inner):
             signal_group(inner, signal.SIGKILL)
@@ -767,6 +860,24 @@ def stop_checks(d, reason):
         os.remove(os.path.join(d, CHECKS_RUNNING))
     if stopped:
         print("stopped the checks of candidate %s" % (table or {}).get("candidate"))
+
+
+def stop_gates(d, state, reason):
+    """Under the board lock: end every live gate's processes first, then its state."""
+    members = state.get("members") or {}
+    for name, entry in members.items():
+        if name == COORDINATOR:
+            continue
+        gate_rec = entry.get("gate")
+        if not isinstance(gate_rec, dict) or gate_rec.get("state") not in LIVE_CHECK:
+            continue
+        running = gate_running_record(d, name)
+        if gate_waiter_running(d, name) and running.get("token") == gate_rec.get("token"):
+            end_group(d, running, GATE_WAITER_PREFIX + name)
+        if gate_rec.get("state") in LIVE_CHECK:
+            end_gate(d, state, name, reason)
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(d, GATE_RUNNING_PREFIX + name + ".json"))
 
 
 def superseded_checks(d, table):
@@ -2610,8 +2721,12 @@ def attention(state, posts, d=None):
                 unread[name] = unread.get(name, 0) + 1
                 through[name] = post["seq"]
     # `unread_through` is each one's newest unread post: the pane prompts the coordinator for one older than its tail.
+    gates = [] if closed or not gate_on(state) else [
+        {"member": name, "seq": g["seq"], "commit": g["commit"], "state": g["state"],
+         "token": g["token"], "queued": g.get("queued"), "started": g.get("started")}
+        for name in open_gates(state, posts) for g in [members[name]["gate"]]]
     return {"items": items, "members": view, "sent": sent, "unread": unread, "unread_through": through,
-            "check": check_view(d, state)}
+            "check": check_view(d, state), "gates": gates}
 
 
 ROUTES_MAX_BYTES = 1_000_000
@@ -3079,8 +3194,19 @@ def finding_causes(posts):
     (no `outcome`; the workers it failed in `rejects`)."""
     counts = Counter()
     for post in posts:
-        # a detached check's failure is counted apart; a fail from before the verdict action has no `outcome`
-        if "check" not in post and (post.get("outcome") == "fail" or ("outcome" not in post and post.get("rejects"))):
+        # a detached check's or gate's failure is counted apart; a fail from before the verdict action has no `outcome`
+        if "check" not in post and "gate" not in post and (
+                post.get("outcome") == "fail" or ("outcome" not in post and post.get("rejects"))):
+            causes = {entry.get("id"): entry.get("cause") for entry in post.get("raised") or [] if isinstance(entry, dict)}
+            counts.update(causes.get(name) if causes.get(name) in CAUSES else "unknown" for name in post.get("findings") or [])
+    return dict(counts)
+
+
+def gate_failures(posts):
+    """{cause: count} over the findings gate failure posts raised."""
+    counts = Counter()
+    for post in posts:
+        if "gate" in post and post.get("outcome") == "fail":
             causes = {entry.get("id"): entry.get("cause") for entry in post.get("raised") or [] if isinstance(entry, dict)}
             counts.update(causes.get(name) if causes.get(name) in CAUSES else "unknown" for name in post.get("findings") or [])
     return dict(counts)
@@ -3093,7 +3219,7 @@ def ready_waits(posts):
         stamp = stamp_of(post.get("time"))
         if post.get("kind") == "ready":
             ready = stamp
-        elif "outcome" in post and "check" not in post and ready is not None and stamp is not None:
+        elif "outcome" in post and "check" not in post and "gate" not in post and ready is not None and stamp is not None:
             waits.append(round(stamp - ready))
     return waits
 
@@ -3174,7 +3300,7 @@ def run_stats(path):
         "status": "killed" if state.get("killed") else "partial" if isinstance(state.get("partial"), dict) else "closed" if state.get("closed") else "open",
         "tokens": total, "coordinator_share": round(100 * coordinator / total) if total else None, "roles": roles,
         "context_at_dispatch": context, "members": sum(1 for name in members if name != COORDINATOR), "posts": len(posts),
-        "failed_verdicts": sum(1 for p in posts if p.get("outcome") == "fail" and "check" not in p),
+        "failed_verdicts": sum(1 for p in posts if p.get("outcome") == "fail" and "check" not in p and "gate" not in p),
         "check_failures": check_failures(posts), "verifier_starts_saved": verifier_starts_saved(posts),
         # A verifier's `test` while the checks run detached: refused there, and each one a turn the policy should spare.
         "detached_reruns": sum(1 for e in log if e["kind"] == "command" and e.get("tool") == "verify"
@@ -3194,6 +3320,13 @@ def run_stats(path):
         # `replace` marks the member it retires; a restart on a new agent (`spent_as`) is no replacement.
         "replaced": sum(1 for m in members.values() if m.get("replaced_by")),
         "widened": sum(1 for e in log if e["kind"] == "command" and e.get("widened") is True),
+        "gate_failures": gate_failures(posts),
+        "gates": {"count": sum(1 for e in log if e["kind"] == "gate" and e.get("state") not in LIVE_CHECK),
+                  "failed": sum(1 for e in log if e["kind"] == "gate" and e.get("state") == "code-failure"),
+                  "waited": round(sum(e["waited"] for e in log if e["kind"] == "gate" and e.get("state") not in LIVE_CHECK
+                                      and isinstance(e.get("waited"), (int, float))), 3),
+                  "seconds": round(sum(e["seconds"] for e in log if e["kind"] == "gate" and e.get("state") not in LIVE_CHECK
+                                       and isinstance(e.get("seconds"), (int, float))), 3)},
         **({"policy": state["policy"]} if "policy" in state else {}),
     }
 
@@ -3310,17 +3443,22 @@ def prune(root, args):
                         # Baseline directories are removed only when recorded by verification, never manually created ones.
                         is_integration = name.startswith("integration-")
                         is_baseline = name.startswith("baseline-") and name in recorded_baselines
-                        if (not is_integration and not is_baseline) or name == kept or os.path.islink(path) or not os.path.isdir(path):
+                        is_gate = name.startswith("gate-")
+                        if (not is_integration and not is_baseline and not is_gate) or name == kept or os.path.islink(path) or not os.path.isdir(path):
+                            continue
+                        if is_gate and gate_waiter_running(os.path.join(root, run), name[5:]):
                             continue
                         # Asked before anything is removed, so a dry run reports exactly what a prune would do.
                         if os.path.realpath(path) not in known:
                             print("kept %s: Git does not know it as a worktree" % path)
-                        elif (wt_status := verify.git(path, "status", "--porcelain", "--untracked-files=all", "--ignored", optional=True)) is None or wt_status.strip():
+                        elif not is_gate and (
+                                (wt_status := verify.git(path, "status", "--porcelain", "--untracked-files=all", "--ignored", optional=True)) is None
+                                or wt_status.strip()):
                             # Ignored files count: `git worktree remove` refuses untracked ones but deletes those.
                             print("kept %s: worktree has uncommitted changes, or untracked or ignored files" % path)
-                        elif verify.holds_commits(path, made.get(name)):
+                        elif verify.holds_commits(path, (((state.get("members") or {}).get(name[5:]) or {}).get("gate") or {}).get("commit") if is_gate else made.get(name)):
                             print("kept %s: it holds commits no branch has. Put a branch on them, or reset it, to remove it" % path)
-                        elif would or verify.git(project, "worktree", "remove", path, optional=True) is not None:
+                        elif would or verify.git(project, "worktree", "remove", *(("--force",) if is_gate else ()), path, optional=True) is not None:
                             print("%sremove worktree %s" % (would, path))
                             gone.add(os.path.realpath(path))
                             remaining_baselines.discard(name)
@@ -3442,17 +3580,17 @@ def private(d):
 
 
 def init_args(args):
-    """(title, policy) from init's arguments: trailing detached_checks=on|off words are the policy, the last one
-    winning, and no part of the title, whether each came as an argument or the title came as one. The checks run
-    detached unless one says off."""
-    title, found = " ".join(args).rstrip(), None
+    """(title, policy) from init's arguments: trailing policy tokens leave the title, last value per key wins."""
+    title, found = " ".join(args).rstrip(), {}
     while (match := POLICY_TAIL.search(title)):
-        found = found or match[1]
+        found.setdefault(match[1], match[2])
         title = title[:match.start()].rstrip()
-    return title, found or "on"
+    return title, {"detached_checks": found.get("detached_checks", "on"), "gate": found.get("gate", "off")}
 
 
-def init(d, title, policy="on"):
+def init(d, title, policy=None):
+    if policy is None or isinstance(policy, str):
+        policy = {"detached_checks": policy or "on", "gate": "off"}
     parent, name = os.path.split(os.path.abspath(d))
     if os.path.basename(parent) != ".swarm":  # never write a "*" .gitignore anywhere else
         sys.exit("DIR must be <project>/.swarm/<swarm-name>")
@@ -3482,7 +3620,7 @@ def init(d, title, policy="on"):
                           % os.path.join(parent, ".gitignore"), file=sys.stderr)
         open(os.path.join(d, "board.jsonl"), "a").close()
         state = {"title": title, "members": {COORDINATOR: {"role": COORDINATOR, "last_read_seq": 0}},
-                 "limits": {"budget": str(DEFAULT_BUDGET)}, "auto_budget": True, "policy": {"detached_checks": policy}}
+                 "limits": {"budget": str(DEFAULT_BUDGET)}, "auto_budget": True, "policy": policy}
         # With core.filemode=false, the executable bits that already differ from Git's: verify.py's commit holds the
         # run to every other bit it changed. Seen in a test: a script made executable by the run landed without it.
         import verify  # late: verify.py imports this module
@@ -3844,11 +3982,20 @@ def main(argv):
                     print("candidate %s was already accepted and nothing has changed since: no new candidate is prepared"
                           % standing_table.get("candidate"))
                     return "done"
+            waiting_gates = open_gates(state, posts)
+            if waiting_gates:
+                if isinstance(standing_table, dict) and not standing_table.get("accepted"):
+                    check = check_of(standing_table)
+                    if check and check.get("state") in LIVE_CHECK and superseded_checks(d, standing_table):
+                        stop_checks(d, "superseded")
+                print("the planned candidate waits for the gate of " + ", ".join("@" + name for name in waiting_gates))
+                return None
+            plan_args = [arg for arg in plan if not arg.startswith("--gate=")]
             fcntl.flock(lock, fcntl.LOCK_UN)
             run_dir = os.path.abspath(d)
             project = os.path.dirname(os.path.dirname(run_dir))
             script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify.py")
-            done = subprocess.run([sys.executable, "-B", script, run_dir, project, "prepare", *plan, "--keep-standing"],
+            done = subprocess.run([sys.executable, "-B", script, run_dir, project, "prepare", *plan_args, "--keep-standing"],
                                   capture_output=True, text=True, stdin=subprocess.DEVNULL)
             state, posts = relocked()
             members = state["members"]
@@ -4160,6 +4307,92 @@ def main(argv):
                     members = state["members"]
                     crashed(check["token"])
 
+        def gate_failure_post(name, gate_rec, failing):
+            """The engine's NOT PASSED of NAME for a failed gate, addressed to NAME only."""
+            next_num = 1 + max((int(fid[1:]) for entry in posts for fid in entry.get("findings", [])), default=0)
+            raised, lines = [], []
+            for idx, r in enumerate(failing):
+                fid = "F%d" % (next_num + idx)
+                why = "exit %s" % r.get("exit") if r.get("reason") == "exit" else r.get("reason")
+                evidence = "%s gate `%s`: %s in %ss; log %s" % (
+                    r.get("class"), r.get("command"), why, r.get("seconds"), r.get("log"))
+                cause = r.get("class") if r.get("class") in CAUSES else "compile"
+                raised.append({"id": fid, "evidence": evidence, "cause": cause, "revision": gate_rec.get("commit")})
+                lines.append("- %s: %s" % (fid, evidence))
+            fids = [entry["id"] for entry in raised]
+            text = "NOT PASSED @%s: the gate on your READY #%s (commit %s) failed\n%s\nFix it, commit, and report READY again answering %s in answers." % (
+                name, gate_rec.get("seq"), str(gate_rec.get("commit") or "")[:12], "\n".join(lines), ", ".join(fids))
+            gate_mark = {"member": name, "seq": gate_rec.get("seq"), "commit": gate_rec.get("commit"),
+                         "token": gate_rec.get("token"), "state": gate_rec.get("state")}
+            fields = {"outcome": "fail", "rejects": [name], "findings": fids, "raised": raised,
+                      "rulings": {}, "gate": gate_mark}
+            stuck = ""
+            if not state.get("paused"):
+                seq = len(posts) + 1
+                failed = repeated(state, posts + [{"seq": seq, "agent": COORDINATOR, "text": text, "to": [name], **fields}])
+                stuck = next(("@%s failed verification %d times in a row" % (who, len(seqs)) for who, seqs in failed.items()
+                              if seqs[-1] == seq and len(seqs) >= REWORK_PAUSE), "")
+            if stuck:
+                state["paused"], state["paused_by"] = stuck, "gate"
+                fields["paused_run"] = stuck
+            post = post_message(COORDINATOR, text, [name], save_roster=bool(stuck), told=False, **fields)
+            posts.append(post)
+
+        def serve_gate(name):
+            """The per-member gate waiter (`checks --gate=NAME`): serve queued gates for NAME via verify.py gate."""
+            nonlocal state, posts, members
+            run_dir = os.path.abspath(d)
+            project = os.path.dirname(os.path.dirname(run_dir))
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify.py")
+            with open(os.path.join(d, GATE_WAITER_PREFIX + name), "a") as waiter:
+                try:
+                    fcntl.flock(waiter, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return
+                while True:
+                    entry = members.get(name)
+                    gate_rec = entry.get("gate") if isinstance(entry, dict) else None
+                    if state.get("closed") or not isinstance(gate_rec, dict) or gate_rec.get("state") != "queued":
+                        fcntl.flock(waiter, fcntl.LOCK_UN)
+                        state, posts = relocked()
+                        members = state["members"]
+                        entry = members.get(name)
+                        gate_rec = entry.get("gate") if isinstance(entry, dict) else None
+                        if state.get("closed") or not isinstance(gate_rec, dict) or gate_rec.get("state") != "queued":
+                            return
+                        try:
+                            fcntl.flock(waiter, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            continue
+                        except BlockingIOError:
+                            return
+                    token = gate_rec["token"]
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    with contextlib.suppress(OSError):
+                        subprocess.run([sys.executable, "-B", script, run_dir, project, "gate", name,
+                                        "--token=" + token], pass_fds=(waiter.fileno(),),
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    state, posts = relocked()
+                    members = state["members"]
+                    entry = members.get(name)
+                    gate_rec = entry.get("gate") if isinstance(entry, dict) else None
+                    if not isinstance(gate_rec, dict) or gate_rec.get("token") != token:
+                        continue
+                    if gate_rec.get("state") == "queued":
+                        continue
+                    if gate_rec.get("state") == "running":
+                        end_gate(d, state, name, "crashed")
+                    latest = latest_reports(posts).get(name)
+                    if (not entry or entry.get("killed") or not isinstance(latest, dict)
+                            or latest.get("kind") != "ready" or latest.get("seq") != gate_rec.get("seq")):
+                        continue
+                    if gate_rec.get("state") == "code-failure":
+                        failing = [r for r in (gate_rec.get("results") or [])
+                                   if isinstance(r, dict) and r.get("reason") in ("exit", "signal", "output-limit")]
+                        if failing:
+                            gate_failure_post(name, gate_rec, failing)
+                            continue
+                    run_plan(name)
+
         def crashed(token):
             """verify.py ended and left the check it ran with TOKEN queued or running: it wrote no outcome, nor will."""
             table = None if state.get("closed") else table_of(d)
@@ -4350,9 +4583,14 @@ def main(argv):
             if changes.get("killed"):
                 run_plan(COORDINATOR)  # so may a retirement, of the last worker that was not ready
 
-        elif cmd == "checks":  # the coordinator's rerun; with --owed, the waiter's own
+        elif cmd == "checks":  # the coordinator's rerun; with --owed or --gate=NAME, the waiter's own
+            if len(args) == 1 and args[0].startswith("--gate="):
+                target = args[0][len("--gate="):].lstrip("@").lower()
+                if not target or target not in members or target == COORDINATOR:
+                    return
+                return serve_gate(target)
             if args and args != ["--owed"]:
-                sys.exit("checks takes no argument but --owed")
+                sys.exit("checks takes no argument but --owed or --gate=NAME")
             if args:
                 return serve_checks()
             if state.get("closed"):
@@ -4393,8 +4631,8 @@ def main(argv):
 
         elif cmd == "limit":
             raising = "--raise" in args
-            # Beside the limits: where the checks run, from the next prepared candidate on. No budget, so no --raise.
-            policy = [match[1] for match in map(POLICY_ARG.fullmatch, args) if match]
+            # Beside the limits: policy keys, no --raise.
+            policy = [(match[1], match[2]) for match in map(POLICY_ARG.fullmatch, args) if match]
             changes = assignments([arg for arg in args if arg != "--raise" and not POLICY_ARG.fullmatch(arg)], LIMITS)
             if re.fullmatch(r"\+[0-9]{1,15}", changes.get("budget", "")):
                 # An increment, applied here under the lock to the budget as saved now: a figure the pane worked out
@@ -4460,12 +4698,14 @@ def main(argv):
             if "member_budget" in changes:
                 pause_over_budget(state, members)
             if policy:
-                state["policy"] = {**(state.get("policy") if isinstance(state.get("policy"), dict) else {}),
-                                   "detached_checks": policy[-1]}
+                updated = {**(state.get("policy") if isinstance(state.get("policy"), dict) else {})}
+                for k, v in policy:
+                    updated[k] = v
+                state["policy"] = updated
             save(d, state)
             print("limits: " + (" ".join("%s=%s" % kv for kv in state["limits"].items()) or "none"))
             if policy:
-                print("policy: detached_checks=%s, from the next prepared candidate on" % policy[-1])
+                print("policy: " + ", ".join("%s=%s" % kv for kv in policy))
             for error in limit_errors(state):
                 print("over limit: " + error)
 
@@ -5164,8 +5404,8 @@ def main(argv):
                                   if name != sender and name not in recipients)
             if ask and not recipients:
                 sys.exit("%s --ask reaches nobody: mention who it asks, such as @coordinator. Nothing was posted" % cmd)
-            post_message(sender, text, recipients, kind=cmd, revision=revision, **fields, **question, **({"conflicts": conflicts} if conflicts else {}),
-                         **({"base": base} if base else {}), **({"except": exclude} if exclude else {}))
+            posted = post_message(sender, text, recipients, kind=cmd, revision=revision, **fields, **question, **({"conflicts": conflicts} if conflicts else {}),
+                                  **({"base": base} if base else {}), **({"except": exclude} if exclude else {}))
             if start:
                 save(d, state)
             for peer, clash in conflicts.items():
@@ -5180,6 +5420,18 @@ def main(argv):
                     f.write(report + "\n")
                 print("context: this report is kept at %s for briefs to name" % kept)
             if cmd == "ready":
+                if gated_ready(d, state, member, revision):
+                    token = uuid.uuid4().hex
+                    member["gate"] = {"seq": posted["seq"], "commit": revision, "token": token, "state": "queued",
+                                      "queued": time.time(), "started": None, "finished": None,
+                                      "waited": None, "seconds": None, "reason": None, "results": []}
+                    save(d, state)
+                    gate_event(d, sender, member["gate"])
+                    if not gate_waiter_running(d, sender):
+                        try:
+                            spawn_gate(d, sender)
+                        except OSError:
+                            end_gate(d, state, sender, "spawn-error")
                 run_plan(sender)
 
         elif cmd == "sync":
@@ -5688,6 +5940,7 @@ def main(argv):
                 print("already closed")
                 return
             stop_checks(d, "killed")
+            stop_gates(d, state, "killed")
             if not closed:
                 judge_last_pass()  # before the members are retired, while the pass is judged as on an open run
             reason = " ".join(args).strip() or "killed by the user"
@@ -5739,6 +5992,7 @@ def main(argv):
             if reasons:
                 state["partial"] = {"reason": reasons[0], "gaps": [[name, seq] for name, seq in gaps]}
             stop_checks(d, "killed")  # past every refusal: a close that is refused stops nothing
+            stop_gates(d, state, "killed")
             candidate, stale = judge_last_pass()
             state["closed"] = True
             state.pop("paused", None)

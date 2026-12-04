@@ -136,5 +136,6 @@ A member starts with nothing but its brief and the first two lines (`@name BRIEF
 
 - Name checks by class in the plan: `--check=unit:<cmd>`, `--check=hygiene:<cmd>`; a bare `--check` is integration and `--quick-check` is compile. The class is the cause on a routed failure.
 - With `detached_checks=on` (the default for a new run; absent in `members.json` reads as off) the board runs the checks after `prepare`, outside any model turn. A held verifier (`after_checks=1`, or any verifier under the policy) starts on green only.
+- With `gate=on` (`init ... gate=on` or `BOARD limit gate=on|off`; default `off`) and `isolated` `--when-ready --gate=[compile:|hygiene:]CMD`, each worker's READY commit is gated before the planned candidate is prepared. A gate failure wakes only that worker; timeouts, infrastructure errors, and hand-run `prepare` calls without `--when-ready` are not held.
 - A `check` wake: the checks are green or ended in a state needing you. Green: start the verifier. `route` wake: a red check with no single owner; assign it. Timeout or infrastructure: `BOARD checks` runs them again.
 - `detached_checks=off`: the verifier runs `verify.py test` as before.

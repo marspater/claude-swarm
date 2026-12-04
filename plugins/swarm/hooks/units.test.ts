@@ -2478,7 +2478,11 @@ test('verify.py checks is read in every spelling an agent may type it, and nothi
   ['python3 /p/verify.py R P accept c1', false],
   ['git log --grep checks', false],
   ['python3 /p/board.py R checks', false],
+  ['python3 /p/verify.py R P gate w1 --token=t1', true],
+  ['python3 /p/verify.py $X gate w1 --token=t1', true],
+  ['python3 /p/board.py R checks --gate=w1', false],
   ] as const) expect([command, runsVerifyChecks(command)]).toEqual([command, expected])
+  expect(hasHiddenBoardLimit('python3 /p/board.py /p/.swarm/r-20260101-000000 limit gate=on')).toBe(false)
 })
 
 test('a candidate\'s check is kept in its own shape, and its words for the pane come from its fields', () => {

@@ -3222,7 +3222,7 @@ class BoardRegressions(unittest.TestCase):
         assert (empty["causes"], empty["candidates"], empty["verifier_starts"], empty["ready_to_verdict_seconds"],
                 empty["replaced"], empty["widened"]) == ({}, 0, 0, [], 0, 0), empty
         assert empty["turns"] == {"decided": 0, "relayed": 0, "noop": 0, "by_wake": {}}, empty
-        assert empty["policy"] == {"detached_checks": "on"}, empty  # what init writes from 0.5.0 on
+        assert empty["policy"] == {"detached_checks": "on", "gate": "off"}, empty  # what init writes from 0.5.1 on
         assert empty["check_failures"] == {}, empty
         assert empty["verifier_starts_saved"] == 0, empty
         assert empty["detached_reruns"] == 1, empty
@@ -6331,15 +6331,15 @@ class DetachedChecks(unittest.TestCase):
     def test_policy_comes_from_init_and_limit_and_reads_off_when_absent(self):
         d, _ = self._fresh("detached_checks=on", "detached_checks=off")
         assert saved(d)["title"] == "Detached", saved(d)["title"]
-        assert saved(d)["policy"] == {"detached_checks": "off"}, saved(d)  # the last one wins
+        assert saved(d)["policy"] == {"detached_checks": "off", "gate": "off"}, saved(d)  # the last one wins
         d2, _ = self._fresh(name="plain")
-        assert saved(d2)["policy"] == {"detached_checks": "on"}, saved(d2)
+        assert saved(d2)["policy"] == {"detached_checks": "on", "gate": "off"}, saved(d2)
         middle = run(os.path.join(os.path.dirname(d2), "mid"), "init", "a", "detached_checks=off", "b").strip()
-        assert (saved(middle)["title"], saved(middle)["policy"]) == ("a detached_checks=off b", {"detached_checks": "on"})
+        assert (saved(middle)["title"], saved(middle)["policy"]) == ("a detached_checks=off b", {"detached_checks": "on", "gate": "off"})
         whole = run(os.path.join(os.path.dirname(d2), "one"), "init", "Gate run detached_checks=off").strip()  # one argument
-        assert (saved(whole)["title"], saved(whole)["policy"]) == ("Gate run", {"detached_checks": "off"}), saved(whole)
+        assert (saved(whole)["title"], saved(whole)["policy"]) == ("Gate run", {"detached_checks": "off", "gate": "off"}), saved(whole)
         out = run(d, "limit", "detached_checks=on")  # no --raise: no budget changes
-        assert saved(d)["policy"] == {"detached_checks": "on"}, saved(d)
+        assert saved(d)["policy"] == {"detached_checks": "on", "gate": "off"}, saved(d)
         assert "policy: detached_checks=on" in out, out
         code, _, err = engine.board(d, "limit", "detached_checks=maybe")
         assert code, err
@@ -6613,7 +6613,7 @@ class DetachedChecks(unittest.TestCase):
         assert board_posts(d)[-1].get("requests") == found["candidate"]
         assert "run exactly" in board_posts(d)[-1]["text"]
         assert "check" not in table(d), table(d)
-        assert saved(d)["policy"] == {"detached_checks": "on"}, table(d)
+        assert saved(d)["policy"] == {"detached_checks": "on", "gate": "off"}, table(d)
 
     def test_restart_recovery_queues_a_running_check_again_and_starts_its_waiter(self):
         d, project = self._fresh()
@@ -7041,6 +7041,353 @@ class DetachedChecks(unittest.TestCase):
             module.main([BOARD, d, "show"])
         check2 = table(d)["check"]
         assert (check2["state"], check2["reason"], check2["token"]) == ("infrastructure", "crashed", old2), check2
+
+
+class GateBoardTests(unittest.TestCase):
+    """Per-worker READY gates (0.5.1): policy, queueing, hold, failure post, kill, recovery, prune, stats."""
+
+    def _git_project(self, extra="gate=on"):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        project = temp.name
+
+        def git(*args):
+            return subprocess.run(["git", "-C", project, *args], check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q", "-b", "main")
+        for key, value in (("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")):
+            git("config", key, value)
+        for name in ("a.py", "b.py"):
+            with open(os.path.join(project, name), "w") as f:
+                f.write("one\n")
+        git("add", ".")
+        git("commit", "-q", "-m", "init")
+        d = run(os.path.join(project, ".swarm", "g"), "init", "Gates", *(extra.split() if extra else ())).strip()
+        return d, project, git
+
+    @staticmethod
+    def _commit(git, project, filename, msg):
+        with open(os.path.join(project, filename), "a") as f:
+            f.write(msg + "\n")
+        git("add", filename)
+        git("commit", "-q", "-m", msg)
+        return git("rev-parse", "HEAD")
+
+    @staticmethod
+    def _wait_gate_lock(d, name):
+        path = os.path.join(d, ".gate-waiter-" + name)
+        until(lambda: not board_module().lock_held(path), 20)
+
+    def test_policy_and_default_off(self):
+        d_def, project, git = self._git_project(extra="")
+        assert saved(d_def)["policy"] == {"detached_checks": "on", "gate": "off"}
+        assert saved(d_def)["title"] == "Gates"
+        d, _, _ = self._git_project(extra="gate=on detached_checks=off")
+        assert saved(d)["policy"] == {"detached_checks": "off", "gate": "on"}
+        assert saved(d)["title"] == "Gates"
+        run(d, "limit", "gate=off")
+        assert saved(d)["policy"]["gate"] == "off"
+        legacy = saved(d)
+        del legacy["policy"]
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(legacy, f)
+        assert not board_module().gate_on(saved(d))
+
+        # Default off queues nothing on READY.
+        run(d_def, "member", "w")
+        c1 = self._commit(git, project, "a.py", "work")
+        with open(os.path.join(d_def, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
+        run(d_def, "ready", "w", c1, stdin="done")
+        assert "gate" not in saved(d_def)["members"]["w"]
+
+    def test_shared_member_is_never_gated(self):
+        d, project, git = self._git_project()
+        run(d, "member", "w1")
+        run(d, "member", "w2", "isolated=0")
+        run(d, "member", "r", "writes=0")
+        c1 = self._commit(git, project, "a.py", "w1")
+        # 1. shared plan with gate=on
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["shared", "--check=true"], f)
+        module, spawned = board_module(), []
+        with mock.patch.object(module, "spawn_gate", lambda *a: spawned.append(a)), \
+             mock.patch("sys.stdin", io.StringIO("done")), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "ready", "w1", "--no-ask"])
+        assert "gate" not in saved(d)["members"]["w1"] and not spawned
+        # 2. isolated plan with isolated=0
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
+        with mock.patch.object(module, "spawn_gate", lambda *a: spawned.append(a)), \
+             mock.patch("sys.stdin", io.StringIO("done")), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "ready", "w2", "--no-ask"])
+        assert "gate" not in saved(d)["members"]["w2"] and not spawned
+        # 3. writes=0 READY
+        with mock.patch.object(module, "spawn_gate", lambda *a: spawned.append(a)), \
+             mock.patch("sys.stdin", io.StringIO("done")), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "ready", "r", "--no-ask"])
+        assert "gate" not in saved(d)["members"]["r"] and not spawned
+
+    def test_failed_gate_wakes_only_its_worker_and_withdraws_ready(self):
+        d, project, git = self._git_project()
+        run(d, "member", "w1")
+        run(d, "member", "w2")
+        run(d, "member", "v", "role=verifier")
+        c1 = self._commit(git, project, "a.py", "w1")
+        c2 = self._commit(git, project, "b.py", "w2")
+        run(d, "ready", "w1", c1, stdin="done 1")
+        run(d, "ready", "w2", c2, stdin="done 2")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--gate=compile:exit 2"], f)
+        roster = saved(d)
+        seq1 = max(p["seq"] for p in board_posts(d) if p["agent"] == "w1")
+        token = "tok1"
+        roster["members"]["w1"]["gate"] = {
+            "seq": seq1, "commit": c1, "token": token, "state": "queued",
+            "queued": time.time(), "started": None, "finished": None,
+            "waited": None, "seconds": None, "reason": None, "results": []}
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        before_count = len(board_posts(d))
+        module = board_module()
+
+        def fake_verify(*_a, **_kw):
+            r = saved(d)
+            r["members"]["w1"]["gate"].update(
+                state="code-failure", started=time.time(), finished=time.time(),
+                waited=0.1, seconds=0.2, reason="exit",
+                results=[{"command": "exit 2", "class": "compile", "exit": 2, "seconds": 0.2,
+                          "log": "/tmp/g.log", "reason": "exit"}])
+            with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+                json.dump(r, f)
+            return subprocess.CompletedProcess([], 0)
+
+        with mock.patch.object(module.subprocess, "run", side_effect=fake_verify), \
+             contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "checks", "--gate=w1"])
+        added = board_posts(d)[before_count:]
+        assert len(added) == 1, added
+        post = added[0]
+        assert post["to"] == ["w1"] and post["rejects"] == ["w1"] and post["gate"]["token"] == token, post
+        assert post["raised"][0]["cause"] == "compile" and "coordinator" not in post["to"], post
+        assert not os.path.exists(os.path.join(d, "verification.json"))
+        ready = board_module().readiness(saved(d)["members"], board_posts(d))
+        assert "w1" not in ready and "w2" in ready, ready
+
+    def test_candidate_held_while_gate_open_and_end_to_end(self):
+        d, project, git = self._git_project()
+        run(d, "member", "w1")
+        run(d, "member", "w2")
+        run(d, "member", "v", "role=verifier")
+        c1 = self._commit(git, project, "a.py", "w1")
+        c2 = self._commit(git, project, "b.py", "w2")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
+        module = board_module()
+        with mock.patch.object(module, "spawn_gate"), mock.patch("sys.stdin", io.StringIO("done 1")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "ready", "w1", c1, "--no-ask"])
+        with mock.patch.object(module, "spawn_gate"), mock.patch("sys.stdin", io.StringIO("done 2")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "ready", "w2", c2, "--no-ask"])
+        out = run(d, "dispatch")
+        assert "waits for the gate of" in out, out
+        assert not os.path.exists(os.path.join(d, "verification.json"))
+        # Now let the waiters run end-to-end with real verify.py: candidate is prepared once both pass.
+        run(d, "checks", "--gate=w1")
+        run(d, "checks", "--gate=w2")
+        self._wait_gate_lock(d, "w1")
+        self._wait_gate_lock(d, "w2")
+        until(lambda: not module.checks_running(d), 20)
+        assert os.path.exists(os.path.join(d, "verification.json"))
+
+    def test_older_commit_void_and_revise_during_gate(self):
+        d, project, git = self._git_project()
+        run(d, "member", "w")
+        c1 = self._commit(git, project, "a.py", "r1")
+        c2 = self._commit(git, project, "a.py", "r2")
+        run(d, "ready", "w", c1, stdin="r1")
+        seq1 = max(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
+        run(d, "ready", "w", c2, stdin="r2")
+        seq2 = max(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
+        roster = saved(d)
+        roster["members"]["w"]["gate"] = {
+            "seq": seq1, "commit": c1, "token": "old-tok", "state": "code-failure",
+            "queued": time.time(), "started": time.time(), "finished": time.time(),
+            "waited": 0.0, "seconds": 0.1, "reason": "exit",
+            "results": [{"command": "exit 2", "class": "compile", "exit": 2, "seconds": 0.1, "log": "/tmp/o.log", "reason": "exit"}]}
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        before = len(board_posts(d))
+        run(d, "checks", "--gate=w")
+        assert len(board_posts(d)) == before  # seq1 != seq2 -> void
+        # Revise during a gate also posts nothing.
+        run(d, "revise", "w", "changing")
+        roster = saved(d)
+        roster["members"]["w"]["gate"]["seq"] = seq2
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        run(d, "checks", "--gate=w")
+        assert not [p for p in board_posts(d)[before:] if p.get("outcome") == "fail"]
+
+    def test_pass_through_timeout_infra_and_failing_before(self):
+        d, project, git = self._git_project()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        c1 = self._commit(git, project, "a.py", "r1")
+        run(d, "ready", "w", c1, stdin="r1")
+        seq1 = max(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
+        module = board_module()
+        for state, reason, results in (
+            ("timeout", "timeout", [{"command": "sleep 5", "class": "compile", "exit": None, "seconds": 1.0, "log": "/tmp/t.log", "reason": "timeout"}]),
+            ("infrastructure", "cannot-run", [{"command": "missing", "class": "compile", "exit": 127, "seconds": 0.1, "log": "/tmp/c.log", "reason": "cannot-run"}]),
+            ("infrastructure", "lock-wait", []),
+            ("code-failure", "failing-before", [{"command": "false", "class": "compile", "exit": 1, "seconds": 0.1, "log": "/tmp/f.log", "reason": "failing-before"}]),
+        ):
+            roster = saved(d)
+            roster["members"]["w"]["gate"] = {
+                "seq": seq1, "commit": c1, "token": "tok-" + reason, "state": "queued",
+                "queued": time.time(), "started": None, "finished": None,
+                "waited": None, "seconds": None, "reason": None, "results": []}
+            with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+                json.dump(roster, f)
+
+            real_run = subprocess.run
+
+            def fake_pass(argv, _s=state, _r=reason, _res=results, **kw):
+                if len(argv) > 4 and argv[4] == "gate":
+                    r = saved(d)
+                    r["members"]["w"]["gate"].update(state=_s, reason=_r, results=_res, started=time.time(), finished=time.time(), waited=0.0, seconds=0.1)
+                    with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+                        json.dump(r, f)
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                return real_run(argv, **kw)
+
+            with mock.patch.object(module.subprocess, "run", side_effect=fake_pass), \
+                 mock.patch.object(module, "spawn_checks"), contextlib.redirect_stdout(io.StringIO()):
+                module.main([BOARD, d, "checks", "--gate=w"])
+            assert not [p for p in board_posts(d) if p.get("gate")]
+        assert os.path.exists(os.path.join(d, "verification.json"))
+
+    def test_kill_recovery_prune_pause_supersede_and_stats(self):
+        # Kill during sleep gate leaves no process, free lock, killed state, no running file.
+        d, project, git = self._git_project()
+        run(d, "member", "w")
+        c1 = self._commit(git, project, "a.py", "r1")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--gate=compile:sleep 30"], f)
+        run(d, "ready", "w", c1, stdin="done")
+        until(lambda: os.path.exists(os.path.join(d, ".gate-running-w.json")) and
+              json.loads(open(os.path.join(d, ".gate-running-w.json")).read()).get("check_pgid"), 15)
+        with open(os.path.join(d, ".gate-running-w.json"), encoding="utf-8") as f:
+            running = json.load(f)
+        run(d, "kill")
+        until(lambda: not board_module().gate_waiter_running(d, "w"), 10)
+        until(lambda: gone(running["check_pgid"]), 5)
+        assert not os.path.exists(os.path.join(d, ".gate-running-w.json"))
+        g = saved(d)["members"]["w"]["gate"]
+        assert (g["state"], g["reason"]) == ("infrastructure", "killed"), g
+
+        # Recovery: fabricated running gate with no waiter -> queued with fresh token, spawn_gate called.
+        d2, project2, git2 = self._git_project()
+        run(d2, "member", "w")
+        c2 = self._commit(git2, project2, "a.py", "r1")
+        run(d2, "ready", "w", c2, stdin="done")
+        roster = saved(d2)
+        roster["members"]["w"]["gate"] = {
+            "seq": 1, "commit": c2, "token": "dead-tok", "state": "running",
+            "queued": time.time(), "started": time.time(), "finished": None,
+            "waited": None, "seconds": None, "reason": None, "results": []}
+        with open(os.path.join(d2, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        module, spawned = board_module(), []
+        with mock.patch.object(module, "spawn_gate", lambda *a: spawned.append(a)), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d2, "show"])
+        rec = saved(d2)["members"]["w"]["gate"]
+        assert (rec["state"], rec["reason"]) == ("queued", "recovered") and rec["token"] != "dead-tok"
+        assert spawned == [(d2, "w")], spawned
+
+        # Prune: removes dead gate-x with ignored output, keeps live gate-live, dry-run removes nothing.
+        subprocess.run(["git", "-C", project2, "worktree", "add", "--detach", os.path.join(d2, "gate-x"), c2],
+                       check=True, capture_output=True)
+        with open(os.path.join(d2, "gate-x", "build.o"), "w") as f:
+            f.write("ignored\n")
+        subprocess.run(["git", "-C", project2, "worktree", "add", "--detach", os.path.join(d2, "gate-live"), c2],
+                       check=True, capture_output=True)
+        with open(os.path.join(d2, ".gate-waiter-live"), "a") as lockf:
+            fcntl.flock(lockf, fcntl.LOCK_EX)
+            dry = run(os.path.join(project2, ".swarm"), "prune", "--dry-run")
+            assert "would remove worktree" in dry and "gate-x" in dry and "gate-live" not in dry
+            assert os.path.isdir(os.path.join(d2, "gate-x"))
+            out = run(os.path.join(project2, ".swarm"), "prune")
+            assert "remove worktree" in out and not os.path.exists(os.path.join(d2, "gate-x"))
+            assert os.path.isdir(os.path.join(d2, "gate-live"))
+
+        # Pause after 3 gate failures (paused_by == "gate") + stats excludes gate posts from failed_verdicts.
+        d3, project3, git3 = self._git_project()
+        run(d3, "member", "w")
+        for n in (1, 2, 3):
+            cn = self._commit(git3, project3, "a.py", "f%d" % n)
+            ans = {} if n == 1 else {"F%d" % k: {"status": "fixed", "evidence": "a.py"} for k in range(1, n)}
+            run(d3, "ready", "w", cn, *(() if not ans else ("--answers=" + json.dumps(ans),)), stdin="try %d" % n)
+            seqn = max(p["seq"] for p in board_posts(d3) if p.get("kind") == "ready")
+            roster3 = saved(d3)
+            roster3["members"]["w"]["gate"] = {
+                "seq": seqn, "commit": cn, "token": "t%d" % n, "state": "queued",
+                "queued": time.time(), "started": None, "finished": None,
+                "waited": None, "seconds": None, "reason": None, "results": []}
+            with open(os.path.join(d3, "members.json"), "w", encoding="utf-8") as f:
+                json.dump(roster3, f)
+
+            def fake_fail(*_a, _n=n, **_kw):
+                r3 = saved(d3)
+                r3["members"]["w"]["gate"].update(
+                    state="code-failure", started=time.time(), finished=time.time(),
+                    waited=0.1, seconds=0.2, reason="exit",
+                    results=[{"command": "exit 2", "class": "compile", "exit": 2, "seconds": 0.2, "log": "/tmp/f.log", "reason": "exit"}])
+                with open(os.path.join(d3, "members.json"), "w", encoding="utf-8") as f:
+                    json.dump(r3, f)
+                module.gate_event(d3, "w", r3["members"]["w"]["gate"])
+                return subprocess.CompletedProcess([], 0)
+
+            with mock.patch.object(module.subprocess, "run", side_effect=fake_fail), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                module.main([BOARD, d3, "checks", "--gate=w"])
+        assert saved(d3).get("paused_by") == "gate", saved(d3)
+        st = json.loads(run(os.path.join(project3, ".swarm"), "stats", "--json"))["runs"][0]
+        assert st["failed_verdicts"] == 0 and st["gate_failures"] == {"compile": 3}, st
+        assert st["gates"]["count"] == 3 and st["gates"]["failed"] == 3, st
+
+        # Supersede: new READY with open gate while previous candidate's check runs stops that check.
+        d4, project4, git4 = self._git_project()
+        run(d4, "member", "w")
+        run(d4, "member", "v", "role=verifier")
+        c4a = self._commit(git4, project4, "a.py", "a")
+        run(d4, "ready", "w", c4a, stdin="a")
+        with open(os.path.join(d4, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=sleep 30", "--gate=compile:true"], f)
+        cand4 = json.loads(subprocess.check_output([
+            sys.executable, VERIFY, d4, project4, "prepare", "isolated", "--check", "sleep 30"], text=True))["candidate"]
+        roster4 = saved(d4)
+        waiter4 = subprocess.Popen([sys.executable, BOARD, d4, "checks", "--owed"], start_new_session=True,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(waiter4.wait)
+        # Queue detached check on cand4 and wait for it to be running.
+        tbl4 = table(d4)
+        tbl4["check"] = {"state": "queued", "token": "ctok", "digest": tbl4["digest"], "exact": tbl4["exact"],
+                         "queued": time.time(), "started": None, "finished": None, "tries": 1, "reason": None, "results": []}
+        put_table(d4, tbl4)
+        waiter4_run = subprocess.Popen([sys.executable, BOARD, d4, "checks", "--owed"], start_new_session=True,
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(waiter4_run.wait)
+        until(lambda: os.path.exists(os.path.join(d4, ".checks-running.json")), 15)
+        c4b = self._commit(git4, project4, "a.py", "b")
+        with mock.patch.object(module, "spawn_gate"), mock.patch("sys.stdin", io.StringIO("b")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d4, "ready", "w", c4b, "--no-ask"])
+        until(lambda: table(d4)["check"]["reason"] == "superseded", 10)
+        assert table(d4)["check"]["state"] == "infrastructure"
 
 
 if __name__ == "__main__":

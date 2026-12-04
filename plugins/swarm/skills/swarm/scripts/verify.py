@@ -394,6 +394,9 @@ CHECK_CLASSES = ("compile", "unit", "integration", "hygiene")
 CHECK_CLASS = re.compile(r"^(compile|unit|integration|hygiene):(?!:)(.*)$", re.S)
 
 
+GATE_CLASS = re.compile(r"^(compile|hygiene|unit|integration):(?!:)(.*)$", re.DOTALL)
+
+
 def split_check(value):
     """(class, command) of one `--check` value: `unit:npm test` is a unit check, and a value with no class prefix (or
     one like `unit::x`, a command of its own) is an integration check, whole."""
@@ -402,6 +405,44 @@ def split_check(value):
     if not command.strip():
         raise ValueError("each verification check must be a nonempty command")
     return cls, command
+
+
+def split_gate(value):
+    """(class, command) of one `--gate` value: `compile` or `hygiene`, bare values as `compile`; `unit` and
+    `integration` refused."""
+    found = GATE_CLASS.match(value)
+    if found:
+        cls, command = found.group(1), found.group(2)
+        if cls in ("unit", "integration"):
+            raise ValueError("a gate runs compile or hygiene commands on one worker's commit; give unit and "
+                             "integration checks with --check")
+    else:
+        cls, command = "compile", value
+    if not command.strip():
+        raise ValueError("each gate must be a nonempty command")
+    return cls, command
+
+
+def plan_gates(plan):
+    """[(class, command)] of `--gate` entries in PLAN; empty unless PLAN is isolated."""
+    if not plan or plan[0] != "isolated":
+        return []
+    gates, rest = [], list(plan[1:])
+    while rest:
+        key, equals, value = rest.pop(0).partition("=")
+        if key == "--gate":
+            gates.append(split_gate(value if equals else rest.pop(0) if rest else ""))
+    return gates
+
+
+def plan_base(plan):
+    """The `--base` ref recorded in PLAN, or None."""
+    rest, base = list(plan[1:]) if plan else [], None
+    while rest:
+        key, equals, value = rest.pop(0).partition("=")
+        if key == "--base":
+            base = value if equals else rest.pop(0) if rest else None
+    return base
 
 
 def planned_checks(quick, checks):
@@ -1693,7 +1734,7 @@ def log_name(identifier, number, index):
 def reserve(logs, identifier):
     """The next attempt's number, taken by creating its first log exclusively: two tests that counted the same
     logs at once still never write into one file."""
-    number = 1 + max((int(log.name.split("-")[1][len("attempt"):])
+    number = 1 + max((int(log.name[len(identifier) + 1:].split("-", 1)[0][len("attempt"):])
                       for log in logs.glob(f"{identifier}-attempt*-check*.log")), default=0)
     while True:
         try:
@@ -2423,6 +2464,142 @@ def checks_action(run, project, identifier, token):
             signal.signal(number, handler)
 
 
+def gate_running_path(run, name):
+    return run / f".gate-running-{name}.json"
+
+
+def mark_gate_running(run, name, token, process):
+    """Record the process running NAME's gate for `stop_gates`."""
+    atomic_write(gate_running_path(run, name), json.dumps({
+        "member": name, "token": token, "pid": os.getpid(), "pgid": os.getpgid(0),
+        "check_pgid": None if process is None else process.pid}))
+
+
+def unmark_gate_running(run, name, token):
+    path = gate_running_path(run, name)
+    try:
+        mark = json.loads(path.read_text(encoding="utf-8"))
+        if mark.get("token") == token and mark.get("pid") == os.getpid():
+            path.unlink()
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def gate_event(run, name, gate_rec):
+    seconds = gate_rec.get("seconds")
+    event(run, "gate", member=name, seq=gate_rec.get("seq"), commit=gate_rec.get("commit"),
+          token=gate_rec.get("token"), state=gate_rec.get("state"), waited=gate_rec.get("waited"),
+          seconds=seconds, reason=gate_rec.get("reason"),
+          **{"class": failing_class(gate_rec.get("results") or [])})
+
+
+def gate_in(run, name, token, expected_state):
+    """(state, member_entry, gate_rec) under the board lock if NAME's gate has TOKEN and EXPECTED_STATE; else Stale."""
+    state = load_state(run)
+    if state.get("closed"):
+        raise Stale("the run is closed")
+    entry = (state.get("members") or {}).get(name)
+    gate_rec = entry.get("gate") if isinstance(entry, dict) else None
+    if not isinstance(gate_rec, dict) or gate_rec.get("token") != token:
+        raise Stale(f"the gate of @{name} is no longer token {token}")
+    if gate_rec.get("state") != expected_state:
+        raise Stale(f"the gate of @{name} is {gate_rec.get('state')}, not {expected_state}")
+    return state, entry, gate_rec
+
+
+def gate_worktree_add(run, project, work, commit):
+    """Create a detached worktree at WORK for COMMIT under the verification lock; returns error reason or None."""
+    if work.exists():
+        git(project, "worktree", "remove", "--force", str(work), optional=True)
+    try:
+        git(project, "worktree", "add", "--detach", str(work), commit)
+        return None
+    except (ValueError, OSError):
+        return "checkout"
+
+
+def gate_action(run, project, name, token):
+    """`verify.py RUN PROJECT gate NAME --token=T`, run by the board's gate waiter alone."""
+    name = name.lstrip("@").lower()
+    previous = {number: signal.signal(number, interrupted) for number in (signal.SIGTERM, signal.SIGHUP)}
+    work = run / f"gate-{name}"
+    commit = None
+    created = False
+    try:
+        with board_lock(run):
+            state, _, gate_rec = gate_in(run, name, token, "queued")
+            try:
+                plan = json.loads((run / PLAN_FILE).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                plan = []
+            cmds = plan_gates(plan)
+            if not cmds:
+                gate_rec.update(state="green", reason=None, results=[], started=time.time(),
+                                finished=time.time(), waited=0.0, seconds=0.0)
+                save(str(run), state)
+                gate_event(run, name, gate_rec)
+                print(json.dumps({"member": name, "token": token, "state": "green", "reason": None}))
+                return 0
+            commit = gate_rec["commit"]
+            base = plan_base(plan)
+            gate_rec.update(state="running", started=time.time())
+            save(str(run), state)
+            mark_gate_running(run, name, token, None)
+            gate_event(run, name, gate_rec)
+
+        t0 = time.monotonic()
+        cause, results = None, []
+        try:
+            with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT):
+                waited = round(time.monotonic() - t0, 3)
+                cause = gate_worktree_add(run, project, work, commit)
+                created = cause is None
+        except LockBusy:
+            waited = round(time.monotonic() - t0, 3)
+            cause = "lock-wait"
+
+        if cause is None:
+            timeout, attempt_timeout = check_timeouts()
+            deadline = time.monotonic() + attempt_timeout
+            synthetic = {"candidate": f"gate-{name}", "path": str(work),
+                         "checks": [c for _, c in cmds], "classes": [cls for cls, _ in cmds],
+                         "mode": "isolated", "baseline": False}
+            if base:
+                synthetic["base"] = base
+            logs, number, output_dir = attempt_logs(run, synthetic)
+
+            def on_start(process):
+                mark_gate_running(run, name, token, process)
+
+            results, _ = run_checks(synthetic, logs, number, output_dir, timeout, deadline, on_start, detached=True)
+            settle(results, {}, started_failing(run, synthetic, project))
+
+        term_state, term_reason = outcome(results, cause)
+        seconds = round(sum(r.get("seconds") or 0 for r in results), 3)
+        with board_lock(run):
+            state, _, gate_rec = gate_in(run, name, token, "running")
+            gate_rec.update(state=term_state, reason=term_reason, results=results,
+                            finished=time.time(), waited=waited, seconds=seconds)
+            save(str(run), state)
+            gate_event(run, name, gate_rec)
+            print(json.dumps({"member": name, "token": token, "state": term_state, "reason": term_reason}))
+            return 0
+    except Stale as error:
+        print(f"stale: {error}", file=sys.stderr)
+        return 3
+    finally:
+        if created or work.exists():
+            try:
+                with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT):
+                    if work.exists() and not holds_commits(work, commit):
+                        git(project, "worktree", "remove", "--force", str(work), optional=True)
+            except (LockBusy, OSError, ValueError):
+                pass
+        unmark_gate_running(run, name, token)
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
 def stray_submodules(root):
     """The submodules under ROOT, at any depth, that are not checked out and yet hold files, as paths from ROOT."""
     strays = []
@@ -3025,6 +3202,8 @@ def main():
     prep.add_argument("--quick-check", action="append", metavar="COMMAND",
                       help="a check of seconds (a formatter, a linter): run before the other checks, and with --when-ready "
                            "once at once on the commit the run starts from, so a failure already there is known as such")
+    prep.add_argument("--gate", action="append", metavar="CLASS:COMMAND",
+                      help="compile or hygiene check run on each worker's isolated READY when gate=on (with --when-ready)")
     prep.add_argument("--no-checks", action="store_true")
     prep.add_argument("--base", help="build an isolated candidate on this ref instead of the checkout's HEAD")
     prep.add_argument("--allow", action="append", metavar="KIND:TARGET",
@@ -3045,6 +3224,10 @@ def main():
                                   help="run a candidate's queued checks with no verifier (the board's waiter alone runs it)")
     detached.add_argument("candidate")
     detached.add_argument("--token", required=True)
+    gate_cmd = actions.add_parser("gate", allow_abbrev=False,
+                                  help="run a member's queued gate (the board's waiter alone runs it)")
+    gate_cmd.add_argument("member")
+    gate_cmd.add_argument("--token", required=True)
     actions.add_parser("accept", allow_abbrev=False).add_argument("candidate")
     landed = actions.add_parser("commit", allow_abbrev=False)
     landed.add_argument("candidate")
@@ -3059,6 +3242,8 @@ def main():
     log_command(run, args.action, typed_after(sys.argv, args.action))
     if args.action == "checks":
         sys.exit(checks_action(run, project, args.candidate, args.token))
+    if args.action == "gate":
+        sys.exit(gate_action(run, project, args.member, args.token))
     planned = False
     with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT if args.action == "test" else 0):
         if args.action == "prepare":
@@ -3086,6 +3271,17 @@ def main():
                 # A shared candidate runs in the user's checkout, with dependencies no fresh checkout of its base has.
                 raise ValueError("--baseline-diff is for an isolated candidate with checks")
             allowed = allowances(args.allow)
+            gates, seen_gates = [], set()
+            if args.gate:
+                if not args.when_ready:
+                    raise ValueError("--gate is recorded with --when-ready: the board runs it on each worker's READY")
+                if args.mode == "shared":
+                    raise ValueError("--gate is for an isolated candidate: a worker in the shared checkout cannot be gated alone")
+                for raw_gate in args.gate:
+                    cls, cmd = split_gate(raw_gate)
+                    if cmd not in seen_gates:
+                        seen_gates.add(cmd)
+                        gates.append((cls, cmd))
             if args.when_ready:
                 if subset is not None:
                     raise ValueError("--when-ready plans the whole candidate; a partial one is prepared by hand")
@@ -3095,6 +3291,7 @@ def main():
                 plan.extend("--quick-check=" + check for check in quick)
                 # As given, class and all: `same_plan` and the next prepare parse it as this one did.
                 plan.extend("--check=" + check for check in raw if split_check(check)[1] not in quick)
+                plan.extend(f"--gate={cls}:{cmd}" for cls, cmd in gates)
                 if args.no_checks:
                     plan.append("--no-checks")
                 if args.base is not None:
@@ -3105,8 +3302,9 @@ def main():
                     plan.append("--baseline-diff")
                 atomic_write(run / PLAN_FILE, json.dumps(plan))
                 planned = True
-                record = start_checks(run, project, quick, args.base) if quick else {"checks": {}}
-                for command in quick:
+                start_cmds = quick + [cmd for _, cmd in gates if cmd not in quick]
+                record = start_checks(run, project, start_cmds, args.base) if start_cmds else {"checks": {}}
+                for command in start_cmds:
                     entry = record["checks"][command]
                     if "skipped" in entry:
                         print("START CHECK not run: `%s`: %s" % (command, entry["skipped"]))
