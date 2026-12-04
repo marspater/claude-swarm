@@ -5161,14 +5161,15 @@ test('audit: a partial pass is labelled as one, a long recipient list opens, the
     // at most two lines of the title, cut at a word, beside a hive that gives way in a narrow pane; the whole title a press away
     const heading = async () => (await ui.find({ type: 'Text', text: /^Normalize every input path/ }))?.text
     const hive = (await ui.findAll({ type: 'Svg' })).find(svg => /Swarm hive/.test(String(svg.props.alt)))
-    expect(hive?.props.width).toBe(columns < 48 ? 56 : 88)
+    expect(hive?.props.width).toBe(columns < 48 ? 44 : 88)
+    expect(hive?.props.height).toBe(columns < 48 ? 22 : 44)
     if (columns === 140) {
       expect(await heading()).toBe(title)
       expect(await ui.find({ type: 'Button', key: 'title-more' })).toBeUndefined()
     } else {
       const cut = await heading()
       expect(cut).toMatch(/\S …$/)
-      expect(cut!.length).toBeLessThanOrEqual(2 * Math.floor((columns - (columns < 48 ? 8 : 11)) / 1.25) + 2)
+      expect(cut!.length).toBeLessThanOrEqual(2 * Math.floor((columns - (columns < 48 ? 6 : 11)) / 1.25) + 2)
       expect(title.startsWith(cut!.slice(0, -2))).toBe(true)
       await ui.press({ key: 'title-more' })
       expect(await heading()).toBe(title)
@@ -9576,5 +9577,67 @@ test('a paused run keeps an unstarted member "not started" on its card, as its b
   const dots = (await ui.findAll({ type: 'Svg' })).map(svg => String(svg.props.alt)).filter(alt => !alt.startsWith('Bee for '))
   expect(dots).toContain('not started')
   expect(dots).toContain('paused')
+  await ui.unmount()
+})
+
+test('pane visual polish: centered empty state with exact integer hive scaling', async ($, on) => {
+  mock.clock(on)
+  // Empty state is centered with generous vertical padding and exact integer hive scaling (1x compact, 2x regular).
+  for (const columns of [36, 80]) {
+    const empty = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, bodyColumns: columns } })
+    const hive = (await empty.findAll({ type: 'Svg' })).find(svg => svg.props.alt === 'Sleeping bees')
+    expect(hive?.props.width).toBe(columns < 48 ? 44 : 88)
+    expect(hive?.props.height).toBe(columns < 48 ? 22 : 44)
+    const boxes = await empty.findAll({ type: 'Box' })
+    expect(boxes.some(box => box.props.alignItems === 'center' && box.props.paddingY === 'md')).toBe(true)
+    await empty.unmount()
+  }
+})
+
+test('pane visual polish: attention card splits aligned header from body, Run bar separates Close, and Members groups tighten header proximity', async ($, on) => {
+  const roster = JSON.stringify({
+    title: 'Polish swarm',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 },
+      bob: { role: 'worker', id: 'bob-1', last_read_seq: 0 },
+    },
+  })
+  const report = {
+    items: [{ kind: 'question', member: 'alice', seq: 7, text: '@alice needs a decision on the layout' }],
+    members: {},
+  }
+  const board = posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' })
+  const { answer, board: boardCall } = owning(on, { board: () => board, roster: () => roster })
+  on('process.run', (_, e) => (e.argv[3] === 'attention' ? answer(JSON.stringify(report)) : answer(boardCall(e))))
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await clock.advance(2000)
+
+  // Unified Run label typography (caption + semibold + dimColor) and centered section divider wrapper.
+  const runLabel = await ui.find({ type: 'Text', text: /^Run$/ })
+  expect(runLabel?.props.size).toBe('caption')
+  expect(runLabel?.props.weight).toBe('semibold')
+  expect(runLabel?.props.dimColor).toBe(true)
+  const boxes = await ui.findAll({ type: 'Box' })
+  expect(boxes.some(box => box.props.marginTop === 'xs' && box.props.alignItems === 'center')).toBe(true)
+
+  // Attention card header aligns icon, caption kind label, and right-aligned #seq separately from body text.
+  await ui.press({ key: 'tab-attention' })
+  const kindText = await ui.find({ type: 'Text', text: /^QUESTION$/ })
+  expect(kindText?.props.size).toBe('caption')
+  expect(kindText?.props.weight).toBe('semibold')
+  expect(await ui.find({ type: 'Text', text: /^#7$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^@alice needs a decision on the layout$/ })).toBeDefined()
+
+  // Members tab separates groups with gap="md" while binding each group header to its cards with gap="xs".
+  await ui.press({ key: 'tab-members' })
+  const memberBoxes = await ui.findAll({ type: 'Box' })
+  expect(memberBoxes.some(box => box.props.marginTop === 'sm' && box.props.gap === 'md')).toBe(true)
+  expect(memberBoxes.some(box => box.props.flexDirection === 'column' && box.props.gap === 'xs')).toBe(true)
   await ui.unmount()
 })

@@ -199,40 +199,46 @@ export const hairlineDivider =
   `<style>${themeVars([['hairline', beehivePalette.waxHairline]])}rect{fill:var(--hairline)}</style>` +
   '<rect width="200" height="1"/></svg>'
 
-/** Wax-hairline section divider with a centered 3-cell honeycomb ornament. */
+/** Wax-hairline section divider with a centered 3-cell interlocking honeycomb ornament. */
 export function hexDivider(width: number): string {
   const w = Number.isFinite(width) && width > 0 ? Math.min(MAX_BAR_WIDTH, Math.max(48, Math.round(width))) : 200
   const cx = w / 2
-  const leftW = Math.max(0, cx - 14)
-  const rightX = Math.min(w, cx + 14)
+  const leftW = Math.max(0, cx - 12)
+  const rightX = Math.min(w, cx + 12)
   const rightW = Math.max(0, w - rightX)
+  // Exact regular pointy-top lattice: r = 2.6, half-width = 2.25, center spacing = 4.5 (shared walls meet cleanly).
   const cell = (x: number, y: number) =>
-    `M${x.toFixed(1)} ${(y - 2.6).toFixed(1)}L${(x + 2.25).toFixed(1)} ${(y - 1.3).toFixed(1)}V${(y + 1.3).toFixed(1)}L${x.toFixed(1)} ${(y + 2.6).toFixed(1)}L${(x - 2.25).toFixed(1)} ${(y + 1.3).toFixed(1)}V${(y - 1.3).toFixed(1)}Z`
+    `M${x.toFixed(2)} ${(y - 2.6).toFixed(2)}L${(x + 2.25).toFixed(2)} ${(y - 1.3).toFixed(2)}V${(y + 1.3).toFixed(2)}L${x.toFixed(2)} ${(y + 2.6).toFixed(2)}L${(x - 2.25).toFixed(2)} ${(y + 1.3).toFixed(2)}V${(y - 1.3).toFixed(2)}Z`
   const style =
     themeVars([
       ['hairline', beehivePalette.waxHairline],
       ['honey', beehivePalette.honeyCore],
     ]) +
-    '.line{fill:var(--hairline)}' +
-    '.cell{fill:var(--honey);fill-opacity:.18;stroke:var(--hairline);stroke-width:1;stroke-linejoin:round}' +
-    '.cell-c{fill:var(--honey);fill-opacity:.32;stroke:var(--honey);stroke-opacity:.65;stroke-width:1;stroke-linejoin:round}'
+    '.cell{fill:var(--honey);fill-opacity:.16;stroke:var(--hairline);stroke-width:1;stroke-linejoin:round}' +
+    '.cell-c{fill:var(--honey);fill-opacity:.3;stroke:var(--honey);stroke-opacity:.68;stroke-width:1;stroke-linejoin:round}'
+  const defs =
+    '<defs>' +
+    '<linearGradient id="dl" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="var(--hairline)" stop-opacity="0"/><stop offset="14%" stop-color="var(--hairline)" stop-opacity="1"/><stop offset="100%" stop-color="var(--hairline)" stop-opacity="1"/></linearGradient>' +
+    '<linearGradient id="dr" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="var(--hairline)" stop-opacity="1"/><stop offset="86%" stop-color="var(--hairline)" stop-opacity="1"/><stop offset="100%" stop-color="var(--hairline)" stop-opacity="0"/></linearGradient>' +
+    '</defs>'
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} 9" width="${w}" height="9"><style>${style}</style>` +
-    (leftW > 0 ? `<rect class="line" x="0" y="4" width="${leftW}" height="1"/>` : '') +
-    (rightW > 0 ? `<rect class="line" x="${rightX}" y="4" width="${rightW}" height="1"/>` : '') +
-    `<path class="cell" d="${cell(cx - 5.2, 4.5)}"/><path class="cell" d="${cell(cx + 5.2, 4.5)}"/><path class="cell-c" d="${cell(cx, 4.5)}"/></svg>`
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} 9" width="${w}" height="9"><style>${style}</style>${defs}` +
+    (leftW > 0 ? `<rect x="0" y="4" width="${leftW}" height="1" fill="url(#dl)"/>` : '') +
+    (rightW > 0 ? `<rect x="${rightX}" y="4" width="${rightW}" height="1" fill="url(#dr)"/>` : '') +
+    `<path class="cell" d="${cell(cx - 4.5, 4.5)}"/><path class="cell" d="${cell(cx + 4.5, 4.5)}"/><path class="cell-c" d="${cell(cx, 4.5)}"/></svg>`
   )
 }
 
-/** 12x12 pointy-top hexagon member badge, double-ringed for the coordinator. */
+/** 12x12 pointy-top hexagon member badge, concentrically double-ringed for the coordinator. */
 export function memberHex(accent: string, isCoordinator = false): string {
-  const outer = 'M6 1L10.33 3.5V8.5L6 11L1.67 8.5V3.5Z'
-  const mid = 'M6 2.5L9.03 4.25V7.75L6 9.5L2.97 7.75V4.25Z'
-  const core = 'M6 3.9L7.82 4.95V7.05L6 8.1L4.18 7.05V4.95Z'
+  const outer = 'M6 1.2L10.16 3.6V8.4L6 10.8L1.84 8.4V3.6Z'
+  const mid = 'M6 2.8L8.77 4.4V7.6L6 9.2L3.23 7.6V4.4Z'
+  const coordCore = 'M6 4.4L7.39 5.2V6.8L6 7.6L4.61 6.8V5.2Z'
+  const core = 'M6 4L7.73 5V7L6 8L4.27 7V5Z'
   const body = isCoordinator
-    ? `<path d="${outer}" fill="none" stroke="${accent}" stroke-opacity=".78" stroke-width="1.15" stroke-linejoin="round"/>` +
-      `<path d="${mid}" fill="${accent}" fill-opacity=".22" stroke="${accent}" stroke-width="1.2" stroke-linejoin="round"/>` +
-      `<path d="${core}" fill="${accent}"/>`
+    ? `<path d="${outer}" fill="none" stroke="${accent}" stroke-opacity=".78" stroke-width="1" stroke-linejoin="round"/>` +
+      `<path d="${mid}" fill="${accent}" fill-opacity=".22" stroke="${accent}" stroke-width="1.1" stroke-linejoin="round"/>` +
+      `<path d="${coordCore}" fill="${accent}"/>`
     : `<path d="${DOT_HEX_OUTER}" fill="${accent}" fill-opacity=".22" stroke="${accent}" stroke-width="1.3" stroke-linejoin="round"/>` +
       `<path d="${core}" fill="${accent}"/>`
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">${body}</svg>`
@@ -241,7 +247,7 @@ export function memberHex(accent: string, isCoordinator = false): string {
 /** 12x12 hexagonal section header icon tinted by status tone. */
 export function sectionHex(tone: StatusToken): string {
   const color = `var(--status-${tone})`
-  const core = 'M6 3.9L7.82 4.95V7.05L6 8.1L4.18 7.05V4.95Z'
+  const core = 'M6 4L7.73 5V7L6 8L4.27 7V5Z'
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><style>${statusCss}</style>` +
     `<path d="${DOT_HEX_OUTER}" fill="${color}" fill-opacity=".18" stroke="${color}" stroke-width="1.3" stroke-linejoin="round"/>` +
@@ -249,11 +255,11 @@ export function sectionHex(tone: StatusToken): string {
   )
 }
 
-// 12x12 hexagonal cell geometry centered at (6, 6).
-const DOT_HEX_FILL = 'M6 2L9.5 4V8L6 10L2.5 8V4Z'
+// 12x12 regular pointy-top hexagonal cell geometry centered at (6, 6).
+const DOT_HEX_FILL = 'M6 2L9.46 4V8L6 10L2.54 8V4Z'
 const DOT_HEX_OUTER = 'M6 1.5L9.9 3.75V8.25L6 10.5L2.1 8.25V3.75Z'
 
-/** 12x12 hexagonal cell status dot with distinct per-status glyphs and reduced-motion opt-out. */
+/** 12x12 hexagonal cell status dot with distinct per-status glyphs, zero-clipping pulse rings, and reduced-motion opt-out. */
 export function statusDot(status: string, elapsed = 0, seed = ''): string {
   const key = statusKey(status)
   const color = `var(--status-${key})`
@@ -270,26 +276,27 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
     animTarget = '.pulse'
     animCss =
       `.pulse{transform-box:fill-box;transform-origin:center;animation:sw-pulse 2.8s ${easeOut} ${delayOf(2800)} infinite}` +
-      '@keyframes sw-pulse{0%{transform:scale(1);opacity:0}16%{opacity:.4}82%,100%{transform:scale(1.45);opacity:0}}'
+      '@keyframes sw-pulse{0%{transform:scale(.96);opacity:0}18%{opacity:.46}82%,100%{transform:scale(1.34);opacity:0}}'
     glyph =
-      `<path class="pulse" d="${DOT_HEX_FILL}" fill="none" stroke="${color}" stroke-width="1.15" stroke-linejoin="round"/>` +
+      `<path class="pulse" d="${DOT_HEX_FILL}" fill="none" stroke="${color}" stroke-width="1.15" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>` +
       `<path d="${DOT_HEX_FILL}" fill="${color}"/>` +
-      '<circle cx="5.2" cy="4.9" r=".7" fill="#fff" opacity=".36"/>'
+      '<circle cx="5.1" cy="4.8" r=".7" fill="#fff" opacity=".4"/>'
   } else if (status === 'coordinating') {
     extraCss = '.aura{opacity:0}'
     animTarget = '.aura'
     animCss =
-      `.aura{transform-box:fill-box;transform-origin:center;animation:sw-aura 3.4s ${easeInOut} ${delayOf(3400)} infinite}` +
-      '@keyframes sw-aura{0%{transform:scale(.94);opacity:0}20%{opacity:.46}82%,100%{transform:scale(1.16);opacity:0}}'
+      `.aura{transform-box:fill-box;transform-origin:center;animation:sw-aura 3.4s ${easeOut} ${delayOf(3400)} infinite}` +
+      '@keyframes sw-aura{0%{transform:scale(.95);opacity:0}20%{opacity:.48}82%,100%{transform:scale(1.18);opacity:0}}'
     glyph =
-      `<path class="aura" d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.15" stroke-linejoin="round"/>` +
+      `<path class="aura" d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.15" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>` +
       `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-opacity=".55" stroke-width="1.15" stroke-linejoin="round"/>` +
-      `<path d="M6 2L10 6L6 10L2 6Z" fill="${color}"/>`
+      `<path d="M6 3.1L8.9 6L6 8.9L3.1 6Z" fill="${color}"/>` +
+      '<circle cx="5.4" cy="5.2" r=".55" fill="#fff" opacity=".35"/>'
   } else if (status === 'waiting') {
     animTarget = '.breathe'
     animCss =
       `.breathe{transform-box:fill-box;transform-origin:center;animation:sw-wait 3.6s ${easeInOut} ${delayOf(3600)} infinite}` +
-      '@keyframes sw-wait{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(.78);opacity:.55}}'
+      '@keyframes sw-wait{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(.76);opacity:.52}}'
     glyph =
       `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.5" stroke-linejoin="round"/>` +
       `<circle class="breathe" cx="6" cy="6" r="1.5" fill="${color}"/>`
@@ -300,8 +307,8 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
       '@keyframes sw-pause{0%,100%{opacity:1}50%{opacity:.55}}'
     glyph =
       `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.4" stroke-linejoin="round"/>` +
-      `<rect class="pause-bar" x="4.5" y="4" width="1" height="4" rx=".4" fill="${color}"/>` +
-      `<rect class="pause-bar" x="6.5" y="4" width="1" height="4" rx=".4" fill="${color}"/>`
+      `<rect class="pause-bar" x="4" y="4" width="1.5" height="4" rx=".5" fill="${color}"/>` +
+      `<rect class="pause-bar" x="6.5" y="4" width="1.5" height="4" rx=".5" fill="${color}"/>`
   } else if (status === 'not started') {
     animTarget = '.queued'
     animCss =
@@ -313,18 +320,18 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
     animTarget = '.cap'
     animCss =
       `.cap{animation:sw-cap 5.4s ${easeInOut} ${delayOf(5400)} infinite}` +
-      '@keyframes sw-cap{0%,100%{fill-opacity:.14}50%{fill-opacity:.22}}'
+      '@keyframes sw-cap{0%,100%{fill-opacity:.14}50%{fill-opacity:.24}}'
     glyph =
       `<path class="cap" d="${DOT_HEX_OUTER}" fill="var(--cap)" fill-opacity=".14" stroke="${color}" stroke-width="1.5" stroke-linejoin="round"/>` +
-      `<circle cx="6" cy="6" r="1.2" fill="${color}"/>`
+      `<circle cx="6" cy="6" r="1.3" fill="${color}"/>`
   } else if (status === 'killed') {
     animTarget = '.retired'
     animCss =
       `.retired{animation:sw-retire 4.8s ${easeInOut} ${delayOf(4800)} infinite}` +
       '@keyframes sw-retire{0%,100%{opacity:1}50%{opacity:.68}}'
     glyph =
-      `<path class="retired" d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.5" stroke-linejoin="round"/>` +
-      `<path d="M3.5 8.5L8.5 3.5" fill="none" stroke="${color}" stroke-width="1.45" stroke-linecap="round"/>`
+      `<path class="retired" d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.45" stroke-linejoin="round"/>` +
+      `<path d="M3.6 8.4L8.4 3.6" fill="none" stroke="${color}" stroke-width="1.45" stroke-linecap="round"/>`
   } else if (status === 'stopped') {
     animTarget = '.halt'
     animCss =
@@ -332,12 +339,12 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
       '@keyframes sw-halt{0%,100%{opacity:1}50%{opacity:.52}}'
     glyph =
       `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.4" stroke-linejoin="round"/>` +
-      `<rect class="halt" x="4.5" y="4.5" width="3" height="3" rx=".5" fill="${color}"/>`
+      `<rect class="halt" x="4" y="4" width="4" height="4" rx=".6" fill="${color}"/>`
   } else if (status === 'failed') {
     animTarget = '.alert'
     animCss =
       `.alert{animation:sw-alert 3.2s ${easeInOut} ${delayOf(3200)} infinite}` +
-      '@keyframes sw-alert{0%,100%{opacity:.08}50%{opacity:.18}}'
+      '@keyframes sw-alert{0%,100%{opacity:.08}50%{opacity:.2}}'
     glyph =
       `<path class="alert" d="${DOT_HEX_OUTER}" fill="${color}" opacity=".14"/>` +
       `<path d="M3.5 3.5L8.5 8.5M8.5 3.5L3.5 8.5" fill="none" stroke="${color}" stroke-width="1.75" stroke-linecap="round"/>`
@@ -345,11 +352,11 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
     animTarget = '.sig'
     animCss =
       `.sig{animation:sw-sig 2.8s ${easeInOut} ${delayOf(2800)} infinite}` +
-      '@keyframes sw-sig{0%,100%{opacity:1}50%{opacity:.3}}'
+      '@keyframes sw-sig{0%,100%{opacity:1}50%{opacity:.28}}'
     glyph =
-      `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.4" stroke-dasharray="2.5 2" stroke-dashoffset="-1" stroke-linecap="round"/>` +
-      `<path class="sig" d="M4.2 5.2A2.3 2.3 0 0 1 7.8 5.2" fill="none" stroke="${color}" stroke-width="1.2" stroke-linecap="round"/>` +
-      `<circle cx="6" cy="7.2" r="1.05" fill="${color}"/>`
+      `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.35" stroke-dasharray="2.5 2" stroke-dashoffset="-1" stroke-linecap="round"/>` +
+      `<path class="sig" d="M4.3 5.5A2.2 2.2 0 0 1 7.7 5.5" fill="none" stroke="${color}" stroke-width="1.25" stroke-linecap="round"/>` +
+      `<circle cx="6" cy="7.5" r="1.05" fill="${color}"/>`
   } else {
     glyph = `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.5" stroke-linejoin="round"/>`
   }
@@ -358,30 +365,30 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><style>${statusCss}${extraCss}${motion}</style>${glyph}</svg>`
 }
 
-/** 16x16 pointy-top glowing honey-emerald hex cell with staggered hex-pulse rings. */
+/** 16x16 pointy-top glowing honey-emerald hex cell with staggered zero-clipping hex-pulse rings. */
 export function liveIndicator(elapsed: number): string {
-  const hex = 'M8 4L11.5 6V10L8 12L4.5 10V6Z'
+  const hex = 'M8 4L11.46 6V10L8 12L4.54 10V6Z'
   const vars = themeVars([['honey-spark', beehivePalette.honeySpark]])
   const style =
     `${statusCss}${vars}` +
     '.core{fill:var(--status-working)}' +
-    `.breath{fill:none;stroke:var(--status-working);stroke-width:1.1;stroke-linejoin:round;opacity:0;transform-box:fill-box;transform-origin:center;animation:breath 2.4s ${easeOut} ${loopDelay(elapsed, 2400)} infinite}` +
+    `.breath{fill:none;stroke:var(--status-working);stroke-width:1.15;stroke-linejoin:round;opacity:0;transform-box:fill-box;transform-origin:center;animation:breath 2.4s ${easeOut} ${loopDelay(elapsed, 2400)} infinite}` +
     `.breath2{animation-delay:${loopDelay(elapsed, 2400, 1200)}}` +
-    '@keyframes breath{0%{transform:scale(.95);opacity:0}16%{opacity:.48}70%,100%{transform:scale(1.75);opacity:0}}' +
+    '@keyframes breath{0%{transform:scale(.95);opacity:0}16%{opacity:.5}72%,100%{transform:scale(1.65);opacity:0}}' +
     '@media(prefers-reduced-motion:reduce){.breath{animation:none;opacity:0}}'
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><style>${style}</style>` +
-    `<path class="breath" d="${hex}"/>` +
-    `<path class="breath breath2" d="${hex}"/>` +
+    `<path class="breath" d="${hex}" vector-effect="non-scaling-stroke"/>` +
+    `<path class="breath breath2" d="${hex}" vector-effect="non-scaling-stroke"/>` +
     `<path class="core" d="${hex}"/>` +
-    '<circle cx="7.2" cy="6.8" r=".85" fill="var(--honey-spark)" opacity=".75"/>' +
+    '<circle cx="7.1" cy="6.8" r=".8" fill="var(--honey-spark)" opacity=".78"/>' +
     '</svg>'
   )
 }
 
 export type EmblemState = 'working' | 'coordinating' | 'paused' | 'attention' | 'idle' | 'closed'
 
-/** Compact geometric 3-cell honeycomb emblem for chat buttons, banners, and the minimized widget. */
+/** Compact geometric 3-cell honeycomb emblem on an exact shared-edge hexagonal lattice for chat buttons, banners, and the minimized widget. */
 export function swarmEmblem(state: EmblemState, elapsed = 0): string {
   const tone: StatusToken =
     state === 'working' ? 'working'
@@ -391,39 +398,40 @@ export function swarmEmblem(state: EmblemState, elapsed = 0): string {
             : 'inactive'
   const active = state === 'working' || state === 'coordinating' || state === 'attention'
 
-  // Three crisp interlocking pointy-top hexagons optically centered at (10, 10) in a 20x20 viewBox.
-  const hexTop = 'M10 4.2L12.8 5.8V9L10 10.6L7.2 9V5.8Z'
-  const hexLeft = 'M7 9.4L9.8 11V14.2L7 15.8L4.2 14.2V11Z'
-  const hexRight = 'M13 9.4L15.8 11V14.2L13 15.8L10.2 14.2V11Z'
-  const hexPulse = 'M10 1.1L17.7 5.55V14.45L10 18.9L2.3 14.45V5.55Z'
+  // Three interlocking pointy-top hexagons (R=3.2, w=2.8) sharing exact vertices and edges, centered at (10, 10) in 20x20.
+  const hexTop = 'M10 4.4L12.8 6V9.2L10 10.8L7.2 9.2V6Z'
+  const hexLeft = 'M7.2 9.2L10 10.8V14L7.2 15.6L4.4 14V10.8Z'
+  const hexRight = 'M12.8 9.2L15.6 10.8V14L12.8 15.6L10 14V10.8Z'
+  // Outer breathing ring (R=7.8, max scale 1.12 => peak radius 8.74 + 0.55 stroke = 9.29 < 10.0, zero edge clipping).
+  const hexPulse = 'M10 2.2L16.75 6.1V13.9L10 17.8L3.25 13.9V6.1Z'
 
   const style =
     `${statusCss}` +
     `${themeVars([['cell-warm', beehivePalette.honeyCore]])}` +
-    `svg{--cell-stroke:var(--status-${tone});--hi-op:.32;--hi-low:.2}` +
-    'svg[data-mode=dark]{--hi-op:.28;--hi-low:.18}' +
-    '@media(prefers-color-scheme:dark){svg:not([data-mode=light]){--hi-op:.28;--hi-low:.18}}' +
+    `svg{--cell-stroke:var(--status-${tone});--hi-op:.34;--hi-low:.2}` +
+    'svg[data-mode=dark]{--hi-op:.3;--hi-low:.18}' +
+    '@media(prefers-color-scheme:dark){svg:not([data-mode=light]){--hi-op:.3;--hi-low:.18}}' +
     '.c{fill:var(--cell-stroke);fill-opacity:.2;stroke:var(--cell-stroke);stroke-width:1.5;stroke-linejoin:round}' +
     '.c-hi{fill:var(--cell-warm);fill-opacity:var(--hi-op);stroke:var(--cell-stroke);stroke-width:1.5;stroke-linejoin:round}' +
     `.dot{fill:var(--status-${tone})}` +
     (active
-      ? `.ring{fill:none;stroke:var(--status-${tone});stroke-width:1;stroke-linejoin:round;opacity:0;transform-box:fill-box;transform-origin:center;animation:emb-ring 3.4s ${easeOut} ${loopDelay(elapsed, 3400)} infinite}` +
+      ? `.ring{fill:none;stroke:var(--status-${tone});stroke-width:1.1;stroke-linejoin:round;opacity:0;transform-box:fill-box;transform-origin:center;animation:emb-ring 3.4s ${easeOut} ${loopDelay(elapsed, 3400)} infinite}` +
         `.c-hi{animation:emb-glow 3.4s ${easeInOut} ${loopDelay(elapsed, 3400)} infinite}` +
-        '@keyframes emb-ring{0%{transform:scale(1);opacity:0}18%{opacity:.46}82%,100%{transform:scale(1.06);opacity:0}}' +
+        '@keyframes emb-ring{0%{transform:scale(.94);opacity:0}18%{opacity:.48}82%,100%{transform:scale(1.12);opacity:0}}' +
         '@keyframes emb-glow{0%,100%{fill-opacity:var(--hi-low)}50%{fill-opacity:var(--hi-op)}}' +
         '@media(prefers-reduced-motion:reduce){.ring,.c-hi{animation:none}.ring{opacity:0}}'
       : '')
 
-  const badge =
-    state === 'attention'
-      ? `<path class="ring" d="${hexPulse}"/><rect class="dot" x="9.45" y="5.4" width="1.1" height="2.05" rx=".5"/><circle class="dot" cx="10" cy="8.65" r=".6"/>`
-      : active
-        ? `<path class="ring" d="${hexPulse}"/><circle class="dot" cx="10" cy="7.4" r="1.25"/>`
-        : state === 'paused'
-          ? '<rect x="8.3" y="6" width="1.1" height="2.8" rx=".4" class="dot"/><rect x="10.6" y="6" width="1.1" height="2.8" rx=".4" class="dot"/>'
-          : state === 'closed'
-            ? '<path d="M10 6.05L11.15 6.72V8.08L10 8.75L8.85 8.08V6.72Z" fill="none" stroke="var(--cell-stroke)" stroke-width=".95" stroke-linejoin="round"/>'
-            : ''
+  const ring = `<path class="ring" d="${hexPulse}" vector-effect="non-scaling-stroke"/>`
+  const badgeByState: Record<EmblemState, string> = {
+    attention: `${ring}<rect class="dot" x="9.4" y="5.5" width="1.2" height="2.2" rx=".55"/><circle class="dot" cx="10" cy="8.95" r=".65"/>`,
+    working: `${ring}<circle class="dot" cx="10" cy="7.6" r="1.25"/>`,
+    coordinating: `${ring}<circle class="dot" cx="10" cy="7.6" r="1.25"/>`,
+    paused: '<rect x="8.3" y="6.2" width="1.15" height="2.8" rx=".45" class="dot"/><rect x="10.55" y="6.2" width="1.15" height="2.8" rx=".45" class="dot"/>',
+    closed: '<path d="M10 6.2L11.2 6.9V8.3L10 9L8.8 8.3V6.9Z" fill="none" stroke="var(--cell-stroke)" stroke-width="1" stroke-linejoin="round"/>',
+    idle: '',
+  }
+  const badge = badgeByState[state]
 
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><style>${style}</style>` +
@@ -438,7 +446,7 @@ export const progressUnits = (ratio: number): number =>
 
 const MAX_NOTCHES = 200
 const MAX_BAR_WIDTH = 100_000
-/** Rounded beeswax progress bar with explicit outer viewBox, comb notches, 3:1+ track border, and reduced-motion opt-out shimmer. */
+/** Rounded beeswax progress bar with explicit outer viewBox, comb notches, 3:1+ track border, and smooth reduced-motion opt-out shimmer. */
 export function progressBar(
   ratio: number,
   tone: BarTone = 'accent',
@@ -467,8 +475,8 @@ export function progressBar(
       ['fill', fillToken[tone]],
     ]) +
     (glowing
-      ? `.shimmer{opacity:0;animation:sw-shim 3.1s linear ${loopDelay(elapsed, 3100)} infinite}` +
-        `@keyframes sw-shim{0%{transform:translateX(-${shineW}px);opacity:0}16%{opacity:.6}52%{opacity:.45}68%,100%{transform:translateX(${fillW}px);opacity:0}}` +
+      ? `.shimmer{opacity:0;animation:sw-shim 3.1s ${easeInOut} ${loopDelay(elapsed, 3100)} infinite}` +
+        `@keyframes sw-shim{0%{transform:translateX(-${shineW}px);opacity:0}18%{opacity:.62}54%{opacity:.46}70%,100%{transform:translateX(${fillW}px);opacity:0}}` +
         '@media(prefers-reduced-motion:reduce){.shimmer{animation:none;opacity:0}}'
       : '')
 
@@ -478,7 +486,7 @@ export function progressBar(
       ? `<clipPath id="bf"><rect x="0" y="0" width="${fillW}" height="6" rx="3"/></clipPath>`
       : '') +
     (glowing
-      ? '<linearGradient id="sg" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#fff" stop-opacity="0"/><stop offset="50%" stop-color="#fff" stop-opacity=".55"/><stop offset="100%" stop-color="#fff" stop-opacity="0"/></linearGradient>'
+      ? '<linearGradient id="sg" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#fff" stop-opacity="0"/><stop offset="45%" stop-color="#fff" stop-opacity=".58"/><stop offset="65%" stop-color="#fff" stop-opacity=".42"/><stop offset="100%" stop-color="#fff" stop-opacity="0"/></linearGradient>'
       : '') +
     '</defs>'
 
@@ -489,10 +497,11 @@ export function progressBar(
     const step = Math.max(10, Math.ceil(fillW / MAX_NOTCHES))
     for (let x = 8; x < fillW; x += step) segs.push(`M${x} 0L${x - 3} 6`)
     if (segs.length > 0) {
-      notches = `<path d="${segs.join('')}" fill="none" stroke="#fff" stroke-width="1.15" opacity=".22"/>`
+      notches = `<path d="${segs.join('')}" fill="none" stroke="#fff" stroke-width="1.15" opacity=".2"/>`
     }
   }
 
+  const sheen = fillW > 2 ? `<rect x="0" y="1" width="${fillW}" height="1" fill="#fff" opacity=".18"/>` : ''
   const shimmer = glowing
     ? `<rect class="shimmer" x="0" y="0" width="${shineW}" height="6" fill="url(#sg)"/>`
     : ''
@@ -500,7 +509,7 @@ export function progressBar(
   const fillGroup =
     fillW > 0
       ? `<rect x="0" y="0" width="${fillW}" height="6" rx="3" fill="var(--fill)"/>` +
-        (notches || shimmer ? `<g clip-path="url(#bf)">${notches}${shimmer}</g>` : '')
+        (sheen || notches || shimmer ? `<g clip-path="url(#bf)">${sheen}${notches}${shimmer}</g>` : '')
       : ''
 
   return (
@@ -512,7 +521,7 @@ export function progressBar(
 
 export type SemanticIconKind = 'pass' | 'ready' | 'warn' | 'error' | 'info' | 'paused'
 
-const ICON_HEX = 'M6 1L10.3 3.5V8.5L6 11L1.7 8.5V3.5Z'
+const ICON_HEX = 'M6 1L10.33 3.5V8.5L6 11L1.67 8.5V3.5Z'
 
 /** Crisp 12x12 semantic icon with soft hexagonal beehive backing for post verdicts and attention cards. */
 export function semanticIcon(kind: SemanticIconKind): string {
@@ -527,17 +536,14 @@ export function semanticIcon(kind: SemanticIconKind): string {
   }
   const style = themeVars([['ic', tokenMap[kind]]])
   const backing = `<path d="${ICON_HEX}" fill="var(--ic)" fill-opacity=".14" stroke="var(--ic)" stroke-opacity=".55" stroke-width="1" stroke-linejoin="round"/>`
-  const glyph =
-    kind === 'pass'
-      ? `${backing}<path d="M3.5 6.2L5.2 7.9L8.6 4.3" fill="none" stroke="var(--ic)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>`
-      : kind === 'ready'
-        ? `${backing}<path d="M3.8 6H8.1M6.3 4.1L8.2 6L6.3 7.9" fill="none" stroke="var(--ic)" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>`
-        : kind === 'warn'
-          ? `${backing}<path d="M6 2.7L9.3 8.4H2.7Z" fill="var(--ic)" fill-opacity=".16" stroke="var(--ic)" stroke-width="1.15" stroke-linejoin="round"/><line x1="6" y1="4.7" x2="6" y2="6.2" stroke="var(--ic)" stroke-width="1.2" stroke-linecap="round"/><circle cx="6" cy="7.5" r=".55" fill="var(--ic)"/>`
-          : kind === 'error'
-            ? `${backing}<path d="M4 4L8 8M8 4L4 8" fill="none" stroke="var(--ic)" stroke-width="1.6" stroke-linecap="round"/>`
-            : kind === 'paused'
-              ? `${backing}<rect x="4.1" y="3.7" width="1.3" height="4.6" rx=".45" fill="var(--ic)"/><rect x="6.6" y="3.7" width="1.3" height="4.6" rx=".45" fill="var(--ic)"/>`
-              : `${backing}<circle cx="6" cy="3.8" r=".75" fill="var(--ic)"/><line x1="6" y1="5.6" x2="6" y2="8.5" stroke="var(--ic)" stroke-width="1.45" stroke-linecap="round"/>`
+  const glyphByKind: Record<SemanticIconKind, string> = {
+    pass: '<path d="M3.5 6.1L5.2 7.8L8.5 4.3" fill="none" stroke="var(--ic)" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>',
+    ready: '<path d="M3.7 6H8.2M6.3 4.1L8.2 6L6.3 7.9" fill="none" stroke="var(--ic)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>',
+    warn: '<line x1="6" y1="3.4" x2="6" y2="6.4" stroke="var(--ic)" stroke-width="1.65" stroke-linecap="round"/><circle cx="6" cy="8.45" r=".85" fill="var(--ic)"/>',
+    error: '<path d="M4 4L8 8M8 4L4 8" fill="none" stroke="var(--ic)" stroke-width="1.55" stroke-linecap="round"/>',
+    paused: '<rect x="4" y="3.5" width="1.5" height="5" rx=".5" fill="var(--ic)"/><rect x="6.5" y="3.5" width="1.5" height="5" rx=".5" fill="var(--ic)"/>',
+    info: '<circle cx="6" cy="3.7" r=".8" fill="var(--ic)"/><line x1="6" y1="5.5" x2="6" y2="8.35" stroke="var(--ic)" stroke-width="1.5" stroke-linecap="round"/>',
+  }
+  const glyph = `${backing}${glyphByKind[kind]}`
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><style>${style}</style>${glyph}</svg>`
 }

@@ -1,6 +1,6 @@
 import type { Swarm } from '../types'
 import { boardCalls } from './command'
-import { easeInOut, easeOut, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
+import { easeInOut, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 
 export type Mood = NonNullable<Swarm['mood']>
 // The board's subcommands, as tests/parity.json lists them: a word after `board.py <folder>` that is none of these
@@ -57,15 +57,15 @@ export function toolSummary(uses: readonly { tool: string; input?: Record<string
 }
 type SceneMood = 'sleep' | 'forage' | 'inspect' | 'build' | 'verify' | 'relay' | 'paused' | 'attention'
 
-const scenes: Record<SceneMood, [string, [number, number], [number, number]]> = {
-  sleep: ['', [0, 0], [0, 0]],
-  paused: ['M1 0h2v5H1zM4 0h2v5H4z', [0, 0], [0, 0]],
-  attention: ['M2 0h2v3H2zM2 4h2v1H2z', [2, -1], [-2, 1]],
-  inspect: ['M1 0h3v1H1zM0 1h1v3H0zM4 1h1v3H4zM1 4h3v1H1zM4 4h2v2H4z', [3, -2], [-2, 1]],
-  build: ['M4 0h5v2H7v4H5V2H4z', [2, -3], [-3, 0]],
-  verify: ['M1 2h2v2H1zM3 4h2v2H3zM5 2h2v2H5zM7 0h2v2H7z', [2, 0], [0, -3]],
-  relay: ['M0 0h7v5H0z', [3, -2], [-4, 2]],
-  forage: ['M4 3h2v2H4zM2 5h2v2H2z', [3, -3], [-2, 2]],
+const scenes: Record<SceneMood, readonly [readonly [number, number][], readonly [number, number][]]> = {
+  sleep: [[[0, 0]], [[0, 0]]],
+  paused: [[[0, 0]], [[0, 0]]],
+  attention: [[[0, 0], [1, -1], [2, -1], [1, 0], [0, 0], [1, 0]], [[0, 0], [-1, 1], [-2, 1], [-1, 0], [0, 0], [-1, 0]]],
+  inspect: [[[0, 0], [1, -1], [2, -1], [3, -2], [2, -1], [1, 0], [0, 1], [0, 0]], [[0, 0], [-1, 0], [-2, 1], [-1, 1], [0, 1], [0, 0], [-1, -1], [0, -1]]],
+  build: [[[0, 0], [1, -1], [2, -2], [2, -3], [1, -2], [1, -1], [0, -1], [0, 0]], [[0, 0], [-1, -1], [-2, -1], [-3, 0], [-2, 1], [-1, 1], [0, 1], [0, 0]]],
+  verify: [[[0, 0], [1, 0], [2, -1], [2, 0], [1, 1], [0, 1]], [[0, 0], [0, -1], [0, -2], [0, -3], [0, -2], [0, -1]]],
+  relay: [[[0, 0], [1, -1], [2, -1], [3, -2], [2, -2], [1, -1], [0, 0], [0, 1]], [[0, 0], [-1, 1], [-2, 1], [-3, 2], [-2, 2], [-1, 1], [0, 0], [0, -1]]],
+  forage: [[[0, 0], [1, -1], [2, -2], [3, -2], [2, -1], [1, 0], [0, 1], [0, 0]], [[0, 0], [-1, 1], [-2, 2], [-2, 1], [-1, 0], [0, -1], [0, 0], [-1, 0]]],
 }
 
 const HIVE_TOKENS =
@@ -151,41 +151,45 @@ function beeTokens(effective: BeeStatus, hasCrown: boolean): string {
   )
 }
 
-const wingFrames = '@keyframes flutter{0%,100%{transform:scaleY(1)}50%{transform:scaleY(.58)}}'
-const wings = (elapsed: number, duration: number, offset = 0) =>
-  `transform-box:fill-box;transform-origin:bottom center;animation:flutter ${duration}ms ${easeInOut} ${loopDelay(elapsed, duration, offset)} infinite`
+const hiveWingFrames =
+  '@keyframes hw-up{0%{opacity:1}50%,100%{opacity:0}}' +
+  '@keyframes hw-dn{0%{opacity:0}50%,100%{opacity:1}}'
 
-function beeBody(sleeping: boolean): string {
-  return `<path class="wing" fill="var(--wing)" fill-opacity=".9" d="${sleeping ? 'M2 0h2v1H3v1H2zM5 0h2v1H6v1H5z' : 'M2 0h2v2H2zM5 0h2v2H5z'}"/>` +
+function beeBody(resting: boolean): string {
+  const wings = resting
+    ? '<path fill="var(--wing)" fill-opacity=".9" d="M2 1h2v1H2zM5 1h2v1H5z"/>'
+    : '<g class="hw-a"><path fill="var(--wing)" fill-opacity=".92" d="M2 0h2v2H2zM5 0h2v2H5z"/><path fill="#fff" fill-opacity=".45" d="M2 0h1v1H2zM5 0h1v1H5z"/></g>' +
+      '<g class="hw-b"><path fill="var(--wing)" fill-opacity=".86" d="M1 1h2v1H1zM4 1h3v1H4z"/></g>'
+  return wings +
     '<path fill="var(--honey)" d="M1 2h6v1h1v2H7v1H2V5H0V3h1z"/>' +
-    `<path fill="var(--ink)" d="M3 2h1v4H3z${sleeping ? 'M5 4h2v1H5z' : 'M6 3h1v1H6z'}"/>`
+    '<path fill="var(--spark)" fill-opacity=".42" d="M2 2h4v1H2z"/>' +
+    `<path fill="var(--ink)" d="M1 3h1v2H1zM3 2h1v4H3z${resting ? 'M5 4h2v1H5z' : 'M6 3h1v1H6z'}"/>`
 }
 
-// Follow one curve through the loop seam, without easing to a stop at each sampled waypoint.
-function orbit([x, y]: [number, number], bend: number): string {
-  return Array.from({ length: 13 }, (_, i) => {
-    const angle = i * Math.PI / 6
-    const distance = (1 - Math.cos(angle)) / 2
-    return `${(i * 100 / 12).toFixed(2)}%{transform:translate(${(x * distance).toFixed(2)}px,${(y * distance + bend * Math.sin(angle)).toFixed(2)}px)}`
-  }).join('')
+// Integer-pixel stepped flight path: every frame lands on whole art pixels with zero sub-pixel blur or loop seam jump.
+function stepOrbit(points: readonly (readonly [number, number])[]): string {
+  const n = points.length
+  return points
+    .map(([x, y], i) => `${Math.round((i * 1000) / n) / 10}%{transform:translate(${x}px,${y}px)}`)
+    .join('')
 }
 
 function sleepMarks(elapsed: number, moodPhase: number): { style: string; art: string } {
   const duration = 3600
   return {
     style:
-      '.sleep-mark{fill:var(--wing);opacity:0;--peak:.9}.sleep-mark-small{--peak:.58}' +
-      `.sleep-mark{shape-rendering:auto;animation:doze ${duration}ms linear ${loopDelay(elapsed, duration, 460 + moodPhase)} infinite}` +
+      '.sleep-mark{fill:var(--wing);opacity:0;--peak:.92}.sleep-mark-small{--peak:.62}' +
+      `.sleep-mark{animation:doze ${duration}ms ${STEP} ${loopDelay(elapsed, duration, 460 + moodPhase)} infinite}` +
       `.sleep-mark-small{animation-delay:${loopDelay(elapsed, duration, 1760 + moodPhase)}}` +
       `.sleep-mark-left{animation-delay:${loopDelay(elapsed, duration, 2540 + moodPhase)}}` +
-      `.bee{shape-rendering:auto;transform-box:fill-box;transform-origin:bottom center;animation:rest 4800ms ${easeInOut} ${loopDelay(elapsed, 4800, moodPhase)} infinite}` +
-      `.right{animation-delay:${loopDelay(elapsed, 4800, 1370 + moodPhase)}}` +
-      '@keyframes doze{0%{opacity:0;transform:translate(0,0)}22%,62%{opacity:var(--peak)}100%{opacity:0;transform:translate(1px,-2px)}}' +
-      '@keyframes rest{0%,100%{transform:scaleY(1)}50%{transform:scaleY(.91)}}' +
-      '@media(prefers-reduced-motion:reduce){.sleep-mark,.bee{animation:none!important;shape-rendering:crispEdges}.sleep-mark{opacity:0}}',
+      `.bee{animation:rest 3600ms ${STEP} ${loopDelay(elapsed, 3600, moodPhase)} infinite}` +
+      `.right{animation-delay:${loopDelay(elapsed, 3600, 1200 + moodPhase)}}` +
+      '@keyframes doze{0%,88%,100%{opacity:0;transform:translate(0,1px)}16%{opacity:var(--peak);transform:translate(0,0)}44%{opacity:var(--peak);transform:translate(1px,-1px)}70%{opacity:.45;transform:translate(1px,-2px)}}' +
+      '@keyframes rest{0%,100%{transform:translateY(0)}50%{transform:translateY(1px)}}' +
+      '@media(prefers-reduced-motion:reduce){.sleep-mark,.bee{animation:none!important}.sleep-mark{opacity:0}}',
     // Symmetric Zzz above the sleeping bees, clear of the skep (14..30) even at peak drift.
     art:
-      '<g transform="translate(7 8)"><path class="sleep-mark sleep-mark-small sleep-mark-left" d="M0 0h3v1H0zM2 1h1v1H2zM1 2h1v1H1zM0 3h3v1H0z"/></g>' +
+      '<g transform="translate(6 8)"><path class="sleep-mark sleep-mark-small sleep-mark-left" d="M0 0h3v1H0zM2 1h1v1H2zM1 2h1v1H1zM0 3h3v1H0z"/></g>' +
       '<g transform="translate(31 7)"><path class="sleep-mark" d="M0 0h5v1H0zM3 1h1v1H3zM2 2h1v1H2zM1 3h1v1H1zM0 4h5v1H0z"/></g>' +
       '<g transform="translate(37 4)"><path class="sleep-mark sleep-mark-small" d="M0 0h4v1H0zM2 1h1v1H2zM1 2h1v1H1zM0 3h4v1H0z"/></g>',
   }
@@ -241,10 +245,10 @@ const BEE_BLUSH = 'M10 20h4v2h-4z'
 const BEE_STINGER = 'M38 18h2v2h-2z'
 const BEE_STRIPE_MAIN = 'M20 14h4v12h-4zM28 14h4v10h-2v2h-2z'
 const BEE_STRIPE_TOP = 'M20 12h4v2h-4zM28 12h2v2h-2z'
-const BEE_ANTENNAE = 'M10 8h2v4h-2zM14 8h2v2h-2z'
+const BEE_ANTENNAE = 'M8 6h2v2H8zM10 8h2v4h-2zM12 6h2v2h-2zM14 8h2v2h-2z'
 const BEE_CROWN =
   '<g class="bee-crown">' +
-  '<path class="bee-crown-base" fill="var(--crown-base)" d="M12 8h6v2h-6z"/>' +
+  '<path class="bee-crown-base" fill="var(--crown-base)" d="M10 8h10v2H10z"/>' +
   '<path class="bee-crown-tip" fill="var(--crown-tip)" d="M14 4h2v4h-2zM10 6h2v2h-2zM18 6h2v2h-2z"/>' +
   '<path class="bee-crown-gem" fill="var(--crown-gem)" d="M14 8h2v2h-2z"/>' +
   '</g>'
@@ -305,23 +309,24 @@ const EYES: Record<EyePose, string> = {
   sleep: '<path fill="var(--ink)" d="M12 18h4v2h-4z"/>',
   calm: '<path fill="var(--ink)" d="M12 16h4v2h-4z"/>',
   flat: '<path fill="var(--ink)" d="M12 16h6v2h-6z"/>',
-  wince: '<path fill="var(--ink)" d="M12 15h2v1h-2zM14 16h1v1h-1zM15 17h1v1h-1zM14 18h1v1h-1zM12 19h2v1h-2z"/>',
+  wince: '<path fill="var(--ink)" d="M12 14h2v2h-2zM14 16h2v2h-2zM12 18h2v2h-2z"/>',
   search: '<path fill="var(--ink)" d="M12 16h4v4h-4z"/><path fill="#fff" d="M14 16h2v2h-2z"/>',
-  retired: '<path fill="var(--retired-ink)" d="M12 16h1v1h-1zM15 16h1v1h-1zM13 17h2v2h-2zM12 19h1v1h-1zM15 19h1v1h-1z"/>',
+  retired: '<path fill="var(--retired-ink)" d="M12 14h2v2h-2zM16 14h2v2h-2zM14 16h2v2h-2zM12 18h2v2h-2zM16 18h2v2h-2z"/>',
 }
 
-// Crisp pixel-art status badges on exact integer coordinates inside upper-right slot (x=37..46, y=2..11).
+// Uniform 2-unit pixel-art status badges inside upper-right slot (x=36..46, y=2..10) and base cradles (y=28..30).
 const BADGE_RETIRED =
-  '<path class="bee-fx retire-badge" fill="var(--retired-body)" d="M41 3h3v1h-3zM40 4h1v1h-1zM44 4h1v1h-1zM39 5h1v3h-1zM45 5h1v3h-1zM43 5h1v1h-1zM42 6h1v1h-1zM41 7h1v1h-1zM40 8h1v1h-1zM44 8h1v1h-1zM41 9h3v1h-3z"/>'
+  '<path class="bee-fx retire-badge" fill="var(--retired-body)" d="M40 2h4v2h-4zM38 4h2v4h-2zM44 4h2v4h-2zM40 8h4v2h-4z"/>' +
+  '<path class="bee-fx retire-badge" fill="var(--retired-stripe)" d="M42 4h2v2h-2zM40 6h2v2h-2z"/>'
 const BADGE_COMB_SEAL =
-  '<path class="bee-fx comb-seal" fill="var(--honey)" fill-opacity=".22" d="M41 3h3v1h1v4h-1v1h-3v-1h-1v-4h1z"/>' +
-  '<path class="bee-fx comb-seal" fill="var(--honey)" d="M42 2h1v1h-1zM40 3h2v1h-2zM43 3h2v1h-2zM39 4h1v4h-1zM45 4h1v4h-1zM40 8h2v1h-2zM43 8h2v1h-2zM42 9h1v1h-1z"/>'
+  '<path class="bee-fx comb-seal" fill="var(--honey)" fill-opacity=".28" d="M40 4h4v4h-4z"/>' +
+  '<path class="bee-fx comb-seal" fill="var(--honey)" d="M40 2h4v2h-4zM38 4h2v4h-2zM44 4h2v4h-2zM40 8h4v2h-4z"/>'
 const BADGE_SIGNAL =
-  '<path class="bee-fx sig-pip" fill="var(--unreach)" d="M38 4h6v1h-6zM37 5h1v1h-1zM44 5h1v1h-1zM39 6h4v1h-4zM38 7h1v1h-1zM43 7h1v1h-1zM40 8h2v2h-2z"/>'
+  '<path class="bee-fx sig-pip" fill="var(--unreach)" d="M40 2h4v2h-4zM38 4h2v2h-2zM44 4h2v2h-2zM41 6h2v2h-2z"/>'
 const CRADLE_BROOD =
-  '<path class="bee-fx brood-cradle" fill="var(--warn)" fill-opacity=".85" d="M10 29h2v1h-2zM14 30h4v1h-4zM21 30h4v1h-4zM28 30h4v1h-4zM34 29h2v1h-2z"/>'
+  '<path class="bee-fx brood-cradle" fill="var(--warn)" fill-opacity=".85" d="M12 28h4v2h-4zM20 28h4v2h-4zM28 28h4v2h-4z"/>'
 const CRADLE_CLOSED =
-  '<path class="bee-fx arch-cradle" fill="var(--honey)" d="M10 29h2v1h-2zM12 30h22v1h-22zM34 29h2v1h-2z"/>'
+  '<path class="bee-fx arch-cradle" fill="var(--honey)" fill-opacity=".75" d="M12 28h20v2H12z"/>'
 
 interface BeeContext {
   readonly hasCrown: boolean
@@ -520,11 +525,11 @@ const BEE_VARIANTS = {
           css +
           `.spark{animation:w-burst ${fxDur}ms ${STEP} ${ctx.delay(fxDur, 'fx')} infinite}` +
           `.s2{animation-delay:${ctx.delay(fxDur, 'fx', 550)}}` +
-          '@keyframes w-tap{0%{transform:translateY(-2px)}12.5%{transform:translateY(0)}25%{transform:translateY(2px)}37.5%{transform:translateY(0)}50%{transform:translateY(-1px)}62.5%{transform:translateY(1px)}75%{transform:translateY(2px)}87.5%{transform:translateY(0)}}' +
+          '@keyframes w-tap{0%{transform:translateY(-2px)}12.5%{transform:translateY(-1px)}25%{transform:translateY(0)}37.5%{transform:translateY(1px)}50%{transform:translateY(2px)}62.5%{transform:translateY(1px)}75%{transform:translateY(0)}87.5%{transform:translateY(-1px)}}' +
           '@keyframes w-burst{0%{opacity:0;transform:translateY(1px)}20%{opacity:1;transform:translateY(-1px)}50%{opacity:1;transform:translateY(-3px)}75%{opacity:.5;transform:translateY(-4px)}90%,100%{opacity:0;transform:translateY(-5px)}}',
         frontFx:
-          '<path class="bee-fx spark s1" fill="var(--spark)" d="M4 21h1v2h2v1H5v2H4v-2H2v-1h2z"/>' +
-          '<path class="bee-fx spark s2" fill="var(--spark)" d="M42 21h1v2h2v1h-2v2h-1v-2h-2v-1h2z"/>',
+          '<path class="bee-fx spark s1" fill="var(--spark)" d="M4 20h2v6H4zM2 22h6v2H2z"/>' +
+          '<path class="bee-fx spark s2" fill="var(--spark)" d="M42 20h2v6h-2zM40 22h6v2h-6z"/>',
       }
     }),
     working((ctx, { css, flapDur }) => {
@@ -538,9 +543,9 @@ const BEE_VARIANTS = {
           `.buzz{animation:w-buzz ${flapDur}ms ${STEP} ${ctx.delay(flapDur, 'bz')} infinite}` +
           '@keyframes w-poise{0%{transform:translateY(-2px)}12.5%{transform:translateY(-1px)}25%{transform:translateY(0)}37.5%{transform:translateY(1px)}50%{transform:translateY(2px)}62.5%{transform:translateY(1px)}75%{transform:translateY(0)}87.5%{transform:translateY(-1px)}}' +
           '@keyframes w-ant{0%,60%{transform:translate(0,0)}25%{transform:translate(-1px,-1px)}75%{transform:translate(0,-1px)}}' +
-          '@keyframes w-buzz{0%{opacity:.2}50%{opacity:.9}}',
+          '@keyframes w-buzz{0%{opacity:.22}50%{opacity:.9}}',
         frontFx:
-          '<path class="bee-fx buzz" fill="var(--wing-front)" d="M4 13h1v1H4zM3 14h1v4H3zM4 18h1v1H4zM43 13h1v1h-1zM44 14h1v4h-1zM43 18h1v1h-1z"/>',
+          '<path class="bee-fx buzz" fill="var(--wing-front)" d="M2 14h2v4H2zM44 14h2v4h-2z"/>',
       }
     }),
   ],
@@ -629,8 +634,8 @@ const BEE_VARIANTS = {
         `.sun-glow{transform-origin:22px 18px;animation:i-sunglow ${dur}ms ${easeInOut} ${ctx.delay(dur, 'sg')} infinite}` +
         `.m1{animation:i-mote ${dur}ms ${STEP} ${ctx.delay(dur, 'mt')} infinite}` +
         `.m2{animation:i-mote ${dur}ms ${STEP} ${ctx.delay(dur, 'mt', 900)} infinite}` +
-        '@keyframes i-float{0%{transform:translateY(1px)}25%{transform:translateY(0)}50%{transform:translateY(-2px)}75%{transform:translateY(-1px)}}' +
-        '@keyframes i-sunglow{0%,100%{opacity:.22;transform:scale(.85)}50%{opacity:.82;transform:scale(1.14)}}' +
+        '@keyframes i-float{0%{transform:translateY(1px)}16.7%{transform:translateY(0)}33.3%{transform:translateY(-1px)}50%{transform:translateY(-2px)}66.7%{transform:translateY(-1px)}83.3%{transform:translateY(0)}}' +
+        '@keyframes i-sunglow{0%,100%{opacity:.22;transform:scale(.86)}50%{opacity:.82;transform:scale(1.12)}}' +
         '@keyframes i-mote{0%{opacity:.25;transform:translateY(2px)}25%{opacity:.75;transform:translateY(0)}50%{opacity:1;transform:translateY(-2px)}75%{opacity:.6;transform:translateY(-1px)}}',
     })),
   ],
@@ -681,9 +686,9 @@ const BEE_VARIANTS = {
         `.bee-hover{animation:n-sway ${dur}ms ${STEP} ${ctx.delay(dur, 'hv')} infinite}` +
         `.cd1{animation:n-orb1 ${dur}ms ${STEP} ${ctx.delay(dur, 'o1')} infinite}` +
         `.cd2{animation:n-orb2 ${dur}ms ${STEP} ${ctx.delay(dur, 'o2')} infinite}` +
-        '@keyframes n-sway{0%{transform:translateX(-2px)}16%{transform:translateX(-1px)}33%{transform:translateX(0)}50%{transform:translateX(2px)}66%{transform:translateX(1px)}83%{transform:translateX(0)}}' +
-        '@keyframes n-orb1{0%{opacity:.35;transform:translate(0,2px)}25%{opacity:.8;transform:translate(1px,0)}50%{opacity:1;transform:translate(2px,-3px)}75%{opacity:.7;transform:translate(1px,-1px)}}' +
-        '@keyframes n-orb2{0%{opacity:.35;transform:translate(0,-3px)}25%{opacity:.8;transform:translate(-1px,-1px)}50%{opacity:1;transform:translate(-2px,2px)}75%{opacity:.7;transform:translate(-1px,0)}}',
+        '@keyframes n-sway{0%{transform:translateX(-2px)}12.5%{transform:translateX(-1px)}25%{transform:translateX(0)}37.5%{transform:translateX(1px)}50%{transform:translateX(2px)}62.5%{transform:translateX(1px)}75%{transform:translateX(0)}87.5%{transform:translateX(-1px)}}' +
+        '@keyframes n-orb1{0%{opacity:.35;transform:translate(0,2px)}25%{opacity:.8;transform:translate(1px,0)}50%{opacity:1;transform:translate(2px,-2px)}75%{opacity:.7;transform:translate(1px,0)}}' +
+        '@keyframes n-orb2{0%{opacity:.35;transform:translate(0,-2px)}25%{opacity:.8;transform:translate(-1px,0)}50%{opacity:1;transform:translate(-2px,2px)}75%{opacity:.7;transform:translate(-1px,0)}}',
     })),
   ],
   paused: [
@@ -694,7 +699,7 @@ const BEE_VARIANTS = {
         `.bee-hover{animation:p-float ${dur}ms ${STEP} ${ctx.delay(dur, 'hv')} infinite}` +
         `.p-halo{transform-origin:22px 18px;animation:p-amber ${dur}ms ${easeInOut} ${ctx.delay(dur, 'am')} infinite}` +
         `.stasis-bar{animation:p-bars ${dur}ms ${STEP} ${ctx.delay(dur, 'br')} infinite}` +
-        '@keyframes p-float{0%{transform:translateY(1px)}33%{transform:translateY(0)}66%{transform:translateY(-1px)}}' +
+        '@keyframes p-float{0%{transform:translateY(1px)}25%{transform:translateY(0)}50%{transform:translateY(-1px)}75%{transform:translateY(0)}}' +
         '@keyframes p-amber{0%,100%{opacity:.22;transform:scale(.88)}50%{opacity:.85;transform:scale(1.12)}}' +
         '@keyframes p-bars{0%{opacity:.45}50%{opacity:1}}',
     })),
@@ -705,30 +710,30 @@ const BEE_VARIANTS = {
           `.bee-hover{animation:p-breath ${dur}ms ${STEP} ${ctx.delay(dur, 'hv')} infinite}` +
           `.wing-l{animation:p-wl ${dur}ms ${STEP} ${wingDelay} infinite}` +
           `.wing-r{animation:p-wr ${dur}ms ${STEP} ${wingDelay} infinite}` +
-          '@keyframes p-breath{0%{transform:translateY(1px)}33%{transform:translateY(0)}66%{transform:translateY(-1px)}}' +
+          '@keyframes p-breath{0%{transform:translateY(1px)}25%{transform:translateY(0)}50%{transform:translateY(-1px)}75%{transform:translateY(0)}}' +
           '@keyframes p-wl{0%{transform:translateY(0)}50%{transform:translateY(-1px)}}' +
           '@keyframes p-wr{0%{transform:translateY(0)}50%{transform:translateY(-1px)}}',
       }
     }),
     paused((ctx, dur) => ({
-      sheenFx: '<rect class="bee-fx seal-glint" x="8" y="12" width="4" height="14" fill="var(--spark)" fill-opacity=".55"/>',
+      sheenFx: '<path class="bee-fx seal-glint" fill="var(--spark)" fill-opacity=".55" d="M10 12h4v4h-4zM8 16h4v4H8zM6 20h4v6H6z"/>',
       motionStyle:
         `.bee-hover{animation:p-sway ${dur}ms ${STEP} ${ctx.delay(dur, 'hv')} infinite}` +
         `.bee-antennae{animation:p-tuck ${dur}ms ${STEP} ${ctx.delay(dur, 'tk')} infinite}` +
         `.seal-glint{animation:p-sheen ${dur}ms ${STEP} ${ctx.delay(dur, 'sh')} infinite}` +
-        '@keyframes p-sway{0%{transform:translateX(-1px)}33%{transform:translateX(0)}66%{transform:translateX(1px)}}' +
+        '@keyframes p-sway{0%{transform:translateX(-1px)}25%{transform:translateX(0)}50%{transform:translateX(1px)}75%{transform:translateX(0)}}' +
         '@keyframes p-tuck{0%{transform:translateY(0)}50%{transform:translateY(1px)}}' +
-        '@keyframes p-sheen{0%,72%,100%{opacity:0;transform:translateX(0)}12%{opacity:.85;transform:translateX(4px)}24%{opacity:.9;transform:translateX(8px)}36%{opacity:.9;transform:translateX(12px)}48%{opacity:.9;transform:translateX(16px)}60%{opacity:.8;transform:translateX(22px)}}',
+        '@keyframes p-sheen{0%,72%,100%{opacity:0;transform:translateX(0)}12%{opacity:.82;transform:translateX(4px)}24%{opacity:.92;transform:translateX(8px)}36%{opacity:.92;transform:translateX(12px)}48%{opacity:.9;transform:translateX(16px)}60%{opacity:.78;transform:translateX(20px)}}',
     })),
   ],
   closed: [
     closed((ctx, dur) => ({
-      sheenFx: '<rect class="bee-fx comb-luster" x="8" y="12" width="4" height="14" fill="var(--spark)" fill-opacity=".58"/>',
+      sheenFx: '<path class="bee-fx comb-luster" fill="var(--spark)" fill-opacity=".58" d="M10 12h4v4h-4zM8 16h4v4H8zM6 20h4v6H6z"/>',
       motionStyle:
         `.bee-hover{animation:cl-bob ${dur}ms ${STEP} ${ctx.delay(dur, 'hv')} infinite}` +
         `.comb-luster{animation:cl-sweep ${dur}ms ${STEP} ${ctx.delay(dur, 'sw')} infinite}` +
-        '@keyframes cl-bob{0%{transform:translateY(1px)}33%{transform:translateY(0)}66%{transform:translateY(-1px)}}' +
-        '@keyframes cl-sweep{0%,72%,100%{opacity:0;transform:translateX(0)}12%{opacity:.85;transform:translateX(4px)}24%{opacity:.95;transform:translateX(8px)}36%{opacity:.95;transform:translateX(12px)}48%{opacity:.95;transform:translateX(16px)}60%{opacity:.8;transform:translateX(22px)}}',
+        '@keyframes cl-bob{0%{transform:translateY(1px)}25%{transform:translateY(0)}50%{transform:translateY(-1px)}75%{transform:translateY(0)}}' +
+        '@keyframes cl-sweep{0%,72%,100%{opacity:0;transform:translateX(0)}12%{opacity:.85;transform:translateX(4px)}24%{opacity:.95;transform:translateX(8px)}36%{opacity:.95;transform:translateX(12px)}48%{opacity:.92;transform:translateX(16px)}60%{opacity:.78;transform:translateX(20px)}}',
     })),
     closed((ctx, dur) => {
       const wingDelay = ctx.delay(dur, 'wg')
@@ -737,17 +742,17 @@ const BEE_VARIANTS = {
           `.bee-hover{animation:cl-rest ${dur}ms ${STEP} ${ctx.delay(dur, 'hv')} infinite}` +
           `.wing-l{animation:cl-wl ${dur}ms ${STEP} ${wingDelay} infinite}` +
           `.wing-r{animation:cl-wr ${dur}ms ${STEP} ${wingDelay} infinite}` +
-          '@keyframes cl-rest{0%{transform:translateY(1px)}33%{transform:translateY(0)}66%{transform:translateY(-1px)}}' +
+          '@keyframes cl-rest{0%{transform:translateY(1px)}25%{transform:translateY(0)}50%{transform:translateY(-1px)}75%{transform:translateY(0)}}' +
           '@keyframes cl-wl{0%{transform:translateY(0)}50%{transform:translateY(-1px)}}' +
           '@keyframes cl-wr{0%{transform:translateY(0)}50%{transform:translateY(-1px)}}',
       }
     }),
     closed((ctx, dur) => ({
-      frontFx: BADGE_COMB_SEAL + '<rect class="bee-fx nectar-gem" x="41" y="5" width="3" height="2" fill="var(--spark)"/>',
+      frontFx: BADGE_COMB_SEAL + '<rect class="bee-fx nectar-gem" x="40" y="4" width="4" height="4" fill="var(--spark)"/>',
       motionStyle:
         `.bee-hover{animation:cl-bob2 ${dur}ms ${STEP} ${ctx.delay(dur, 'hv')} infinite}` +
         `.nectar-gem{animation:cl-gem ${dur}ms ${STEP} ${ctx.delay(dur, 'gm')} infinite}` +
-        '@keyframes cl-bob2{0%{transform:translateY(1px)}33%{transform:translateY(0)}66%{transform:translateY(-1px)}}' +
+        '@keyframes cl-bob2{0%{transform:translateY(1px)}25%{transform:translateY(0)}50%{transform:translateY(-1px)}75%{transform:translateY(0)}}' +
         '@keyframes cl-gem{0%{opacity:.35}50%{opacity:1}}',
     })),
   ],
@@ -755,7 +760,7 @@ const BEE_VARIANTS = {
     killed((ctx, dur) => ({
       motionStyle:
         `.bee-hover{animation:k-drift ${dur}ms ${STEP} ${ctx.delay(dur, 'dr')} infinite}` +
-        '@keyframes k-drift{0%{transform:translateY(1px)}33%{transform:translateY(0)}66%{transform:translateY(-1px)}}',
+        '@keyframes k-drift{0%{transform:translateY(1px)}25%{transform:translateY(0)}50%{transform:translateY(-1px)}75%{transform:translateY(0)}}',
     })),
     killed((ctx, dur) => ({
       frontFx:
@@ -808,8 +813,8 @@ const BEE_VARIANTS = {
       motionStyle:
         `.bee-hover{animation:st-thud ${dur}ms ${STEP} ${ctx.delay(dur, 'th')} infinite}` +
         `.bee-antennae{animation:st-droop ${dur}ms ${STEP} ${ctx.delay(dur, 'dp')} infinite}` +
-        '@keyframes st-thud{0%,100%{transform:translateY(-1px)}35%{transform:translateY(0)}48%{transform:translateY(2px)}68%{transform:translateY(1px)}}' +
-        '@keyframes st-droop{0%,100%{transform:translateY(0)}48%{transform:translateY(2px)}72%{transform:translateY(1px)}}',
+        '@keyframes st-thud{0%,100%{transform:translateY(-1px)}25%{transform:translateY(0)}45%{transform:translateY(1px)}60%{transform:translateY(2px)}75%{transform:translateY(1px)}88%{transform:translateY(0)}}' +
+        '@keyframes st-droop{0%,100%{transform:translateY(0)}45%{transform:translateY(1px)}60%{transform:translateY(2px)}78%{transform:translateY(1px)}}',
     })),
   ],
   failed: [
@@ -823,18 +828,18 @@ const BEE_VARIANTS = {
         `.bee-antennae{animation:f-dizzy ${dur}ms ${STEP} ${ctx.delay(dur, 'dz')} infinite}` +
         `.es1{animation:f-es ${dur}ms ${STEP} ${ctx.delay(dur, 'es')} infinite}` +
         `.es2{animation:f-es ${dur}ms ${STEP} ${ctx.delay(dur, 'es', 600)} infinite}` +
-        '@keyframes f-rock{0%,100%{transform:translateX(0)}20%{transform:translateX(-2px)}40%{transform:translateX(2px)}60%{transform:translateX(-1px)}80%{transform:translateX(1px)}}' +
+        '@keyframes f-rock{0%,100%{transform:translateX(0)}20%{transform:translateX(-1px)}35%{transform:translateX(-2px)}50%{transform:translateX(0)}65%{transform:translateX(2px)}82%{transform:translateX(1px)}}' +
         '@keyframes f-dizzy{0%,100%{transform:translate(0,0)}25%{transform:translate(-1px,-1px)}50%{transform:translate(1px,0)}75%{transform:translate(0,-1px)}}' +
         '@keyframes f-es{0%,86%,100%{opacity:0;transform:translateY(2px)}20%{opacity:1;transform:translateY(0)}45%{opacity:1;transform:translateY(-2px)}68%{opacity:.5;transform:translateY(-4px)}}',
     })),
     failed((ctx, dur) => ({
-      extraDefs: '<radialGradient id="fg"><stop offset="0%" stop-color="var(--err)" stop-opacity=".55"/><stop offset="100%" stop-color="var(--err)" stop-opacity="0"/></radialGradient>',
+      extraDefs: '<radialGradient id="fg"><stop offset="0%" stop-color="var(--err)" stop-opacity=".52"/><stop offset="100%" stop-color="var(--err)" stop-opacity="0"/></radialGradient>',
       backFx: '<ellipse class="bee-fx alarm-halo" cx="22" cy="18" rx="18" ry="12" fill="url(#fg)"/>',
       motionStyle:
         `.bee-hover{animation:f-quiv ${dur}ms ${STEP} ${ctx.delay(dur, 'qv')} infinite}` +
         `.alarm-halo{transform-origin:22px 18px;animation:f-halo ${dur}ms ${easeInOut} ${ctx.delay(dur, 'hl')} infinite}` +
-        '@keyframes f-quiv{0%,50%,100%{transform:translateX(0)}12%{transform:translateX(-2px)}25%{transform:translateX(2px)}38%{transform:translateX(-1px)}}' +
-        '@keyframes f-halo{0%,100%{opacity:.18;transform:scale(.85)}50%{opacity:.9;transform:scale(1.16)}}',
+        '@keyframes f-quiv{0%,56%,100%{transform:translateX(0)}12%{transform:translateX(-1px)}24%{transform:translateX(1px)}36%{transform:translateX(-2px)}46%{transform:translateX(1px)}}' +
+        '@keyframes f-halo{0%,100%{opacity:.18;transform:scale(.86)}50%{opacity:.88;transform:scale(1.12)}}',
     })),
     failed((ctx, dur) => ({
       frontFx:
@@ -845,7 +850,7 @@ const BEE_VARIANTS = {
         `.bee-hover{animation:f-tilt ${dur}ms ${STEP} ${ctx.delay(dur, 'tl')} infinite}` +
         `.sp1{animation:f-drop ${dur}ms ${STEP} ${ctx.delay(dur, 'sp')} infinite}` +
         `.sp2{animation:f-drop ${dur}ms ${STEP} ${ctx.delay(dur, 'sp', 600)} infinite}` +
-        '@keyframes f-tilt{0%{transform:translateY(-1px)}25%{transform:translateY(0)}50%{transform:translateY(2px)}75%{transform:translateY(1px)}}' +
+        '@keyframes f-tilt{0%{transform:translateY(-1px)}16.7%{transform:translateY(0)}33.3%{transform:translateY(1px)}50%{transform:translateY(2px)}66.7%{transform:translateY(1px)}83.3%{transform:translateY(0)}}' +
         '@keyframes f-drop{0%,86%,100%{opacity:0;transform:translateY(-2px)}20%{opacity:1;transform:translateY(0)}48%{opacity:1;transform:translateY(2px)}72%{opacity:.5;transform:translateY(4px)}}',
     })),
   ],
@@ -853,8 +858,8 @@ const BEE_VARIANTS = {
   unreachable: [
     unreachable((ctx, dur) => ({
       frontFx:
-        '<path class="bee-fx sig-pip sp1" fill="var(--unreach)" d="M4 5h4v1H4zM3 6h1v1H3zM8 6h1v1H8zM5 7h2v1H5z"/>' +
-        '<path class="bee-fx sig-pip sp2" fill="var(--unreach)" d="M39 5h4v1h-4zM38 6h1v1h-1zM43 6h1v1h-1zM40 7h2v1h-2z"/>',
+        '<path class="bee-fx sig-pip sp1" fill="var(--unreach)" d="M2 4h6v2H2zM4 8h2v2H4z"/>' +
+        '<path class="bee-fx sig-pip sp2" fill="var(--unreach)" d="M38 4h6v2h-6zM40 8h2v2h-2z"/>',
       motionStyle:
         `.bee-hover{animation:u-hov ${dur}ms ${STEP} ${ctx.delay(dur, 'hv')} infinite}` +
         `.sp1{animation:u-ping ${dur}ms ${STEP} ${ctx.delay(dur, 'sg')} infinite}` +
@@ -874,7 +879,7 @@ const BEE_VARIANTS = {
           `.bee-eyes{animation:u-eye-a ${dur}ms ${STEP} ${lookDelay} infinite}` +
           `.eye-alt{animation:u-eye-b ${dur}ms ${STEP} ${lookDelay} infinite}` +
           `.sig-pip{animation:u-blink ${dur}ms ${STEP} ${ctx.delay(dur, 'bk')} infinite}` +
-          '@keyframes u-look{0%{transform:translateX(-2px)}16%{transform:translateX(-1px)}33%{transform:translateX(0)}50%{transform:translateX(2px)}66%{transform:translateX(1px)}83%{transform:translateX(0)}}' +
+          '@keyframes u-look{0%{transform:translateX(-2px)}12.5%{transform:translateX(-1px)}25%{transform:translateX(0)}37.5%{transform:translateX(1px)}50%{transform:translateX(2px)}62.5%{transform:translateX(1px)}75%{transform:translateX(0)}87.5%{transform:translateX(-1px)}}' +
           '@keyframes u-search{0%,100%{transform:translate(0,0)}25%{transform:translate(-1px,-1px)}50%{transform:translate(0,-1px)}75%{transform:translate(1px,-1px)}}' +
           '@keyframes u-eye-a{0%{opacity:0}50%,100%{opacity:1}}' +
           '@keyframes u-eye-b{0%{opacity:1}50%,100%{opacity:0}}' +
@@ -886,7 +891,7 @@ const BEE_VARIANTS = {
       return {
         wingFront: `<g class="wf-a">${WING_FRONT.spread}</g><g class="wf-b">${WING_FRONT_MID}</g>`,
         extraStyle: '.wf-b{opacity:0}',
-        frontFx: '<path class="bee-fx weak-arc" fill="var(--unreach)" d="M38 4h2v1h-2zM42 4h2v1h-2zM44 6h1v2h-1zM40 7h2v2h-2z"/>',
+        frontFx: '<path class="bee-fx weak-arc" fill="var(--unreach)" d="M38 2h2v2h-2zM42 2h2v2h-2zM44 4h2v2h-2zM40 6h2v2h-2z"/>',
         motionStyle:
           `.bee-hover{animation:u-drift ${dur}ms ${STEP} ${ctx.delay(dur, 'hv')} infinite}` +
           `.wf-a{animation:u-wl ${dur}ms ${STEP} ${wingDelay} infinite}` +
@@ -943,97 +948,155 @@ export function memberBee(accent: `#${string}`, status: string, elapsed = 0, see
     `</g>${parts.frontFx ?? ''}</svg>`
 }
 
+type ActiveHiveMood = Exclude<SceneMood, 'sleep' | 'paused'>
+
+const HIVE_PROPS: Record<ActiveHiveMood, { duration: number; css: string; art: string }> = {
+  attention: {
+    duration: 2000,
+    css:
+      '@keyframes signal{0%,100%{opacity:.78;transform:translateY(0)}40%,60%{opacity:1;transform:translateY(-1px)}}' +
+      '@keyframes spark{0%,30%,85%,100%{opacity:0;transform:translateY(0)}45%,65%{opacity:1;transform:translateY(-1px)}}',
+    art:
+      '<path class="prop" fill="var(--warn)" d="M21 1h2v3h-2zM21 5h2v1h-2z"/>' +
+      '<path class="spark" fill="var(--spark)" d="M17 2h1v1h-1zM26 2h1v1h-1zM18 5h1v1h-1zM25 5h1v1h-1z"/>',
+  },
+  inspect: {
+    duration: 2800,
+    css:
+      '@keyframes signal{0%{transform:translateX(-2px)}12.5%{transform:translateX(-1px)}25%{transform:translateX(0)}37.5%{transform:translateX(1px)}50%{transform:translateX(2px)}62.5%{transform:translateX(1px)}75%{transform:translateX(0)}87.5%{transform:translateX(-1px)}}' +
+      '@keyframes spark{0%,100%{opacity:.4}50%{opacity:1}}',
+    art:
+      '<g class="prop">' +
+      '<path fill="var(--wing)" d="M20 0h3v1h-3zM19 1h1v3h-1zM23 1h1v3h-1zM20 4h3v1h-3zM23 4h1v1h-1zM24 5h1v1h-1z"/>' +
+      '<path class="spark" fill="#fff" fill-opacity=".85" d="M20 1h1v1h-1z"/>' +
+      '</g>',
+  },
+  build: {
+    duration: 1600,
+    css:
+      '.prop-b{opacity:0}' +
+      '@keyframes signal{0%,55%,100%{opacity:1}35%{opacity:0}}' +
+      '@keyframes strike{0%,55%,100%{opacity:0}35%{opacity:1}}' +
+      '@keyframes spark{0%,30%,75%,100%{opacity:0;transform:translateY(0)}38%{opacity:1;transform:translateY(0)}55%{opacity:.85;transform:translateY(-1px)}}',
+    art:
+      '<path class="prop prop-a" fill="var(--wing)" d="M19 0h6v2h-6zM21 2h2v3h-2z"/>' +
+      '<g class="prop-b"><path fill="var(--wing)" d="M19 1h6v2h-6zM21 3h2v3h-2z"/><path fill="#fff" fill-opacity=".4" d="M20 1h4v1h-4z"/></g>' +
+      '<path class="spark" fill="var(--spark)" d="M16 3h1v1h-1zM27 3h1v1h-1zM17 5h1v1h-1zM26 5h1v1h-1z"/>',
+  },
+  verify: {
+    duration: 2400,
+    css:
+      '@keyframes signal{0%,100%{opacity:.82;transform:translateY(0)}45%,65%{opacity:1;transform:translateY(-1px)}}' +
+      '@keyframes spark{0%,28%,82%,100%{opacity:0;transform:translateY(0)}48%{opacity:1;transform:translateY(-1px)}}',
+    art:
+      '<path class="prop" fill="var(--ok)" d="M18 3h2v1h-2zM19 4h2v2h-2zM21 3h2v2h-2zM23 2h2v2h-2zM24 1h2v1h-2z"/>' +
+      '<path class="spark" fill="var(--spark)" d="M15 2h1v1h-1zM28 2h1v1h-1z"/>',
+  },
+  relay: {
+    duration: 2800,
+    css:
+      '@keyframes signal{0%,92%,100%{opacity:0;transform:translateX(0)}10%{opacity:1;transform:translateX(2px)}22%{opacity:1;transform:translateX(5px)}34%{opacity:1;transform:translateX(8px)}46%{opacity:1;transform:translateX(11px)}58%{opacity:1;transform:translateX(14px)}70%{opacity:1;transform:translateX(17px)}82%{opacity:.6;transform:translateX(19px)}}',
+    art:
+      '<g transform="translate(9 1)"><g class="prop">' +
+      '<path fill="var(--wing)" d="M0 0h7v5H0z"/>' +
+      '<path fill="var(--ink)" d="M0 0h1v1H0zM6 0h1v1H6zM1 1h1v1H1zM5 1h1v1H5zM2 2h3v1H2z"/>' +
+      '</g></g>',
+  },
+  forage: {
+    duration: 2400,
+    css:
+      '@keyframes signal{0%{opacity:.45;transform:translateY(1px)}25%{opacity:.95;transform:translateY(0)}50%{opacity:1;transform:translateY(-1px)}75%{opacity:.7;transform:translateY(0)}}' +
+      '@keyframes spark{0%,85%,100%{opacity:0;transform:translateY(1px)}25%{opacity:.95;transform:translateY(0)}55%{opacity:1;transform:translateY(-1px)}}',
+    art:
+      '<path class="prop" fill="var(--wing)" d="M19 3h2v2h-2zM23 2h2v2h-2z"/>' +
+      '<path class="spark" fill="var(--spark)" d="M17 4h1v1h-1zM22 1h1v1h-1zM26 4h1v1h-1z"/>',
+  },
+}
+
 /**
- * Centerpiece beehive skep centered at x=22 inside viewBox="0 0 44 22", with honey coils,
- * faint honeycomb cell highlights, arched propolis doorway, and mood-driven bee choreography.
+ * Pixel-perfect centerpiece beehive skep centered at x=22 inside viewBox="0 0 44 22", with layered honey coils,
+ * warm doorway hearth glow, grounded apiary sill, and stepped integer-pixel bee choreography across all 8 moods.
  */
 export function hiveArt(shown: Mood | 'paused' | 'attention', elapsed = 0): string {
   // The mood comes from stored state and the time from a clock: unknown moods fall back cleanly to sleep.
   const mood: SceneMood = Object.hasOwn(scenes, shown) ? (shown as SceneMood) : 'sleep'
-  const [prop, left, right] = scenes[mood]
+  const [leftPath, rightPath] = scenes[mood]
   const sleeping = mood === 'sleep'
   const paused = mood === 'paused'
   const resting = sleeping || paused
   const moodPhase = hashSeed(mood) % 400
-  const propKeyframes: Record<Exclude<SceneMood, 'sleep' | 'paused'>, string> = {
-    attention: '0%,100%{opacity:.72;transform:scale(.94)}50%{opacity:1;transform:translateY(-.8px) scale(1.08)}',
-    inspect: '0%,100%{opacity:.76;transform:translate(-1px,0)}50%{opacity:1;transform:translate(2.5px,-.6px)}',
-    build: '0%,100%{opacity:.78;transform:rotate(-18deg)}40%{opacity:1;transform:rotate(16deg) translateY(.45px)}70%{opacity:.9;transform:rotate(-7deg) translateY(-.25px)}',
-    verify: '0%,100%{opacity:.75;transform:scale(.94)}50%{opacity:1;transform:translateY(-.9px) scale(1.06)}',
-    relay: '0%{opacity:0;transform:translate(-1px,.6px)}16%{opacity:.95}78%{opacity:.95}100%{opacity:0;transform:translate(18px,-.6px)}',
-    forage: '0%,100%{opacity:.56;transform:translate(0,0)}50%{opacity:1;transform:translate(2px,-1.4px)}',
-  }
   const body = beeBody(resting)
   const bee = (x: number, y: number, side: 'left' | 'right') =>
     `<g transform="translate(${x} ${y})"><g class="bee ${side}">${
       side === 'right' ? `<g transform="translate(8 0) scale(-1 1)">${body}</g>` : body
     }</g></g>`
-  const propFill = mood === 'verify' ? 'var(--ok)' : mood === 'paused' || mood === 'attention' ? 'var(--warn)' : 'var(--wing)'
-  const propMarkup = mood === 'relay'
-    ? `<g class="prop"><path fill="var(--wing)" d="${prop}"/><path fill="var(--ink)" d="M0 0h1v1H0zM6 0h1v1H6zM1 1h1v1H1zM5 1h1v1H5zM2 2h3v1H2z"/></g>`
-    : mood === 'build'
-      ? `<g class="prop"><path fill="var(--wing)" d="${prop}"/></g><path class="spark" fill="var(--spark)" d="M1 2h1v1H1zM10 1h1v1h-1zM3 0h1v1H3z"/>`
-      : mood === 'forage'
-        ? `<path class="prop" fill="var(--wing)" d="${prop}"/><path class="spark" fill="var(--spark)" d="M0 2h1v1H0zM7 4h1v1H7zM5 0h1v1H5z"/>`
-        : mood === 'attention'
-          ? `<path class="prop" fill="${propFill}" d="${prop}"/><path class="spark" fill="var(--spark)" d="M0 1h1v1H0zM5 1h1v1H5z"/>`
-          : `<path class="prop" fill="${propFill}" d="${prop}"/>`
-  const pDur = mood === 'relay' ? 3100 : mood === 'build' ? 2300 : mood === 'attention' ? 2400 : 3600
+  const isWarningMood = mood === 'attention' || paused
+  const auraColor = isWarningMood ? 'var(--warn)' : 'var(--honey)'
+  const auraInner = paused ? '.28' : '.42'
+  const auraMid = paused ? '.1' : '.14'
+  const doorFill = isWarningMood ? 'var(--warn)' : 'var(--spark)'
   const aura = sleeping
     ? ''
-    : `<defs><radialGradient id="hg"><stop offset="0%" stop-color="${mood === 'attention' || paused ? 'var(--warn)' : 'var(--honey)'}" stop-opacity="${paused ? '.28' : '.42'}"/><stop offset="70%" stop-color="var(--honey)" stop-opacity="${paused ? '.1' : '.14'}"/><stop offset="100%" stop-color="var(--honey)" stop-opacity="0"/></radialGradient></defs>` +
-      '<ellipse class="aura" cx="22" cy="13" rx="13" ry="7.5" fill="url(#hg)" shape-rendering="auto"/>'
+    : `<defs><radialGradient id="hg"><stop offset="0%" stop-color="${auraColor}" stop-opacity="${auraInner}"/><stop offset="70%" stop-color="var(--honey)" stop-opacity="${auraMid}"/><stop offset="100%" stop-color="var(--honey)" stop-opacity="0"/></radialGradient></defs>` +
+      '<ellipse class="aura" cx="22" cy="14" rx="13" ry="7" fill="url(#hg)" shape-rendering="auto"/>'
   const doorwayGlow = sleeping
     ? ''
-    : `<path class="door-glow" d="M21 15h2v1h1v3h-4v-3h1z" fill="${mood === 'attention' || paused ? 'var(--warn)' : 'var(--spark)'}"/>`
-  const scene = sleeping
-    ? sleepMarks(elapsed, moodPhase)
-    : paused
-      ? {
-          style:
-            '.aura{opacity:.48}.door-glow{opacity:.18}.prop{opacity:.9}' +
-            '.bee,.prop{shape-rendering:auto}' +
-            `.bee{transform-box:fill-box;transform-origin:bottom center;animation:rest 5200ms ${easeInOut} ${loopDelay(elapsed, 5200, moodPhase)} infinite}` +
-            `.right{animation-delay:${loopDelay(elapsed, 5200, 1400 + moodPhase)}}` +
-            `.prop{animation:pause-glow 4400ms ${easeInOut} ${loopDelay(elapsed, 4400, moodPhase)} infinite}` +
-            `.aura{transform-box:fill-box;transform-origin:center;animation:glow 4800ms ${easeInOut} ${loopDelay(elapsed, 4800, moodPhase)} infinite}` +
-            '@keyframes rest{0%,100%{transform:scaleY(1)}50%{transform:scaleY(.95)}}' +
-            '@keyframes pause-glow{0%,100%{opacity:.58}50%{opacity:1}}' +
-            '@keyframes glow{0%,100%{opacity:.36;transform:scale(.97)}50%{opacity:.66;transform:scale(1.03)}}' +
-            '@media(prefers-reduced-motion:reduce){.bee,.prop,.aura{animation:none!important}.bee,.prop{shape-rendering:crispEdges}}',
-          art: `<g transform="translate(8 2)">${propMarkup}</g>`,
-        }
-      : {
-          style:
-            '.aura{opacity:.65}.door-glow{opacity:.2}.spark{opacity:0}' +
-            '.bee,.prop,.spark{shape-rendering:auto}' +
-            `.left{animation:l 3600ms linear ${loopDelay(elapsed, 3600, moodPhase)} infinite}` +
-            `.right{animation:r 4300ms linear ${loopDelay(elapsed, 4300, 560 + moodPhase)} infinite}` +
-            `.left .wing{${wings(elapsed, 320, moodPhase)}}` +
-            `.right .wing{${wings(elapsed, 350, 130 + moodPhase)}}` +
-            `.prop{transform-box:fill-box;transform-origin:center;animation:signal ${pDur}ms ${mood === 'relay' ? 'linear' : easeInOut} ${loopDelay(elapsed, pDur, moodPhase)} infinite}` +
-            `.spark{animation:spark ${pDur}ms ${easeOut} ${loopDelay(elapsed, pDur, 200 + moodPhase)} infinite}` +
-            `.aura{transform-box:fill-box;transform-origin:center;animation:glow 4000ms ${easeInOut} ${loopDelay(elapsed, 4000, moodPhase)} infinite}` +
-            `.door-glow{animation:door-glow 3200ms ${easeInOut} ${loopDelay(elapsed, 3200, moodPhase)} infinite}` +
-            `@keyframes l{${orbit(left, .6)}}` +
-            `@keyframes r{${orbit(right, -.68)}}` +
-            wingFrames +
-            `@keyframes signal{${propKeyframes[mood]}}` +
-            '@keyframes spark{0%,24%{opacity:0;transform:translateY(.5px)}48%{opacity:.85}100%{opacity:0;transform:translateY(-1.25px)}}' +
-            '@keyframes glow{0%,100%{opacity:.45;transform:scale(.96)}50%{opacity:.85;transform:scale(1.06)}}' +
-            '@keyframes door-glow{0%,100%{opacity:.13}50%{opacity:.38}}' +
-            '@media(prefers-reduced-motion:reduce){.bee,.left .wing,.right .wing,.prop,.spark,.aura,.door-glow{animation:none!important}.bee,.prop,.spark{shape-rendering:crispEdges}}',
-          art: `<g transform="translate(${mood === 'build' || mood === 'forage' ? 6 : 8} ${mood === 'relay' ? 1 : 2})">${propMarkup}</g>`,
-        }
+    : `<path class="door-glow" d="M21 16h2v1h1v3h-4v-3h1z" fill="${doorFill}"/>`
+
+  let scene: { style: string; art: string }
+  if (sleeping) {
+    scene = sleepMarks(elapsed, moodPhase)
+  } else if (paused) {
+    scene = {
+      style:
+        '.aura{opacity:.48}.door-glow{opacity:.18}.prop{opacity:.9}' +
+        `.bee{animation:rest 4000ms ${STEP} ${loopDelay(elapsed, 4000, moodPhase)} infinite}` +
+        `.right{animation-delay:${loopDelay(elapsed, 4000, 1400 + moodPhase)}}` +
+        `.prop{animation:pause-glow 3600ms ${easeInOut} ${loopDelay(elapsed, 3600, moodPhase)} infinite}` +
+        `.aura{transform-box:fill-box;transform-origin:center;animation:glow 4800ms ${easeInOut} ${loopDelay(elapsed, 4800, moodPhase)} infinite}` +
+        '@keyframes rest{0%,100%{transform:translateY(0)}50%{transform:translateY(1px)}}' +
+        '@keyframes pause-glow{0%,100%{opacity:.55}50%{opacity:1}}' +
+        '@keyframes glow{0%,100%{opacity:.36;transform:scale(.97)}50%{opacity:.66;transform:scale(1.03)}}' +
+        '@media(prefers-reduced-motion:reduce){.bee,.prop,.aura{animation:none!important}}',
+      art: '<path class="prop" fill="var(--warn)" d="M19 1h2v5h-2zM23 1h2v5h-2z"/>',
+    }
+  } else {
+    const spec = HIVE_PROPS[mood]
+    const pDelay = loopDelay(elapsed, spec.duration, moodPhase)
+    const lWing = loopDelay(elapsed, 280, moodPhase)
+    const rWing = loopDelay(elapsed, 320, 120 + moodPhase)
+    const strikeRule = mood === 'build' ? `.prop-b{animation:strike ${spec.duration}ms ${STEP} ${pDelay} infinite}` : ''
+    scene = {
+      style:
+        '.aura{opacity:.62}.door-glow{opacity:.2}.spark,.hw-b{opacity:0}' +
+        `.left{animation:l 3200ms ${STEP} ${loopDelay(elapsed, 3200, moodPhase)} infinite}` +
+        `.right{animation:r 3800ms ${STEP} ${loopDelay(elapsed, 3800, 560 + moodPhase)} infinite}` +
+        `.left .hw-a{animation:hw-up 280ms ${STEP} ${lWing} infinite}` +
+        `.left .hw-b{animation:hw-dn 280ms ${STEP} ${lWing} infinite}` +
+        `.right .hw-a{animation:hw-up 320ms ${STEP} ${rWing} infinite}` +
+        `.right .hw-b{animation:hw-dn 320ms ${STEP} ${rWing} infinite}` +
+        `.prop{animation:signal ${spec.duration}ms ${STEP} ${pDelay} infinite}` +
+        strikeRule +
+        `.spark{animation:spark ${spec.duration}ms ${STEP} ${pDelay} infinite}` +
+        `.aura{transform-box:fill-box;transform-origin:center;animation:glow 4000ms ${easeInOut} ${loopDelay(elapsed, 4000, moodPhase)} infinite}` +
+        `.door-glow{animation:door-glow 3200ms ${easeInOut} ${loopDelay(elapsed, 3200, moodPhase)} infinite}` +
+        `@keyframes l{${stepOrbit(leftPath)}}` +
+        `@keyframes r{${stepOrbit(rightPath)}}` +
+        hiveWingFrames +
+        spec.css +
+        '@keyframes glow{0%,100%{opacity:.45;transform:scale(.96)}50%{opacity:.85;transform:scale(1.06)}}' +
+        '@keyframes door-glow{0%,100%{opacity:.14}50%{opacity:.4}}' +
+        '@media(prefers-reduced-motion:reduce){.bee,.hw-a,.hw-b,.prop,.prop-b,.spark,.aura,.door-glow{animation:none!important}.hw-a,.prop{opacity:1!important}.hw-b,.prop-b{opacity:0!important}}',
+      art: spec.art,
+    }
+  }
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 22" shape-rendering="crispEdges"><style>${HIVE_TOKENS}${scene.style}</style>` +
-    `${aura}<path fill="var(--wax)" d="M19 6h6v1h2v2h2v3h1v7H14v-7h1V9h2V7h2z"/>` +
-    '<path fill="var(--honey)" d="M17 8h10v1H17zM15 11h14v2H15zM14 14h16v2H14z"/>' +
-    '<path fill="var(--spark)" fill-opacity=".28" d="M20 7h4v1h-4zM16 10h2v1h-2zM26 10h2v1h-2zM16 13h2v1h-2zM26 13h2v1h-2zM15 17h2v1h-2zM27 17h2v1h-2z"/>' +
-    '<g shape-rendering="auto" fill="var(--honey)" fill-opacity=".22" stroke="var(--honey)" stroke-opacity=".5" stroke-width=".6" stroke-linejoin="round">' +
-    '<path d="M11.8 16.2L13.1 17V18.5L11.8 19.3L10.5 18.5V17Z"/>' +
-    '<path d="M32.2 16.2L33.5 17V18.5L32.2 19.3L30.9 18.5V17Z"/></g>' +
-    `<path fill="var(--ink)" d="M21 14h2v1h1v4h-4v-4h1z"/>${doorwayGlow}` +
-    `${bee(resting ? 3 : 2, resting ? 13 : 11, 'left')}${bee(resting ? 33 : 34, resting ? 13 : 6, 'right')}` +
+    `${aura}<path fill="var(--wax)" d="M19 7h6v1h2v2h2v3h1v7H14v-7h1v-3h2V8h2z"/>` +
+    '<path fill="var(--honey)" d="M17 9h10v1H17zM15 12h14v2H15zM14 15h16v2H14zM14 19h16v1H14z"/>' +
+    '<path fill="var(--spark)" fill-opacity=".3" d="M20 8h4v1h-4zM16 11h3v1h-3zM26 11h2v1h-2zM15 14h3v1h-3zM27 14h2v1h-2zM15 18h2v1h-2zM27 18h2v1h-2z"/>' +
+    '<path stroke="var(--honey)" stroke-opacity=".55" stroke-width="1" d="M14 20.5h16"/>' +
+    `<path fill="var(--ink)" d="M21 15h2v1h1v4h-4v-4h1z"/>${doorwayGlow}` +
+    `${bee(resting ? 3 : 2, resting ? 14 : 11, 'left')}${bee(resting ? 33 : 34, resting ? 14 : 8, 'right')}` +
     `${scene.art}</svg>`
 }

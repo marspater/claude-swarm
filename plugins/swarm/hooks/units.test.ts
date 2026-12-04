@@ -7,7 +7,7 @@ import { actsAsAnother, commitsInSharedCheckout, hasHiddenBoardLimit, resolveRea
 import { BOARD_ACTIONS, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
-import { beehivePalette, hairlineDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
+import { beehivePalette, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
 import { END, advisorSpent, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, postFields, statusOf, targets, tokensUsed } from './roster'
 import { asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, hasQuestion, head, kindOf, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
@@ -189,7 +189,7 @@ test('wave 1/2 design, text, hive and palette helpers', async () => {
   expect((fenced.match(/```/g) ?? []).length).toBe(2)
 
   expect(statusCss).toContain('@media(prefers-color-scheme:dark)')
-  expect(statusDot('coordinating')).toContain('<path d="M6 2L10 6L6 10L2 6Z"')
+  expect(statusDot('coordinating')).toContain('<path d="M6 3.1L8.9 6L6 8.9L3.1 6Z"')
   expect(statusDot('failed')).toContain('<path d="M3.5 3.5L8.5 8.5M8.5 3.5L3.5 8.5"')
   expect(statusDot('waiting')).toContain('stroke-width="1.5"')
   expect(statusDot('inactive')).toContain('fill="none"')
@@ -2041,4 +2041,104 @@ test('inert words before a command cost the guards nothing, and a board limit af
   at = performance.now()
   expect(scriptsRun(`${'sh '.repeat(30_000)}x`).at(-1)).toBe(UNREAD)
   expect(performance.now() - at).toBeLessThan(3000)
+})
+
+test('palette icons, emblem, divider and progress bar stay optically aligned and clip-free', () => {
+  const emblem = swarmEmblem('working', 0)
+  // Exact 3-cell shared-edge honeycomb lattice centered at (10, 10)
+  expect(emblem).toContain('M10 4.4L12.8 6V9.2L10 10.8L7.2 9.2V6Z')
+  expect(emblem).toContain('M7.2 9.2L10 10.8V14L7.2 15.6L4.4 14V10.8Z')
+  expect(emblem).toContain('M12.8 9.2L15.6 10.8V14L12.8 15.6L10 14V10.8Z')
+  expect(emblem).toContain('vector-effect="non-scaling-stroke"')
+  expect(emblem).toContain('scale(1.12)')
+
+  const workDot = statusDot('working', 0, 'alice')
+  expect(workDot).toContain('vector-effect="non-scaling-stroke"')
+  expect(workDot).toContain('scale(1.34)')
+
+  const coordDot = statusDot('coordinating', 0, 'coordinator')
+  expect(coordDot).toContain('vector-effect="non-scaling-stroke"')
+  expect(coordDot).toContain('M6 3.1L8.9 6L6 8.9L3.1 6Z')
+  expect(coordDot).toContain('scale(1.18)')
+
+  const live = liveIndicator(0)
+  expect(live).toContain('vector-effect="non-scaling-stroke"')
+  expect(live).toContain('scale(1.65)')
+
+  const warn = semanticIcon('warn')
+  expect(warn).toContain('<line x1="6" y1="3.4" x2="6" y2="6.4"')
+  expect(warn).toContain('<circle cx="6" cy="8.45" r=".85"')
+  expect(warn).not.toContain('M6 2.2L10')
+
+  const div = hexDivider(200)
+  expect(div).toContain('M95.50 1.90')
+  expect(div).toContain('M100.00 1.90')
+  expect(div).toContain('M104.50 1.90')
+  expect(div).toContain('fill="url(#dl)"')
+  expect(div).toContain('fill="url(#dr)"')
+
+  const bar = progressBar(0.5, 'accent', true, 0, 120)
+  expect(bar).toContain('y="1"')
+  expect(bar).toContain('height="1"')
+})
+
+test('hiveArt renders crisp integer-pixel sprites, stepped wings, grounded sill and unobstructed props across every mood', () => {
+  const activeMoods = ['attention', 'inspect', 'build', 'verify', 'relay', 'forage'] as const
+  const allMoods = ['sleep', 'paused', ...activeMoods] as const
+  for (const mood of allMoods) {
+    const svg = hiveArt(mood, 350)
+    expect(svg).not.toContain('rotate(')
+    expect(svg).not.toContain('scaleY(')
+    expect(svg).toContain('d="M14 20.5h16"')
+    expect(svg).not.toMatch(/translate\([^)]*\.\d+px/)
+  }
+  for (const mood of activeMoods) {
+    const svg = hiveArt(mood, 350)
+    expect(svg).toContain('class="hw-a"')
+    expect(svg).toContain('class="hw-b"')
+    expect(svg).toContain('@keyframes hw-up')
+    expect(svg).toContain('@keyframes hw-dn')
+  }
+  const buildSvg = hiveArt('build', 100)
+  expect(buildSvg).toContain('class="prop prop-a"')
+  expect(buildSvg).toContain('class="prop-b"')
+  expect(buildSvg).toContain('@keyframes strike')
+
+  const relaySvg = hiveArt('relay', 100)
+  expect(relaySvg).toContain('<g transform="translate(9 1)"><g class="prop">')
+})
+
+test('memberBee sprites stay on a crisp pixel grid with clean badge clearance and seamless stepped loops', () => {
+  const coord = memberBee('#c26952', 'coordinating', 0, 'coordinator', false, true)
+  expect(coord).toContain('d="M10 8h10v2H10z"')
+  expect(coord).toContain('d="M8 6h2v2H8zM10 8h2v4h-2zM12 6h2v2h-2zM14 8h2v2h-2z"')
+
+  // Unreachable signal badge starts at x=38, keeping 2-unit clearance from spread back wing (x<=36).
+  for (const seed of ['u0', 'u1', 'u2', 'u3', 'u4', 'u5']) {
+    const unreach = memberBee('#9a5b7a', 'unreachable', 0, seed)
+    if (unreach.includes('class="bee-fx sig-pip"')) {
+      expect(unreach).toContain('M40 2h4v2h-4zM38 4h2v2h-2z')
+      expect(unreach).not.toContain('M36 4h2v2h-2z')
+    }
+  }
+
+  // Failed alarm halo stays within viewBox height (scale <= 1.15).
+  for (const seed of ['f0', 'f1', 'f2', 'f3', 'f4', 'f5']) {
+    const failed = memberBee('#c54451', 'failed', 0, seed)
+    if (failed.includes('alarm-halo')) {
+      expect(failed).toContain('scale(1.12)')
+      expect(failed).not.toContain('scale(1.18)')
+    }
+  }
+
+  // No stepped hover keyframes jump directly from -1px to +1px across the 33%/66% loop seam.
+  const statuses = ['working', 'coordinating', 'waiting', 'not started', 'paused', 'closed', 'killed', 'stopped', 'failed', 'unreachable'] as const
+  for (const status of statuses) {
+    for (let i = 0; i < 8; i++) {
+      const svg = memberBee('#628fd2', status, 0, `${status}-${i}`)
+      expect(svg).not.toContain('33%{transform:translateY(-1px)}66%{transform:translateY(1px)}')
+      expect(svg).not.toContain('33%{transform:translateY(1px)}66%{transform:translateY(-1px)}')
+      expect(svg).not.toContain('33%{transform:translateX(-1px)}66%{transform:translateX(1px)}')
+    }
+  }
 })
