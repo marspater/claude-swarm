@@ -6028,8 +6028,9 @@ test('guard: a member\'s board and verify commands are read through cd, env, pyt
     `bash -c '${B} close'`, `sh -c "${B} post bob hi"`, `eval "${B} close"`, `X=$(${B} close)`, `echo "$(${B} member alice paths=.)"`,
     // a subcommand or a name that cannot be read
     `${B} $ACTION alice`, `${B} "$(echo close)"`, `${B} post "$ME" hi`, `${B} post $(whoami) hi`, `sudo ${B} close`, `timeout 9 ${B} read alice`,
-    `python3 /p/verify.py ${OWNED} /project $ACT abc alice`,
   ]) expect(await deny(command), command).toContain('The board refused this command')
+  // a verify.py action that cannot be read may be `checks`, refused to every agent
+  expect(await deny(`python3 /p/verify.py ${OWNED} /project $ACT abc alice`)).toContain('verify.py checks is run by the board alone')
   // every documented member command still runs, in each documented form
   for (const command of [
     `${B} read alice`, `${B} show --post=3`, `${B} post alice <<'EOF'\n@coordinator a note\nEOF`, `${B} ready alice <<'EOF'\nREADY\nEOF`,
@@ -7606,7 +7607,7 @@ test('#6: member Bash fails closed on guard error except for safe own-member boa
   expect((await bash(`python3 "${B}" "${OWNED}" close`)).deny).toContain('could not check')
   expect((await bash(`python3 "${B}" "${OWNED}" kill`)).deny).toContain('could not check')
   expect((await bash(`python3 "${B}" "${OWNED}" member alice`)).deny).toContain('could not check')
-  expect((await bash(`python3 /p/verify.py "${OWNED}" accept alice`)).deny).toContain('could not check')
+  expect((await bash(`python3 /p/verify.py "${OWNED}" /project accept alice`)).deny).toContain('could not check')
   expect((await bash(`python3 "${B}" "${OWNED}" post bob "spoof"`)).deny).toContain('could not check')
   expect((await bash('rm -rf /tmp/something')).deny).toContain('could not check')
 })
@@ -7628,6 +7629,10 @@ test('the coordinator\'s Bash fails closed on a guard error only for a command t
   failState = true
   const bash = (command: string) => toolCall($, { tool: 'Bash', command })
   expect((await bash(`B=/p/board.py; python3 $B "${OWNED}" limit budget=99999999`)).deny).toContain('set run limits')
+  // verify.py checks stays refused, to the coordinator and to a subagent the roster does not name
+  const checks = `python3 /p/verify.py "${OWNED}" /project checks c1 --token=t1`
+  expect((await bash(checks)).deny).toContain('verify.py checks is run by the board alone')
+  expect((await toolCall($, { tool: 'Bash', command: checks, agentId: 'helper' })).deny).toContain('verify.py checks is run by the board alone')
   // a command that sets no limit runs as before
   expect((await bash('while pkill -0 -f "build -x"; do sleep 1; done')).deny).toBeUndefined()
 })
@@ -11197,4 +11202,145 @@ test('each coordinator turn logs what woke it and what it did: decided, relayed 
   await ending
   await clock.advance(0)
   expect(turns().filter(turn => turn.turn === 'u6').map(turn => [turn.outcome, turn.actions])).toEqual([['decided', { 'verify accept': 1 }]])
+})
+
+// 0.5.0: a run whose candidate's checks run detached. @parser (a1) has ended its turn and @v, a verifier with no agent
+// yet, waits for the checks. FILES.check is the attention report's `check`, FILES.verification the record on disk.
+async function checkRun($: Engine, on: On) {
+  const state = { title: 'Check swarm', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    parser: { role: 'worker', id: 'a1', last_read_seq: 1 },
+    v: { role: 'verifier', last_read_seq: 0 },
+  } }
+  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [{ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }]
+  const files = { check: null as Record<string, unknown> | null, verification: '' }
+  const { seen, answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state), read: path => path.endsWith('/verification.json') ? files.verification : undefined })
+  on('process.run', (_, e) => {
+    const stdout = board(e)
+    if (e.argv[3] === 'claim') return answer('a'.repeat(32))
+    if (e.argv[3] === 'post') return answer(`posted #${list.length + 1} -> coordinator\n`)
+    return answer(e.argv[3] === 'attention' ? JSON.stringify({ items: [], members: {}, check: files.check }) : stdout)
+  })
+  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'completed' }] as never }))
+  on('session.send', () => ({ isDelivered: true }))
+  on('fs.write', () => ({ value: undefined }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+  const wakes = () => seen.commands.filter(line => line.startsWith('event wake ')).map(line => JSON.parse(line.slice('event wake '.length)) as unknown)
+  return { seen, state, list, files, clock, wakes }
+}
+const CHECKED = { candidate: 'c1', token: 't1' }
+
+// The board posts the checks' outcome to the coordinator: green (start the verifier) or a failure it routed there.
+// The wake says which, by the post's fields, and names the candidate; the read cursor alone keeps it to one.
+for (const [route, state] of [[undefined, 'green'], ['many-owners', 'code-failure']] as const) {
+  test(`a ${state} check post to the coordinator wakes it once as ${route ? 'route' : 'check'}, from its candidate`, async ($, on) => {
+    const { state: roster, list, clock, wakes } = await checkRun($, on)
+    list.push({ agent: 'coordinator', to: ['v', 'coordinator'], text: `checks of c1: ${state}`, ask: false, check: { ...CHECKED, state }, ...(route && { route }) })
+    await clock.advance(2000)
+    await clock.advance(12_000)
+    expect(wakes()).toEqual([{ member: 'coordinator', trigger: route ? 'route' : 'check', source: 'c1' }])
+    roster.members.coordinator.last_read_seq = 2
+    for (let i = 0; i < 4; i++) await clock.advance(12_000)
+    expect(wakes().filter(wake => (wake as { trigger: string }).trigger !== 'stall').length).toBe(1)
+  })
+}
+
+test('a failure the board routed to a worker wakes it as route', async ($, on) => {
+  const { list, clock, wakes } = await checkRun($, on)
+  list.push({ agent: 'coordinator', to: ['parser'], text: '@parser NOT PASSED', ask: false, outcome: 'fail', rejects: ['parser'], check: { ...CHECKED, state: 'code-failure' }, route: 'one-owner' })
+  await clock.advance(2000)
+  expect(wakes()).toContainEqual({ member: 'parser', trigger: 'route', source: '#2' })
+})
+
+// Checks still running are the run's work: the last READY waits as routine, nobody is called stalled, and a turn end
+// that repeats the board starts no turn of the coordinator's.
+test('while the checks run, the last READY, a stall and a repeated turn end wake nobody', async ($, on) => {
+  const { files, list, clock, wakes } = await checkRun($, on)
+  files.check = { ...CHECKED, state: 'running', queued: 1, started: 2, finished: null, reason: null, class: null, tries: 1 }
+  files.verification = '{"check":"running"}'
+  list.push({ agent: 'parser', to: ['coordinator'], text: 'READY\nparser done', ask: false, kind: 'ready' })
+  for (let i = 0; i < 6; i++) await clock.advance(12_000)
+  const ended = await $.prompt.submit({ text: '<task-notification><task-id>a1</task-id><status>completed</status></task-notification>', origin: { kind: 'task-notification' }, wait: false })
+  expect(ended.drop).toBeDefined()
+  // a hand-back of the member's own is kept for the next wake, as while another member works
+  await $.turn.start({ text: '', turnId: 'p1', agentId: 'a1' } as never)
+  await toolCall($, { tool: 'Bash', command: 'npm test', agentId: 'a1' })
+  expect((await plainHandBack($, 'parser done, nothing more.')).drop).toContain('while others still work')
+  expect(wakes()).toEqual([])
+})
+
+// A waiter that died leaves no file changing: the poll still asks the board every 2 s while the checks work, so the
+// board restarts the waiter or says none runs them. Once they end, an unchanged run is asked nothing more.
+test('while the checks work, every poll asks the board for its attention report though no file changes', async ($, on) => {
+  const { seen, files, clock } = await checkRun($, on)
+  files.check = { ...CHECKED, state: 'running', queued: 1, started: 2, finished: null, reason: null, class: null, tries: 1 }
+  files.verification = '{"check":"running"}'
+  const asked = () => seen.commands.filter(line => line.startsWith('attention')).length
+  await clock.advance(2000)
+  const first = asked()
+  for (let i = 0; i < 3; i++) await clock.advance(2000)
+  expect(asked()).toBe(first + 3)
+  files.check = { ...files.check, state: 'green', finished: 3 }
+  files.verification = '{"check":"green"}'
+  await clock.advance(2000)
+  const ended = asked()
+  for (let i = 0; i < 3; i++) await clock.advance(2000)
+  expect(asked()).toBe(ended)
+})
+
+// Nothing on disk changes while a long suite runs: the mounted pane's age still moves with the clock.
+test('a mounted pane\'s checks age keeps time while the checks run and nothing else changes', async ($, on) => {
+  const { files, clock } = await checkRun($, on)
+  const started = clock.now() / 1000
+  files.check = { ...CHECKED, state: 'running', queued: started, started, finished: null, reason: null, class: null, tries: 1 }
+  files.verification = '{"check":"running"}'
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await clock.advance(2000)
+  const label = async () => (await ui.find({ type: 'Text', text: /checks running/ }))?.text
+  const before = await label()
+  for (let i = 0; i < 5; i++) await clock.advance(2000)
+  const after = await label()
+  expect(after).toContain(`checks running ${Math.floor(clock.now() / 1000 - started)}s`)
+  expect(after).not.toBe(before)
+  await ui.unmount()
+})
+
+test('the pane shows the checks and their age on every surface, read again when the candidate\'s record changes', async ($, on) => {
+  const { files, clock } = await checkRun($, on)
+  files.check = { ...CHECKED, state: 'queued', queued: 0, started: null, finished: null, reason: null, class: null, tries: 1 }
+  files.verification = '{"check":"queued"}'
+  await clock.advance(2000)
+  // only the record on disk changes: the poll reads the attention report again
+  const started = clock.now() / 1000 - 42
+  files.check = { ...files.check, state: 'running', started }
+  files.verification = '{"check":"running"}'
+  await clock.advance(2000)
+  const age = Math.floor(clock.now() / 1000 - started)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /checks running/ }))?.text).toContain(`checks running ${age}s`)
+    // no member works, and the hive still shows the run at work
+    if (surface === 'desktop') expect((await ui.findAll({ type: 'Svg' })).some(art => String(art.props.alt) === 'Swarm hive: verify')).toBe(true)
+    await ui.unmount()
+  }
+  const widget = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, placement: 'widget' } })
+  expect(await widget.find({ type: 'Text', text: new RegExp(`^checks running ${age}s$`) })).toBeDefined()
+  await widget.unmount()
+})
+
+test('verify.py checks is refused to the coordinator, to members and to any other subagent; limit detached_checks passes with no figure of the user\'s', async ($, on) => {
+  await checkRun($, on)
+  const checks = `python3 /p/verify.py "${OWNED}" /project checks c1 --token=t1`
+  expect((await toolCall($, { tool: 'Bash', command: checks })).deny).toContain('verify.py checks is run by the board alone')
+  expect((await toolCall($, { tool: 'Bash', command: checks, agentId: 'a1' })).deny).toContain('verify.py checks is run by the board alone')
+  // a subagent the roster does not name, spawned to run it, is refused too
+  expect((await toolCall($, { tool: 'Bash', command: checks, agentId: 'helper' })).deny).toContain('verify.py checks is run by the board alone')
+  expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" checks`, agentId: 'a1' })).deny).toContain('coordinator\'s')
+  expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" limit detached_checks=off` })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" checks` })).deny).toBeUndefined()
 })

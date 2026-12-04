@@ -17,6 +17,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 
 BOARD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skills", "swarm", "scripts", "board.py")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -3115,7 +3116,20 @@ class BoardRegressions(unittest.TestCase):
                  {"seq": 5, "agent": "w2", "text": "READY", "to": [], "ask": False, "kind": "ready", "time": at(130)},
                  {"seq": 6, "agent": "v", "text": "VERIFIED", "to": [], "ask": False, "time": at(150), "outcome": "pass"},
                  {"seq": 7, "agent": "v", "text": "NOT PASSED", "to": ["w2"], "ask": False, "time": at(160), "outcome": "fail",
-                  "findings": [], "raised": [{"id": "F1", "evidence": "x", "cause": "unit"}]}]  # raised again: counted once
+                  "findings": [], "raised": [{"id": "F1", "evidence": "x", "cause": "unit"}]},  # raised again: counted once
+                 # The detached checks' own posts: a routed failure, a coordinator's, an ended one, a green one. Counted
+                 # as check failures by route, never as failed verdicts, finding causes or verdict waits.
+                 {"seq": 8, "agent": "coordinator", "text": "NOT PASSED", "to": ["w2"], "ask": False, "time": at(170),
+                  "outcome": "fail", "rejects": ["w2"], "findings": ["F3"], "candidate": "c3", "route": "one-owner",
+                  "raised": [{"id": "F3", "evidence": "z", "cause": "unit"}], "check": {"candidate": "c3", "token": "t1", "state": "code-failure"}},
+                 {"seq": 9, "agent": "coordinator", "text": "failed", "to": ["coordinator"], "ask": False, "time": at(175),
+                  "route": "no-owner", "check": {"candidate": "c4", "token": "t2", "state": "code-failure"}},
+                 {"seq": 10, "agent": "coordinator", "text": "ended", "to": ["coordinator"], "ask": False, "time": at(176),
+                  "check": {"candidate": "c5", "token": "t3", "state": "timeout"}},
+                 {"seq": 11, "agent": "coordinator", "text": "CANDIDATE", "to": ["v"], "ask": False, "time": at(177),
+                  "requests": "c5", "check": {"candidate": "c5", "token": "t4", "state": "green"}},
+                 {"seq": 12, "agent": "v", "text": "VERIFIED", "to": [], "ask": False, "time": at(180), "outcome": "pass",
+                  "candidate": "c5"}]
         with open(os.path.join(d, "board.jsonl"), "w", encoding="utf-8") as f:
             f.write("".join(json.dumps(p) + "\n" for p in posts))
         with open(os.path.join(d, "verification.json"), "w", encoding="utf-8") as f:
@@ -3124,7 +3138,14 @@ class BoardRegressions(unittest.TestCase):
         roster["policy"] = {"gate": "on"}
         with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
             json.dump(roster, f)
+        run(d, "event", "command", json.dumps({"tool": "verify", "command": "test", "args": []}))
         bare = self.init_run("bare")
+        run(bare, "event", "command", json.dumps({"tool": "verify", "command": "test", "args": []}))  # refused, and counted
+        legacy_run = self.init_run("legacy")  # a run from before 0.5.0: no policy at all
+        roster = saved(legacy_run)
+        del roster["policy"]
+        with open(os.path.join(legacy_run, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
         out = json.loads(run(self.swarm, "stats", "--json"))
         mine = next(r for r in out["runs"] if r["name"] == os.path.basename(d))
         assert mine["causes"] == {"unit": 1, "unknown": 1}, mine["causes"]
@@ -3133,7 +3154,12 @@ class BoardRegressions(unittest.TestCase):
             "unknown": {"decided": 1, "relayed": 0, "noop": 0}}}, mine["turns"]
         assert mine["candidates"] == 3, mine
         assert mine["verifier_starts"] == 2, mine
-        assert mine["ready_to_verdict_seconds"] == [60, 20, 30], mine
+        assert mine["ready_to_verdict_seconds"] == [60, 20, 30, 50], mine
+        assert mine["failed_verdicts"] == 2, mine
+        assert mine["check_failures"] == {"one-owner": 1, "no-owner": 1, "timeout": 1}, mine
+        # c3 and c4 ended red with no verdict of a verifier's on them; c5 was judged
+        assert mine["verifier_starts_saved"] == 2, mine
+        assert mine["detached_reruns"] == 0, mine  # its policy is not detached_checks=on
         assert mine["replaced"] == 1, mine
         assert mine["widened"] == 1, mine
         assert mine["policy"] == {"gate": "on"}, mine
@@ -3141,7 +3167,11 @@ class BoardRegressions(unittest.TestCase):
         assert (empty["causes"], empty["candidates"], empty["verifier_starts"], empty["ready_to_verdict_seconds"],
                 empty["replaced"], empty["widened"]) == ({}, 0, 0, [], 0, 0), empty
         assert empty["turns"] == {"decided": 0, "relayed": 0, "noop": 0, "by_wake": {}}, empty
-        assert "policy" not in empty, empty
+        assert empty["policy"] == {"detached_checks": "on"}, empty  # what init writes from 0.5.0 on
+        assert empty["check_failures"] == {} and empty["verifier_starts_saved"] == 0, empty
+        assert empty["detached_reruns"] == 1, empty
+        old = next(r for r in out["runs"] if r["name"] == os.path.basename(legacy_run))
+        assert "policy" not in old, old
         assert "tokens by wake cause" in run(self.swarm, "stats")  # the table still prints
 
     def test_an_archived_run_still_exports_into_its_project(self):
@@ -6076,6 +6106,705 @@ class EngineRegressions(unittest.TestCase):
         assert done.returncode == 0, done
         post = json.loads(run(d, "show", "--post=1", "--json"))
         assert post["text"].startswith("READY") and post["ask"] is False, post
+
+
+VERIFY = os.path.join(os.path.dirname(BOARD), "verify.py")
+LIVE = ("queued", "running")
+
+
+def board_module():
+    """board.py as the in-process engine imports it: a test patches or calls this same module object."""
+    if os.path.dirname(BOARD) not in sys.path:
+        sys.path.insert(0, os.path.dirname(BOARD))
+    import board
+    return board
+
+
+def table(d):
+    with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def put_table(d, value):
+    with open(os.path.join(d, "verification.json"), "w", encoding="utf-8") as f:
+        json.dump(value, f)
+
+
+def until(what, seconds=30):
+    """WHAT() once it is truthy, waiting up to SECONDS for it; fails the test after that."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        found = what()
+        if found:
+            return found
+        time.sleep(0.1)
+    raise AssertionError("still not so after %d s" % seconds)
+
+
+def gone(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+class DetachedChecks(unittest.TestCase):
+    """0.5.0: the plan's checks run detached; the board posts their outcome and holds verifiers back until it is green."""
+
+    def _fresh(self, *policy, name="dc"):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        d = run(os.path.join(temp.name, ".swarm", name), "init", "Detached", *policy).strip()
+        self.addCleanup(self._settle, d)  # run first: no waiter outlives the folder it works in
+        return d, temp.name
+
+    def _settle(self, d):
+        """Wait for this run's waiters to end; past 20 s stop the checks' session, and fail."""
+        held = board_module().lock_held
+        locks = [os.path.join(d, name) for name in (".checks-waiter", ".dispatch-waiter")]
+        try:
+            until(lambda: not any(map(held, locks)), 20)
+        except AssertionError:
+            running = board_module().running_record(d)
+            for key in ("pgid", "check_pgid"):
+                if board_module().foreign_group(running.get(key)):
+                    with contextlib.suppress(OSError):
+                        os.killpg(running[key], 9)
+            until(lambda: not any(map(held, locks)), 10)
+            raise AssertionError("a waiter of %s outlived its test" % d)
+
+    def _hold(self, d):
+        """Hold the checks waiter's lock, as a running waiter does: no board command starts one meanwhile."""
+        lock = open(os.path.join(d, ".checks-waiter"), "a")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        self.addCleanup(lock.close)
+        return lock
+
+    def _prepare(self, d, project, *args):
+        done = subprocess.run([sys.executable, VERIFY, d, project, "prepare", *(args or ("shared", "--check", "true"))],
+                              capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout.strip().splitlines()[-1])["candidate"]
+
+    def _check(self, d, state, results=(), **extra):
+        """Put a check in STATE on the candidate on the table, as the board and verify.py write one; its token."""
+        found = table(d)
+        now = time.time()
+        found["check"] = {"state": state, "token": os.urandom(16).hex(), "digest": found.get("digest"),
+                          "exact": found.get("exact"), "queued": now, "started": None if state == "queued" else now,
+                          "finished": None if state in LIVE else now, "tries": 1, "reason": None, "results": list(results),
+                          **extra}
+        put_table(d, found)
+        return found["check"]["token"]
+
+    def _running(self, d):
+        """.checks-running.json once verify.py runs a command, with the groups it names."""
+        return until(lambda: (lambda r: r if type(r.get("check_pgid")) is int else None)(board_module().running_record(d)))
+
+    def _git_project(self):
+        """A project in Git with four files, and a run started on it."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        project = temp.name
+
+        def git(*args):
+            return subprocess.run(["git", "-C", project, *args], check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q", "-b", "main")
+        for key, value in (("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")):
+            git("config", key, value)
+        for name in ("README.md", "shared.py", "a.py", "b.py"):
+            with open(os.path.join(project, name), "w") as f:
+                f.write("one\n")
+        git("add", ".")
+        git("commit", "-q", "-m", "init")
+        d = run(os.path.join(project, ".swarm", "route"), "init", "Routing").strip()
+        self.addCleanup(self._settle, d)
+        return d, project, git
+
+    def _commit(self, git, project, branch, files, text):
+        """A commit on BRANCH (made from main when new) that writes TEXT into FILES; its id."""
+        if branch not in git("branch", "--list", branch):
+            git("switch", "-q", "-c", branch, "main")
+        else:
+            git("switch", "-q", branch)
+        for name in files:
+            with open(os.path.join(project, name), "a") as f:
+                f.write(text + "\n")
+        git("commit", "-q", "-am", text)
+        commit = git("rev-parse", "HEAD")
+        git("switch", "-q", "main")
+        return commit
+
+    def _log(self, d, name, text):
+        path = os.path.join(d, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
+    def test_policy_comes_from_init_and_limit_and_reads_off_when_absent(self):
+        d, _ = self._fresh("detached_checks=on", "detached_checks=off")
+        assert saved(d)["title"] == "Detached", saved(d)["title"]
+        assert saved(d)["policy"] == {"detached_checks": "off"}, saved(d)  # the last one wins
+        d2, _ = self._fresh(name="plain")
+        assert saved(d2)["policy"] == {"detached_checks": "on"}, saved(d2)
+        middle = run(os.path.join(os.path.dirname(d2), "mid"), "init", "a", "detached_checks=off", "b").strip()
+        assert (saved(middle)["title"], saved(middle)["policy"]) == ("a detached_checks=off b", {"detached_checks": "on"})
+        whole = run(os.path.join(os.path.dirname(d2), "one"), "init", "Gate run detached_checks=off").strip()  # one argument
+        assert (saved(whole)["title"], saved(whole)["policy"]) == ("Gate run", {"detached_checks": "off"}), saved(whole)
+        out = run(d, "limit", "detached_checks=on")  # no --raise: no budget changes
+        assert saved(d)["policy"] == {"detached_checks": "on"}, saved(d)
+        assert "policy: detached_checks=on" in out, out
+        code, _, err = engine.board(d, "limit", "detached_checks=maybe")
+        assert code and "invalid or repeated option" in err, err
+        roster = saved(d)
+        del roster["policy"]  # a run started before 0.5.0
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        assert not board_module().detached(saved(d))
+
+    def test_after_checks_is_a_verifiers_and_overrides_the_policy(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        code, _, err = engine.board(d, "member", "w", "after_checks=1")
+        assert code and "after_checks= is a verifier's" in err, err
+        run(d, "member", "v", "role=verifier", "after_checks=0")
+        run(d, "member", "held", "role=verifier")
+        code, _, err = engine.board(d, "member", "v", "after_checks=2")
+        assert code and "after_checks must be 0 or 1" in err, err
+        code, _, err = engine.board(d, "member", "v", "role=worker")
+        assert code and "after_checks= is a verifier's" in err, err
+        run(d, "ready", "w", stdin="done")
+        self._prepare(d, project)
+        self._hold(d)
+        self._check(d, "running")
+        assert board_module().held_verifiers(d, saved(d)) == {"held"}  # policy on: unset holds, after_checks=0 does not
+        run(d, "replace", "v", "v2")  # the successor keeps after_checks=0
+        assert saved(d)["members"]["v2"].get("after_checks") == "0", saved(d)["members"]["v2"]
+        run(d, "member", "v9", "role=verifier", "after_checks=1")  # a worker successor drops it, as it drops reviews
+        run(d, "replace", "v9", "w9", "role=worker")
+        assert "after_checks" not in saved(d)["members"]["w9"], saved(d)["members"]["w9"]
+        assert board_module().held_verifiers(d, saved(d)) == {"held"}
+        assert table(d)["detached"] is True, table(d)  # the policy the candidate was prepared under
+        run(d, "limit", "detached_checks=off")  # takes effect at the next candidate: this one still holds
+        assert board_module().held_verifiers(d, saved(d)) == {"held"}
+        roster = saved(d)
+        del roster["policy"]
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        found = table(d)
+        del found["detached"]  # a candidate prepared before 0.5.0 recorded it: the run's policy, absent, reads as off
+        put_table(d, found)
+        assert board_module().held_verifiers(d, saved(d)) == set()
+
+    def test_red_checks_start_no_verifier_and_green_ones_one_candidate_post(self):
+        d, project = self._fresh("detached_checks=off")  # the hold comes from after_checks=1 alone
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier", "after_checks=1")
+        run(d, "member", "free", "role=verifier")  # unset under policy off: not held
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project)
+        red = self._check(d, "code-failure", [{"command": "false", "class": "unit", "exit": 1, "seconds": 0.1,
+                                               "log": os.path.join(d, "no-such.log"), "reason": "exit"}])
+        run(d, "checks", "--owed")
+        posts = board_posts(d)
+        assert not [p for p in posts if p.get("requests")], posts
+        assert posts[-1]["route"] == "no-owner" and posts[-1]["to"] == ["coordinator"], posts[-1]  # an unreadable log
+        assert posts[-1]["check"] == {"candidate": cand, "token": red, "state": "code-failure"}, posts[-1]
+        assert "outcome" not in posts[-1], posts[-1]
+        assert "@v" not in woken(d) and "@free" in woken(d), woken(d)
+        unstarted = [i["member"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "unstarted"]
+        assert "v" not in unstarted and "free" in unstarted, unstarted
+        seen = json.loads(run(d, "attention", "--json"))["check"]
+        assert (seen["candidate"], seen["state"], seen["token"], seen["class"]) == (cand, "code-failure", red, "unit"), seen
+        route = [e for e in board_events(d) if e["kind"] == "route"]
+        assert route[-1]["to"] == "coordinator" and route[-1]["finding"] is None and route[-1]["token"] == red, route
+        run(d, "ready", "w", stdin="again")  # a READY while it is red reaches no held verifier
+        assert "v" not in board_posts(d)[-1]["to"] and "free" in board_posts(d)[-1]["to"], board_posts(d)[-1]
+        green = self._check(d, "green", [{"command": "true", "class": "unit", "exit": 0, "seconds": 0.1,
+                                          "log": "/tmp/check01.log", "reason": None}])
+        run(d, "checks", "--owed")
+        candidates = [p for p in board_posts(d) if p.get("requests") == cand]
+        assert len(candidates) == 1, candidates
+        assert candidates[0]["check"]["token"] == green and "coordinator" in candidates[0]["to"], candidates
+        assert "v" in candidates[0]["to"] and "run nothing" in candidates[0]["text"], candidates
+        assert "unit `true`: exit 0" in candidates[0]["text"], candidates
+        assert "@v" in woken(d), woken(d)
+        count = len(board_posts(d))
+        run(d, "checks", "--owed")  # the post step again: one post per token
+        assert len(board_posts(d)) == count
+
+    def test_a_check_that_ended_without_a_result_is_posted_to_the_coordinator_and_rerun_by_it(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project)
+        code, _, err = engine.board(d, "checks")
+        assert code and "nothing to rerun: checks are not queued" in err, err
+        self._hold(d)
+        for now in ("queued", "running", "green", "code-failure"):
+            self._check(d, now)
+            code, _, err = engine.board(d, "checks")
+            assert code and "nothing to rerun: checks are %s" % now in err, (now, err)
+        old = self._check(d, "timeout", [{"command": "true", "class": "integration", "exit": None, "seconds": 0, "log": None,
+                                          "reason": "deadline"}], reason="deadline", tries=2)
+        run(d, "checks", "--owed")  # held by this test: the waiter that would post it is busy
+        assert not [p for p in board_posts(d) if p.get("check")]
+        items = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "checks"]
+        assert len(items) == 1 and "ended timeout (deadline)" in items[0]["text"], items
+        out = run(d, "checks")
+        assert "checks of %s queued again" % cand in out, out
+        check = table(d)["check"]
+        assert (check["state"], check["tries"], check["results"]) == ("queued", 1, []) and check["token"] != old, check
+        assert [e for e in board_events(d) if e["kind"] == "check"][-1]["token"] == check["token"]
+        assert [e for e in board_events(d) if e["kind"] == "command"][-1]["command"] == "checks"  # the rerun is logged
+        code, _, err = engine.board(d, "checks", "--now")
+        assert code and "checks takes no argument but --owed" in err, err
+
+    def test_a_waiter_whose_verify_wrote_nothing_ends_the_check_instead_of_running_it_again(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project)
+        token = self._check(d, "queued")
+        module, calls = board_module(), []
+
+        def nothing(*args):  # verify.py refused, or died before it wrote: the check is still queued with its token
+            calls.append(args)
+            assert len(calls) < 3, "the waiter ran the same token again"
+        with mock.patch.object(module, "run_verify_checks", nothing), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "checks", "--owed"])
+        check = table(d)["check"]
+        assert len(calls) == 1 and (check["state"], check["reason"], check["token"]) == ("infrastructure", "crashed", token), check
+        posted = [p for p in board_posts(d) if p.get("check")]
+        assert len(posted) == 1 and posted[0]["to"] == ["coordinator"] and posted[0]["check"]["candidate"] == cand, posted
+        # A waiter that cannot be started ends the rerun's check at once, and is not tried again.
+        with mock.patch.object(module, "spawn_checks", side_effect=OSError("no fork")), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "checks"])
+        assert (table(d)["check"]["state"], table(d)["check"]["reason"]) == ("infrastructure", "spawn-error"), table(d)
+        # `close` stops the checks too: a queued one ends as killed, its waiter never starts.
+        self._hold(d)
+        self._check(d, "queued")
+        run(d, "read", "coordinator")
+        assert "stopped the checks of candidate %s" % cand in run(d, "close")
+        assert (table(d)["check"]["state"], table(d)["check"]["reason"]) == ("infrastructure", "killed"), table(d)
+
+    def test_an_ended_check_is_posted_once_to_the_coordinator(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project)
+        token = self._check(d, "infrastructure", [{"command": "x", "class": "unit", "exit": 127, "seconds": 0.1,
+                                                   "log": "/tmp/x.log", "reason": "cannot-run"}], reason="cannot-run")
+        run(d, "checks", "--owed")
+        run(d, "checks", "--owed")
+        posted = [p for p in board_posts(d) if p.get("check")]
+        assert len(posted) == 1 and posted[0]["to"] == ["coordinator"] and "route" not in posted[0], posted
+        assert "not a rejection of anyone's work" in posted[0]["text"] and "checks` runs them again" in posted[0]["text"], posted
+        assert posted[0]["check"] == {"candidate": cand, "token": token, "state": "infrastructure"}, posted
+        self._check(d, "infrastructure", reason="killed")  # one the board ended itself is no news to anyone
+        run(d, "checks", "--owed")
+        assert len([p for p in board_posts(d) if p.get("check")]) == 1
+
+    def test_verdict_pass_needs_green_checks_and_records_who_passed(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "member", "v2", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project)
+        self._hold(d)  # a queued or running check would start a waiter otherwise
+
+        def refused(name="v", **extra):
+            code, _, err = engine.board(d, "verdict", name, stdin=json.dumps({"outcome": "pass", "candidate": cand, **extra}))
+            assert code, err
+            assert "verified_by" not in table(d), table(d)
+            return err
+        for now in ("queued", "running", "code-failure", "timeout"):
+            self._check(d, now)
+            assert "candidate %s's checks are %s" % (cand, now) in refused(), now
+        self._check(d, "green", digest="0" * 64)  # green for another digest: today's refusal
+        assert "a pass names the candidate" in refused() and "by posting the pass again" in refused()
+        token = self._check(d, "green")
+        with open(os.path.join(project, "late.py"), "w") as f:
+            f.write("x = 1\n")
+        assert "that pass is void" in refused()
+        os.remove(os.path.join(project, "late.py"))
+        assert "F9" in refused(rulings={"F9": "resolved"})  # refused after the pass's own checks: nothing recorded
+        verdict(d, "v", "pass", candidate=cand)
+        assert table(d)["verified_by"] == "v" and table(d)["check"]["token"] == token, table(d)
+        assert board_posts(d)[-1]["outcome"] == "pass" and board_posts(d)[-1]["candidate"] == cand
+        code, _, err = engine.board(d, "verdict", "v2", stdin=json.dumps({"outcome": "pass", "candidate": cand}))
+        assert code and "already passed by @v" in err, err
+        verdict(d, "v", "pass", candidate=cand)  # its own pass again: as before 0.5.0
+        found = table(d)
+        del found["check"]  # a 0.4.13 candidate that `test` passed
+        put_table(d, found)
+        verdict(d, "v", "pass", candidate=cand)
+
+    def test_a_candidate_prepared_with_no_checks_is_passed_without_test(self):
+        d, project = self._fresh()
+        run(d, "member", "w", "profile=designer")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project, "shared", "--no-checks")
+        verdict(d, "v", "pass", candidate=cand)
+        assert table(d)["verified_by"] == "v", table(d)
+        # Planned with --no-checks: nothing is queued, and the CANDIDATE post asks for a review with no test command.
+        d, project = self._fresh(name="planned")
+        run(d, "member", "w", "profile=designer")
+        run(d, "member", "v", "role=verifier")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["shared", "--no-checks"], f)
+        run(d, "ready", "w", stdin="done")
+        post = [p for p in board_posts(d) if p.get("requests")]
+        assert len(post) == 1 and "prepared with --no-checks: review, then post your verdict" in post[0]["text"], post
+        assert "run exactly" not in post[0]["text"] and "check" not in table(d), post
+
+    def test_a_planned_candidate_queues_its_checks_and_posts_nothing(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier", "id=agent-v")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["shared", "--check=true"], f)
+        module = board_module()
+        started = []
+        out = io.StringIO()
+        with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(out), \
+                mock.patch.object(sys, "stdin", io.StringIO("done")):
+            module.main([BOARD, d, "ready", "w", "--no-ask"])
+        check = table(d)["check"]
+        assert check["state"] == "queued" and check["tries"] == 1 and check["digest"] == table(d)["digest"], check
+        assert started == [d], started
+        assert "its checks run detached" in out.getvalue(), out.getvalue()
+        assert not [p for p in board_posts(d) if p.get("requests")]
+        # a dispatch that finds the same candidate standing queues nothing again
+        with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "dispatch"])
+        assert table(d)["check"]["token"] == check["token"]
+        # a candidate prepared with the policy off: the verifier gets the test command as before, and a dispatch after
+        # the policy is turned on queues no checks for it (it takes effect at the next candidate)
+        found = table(d)
+        del found["check"]
+        found["detached"] = False
+        put_table(d, found)
+        with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "dispatch"])
+        assert board_posts(d)[-1].get("requests") == found["candidate"] and "run exactly" in board_posts(d)[-1]["text"]
+        assert "check" not in table(d) and saved(d)["policy"] == {"detached_checks": "on"}, table(d)
+
+    def test_restart_recovery_queues_a_running_check_again_and_starts_its_waiter(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project)
+        old = self._check(d, "running", [{"command": "true", "class": "integration", "exit": 0, "seconds": 0.1,
+                                          "log": "/tmp/stale.log", "reason": None}])
+        with open(os.path.join(d, ".checks-running.json"), "w", encoding="utf-8") as f:
+            json.dump({"candidate": cand, "token": old, "pid": 2 ** 22 + 7, "pgid": 2 ** 22 + 7, "check_pgid": None}, f)
+        module, started = board_module(), []
+        with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "show"])
+        check = table(d)["check"]
+        assert (check["state"], check["reason"], check["results"], check["finished"]) == ("queued", "recovered", [], None), check
+        assert check["token"] != old and check["tries"] == 1 and started == [d], (check, started)
+        assert [e for e in board_events(d) if e["kind"] == "check"][-1]["state"] == "queued"
+        with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "show"])  # still no waiter: started again, the token kept
+        assert table(d)["check"]["token"] == check["token"] and len(started) == 2, started
+        found = table(d)
+        found["check"]["queued"] -= 120  # and a waiter never came: attention says so
+        put_table(d, found)
+        out = io.StringIO()
+        with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(out):
+            module.main([BOARD, d, "attention", "--json"])
+        items = [i for i in json.loads(out.getvalue())["items"] if i["kind"] == "checks"]
+        assert len(items) == 1 and "no waiter runs them" in items[0]["text"], items
+        # Then for real: the waiter runs verify.py once, for the new token alone.
+        subprocess.run([sys.executable, BOARD, d, "checks", "--owed"], start_new_session=True, timeout=120,
+                       stdin=subprocess.DEVNULL, capture_output=True)
+        posted = [p for p in board_posts(d) if p.get("check")]
+        assert len(posted) == 1 and posted[0]["check"]["token"] == check["token"], posted
+        done = table(d)["check"]
+        assert done["token"] == check["token"] and done["state"] == "green" and len(done["results"]) == 1, done
+
+    def test_kill_stops_the_running_checks_and_every_waiter(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project, "shared", "--check", "sleep 30")
+        self._check(d, "queued")
+        quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        waiter = subprocess.Popen([sys.executable, BOARD, d, "checks", "--owed"], start_new_session=True, **quiet)
+        self.addCleanup(waiter.wait)
+        running = self._running(d)
+        # A dispatch owed meanwhile waits for the verification lock the checks hold.
+        roster = saved(d)
+        roster["owed_dispatch"] = {"token": "t", "author": "coordinator"}
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        dispatcher = subprocess.Popen([sys.executable, BOARD, d, "dispatch", "--owed"], start_new_session=True, **quiet)
+        self.addCleanup(dispatcher.wait)
+        until(lambda: board_module().waiter_running(d))
+        out = run(d, "kill")
+        assert "stopped the checks of candidate %s" % cand in out, out
+        waiter.wait(timeout=10)
+        until(lambda: gone(running["pgid"]), 5)
+        until(lambda: gone(running["check_pgid"]), 5)
+        assert not board_module().checks_running(d)
+        assert not os.path.exists(os.path.join(d, ".checks-running.json"))
+        check = table(d)["check"]
+        assert (check["state"], check["reason"]) == ("infrastructure", "killed"), check
+        dispatcher.wait(timeout=2)  # it saw the run closed while it waited for the lock
+
+    def test_an_owed_dispatch_waiter_ends_once_the_run_is_closed(self):
+        """It polled the verification lock for up to two hours, whatever happened to the run."""
+        d, _ = self._fresh()
+        run(d, "member", "w")
+        roster = saved(d)
+        roster["owed_dispatch"] = {"token": "t", "author": "coordinator"}
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        with open(os.path.join(os.path.dirname(d), ".verification.lock"), "a") as gate:  # outside Git: the .swarm folder's
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+            dispatcher = subprocess.Popen([sys.executable, BOARD, d, "dispatch", "--owed"], start_new_session=True, **quiet)
+            self.addCleanup(dispatcher.wait)
+            until(lambda: board_module().waiter_running(d))
+            run(d, "kill")
+            dispatcher.wait(timeout=3)  # while the lock is still held
+
+    def test_a_changed_candidate_stops_its_checks_and_queues_the_next_ones(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["shared", "--check=sleep 30"], f)
+        run(d, "ready", "w", stdin="first")
+        first, old = table(d)["candidate"], table(d)["check"]["token"]
+        running = self._running(d)
+        assert running["token"] == old, running
+        run(d, "ready", "w", stdin="second")  # BUSY: the checks of a candidate this READY moved past
+        until(lambda: gone(running["pgid"]), 10)
+        until(lambda: gone(running["check_pgid"]), 5)  # the `sleep 30` in a session of its own too
+        ended = [e for e in board_events(d) if e["kind"] == "check" and e["token"] == old]
+        assert (ended[-1]["state"], ended[-1]["reason"]) == ("infrastructure", "superseded"), ended
+        until(lambda: table(d)["candidate"] != first and table(d).get("check", {}).get("state") in LIVE, 60)
+        assert not [p for p in board_posts(d) if p.get("check")]  # a superseded check is no news
+        run(d, "kill")
+
+    def test_a_busy_lock_that_is_not_this_runs_check_stops_nothing(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        self._prepare(d, project)
+        module = board_module()
+        token = self._check(d, "running")
+        record = {"token": token, "pid": 1, "pgid": 1, "check_pgid": None}
+        with open(os.path.join(d, ".checks-running.json"), "w", encoding="utf-8") as f:
+            json.dump(record, f)
+        assert not module.superseded_checks(d, table(d))  # no waiter holds the lock: nothing of this run's runs
+        self._hold(d)
+        assert not module.superseded_checks(d, table(d))  # the candidate is still current
+        run(d, "ready", "w", stdin="again")
+        assert module.superseded_checks(d, table(d))  # moved past: these are the checks to stop
+        with open(os.path.join(d, ".checks-running.json"), "w", encoding="utf-8") as f:
+            json.dump({**record, "token": "another"}, f)
+        assert not module.superseded_checks(d, table(d))  # another check's record
+        self._check(d, "queued")
+        assert module.superseded_checks(d, table(d))  # queued for a candidate moved past: ended before they take the lock
+        self._check(d, "green")
+        assert not module.superseded_checks(d, table(d))  # ended already
+
+    def test_a_ready_that_completes_the_team_reaches_no_held_verifier_even_a_started_one(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier", "id=agent-v")
+        run(d, "member", "early", "role=verifier", "id=agent-e", "after_checks=0")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["shared", "--check=true"], f)
+        self._hold(d)  # no waiter: the checks this READY queues stay queued
+
+        def last_ready():
+            return [p for p in board_posts(d) if p.get("kind") == "ready"][-1]
+        run(d, "ready", "w", stdin="first")  # no candidate on the table yet
+        first = table(d)["candidate"]
+        assert table(d)["check"]["state"] == "queued", table(d)
+        assert "v" not in last_ready()["to"] and "early" in last_ready()["to"], last_ready()
+        assert "@v" not in woken(d) and "@early" in woken(d), woken(d)
+        self._check(d, "green")  # its checks passed; then a verdict sent the worker back
+        run(d, "ready", "w", stdin="second")  # the table holds a green check of the candidate this READY moves past
+        assert table(d)["candidate"] != first and table(d)["check"]["state"] == "queued", table(d)
+        assert "v" not in last_ready()["to"] and "early" in last_ready()["to"], last_ready()
+        assert "@v" not in woken(d), woken(d)
+
+    def test_an_outcome_whose_waiter_died_before_posting_it_is_posted_by_the_next_command(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project)
+        token = self._check(d, "green", [{"command": "true", "class": "unit", "exit": 0, "seconds": 0.1,
+                                          "log": "/tmp/check01.log", "reason": None}])
+        for _ in range(2):  # any command that locks the board; the second finds it posted
+            run(d, "show")
+            until(lambda: [p for p in board_posts(d) if p.get("check")], 20)
+            until(lambda: not board_module().checks_running(d), 10)
+        posted = [p for p in board_posts(d) if p.get("check")]
+        assert len(posted) == 1 and posted[0]["requests"] == cand and posted[0]["check"]["token"] == token, posted
+        red = self._check(d, "code-failure", [{"command": "false", "class": "unit", "exit": 1, "seconds": 0.1,
+                                               "log": os.path.join(d, "no-such.log"), "reason": "exit"}])
+        run(d, "show")
+        until(lambda: [p for p in board_posts(d) if p.get("check", {}).get("token") == red], 20)
+        until(lambda: not board_module().checks_running(d), 10)
+        routed = [p for p in board_posts(d) if p.get("check", {}).get("token") == red]
+        assert len(routed) == 1 and routed[0]["route"] == "no-owner" and routed[0]["to"] == ["coordinator"], routed
+
+    def test_queued_checks_of_a_candidate_moved_past_run_nothing(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        marker = os.path.join(d, "ran")
+        cand = self._prepare(d, project, "shared", "--check", "touch " + marker)
+        self._hold(d)  # the waiter: this test runs verify.py itself
+        token = self._check(d, "queued")
+        run(d, "ready", "w", stdin="again")  # while they waited for the verification lock
+        done = subprocess.run([sys.executable, VERIFY, d, project, "checks", cand, "--token=" + token],
+                              capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        check = table(d)["check"]
+        assert (check["state"], check["reason"], check["results"]) == ("infrastructure", "superseded", []), check
+        assert not os.path.exists(marker)
+        assert not os.path.exists(os.path.join(d, ".checks-running.json"))
+
+    def test_kill_stops_checks_that_wait_for_the_verification_lock(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project)
+        token = self._check(d, "queued")
+        quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        gate = open(os.path.join(os.path.dirname(d), ".verification.lock"), "a")  # outside Git: the .swarm folder's
+        fcntl.flock(gate, fcntl.LOCK_EX)
+        waiter = subprocess.Popen([sys.executable, BOARD, d, "checks", "--owed"], start_new_session=True, **quiet)
+        self.addCleanup(waiter.wait)
+        self.addCleanup(gate.close)  # first: a waiter left behind ends once the lock frees
+        with contextlib.suppress(AssertionError):  # verify.py waits for the lock; a kill before it starts is fine too
+            until(lambda: board_module().running_record(d).get("token") == token, 10)
+        assert "stopped the checks of candidate %s" % cand in run(d, "kill")
+        waiter.wait(timeout=10)  # while the lock is still held
+        until(lambda: gone(waiter.pid), 5)
+        assert not board_module().checks_running(d)
+        assert not os.path.exists(os.path.join(d, ".checks-running.json"))
+        check = table(d)["check"]
+        assert (check["state"], check["reason"]) == ("infrastructure", "killed"), check
+
+    def test_checks_no_longer_queued_do_not_wait_for_the_verification_lock(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project)
+        self._hold(d)  # the waiter: this test runs verify.py itself
+        old = self._check(d, "queued")
+        self._check(d, "queued")  # queued again under another token, as a kill and rerun leave it
+        with open(os.path.join(os.path.dirname(d), ".verification.lock"), "a") as gate:  # outside Git: the .swarm folder's
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            done = subprocess.run([sys.executable, VERIFY, d, project, "checks", cand, "--token=" + old],
+                                  capture_output=True, text=True, timeout=10)
+            assert done.returncode == 3 and "stale:" in done.stderr, done.stderr
+            assert not os.path.exists(os.path.join(d, ".checks-running.json"))
+
+    def test_a_check_whose_verify_died_is_ended_and_its_command_stopped(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project, "shared", "--check", "sleep 30")
+        token = self._check(d, "queued")
+        quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        waiter = subprocess.Popen([sys.executable, BOARD, d, "checks", "--owed"], start_new_session=True, **quiet)
+        self.addCleanup(waiter.wait)
+        running = self._running(d)
+        os.kill(running["pid"], 9)  # verify.py, as an OOM kill ends it: no handler runs
+        waiter.wait(timeout=10)
+        until(lambda: gone(running["check_pgid"]), 5)
+        check = table(d)["check"]
+        assert (check["state"], check["reason"], check["token"]) == ("infrastructure", "crashed", token), check
+        assert not os.path.exists(os.path.join(d, ".checks-running.json"))
+        posted = [p for p in board_posts(d) if p.get("check")]
+        assert len(posted) == 1 and posted[0]["to"] == ["coordinator"] and posted[0]["check"]["candidate"] == cand, posted
+
+    def test_routing_reads_the_failing_logs_against_each_workers_changes(self):
+        d, project, git = self._git_project()
+        run(d, "member", "w1")
+        run(d, "member", "w2")
+        one = self._commit(git, project, "w1", ["a.py", "shared.py"], "w1 change")
+        two = self._commit(git, project, "w2", ["b.py", "shared.py"], "w2 change")
+        run(d, "ready", "w1", one, stdin="done")
+        run(d, "ready", "w2", two, stdin="done")
+        module = board_module()
+        _, posts = module.load(d)
+        seqs = {p["agent"]: p["seq"] for p in posts if p.get("kind") == "ready"}
+        cand = {"candidate": "c1", "path": project, "inputs": {"w1": [seqs["w1"], one], "w2": [seqs["w2"], two]}}
+
+        def route(text, reason="exit", log=None):
+            log = log or self._log(d, "check.log", text)
+            owner, why, files = module.route_of(d, cand, [{"log": log, "reason": reason, "class": "unit"}], posts)
+            return owner, why, files
+        assert route('File "a.py", line 3, in test\nAssertionError') == ("w1", "one-owner", ["a.py"])
+        assert route("%s/b.py:4: error: bad" % project) == ("w2", "one-owner", ["b.py"])
+        assert route("FAILED shared.py::test_x") == (None, "many-owners", ["shared.py"])
+        assert route("README.md:1: missing heading") == (None, "unchanged-file", [])
+        assert route("1 failed, no file named") == (None, "no-owner", [])
+        assert route("a.py:1", reason="failing-before") == (None, "no-owner", [])
+        assert route("", log=os.path.join(d, "missing.log")) == (None, "no-owner", [])
+
+    def test_a_third_routed_failure_pauses_the_run(self):
+        d, project, git = self._git_project()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        commit = self._commit(git, project, "w", ["a.py"], "round 1")
+        run(d, "ready", "w", commit, stdin="done")
+        for round_ in (1, 2, 3):
+            seq = max(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
+            put_table(d, {"candidate": "c%d" % round_, "project": project, "path": project, "digest": "d%d" % round_,
+                          "mode": "isolated", "inputs": {"w": [seq, commit]}, "checks": ["pytest"]})
+            log = self._log(d, "round%d.log" % round_, "a.py:%d: AssertionError" % round_)
+            token = self._check(d, "code-failure", [{"command": "pytest", "class": "unit", "exit": 1, "seconds": 1.0,
+                                                     "log": log, "reason": "exit"}])
+            run(d, "checks", "--owed")
+            post = board_posts(d)[-1]
+            assert (post["agent"], post["outcome"], post["rejects"], post["to"], post["route"]) == (
+                "coordinator", "fail", ["w"], ["w"], "one-owner"), post
+            assert post["findings"] == ["F%d" % round_] and post["raised"][0]["cause"] == "unit", post
+            assert post["check"]["token"] == token and post["candidate"] == "c%d" % round_, post
+            assert "names a.py" in post["raised"][0]["evidence"], post
+            rework = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "rework"]
+            assert bool(rework) == (round_ >= 2), (round_, rework)
+            if round_ < 3:
+                assert not saved(d).get("paused"), saved(d)
+                commit = self._commit(git, project, "w", ["a.py"], "round %d" % (round_ + 1))
+                # Only a verifier closes a finding: each READY answers every one the checks raised so far.
+                run(d, "ready", "w", commit, answers(**{"F%d" % n: ("fixed", "a.py:1") for n in range(1, round_ + 1)}),
+                    stdin="fixed")
+        assert saved(d)["paused_by"] == "check" and "failed verification 3 times" in saved(d)["paused"], saved(d)
+        assert board_posts(d)[-1]["paused_run"] == saved(d)["paused"]
+        assert "F3" in run(d, "read", "w")  # the engine's post reads, exports and resumes as a verdict's does
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            assert "The board paused the run" in f.read()
+        run(d, "resume")
+        assert not saved(d).get("paused"), saved(d)
+        routes = [e for e in board_events(d) if e["kind"] == "route"]
+        assert [(e["finding"], e["to"], e["why"]) for e in routes] == [("F%d" % n, "w", "one-owner") for n in (1, 2, 3)], routes
 
 
 if __name__ == "__main__":

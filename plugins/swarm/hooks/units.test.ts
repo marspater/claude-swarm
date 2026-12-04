@@ -3,12 +3,12 @@ import type { Post } from '../types'
 import { filterAdvisor } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
-import { actsAsAnother, commitsInSharedCheckout, hasHiddenBoardLimit, resolveRealPath, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, commitsInSharedCheckout, hasHiddenBoardLimit, resolveRealPath, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, END, advisorSpent, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, reportOf, statusOf, targets, tokensUsed } from './roster'
+import { CONTEXT_STOP, END, advisorSpent, checkLabel, checkOf, isChecking, unreadWake, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, reportOf, statusOf, targets, tokensUsed } from './roster'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
 import { asksLiftBudget, bodyOf, briefOf, CAUSES, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
@@ -2437,4 +2437,82 @@ test('a brief is the post the board recorded as one; only a post without ask is 
 test('a verdict finding names its root cause from the closed set', () => {
   expect(CAUSES).toContain('design')
   expect(Object.isFrozen(CAUSES)).toBe(true)
+})
+
+// 0.5.0: detached checks. verify.py's `checks` is the board waiter's, run with the token it queued: no agent runs it.
+test('verify.py checks is read in every spelling an agent may type it, and nothing else is', () => {
+  for (const [command, expected] of [
+  ['python3 /p/verify.py /p/.swarm/r /project checks c1 --token=abc', true],
+  ['python3 -B "/p/verify.py" /p/.swarm/r /project checks c1', true],
+  ['cd /x && python3 /p/verify.py R P checks c1', true],
+  ['false || python3 /p/verify.py R P checks c1', true],
+  ['A=checks; python3 /p/verify.py R P $A c1', true],
+  ['python3 /p/verify.py R P $(echo checks) c1', true],
+  // argparse reads past a `--`; xargs appends the action; a split word or an unknown action may be `checks`.
+  ['python3 /p/verify.py -- /p/.swarm/r /p checks c --token=t', true],
+  ['python3 /p/verify.py /p/.swarm/r -- /p checks c --token=t', true],
+  ["echo 'checks c --token=t' | xargs python3 /p/verify.py /p/.swarm/r /p", true],
+  ['xargs python3 /p/verify.py R P < args', true],
+  ["echo '/p/verify.py R P checks c --token=t' | xargs python3", true],
+  ['python3 /p/verify.py $X test c1 v', true],
+  ['python3 /p/verify.py R P chec c1', false],
+  // a verify.py that is not the engine's, or a command that only names the file, runs no checks
+  ['python3 scripts/verify.py input.json', false],
+  ['python3 tools/verify.py --strict src', false],
+  ['./verify.py dist', false],
+  ['uv run verify.py', false],
+  ['git add skills/swarm/scripts/verify.py', false],
+  ['sed -n 1,40p skills/swarm/scripts/verify.py', false],
+  ['rsync -a skills/swarm/scripts/verify.py /tmp/x/', false],
+  ['python3 -m pytest tests/test_verify.py -q && echo "checks done"', false],
+  ['python3 /p/verify.py R P test c1 v', false],
+  ['python3 /p/verify.py R P prepare --check=unit:npm test', false],
+  ['python3 /p/verify.py R P prepare --check unit:npm shared', false],
+  ['python3 /p/verify.py R P accept c1', false],
+  ['git log --grep checks', false],
+  ['python3 /p/board.py R checks', false],
+  ] as const) expect([command, runsVerifyChecks(command)]).toEqual([command, expected])
+})
+
+test('a candidate\'s check is kept in its own shape, and its words for the pane come from its fields', () => {
+  const raw = { candidate: 'c1', token: 't1', state: 'running', queued: 100, started: 160, finished: null, reason: null, class: null, tries: 1 }
+  expect(checkOf(raw)).toEqual(raw)
+  // no known state, no candidate or no token is no check
+  expect(checkOf({ ...raw, state: 'done' })).toBeNull()
+  expect(checkOf({ ...raw, candidate: 4 })).toBeNull()
+  expect(checkOf(null)).toBeNull()
+  // a time that is no number is none
+  expect(checkOf({ ...raw, started: 'soon' })?.started).toBeNull()
+  const running = { isClosed: false, check: checkOf(raw) }
+  expect(isChecking(running)).toBe(true)
+  expect(isChecking({ ...running, isClosed: true })).toBe(false)
+  expect(isChecking({ isClosed: false, check: checkOf({ ...raw, state: 'queued' }) })).toBe(true)
+  expect(isChecking({ isClosed: false, check: checkOf({ ...raw, state: 'green' }) })).toBe(false)
+  expect(isChecking({ isClosed: false, check: null })).toBe(false)
+  // aged from the start, else from the queueing; a terminal state shows no age
+  expect(checkLabel(running, 202_000)).toBe('checks running 42s')
+  expect(checkLabel(running, (160 + 3 * 60 + 5) * 1000)).toBe('checks running 3m')
+  expect(checkLabel(running, (160 + 3600 + 120) * 1000)).toBe('checks running 1h 2m')
+  expect(checkLabel({ isClosed: false, check: checkOf({ ...raw, state: 'queued', started: null }) }, 110_000)).toBe('checks queued 10s')
+  expect(checkLabel({ isClosed: false, check: checkOf({ ...raw, state: 'code-failure' }) }, 900_000)).toBe('checks code-failure')
+  expect(checkLabel({ isClosed: false, check: null }, 900_000)).toBe('')
+})
+
+test('a post\'s check and route are kept as the board wrote them, and name the wake they start', () => {
+  const kept = postFields({ check: { candidate: 'c1', token: 't1', state: 'green', extra: 1 }, route: 'one-owner' })
+  expect(kept.check).toEqual({ candidate: 'c1', token: 't1', state: 'green' })
+  expect(kept.route).toBe('one-owner')
+  expect(postFields({ check: { candidate: 'c1', state: 'green' }, route: 3 })).toEqual({})
+  const green = { seq: 4, check: { candidate: 'c1', token: 't1', state: 'green' as const } }
+  expect(unreadWake([green])).toEqual({ triggers: ['check'], sources: ['c1'] })
+  expect(unreadWake([{ ...green, route: 'no-owner' }])).toEqual({ triggers: ['route'], sources: ['c1'] })
+  expect(unreadWake([{ seq: 3 }, green])).toEqual({ triggers: ['unread', 'check'], sources: ['#3', 'c1'] })
+  expect(unreadWake([{ seq: 3 }])).toEqual({ triggers: ['unread'], sources: ['#3'] })
+})
+
+test('parse carries the attention report\'s check, and none from an older board', () => {
+  const roster = JSON.stringify({ title: 'r', members: { coordinator: { role: 'coordinator', last_read_seq: 0 } } })
+  const check = { candidate: 'c1', token: 't1', state: 'queued', queued: 1, started: null, finished: null, reason: null, class: null, tries: 1 }
+  expect(parse('/r', '', roster, [], 300, { items: [], members: {}, check }).check).toEqual(check)
+  expect(parse('/r', '', roster, [], 300, { items: [], members: {} }).check).toBeNull()
 })

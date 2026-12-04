@@ -68,7 +68,7 @@ def scenario():
         git("add", ".")
         git("commit", "-m", "Initial")
         base = git("rev-parse", "HEAD")
-        board = run(sys.executable, SCRIPTS / "board.py", project / ".swarm" / "demo", "init", "Test")
+        board = run(sys.executable, SCRIPTS / "board.py", project / ".swarm" / "demo", "init", "Test", "detached_checks=off")
 
         def post(*args, text=None, ok=True):
             return run(sys.executable, SCRIPTS / "board.py", board, *args, text=text, ok=ok)
@@ -183,7 +183,7 @@ def scenario():
         gate("accept", good["candidate"])
 
         package = project / "package"
-        nested_run = run(sys.executable, SCRIPTS / "board.py", package / ".swarm" / "demo", "init", "Nested project")
+        nested_run = run(sys.executable, SCRIPTS / "board.py", package / ".swarm" / "demo", "init", "Nested project", "detached_checks=off")
         nested_change = commit_change("nested-work", "package/flag", "yes", good["commit"])
         git("switch", "main")
         run(sys.executable, SCRIPTS / "board.py", nested_run, "member", "worker")
@@ -257,7 +257,7 @@ def scenario():
         (project / ".swarm" / ".gitignore").write_text("# the project's own notes\n")
         git("add", "value")
         git("commit", "-m", "Initial")
-        started = subprocess.run([sys.executable, SCRIPTS / "board.py", project / ".swarm" / "demo", "init", "Kept"],
+        started = subprocess.run([sys.executable, SCRIPTS / "board.py", project / ".swarm" / "demo", "init", "Kept", "detached_checks=off"],
                                  capture_output=True, text=True)
         board = started.stdout.strip()
         assert "does not ignore everything" in started.stderr
@@ -283,7 +283,7 @@ def scenario():
     with tempfile.TemporaryDirectory() as temp:
         project = Path(temp).resolve()
         (project / "input").write_text("data")
-        board = run(sys.executable, SCRIPTS / "board.py", project / ".swarm" / "demo", "init", "No Git")
+        board = run(sys.executable, SCRIPTS / "board.py", project / ".swarm" / "demo", "init", "No Git", "detached_checks=off")
         post = [sys.executable, SCRIPTS / "board.py", board]
         gate = [sys.executable, SCRIPTS / "verify.py", board, project]
         run(*post, "member", "worker")
@@ -372,7 +372,7 @@ def scenario():
             return run("git", *args, cwd=project)
         git("-c", "protocol.file.allow=always", "submodule", "add", str(library), "vendor/lib")
         git("commit", "-m", "Add the library")
-        board = [sys.executable, SCRIPTS / "board.py", run(sys.executable, SCRIPTS / "board.py", project / ".swarm" / "demo", "init", "Submodule")]
+        board = [sys.executable, SCRIPTS / "board.py", run(sys.executable, SCRIPTS / "board.py", project / ".swarm" / "demo", "init", "Submodule", "detached_checks=off")]
         gate = [sys.executable, SCRIPTS / "verify.py", board[2], project]
         run(*board, "member", "w")
         run(*board, "member", "verifier", "role=verifier")
@@ -492,7 +492,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             (proj / "app.txt").write_text("ok")
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Verify reg")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Verify reg", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -515,7 +515,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             (proj / "app.txt").write_text("ok")
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Verify events")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Verify events", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -542,7 +542,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             (proj / "app.txt").write_text("ok")
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Successor")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Successor", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -561,7 +561,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             g = self._init_git(proj)
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Late")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Late", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -585,7 +585,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "start", "init", "Start").strip())
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "start", "init", "Start", "detached_checks=off").strip())
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -624,7 +624,7 @@ class VerifyRegressions(unittest.TestCase):
             assert "Failed before the run began too" in tested.stdout, tested.stdout
             assert record["checks"][lint]["log"] in tested.stdout, tested.stdout
             # a folder already edited is no starting commit: nothing is measured, and the reason is recorded
-            other = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "late", "init", "Late").strip())
+            other = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "late", "init", "Late", "detached_checks=off").strip())
             run(sys.executable, SCRIPTS / "board.py", other, "member", "w")
             said = run(sys.executable, SCRIPTS / "verify.py", other, proj, "prepare", "shared", "--quick-check", "true", "--when-ready")
             assert "START CHECK not run: `true`: the folder already differs from its commit in new.txt" in said, said
@@ -640,7 +640,7 @@ class VerifyRegressions(unittest.TestCase):
             bare = proj / "bare"
             bare.mkdir()
             subprocess.run(["git", "-C", str(bare), "init", "-q"], check=True)
-            fresh = Path(run(sys.executable, SCRIPTS / "board.py", bare / ".swarm" / "fresh", "init", "Fresh").strip())
+            fresh = Path(run(sys.executable, SCRIPTS / "board.py", bare / ".swarm" / "fresh", "init", "Fresh", "detached_checks=off").strip())
             run(sys.executable, SCRIPTS / "board.py", fresh, "member", "w")
             said = run(sys.executable, SCRIPTS / "verify.py", fresh, bare, "prepare", "shared", "--quick-check", "true", "--when-ready")
             assert "START CHECK not run: `true`: the project has no starting commit" in said, said
@@ -653,7 +653,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Observers")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Observers", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "cause", "profile=investigator", "writes=0")
@@ -697,7 +697,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             g = self._init_git(proj)
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Partial")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Partial", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "scout", "profile=investigator", "writes=0")
@@ -721,7 +721,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Accepted").strip())
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Accepted", "detached_checks=off").strip())
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "scout", "profile=investigator", "writes=0")
@@ -750,7 +750,7 @@ class VerifyRegressions(unittest.TestCase):
             subprocess.run(["git", "-C", str(proj), "-c", "protocol.file.allow=always", "submodule", "add", str(sub), "vendor/lib"],
                            check=True, capture_output=True)
             gp("commit", "-m", "add sub")
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Submodule reg")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Submodule reg", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "d", "profile=designer")
@@ -780,7 +780,7 @@ class VerifyRegressions(unittest.TestCase):
             gp("worktree", "add", "--detach", str(wt), "HEAD")
             run(*post, "read", "coordinator")
             run(*post, "close")
-            b2 = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "cur", "init", "Current")
+            b2 = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "cur", "init", "Current", "detached_checks=off")
             assert b2
             out = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm", "prune", "--days=0")
             assert "contains active git worktree" in out and wt.exists()
@@ -817,7 +817,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             (proj / "app.txt").write_text("ok")
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Timeout & accept_seq")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Timeout & accept_seq", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -853,7 +853,7 @@ class VerifyRegressions(unittest.TestCase):
                 (proj / "app.txt").write_text("ok\n")
                 g("add", ".")
                 g("commit", "-m", "init")
-                board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Landed start")
+                board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Landed start", "detached_checks=off")
                 post = [sys.executable, SCRIPTS / "board.py", board]
                 gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
                 run(*post, "member", "w")
@@ -887,7 +887,7 @@ class VerifyRegressions(unittest.TestCase):
             (proj / "other.txt").write_text("o\n")
             g("add", ".")
             g("commit", "-m", "init")
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Shared landing")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Shared landing", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -913,7 +913,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             (proj / "app.txt").write_text("ok")
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "All checks")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "All checks", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -946,7 +946,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             (proj / "app.txt").write_text("ok")
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Revoked pass")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Revoked pass", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -993,7 +993,7 @@ class VerifyRegressions(unittest.TestCase):
             proj = Path(t).resolve()
             (proj / "app.txt").write_text("ok")
             marker = Path(outside) / "marker"
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Timeout tree")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Timeout tree", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -1034,7 +1034,7 @@ class VerifyRegressions(unittest.TestCase):
             (proj / "local.cfg").write_text("X")  # the user's own, ignored
             (proj / "dir.cfg").write_text("D")  # ignored, where the candidate puts a folder
             (proj / "junk.log").write_text("noise")  # unrelated ignored output must not block
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Ignored")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Ignored", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -1124,7 +1124,7 @@ class VerifyRegressions(unittest.TestCase):
             (proj / ".gitignore").write_text("build/\n")
             g("add", ".gitignore")
             g("commit", "-m", "ignore build")
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Untracked")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Untracked", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             run(*post, "member", "w")
             work = proj.parent / "worker"
@@ -1145,7 +1145,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             (proj / "app.txt").write_text("ok")
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Rejection seq")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Rejection seq", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -1190,7 +1190,7 @@ class VerifyRegressions(unittest.TestCase):
             proj = repo / "package"
             (proj / ".swarm").mkdir(parents=True)
             (proj / ".swarm" / ".gitignore").write_text("integration-*\n")  # the project's own: run data shows in git status
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Subfolder")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Subfolder", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             run(*post, "member", "w")
             (proj / "feature.py").write_text("x = 1\n")
@@ -1220,7 +1220,7 @@ class VerifyRegressions(unittest.TestCase):
             proj = Path(t).resolve()
             (proj / "app.txt").write_text("ok")
             (proj / ".swarm").symlink_to(Path(elsewhere).resolve(), target_is_directory=True)
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Linked")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Linked", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -1246,7 +1246,7 @@ class VerifyRegressions(unittest.TestCase):
         """A run with one worker whose commit CHANGE made, ready for `prepare isolated`."""
         g = self._init_git(proj)
         base = g("rev-parse", "HEAD")
-        board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Isolated")
+        board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Isolated", "detached_checks=off")
         post = [sys.executable, SCRIPTS / "board.py", board]
         gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
         run(*post, "member", "w")
@@ -1376,7 +1376,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan").strip())
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan", "detached_checks=off").strip())
             post = [sys.executable, SCRIPTS / "board.py", board]
             for name in ("a", "b"):
                 run(*post, "member", name)
@@ -1411,7 +1411,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan").strip())
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan", "detached_checks=off").strip())
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             for name in ("a", "b"):
@@ -1485,7 +1485,7 @@ class VerifyRegressions(unittest.TestCase):
             project = Path(t).resolve() / "prepare"
             project.mkdir()
             script = [sys.executable, SCRIPTS / "board.py"]
-            board = Path(run(*script, project / ".swarm" / "plan", "init", "Plan"))
+            board = Path(run(*script, project / ".swarm" / "plan", "init", "Plan", "detached_checks=off"))
             run(*script, board, "member", "w")
             gate = [sys.executable, SCRIPTS / "verify.py", board, "prepare"]
             assert run(*gate, "prepare", "shared", "--check=--keep-standing", "--when-ready", cwd=t).startswith("planned:")
@@ -1507,7 +1507,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan").strip())
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan", "detached_checks=off").strip())
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "a")
@@ -1536,7 +1536,7 @@ class VerifyRegressions(unittest.TestCase):
                 self._init_git(root)
                 proj = root / "b"
                 proj.mkdir()
-                board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan").strip())
+                board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan", "detached_checks=off").strip())
                 post = [sys.executable, SCRIPTS / "board.py", board]
                 gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
                 run(*post, "member", "a")
@@ -1555,7 +1555,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan").strip())
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan", "detached_checks=off").strip())
             post = [sys.executable, SCRIPTS / "board.py", board]
             run(*post, "member", "a")
             state = json.loads((board / "members.json").read_text())
@@ -1574,7 +1574,7 @@ class VerifyRegressions(unittest.TestCase):
             with tempfile.TemporaryDirectory() as t:
                 proj = Path(t).resolve()
                 self._init_git(proj)
-                board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan").strip())
+                board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan", "detached_checks=off").strip())
                 post = [sys.executable, SCRIPTS / "board.py", board]
                 run(*post, "member", "a")
                 run(*post, "member", "v", "role=verifier")
@@ -1605,7 +1605,7 @@ class VerifyRegressions(unittest.TestCase):
             with tempfile.TemporaryDirectory() as t:
                 proj = Path(t).resolve()
                 self._init_git(proj)
-                board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan").strip())
+                board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan", "detached_checks=off").strip())
                 post = [sys.executable, SCRIPTS / "board.py", board]
                 run(*post, "member", "a")
                 run(*post, "member", "v", "role=verifier")
@@ -1664,7 +1664,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan").strip())
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan", "detached_checks=off").strip())
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "a")
@@ -1691,7 +1691,7 @@ class VerifyRegressions(unittest.TestCase):
             with tempfile.TemporaryDirectory() as t:
                 proj = Path(t).resolve()
                 self._init_git(proj)
-                board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan").strip())
+                board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan", "detached_checks=off").strip())
                 post = [sys.executable, SCRIPTS / "board.py", board]
                 run(*post, "member", "a")
                 run(*post, "member", "v", "role=verifier")
@@ -1720,7 +1720,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan").strip())
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan", "detached_checks=off").strip())
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "a")
@@ -1742,7 +1742,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan").strip())
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan", "detached_checks=off").strip())
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "a")
@@ -1759,7 +1759,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan").strip())
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan", "detached_checks=off").strip())
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "a")
@@ -1780,7 +1780,7 @@ class VerifyRegressions(unittest.TestCase):
             with tempfile.TemporaryDirectory() as t:
                 proj = Path(t).resolve()
                 self._init_git(proj)
-                board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan").strip())
+                board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan", "detached_checks=off").strip())
                 post = [sys.executable, SCRIPTS / "board.py", board]
                 run(*post, "member", "a")
                 run(*post, "member", "v", "role=verifier")
@@ -1808,7 +1808,7 @@ class VerifyRegressions(unittest.TestCase):
             with tempfile.TemporaryDirectory() as t:
                 proj = Path(t).resolve()
                 self._init_git(proj)
-                board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan").strip())
+                board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan", "detached_checks=off").strip())
                 post = [sys.executable, SCRIPTS / "board.py", board]
                 run(*post, "member", "a")
                 run(*post, "ready", "a", text="done a")
@@ -1834,7 +1834,7 @@ class VerifyRegressions(unittest.TestCase):
             with tempfile.TemporaryDirectory() as t:
                 proj = Path(t).resolve()
                 self._init_git(proj)
-                board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan").strip())
+                board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan", "detached_checks=off").strip())
                 post = [sys.executable, SCRIPTS / "board.py", board]
                 run(*post, "member", "a")
                 run(*post, "member", "v", "role=verifier")
@@ -1863,7 +1863,7 @@ class VerifyRegressions(unittest.TestCase):
             with tempfile.TemporaryDirectory() as t:
                 proj = Path(t).resolve()
                 self._init_git(proj)
-                board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan").strip())
+                board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan", "detached_checks=off").strip())
                 post = [sys.executable, SCRIPTS / "board.py", board]
                 gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
                 run(*post, "member", "a")
@@ -1898,7 +1898,7 @@ class VerifyRegressions(unittest.TestCase):
             with tempfile.TemporaryDirectory() as t:
                 proj = Path(t).resolve()
                 self._init_git(proj)
-                board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan").strip())
+                board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan", "detached_checks=off").strip())
                 post = [sys.executable, SCRIPTS / "board.py", board]
                 run(*post, "member", "a")
                 run(*post, "member", "v", "role=verifier")
@@ -1930,7 +1930,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan").strip())
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "plan", "init", "Plan", "detached_checks=off").strip())
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "a")
@@ -1953,7 +1953,7 @@ class VerifyRegressions(unittest.TestCase):
             g = self._init_git(proj)
 
             def verified(check):
-                board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Index")
+                board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Index", "detached_checks=off")
                 post = [sys.executable, SCRIPTS / "board.py", board]
                 gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
                 run(*post, "member", "w")
@@ -2075,7 +2075,7 @@ class VerifyRegressions(unittest.TestCase):
 
                 def verified(check):
                     nonlocal post, gate
-                    board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Stage")
+                    board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Stage", "detached_checks=off")
                     post = [sys.executable, SCRIPTS / "board.py", board]
                     gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
                     run(*post, "member", "w")
@@ -2124,7 +2124,7 @@ class VerifyRegressions(unittest.TestCase):
 
     def _verified(self, proj, check):
         """A new run in PROJ whose one worker is ready and whose shared candidate passed CHECK: (gate, candidate, run)."""
-        board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Review")
+        board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Review", "detached_checks=off")
         post = [sys.executable, SCRIPTS / "board.py", board]
         gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
         run(*post, "member", "w")
@@ -2317,7 +2317,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Base")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Base", "detached_checks=off")
             result = subprocess.run([sys.executable, SCRIPTS / "verify.py", board, proj, "prepare", "isolated", "--check", "true",
                                      "--base=--output=x"], capture_output=True, text=True)
             assert result.returncode and "--base takes a ref" in result.stderr, result.stderr
@@ -2407,7 +2407,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Late"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Late", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -2453,7 +2453,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Piece"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Piece", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -2486,7 +2486,7 @@ class VerifyRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Bound"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Bound", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -2545,7 +2545,7 @@ class VerifyRegressions(unittest.TestCase):
             g = self._init_git(proj)
             g("-c", "protocol.file.allow=always", "submodule", "add", str(library), "vendor/lib")
             g("commit", "-q", "-m", "add the library")
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Filled")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Filled", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -2647,7 +2647,7 @@ class VerifyRegressions(unittest.TestCase):
     def _checked(self, proj, *checks, env=None):
         """A new run in PROJ whose one worker is ready, and a shared candidate of CHECKS tested once:
         (gate, prepared candidate, run, the test's result)."""
-        board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "logs", "init", "Logs")
+        board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "logs", "init", "Logs", "detached_checks=off")
         post = [sys.executable, SCRIPTS / "board.py", board]
         gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
         run(*post, "member", "w")
@@ -2771,7 +2771,7 @@ class VerifyRegressions(unittest.TestCase):
             # A same-size edit at the index timestamp must trigger Git's content check when using a private index.
             os.utime(source, ns=(mtime, mtime))
             os.utime(proj / ".git/index", ns=(mtime, mtime))
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "logs", "init", "Logs"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "logs", "init", "Logs", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -2848,7 +2848,7 @@ class DiffHygiene(unittest.TestCase):
                 (proj / name).write_text(content)
             g("add", ".")
             g("commit", "-m", "init")
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "hyg", "init", "Hygiene")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "hyg", "init", "Hygiene", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             run(*post, "member", "w")
             run(*post, "member", "v", "role=verifier")
@@ -3394,7 +3394,7 @@ class DiffHygiene(unittest.TestCase):
                     (proj / name).write_text(content)
                 g("add", ".")
                 g("commit", "-m", "init")
-                board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "hyg", "init", "Nested")
+                board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "hyg", "init", "Nested", "detached_checks=off")
                 post = [sys.executable, SCRIPTS / "board.py", board]
                 run(*post, "member", "w")
                 run(*post, "member", "v", "role=verifier")
@@ -3459,7 +3459,7 @@ class BaselineDiff(unittest.TestCase):
             (proj / name).write_text(content)
         g("add", ".")
         g("commit", "-m", "init")
-        board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "base", "init", "Baseline")
+        board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "base", "init", "Baseline", "detached_checks=off")
         post = [sys.executable, SCRIPTS / "board.py", board]
         gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
         run(*post, "member", "w")
@@ -3637,7 +3637,7 @@ class BaselineDiff(unittest.TestCase):
         (proj / "check.sh").write_text(self.OLD)
         g("add", ".")
         g("commit", "-m", "init")
-        board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "base", "init", "StaleBaseline"))
+        board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "base", "init", "StaleBaseline", "detached_checks=off"))
         post = [sys.executable, SCRIPTS / "board.py", board]
         gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
         run(*post, "member", "w")
@@ -3691,7 +3691,7 @@ class AnalysisGaps(unittest.TestCase):
             (proj / name).write_text(content)
         g("add", ".")
         g("commit", "-m", "init")
-        board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "gap", "init", "Gaps")
+        board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "gap", "init", "Gaps", "detached_checks=off")
         post = [sys.executable, SCRIPTS / "board.py", board]
         run(*post, "member", "w")
         run(*post, "member", "v", "role=verifier")
@@ -3839,7 +3839,7 @@ class LandingDataLoss(unittest.TestCase):
             g("commit", "-m", "Add script")
             stray.chmod(0o755)  # before the run: no part of its work
             time.sleep(0.05)
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Review")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Review", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -3872,7 +3872,7 @@ class LandingDataLoss(unittest.TestCase):
             script.write_text("#!/bin/sh\nexit 0\n")
             g("add", "runner.sh")
             g("commit", "-m", "Add script")
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Review")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Review", "detached_checks=off")
             state = json.loads((Path(board) / "members.json").read_text())
             state["mode_drift"] = "unknown"  # as init leaves it when git could not list the modes
             (Path(board) / "members.json").write_text(json.dumps(state))
@@ -3899,7 +3899,7 @@ class LandingDataLoss(unittest.TestCase):
             g("add", "runner.sh")
             g("commit", "-m", "Add script")
             script.chmod(0o755)  # differs from Git's 100644 before the run: recorded at init as that difference
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Review")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Review", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -4014,7 +4014,7 @@ class LandingDataLoss(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Two verifiers")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Two verifiers", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -4063,7 +4063,7 @@ class LandingDataLoss(unittest.TestCase):
             proj = Path(t).resolve()
             self._init_git(proj)
             (proj / ".swarm").symlink_to(Path(elsewhere).resolve(), target_is_directory=True)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Linked"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Linked", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             run(*post, "member", "w")
             run(*post, "member", "v", "role=verifier")
@@ -4079,7 +4079,7 @@ class LandingDataLoss(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Plan"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Plan", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -4101,7 +4101,7 @@ class LandingDataLoss(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Plan"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Plan", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             run(*post, "member", "w")
             run(*post, "member", "v", "role=verifier")
@@ -4203,7 +4203,7 @@ class LandingDataLoss(unittest.TestCase):
             (proj / "notes.txt").write_text("line\n")
             g("add", "notes.txt")
             g("commit", "-m", "notes")
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Partial")
+            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Partial", "detached_checks=off")
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "a")
@@ -4228,7 +4228,7 @@ class LandingDataLoss(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "KeepStanding"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "KeepStanding", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -4272,7 +4272,7 @@ class LandingDataLoss(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "FollowUp"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "FollowUp", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -4320,7 +4320,7 @@ class LandingDataLoss(unittest.TestCase):
     def _accepted_shared(self, proj, check="true"):
         """A shared run whose one worker's change was prepared with CHECK, passed and accepted."""
         g = self._init_git(proj)
-        board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Accepted"))
+        board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Accepted", "detached_checks=off"))
         post = [sys.executable, SCRIPTS / "board.py", board]
         gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
         run(*post, "member", "w")
@@ -4336,7 +4336,7 @@ class LandingDataLoss(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t, tempfile.TemporaryDirectory() as aside:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "cut", "init", "Cut"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "cut", "init", "Cut", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -4383,7 +4383,7 @@ class LandingDataLoss(unittest.TestCase):
             os.symlink("file.txt", proj / "alias")
             g("add", "alias", "new.txt")
             g("commit", "-q", "-m", "alias")
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Link"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Link", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -4407,7 +4407,7 @@ class LandingDataLoss(unittest.TestCase):
             g = self._init_git(proj)
             g("-c", "protocol.file.allow=always", "submodule", "add", str(library), "vendor/lib")
             g("commit", "-q", "-m", "add library")
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Registration"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Registration", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -4426,7 +4426,7 @@ class LandingDataLoss(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Locked"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Locked", "detached_checks=off"))
             sys.path.insert(0, str(SCRIPTS))
             try:
                 import verify
@@ -4458,7 +4458,7 @@ class LandingDataLoss(unittest.TestCase):
             os.symlink("file.txt", proj / "alias")
             g("add", "alias")
             g("commit", "-q", "-m", "alias")
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Type"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Type", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -4481,7 +4481,7 @@ class LandingDataLoss(unittest.TestCase):
             g = self._init_git(proj)
             g("-c", "protocol.file.allow=always", "submodule", "add", str(library), "vendor/lib")
             g("commit", "-q", "-m", "add library")
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Url"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Url", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -4508,7 +4508,7 @@ class LandingDataLoss(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Shared lock"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Shared lock", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -4539,7 +4539,7 @@ class LandingDataLoss(unittest.TestCase):
             g("config", "-f", ".gitmodules", "--remove-section", "submodule.vendor/old")
             g("add", ".gitmodules")
             g("commit", "-q", "-m", "one registered, one not")
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Legacy"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Legacy", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -4580,7 +4580,7 @@ class LandingDataLoss(unittest.TestCase):
             g = self._init_git(proj)
             g("-c", "protocol.file.allow=always", "submodule", "add", str(library), "vendor/lib")
             g("commit", "-q", "-m", "add library")
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Exact"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Exact", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -4616,7 +4616,7 @@ class LandingDataLoss(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             g = self._init_git(proj)
-            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Standing"))
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Standing", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
@@ -4725,6 +4725,269 @@ class LandingDataLoss(unittest.TestCase):
             assert "12" in err.getvalue(), err.getvalue()
         finally:
             sys.path.remove(str(SCRIPTS))
+
+
+class DetachedChecks(unittest.TestCase):
+    """`verify.py … checks`: a candidate's checks run by the board's waiter with no verifier, the outcome recorded as
+    the candidate's `check` from exit codes and fields alone. The board's part (queueing, posting) is faked here by
+    writing the record it writes."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+
+    def _run(self, *checks, quick=(), name="proj"):
+        """A run in a new repository NAME whose worker is ready, with a shared candidate of CHECKS: (board, candidate)."""
+        proj = self.root / name
+        proj.mkdir()
+        VerifyRegressions._init_git(self, proj)
+        board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "det", "init", "Detached", "detached_checks=off")).resolve()
+        post = [sys.executable, SCRIPTS / "board.py", board]
+        run(*post, "member", "w")
+        run(*post, "member", "v", "role=verifier")
+        run(*post, "ready", "w", text="done")
+        self.gate = [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj)]
+        self.proj = proj
+        flags = [*(arg for check in quick for arg in ("--quick-check", check)), *(arg for check in checks for arg in ("--check", check))]
+        return board, json.loads(run(*self.gate, "prepare", "shared", *flags))["candidate"]
+
+    @staticmethod
+    def _queue(board, **fields):
+        """Write the `check` record the board writes when it queues the candidate's checks: its token."""
+        record = json.loads((board / "verification.json").read_text())
+        token = fields.pop("token", None) or os.urandom(16).hex()
+        record["check"] = {"state": "queued", "token": token, "digest": record["digest"], "exact": record["exact"],
+                           "queued": time.time(), "started": None, "finished": None, "tries": 1, "reason": None,
+                           "results": [], **fields}
+        (board / "verification.json").write_text(json.dumps(record))
+        return token
+
+    @staticmethod
+    def _check(board):
+        return json.loads((board / "verification.json").read_text())["check"]
+
+    def _checks(self, cand, token, env=None):
+        return subprocess.run([*self.gate, "checks", cand, "--token=" + token], capture_output=True, text=True,
+                              env=None if env is None else {**os.environ, **env})
+
+    @staticmethod
+    def _verify():
+        if str(SCRIPTS) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS))
+        import verify
+        return verify
+
+    def test_check_classes_are_read_from_a_prefix_and_deduplicated_by_command(self):
+        verify = self._verify()
+        vectors = {"unit:npm run test:unit": ("unit", "npm run test:unit"), "pytest a.py::test_b": ("integration", "pytest a.py::test_b"),
+                   "npm run test:unit": ("integration", "npm run test:unit"), "unit::x": ("integration", "unit::x"),
+                   "hygiene:ruff check .": ("hygiene", "ruff check ."), "compile:x\ny": ("compile", "x\ny")}
+        for value, expected in vectors.items():
+            self.assertEqual(verify.split_check(value), expected, value)
+        for blank in ("compile:", "unit:  ", ""):
+            with self.assertRaisesRegex(ValueError, "nonempty command"):
+                verify.split_check(blank)
+        # quick checks come first as compile checks, never parsed; each command once, its first class kept
+        self.assertEqual(verify.planned_checks(["lint", "unit:q"], ["unit:lint", "unit:a", "hygiene:a", "b", "b"]),
+                         (["lint", "unit:q", "a", "b"], ["compile", "compile", "unit", "integration"]))
+        # the plan is compared by commands and classes; a record from before classes reads as integration checks
+        self.assertTrue(verify.same_plan(["shared", "--check=unit:x"], {"mode": "shared", "checks": ["x"], "classes": ["unit"]}))
+        self.assertFalse(verify.same_plan(["shared", "--check=x"], {"mode": "shared", "checks": ["x"], "classes": ["unit"]}))
+        self.assertTrue(verify.same_plan(["shared", "--check=x"], {"mode": "shared", "checks": ["x"]}))
+        board, cand = self._run("unit:echo u", "echo i", "hygiene:echo u", quick=("echo q",))
+        record = json.loads((board / "verification.json").read_text())
+        self.assertEqual(record["checks"], ["echo q", "echo u", "echo i"])
+        self.assertEqual(record["classes"], ["compile", "unit", "integration"])
+        # a record whose classes do not match its commands is no candidate
+        with self.assertRaisesRegex(ValueError, "check classes"):
+            verify.check_checks_field(board, {**record, "classes": ["unit"]}, {})
+
+    def test_a_duplicate_completion_records_once(self):
+        board, cand = self._run("sleep 1")
+        token = self._queue(board)
+        both = [subprocess.Popen([*self.gate, "checks", cand, "--token=" + token], stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True) for _ in range(2)]
+        ended = [(process.wait(60), *process.communicate()) for process in both]
+        self.assertEqual(sorted(code for code, _, _ in ended), [0, 3], ended)
+        winner = next(out for code, out, _ in ended if code == 0)
+        self.assertEqual(json.loads(winner), {"candidate": cand, "token": token, "state": "green", "reason": None})
+        self.assertIn("stale: ", next(err for code, _, err in ended if code == 3))
+        check = self._check(board)
+        self.assertEqual(check["state"], "green")
+        self.assertEqual(len(check["results"]), 1)
+        self.assertEqual(check["results"][0]["exit"], 0)
+        self.assertEqual(check["results"][0]["class"], "integration")
+        # a run after the outcome is recorded writes nothing
+        again = self._checks(cand, token)
+        self.assertEqual(again.returncode, 3, again.stderr)
+        self.assertEqual(self._check(board), check)
+        self.assertFalse((board / ".checks-running.json").exists())
+
+    def test_a_missing_command_is_infrastructure_and_not_retried(self):
+        board, cand = self._run("no-such-command-for-swarm-checks")
+        token = self._queue(board)
+        done = self._checks(cand, token)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        check = self._check(board)
+        self.assertEqual((check["state"], check["reason"], check["tries"], check["token"]), ("infrastructure", "cannot-run", 1, token))
+        self.assertEqual(check["results"][0]["exit"], 127)
+        self.assertIsNotNone(check["finished"])
+
+    def test_a_check_that_changes_the_sources_is_infrastructure_whatever_it_exits(self):
+        for name, command in (("made", "echo 'x = 1' > made.py; exit 1"), ("edited", "echo v2 > file.txt; exit 1")):
+            board, cand = self._run(command, name=name)
+            done = self._checks(cand, self._queue(board))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            check = self._check(board)
+            self.assertEqual((check["state"], check["reason"]), ("infrastructure", "dirty"), name)
+            self.assertEqual(check["results"][0]["reason"], "exit", name)
+
+    def test_each_way_a_check_ends_decides_the_outcome(self):
+        board, cand = self._run("exit 1")
+        cases = [((), "exit 1", None, ("code-failure", "exit")),
+                 ((), "head -c 17000000 /dev/zero", None, ("code-failure", "output-limit")),
+                 ((), "sleep 5", {"SWARM_VERIFY_TIMEOUT": "1"}, ("timeout", "timeout")),
+                 (("sleep 5",), "true", {"SWARM_VERIFY_ATTEMPT_TIMEOUT": "1"}, ("timeout", "timeout"))]
+        for first, command, env, expected in cases:
+            flags = [arg for check in (*first, command) for arg in ("--check", check)]
+            cand = json.loads(run(*self.gate, "prepare", "shared", *flags))["candidate"]
+            done = self._checks(cand, self._queue(board), env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            check = self._check(board)
+            self.assertEqual((check["state"], check["reason"]), expected, command)
+        # the check the attempt's deadline left unrun: no exit, no log
+        self.assertEqual(check["results"][1], {"command": "true", "class": "integration", "exit": None, "seconds": 0,
+                                               "log": None, "reason": "deadline"})
+        verify = self._verify()
+        reasons = [{"reason": reason} for reason in ("timeout", "exit", "cannot-run")]
+        self.assertEqual(verify.outcome(reasons), ("infrastructure", "cannot-run"))
+        self.assertEqual(verify.outcome(reasons[:2]), ("code-failure", "exit"))
+        self.assertEqual(verify.outcome([{"reason": None}, reasons[0]]), ("timeout", "timeout"))
+        self.assertEqual(verify.outcome([{"reason": None}, {"reason": "waived"}]), ("green", None))
+        self.assertEqual(verify.outcome(reasons[:2], "dirty"), ("infrastructure", "dirty"))
+
+    def test_a_process_that_cannot_start_is_tried_once_more(self):
+        verify = self._verify()
+        board, cand = self._run("true")
+        token = self._queue(board)
+        real = subprocess.Popen
+
+        def popen(args, *rest, **kwargs):
+            if list(args[:2]) == ["/bin/sh", "-c"]:
+                raise OSError(11, "Resource temporarily unavailable")
+            return real(args, *rest, **kwargs)
+        out = io.StringIO()
+        from unittest import mock
+        with mock.patch.object(verify.subprocess, "Popen", popen), contextlib.redirect_stdout(out):
+            first = verify.checks_action(board, self.proj, cand, token)
+            check = self._check(board)
+            second = verify.checks_action(board, self.proj, cand, check["token"])
+        self.assertEqual(first, 4)
+        self.assertEqual((check["state"], check["tries"], check["reason"], check["results"]), ("queued", 2, "spawn-error", []))
+        self.assertNotEqual(check["token"], token)
+        self.assertEqual(json.loads(out.getvalue().splitlines()[0])["state"], "queued")
+        self.assertEqual(second, 0)
+        final = self._check(board)
+        self.assertEqual((final["state"], final["reason"], final["tries"]), ("infrastructure", "spawn-error", 2))
+        self.assertEqual(final["results"][0]["exit"], None)
+        self.assertEqual(final["results"][0]["reason"], "spawn-error")
+
+    def test_a_busy_verification_lock_is_tried_once_more(self):
+        verify = self._verify()
+        board, cand = self._run("true")
+        token = self._queue(board)
+        from unittest import mock
+        with (self.proj / ".git" / ".verification.lock").open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with mock.patch.object(verify, "DEFAULT_ATTEMPT_TIMEOUT", 0.3), contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                first = verify.checks_action(board, self.proj, cand, token)
+                requeued = self._check(board)
+                stale = verify.checks_action(board, self.proj, cand, token)
+                second = verify.checks_action(board, self.proj, cand, requeued["token"])
+        self.assertEqual((first, stale, second), (4, 3, 0))
+        self.assertEqual((requeued["state"], requeued["tries"], requeued["reason"]), ("queued", 2, "lock-wait"))
+        final = self._check(board)
+        self.assertEqual((final["state"], final["reason"], final["results"]), ("infrastructure", "lock-wait", []))
+
+    def test_a_quick_check_failing_on_the_starting_commit_is_named_as_failing_before(self):
+        verify = self._verify()
+        lint = "test ! -e file.txt || { echo 'file.txt:1: error: old defect'; exit 3; }"
+        board, cand = self._run("true", quick=(lint,))
+        with contextlib.redirect_stdout(io.StringIO()):
+            record = verify.start_checks(board, self.proj, [lint])
+        started = (board / "start-checks.json").read_text()
+        done = self._checks(cand, self._queue(board))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        check = self._check(board)
+        self.assertEqual((check["state"], check["reason"]), ("code-failure", "failing-before"))
+        self.assertEqual(check["results"][0]["class"], "compile")
+        self.assertEqual(check["results"][0]["start_log"], record["checks"][lint]["log"])
+        self.assertEqual(check["results"][1]["reason"], None)
+        self.assertEqual((board / "start-checks.json").read_text(), started)
+
+    def test_a_token_changed_while_the_checks_run_writes_nothing(self):
+        board, cand = self._run("true")
+        swap = ("import json, sys; p = sys.argv[1]; r = json.load(open(p)); r['check']['token'] = 'other'; "
+                "open(p, 'w').write(json.dumps(r))")
+        command = "%s -c %s %s" % (shlex.quote(sys.executable), shlex.quote(swap), shlex.quote(str(board / "verification.json")))
+        cand = json.loads(run(*self.gate, "prepare", "shared", "--check", command))["candidate"]
+        done = self._checks(cand, self._queue(board))
+        self.assertEqual(done.returncode, 3, done.stderr)
+        self.assertIn("stale: ", done.stderr)
+        check = self._check(board)
+        self.assertEqual((check["token"], check["state"], check["results"], check["finished"]), ("other", "running", [], None))
+        self.assertFalse((board / ".checks-running.json").exists())
+
+    def test_a_terminated_run_records_nothing_and_leaves_no_process(self):
+        board, cand = self._run("sleep 30")
+        token = self._queue(board)
+        running = board / ".checks-running.json"
+        process = subprocess.Popen([*self.gate, "checks", cand, "--token=" + token], stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+        mark = {}
+        try:
+            deadline = time.monotonic() + 20
+            while not mark.get("check_pgid") and time.monotonic() < deadline:
+                time.sleep(0.05)
+                with contextlib.suppress(OSError, ValueError):
+                    mark = json.loads(running.read_text())
+            self.assertEqual((mark.get("token"), mark.get("candidate"), mark.get("pid"), mark.get("pgid")),
+                             (token, cand, process.pid, process.pid), mark)
+            os.killpg(mark["check_pgid"], 0)  # the check runs, in a group of its own
+            self.assertNotEqual(mark["check_pgid"], process.pid)
+            self.assertEqual(self._check(board)["state"], "running")
+            process.send_signal(signal.SIGTERM)
+            self.assertEqual(process.wait(20), 128 + signal.SIGTERM)
+            with self.assertRaises((ProcessLookupError, PermissionError)):  # the check went with it
+                os.killpg(mark["check_pgid"], 0)
+        finally:
+            for group in {process.pid, mark.get("check_pgid")} - {None}:
+                with contextlib.suppress(OSError):
+                    os.killpg(group, signal.SIGKILL)
+            process.wait(20)
+        self.assertEqual(self._check(board)["state"], "running")  # the process that sent the signal records it
+        self.assertFalse(running.exists())
+
+    def test_test_is_refused_on_a_candidate_whose_checks_run_detached(self):
+        board, cand = self._run("true")
+        self._queue(board)
+        refused = subprocess.run([*self.gate, "test", cand, "v"], capture_output=True, text=True)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("checks run detached (state queued)", refused.stderr)
+        self.assertEqual(self._check(board)["state"], "queued")
+
+    def test_accept_needs_green_checks_and_a_pass(self):
+        board, cand = self._run("true")
+        self._queue(board, state="code-failure")
+        refused = subprocess.run([*self.gate, "accept", cand], capture_output=True, text=True)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("checks are code-failure, not green", refused.stderr)
+        self._queue(board, state="green")
+        refused = subprocess.run([*self.gate, "accept", cand], capture_output=True, text=True)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("no passing verification for this candidate", refused.stderr)
 
 
 if __name__ == "__main__":

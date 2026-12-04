@@ -2,7 +2,7 @@
 // and the posts. Pure: nothing here touches the engine, so all of it is tested directly.
 import type { AgentInfo } from 'claude-code'
 
-import type { AttentionItem, FindingAnswer, Member, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
+import type { AttentionItem, CandidateCheck, CheckState, FindingAnswer, Member, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
 import { earlierEdgesOf } from './graph'
 import { ANSWER_STATUSES, KIND_WORDS, OUTCOME_WORDS, RULINGS, clean, mentions, verdictOf } from './text'
 
@@ -21,6 +21,64 @@ export type BudgetState = {
 const positive = (value: unknown) => {
   const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value
   return typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : 0
+}
+
+// The board's check states, and the two in which the checks still work: no terminal state is written yet.
+export const CHECK_STATES = Object.freeze(['queued', 'running', 'green', 'code-failure', 'timeout', 'infrastructure'] as const satisfies readonly CheckState[])
+const CHECKS_WORKING: ReadonlySet<CheckState> = new Set(['queued', 'running'])
+const SECONDS_PER_MINUTE = 60
+const SECONDS_PER_HOUR = 3600
+const isCheckState = (value: unknown): value is CheckState => CHECK_STATES.some(state => state === value)
+const seconds = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null
+const cleanOrNull = (value: unknown): string | null => typeof value === 'string' ? clean(value) : null
+
+/** `attention --json`'s `check`, kept only in its own shape: no known state, candidate or token is none. */
+export function checkOf(value: unknown): CandidateCheck | null {
+  if (!isRecord(value) || !isCheckState(value.state) || typeof value.candidate !== 'string' || typeof value.token !== 'string') return null
+  return {
+    candidate: clean(value.candidate),
+    token: clean(value.token),
+    state: value.state,
+    queued: seconds(value.queued) ?? 0,
+    started: seconds(value.started),
+    finished: seconds(value.finished),
+    reason: cleanOrNull(value.reason),
+    class: cleanOrNull(value.class),
+    tries: seconds(value.tries) ?? 1,
+  }
+}
+
+/** Whether the run's detached checks still work (queued or running): the run is busy though no member is. */
+export const isChecking = (swarm: Pick<Swarm, 'check' | 'isClosed'>): boolean =>
+  !swarm.isClosed && Boolean(swarm.check && CHECKS_WORKING.has(swarm.check.state))
+
+const ageOf = (elapsed: number): string => {
+  const whole = Math.max(0, Math.floor(elapsed))
+  if (whole < SECONDS_PER_MINUTE) return `${whole}s`
+  if (whole < SECONDS_PER_HOUR) return `${Math.floor(whole / SECONDS_PER_MINUTE)}m`
+  return `${Math.floor(whole / SECONDS_PER_HOUR)}h ${Math.floor((whole % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE)}m`
+}
+
+/** The pane's words for the checks: `checks running 3m` while they work (aged from their start, else their queueing), else `checks green`. */
+export function checkLabel(swarm: Pick<Swarm, 'check' | 'isClosed'>, nowMs: number): string {
+  const check = swarm.check
+  if (!check || swarm.isClosed) return ''
+  if (!isChecking(swarm)) return `checks ${check.state}`
+  return `checks ${check.state} ${ageOf(nowMs / 1000 - (check.started ?? check.queued))}`
+}
+
+/**
+ * What started a wake for unread posts, and what caused it: a post carrying `check` is woken as `route` when the board
+ * routed a failure in it, else as `check`, its source the candidate; any other post (or one known only by its number)
+ * as `unread`, its source the newest such post. Read off the posts' fields alone.
+ */
+export function unreadWake(pending: readonly Pick<Post, 'seq' | 'check' | 'route'>[]): { triggers: string[]; sources: string[] } {
+  const checks = pending.filter(post => post.check)
+  const plain = pending.findLast(post => !post.check)?.seq
+  return {
+    triggers: [...(plain ? ['unread'] : []), ...new Set(checks.map(post => post.route ? 'route' : 'check'))],
+    sources: [...(plain ? [`#${plain}`] : []), ...new Set(checks.map(post => post.check!.candidate))],
+  }
 }
 
 export function budgetOf(state: { readonly limits?: Readonly<Record<string, unknown>> }): number {
@@ -307,6 +365,8 @@ export type Report = {
   edges?: Record<string, number>
   /** The last post `reported` and `edges` count. */
   through?: number
+  /** The current unaccepted candidate's detached checks, unchecked as the board wrote them (see `checkOf`). Absent from an older board. */
+  check?: unknown
 }
 
 // What a member that is not working is waiting for, in words.
@@ -384,7 +444,7 @@ export function statusOf(
 const fullCommit = (id: unknown): id is string => typeof id === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id)
 const names = (list: unknown) => Array.isArray(list) ? list.filter((name): name is string => typeof name === 'string').map(clean) : undefined
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
-type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'rulings' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'handback' | 'brief' | 'addressed'
+type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'rulings' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'handback' | 'brief' | 'addressed' | 'check' | 'route'
 const isOutcome = (value: unknown): value is VerdictOutcome => typeof value === 'string' && Object.hasOwn(OUTCOME_WORDS, value)
 const isPostKind = (value: unknown): value is PostKind => typeof value === 'string' && Object.hasOwn(KIND_WORDS, value)
 const isRuling = (value: unknown): value is Ruling => RULINGS.some(ruling => ruling === value)
@@ -397,7 +457,7 @@ const isAnswer = (value: unknown): value is FindingAnswer =>
  * the wake rules decide on the rest (a verdict's outcome, a post's `ask`), never on its words.
  */
 export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields> {
-  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, answers, declares, ask, re, uncovered, handback, brief, addressed } = post
+  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, answers, declares, ask, re, uncovered, handback, brief, addressed, check, route } = post
   const kept: Pick<Post, KeptFields> = {}
   if (fullCommit(revision)) kept.revision = revision
   if (fullCommit(base)) {
@@ -434,6 +494,9 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
   if (typeof brief === 'string' && brief) kept.brief = clean(brief)
   const assigned = names(addressed)
   if (assigned) kept.addressed = assigned
+  const checked = checkOf(check)
+  if (checked) kept.check = { candidate: checked.candidate, token: checked.token, state: checked.state }
+  if (typeof route === 'string' && route) kept.route = clean(route)
   return kept
 }
 
@@ -605,6 +668,7 @@ export function parse(
     attention: [...(report?.items ?? []), ...zombieAttention],
     budget: budgetOf(state),
     tokens: Object.fromEntries(entriesOf(state.usage?.tokens).map(([actor, count]) => [actor, positive(count)])),
+    check: checkOf(report?.check),
   }
 }
 

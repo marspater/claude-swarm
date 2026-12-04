@@ -25,7 +25,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import GIT_ENV_STRIP, atomic_write, clean_env, git  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import event, verdict_word, dependencies, latest_reports, ledger, load, load_state, private, readiness, save, shown, unfenced, withdrawn_in
+from board import detached, event, verdict_word, dependencies, latest_reports, ledger, load, load_state, private, readiness, save, shown, unfenced, withdrawn_in
 
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
 
@@ -281,6 +281,10 @@ def lock_directory(project, run):
     return Path(os.fsdecode(git_dir.rstrip(b"\n"))) if git_dir else Path(run).parent
 
 
+class LockBusy(ValueError):
+    """The verification lock was not taken in time: told apart from a refusal inside the locked action."""
+
+
 @contextmanager
 def verification_lock(directory, wait=0):
     """Held for one verification action in the checkout. Refused at once when another holds it, or after WAIT seconds
@@ -294,7 +298,7 @@ def verification_lock(directory, wait=0):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise ValueError("another verification action is already running in this checkout") from None
+                    raise LockBusy("another verification action is already running in this checkout") from None
             if not told:
                 print("Waiting for the verification action running in this checkout (another verifier's test?) to end. "
                       "This is no result: post no verdict on it", file=sys.stderr, flush=True)
@@ -386,6 +390,37 @@ def check_no_checks(run, recorded):
                          + ", ".join("@" + name for name in coders))
 
 
+CHECK_CLASSES = ("compile", "unit", "integration", "hygiene")
+CHECK_CLASS = re.compile(r"^(compile|unit|integration|hygiene):(?!:)(.*)$", re.S)
+
+
+def split_check(value):
+    """(class, command) of one `--check` value: `unit:npm test` is a unit check, and a value with no class prefix (or
+    one like `unit::x`, a command of its own) is an integration check, whole."""
+    found = CHECK_CLASS.match(value)
+    cls, command = (found.group(1), found.group(2)) if found else ("integration", value)
+    if not command.strip():
+        raise ValueError("each verification check must be a nonempty command")
+    return cls, command
+
+
+def planned_checks(quick, checks):
+    """(commands, classes) a candidate records for these `--quick-check` and `--check` values: quick ones first, as
+    compile checks and never parsed, then each command once, its first occurrence keeping its class."""
+    if any(not command.strip() for command in quick):
+        raise ValueError("each verification check must be a nonempty command")
+    found = {}
+    for cls, command in [*(("compile", command) for command in quick), *map(split_check, checks)]:
+        found.setdefault(command, cls)
+    return list(found), list(found.values())
+
+
+def classes_of(candidate):
+    """The class of each of CANDIDATE's checks; a record from before classes were kept holds integration checks."""
+    classes = candidate.get("classes")
+    return classes if isinstance(classes, list) else ["integration"] * len(candidate.get("checks") or [])
+
+
 def check_checks_field(run, candidate, recorded):
     # An empty list passes only when `prepare --no-checks` asked for it: a candidate that lost its commands does not.
     deliberate = candidate.get("no_checks") is True and candidate.get("checks") == []
@@ -394,6 +429,10 @@ def check_checks_field(run, candidate, recorded):
     elif (not isinstance(candidate.get("checks"), list) or not candidate["checks"]
           or any(not isinstance(check, str) or not check.strip() for check in candidate["checks"])):
         raise ValueError("the candidate is missing verification commands; prepare a new candidate")
+    classes = candidate.get("classes", classes_of(candidate))
+    if (not isinstance(classes, list) or len(classes) != len(candidate["checks"])
+            or any(cls not in CHECK_CLASSES for cls in classes)):
+        raise ValueError("the candidate's check classes do not match its commands; prepare a new candidate")
 
 
 def subset_of(candidate):
@@ -1065,7 +1104,11 @@ def same_plan(plan, candidate):
             given[key].append(value if equals else rest.pop(0) if rest else "")
         else:
             flags.add(key)
-    return (plan[0] == candidate.get("mode") and given["--quick-check"] + given["--check"] == (candidate.get("checks") or [])
+    try:
+        checks = planned_checks(given["--quick-check"], given["--check"])
+    except ValueError:
+        return False
+    return (plan[0] == candidate.get("mode") and checks == (candidate.get("checks") or [], classes_of(candidate))
             and ("--no-checks" in flags) == bool(candidate.get("no_checks"))
             and (given["--base"] or [None])[-1] == candidate.get("onto")
             and list(allowances(given["--allow"] or None)) == list(candidate.get("allowed") or [])
@@ -1104,8 +1147,10 @@ def active_verifier(run, verifier):
         raise ValueError("an active verifier must run the checks")
 
 
-def prepare(run, project, mode, checks, onto=None, subset=None, baseline=False, allowed=(), keep_standing=False):
-    """CHECKS is None for a candidate with nothing a command could test, such as a designer's assets.
+def prepare(run, project, mode, checks, onto=None, subset=None, baseline=False, allowed=(), keep_standing=False,
+            classes=None):
+    """CHECKS is None for a candidate with nothing a command could test, such as a designer's assets. CLASSES names
+    each check's class (integration when not given).
     KEEP_STANDING leaves the candidate on the table in place when this one would be the same thing again.
     ONTO names the commit an isolated candidate is built on when that is not the checkout's own HEAD.
     SUBSET names the workers of a partial candidate, which is tested and never accepted."""
@@ -1196,6 +1241,7 @@ def prepare(run, project, mode, checks, onto=None, subset=None, baseline=False, 
         candidate = {
             "candidate": identifier, "project": str(project), "path": str(work),
             "mode": mode, "base": base, "onto": onto, "commit": commit, "checks": checks or [], "no_checks": checks is None,
+            "classes": list(classes) if classes is not None else ["integration"] * len(checks or []),
             "branch": os.fsdecode(branch).strip() if branch else None,
             "worktree": str(integration) if integration else None,
             "inputs": recorded,
@@ -1204,6 +1250,8 @@ def prepare(run, project, mode, checks, onto=None, subset=None, baseline=False, 
             # filled in afterwards, with files the landed commit will not bring, would go unseen.
             "exact": source_digest(work, entries=entries) if mode == "isolated" else None,
             "partial": subset is not None, "members": sorted(recorded), "baseline": baseline,
+            # The policy it was prepared under: a later `limit detached_checks=` takes effect at the next candidate.
+            "detached": detached(load_state(run)),
         }
         if allowed:  # the record of what the coordinator let through, for the verifier's report and the export
             candidate["allowed"] = list(allowed)
@@ -1248,6 +1296,7 @@ def prepare(run, project, mode, checks, onto=None, subset=None, baseline=False, 
             if (keep_standing and unchanged and isinstance(previous.get("candidate"), str)
                     and not previous.get("accepted")
                     and all(previous.get(key) == candidate[key] for key in same)
+                    and classes_of(previous) == candidate["classes"]
                     and previous.get("allowed", []) == candidate.get("allowed", [])
                     and isinstance(previous.get("members"), list) and previous.get("inputs") == {
                         name: report for name, report in recorded.items() if name in previous["members"]}):
@@ -1375,8 +1424,9 @@ def check_output(process, command, timeout, output):
     return process.returncode
 
 
-def run_check(command, cwd, timeout, output=None, *, output_dir=None):
-    """Run a check in its own process group, streaming combined output to a bounded log when supplied."""
+def run_check(command, cwd, timeout, output=None, *, output_dir=None, on_start=None):
+    """Run a check in its own process group, streaming combined output to a bounded log when supplied. ON_START is
+    called with the process as soon as it runs."""
     def interrupted(number, _frame):
         raise SystemExit(128 + number)
 
@@ -1393,6 +1443,8 @@ def run_check(command, cwd, timeout, output=None, *, output_dir=None):
                                    stdout=None if output is None else subprocess.PIPE,
                                    stderr=None if output is None else subprocess.STDOUT,
                                    env=env, start_new_session=True)
+        if on_start is not None:
+            on_start(process)
         if output is not None:
             return check_output(process, command, timeout, output)
         returncode = process.wait(timeout=timeout)
@@ -1858,13 +1910,125 @@ def untracked_sources(project):
             if name and not in_worktree(name, skip)}
 
 
-def test_candidate(run, project, identifier, verifier, timeout_arg=None):
-    verifier = verifier.lstrip("@").lower()
+def check_timeouts(timeout_arg=None):
+    """(seconds one check may take, seconds the whole attempt may take)."""
     timeout = (positive_timeout(timeout_arg, "--timeout") if timeout_arg is not None else positive_timeout(
         os.environ.get("SWARM_VERIFY_TIMEOUT", "").strip() or str(DEFAULT_CHECK_TIMEOUT), "SWARM_VERIFY_TIMEOUT"))
     attempt_timeout = positive_timeout(
         os.environ.get("SWARM_VERIFY_ATTEMPT_TIMEOUT", "").strip() or str(max(DEFAULT_ATTEMPT_TIMEOUT, timeout)),
         "SWARM_VERIFY_ATTEMPT_TIMEOUT")
+    return timeout, attempt_timeout
+
+
+def attempt_logs(run, candidate):
+    """(logs folder, attempt number, output folder) for one run of CANDIDATE's checks. Under the run folder, so inside
+    the project's .swarm folder: never in the candidate's checkout, where the fingerprint would read them, and never
+    staged by `commit`. An earlier attempt's logs stay."""
+    logs = run / "checks"
+    logs.mkdir(exist_ok=True)
+    number = reserve(logs, candidate["candidate"]) if candidate["checks"] else None
+    output_dir = run / "check-output" / f"{candidate['candidate']}-attempt{number:02d}" if number is not None else None
+    if output_dir is not None:
+        output_dir.mkdir(parents=True)
+    return logs, number, output_dir
+
+
+def exit_reason(code):
+    """Why a check that ended with CODE failed, or None for a pass. 126 and 127 are the shell's own: the command
+    could not be run, or was not found."""
+    if code == 0:
+        return None
+    if code in (126, 127):
+        return "cannot-run"
+    return "exit" if code > 0 else "signal"
+
+
+def run_one(command, cwd, log, limit, output_dir, on_start, detached):
+    """(exit code or None, reason) of COMMAND run once with its output in LOG. A process that cannot start is a
+    result only for detached checks; for `test` it stays the error it was."""
+    try:
+        with log.open("wb") as output:
+            code = run_check(command, cwd, limit, output, output_dir=output_dir, on_start=on_start)
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
+    except CheckOutputLimit:
+        return None, "output-limit"
+    except OSError:
+        if not detached:
+            raise
+        return None, "spawn-error"
+    return code, exit_reason(code)
+
+
+def abort_note(reason, timeout, remaining):
+    """What `test` says of a check it cut short, or None."""
+    if reason == "timeout":
+        return f"timed out after {timeout:g}s" if timeout <= remaining else "timed out at the attempt deadline"
+    if reason == "output-limit":
+        return f"output exceeded {MAX_CHECK_OUTPUT >> 20} MiB"
+    return None
+
+
+def show_check(log, returncode, note, elapsed):
+    """What `test` prints of one check that ran: its end, and the lines of its log worth reading."""
+    size, count = log.stat().st_size, lines_in(log)
+    shown_lines, tail = excerpt(log, count, *(
+        (FAIL_LINES, FAIL_BYTES) if returncode != 0 else
+        (WHOLE_LINES, WHOLE_BYTES) if count <= WHOLE_LINES and size <= WHOLE_BYTES else (PASS_LINES, PASS_BYTES)))
+    print("%s in %.1fs, %d lines (%d bytes) of output, log: %s" % (
+        note.capitalize() if returncode is None else f"Exit {returncode}", elapsed, count, size, log), flush=True)
+    if tail:
+        # As bytes: the output may hold what the terminal's encoding cannot.
+        sys.stdout.buffer.write(tail.encode() + b"\n")
+        sys.stdout.buffer.flush()
+    if returncode != 0:
+        print(f"(the last {shown_lines} of {count} lines; Grep the log for the rest, then Read the lines you need: {log})",
+              flush=True)
+
+
+def skipped_checks(commands, classes):
+    """The results of checks never run, the attempt's deadline having passed."""
+    return [{"command": command, "class": cls, "exit": None, "seconds": 0, "log": None, "reason": "deadline"}
+            for command, cls in zip(commands, classes)]
+
+
+def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=None, *, detached=False):
+    """Each of CANDIDATE's checks run once in its checkout, in order, until DEADLINE: (results, {index: what cut that
+    check short}). A result is {command, class, exit, seconds, log, reason}, reason None for a pass. ON_START is called
+    with each check's process as it starts and with None as it ends. DETACHED prints nothing: `test` shows each one."""
+    results, aborted = [], {}
+    commands, classes = candidate["checks"], classes_of(candidate)
+    for index, command in enumerate(commands):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            results.extend(skipped_checks(commands[index:], classes[index:]))
+            break
+        if not detached:
+            print(f"$ {command}", flush=True)
+        log = logs / log_name(candidate["candidate"], number, index + 1)
+        started = time.monotonic()
+        returncode, reason = run_one(command, candidate["path"], log, min(timeout, remaining), output_dir, on_start, detached)
+        elapsed = time.monotonic() - started
+        if on_start is not None:
+            on_start(None)
+        note = abort_note(reason, timeout, remaining)
+        if note:
+            aborted[index] = note
+        if not detached:
+            show_check(log, returncode, note, elapsed)
+        results.append({"command": command, "class": classes[index], "exit": returncode, "seconds": round(elapsed, 3),
+                        "log": str(log) if log.exists() else None, "reason": reason})
+    return results, aborted
+
+
+def ran_of(results):
+    """(command, exit code, log) of each check that ran, as the baseline comparison reads them."""
+    return [(result["command"], result["exit"], Path(result["log"])) for result in results if result["reason"] != "deadline"]
+
+
+def test_candidate(run, project, identifier, verifier, timeout_arg=None):
+    verifier = verifier.lstrip("@").lower()
+    timeout, attempt_timeout = check_timeouts(timeout_arg)
     deadline = time.monotonic() + attempt_timeout
     timing = os.environ.get("SWARM_VERIFY_TIMINGS") == "1"
     started_attempt = time.monotonic()
@@ -1872,6 +2036,9 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
     attempt = uuid.uuid4().hex
     with board_lock(run):
         candidate = candidate_for(run, project, identifier)
+        if "check" in candidate:
+            raise ValueError("candidate %s's checks run detached (state %s): review it and post your verdict; test runs "
+                             "nothing here" % (identifier, (candidate["check"] or {}).get("state")))
         active_verifier(run, verifier)
         if candidate.get("accepted"):
             raise ValueError("this candidate was accepted; prepare a new candidate to test again")
@@ -1904,47 +2071,10 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
     started_checks = time.monotonic()
     if timing:
         print(f"Verification setup and source validation: {started_checks - started_attempt:.2f}s")
-    # Under the run folder, so inside the project's .swarm folder: never in the candidate's checkout, where the
-    # fingerprint would read them, and never staged by `commit`. An earlier attempt's logs stay.
-    logs = run / "checks"
-    logs.mkdir(exist_ok=True)
-    number = reserve(logs, identifier) if candidate["checks"] else None
-    output_dir = run / "check-output" / f"{identifier}-attempt{number:02d}" if number is not None else None
-    if output_dir is not None:
-        output_dir.mkdir(parents=True)
-    failed, waived, ran, aborted = [], [], [], {}
-    for index, command in enumerate(candidate["checks"], 1):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            failed.extend(f"{skipped} (not run: attempt deadline reached)" for skipped in candidate["checks"][index - 1:])
-            break
-        print(f"$ {command}", flush=True)
-        log = logs / log_name(identifier, number, index)
-        started = time.monotonic()
-        try:
-            with log.open("wb") as output:
-                returncode = run_check(command, candidate["path"], min(timeout, remaining), output, output_dir=output_dir)
-        except subprocess.TimeoutExpired:
-            returncode = None
-            aborted[index - 1] = f"timed out after {timeout:g}s" if timeout <= remaining else "timed out at the attempt deadline"
-        except CheckOutputLimit as error:
-            returncode = None
-            aborted[index - 1] = str(error)
-        elapsed, size, count = time.monotonic() - started, log.stat().st_size, lines_in(log)
-        shown_lines, tail = excerpt(log, count, *(
-            (FAIL_LINES, FAIL_BYTES) if returncode != 0 else
-            (WHOLE_LINES, WHOLE_BYTES) if count <= WHOLE_LINES and size <= WHOLE_BYTES else (PASS_LINES, PASS_BYTES)))
-        print("%s in %.1fs, %d lines (%d bytes) of output, log: %s" % (
-            aborted[index - 1].capitalize() if returncode is None else f"Exit {returncode}", elapsed, count, size, log),
-            flush=True)
-        if tail:
-            # As bytes: the output may hold what the terminal's encoding cannot.
-            sys.stdout.buffer.write(tail.encode() + b"\n")
-            sys.stdout.buffer.flush()
-        if returncode != 0:
-            print(f"(the last {shown_lines} of {count} lines; Grep the log for the rest, then Read the lines you need: {log})",
-                  flush=True)
-        ran.append((command, returncode, log))
+    logs, number, output_dir = attempt_logs(run, candidate)
+    results, aborted = run_checks(candidate, logs, number, output_dir, timeout, deadline)
+    failed = [f"{result['command']} (not run: attempt deadline reached)" for result in results if result["reason"] == "deadline"]
+    waived, ran = [], ran_of(results)
     # The base is asked only once every check has run here: its replay of the earlier checks may write what a later
     # check reads outside the checkout. Once for the attempt, however many checks failed.
     verdicts = (same_on_base(run, project, candidate, ran, timeout, deadline, output_dir)
@@ -2005,6 +2135,188 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
         print("Allowed by the coordinator at prepare, past the diff guards; name each in your report: "
               + "; ".join(candidate["allowed"]))
     print(f"VERIFIED {identifier} {candidate['commit'] or candidate['digest']}")
+
+
+# Detached checks (`checks`): the board's waiter runs a candidate's checks with no verifier, and the outcome is a field
+# of the candidate's record, `check`, which the board reads. Nothing here reads what a check printed.
+RUNNING_FILE = ".checks-running.json"  # the process running a candidate's checks, for the board to stop it by
+RETRIED = ("spawn-error", "lock-wait")  # causes worth one more try; every other one is final
+OUTCOMES = (("infrastructure", ("cannot-run", "spawn-error")),
+            ("code-failure", ("exit", "signal", "output-limit", "failing-before")),
+            ("timeout", ("timeout", "deadline")))  # most decisive first
+
+
+class Stale(Exception):
+    """The checks are no longer this process's to record (another token, another state, another candidate, a closed
+    run): exit 3, and nothing written."""
+
+
+def interrupted(number, _frame):
+    raise SystemExit(128 + number)
+
+
+def settle(results, verdicts, before):
+    """Mark each failed result the baseline waived (VERDICTS, as `same_on_base` gives them), or that failed on the
+    starting commit too (BEFORE, as `started_failing` gives it), as `test` tells them apart."""
+    for index, result in enumerate(results):
+        if result["reason"] not in ("exit", "signal", "cannot-run"):
+            continue
+        if verdicts.get(index, (False,))[0]:
+            result["reason"] = "waived"
+        elif result["command"] in before:
+            result["reason"], result["start_log"] = "failing-before", before[result["command"]]
+
+
+def outcome(results, cause=None):
+    """(state, reason) of a run of the checks: CAUSE, a reason of the whole run, makes it infrastructure; otherwise
+    infrastructure > code-failure > timeout > green, the reason that of the first result of the winning kind."""
+    if cause:
+        return "infrastructure", cause
+    for state, reasons in OUTCOMES:
+        first = next((result["reason"] for result in results if result["reason"] in reasons), None)
+        if first:
+            return state, first
+    return "green", None
+
+
+def failing_class(results):
+    return next((result["class"] for result in results if result["reason"] not in (None, "waived")), None)
+
+
+def check_event(run, candidate):
+    check = candidate["check"]
+    seconds = check["finished"] - check["started"] if check.get("finished") and check.get("started") else None
+    event(run, "check", candidate=candidate["candidate"], state=check["state"], token=check["token"], seconds=seconds,
+          reason=check.get("reason"), tries=check.get("tries"), **{"class": failing_class(check.get("results") or [])})
+
+
+def checks_in(run, project, identifier, token, state):
+    """The candidate whose checks are TOKEN's and in STATE, read under the board's lock; Stale otherwise."""
+    try:
+        candidate = candidate_for(run, project, identifier)
+    except ValueError as error:
+        raise Stale(str(error)) from None
+    if load_state(run).get("closed"):
+        raise Stale("the run is closed")
+    check = candidate.get("check")
+    if not isinstance(check, dict) or check.get("token") != token:
+        raise Stale("the checks of candidate %s are no longer token %s" % (identifier, token))
+    if check.get("state") != state:
+        raise Stale("the checks of candidate %s are %s, not %s" % (identifier, check.get("state"), state))
+    return candidate
+
+
+def mark_running(run, identifier, token, process):
+    """Who runs the checks: this process, the waiter's session it is in, and the running check's own group."""
+    atomic_write(run / RUNNING_FILE, json.dumps({"candidate": identifier, "token": token, "pid": os.getpid(),
+                                                 "pgid": os.getpgid(0), "check_pgid": None if process is None else process.pid}))
+
+
+def unmark_running(run, token):
+    """Remove the file only while it is this process's own: a duplicate run of the same token that came to nothing
+    leaves the one that runs alone."""
+    path = run / RUNNING_FILE
+    try:
+        mark = json.loads(path.read_text(encoding="utf-8"))
+        if mark.get("token") == token and mark.get("pid") == os.getpid():
+            path.unlink()
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def conclude(run, candidate, state, reason, results):
+    """Record how a run of CANDIDATE's checks ended, under the board's lock: STATE, or for a cause worth one more try
+    on the first, the checks queued again under a fresh token. The exit code: 0, or 4 for queued again."""
+    check = candidate["check"]
+    if state == "infrastructure" and reason in RETRIED and check.get("tries", 1) < 2:
+        check.update(state="queued", tries=2, token=uuid.uuid4().hex, results=[], reason=reason, started=None, finished=None)
+    else:
+        check.update(state=state, reason=reason, results=results, finished=time.time())
+    save_candidate(run, candidate)
+    check_event(run, candidate)
+    print(json.dumps({"candidate": candidate["candidate"], "token": check["token"], "state": check["state"],
+                      "reason": check["reason"]}))
+    return 4 if check["state"] == "queued" else 0
+
+
+def dirty(candidate, untracked_before):
+    """Whether the checks changed what they read: new untracked sources, another commit, or other files."""
+    work, isolated = Path(candidate["path"]), candidate["mode"] == "isolated"
+    if untracked_sources(work) - untracked_before:
+        return True
+    if isolated and git(work, "rev-parse", "HEAD").decode().strip() != candidate["commit"]:
+        return True
+    if source_digest(work, pointers=isolated) != candidate["digest"]:
+        return True
+    return candidate.get("exact") is not None and source_digest(work) != candidate["exact"]
+
+
+def superseded(run, candidate):
+    """Whether the reports CANDIDATE holds are no longer the workers' latest: its checks decide nothing of them."""
+    try:
+        return candidate["inputs"] != inputs(run, candidate["mode"], subset_of(candidate), among=candidate.get("members"))
+    except ValueError:
+        return True
+
+
+def detached_checks(run, project, identifier, token):
+    """Run the queued checks TOKEN names, with the verification lock held, and record their outcome. The exit code."""
+    timeout, attempt_timeout = check_timeouts()
+    deadline = time.monotonic() + attempt_timeout
+    with board_lock(run):
+        candidate = checks_in(run, project, identifier, token, "queued")
+        if superseded(run, candidate):  # a READY came while they waited for the lock: run nothing nobody will use
+            return conclude(run, candidate, "infrastructure", "superseded", [])
+        candidate["check"].update(state="running", started=time.time())
+        save_candidate(run, candidate)
+        mark_running(run, identifier, token, None)
+    check_event(run, candidate)
+    untracked_before = untracked_sources(Path(candidate["path"]))
+    logs, number, output_dir = attempt_logs(run, candidate)
+    results, _ = run_checks(candidate, logs, number, output_dir, timeout, deadline,
+                            lambda process: mark_running(run, identifier, token, process), detached=True)
+    verdicts = (same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir)
+                if candidate.get("baseline") else {})
+    settle(results, verdicts, started_failing(run, candidate, project))
+    # Before the outcome: checks that changed what they read say nothing of the work, whatever they exited.
+    cause = "dirty" if dirty(candidate, untracked_before) else None
+    with board_lock(run):
+        candidate = checks_in(run, project, identifier, token, "running")
+        if cause is None and superseded(run, candidate):
+            cause = "superseded"
+        return conclude(run, candidate, *outcome(results, cause), results)
+
+
+def lock_waited(run, project, identifier, token):
+    """The queued checks TOKEN names, which did not get the verification lock in time: queued again once, then
+    infrastructure. The exit code."""
+    with board_lock(run):
+        return conclude(run, checks_in(run, project, identifier, token, "queued"), "infrastructure", "lock-wait", [])
+
+
+def checks_action(run, project, identifier, token):
+    """`verify.py RUN PROJECT checks CANDIDATE --token=TOKEN`, run by the board's waiter alone. The exit code: 0 for an
+    outcome recorded, 4 for queued again, 3 for stale (nothing written), 128+n for a signal (nothing written: the
+    process that sent it records the checks)."""
+    previous = {number: signal.signal(number, interrupted) for number in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        with board_lock(run):
+            # Named before the wait for the lock, which can last an hour: a kill or close meanwhile stops this
+            # process, and one that came first leaves the checks no longer queued.
+            checks_in(run, project, identifier, token, "queued")
+            mark_running(run, identifier, token, None)
+        try:
+            with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT):
+                return detached_checks(run, project, identifier, token)
+        except LockBusy:
+            return lock_waited(run, project, identifier, token)
+    except Stale as error:
+        print(f"stale: {error}", file=sys.stderr)
+        return 3
+    finally:
+        unmark_running(run, token)
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 def stray_submodules(root):
@@ -2477,6 +2789,9 @@ def accept(run, project, identifier):
             raise ValueError("candidate %s holds only %s: a partial candidate tests pieces early and is never accepted. "
                              "Prepare one without --members once every worker is ready"
                              % (identifier, ", ".join("@" + name for name in candidate["members"])))
+        if "check" in candidate and (candidate["check"] or {}).get("state") != "green":
+            raise ValueError("candidate %s's checks are %s, not green: nothing a pass says can be accepted"
+                             % (identifier, (candidate["check"] or {}).get("state")))
         if not candidate.get("verified_by"):
             raise ValueError("no passing verification for this candidate: a verifier's NOT PASSED or NOT VERIFIED "
                              "withdraws an earlier pass, so have the verifier run the test again")
@@ -2622,6 +2937,10 @@ def main():
     test.add_argument("candidate")
     test.add_argument("verifier")
     test.add_argument("--timeout", help="per-check timeout in seconds (overrides SWARM_VERIFY_TIMEOUT)")
+    detached = actions.add_parser("checks", allow_abbrev=False,
+                                  help="run a candidate's queued checks with no verifier (the board's waiter alone runs it)")
+    detached.add_argument("candidate")
+    detached.add_argument("--token", required=True)
     actions.add_parser("accept", allow_abbrev=False).add_argument("candidate")
     landed = actions.add_parser("commit", allow_abbrev=False)
     landed.add_argument("candidate")
@@ -2634,16 +2953,18 @@ def main():
         raise ValueError("expected an initialized Swarm run in the specified project")
     private(run)
     log_command(run, args.action, typed_after(sys.argv, args.action))
+    if args.action == "checks":
+        sys.exit(checks_action(run, project, args.candidate, args.token))
     planned = False
     with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT if args.action == "test" else 0):
         if args.action == "prepare":
             quick = list(dict.fromkeys(args.quick_check or []))
+            raw = args.check or []
             # Quick ones first: the cheapest failure is found first, and one list is what a candidate records.
-            args.check = [*quick, *(check for check in args.check or [] if check not in quick)] or None
+            commands, classes = planned_checks(quick, raw)
+            args.check = commands or None
             if bool(args.check) == args.no_checks:
                 raise ValueError("prepare takes --check or --quick-check commands, or --no-checks, and not both")
-            if any(not check.strip() for check in args.check or []):
-                raise ValueError("each verification check must be a nonempty command")
             if args.base is not None and args.mode != "isolated":
                 raise ValueError("--base is for an isolated candidate; a shared one is the checkout as it stands")
             if args.base is not None and (not args.base.strip() or args.base.startswith("-")):
@@ -2668,7 +2989,8 @@ def main():
                 # candidate from it, so no turn of the coordinator's is spent on a step the board's state decides.
                 plan = [args.mode]
                 plan.extend("--quick-check=" + check for check in quick)
-                plan.extend("--check=" + check for check in args.check or [] if check not in quick)
+                # As given, class and all: `same_plan` and the next prepare parse it as this one did.
+                plan.extend("--check=" + check for check in raw if split_check(check)[1] not in quick)
                 if args.no_checks:
                     plan.append("--no-checks")
                 if args.base is not None:
@@ -2695,7 +3017,7 @@ def main():
                         print("START CHECK `%s` left files changed in the folder: %s" % (command, ", ".join(entry["changed"])))
             if not planned:
                 prepare(run, project, args.mode, None if args.no_checks else args.check, args.base, subset,
-                        args.baseline_diff, allowed, args.keep_standing)
+                        args.baseline_diff, allowed, args.keep_standing, classes)
         elif args.action == "test":
             test_candidate(run, project, args.candidate, args.verifier, args.timeout)
         elif args.action == "commit":

@@ -10,6 +10,21 @@ export interface FindingAnswer { status: 'fixed' | 'disputed'; evidence: string 
 export type Cause = 'compile' | 'unit' | 'integration' | 'seam' | 'hygiene' | 'spec-miss' | 'design' | 'review' | 'infra'
 /** One defect a verdict raises (no id: a new one, which the board numbers) or resolves; a new one of a fail names its cause. */
 export interface VerdictFinding { id?: string; revision?: string; status?: Ruling; evidence: string; cause?: Cause }
+/** Where a candidate's detached checks stand (the board's `check.state`): waiting or running, then one terminal state. */
+export type CheckState = 'queued' | 'running' | 'green' | 'code-failure' | 'timeout' | 'infrastructure'
+/** The detached checks of the current unaccepted candidate, as `attention --json` reports them. Times are epoch seconds. */
+export interface CandidateCheck {
+  readonly candidate: string
+  readonly token: string
+  readonly state: CheckState
+  readonly queued: number
+  readonly started: number | null
+  readonly finished: number | null
+  /** What decided the state (`exit`, `timeout`, `dirty`, `killed`…), and the first failing result's class. */
+  readonly reason: string | null
+  readonly class: string | null
+  readonly tries: number
+}
 
 export type Post = {
   seq: number
@@ -51,6 +66,9 @@ export type Post = {
   brief?: string
   /** Whom a 0.4.12 brief's first line assigned when it was posted; later posts carry `brief` instead. */
   addressed?: string[]
+  /** A board post about a candidate's detached checks, and where a failed one was routed (`one-owner`, `no-owner`…). */
+  check?: Pick<CandidateCheck, 'candidate' | 'token' | 'state'>
+  route?: string
 }
 
 export type MemberStatus =
@@ -116,6 +134,8 @@ export type Swarm = {
   /** The run's token budget; 0 for none. */
   budget: number
   tokens: Record<string, number>
+  /** The current unaccepted candidate's detached checks; null for none. Absent in a state stored by an older version. */
+  check?: CandidateCheck | null
 }
 
 export type Tab = 'board' | 'attention' | 'members' | 'graph'

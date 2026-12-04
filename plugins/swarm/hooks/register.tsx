@@ -4,10 +4,10 @@ import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolC
 
 import type { Member, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, boardCalls, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, runsHeldInit, shellQuote } from './command'
-import { actsAsAnother, blocksRelativeBoardLimit, commitsInSharedCheckout, hasHiddenBoardLimit, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap } from './guard'
+import { VERIFY_CHECKS_DENIAL, actsAsAnother, blocksRelativeBoardLimit, runsVerifyChecks, commitsInSharedCheckout, hasHiddenBoardLimit, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
-import { CONTEXT_EARLY, CONTEXT_STOP, END, KEPT, advisorSpent, budgetOf, contextState, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf } from './roster'
+import { CONTEXT_EARLY, CONTEXT_STOP, END, KEPT, advisorSpent, budgetOf, contextState, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, unreadWake } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, incrementsIn, hasQuestion, head, kindOf, headingOf, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf } from './palette'
 import { MEMBER_BEE_SIZE, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -244,6 +244,8 @@ const QUIET_MS = 30_000
 const WAKE_ATTEMPTS = 3
 let seen = ''
 let seenBoard = ''
+// The poll's last drawn report and checks' words, with the key and board it read them under.
+let seenAsked = ''
 let seenRoster = ''
 let boardStat: { dir: string; size: number; mtimeMs: number; content: string } | undefined
 let snapshot: Swarm | undefined
@@ -687,7 +689,7 @@ function resetMonitoring(): void {
   appliedRev = 0
   syncedRev = 0
   stepped.unbind()
-  seen = seenBoard = seenRoster = activity = stalled = compactedRun = bgWarnedRun = compactionDecision = ''
+  seen = seenBoard = seenAsked = seenRoster = activity = stalled = compactedRun = bgWarnedRun = compactionDecision = ''
   boardStat = undefined
   snapshot = undefined
   lastReport = undefined
@@ -1326,7 +1328,8 @@ async function deliver(
         const text = `New board mentions through #${seq}. Run: python3 ${shellQuote(script)} ${shellQuote(dir)} read ${name}`
         const { isDelivered } = await $.session.send({ to: native ? teammateName(id) : { agentId: id }, text })
         if (isDelivered) {
-          logEvent($, dir, 'wake', { member: name, trigger: 'mention', source: `#${seq}` })
+          // A failure the board routed to this member is that wake's cause, by the post's `route` field.
+          logEvent($, dir, 'wake', { member: name, trigger: posts.find(post => post.seq === seq)?.route ? 'route' : 'mention', source: `#${seq}` })
           await boardCommand($, dir, ['woke', name, String(seq), token])
         }
       } catch {
@@ -1348,6 +1351,8 @@ function moodOf(full: Swarm, agents: AgentInfo[]): Mood {
   if (full.isPaused) return 'paused'
   const participants = new Set(full.members.filter(m => m.status === 'working' || m.status === 'coordinating')
     .map(m => m.role === 'coordinator' ? 'coordinator' : findAgent(agents, m.id)?.id ?? m.id))
+  // Detached checks running are the run's work while no member works.
+  if (!participants.size && isChecking(full)) return 'verify'
   if (!participants.size) {
     return full.attention.length > 0 || full.members.some(needsMemberAttention) ? 'attention' : 'sleep'
   }
@@ -1387,7 +1392,7 @@ async function refresh($: EngineInterface): Promise<void> {
       if (!isWatched && !closedRun) {
         if (epoch !== generation) return
         if ((await read($, swarm)).dir) await update($, swarm, () => EMPTY)
-        seen = seenBoard = ''
+        seen = seenBoard = seenAsked = ''
         snapshot = undefined
         return
       }
@@ -1405,7 +1410,7 @@ async function refresh($: EngineInterface): Promise<void> {
           if (!browsed) await seek($, 0)
           await update($, swarm, () => EMPTY)
         }
-        seen = seenBoard = ''
+        seen = seenBoard = seenAsked = ''
         snapshot = undefined
         if (await read($, loadError)) await update($, loadError, () => '')
         return
@@ -1440,13 +1445,14 @@ async function refresh($: EngineInterface): Promise<void> {
         if (!browsed) await seek($, 0)
         await update($, swarm, () => EMPTY)
       }
-      seen = seenBoard = ''
+      seen = seenBoard = seenAsked = ''
       snapshot = undefined
       lastReport = undefined
       if (await read($, loadError)) await update($, loadError, () => '')
       return
     }
-    const [board, agents] = await Promise.all([readBoard($, dir), $.agent.list()])
+    // The candidate's record: a change of its detached checks reruns the attention report, whose `check` reads it.
+    const [board, agents, verification] = await Promise.all([readBoard($, dir), $.agent.list(), $.fs.read(`${dir}/verification.json`).catch(() => '')])
     if (epoch !== generation) return
     const state = JSON.parse(rosterText) as { members: Roster; paused?: string; closed?: boolean } & BudgetState
     const isSpent = budgetOf(state) > 0 && tokensUsed(state.usage?.tokens) >= budgetOf(state)
@@ -1475,9 +1481,11 @@ async function refresh($: EngineInterface): Promise<void> {
       quietSince = now
     }
     const coordinating = !!owned && isCoordinatorBusy && !state.closed && !state.paused
-    const key = JSON.stringify([dir, rosterText, agentStates])
+    const key = JSON.stringify([dir, rosterText, agentStates, verification])
     let full = snapshot
-    if (!full || key !== seen || board !== seenBoard || (attentionRetry > 0 && now >= attentionRetry)) {
+    // While detached checks work, every poll asks again though no file changed: `attention` restarts a dead waiter or
+    // says none runs them, and the pane redraws, so its `checks running <age>` keeps time.
+    if (!full || isChecking(full) || key !== seen || board !== seenBoard || (attentionRetry > 0 && now >= attentionRetry)) {
       if (rosterText !== seenRoster) {
         strangers.clear()
         seenRoster = rosterText
@@ -1488,51 +1496,58 @@ async function refresh($: EngineInterface): Promise<void> {
       attentionRetry = report ? 0 : now + 10_000
       full = parse(dir, board, rosterText, agents, Infinity, report, coordinating)
       full.mood = moodOf(full, agents)
-      const next = { ...full, posts: full.posts.slice(-KEPT), earlierEdges: earlierEdgesOf(full.posts, full.posts.slice(-KEPT), report?.edges, report?.through), attentionUnavailable: !report }
-      const previous = await read($, swarm)
-      if (epoch !== generation || isEnding) return
-      const lastPost = previous.posts.at(-1)?.seq ?? 0
-      if (previous.dir !== dir && !browsed) {
-        closeTalk($)
-        await seek($, 0)
-        await update($, expanded, () => 0)
-        // A diff or an older page asked for on the run shown before is that visit's, even when it comes back to it.
-        // A poll of the same run leaves both alone.
-        diffAsked++
-        loadingDiffSeq = 0
-        boardNavigation++
-        await update($, diff, () => NO_DIFF)
-        await update($, inspected, () => null)
-        await update($, earlier, () => 0)
-        await update($, query, () => '')
-      } else if (!browsed && isPaneOpen && livePlayer === undefined && await read($, tab) === 'graph' && await read($, replay) === 0) {
-        if (next.isClosed || next.isPaused) {
-          await stopLive($)
-        } else {
-          const firstNew = next.posts.find(post => post.seq > lastPost)
-          if (firstNew) {
-            await update($, livePulse, () => firstNew.seq)
-            // The session may have ended or the pane closed while the pulse was stored: no timer is started behind them.
-            // Only schedule live stepping when a newer post is queued behind `firstNew`; a single latest post renders
-            // directly in unified play-loop mode without a second iframe reload.
-            if (epoch === generation && !isEnding && isPaneOpen && livePlayer === undefined) {
-              if (next.posts.some(post => post.seq > firstNew.seq)) scheduleLiveFrame($)
-            } else if (livePlayer === undefined) {
-              await update($, livePulse, () => 0)
+      // A poll that asked only because the checks work redraws only when the report or the checks' words changed:
+      // their age in seconds for the first minute, then once a minute.
+      const asked = JSON.stringify([key, board, report ?? null, checkLabel(full, now)])
+      if (snapshot && asked === seenAsked) full = snapshot
+      else {
+        const next = { ...full, posts: full.posts.slice(-KEPT), earlierEdges: earlierEdgesOf(full.posts, full.posts.slice(-KEPT), report?.edges, report?.through), attentionUnavailable: !report }
+        const previous = await read($, swarm)
+        if (epoch !== generation || isEnding) return
+        const lastPost = previous.posts.at(-1)?.seq ?? 0
+        if (previous.dir !== dir && !browsed) {
+          closeTalk($)
+          await seek($, 0)
+          await update($, expanded, () => 0)
+          // A diff or an older page asked for on the run shown before is that visit's, even when it comes back to it.
+          // A poll of the same run leaves both alone.
+          diffAsked++
+          loadingDiffSeq = 0
+          boardNavigation++
+          await update($, diff, () => NO_DIFF)
+          await update($, inspected, () => null)
+          await update($, earlier, () => 0)
+          await update($, query, () => '')
+        } else if (!browsed && isPaneOpen && livePlayer === undefined && await read($, tab) === 'graph' && await read($, replay) === 0) {
+          if (next.isClosed || next.isPaused) {
+            await stopLive($)
+          } else {
+            const firstNew = next.posts.find(post => post.seq > lastPost)
+            if (firstNew) {
+              await update($, livePulse, () => firstNew.seq)
+              // The session may have ended or the pane closed while the pulse was stored: no timer is started behind them.
+              // Only schedule live stepping when a newer post is queued behind `firstNew`; a single latest post renders
+              // directly in unified play-loop mode without a second iframe reload.
+              if (epoch === generation && !isEnding && isPaneOpen && livePlayer === undefined) {
+                if (next.posts.some(post => post.seq > firstNew.seq)) scheduleLiveFrame($)
+              } else if (livePlayer === undefined) {
+                await update($, livePulse, () => 0)
+              }
             }
           }
         }
+        if (epoch !== generation || isEnding) return
+        // The pane shows no run as running that a charge has paused since: the poll owed now reads the roster that stands.
+        if (owned && !isFresh()) {
+          isRefreshOwed = true
+          return
+        }
+        await update($, swarm, () => next)
+        seen = key
+        seenBoard = board
+        snapshot = full
+        seenAsked = asked
       }
-      if (epoch !== generation || isEnding) return
-      // The pane shows no run as running that a charge has paused since: the poll owed now reads the roster that stands.
-      if (owned && !isFresh()) {
-        isRefreshOwed = true
-        return
-      }
-      await update($, swarm, () => next)
-      seen = key
-      seenBoard = board
-      snapshot = full
     }
     if (owned) {
       const since = new Map<string, number>()
@@ -1597,7 +1612,8 @@ async function refresh($: EngineInterface): Promise<void> {
         state.members[post.agent]?.consult !== '1' && !(post.ask ?? hasQuestion(post.text)) && (isHandback || !mentions(post.text).has('coordinator')) &&
         !full.attention.some(item => item.kind === 'question' && item.seq === post.seq)
     }) &&
-      (full.members.some(member => member.role !== 'coordinator' && member.status === 'working') ||
+      // Detached checks still running are work, as a working member is: their outcome comes as a post of its own.
+      (isChecking(full) || full.members.some(member => member.role !== 'coordinator' && member.status === 'working') ||
         // A verifier with an agent reviews these READY posts next and mentions the coordinator with what it found: one
         // wake, not two inspecting the same diff. One with no agent yet is the coordinator's to start, so it is not waited for.
         full.members.some(member => member.role === 'verifier' && member.id && member.status === 'waiting' &&
@@ -1660,7 +1676,7 @@ async function refresh($: EngineInterface): Promise<void> {
     const notices: string[] = []
     const askRelay = keyToRelay !== '' && keyToRelay !== relayPrompted
     const answerThrough = owed.last > prompted && (askRelay || now - owed.since >= (isOwedRoutine ? ROUTINE_GRACE_MS : MENTION_GRACE_MS)) ? owed.last : 0
-    const askStall = !pending && !askRelay && workers.length > 0 &&
+    const askStall = !pending && !askRelay && !isChecking(full) && workers.length > 0 &&
       workers.some(member => member.status !== 'not started') &&
       workers.every(member => member.status !== 'working') && stalled !== progress && now - quietSince >= QUIET_MS
     // As for the pause: the clock first, then the revision, then the prompt with no wait between them.
@@ -1670,6 +1686,9 @@ async function refresh($: EngineInterface): Promise<void> {
       relayPrompted = keyToRelay
       notices.push(relayNotice())
     }
+    // Read before `prompted` moves: the posts this notice is for, each by its fields.
+    const answered = unreadWake(unreadSeqs.filter(seq => seq > prompted && seq <= answerThrough)
+      .map(seq => unread.find(post => post.seq === seq) ?? { seq }))
     if (answerThrough) {
       prompted = answerThrough
       notices.push(unreadNotice($, dir))
@@ -1687,9 +1706,9 @@ async function refresh($: EngineInterface): Promise<void> {
       if (askRelay) relayHinted = keyToRelay
       if (answerThrough) hinted = Math.max(hinted, answerThrough)
       noticeHold = noticeAt + NOTICE_HOLD_MS
-      wakeNext = [askRelay && 'relay', answerThrough && 'unread', askStall && 'stall'].filter(Boolean).join('+')
-      // What caused it: the newest unread post, the posts a relay carries, or a stall, which no post caused.
-      const source = [answerThrough && `#${answerThrough}`, ...(askRelay ? relay.map(one => `#${one.seq}`) : []), askStall && 'stall'].filter(Boolean).join(',')
+      wakeNext = [askRelay && 'relay', ...answered.triggers, askStall && 'stall'].filter(Boolean).join('+')
+      // What caused it: the newest unread post or the checks' candidate, the posts a relay carries, or a stall, which no post caused.
+      const source = [...answered.sources, ...(askRelay ? relay.map(one => `#${one.seq}`) : []), askStall && 'stall'].filter(Boolean).join(',')
       const wake = { member: 'coordinator', trigger: wakeNext, source }
       wakeSource = source
       void $.prompt.submit({ text: `Swarm: ${heading}\nRun: ${full.title.replace(/\s+/g, ' ')}\n${notices.join('\n\n')}` })
@@ -1861,7 +1880,7 @@ async function mirrorHandback($: EngineInterface, e: Delivery, end: TurnEnd): Pr
   const body = found[2]?.trim() ?? ''
   if (end.owner !== generation || isEnding) return undefined
   const shown = snapshot
-  const others = shown?.dir === end.dir && shown.members.some(m => m.role !== 'coordinator' && m.name !== end.name && m.status === 'working')
+  const others = shown?.dir === end.dir && (isChecking(shown) || shown.members.some(m => m.role !== 'coordinator' && m.name !== end.name && m.status === 'working'))
   const back = { e, end, body, report: unframed(body), others }
   // Words that ask something are posted as `postHandback` posts them (the same reading of the words, for the same
   // reason): kept in a file, the question would wait unseen.
@@ -1978,7 +1997,7 @@ function repeatsBoard(e: Delivery & { readonly turnId?: string }, end: TurnEnd):
   // Only a post newer than its last wake, and one turn's end per post: a member that read its wake and posted
   // nothing exited silently, and one that ran again and posted nothing new left no news on the board.
   if (newest <= woken || (used?.seq === newest && used.kinds.has(e.origin.kind))) return false
-  const othersWork = shown.members.some(m => m.role !== 'coordinator' && m.name !== name && m.status === 'working')
+  const othersWork = isChecking(shown) || shown.members.some(m => m.role !== 'coordinator' && m.name !== name && m.status === 'working')
   if (!othersWork || (owed.count !== 0 && !isOwedRoutine)) return false
   if (used?.seq === newest) used.kinds.add(e.origin.kind)
   else boardDrops.set(key, { seq: newest, kinds: new Set([e.origin.kind]) })
@@ -3669,6 +3688,8 @@ export const register: Register = on => {
         return { deny: 'Nothing ran: this command waits on a loose process match, which can match unrelated command lines. Match the process name exactly with `pgrep -x NAME`, or wait on the PID of a process you started.' }
       }
       const calls = e.tool === 'Bash' ? boardCalls(command) : []
+      // Refused to every agent, member or not: the board's checks waiter alone runs it, and it calls no tool.
+      if (command && runsVerifyChecks(command)) return { deny: VERIFY_CHECKS_DENIAL }
       if (e.agentId === undefined && e.tool === 'Bash') {
         const deny = await bashLimitDenial($, command, calls)
         if (deny) return { deny }
@@ -5159,7 +5180,9 @@ export const register: Register = on => {
       routePages = 1
     }
     const error = await read($, loadError)
-    const now = HeaderArt ? await $.clock.now() : 0
+    // Read on every surface: the checks' age is drawn on the terminal too.
+    const now = await $.clock.now().catch(() => 0)
+    const checks = checkLabel(shown, now)
     const slot = (part: string) => `${e.surface}:pane:${part}`
     if (e.props.placement === 'widget') {
       // Minimised: nothing of the pane is in view, so no live animation is started for it.
@@ -5183,6 +5206,7 @@ export const register: Register = on => {
           ) : coordinating > 0 ? (
             <Text color="claude" weight="medium" tabular>{`${coordinating} coordinating`}</Text>
           ) : null}
+          {shown.dir !== '' && checks && <Text dimColor tabular>{checks}</Text>}
           {shown.dir !== '' && !shown.isClosed && shown.attention.length > 0 && (
             <Text color="warning" weight="semibold" tabular>{`${shown.attention.length} attention`}</Text>
           )}
@@ -6375,6 +6399,7 @@ export const register: Register = on => {
               {shown.isClosed ? 'Closed' : shown.isPaused ? <Text color="warning" weight="medium">Paused</Text> : activeSummary}
               {!shown.isClosed && failed > 0 && <Text color="error" weight="medium">{` · ${failed} failed`}</Text>}
               {!shown.isClosed && stopped > 0 && <Text color="error" weight="medium">{` · ${stopped} stopped`}</Text>}
+              {checks && ` · ${checks}`}
               {` · ${counted(shown.total ?? shown.posts.length, 'post')}`}
               {total > 0 ? ` · ${compact(total)}${shown.budget > 0 ? ` of ${compact(shown.budget)}` : ''} tokens` : ''}
               {!HeaderArt && shown.budget > 0 && (

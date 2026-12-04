@@ -756,6 +756,42 @@ export function hasHiddenBoardLimit(command: string): boolean {
   return false
 }
 
+// Why `verify.py … checks` is refused to every agent: the board's checks waiter alone runs it, with the token it queued.
+export const VERIFY_CHECKS_DENIAL = 'Nothing ran: verify.py checks is run by the board alone, for the checks it queued. To run checks again after a timeout or an infrastructure failure, the coordinator runs the board\'s checks action. An action this guard cannot read counts as checks: type the run, the project and the action as plain words.'
+const VERIFY_SCRIPT = 'verify.py'
+// verify.py as a word of its own or a path's last part, never `test_verify.py`.
+const NAMES_VERIFY = /(?:^|[\s/'"=])verify\.py\b/
+// verify.py's positional words up to its action: the run folder, the project folder, the action.
+const VERIFY_ACTION_POSITIONALS = 3
+// A word a variable, a substitution or a glob may spell or split. Matches "$A", "`x`", "r*", "{a,b}"; rejects "checks".
+// https://regex101.com/?flavor=javascript&regex=%5B%24%60*%3F%5B%7B%5D&flags=gm&testString=%24A%0A%60x%60%0Ar*%0A%7Ba%2Cb%7D%0Achecks
+const SPELLED = /[$`*?[{]/
+
+/**
+ * Whether a command may run `verify.py … checks`, typed out or hidden, read as `hasHiddenBoardLimit` reads a limit.
+ * The action is verify.py's third positional word (run, project, action). It counts when it may be `checks`: one xargs
+ * may append, a `--` (argparse reads past it), or a word up to it that a variable, a substitution or a glob may spell
+ * or split, or one left unread. A line with fewer words, or a command that only names the file, runs no checks.
+ */
+export function runsVerifyChecks(command: string): boolean {
+  if (!/verify|checks/.test(command)) return false
+  const { statements, isCut, expand } = possibleCommands(command)
+  if (isCut) return true
+  return statements.some(({ words, script }) => {
+    const scriptAt = words.findIndex(word => expand(word).some(value => /(?:^|\/)verify\.py$/.test(value) || globNames(value, VERIFY_SCRIPT)))
+    // Not a word of its own: `checks` in a script that also names verify.py may reach it (`echo … | xargs python3`).
+    if (scriptAt < 0) return NAMES_VERIFY.test(script) && /\bchecks\b/.test(script) && launches(words, VERIFY_SCRIPT, script) !== undefined
+    if (launches(words.map((word, i) => i === scriptAt ? VERIFY_SCRIPT : word), VERIFY_SCRIPT) === undefined) return false
+    const after = words.slice(scriptAt + 1)
+    const positionals = after.filter(word => !word.startsWith('-')).slice(0, VERIFY_ACTION_POSITIONALS)
+    // A missing action is one xargs may append; any other short line is not the engine's (`verify.py input.json`).
+    if (positionals.length < VERIFY_ACTION_POSITIONALS) return words.includes('xargs')
+    // argparse reads past a `--`, so the action may stand anywhere after it; a literal unknown action is refused by it.
+    return after.includes('--') ||
+      positionals.some(word => word.includes(UNREAD) || SPELLED.test(word) || expand(word).some(value => value.split(/\s+/).includes('checks')))
+  })
+}
+
 /**
  * Whether a command waits on a `pgrep -f` that is not exact (`-x`). Such a pattern matches any command line that
  * contains it, so a wait for `xcodebuild` never ends while an `xcodebuildmcp` server runs.
@@ -940,6 +976,7 @@ export function actsAsAnother(
     if (verify === 'other' || at < 0) return unread('verify')
     const verifyDir = cleanWords[at + 1]
     const action = cleanWords.slice(at + 3).find(word => !word.startsWith('-'))
+    if (action === 'checks') return VERIFY_CHECKS_DENIAL
     if (action === undefined || !['prepare', 'test', 'accept', 'commit', 'recover-index'].includes(action)) return unread('verify')
     if (canonicalAuth && !authorized.has(resolveTargetDir(verifyDir) ?? '')) {
       return `verify.py ${action} targets "${verifyDir ?? '?'}", and @${name} may only access its own run, typed as its absolute path (${canonicalAuth})`
