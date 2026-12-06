@@ -4256,6 +4256,9 @@ class BoardRegressions(unittest.TestCase):
             assert board.POLICY[key][1] == val, (key, val)
         for key, val in vectors["policy"]["legacy"].items():
             assert board.POLICY[key][2] == val, (key, val)
+        # Every key the hooks mirror (hooks/roster.ts LEGACY_POLICY, compared whole): a new one with no vector passed here
+        # unseen. detached_checks and gate are the board's alone.
+        assert set(vectors["policy"]["new"]) == set(vectors["policy"]["legacy"]) == set(board.POLICY) - {"detached_checks", "gate"}
         for case in vectors["wakes"]:
             assert board.wakes_coordinator(case["occasion"]) == case["expect"], case
         assert board.CAUSES == tuple(vectors["causes"]), vectors["causes"]  # the closed set a new finding's cause is one of
@@ -7098,6 +7101,42 @@ class DetachedChecks(unittest.TestCase):
         assert (check2["state"], check2["reason"], check2["token"]) == ("infrastructure", "crashed", old2), check2
 
 
+    def test_restart_recovery_never_signals_a_group_whose_id_was_given_again(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project)
+        old = self._check(d, "running", [])
+        # Another program's group, started after the record: as after a restart, the recorded id now names it.
+        stranger = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(stranger.wait)
+        self.addCleanup(stranger.kill)
+        record = os.path.join(d, ".checks-running.json")
+        with open(record, "w", encoding="utf-8") as f:
+            json.dump({"candidate": cand, "token": old, "pid": 2 ** 22 + 7, "pgid": 2 ** 22 + 7, "check_pgid": stranger.pid}, f)
+        os.utime(record, (time.time() - 3600, time.time() - 3600))
+        module, started = board_module(), []
+        with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "show"])
+        assert stranger.poll() is None, "recovery signalled a group the record does not name"
+        check = table(d)["check"]
+        assert (check["state"], check["reason"]) == ("queued", "recovered"), check  # nothing of the check's own runs
+        # A group whose leader is gone cannot be told apart: never signalled, and the check ends crashed, not run twice.
+        shell = subprocess.Popen(["/bin/sh", "-c", "sleep 30 >/dev/null 2>&1 & echo $!"], stdout=subprocess.PIPE,
+                                 text=True, start_new_session=True)
+        shell.communicate()  # the leader is gone; its sleep goes on in its group
+        self.addCleanup(lambda: gone(shell.pid) or os.killpg(shell.pid, signal.SIGKILL))
+        old2 = self._check(d, "running", [])
+        with open(record, "w", encoding="utf-8") as f:
+            json.dump({"candidate": cand, "token": old2, "pid": 2 ** 22 + 7, "pgid": 2 ** 22 + 7, "check_pgid": shell.pid}, f)
+        with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "show"])
+        assert not gone(shell.pid), "recovery signalled a group it could not tell was the check's"
+        check = table(d)["check"]
+        assert (check["state"], check["reason"]) == ("infrastructure", "crashed"), check
+
+
 class GateBoardTests(unittest.TestCase):
     """Per-worker READY gates (0.5.1): policy, queueing, hold, failure post, kill, recovery, prune, stats."""
 
@@ -7441,6 +7480,8 @@ class GateBoardTests(unittest.TestCase):
         # Prune: removes dead gate-x with ignored output, keeps live gate-live, dry-run removes nothing.
         subprocess.run(["git", "-C", project2, "worktree", "add", "--detach", os.path.join(d2, "gate-x"), c2],
                        check=True, capture_output=True)
+        with open(os.path.join(d2, ".gate-checkout-x"), "w") as f:  # what the gate records before it adds its checkout
+            f.write(c2)
         with open(os.path.join(d2, "gate-x", "build.o"), "w") as f:
             f.write("ignored\n")
         subprocess.run(["git", "-C", project2, "worktree", "add", "--detach", os.path.join(d2, "gate-live"), c2],
@@ -7456,6 +7497,7 @@ class GateBoardTests(unittest.TestCase):
             assert "remove worktree" in out
             assert not os.path.exists(os.path.join(d2, "gate-x"))
             assert os.path.isdir(os.path.join(d2, "gate-live"))
+            assert not os.path.exists(os.path.join(d2, ".gate-checkout-x"))
 
         # Pause after 3 gate failures (paused_by == "gate") + stats excludes gate posts from failed_verdicts.
         d3, project3, git3 = self._git_project()
@@ -7524,6 +7566,23 @@ class GateBoardTests(unittest.TestCase):
         until(lambda: table(d4)["check"]["reason"] == "superseded", 10)
         assert table(d4)["check"]["state"] == "infrastructure"
 
+    def test_prune_keeps_a_gate_named_worktree_no_gate_made(self):
+        d, project, git = self._git_project()
+        c = self._commit(git, project, "a.py", "r1")
+        # On a branch, with an untracked file: nothing in it is lost to a ref, yet it is not a gate's own checkout.
+        path = os.path.join(d, "gate-mine")
+        subprocess.run(["git", "-C", project, "worktree", "add", "-b", "mine", path, c], check=True, capture_output=True)
+        with open(os.path.join(path, "notes.txt"), "w") as f:
+            f.write("mine\n")
+        out = run(os.path.join(project, ".swarm"), "prune")
+        assert "kept %s" % path in out, out
+        assert os.path.exists(os.path.join(path, "notes.txt"))
+        # A gate's record names another commit than its HEAD: still not the gate's to force.
+        with open(os.path.join(d, ".gate-checkout-mine"), "w") as f:
+            f.write(git("rev-parse", "HEAD~1"))
+        out = run(os.path.join(project, ".swarm"), "prune")
+        assert os.path.exists(os.path.join(path, "notes.txt")), out
+
     def test_kill_stops_a_running_gate_a_newer_ready_queued_over(self):
         d, project, git = self._git_project()
         run(d, "member", "w")
@@ -7563,6 +7622,71 @@ class GateBoardTests(unittest.TestCase):
             "finished": None, "waited": None, "seconds": None, "reason": None, "results": []}
         with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
             json.dump(roster, f)
+
+    def test_a_gate_failure_of_a_stopped_worker_reaches_the_coordinator(self):
+        import hashlib
+        d, project, git = self._git_project()
+        run(d, "limit", "context_cap=120000")
+        run(d, "member", "w", "id=w1")
+        c1 = self._commit(git, project, "a.py", "r1")
+        run(d, "ready", "w", c1, stdin="r1")
+        run(d, "account", "1" * 64, hashlib.sha256(b"swarm-agent:w1").hexdigest(), "100", "mention:10,20,30,40,130000")
+        assert board_module().heavy("w", saved(d)["members"]["w"], board_posts(d), 120000)
+        seq = max(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
+        self._queue_gate(d, "w", seq, c1, "tok")
+        self._serve_gate(d, "w", {"state": "code-failure", "reason": "exit", "results": [
+            {"command": "exit 2", "class": "compile", "exit": 2, "seconds": 0.1, "log": "/tmp/o.log", "reason": "exit"}]})
+        post = board_posts(d)[-1]
+        assert (post["to"], post["rejects"], post["gate"]["token"]) == (["w", "coordinator"], ["w"], "tok"), post
+        assert board_module().wakes_coordinator({"on": "post", "post": post, "policy": saved(d)["policy"]}), post
+        routed = [e for e in board_events(d) if e["kind"] == "route"]
+        assert [(e["member"], e["finding"], e["to"], e["why"]) for e in routed] == [
+            ("w", post["findings"][0], "coordinator", "owner-stopped")], routed
+
+    def _ended_gate(self, d, project, git, **fields):
+        """A gate verify.py ended with FIELDS, whose waiter died before it published it."""
+        self._queued_gate(d, project, git)
+        roster = saved(d)
+        roster["members"]["w"]["gate"].update(started=time.time(), finished=time.time(), **fields)
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+
+    def _recover(self, d):
+        """A board command's recovery, with the gate waiter it starts recorded, not run."""
+        module, spawned = board_module(), []
+        with mock.patch.object(module, "spawn_gate", lambda *a: spawned.append(a)), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "show"])
+        return spawned
+
+    def test_recovery_publishes_a_green_gate_its_dead_waiter_never_passed_through(self):
+        d, project, git = self._git_project()
+        self._ended_gate(d, project, git, state="green", reason=None)
+        assert self._recover(d) == [(d, "w")]
+        calls = self._serve_gate(d, "w")  # verify.py is not run again: the waiter only publishes
+        assert sum("prepare" in c for c in calls) == 1 and not any("gate" in c for c in calls), calls
+        assert saved(d)["members"]["w"]["gate"]["published"] is True
+        assert self._recover(d) == []
+
+    def test_recovery_posts_a_gate_failure_its_dead_waiter_never_posted_once(self):
+        d, project, git = self._git_project()
+        self._ended_gate(d, project, git, state="code-failure", reason="exit", results=[
+            {"command": "exit 2", "class": "compile", "exit": 2, "seconds": 0.1, "log": "/tmp/o.log", "reason": "exit"}])
+        assert self._recover(d) == [(d, "w")]
+        calls = self._serve_gate(d, "w")
+        assert not any("prepare" in c or "gate" in c for c in calls), calls  # the failed work is never prepared
+        failed = [p for p in board_posts(d) if p.get("gate")]
+        assert [(p["to"], p["gate"]["token"]) for p in failed] == [(["w"], "tok")], failed
+        assert self._recover(d) == []
+        # Died after its post, before it marked it: the next waiter marks it and posts nothing again.
+        roster = saved(d)
+        del roster["members"]["w"]["gate"]["published"]
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        self._serve_gate(d, "w")
+        assert len([p for p in board_posts(d) if p.get("gate")]) == 1
+        assert saved(d)["members"]["w"]["gate"]["published"] is True
 
     def test_gate_verify_left_queued_ends_crashed_and_passes_through(self):
         d, project, git = self._git_project()
@@ -8415,6 +8539,33 @@ class M4BoardTests(unittest.TestCase):
             json.dump(st, f)
         run(d, "milestone", "--next", "--binding=" + "c" * 64)
 
+    def test_milestone_next_stopped_after_its_first_save_still_posts_the_start(self):
+        """The transition was saved before its start post: a stop after that save left the next milestone started, the
+        boundary gone and no post, and a retry was refused for want of a boundary."""
+        d, _ = self._git_init()
+        run(d, "milestone", "a", "scope=phase a")
+        run(d, "milestone", "b", "scope=phase b")
+        st = saved(d)
+        st["milestones"][0]["stage"] = "accepted"
+        st["milestone_boundary"] = {"accepted": "a", "next": "b", "record": None, "landed": None}
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        module = board_module()
+        real = module.save
+
+        def stop_once_started(where, state):  # the real write, then the process dies right after it
+            real(where, state)
+            if any(m.get("name") == "b" and m.get("stage") == "started" for m in state.get("milestones") or []):
+                raise KeyboardInterrupt
+
+        with mock.patch.object(module, "save", stop_once_started), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaises(KeyboardInterrupt):
+            module.main([BOARD, d, "milestone", "--next"])
+        run(d, "show")  # the next board command recovers what the stopped one owed
+        assert "milestone_boundary" not in saved(d)
+        assert saved(d)["milestones"][1]["stage"] == "started", saved(d)["milestones"]
+        assert [p["milestone"]["name"] for p in board_posts(d) if p.get("milestone", {}).get("stage") == "started"] == ["b"]
+
     def test_milestone_overrun_resume_and_next(self):
         import hashlib
         d, git = self._git_init("detached_checks=off")
@@ -8539,6 +8690,59 @@ class M4BoardTests(unittest.TestCase):
         run(d, "plan")
         assert self._snapshot(d) == before
 
+    def test_a_shared_commit_whose_candidate_note_fails_still_settles_its_milestone(self):
+        """A failed write of the candidate's `landed` skipped the run's start and the milestone too, and with no `landed`
+        on a shared candidate the next board command had nothing to settle it from."""
+        d, git = self._git_init("detached_checks=off")
+        run(d, "milestone", "a", "scope=first")
+        run(d, "milestone", "b", "scope=second")
+        run(d, "member", "wa", "milestone=a")
+        run(d, "member", "wb", "milestone=b")
+        cand = self._accepted_shared(d)
+        board_module()
+        import verify
+        from pathlib import Path
+        real = verify.save_candidate
+
+        def fail_the_note(run_dir, candidate):
+            if "landed" in candidate:
+                raise OSError("no space left on device")
+            return real(run_dir, candidate)
+
+        with mock.patch.object(verify, "save_candidate", fail_the_note), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            verify.commit(Path(d).resolve(), Path(self.project).resolve(), cand, "land a")
+        landed = git("rev-parse", "HEAD")
+        st = saved(d)
+        assert (st["milestones"][0]["stage"], st["milestone_boundary"]["landed"], st["start"]) == ("accepted", landed, landed), st
+        assert "landed" not in table(d)
+
+    def test_a_commit_that_landed_succeeds_when_its_policy_close_fails(self):
+        """close_by_policy raising after Git had landed the commit made `commit` fail, and a retry is refused (the
+        sources no longer match the acceptance): the run stayed open behind an error for a commit that happened."""
+        d, git = self._git_init("detached_checks=off close=preapproved")
+        run(d, "member", "wa")
+        cand = self._accepted_shared(d)
+        module = board_module()
+        import verify
+        from pathlib import Path
+        real = module.save
+
+        def fail_the_close(run_dir, state):
+            if state.get("closed"):
+                raise OSError("no space left on device")
+            real(run_dir, state)
+
+        err = io.StringIO()
+        with mock.patch.object(module, "save", fail_the_close), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            verify.commit(Path(d).resolve(), Path(self.project).resolve(), cand, "land a")
+        assert git("log", "-1", "--format=%s") == "land a"
+        assert not saved(d).get("closed") and "could not be closed" in err.getvalue(), err.getvalue()
+        run(d, "read", "coordinator")
+        run(d, "close")  # the way the note names
+        assert saved(d).get("closed")
+
     def test_a_landing_verify_did_not_settle_is_settled_once_by_the_next_command(self):
         d, git = self._git_init("detached_checks=off")
         run(d, "milestone", "a", "scope=first")
@@ -8618,6 +8822,31 @@ class M4BoardTests(unittest.TestCase):
         code_acc, _, err_acc = engine.board(d, "milestone", "c", "scope=c", "accept=preapproved")
         assert code_acc != 0
         assert "never less" in err_acc
+
+    def test_replace_keeps_the_milestone_rules_member_keeps(self):
+        """`replace` moved a successor to a later milestone and rewired a waiter of the current one to it: the waiter
+        could never finish. It also took a milestone that does not exist, and an id for a held milestone."""
+        d, _ = self._git_init("detached_checks=off")
+        run(d, "milestone", "a", "scope=a")
+        run(d, "milestone", "b", "scope=b")
+        run(d, "member", "parser", "milestone=a")
+        run(d, "member", "ui", "milestone=a", "depends=parser")
+        with open(os.path.join(d, "members.json"), "rb") as f:
+            before = f.read()
+        for extra in (["milestone=b"], ["milestone=nope"], ["milestone="]):
+            code, _, err = engine.board(d, "replace", "parser", "parser2", *extra)
+            assert code != 0, (extra, err)
+            with open(os.path.join(d, "members.json"), "rb") as f:
+                assert f.read() == before, extra
+        run(d, "member", "solo", "milestone=a")
+        code, _, err = engine.board(d, "replace", "solo", "solo2", "milestone=b", "id=agent-solo2")
+        assert code != 0 and "cannot move to milestone b" in err, err
+        run(d, "member", "later", "milestone=b")
+        code, _, err = engine.board(d, "replace", "later", "later2", "id=agent-later2")
+        assert code != 0 and "belongs to milestone b" in err, err
+        run(d, "replace", "solo", "solo2", "milestone=b")  # no waiter in a, no agent yet: it waits for b
+        run(d, "replace", "parser", "parser2")  # same milestone: rewired as before
+        assert saved(d)["members"]["ui"]["depends"] == "parser2"
 
     def test_review_remediation_milestone_and_policy_regressions(self):
         # 1. close_by_policy does not close at an intermediate milestone boundary (even with close=preapproved)

@@ -1551,6 +1551,8 @@ async function refresh($: EngineInterface): Promise<void> {
     if (owned && state.binding && state.binding !== await lookupKey($)) {
       if (epoch !== generation || isEnding) return
       dropRunPending(dir)
+      // A boundary's compaction not yet asked goes with the run: the old turn's end must not compact this conversation.
+      if (owedCompaction?.milestone && owedCompaction.run === dir && !owedCompaction.isAsked) owedCompaction = undefined
       resetMonitoring()
       const owner = generation
       agentRuns.clear()
@@ -2652,6 +2654,11 @@ type OwedCompaction = NonNullable<typeof owedCompaction>
 function compactOwed($: EngineInterface): void {
   const owed = owedCompaction
   if (!owed || owed.isAsked || owed.epoch !== sessionEpoch || isCoordinatorBusy) return
+  // A boundary's compaction owed before the run changed hands is the new owner's: this conversation is not compacted.
+  if (owed.milestone && owed.milestone.owner !== generation) {
+    owedCompaction = undefined
+    return
+  }
   owed.isAsked = true
   const instructions = owed.instructions ?? KILL_COMPACT
   if (commandRoute === owed.epoch) {
@@ -2701,7 +2708,7 @@ async function rosterBinding($: EngineInterface, runDir: string): Promise<string
     return undefined
   }
 }
-/** This conversation's key; empty when the session is going away, and the board call then goes without one. */
+/** This conversation's key; empty when it cannot be read (the session is going away), and no board call goes then. */
 async function ownKey($: EngineInterface): Promise<string> {
   try {
     return await lookupKey($)
@@ -2716,16 +2723,21 @@ async function startNextMilestone($: EngineInterface, owed: OwedCompaction, runD
   const binding = await rosterBinding($, runDir)
   const key = await ownKey($)
   if (owed.epoch !== sessionEpoch || isEnding || owed.milestone?.owner !== generation) return
-  if (binding && key && binding !== key) return
+  // Without the key the board has no owner to compare: the run waits at the boundary, told as a failed --next.
+  if (!key) return nextMilestoneFailed($, milestoneRecord, "this conversation's key could not be read")
+  if (binding && binding !== key) return
   const ctx = usage?.context?.tokens
-  const args = ['milestone', '--next', ...(typeof ctx === 'number' && Number.isFinite(ctx) ? [`--context=${Math.round(ctx)}`] : []), ...(key ? [`--binding=${key}`] : [])]
+  const args = ['milestone', '--next', ...(typeof ctx === 'number' && Number.isFinite(ctx) ? [`--context=${Math.round(ctx)}`] : []), `--binding=${key}`]
   const res = await boardCommand($, runDir, args).catch(() => undefined)
   if (owed.epoch !== sessionEpoch || isEnding || owed.milestone?.owner !== generation) return
-  if (res?.exitCode !== 0) {
-    boundaryFailed = milestoneRecord
-    boundaryNextFailed = { record: milestoneRecord, why: res?.stderr?.trim() || 'board error' }
-    $.ui.toast(`Swarm: milestone --next failed (${res?.stderr?.trim() || 'board error'}).`)
-  }
+  if (res?.exitCode !== 0) return nextMilestoneFailed($, milestoneRecord, res?.stderr?.trim() || 'board error')
+  void refresh($)
+}
+/** A `milestone --next` that did not start the next milestone: the run waits at the boundary, and the coordinator is told why. */
+function nextMilestoneFailed($: EngineInterface, milestoneRecord: string, why: string): void {
+  boundaryFailed = milestoneRecord
+  boundaryNextFailed = { record: milestoneRecord, why }
+  $.ui.toast(`Swarm: milestone --next failed (${why}).`)
   void refresh($)
 }
 /** What a milestone boundary's compaction came to: the next milestone starts, or the run waits at the boundary. */
@@ -2934,7 +2946,17 @@ async function advised(
   else advisorTaken.delete(agentId)
 }
 
-type AccountEntry = { title: string; total: number; budget: number; paused: boolean; member_paused?: unknown; accepted?: unknown }
+/**
+ * A milestone whose budget the charge spent stops the members at once, as the run's own budget does; the next poll tells
+ * the coordinator. A roster read after the charge that no longer holds the pause (raised and resumed) sets nothing; one
+ * that cannot be read lifts nothing.
+ */
+function haltForMilestone(dir: string, milestone: string, standing: { paused?: string } | undefined): void {
+  if (standing && !standing.paused) return
+  appliedRev = ++rosterRev
+  halted = { dir, why: `paused (${standing?.paused ?? `milestone ${milestone} budget spent`})` }
+}
+type AccountEntry = { title: string; total: number; budget: number; paused: boolean; member_paused?: unknown; milestone_paused?: unknown; accepted?: unknown }
 /** board.py account's answer, or undefined when it printed no JSON object. */
 function parsedEntry(stdout: string): AccountEntry | undefined {
   try {
@@ -3019,12 +3041,13 @@ async function account(
   if (!entry) return amount
   const accepted = typeof entry.accepted === 'number' && Number.isFinite(entry.accepted) ? entry.accepted : amount
   const pausedName = typeof entry.member_paused === 'string' ? entry.member_paused : ''
+  const milestoneName = typeof entry.milestone_paused === 'string' ? entry.milestone_paused : ''
   // The answer is as old as the charge. The user may have raised the budget and resumed since: a pause the roster no
   // longer holds is not set here again, nor asked about. A prompt, unlike the pause, no later poll takes back. A
   // roster that cannot be read lifts nothing.
   let standing: ({ paused?: string; members?: Roster } & BudgetState) | undefined
   let isHere = false, readAt = 0
-  if (entry.paused || pausedName) {
+  if (entry.paused || pausedName || milestoneName) {
     // Every wait comes first, and what follows them is one step: a roster read while a newer one was applied is read
     // again, so no pause is set or asked about that a raise and resume had already lifted.
     for (let tries = 0; tries < 3; tries++) {
@@ -3053,6 +3076,7 @@ async function account(
       memberPausesOwed.push({ name: pausedName, read: rosterReads })
     }
   }
+  if (milestoneName && isHere) haltForMilestone(dir, milestoneName, standing)
   if (!entry.paused || isLifted || !isHere) return accepted
   const reason = `token budget of ${compact(entry.budget)} spent`
   const rawReason = `token budget of ${entry.budget} spent`

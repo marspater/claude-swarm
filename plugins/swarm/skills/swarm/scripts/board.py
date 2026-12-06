@@ -461,6 +461,39 @@ def hold_member(member, started):
         member.pop("milestone_held", None)
 
 
+def milestone_refusal(name, ms_name, role, has_id, milestones):
+    """Why member NAME (ROLE, with an agent id when HAS_ID) may not take milestone MS_NAME, or None."""
+    if not ms_name:
+        return "milestone= cannot be empty for a worker while milestones exist" if milestones and role == "worker" else None
+    target = next((m for m in milestones if isinstance(m, dict) and m.get("name") == ms_name), None)
+    if target is None or target.get("stage") == "accepted":
+        return "milestone %s does not exist or was already accepted" % ms_name
+    if has_id and target.get("stage") != "started":
+        return "@%s has an agent id and cannot move to milestone %s (stage %s)" % (name, ms_name, target.get("stage"))
+    return None
+
+
+CROSSED_MILESTONES = "a later milestone waits for the earlier one by itself: drop depends="
+
+
+def crosses_milestones(name, members, dependents=True):
+    """Whether NAME waits for a member of another milestone, or (DEPENDENTS) a live member of another waits for it."""
+    ms = members[name].get("milestone")
+    if not ms:
+        return False
+    if any(members.get(dep, {}).get("milestone") != ms for dep in dependencies(members[name]) if dep in members):
+        return True
+    return dependents and any(other != name and not entry.get("killed") and name in dependencies(entry)
+                              and entry.get("milestone") != ms for other, entry in members.items())
+
+
+def held_refusal(state, name, member):
+    """The refusal for an agent id on held member NAME."""
+    cur_ms = next((m.get("name") for m in (state.get("milestones") or []) if m.get("stage") == "started"), "current")
+    return ("@%s belongs to milestone %s, which starts once milestone %s is accepted, its commit has landed and "
+            "`milestone --next` has run" % (name, member.get("milestone"), cur_ms))
+
+
 def save(d, state):
     hold_milestones(state)
     allocate(state)
@@ -1264,8 +1297,9 @@ def group_alive(pgid):
         return True  # EPERM or similar: cannot establish that the group ended
 
 
-def stop_recovered_group(running):
-    """Stop any surviving waiter or check process group recorded in RUNNING; True when no live check remains."""
+def stop_recovered_group(running, written=None):
+    """Stop any surviving waiter or check process group recorded in RUNNING, a record written at WRITTEN; True when no
+    live check remains. The check's group is signalled only while it is still the one the record names."""
     pid, pgid, inner = running.get("pid"), running.get("pgid"), running.get("check_pgid")
     pid_alive = False
     if type(pid) is int and foreign_group(pgid):
@@ -1273,6 +1307,10 @@ def stop_recovered_group(running):
             pid_alive = os.getpgid(pid) == pgid
     if pid_alive:
         signal_group(pgid, signal.SIGTERM)
+    ours = recorded_group(inner, written)
+    # None: the id names another group now, so no check of ours is left. False: unknown, never signalled, and counted
+    # as live, so the check ends crashed rather than running twice.
+    unknown, inner = ours is False and group_alive(inner), inner if ours else None
     if group_alive(inner):
         signal_group(inner, signal.SIGTERM)
     pid_alive = wait_recovered_group(pid, pgid, inner, pid_alive, STOP_WAIT_S)
@@ -1281,7 +1319,35 @@ def stop_recovered_group(running):
     if pid_alive:
         signal_group(pgid, signal.SIGKILL)
     pid_alive = wait_recovered_group(pid, pgid, inner, pid_alive, 0.5)
-    return not group_alive(inner) and not pid_alive
+    return not unknown and not group_alive(inner) and not pid_alive
+
+
+PS_SLACK_S = 2  # `ps` gives a start to the second, and the record is written just after the check starts
+
+
+def recorded_group(pgid, written):
+    """Whether PGID is still the check group a record written at WRITTEN names: True when its leader, the check's
+    shell (whose pid is the id), started no later than the record; None when it started after it, so the id was given
+    again (as after a restart); False when it cannot tell (no leader, no record time). Only True is ever signalled."""
+    if not foreign_group(pgid) or written is None:
+        return False
+    now = time.time()  # before ps: a slow ps must not make the leader look younger
+    try:
+        elapsed = subprocess.run(["ps", "-o", "etime=", "-p", str(pgid)], capture_output=True, text=True,
+                                 stdin=subprocess.DEVNULL).stdout.strip()
+        days, _, clock = elapsed.rpartition("-")
+        seconds = int(days or 0) * 86400 + sum(int(part) * 60 ** i for i, part in enumerate(reversed(clock.split(":"))))
+    except (OSError, ValueError):  # no such process, or ps could not say
+        return False
+    return None if now - seconds > written + PS_SLACK_S else True
+
+
+def record_written(path):
+    """When the record at PATH was last written, or None."""
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return None
 
 
 def wait_recovered_group(pid, pgid, inner, pid_alive, seconds):
@@ -1310,8 +1376,22 @@ def recover_checks(d, state, posts):
         if name == COORDINATOR or member.get("killed"):
             continue
         gate_rec = member.get("gate")
-        if isinstance(gate_rec, dict) and gate_rec.get("state") in LIVE_CHECK and not gate_waiter_running(d, name):
+        if not isinstance(gate_rec, dict) or gate_waiter_running(d, name):
+            continue
+        if gate_rec.get("state") in LIVE_CHECK:
             recover_gate(d, state, name, gate_rec)
+        elif unpublished_gate(gate_rec):
+            with contextlib.suppress(OSError):  # the waiter that ran it died before it posted: one that publishes it
+                spawn_gate(d, name)
+
+
+GATE_UNPUBLISHED = ("killed",)  # ends the board itself caused, and published by no one
+
+
+def unpublished_gate(gate_rec):
+    """Whether GATE_REC ended and its outcome was never posted nor passed through to the plan."""
+    return (isinstance(gate_rec, dict) and isinstance(gate_rec.get("token"), str) and gate_rec.get("state") not in LIVE_CHECK
+            and not gate_rec.get("published") and gate_rec.get("reason") not in GATE_UNPUBLISHED)
 
 
 def recover_check(d, table, check, posts):
@@ -1327,7 +1407,8 @@ def recover_check(d, table, check, posts):
         owe_checks(d, table)
         return
     running = running_record(d)
-    if running.get("token") == check.get("token") and not stop_recovered_group(running):
+    if running.get("token") == check.get("token") and not stop_recovered_group(
+            running, record_written(os.path.join(d, CHECKS_RUNNING))):
         end_check(d, table, "crashed")
         with contextlib.suppress(OSError):
             os.remove(os.path.join(d, CHECKS_RUNNING))
@@ -1346,7 +1427,8 @@ def recover_gate(d, state, name, gate_rec):
     """recover_checks for NAME's live gate GATE_REC, whose waiter is gone."""
     if gate_rec["state"] == "running":
         running = gate_running_record(d, name)
-        if running.get("token") == gate_rec.get("token") and not stop_recovered_group(running):
+        if running.get("token") == gate_rec.get("token") and not stop_recovered_group(
+                running, record_written(os.path.join(d, GATE_RUNNING_PREFIX + name + JSON_EXT))):
             end_gate(d, state, name, "crashed")
             with contextlib.suppress(OSError):
                 os.remove(os.path.join(d, GATE_RUNNING_PREFIX + name + JSON_EXT))
@@ -1365,6 +1447,7 @@ def recover_gate(d, state, name, gate_rec):
 def owe_crashed_gate(d, state, name):
     # The pass-through the waiter would have taken, owed to the dispatch waiter: this may be a read command.
     state["owed_dispatch"] = {"token": uuid.uuid4().hex, "author": name}
+    state["members"][name]["gate"]["published"] = True
     save(d, state)
     if not waiter_running(d):
         try:
@@ -4161,17 +4244,20 @@ def prune(root, args):
                             continue
                         if is_gate and gate_waiter_running(os.path.join(root, run), name[5:]):
                             continue
+                        # Forced only where a gate recorded adding it and it still stands there; any other is checked as ours are.
+                        ours = is_gate and verify.gate_checkout_ours(verify.Path(path))
                         # Asked before anything is removed, so a dry run reports exactly what a prune would do.
                         if os.path.realpath(path) not in known:
                             print("kept %s: Git does not know it as a worktree" % path)
-                        elif not is_gate and (
+                        elif not ours and (
                                 (wt_status := verify.git(path, "status", "--porcelain", "--untracked-files=all", "--ignored", optional=True)) is None
                                 or wt_status.strip()):
                             # Ignored files count: `git worktree remove` refuses untracked ones but deletes those.
                             print("kept %s: worktree has uncommitted changes, or untracked or ignored files" % path)
-                        elif verify.holds_commits(path, (((state.get("members") or {}).get(name[5:]) or {}).get("gate") or {}).get("commit") if is_gate else made.get(name)):
+                        elif not ours and verify.holds_commits(path, made.get(name)):
                             print("kept %s: it holds commits no branch has. Put a branch on them, or reset it, to remove it" % path)
-                        elif would or verify.git(project, "worktree", "remove", *(("--force",) if is_gate else ()), path, optional=True) is not None:
+                        elif would or (verify.remove_gate_checkout(project, verify.Path(path)) if ours else verify.git(
+                                project, "worktree", "remove", path, optional=True) is not None):
                             print("%sremove worktree %s" % (would, path))
                             gone.add(os.path.realpath(path))
                             remaining_baselines.discard(name)
@@ -5222,8 +5308,36 @@ def main(argv):
             if stuck:
                 state["paused"], state["paused_by"] = stuck, "gate"
                 fields["paused_run"] = stuck
-            post = post_message(COORDINATOR, text, [name], save_roster=bool(stuck), told=False, **fields)
+            to = [name]
+            if heavy(name, members[name], posts, cap(state)):
+                # As route_post: a worker past its context stop is not woken, so the coordinator hears of it too.
+                to.append(COORDINATOR)
+                text = "@coordinator @%s is stopped at its context ceiling (%s): give this to a successor or settle it.\n%s" % (
+                    name, ROUTE_WHY["owner-stopped"], text)
+                event(d, "route", member=name, finding=fids[0], to=COORDINATOR, why="owner-stopped", token=gate_rec.get("token"))
+            post = post_message(COORDINATOR, text, to, save_roster=bool(stuck), told=False, **fields)
             posts.append(post)
+
+        def publish_gate(name, token):
+            """NAME's ended gate TOKEN, once: its NOT PASSED post, or the pass-through to the plan, then `published` on
+            it. A waiter that dies first leaves it unpublished, and recovery starts one that publishes it."""
+            nonlocal state, posts, members
+            entry = members.get(name)
+            gate_rec = entry.get("gate") if isinstance(entry, dict) else None
+            latest = latest_reports(posts).get(name)
+            if (entry and not entry.get("killed") and isinstance(latest, dict) and latest.get("kind") == "ready"
+                    and latest.get("seq") == gate_rec.get("seq")):
+                failing = [r for r in (gate_rec.get("results") or []) if isinstance(r, dict)
+                           and r.get("reason") in ("exit", "signal", "output-limit")] if gate_rec.get("state") == "code-failure" else []
+                if not failing:
+                    run_plan(name)  # lets the lock go: state is read again below
+                elif not any(isinstance(p.get("gate"), dict) and p["gate"].get("token") == token for p in posts):
+                    gate_failure_post(name, gate_rec, failing)
+            entry = state["members"].get(name)
+            gate_rec = entry.get("gate") if isinstance(entry, dict) else None
+            if isinstance(gate_rec, dict) and gate_rec.get("token") == token:
+                gate_rec["published"] = True
+                save(d, state)
 
         def serve_gate(name):
             """The per-member gate waiter (`checks --gate=NAME`): serve queued gates for NAME via verify.py gate."""
@@ -5239,6 +5353,9 @@ def main(argv):
                 while True:
                     entry = members.get(name)
                     gate_rec = entry.get("gate") if isinstance(entry, dict) else None
+                    if unpublished_gate(gate_rec) and not state.get("closed"):
+                        publish_gate(name, gate_rec["token"])  # its waiter died before it did
+                        continue
                     if state.get("closed") or not isinstance(gate_rec, dict) or gate_rec.get("state") != "queued":
                         fcntl.flock(waiter, fcntl.LOCK_UN)
                         state, posts = relocked()
@@ -5271,17 +5388,7 @@ def main(argv):
                         with contextlib.suppress(OSError):
                             os.remove(os.path.join(d, GATE_RUNNING_PREFIX + name + JSON_EXT))
                         end_gate(d, state, name, "crashed")
-                    latest = latest_reports(posts).get(name)
-                    if (not entry or entry.get("killed") or not isinstance(latest, dict)
-                            or latest.get("kind") != "ready" or latest.get("seq") != gate_rec.get("seq")):
-                        continue
-                    if gate_rec.get("state") == "code-failure":
-                        failing = [r for r in (gate_rec.get("results") or [])
-                                   if isinstance(r, dict) and r.get("reason") in ("exit", "signal", "output-limit")]
-                        if failing:
-                            gate_failure_post(name, gate_rec, failing)
-                            continue
-                    run_plan(name)
+                    publish_gate(name, token)
 
         def crashed(token):
             """verify.py ended and left the check it ran with TOKEN queued or running: it wrote no outcome, nor will."""
@@ -5376,18 +5483,13 @@ def main(argv):
                     member.pop("isolated", None)
             milestones = state.get("milestones") if isinstance(state.get("milestones"), list) else []
             if "milestone" in changes:
-                ms_name = changes["milestone"]
-                if not ms_name:
-                    if milestones and changes.get("role", member.get("role", "worker")) == "worker":
-                        sys.exit("milestone= cannot be empty for a worker while milestones exist")
+                why = milestone_refusal(name, changes["milestone"], changes.get("role", member.get("role", "worker")),
+                                        changes.get("id") or member.get("id"), milestones)
+                if why:
+                    sys.exit(why)
+                if not changes["milestone"]:
                     member.pop("milestone", None)
                     changes.pop("milestone", None)
-                else:
-                    target_ms = next((m for m in milestones if isinstance(m, dict) and m.get("name") == ms_name), None)
-                    if target_ms is None or target_ms.get("stage") == "accepted":
-                        sys.exit("milestone %s does not exist or was already accepted" % ms_name)
-                    if (changes.get("id") or member.get("id")) and target_ms.get("stage") != "started":
-                        sys.exit("@%s has an agent id and cannot move to milestone %s (stage %s)" % (name, ms_name, target_ms.get("stage")))
             elif created and milestones and changes.get("role", member.get("role", "worker")) != "verifier":
                 default_ms = next((m["name"] for m in milestones if isinstance(m, dict) and m.get("stage") == "started"), None) or next(
                     (m["name"] for m in milestones if isinstance(m, dict) and m.get("stage") == "planned"), None)
@@ -5411,9 +5513,7 @@ def main(argv):
             validate_member(name, member, changes, members)
             hold_milestones(state)
             if changes.get("id") and member.get("milestone_held") == "1":
-                cur_ms = next((m.get("name") for m in (state.get("milestones") or []) if m.get("stage") == "started"), "current")
-                sys.exit("@%s belongs to milestone %s, which starts once milestone %s is accepted, its commit has landed and `milestone --next` has run"
-                         % (name, member.get("milestone"), cur_ms))
+                sys.exit(held_refusal(state, name, member))
             if changes.get("id"):  # after validation, which takes any effort= as named: one left empty comes from the size
                 started_as(member)
             if changes.get("group") in {"", "-"}:
@@ -5427,17 +5527,8 @@ def main(argv):
                              "board.py DIR replace OLD NEW model=fable effort=medium")
                 if effort_of(member) != "medium":
                     sys.exit("a Fable investigator runs at medium effort")
-            if "depends" in changes or "milestone" in changes:
-                deps = dependencies(member)
-                if member.get("milestone"):
-                    if any(members.get(dep, {}).get("milestone") != member.get("milestone") for dep in deps if dep in members):
-                        sys.exit("a later milestone waits for the earlier one by itself: drop depends=")
-                    if "milestone" in changes and any(
-                        other != name and not entry.get("killed") and name in dependencies(entry)
-                        and entry.get("milestone") != member.get("milestone")
-                        for other, entry in members.items()
-                    ):
-                        sys.exit("a later milestone waits for the earlier one by itself: drop depends=")
+            if ("depends" in changes or "milestone" in changes) and crosses_milestones(name, members, "milestone" in changes):
+                sys.exit(CROSSED_MILESTONES)
             if "depends" in changes:
                 deps = dependencies(member)
                 member["depends"] = ",".join(deps)
@@ -5746,7 +5837,8 @@ def main(argv):
                 seq_next = len(posts) + 1
                 event(d, "milestone", name=nxt_name, stage="started", context=ctx_val,
                       base=nxt["base"], budget=nxt.get("budget"), seq=seq_next)
-                save(d, state)
+                # The transition is saved with its start post below, as land_milestone does: a stop between the two
+                # left the next milestone started, no boundary to retry from and no post.
                 unstarted = [n for n, m in members.items()
                              if n != COORDINATOR and not m.get("killed") and m.get("milestone") == nxt_name and not m.get("id")]
                 m_list_str = " ".join("@" + n for n in unstarted) or "none"
@@ -5938,6 +6030,13 @@ def main(argv):
             if members[old].get("budget"):  # a cap named for the piece stays on it: the default would be a raise nobody gave
                 entry["budget"] = members[old]["budget"]
             entry.update(given)
+            if "milestone" in given:  # as `member` takes it
+                why = milestone_refusal(new, given["milestone"], entry.get("role", "worker"), given.get("id"),
+                                        state.get("milestones") if isinstance(state.get("milestones"), list) else [])
+                if why:
+                    sys.exit(why + "; nothing was changed")
+                if not given["milestone"]:
+                    entry.pop("milestone", None)
             if members[old].get("profile") in READ_ONLY and "profile" in given and given["profile"] not in READ_ONLY and "writes" not in given:
                 entry.pop("writes", None)  # as in `member`: a specialist turned worker or designer writes again unless told otherwise
             if (kind_of(entry) == "investigator" and family(model_of(entry)) == "fable"
@@ -6002,6 +6101,12 @@ def main(argv):
             if looped:
                 sys.exit("dependency cycle through @%s: a member that waited for @%s would wait for itself; nothing was changed"
                          % (looped, old))
+            # Whoever waited for the old member waits for the successor now: a milestone it names holds them all.
+            if ({"depends", "after", "milestone"} & given.keys()) and crosses_milestones(new, members):
+                sys.exit(CROSSED_MILESTONES + "; nothing was changed")
+            hold_milestones(state)
+            if given.get("id") and entry.get("milestone_held") == "1":
+                sys.exit(held_refusal(state, new, entry) + "; nothing was changed")
             errors = added_limit_errors(state, before_counts, before_family)
             if errors:
                 sys.exit("over the run's limits, nothing was changed: " + "; ".join(errors))
@@ -6785,6 +6890,7 @@ def main(argv):
                         try:
                             spawn_gate(d, sender)
                         except OSError:
+                            member["gate"]["published"] = True  # passed through by the run_plan below
                             end_gate(d, state, sender, "spawn-error")
                 run_plan(sender)
 
