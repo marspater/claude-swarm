@@ -1118,7 +1118,6 @@ export function actsAsAnother(
   return undefined
 }
 
-
 export function parsePaths(raw?: string): string[] {
   return (raw ?? '')
     .split(',')
@@ -1199,10 +1198,21 @@ const WRITE_CACHE_DIRS = new Set([
   'node_modules', '.build', 'DerivedData', 'dist', 'build', 'target',
   '.next', '.turbo', 'coverage', '.venv', 'venv',
 ])
-const TMP_PREFIXES = ['/tmp/', '/private/tmp/', '/var/folders/']
 const SINGLE_TARGET_CMDS = new Set(['touch', 'mkdir', 'rm', 'rmdir', 'truncate', 'tee'])
 const MODE_TARGET_CMDS = new Set(['chmod', 'chown'])
 const DEST_TARGET_CMDS = new Set(['cp', 'install', 'ln'])
+// Options of the commands above whose value is the next word, and no file to write.
+const VALUED_OPTIONS: Record<string, readonly string[]> = {
+  truncate: ['-s', '--size'], mkdir: ['-m', '--mode'], touch: ['-t', '-d', '-r', '--date', '--reference'],
+}
+const DIR_COMMANDS = new Set(['cd', 'pushd', 'popd'])
+// Stands for `$TMPDIR` at the start of a decoded word: the temporary folder, wherever it is, which no checkout lies in.
+const TEMP_DIR = '\u0003'
+// A word that changes the shell's folder, wherever a command may start: "cd x", "{ cd x", "f(){ cd x", "a && pushd b";
+// not "abcd", "src/cd/x" or "cd.ts". Over-reads "echo cd": the command is then refused, never let through.
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5B%5Cs%3B%26%7C%28%7B%21%5D%29%28%3F%3Acd%7Cpushd%7Cpopd%29%28%3F%3D%5B%5Cs%3B%26%7C%29%5D%7C%24%29&flags=gm&testString=cd%20x%0A%7B%20cd%20x%0Af%28%29%7B%20cd%20x%0Aa%20%26%26%20pushd%20b%0Aabcd%0Asrc%2Fcd%2Fx%0Acd.ts
+const DIR_CHANGE = /(?:^|[\s;&|({!])(?:cd|pushd|popd)(?=[\s;&|)]|$)/
+const baseName = (word = ''): string => word.replace(/^.*\//, '')
 
 /** Unquote a complete shell word by joining adjacent single-quoted, double-quoted, and backslash-escaped fragments. */
 function decodeShellWord(word: string): { value: string; unreadable: boolean } {
@@ -1226,7 +1236,7 @@ function decodeShellWord(word: string): { value: string; unreadable: boolean } {
         } else if (c === '$' || c === '`') {
           if (c === '$' && /^\$\{?TMPDIR\}?(?:\/|$)/.test(word.slice(i))) {
             const m = /^\$\{?TMPDIR\}?/.exec(word.slice(i))!
-            out += '/tmp'
+            out += TEMP_DIR
             i += m[0].length
           } else {
             unreadable = true
@@ -1245,7 +1255,7 @@ function decodeShellWord(word: string): { value: string; unreadable: boolean } {
       i += 2
     } else if (ch === '$' && /^\$\{?TMPDIR\}?(?:\/|$)/.test(word.slice(i))) {
       const m = /^\$\{?TMPDIR\}?/.exec(word.slice(i))!
-      out += '/tmp'
+      out += TEMP_DIR
       i += m[0].length
     } else if (/[$`~*?[{]/.test(ch)) {
       unreadable = true
@@ -1278,7 +1288,8 @@ function scanRedirectTargets(text: string): string[] {
     }
     if (ch === '\\' && i + 1 < text.length) { i += 2; continue }
     if (ch === "'" || ch === '"') { quote = ch; i++; continue }
-    const m = /^(?:\d*>>?\|?|&>>?)\s*((?:"[^"]*"|'[^']*'|\\.|[^\s;|&>"'\\()])+)/.exec(text.slice(i))
+    // `>&word` writes a file as `&>word` does, unless the word is a descriptor (`>&2`) or `-`.
+    const m = /^(?:&>>?|\d*>&(?!\s*(?:\d+|-)(?:[\s;|&<>()]|$))|\d*>>?\|?)\s*((?:"[^"]*"|'[^']*'|\\.|[^\s;|&>"'\\()])+)/.exec(text.slice(i))
     if (m && (i === 0 || !/\d/.test(text[i - 1]!) || /^\d/.test(m[0]))) {
       targets.push(m[1]!)
       i += m[0].length
@@ -1289,10 +1300,12 @@ function scanRedirectTargets(text: string): string[] {
   return targets
 }
 
-export function isIgnoredWriteTarget(target: string): boolean {
-  const norm = normalizePath(target)
-  if (norm === '/dev/null' || TMP_PREFIXES.some(p => norm === p.slice(0, -1) || norm.startsWith(p))) return true
-  return norm.split('/').some(seg => WRITE_CACHE_DIRS.has(seg))
+/**
+ * Whether REL, a path inside the checkout, lies in a cache or build-output folder, which a member's Bash may write
+ * outside its own paths=. Never a pass on its own: `.swarm/` and another member's claim are checked first.
+ */
+export function isCachePath(rel: string): boolean {
+  return rel.split('/').some(seg => WRITE_CACHE_DIRS.has(seg))
 }
 
 function resolveBashTarget(raw: string, dirs: ReadonlySet<string | undefined>): { paths: string[]; unreadable: boolean } {
@@ -1300,6 +1313,8 @@ function resolveBashTarget(raw: string, dirs: ReadonlySet<string | undefined>): 
   if (decoded.unreadable) return { paths: [], unreadable: true }
   const cleaned = decoded.value
   if (!cleaned || cleaned === '/dev/null' || /^&\d+$/.test(cleaned)) return { paths: [], unreadable: false }
+  // Under $TMPDIR there is no claim to check, unless `..` climbs out of it; anywhere else in a word it is unread.
+  if (cleaned.includes(TEMP_DIR)) return { paths: [], unreadable: !cleaned.startsWith(TEMP_DIR) || cleaned.includes('..') || cleaned.includes(TEMP_DIR, 1) }
   if (cleaned.startsWith('/')) return { paths: [cleaned], unreadable: false }
   const paths: string[] = []
   for (const dir of dirs) {
@@ -1309,129 +1324,182 @@ function resolveBashTarget(raw: string, dirs: ReadonlySet<string | undefined>): 
   return { paths, unreadable: false }
 }
 
-function commandWriteOperands(words: readonly string[]): string[] {
-  let i = 0
-  while (i < words.length) {
-    const w = words[i]!
-    if (/^[A-Za-z_]\w*=/.test(w)) { i++; continue }
-    const spec = PREFIXES.get(w)
-    if (!spec) break
-    i++
-    while (i < words.length && words[i]!.startsWith('-')) {
-      const opt = words[i]!
-      i++
-      if (opt === '--') break
-      if (opt.length === 2 && spec.valued.includes(opt[1]!) && i < words.length) i++
-      else if (opt.startsWith('--') && !opt.includes('=') && spec.long?.[opt.slice(2)]) i++
-    }
-    if (spec.operands) i += spec.operands
-  }
-  const cmd = words[i]
-  if (!cmd) return []
-  const rest = words.slice(i + 1)
-  if (SINGLE_TARGET_CMDS.has(cmd)) {
-    const out: string[] = []
-    let afterDash = false
-    for (const w of rest) {
-      if (!afterDash && w === '--') { afterDash = true; continue }
-      if (!afterDash && w.startsWith('-')) continue
-      out.push(w)
-    }
-    return out
-  }
-  if (MODE_TARGET_CMDS.has(cmd)) {
-    const operands: string[] = []
-    let afterDash = false
-    for (const w of rest) {
-      if (!afterDash && w === '--') { afterDash = true; continue }
-      if (!afterDash && w.startsWith('-')) continue
-      operands.push(w)
-    }
-    return operands.slice(1)
-  }
-  if (cmd === 'mv' || DEST_TARGET_CMDS.has(cmd)) {
-    const operands: string[] = []
-    let targetDir: string | undefined
-    let afterDash = false
-    for (let j = 0; j < rest.length; j++) {
-      const w = rest[j]!
-      if (!afterDash && w === '--') { afterDash = true; continue }
-      if (!afterDash && (w === '-t' || w === '--target-directory')) { targetDir = rest[++j]; continue }
-      if (!afterDash && w.startsWith('--target-directory=')) { targetDir = w.slice('--target-directory='.length); continue }
-      if (!afterDash && w.startsWith('-')) continue
-      operands.push(w)
-    }
-    if (cmd === 'mv') return targetDir !== undefined ? [...operands, targetDir] : (operands.length >= 2 ? operands : [])
-    if (targetDir !== undefined) return [targetDir]
-    return operands.length >= 2 ? [operands.at(-1)!] : []
-  }
-  if (cmd === 'dd') {
-    return rest.filter(w => w.startsWith('of=')).map(w => w.slice(3))
-  }
-  if (cmd === 'sed' || cmd === 'perl') {
-    let inPlace = false
-    let skipNext = false
-    let afterExpr = false
-    const files: string[] = []
-    let sawScript = false
-    for (let j = 0; j < rest.length; j++) {
-      const w = rest[j]!
-      if (skipNext) { skipNext = false; continue }
-      if (!afterExpr && w === '--') { afterExpr = true; continue }
-      if (!afterExpr && w.startsWith('-')) {
-        if (w === '-i' || w.startsWith('-i') || w === '--in-place' || w.startsWith('--in-place=') ||
-            (cmd === 'sed' && /^-[A-Za-z]*i/.test(w)) || (cmd === 'perl' && /^-[A-Za-z]*i/.test(w))) {
-          inPlace = true
-          if (w === '-i' && rest[j + 1] !== undefined && (rest[j + 1] === '""' || rest[j + 1] === "''" || rest[j + 1] === '')) skipNext = true
-        }
-        if (w === '-e' || w === '-f') { skipNext = true; sawScript = true }
-        continue
-      }
-      if (!sawScript) { sawScript = true; continue }
-      files.push(w)
-    }
-    return inPlace ? files : []
-  }
-  return []
+/**
+ * The files a command's words write, or `unreadable` when a write command takes them from its input (`xargs rm`).
+ * Only the commands listed here are read: an interpreter or a tool that writes on its own (`python3 -c`, `git checkout`)
+ * names no file this can see.
+ */
+function commandWriteOperands(words: readonly string[]): { operands: string[]; unreadable: boolean } {
+  const at = executableIndex(words)
+  const found = words[at] === undefined ? undefined : writeOperands(baseName(words[at]), words.slice(at + 1))
+  const fromStdin = words.slice(0, at).some(w => PREFIXES.get(baseName(w))?.fromStdin)
+  return { operands: found ?? [], unreadable: fromStdin && found !== undefined }
 }
 
 /**
- * Extract raw write targets from a member's Bash command, preserving `..` and symlink segments so the caller can
- * resolve real paths before checking `.swarm/`, `/tmp`, cache directories, and `paths=`.
+ * REST without its options: the words that are none, and the value of each option named in VALUED, given as the next
+ * word (`-t dir`) or after `=` (`--size=0`). Everything after `--` is an operand.
  */
-export function bashWriteTargets(command: string, cwd: string): { targets: string[]; unreadable: boolean } {
-  const targets: string[] = []
-  let unreadable = false
-  let dirs = new Set<string | undefined>([cwd || undefined])
-  const hasFallback = /\|\||;\s*$/.test(command) || /\|\|/.test(command)
-  for (const stmt of scanShell(command)) {
-    if (stmt.unread) { unreadable = true; continue }
-    const words = shellWords(stmt.text)
-    if (words[0] === 'cd' && !stmt.piped && !stmt.inner?.length) {
-      const decoded = words[1] ? decodeShellWord(words[1]) : undefined
-      const nextDirs = new Set<string | undefined>()
-      if (hasFallback) for (const d of dirs) nextDirs.add(d)
-      if (!decoded || decoded.unreadable || !decoded.value) {
-        nextDirs.add(undefined)
-      } else if (decoded.value.startsWith('/')) {
-        nextDirs.add(decoded.value)
-      } else {
-        for (const d of dirs) nextDirs.add(d === undefined ? undefined : `${d}/${decoded.value}`)
-      }
-      dirs = nextDirs
+function splitOptions(rest: readonly string[], valued: readonly string[] = []): { operands: string[]; values: Map<string, string> } {
+  const operands: string[] = []
+  const values = new Map<string, string>()
+  for (let j = 0; j < rest.length; j++) {
+    const word = rest[j]!
+    if (word === '--') {
+      operands.push(...rest.slice(j + 1))
+      break
+    }
+    if (!word.startsWith('-')) {
+      operands.push(word)
       continue
     }
-    for (const raw of scanRedirectTargets(stmt.text)) {
-      const res = resolveBashTarget(raw, dirs)
-      if (res.unreadable) unreadable = true
-      targets.push(...res.paths)
-    }
-    if (boardCalls(stmt.text).length > 0 && !hasOutputRedirect(stmt.text)) continue
-    for (const op of commandWriteOperands(withoutRedirects(words).words)) {
-      const res = resolveBashTarget(op, dirs)
-      if (res.unreadable) unreadable = true
-      targets.push(...res.paths)
-    }
+    const equals = word.startsWith('--') ? word.indexOf('=') : -1
+    const name = equals < 0 ? word : word.slice(0, equals)
+    if (valued.includes(name)) values.set(name, equals < 0 ? rest[++j] ?? '' : word.slice(equals + 1))
   }
+  return { operands, values }
+}
+
+/** What `mv`, `cp`, `ln` and `install` write: the destination, and for `mv` its sources too, which it removes. */
+function destinations(cmd: string, rest: readonly string[]): string[] {
+  const { operands, values } = splitOptions(rest, ['-t', '--target-directory'])
+  const into = values.get('-t') ?? values.get('--target-directory')
+  if (cmd === 'mv') {
+    if (into !== undefined) return [...operands, into]
+    return operands.length >= 2 ? operands : []
+  }
+  if (into !== undefined) return [into]
+  // `install -d` makes every folder it names.
+  if (cmd === 'install' && rest.some(w => /^-[A-Za-z]*d/.test(w) || w === '--directory')) return operands
+  return operands.length >= 2 ? [operands.at(-1)!] : []
+}
+
+/** The files `sed -i` or `perl -i` rewrites, or undefined when it edits none in place. */
+function editedInPlace(rest: readonly string[]): string[] | undefined {
+  // BSD sed's `-i ''`: the empty word is the backup suffix, not the script.
+  const words = rest.filter((w, j) => !(w === '' && rest[j - 1] === '-i'))
+  // Over-reads `perl -Mstrict`: its files are then checked, never let through.
+  if (!words.some(w => /^-[A-Za-z]*i/.test(w) || w.startsWith('--in-place'))) return undefined
+  const { operands, values } = splitOptions(words, ['-e', '-f', '--expression', '--file'])
+  // Without an option that gives the script, the first operand is the script.
+  return values.size > 0 ? operands : operands.slice(1)
+}
+
+/**
+ * The files a git command rewrites or removes by name: `checkout -- <paths>`, `restore`, `rm`, `mv`. One that takes
+ * the whole tree (`reset --hard`, `stash`, `clean`) names none and is not read.
+ */
+function gitFiles(rest: readonly string[]): string[] | undefined {
+  let at = 0
+  let isElsewhere = false
+  for (; at < rest.length && rest[at]!.startsWith('-'); at++) {
+    if (/^(?:-C|--git-dir|--work-tree)/.test(rest[at]!)) isElsewhere = true
+    if (rest[at] === '-C' || rest[at] === '-c') at++
+  }
+  const sub = rest[at]
+  const args = rest.slice(at + 1)
+  const dashes = args.indexOf('--')
+  let files: string[] | undefined
+  if (sub === 'rm' || sub === 'mv' || sub === 'restore') files = dashes >= 0 ? args.slice(dashes + 1) : args.filter(w => !w.startsWith('-'))
+  else if (sub === 'checkout' && dashes >= 0) files = args.slice(dashes + 1)
+  // In another repository or work tree the paths are not this folder's: `$` stands for a word no one can read.
+  return files && isElsewhere ? ['$'] : files
+}
+
+/** The folders `find` starts from when `-delete`, or `-exec` of a command that writes, changes what lies under them. */
+function findRoots(rest: readonly string[]): string[] | undefined {
+  const writes = rest.some((w, j) => w === '-delete' ||
+    (/^-(?:exec|execdir|ok|okdir)$/.test(w) && writeOperands(baseName(rest[j + 1]), []) !== undefined))
+  if (!writes) return undefined
+  const first = rest.findIndex(w => /^[-(!]/.test(w))
+  const roots = rest.slice(0, first < 0 ? rest.length : first)
+  return roots.length > 0 ? roots : ['.']
+}
+
+/** The operands CMD writes among REST, or undefined when CMD is no command read here. */
+function writeOperands(cmd: string, rest: readonly string[]): string[] | undefined {
+  if (SINGLE_TARGET_CMDS.has(cmd)) return splitOptions(rest, VALUED_OPTIONS[cmd]).operands
+  // The first operand is the mode or the owner.
+  if (MODE_TARGET_CMDS.has(cmd)) return splitOptions(rest).operands.slice(1)
+  if (cmd === 'mv' || DEST_TARGET_CMDS.has(cmd)) return destinations(cmd, rest)
+  if (cmd === 'dd') return rest.filter(w => w.startsWith('of=')).map(w => w.slice(3))
+  if (cmd === 'sed' || cmd === 'perl') return editedInPlace(rest)
+  if (cmd === 'git') return gitFiles(rest)
+  if (cmd === 'find') return findRoots(rest)
+  return undefined
+}
+
+/** The folder a statement that is nothing but `cd <literal folder>` moves the shell to. */
+function plainCd(stmt: Statement): string | undefined {
+  // In a pipeline `cd` runs in a subshell and moves nothing.
+  if (stmt.next === '|' || stmt.inner?.length || stmt.unread) return undefined
+  const words = withoutRedirects(shellWords(stmt.text)).words
+  if (words.length !== 2 || words[0] !== 'cd' || !stmt.text.startsWith('cd') || words[1]!.startsWith('-')) return undefined
+  const decoded = decodeShellWord(words[1]!)
+  return decoded.unreadable || !decoded.value ? undefined : decoded.value
+}
+
+/** Whether a statement may change the folder its shell is in: `cd`, `pushd`, `popd` anywhere in it, `env -C`, `sudo -D`. */
+function changesDir(stmt: Statement): boolean {
+  // `unwrap` takes `env -C dir` off with its option, so the wrapper is looked for in the text itself.
+  if (DIR_CHANGE.test(stmt.text) || /(?:^|[\s/])(?:env|sudo)\s(?:[^;&|]*\s)?(?:-[A-Za-z]*[CD]|--chdir)/.test(stmt.text)) return true
+  const words = shellWords(unwrap(stmt.text).text)
+  return DIR_COMMANDS.has(baseName(words[executableIndex(words)]))
+}
+
+/**
+ * The files a member's Bash command writes, as far as its text names them: redirections and the operands of the
+ * commands `writeOperands` lists, in the command itself and in every script it runs (`sh -c`, `eval`, a substitution).
+ * `..` and symlink segments are kept, so the caller resolves real paths before it checks `.swarm/` and `paths=`.
+ * `unreadable`: a target is no literal path, or is relative to a folder this cannot follow. Only `cd <literal>`
+ * statements that lead the command are followed, each to the folder it names and, where it may have failed, to the
+ * one before it; any other change of folder leaves every relative target unreadable. A target under `$TMPDIR` is no checkout's and is left out.
+ */
+export function bashWriteTargets(command: string, cwd: string): { targets: string[]; unreadable: boolean } {
+  type Dirs = ReadonlySet<string | undefined>
+  const targets: string[] = []
+  const scripts = scriptsRun(command)
+  // A command that sets TMPDIR writes wherever it says.
+  let unreadable = scripts.includes(UNREAD) || /\bTMPDIR=/.test(command)
+  const add = (raw: string, dirs: Dirs) => {
+    const res = resolveBashTarget(raw, dirs)
+    if (res.unreadable) unreadable = true
+    targets.push(...res.paths)
+  }
+  const collect = (stmt: Statement, dirs: Dirs) => {
+    if (stmt.unread) { unreadable = true; return }
+    for (const raw of scanRedirectTargets(stmt.text)) add(raw, dirs)
+    if (boardCalls(stmt.text).length > 0 && !hasOutputRedirect(stmt.text)) return
+    const found = commandWriteOperands(withoutRedirects(shellWords(closesAfter(unwrap(stmt.text).text).text)).words)
+    if (found.unreadable) unreadable = true
+    for (const op of found.operands) add(op, dirs)
+  }
+  const top = scanShell(command)
+  let dirs: Dirs = new Set([cwd || undefined])
+  // The folders the shell is still in when a leading `cd … &&` failed: what runs after the chain ends runs there.
+  let failed: Dirs = new Set()
+  const everywhere = new Set(dirs)
+  let lead = 0
+  for (; lead < top.length; lead++) {
+    const stmt = top[lead]!
+    const to = plainCd(stmt)
+    if (to === undefined) break
+    for (const raw of scanRedirectTargets(stmt.text)) add(raw, dirs)
+    const moved = new Set(to.startsWith('/') ? [to] : [...dirs].map(d => d === undefined ? undefined : `${d}/${to}`))
+    if (stmt.next === '&&') {
+      failed = new Set([...failed, ...dirs])
+      dirs = moved
+    } else dirs = new Set([...dirs, ...moved])
+    for (const d of moved) everywhere.add(d)
+  }
+  const nested = scripts.slice(1).filter(script => script !== UNREAD).flatMap(scanShell)
+  // Fail closed: one change of folder this does not follow, and no relative target is known.
+  const nowhere: Dirs = new Set([undefined])
+  const isLost = [...top.slice(lead), ...nested].some(changesDir)
+  for (const stmt of top.slice(lead)) {
+    collect(stmt, isLost ? nowhere : dirs)
+    if (stmt.next !== '&&' && stmt.next !== '|') dirs = new Set([...dirs, ...failed])
+  }
+  for (const stmt of nested) collect(stmt, isLost ? nowhere : everywhere)
   return { targets: [...new Set(targets)], unreadable }
 }

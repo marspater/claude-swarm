@@ -4,7 +4,7 @@ import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolC
 
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, boardCalls, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, runsHeldInit, shellQuote } from './command'
-import { APPROVE_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, blocksRelativeBoardLimit, capAllows, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isIgnoredWriteTarget, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap } from './guard'
+import { APPROVE_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, blocksRelativeBoardLimit, capAllows, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator } from './roster'
@@ -1107,8 +1107,9 @@ function resolveGitRoot($: EngineInterface, realCwd: string): Promise<string | u
 /** A member's tool call as the guard reads it: plain values, read off the event once. */
 type MemberCall = { agentId: string; tool: string; target: string; command: string; isBackground: boolean }
 /**
- * What the owned run's roster says of a member's Edit, Write, NotebookEdit or Bash call: a refusal, or for a
- * shared-checkout writer's foreground command, the checkout whose HEAD is read before and after it.
+ * What the roster says of one file a member writes: a refusal, or nothing. RAW_TARGET is an Edit, Write or NotebookEdit
+ * path, or with VIA_BASH one target `bashWriteTargets` read off a Bash command: that one may lie in a cache or
+ * build-output folder outside the member's paths=, and a refusal names how to ask for the file.
  */
 async function checkMemberWritePath(
   $: EngineInterface,
@@ -1127,13 +1128,14 @@ async function checkMemberWritePath(
   const realCwd = await resolveRealPath($, normCwd)
   const absTarget = rawTarget.startsWith('/') ? rawTarget : `${realCwd}/${rawTarget}`
   const realTarget = await resolveRealPath($, absTarget)
-  if (viaBash && isIgnoredWriteTarget(realTarget)) return {}
   let rel = realTarget === realCwd
     ? ''
     : realTarget.startsWith(`${realCwd}/`)
       ? realTarget.slice(realCwd.length + 1)
       : undefined
   if (rel === undefined) {
+    // A coordinator in a worktree of its own has the members' worktrees beside its folder, under
+    // the main checkout: they are guarded there as they are under this one.
     const wtMain = /^(.+)\/\.claude\/worktrees\/[^/]+$/.exec(realCwd)?.[1]
     if (wtMain && (realTarget === wtMain || realTarget.startsWith(`${wtMain}/`))) {
       if (realTarget.startsWith(`${wtMain}/.claude/worktrees/`) || isIsolated) {
@@ -1142,6 +1144,8 @@ async function checkMemberWritePath(
     }
     if (rel === undefined) {
       const link = await $.fs.read(`${normCwd}/.git`).catch(() => '')
+      // A linked worktree's main checkout: "gitdir: /src/app/.git/worktrees/w1" → "/src/app"; "gitdir: /src/app/.git" is none.
+      // https://regex101.com/?flavor=javascript&regex=%5Egitdir%3A%5Cs%2A%28%5CS.%2A%29%5C%2F%5C.git%5C%2Fworktrees%5C%2F%5B%5E%2F%5D%2B%24&flags=gm&testString=gitdir%3A%20%2Fsrc%2Fapp%2F.git%2Fworktrees%2Fw1%0Agitdir%3A%20%2Fsrc%2Fapp%2F.git
       const main = /^gitdir:\s*(\S.*)\/\.git\/worktrees\/[^/]+$/.exec(link.trim())?.[1]
       const absMain = main ? (main.startsWith('/') ? normalizePath(main) : normalizePath(`${normCwd}/${main}`)) : undefined
       const realMain = absMain ? await resolveRealPath($, absMain) : undefined
@@ -1155,6 +1159,8 @@ async function checkMemberWritePath(
   let isOutside = false
   let inProject = ''
   if (rel === undefined) {
+    // A project below its repository's root (a monorepo's service): the rest of the repository is guarded too.
+    // paths= are read from the project folder, so no claim covers a path out there, and it is named from the root.
     const gitRoot = await resolveGitRoot($, realCwd)
     if (gitRoot && (realTarget === gitRoot || realTarget.startsWith(`${gitRoot}/`))) {
       rel = realTarget === gitRoot ? '' : realTarget.slice(gitRoot.length + 1)
@@ -1162,9 +1168,12 @@ async function checkMemberWritePath(
       inProject = realCwd.startsWith(`${gitRoot}/`) ? realCwd.slice(gitRoot.length + 1) : ''
     }
   }
+  // An isolated writer's paths= are relative to its own worktree, not to the shared checkout.
   const inWorktree = rel === undefined ? null : /^\.claude\/worktrees\/([^/]+)\/(.*)$/.exec(rel)
   let foreign: string | undefined
   if (inWorktree) {
+    // Its own only: not a worktree at all for a member of the shared checkout, and not the one
+    // whose folder carries another member's agent id.
     const folder = /^agent-(.+)$/.exec(inWorktree[1]!)?.[1]
     const owner = folder === undefined ? undefined
       : Object.entries(members).find(([name, other]) => name !== memberName && other.id === folder)?.[0]
@@ -1173,6 +1182,8 @@ async function checkMemberWritePath(
       foreign = `@${memberName} cannot edit inside ${owner ? `@${owner}'s` : "another member's"} worktree (.claude/worktrees/${inWorktree[1]}): ${isShared ? 'it works in the shared checkout' : 'an isolated member edits only its own'}.`
     }
     rel = inWorktree[2]!
+    // Git makes the worktree of a project below its repository's root under that root: the project is the same
+    // folder inside it, and the rest of the worktree is outside every claim.
     if (isOutside && inProject && (rel === inProject || rel.startsWith(`${inProject}/`))) {
       rel = rel.slice(inProject.length + 1)
       isOutside = false
@@ -1181,17 +1192,23 @@ async function checkMemberWritePath(
   if (!inWorktree && isIsolated && rel !== undefined && rel !== '.swarm' && !rel.startsWith('.swarm/')) {
     foreign = `@${memberName} is isolated to its own worktree (.claude/worktrees/agent-${member.id ?? call.agentId}/) and cannot edit "${rel}" in the shared checkout.`
   }
+  // A path outside the repository (/tmp, /dev/null, the home folder) is no one's claim: nothing below refuses it.
   if (rel !== undefined) {
     if (rel === '.swarm' || rel.startsWith('.swarm/') || (isOutside && /(?:^|\/)\.swarm(?:\/|$)/.test(rel))) {
+      // A specialist has the board tool alone; a worker, a designer and a verifier have the board command as well.
       return { deny: `Direct edits inside .swarm/ are not allowed. ${SPECIALISTS.includes(member.profile ?? '') ? 'Use the board tool to read or post.' : 'Read and post with the board tool, or the board command (board.py) in Bash.'}` }
     }
-    if (member.role === 'verifier' || member.writes === '0') {
+    // A command's cache and build output (`.pytest_cache`, `build/`) is no source edit: a read-only member's checks
+    // write it, and it needs no claim of the member's own. It is still refused above, and below where another has it.
+    const isCache = viaBash && isCachePath(rel)
+    if (!isCache && (member.role === 'verifier' || member.writes === '0')) {
       return { deny: `@${memberName} is read-only (${member.role === 'verifier' ? 'verifier' : 'writes=0'}), so it cannot edit files in the repository.` }
     }
     if (foreign) return { deny: foreign }
     const askHint = viaBash ? ` Ask for the file with \`BOARD post ${memberName} --ask --needs=${rel}\`.` : ''
     for (const [otherName, other] of Object.entries(members)) {
       if (otherName === memberName || otherName === 'coordinator') continue
+      // Exactly the members the board's claimed_twice ignores.
       if (other.role !== 'worker' || other.killed || other.writes === '0' || other.consult === '1' ||
           ['explorer', 'investigator', 'architect'].includes(other.profile ?? '')) continue
       const claimed = isOutside ? undefined : parsePaths(other.paths).find(p => pathCovers(p, rel))
@@ -1200,13 +1217,17 @@ async function checkMemberWritePath(
       }
     }
     const ownPaths = parsePaths(member.paths)
-    if (ownPaths.length > 0 && (isOutside || !ownPaths.some(p => pathCovers(p, rel)))) {
+    if (!isCache && ownPaths.length > 0 && (isOutside || !ownPaths.some(p => pathCovers(p, rel)))) {
       return { deny: `@${memberName} may only edit its claimed paths (${ownPaths.join(', ')}), not "${rel}".${askHint}` }
     }
   }
   return {}
 }
 
+/**
+ * What the owned run's roster says of a member's Edit, Write, NotebookEdit or Bash call: a refusal, or for a
+ * shared-checkout writer's foreground command, the checkout whose HEAD is read before and after it.
+ */
 async function memberCall($: EngineInterface, call: MemberCall, activeDir: string, memberName: string, member: Roster[string], members: Roster):
   Promise<{ deny?: string; headWatch?: { checkout: string; name: string } }> {
   const { command } = call
@@ -1217,6 +1238,8 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
     const rawTarget = call.target
     const cwd = (await $.session.cwd().catch(() => '')) || checkout
     if (isIsolated && rawTarget && !pathsLogged.has(call.agentId)) {
+      // Once a member: the path and the folder as the host gives them to this hook for a member in its own worktree.
+      // Not known on 2026-11-26; a relative path is read from the session's folder below, and so refused.
       pathsLogged.add(call.agentId)
       logEvent($, activeDir, 'edit-path', { member: memberName, target: rawTarget.slice(0, 300), cwd })
     }
@@ -1232,13 +1255,15 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
       return { deny: `Shared-checkout writers must not commit or move the shared branch (\`git ${COMMITTING.join('`, `')}\`): leave your edits in the working tree and report via \`BOARD ready ${memberName} --no-ask\`.` }
     }
     const cwd = (await $.session.cwd().catch(() => '')) || checkout
-    const shellCwd = isIsolated && cwd && !cwd.includes('/.claude/worktrees/')
-      ? `${cwd}/.claude/worktrees/agent-${member.id ?? call.agentId}`
-      : cwd
-    if (cwd && shellCwd) {
+    if (cwd) {
+      // An isolated member's shell starts in its own worktree, which Git puts under the main checkout: beside the
+      // coordinator's folder when that is a worktree too ("/app/.claude/worktrees/c" → "/app").
+      const main = /^(.+?)\/\.claude\/worktrees\/[^/]+/.exec(cwd)?.[1] ?? cwd
+      const shellCwd = isIsolated ? `${main}/.claude/worktrees/agent-${member.id ?? call.agentId}` : cwd
       const { targets, unreadable } = bashWriteTargets(command, shellCwd)
-      if (unreadable && (member.role === 'verifier' || member.writes === '0' || parsePaths(member.paths).length > 0)) {
-        return { deny: `@${memberName} ran a Bash write whose target path could not be resolved against its claimed paths. Write to a literal path inside your paths=, or ask for a file with \`BOARD post ${memberName} --ask --needs=<file>\`.` }
+      // Refused for every member: an unread target may be `.swarm/`, another member's claim or another worktree.
+      if (unreadable) {
+        return { deny: `@${memberName} ran a Bash command that writes a file the guard cannot name: a path with a variable, a glob, \`~\` or a substitution, or one relative to a folder it cannot follow (a \`cd\` after the first command or inside a group, \`pushd\`, a nested script). Write to a literal path, absolute or after a leading \`cd <folder> &&\`${member.role === 'verifier' || member.writes === '0' ? '' : `; ask for a file outside your paths= with \`BOARD post ${memberName} --ask --needs=<file>\``}.` }
       }
       for (const target of targets) {
         const checked = await checkMemberWritePath($, call, memberName, member, members, isIsolated, isShared, cwd, target, true)

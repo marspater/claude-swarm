@@ -3,7 +3,7 @@ import type { Milestone, MilestoneBoundary, Policy, Post } from '../types'
 import { filterAdvisor } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
-import { actsAsAnother, bashWriteTargets, capAllows, commitsInSharedCheckout, coordinatorEdit, hasHiddenBoardLimit, hasHiddenBoardMilestone, isIgnoredWriteTarget, resolveRealPath, runsBoardApprove, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, bashWriteTargets, capAllows, commitsInSharedCheckout, coordinatorEdit, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, resolveRealPath, runsBoardApprove, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
@@ -2716,7 +2716,7 @@ test('formatToolCounts sorts largest bytes first and caps at 12 entries', () => 
 
 test('bashWriteTargets extracts repository writes and ignores caches, /tmp, $TMPDIR, and board calls', () => {
   expect(bashWriteTargets('pytest -q && npm test', '/project')).toEqual({ targets: [], unreadable: false })
-  expect(bashWriteTargets('echo hi > /tmp/out.txt; echo x > $TMPDIR/a.log; mkdir -p .pytest_cache/x', '/project')).toEqual({ targets: ['/tmp/out.txt', '/tmp/a.log', '/project/.pytest_cache/x'], unreadable: false })
+  expect(bashWriteTargets('echo hi > /tmp/out.txt; echo x > $TMPDIR/a.log; mkdir -p .pytest_cache/x', '/project')).toEqual({ targets: ['/tmp/out.txt', '/project/.pytest_cache/x'], unreadable: false })
   expect(bashWriteTargets('python3 /p/board.py /project/.swarm/r post w --no-ask', '/project')).toEqual({ targets: [], unreadable: false })
   expect(bashWriteTargets('echo x > src/other.ts', '/project')).toEqual({ targets: ['/project/src/other.ts'], unreadable: false })
   expect(bashWriteTargets('cd src && tee -a other.ts < /dev/null', '/project')).toEqual({ targets: ['/project/src/other.ts'], unreadable: false })
@@ -2728,10 +2728,60 @@ test('bashWriteTargets extracts repository writes and ignores caches, /tmp, $TMP
   expect(bashWriteTargets('mv src/bob/b.ts src/alice/b.ts', '/project')).toEqual({ targets: ['/project/src/bob/b.ts', '/project/src/alice/b.ts'], unreadable: false })
   expect(bashWriteTargets('chmod 755 src/owned.ts', '/project')).toEqual({ targets: ['/project/src/owned.ts'], unreadable: false })
   expect(bashWriteTargets('cd /tmp/missing || echo x > src/other.ts', '/project')).toEqual({ targets: ['/project/src/other.ts', '/tmp/missing/src/other.ts'], unreadable: false })
-  expect(bashWriteTargets('(cd /tmp); echo x > src/other.ts', '/project')).toEqual({ targets: ['/project/src/other.ts'], unreadable: false })
   expect(bashWriteTargets('echo x > allowed/link/../file.ts', '/project')).toEqual({ targets: ['/project/allowed/link/../file.ts'], unreadable: false })
-  expect(isIgnoredWriteTarget('/project/.pytest_cache/v/cache')).toBe(true)
-  expect(isIgnoredWriteTarget('/project/src/a.ts')).toBe(false)
+  expect(isCachePath('.pytest_cache/v/cache')).toBe(true)
+  expect(isCachePath('src/a.ts')).toBe(false)
+})
+
+test('bashWriteTargets reads every redirection form and the commands that write', () => {
+  const read = (command: string) => bashWriteTargets(command, '/project')
+  for (const command of ['echo x >& src/o.ts', 'echo x >&src/o.ts', 'echo x &> src/o.ts', 'echo x >> src/o.ts', 'echo x 2> src/o.ts',
+    'echo x >| src/o.ts', '(echo x > src/o.ts)', '{ rm src/o.ts; }', 'if true; then rm src/o.ts; fi', '/bin/rm -f src/o.ts',
+    'sed -i --expression=s/a/b/ src/o.ts', 'truncate -s 0 src/o.ts', 'touch -r /etc/hosts src/o.ts', 'dd if=/dev/zero of=src/o.ts',
+    `bash -c "echo x > src/o.ts"`, `bash -c 'rm src/o.ts'`, `eval "echo x > src/o.ts"`, 'echo "$(echo x > src/o.ts)"',
+    'env FOO=1 nice rm src/o.ts']) {
+    expect([command, read(command)]).toEqual([command, { targets: ['/project/src/o.ts'], unreadable: false }])
+  }
+  expect(read('echo x 2>&1 >&2 | cat')).toEqual({ targets: [], unreadable: false })
+  expect(read('echo "a > b" \\> c')).toEqual({ targets: [], unreadable: false })
+  expect(read('sed -n 1p src/o.ts && grep -rn x src')).toEqual({ targets: [], unreadable: false })
+  expect(read('install -d src/a src/b')).toEqual({ targets: ['/project/src/a', '/project/src/b'], unreadable: false })
+  expect(read('mv -t src/dest src/a.ts')).toEqual({ targets: ['/project/src/a.ts', '/project/src/dest'], unreadable: false })
+  expect(read('find src/gen -name "*.ts" -delete')).toEqual({ targets: ['/project/src/gen'], unreadable: false })
+  expect(read('find src -name x -exec rm {} +').targets).toContain('/project/src')
+  expect(read('find src -name x -exec grep y {} +')).toEqual({ targets: [], unreadable: false })
+  expect(read('git checkout HEAD -- src/a.ts src/b.ts')).toEqual({ targets: ['/project/src/a.ts', '/project/src/b.ts'], unreadable: false })
+  expect(read('git restore --staged src/a.ts && git rm -q src/b.ts')).toEqual({ targets: ['/project/src/a.ts', '/project/src/b.ts'], unreadable: false })
+  expect(read('git -c core.pager=cat mv src/a.ts src/b.ts')).toEqual({ targets: ['/project/src/a.ts', '/project/src/b.ts'], unreadable: false })
+  expect(read('git checkout -b topic && git status && git log -- src/a.ts')).toEqual({ targets: [], unreadable: false })
+  expect(read('git -C /elsewhere checkout -- src/a.ts')).toEqual({ targets: [], unreadable: true })
+  expect(read('echo x > "$TMPDIR/a" && mkdir -p ${TMPDIR}/b')).toEqual({ targets: [], unreadable: false })
+  expect(read('echo x > $TMPDIR/../a').unreadable).toBe(true)
+  expect(read('echo x > src/$TMPDIR/a').unreadable).toBe(true)
+  expect(read(`perl -pi -e 's/a/b/' src/o.ts`)).toEqual({ targets: ['/project/src/o.ts'], unreadable: false })
+  expect(read('sed -i.bak s/a/b/ src/o.ts')).toEqual({ targets: ['/project/src/o.ts'], unreadable: false })
+  expect(read('chown -R me:staff src/o.ts')).toEqual({ targets: ['/project/src/o.ts'], unreadable: false })
+  expect(read('cp -t src/dest a b')).toEqual({ targets: ['/project/src/dest'], unreadable: false })
+  for (const command of ['ls | xargs rm', 'rm -f src/*.orig', 'touch ~/x', 'export TMPDIR=/project/src; echo x > $TMPDIR/a']) {
+    expect([command, read(command).unreadable]).toEqual([command, true])
+  }
+})
+
+test('bashWriteTargets follows only leading literal cd statements and reads any other change of folder as unreadable', () => {
+  const read = (command: string) => bashWriteTargets(command, '/project')
+  // A `cd` that may have failed leaves the shell where it was: both folders are checked.
+  expect(read('cd /tmp/nope; echo x > src/o.ts')).toEqual({ targets: ['/project/src/o.ts', '/tmp/nope/src/o.ts'], unreadable: false })
+  expect(read('cd src && echo x > a.ts; echo y > b.ts')).toEqual({ targets: ['/project/src/a.ts', '/project/src/b.ts', '/project/b.ts'], unreadable: false })
+  expect(read('cd src && cd gen > /dev/null && rm a.ts')).toEqual({ targets: ['/project/src/gen/a.ts'], unreadable: false })
+  expect(read('cd src && bash -c "rm a.ts"')).toEqual({ targets: ['/project/a.ts', '/project/src/a.ts'], unreadable: false })
+  for (const command of ['cd src/alice && cd -P .. && echo x > b.ts', '{ cd src/alice; echo x > ../bob/x.ts; }', '(cd /tmp); echo x > src/o.ts',
+    '( true; cd /tmp && true ); echo x > src/o.ts', 'true; cd /tmp && echo x > src/o.ts', 'pushd /tmp && echo x > src/o.ts',
+    'command cd /tmp && rm src/o.ts', 'cd - && rm o.ts', 'cd "$D" && rm o.ts', 'cd && rm o.ts', 'f(){ cd /tmp; }; f; rm src/o.ts',
+    `eval "cd /tmp"; rm src/o.ts`, `bash -c 'cd /tmp && rm o.ts'`, 'env -C /tmp rm o.ts', 'cd /tmp | cat; rm src/o.ts']) {
+    expect([command, read(command)]).toEqual([command, { targets: [], unreadable: true }])
+  }
+  // An absolute target needs no folder.
+  expect(read('(cd sub && make) > /tmp/log; rm /project/src/o.ts')).toEqual({ targets: ['/tmp/log', '/project/src/o.ts'], unreadable: false })
 })
 
 test('unified visual polish: 51x34 member bees, detailIconOf mapping, smooth bee/hive easing, and layered graph trails', () => {

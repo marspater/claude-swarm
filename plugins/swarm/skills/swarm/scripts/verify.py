@@ -1174,7 +1174,7 @@ def same_plan(plan, candidate):
             and ("--no-checks" in flags) == bool(candidate.get("no_checks"))
             and (given["--base"] or [None])[-1] == candidate.get("onto")
             and list(allowances(given["--allow"] or None)) == list(candidate.get("allowed") or [])
-            and symlinks == list(candidate.get("symlinks") or [])
+            and list(symlinks) == list(candidate.get("symlinks") or [])
             and ("--baseline-diff" in flags) == bool(candidate.get("baseline")))
 
 
@@ -1456,27 +1456,51 @@ def drop_stale(run, project, previous):
     # tested and stays, and nothing outside this run's folder is ever removed.
     stale = Path(previous.get("worktree") or "") if isinstance(previous, dict) and not previous.get("accepted") else None
     if stale and stale.parent == run and stale.name.startswith("integration-") and stale.exists():
-        cand_dir = Path(previous.get("path") or stale)
-        try:
-            cand_dir.resolve().relative_to(stale.resolve())
-        except ValueError:
-            cand_dir = None
-        if cand_dir is not None:
-            for name in previous.get("symlinks") or ():
-                link = cand_dir / name
-                if os.path.islink(link):
-                    link.unlink()
+        unlink_candidate(previous)
         if not remove_checkout(project, stale, previous.get("commit")):
             print(f"The checkout of the candidate this one replaces is kept at {stale}: it holds changes, files or commits of its own, "
                   "which removing it would lose", file=sys.stderr)
 
 
+def remove_symlinks(folder, symlinks):
+    """Take the --symlink links out of FOLDER, a checkout's project folder, so that Git reads the checkout as it made
+    it. Only ever a link, never what it points to; one that cannot be removed stays, and the checkout is then kept as
+    one holding a file of its own."""
+    for name in symlinks or ():
+        if not isinstance(name, str) or name in ("", ".", "..") or "/" in name or os.sep in name:
+            continue  # a top-level name, as `validate_symlinks` let it in: nothing else is ever looked for
+        link = Path(folder) / name
+        try:
+            if link.is_symlink():
+                link.unlink()
+        except OSError:
+            pass
+
+
+def unlink_candidate(candidate):
+    """`remove_symlinks` in CANDIDATE's own checkout, and only where its folder lies inside its worktree."""
+    worktree, folder = candidate.get("worktree"), candidate.get("path")
+    if not (candidate.get("symlinks") and worktree and folder):
+        return
+    try:
+        Path(folder).resolve().relative_to(Path(worktree).resolve())
+    except (ValueError, OSError):
+        return
+    remove_symlinks(folder, candidate["symlinks"])
+
+
+def plan_symlinks(plan):
+    """The --symlink names of a recorded plan, as `prepare --when-ready` validated them."""
+    return [value for key, _, value in (argument.partition("=") for argument in (plan or [])[1:]) if key == "--symlink"]
+
+
 def validate_symlinks(project, raw_symlinks):
-    """Validate --symlink values: ignored top-level folder names in PROJECT, no '..', never .git or .swarm."""
+    """Validate --symlink values: ignored top-level folder names in PROJECT, no '..', never .git or .swarm (in any
+    case: a volume that ignores case reads .SWARM as the run data)."""
     seen = []
     for raw in raw_symlinks or ():
         name = raw.strip().rstrip("/")
-        if not name or name.startswith("/") or "/" in name or ".." in name or name in {".", ".git", ".swarm"}:
+        if not name or name.startswith("/") or "/" in name or ".." in name or name.lower() in {".", ".git", ".swarm"}:
             raise ValueError(f"--symlink {raw!r} must be a top-level folder name, not .git or .swarm")
         if not (project / name).is_dir():
             raise ValueError(f"--symlink {name!r} does not exist as a directory in {project}")
@@ -2065,11 +2089,8 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
             for index in asked:
                 verdicts.setdefault(index, (False, "the base could not be checked: %s" % error))
         finally:
-            if work is not None and symlinks:
-                for name in symlinks:
-                    link = work / name
-                    if os.path.islink(link):
-                        link.unlink()
+            if work is not None:
+                remove_symlinks(work, symlinks)
             if baseline.exists():
                 git(project, "worktree", "remove", "--force", str(baseline), optional=True)
             # Gone, or never a worktree (Git could not add it) and so removed with the temporary folder.
@@ -2134,7 +2155,7 @@ def start_check(project, command, log, output_dir, root):
     return entry
 
 
-def start_apart(run, project, head, commands, measure):
+def start_apart(run, project, head, commands, measure, symlinks=()):
     """MEASURE(command, folder, root) for each of COMMANDS in a checkout of HEAD made for them and removed after, so
     nothing they write reaches the user's folder: {command: entry}, each {"skipped": why} when no checkout could be
     made. Named `baseline-…` and recorded so: `prune` treats one a killed prepare left as it treats a baseline's."""
@@ -2152,6 +2173,7 @@ def start_apart(run, project, head, commands, measure):
             folder = work / project.resolve().relative_to(found[0])
             if not folder.is_dir():
                 raise ValueError("the project folder is not in commit %s" % head[:12])
+            apply_symlinks(project, folder, symlinks)  # as the gate's own checkout has them; removed with the checkout
             for command in commands:
                 entries[command] = measure(command, folder, work)
                 entries[command].pop("changed", None)  # in a checkout thrown away: nothing of the user's
@@ -2166,7 +2188,7 @@ def start_apart(run, project, head, commands, measure):
     return entries
 
 
-def start_checks(run, project, commands, onto=None, apart=()):
+def start_checks(run, project, commands, onto=None, apart=(), symlinks=()):
     """Each quick check, run once in PROJECT on the commit the run starts from, before any member's work: {command:
     {"exit": code, "log": path, "digest": d} or {"skipped": why}} under that commit's id. The commands in APART (the
     gate's) run in a checkout of that commit of their own, as the gate runs them, never in the user's folder, and so
@@ -2199,7 +2221,7 @@ def start_checks(run, project, commands, onto=None, apart=()):
         for command in todo:
             if command not in apart:
                 measure(command, project, root)
-        record["checks"].update(start_apart(run, project, head, [c for c in todo if c in apart], measure))
+        record["checks"].update(start_apart(run, project, head, [c for c in todo if c in apart], measure, symlinks))
     atomic_write(path, json.dumps(record, indent=2))
     return record
 
@@ -2822,12 +2844,21 @@ def run_gate_commands(run, project, gate, cmds, base, folder):
                  "mode": "isolated", "baseline": False}
     if base:
         synthetic["base"] = base
+    # The folders the plan links into its candidate, linked here too: a gate command that needs one fails without it.
+    symlinks = plan_symlinks(planned(str(run)))
+    try:
+        apply_symlinks(project, folder, symlinks)
+    except (ValueError, OSError):
+        return [], GATE_CHECKOUT
     logs, number, output_dir = attempt_logs(run, synthetic)
 
     def on_start(process):
         mark_gate_running(run, name, token, process)
 
-    results, _ = run_checks(synthetic, logs, number, output_dir, timeout, deadline, on_start, detached=True)
+    try:
+        results, _ = run_checks(synthetic, logs, number, output_dir, timeout, deadline, on_start, detached=True)
+    finally:
+        remove_symlinks(folder, symlinks)  # before the checkout is read for what the commands changed
     work = run / f"gate-{name}"
     settle(results, {}, gate_started_failing(run, project, commit, results,
                                              [str(work), str(work.resolve()), str(output_dir)]))
@@ -3518,6 +3549,8 @@ def accept(run, project, identifier):
     if guidance:
         print(guidance)
     integration = candidate.get("worktree") or candidate["path"]
+    if candidate["mode"] == "isolated":
+        unlink_candidate(candidate)
     if candidate["mode"] == "isolated" and not remove_checkout(project, Path(integration), candidate["commit"]):
         print(f"Integration checkout retained at {integration}")
 
@@ -3656,7 +3689,7 @@ def main():
                 planned = True
                 start_cmds = quick + [cmd for _, cmd in gates if cmd not in quick]
                 apart = [cmd for _, cmd in gates if cmd not in quick]
-                record = start_checks(run, project, start_cmds, args.base, apart) if start_cmds else {"checks": {}}
+                record = start_checks(run, project, start_cmds, args.base, apart, symlinks) if start_cmds else {"checks": {}}
                 for command in start_cmds:
                     entry = record["checks"][command]
                     if "skipped" in entry:
