@@ -783,52 +783,6 @@ test('only Swarm-origin notices get the Swarm transcript label', async $ => {
   await typed.unmount()
 })
 
-test('a restored run enforces the chosen backend for new workers', async ($, on) => {
-  const run = '/project/.swarm/demo-20261116-101010'
-  let backend = 'subagents'
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, event) => ({ cwd: event.cwd }))
-  on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('process.run', (_, event) => ({
-    value: {
-      exitCode: 0, stdout: event.argv.includes('restore') ? run : '', stderr: '',
-      isStdoutTruncated: false, isStderrTruncated: false,
-    },
-  }))
-  on('fs.read', (_, event) => ({
-    value: event.path === `${run}/members.json` ? JSON.stringify({ members: {
-      coordinator: { backend }, parser: {},
-      explorer: { profile: 'explorer' }, investigator: { profile: 'investigator' }, architect: { profile: 'architect' },
-    } }) : '',
-  }))
-  on('agent.spawn', () => ({ model: 'sonnet', agentId: 'started' }))
-  mock.clock(on)
-
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  const spawn = {
-    tool_use_id: 'fixture',
-    prompt: 'Use the board.',
-    description: '@parser: read the brief',
-    subagentType: 'swarm:worker',
-    provider: { plugin: 'swarm', tier: 'core' as const },
-    parentModel: 'sonnet',
-    background: true,
-    fork: false,
-  }
-  expect((await $.agent.spawn({ ...spawn, isTeammate: true })).deny).toContain('Omit name')
-  expect((await $.agent.spawn(spawn)).agentId).toBe('started')
-  backend = 'native'
-  expect((await $.agent.spawn(spawn)).deny).toContain('native Agent Teams')
-  expect((await $.agent.spawn({ ...spawn, isTeammate: true })).agentId).toBe('started')
-  for (const profile of ['explorer', 'investigator', 'architect']) {
-    const specialist = { ...spawn, description: `@${profile}: read the brief`, subagentType: `swarm:${profile}` }
-    expect((await $.agent.spawn(specialist)).deny).toContain('native Agent Teams')
-    expect((await $.agent.spawn({ ...specialist, isTeammate: true })).agentId).toBe('started')
-  }
-})
-
-
 test('a read-only specialist can report to the board under its own assignment', async ($, on) => {
   const directory = '/project/.swarm/demo-20261116-101010'
   const agents = [
@@ -2926,12 +2880,12 @@ test('a pause nobody made in front of the coordinator is told to it once, and a 
   expect(stored.teammates).toEqual({ a9: 'art@team', b2: 'bob@team' })
 })
 
-test('session.send relays specialist wakes, gates on budget/pause, and matches native teammates', async ($, on) => {
+test('session.send relays specialist wakes and gates on budget/pause', async ($, on) => {
   const run = '/project/.swarm/demo-20261116-101010'
-  const scout = { role: 'worker', profile: 'explorer', writes: '0', id: 'scout@team', last_read_seq: 0 }
+  const scout = { role: 'worker', profile: 'explorer', writes: '0', id: 'scout-1', last_read_seq: 0 }
   const state: { members: Record<string, unknown>; paused?: string; closed?: boolean; limits?: Record<string, string>; usage?: { tokens: Record<string, number> } } = {
     members: {
-      coordinator: { backend: 'native', last_read_seq: 0 },
+      coordinator: { last_read_seq: 0 },
       scout,
     },
   }
@@ -2962,26 +2916,26 @@ test('session.send relays specialist wakes, gates on budget/pause, and matches n
   mock.clock(on)
 
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  const res = await $.session.send({ to: 'scout', text: `  ${wakeMessage(4)}\n`, origin: { kind: 'model' } } as never)
+  const res = await $.session.send({ to: 'scout-1', text: `  ${wakeMessage(4)}\n`, origin: { kind: 'model' } } as never)
   expect(res.isDelivered).toBe(true)
-  expect(commands).toContain('claim scout scout@team 4')
+  expect(commands).toContain('claim scout scout-1 4')
   expect(commands).toContain('woke scout 4 0123456789abcdef0123456789abcdef')
   // the relay is a wake of its own in the debug log, named by the post that caused it
   expect(commands).toContain(`event wake ${JSON.stringify({ member: 'scout', trigger: 'relay', source: '#4' })}`)
 
   scout.last_read_seq = 4
-  const stale = await $.session.send({ to: 'scout', text: wakeMessage(4), origin: { kind: 'model' } } as never)
+  const stale = await $.session.send({ to: 'scout-1', text: wakeMessage(4), origin: { kind: 'model' } } as never)
   expect(stale).toEqual({ isDelivered: false, reason: '@scout already read through #4.' })
-  expect(commands.filter(command => command === 'claim scout scout@team 4')).toHaveLength(1)
+  expect(commands.filter(command => command === 'claim scout scout-1 4')).toHaveLength(1)
 
   readDuringClaim = true
-  const caughtUp = await $.session.send({ to: 'scout', text: wakeMessage(5), origin: { kind: 'model' } } as never)
+  const caughtUp = await $.session.send({ to: 'scout-1', text: wakeMessage(5), origin: { kind: 'model' } } as never)
   expect(caughtUp).toEqual({ isDelivered: false, reason: '@scout already read through #5.' })
-  expect(commands).toContain('claim scout scout@team 5')
+  expect(commands).toContain('claim scout scout-1 5')
   expect(sends).toBe(1)
 
   state.paused = 'awaiting coordinator'
-  const blocked = await $.session.send({ to: 'scout', text: wakeMessage(6), origin: { kind: 'model' } } as never)
+  const blocked = await $.session.send({ to: 'scout-1', text: wakeMessage(6), origin: { kind: 'model' } } as never)
   expect(blocked.isDelivered).toBe(false)
 })
 
@@ -3722,12 +3676,12 @@ test('a replacement is not started while the member it replaces is still running
   expect(started.agentId).toBe('new')
 })
 
-test('hardening: native retired enforcement, immediate sync after coordinator commands, and zombie replace notice', async ($, on) => {
+test('hardening: retired enforcement, immediate sync after coordinator commands, and zombie replace notice', async ($, on) => {
   const state: Record<string, unknown> = {
-    title: 'Native swarm',
+    title: 'Swarm',
     members: {
-      coordinator: { role: 'coordinator', backend: 'native', last_read_seq: 1 },
-      parser: { role: 'worker', id: 'parser@demo', killed: '1', last_read_seq: 1 },
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      parser: { role: 'worker', id: 'tm-1', killed: '1', last_read_seq: 1 },
       worker: { role: 'worker', id: 'w-1', last_read_seq: 1 },
     },
   }
@@ -3738,7 +3692,7 @@ test('hardening: native retired enforcement, immediate sync after coordinator co
   on('process.run', (_, e) => answer(board(e)))
   on('agent.list', () => ({
     value: [
-      { id: 'tm-1', teammateId: 'parser@demo', description: '@parser', type: 'swarm:worker', status: 'waiting' },
+      { id: 'tm-1', description: '@parser', type: 'swarm:worker', status: 'waiting' },
       { id: 'w-1', description: '@worker', type: 'swarm:worker', status: 'waiting' },
     ] as never,
   }))
@@ -12579,3 +12533,12 @@ for (const [window, fireAt] of [[200_000, 150_000], [1_000_000, 180_000]] as con
     expect(stages.filter(s => s.stage === 'owed')).toEqual([{ stage: 'owed', held: fireAt, least: fireAt }])
   })
 }
+
+test('/swarm:swarm --native-teams answers with the removal notice', async ($, on) => {
+  owning(on, { board: () => '', roster: () => JSON.stringify({ members: { coordinator: { role: 'coordinator' } } }) })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await clock.advance(0)
+  const out = await $.skill.prompt({ pluginName: 'swarm', skill: 'swarm:swarm', text: '/swarm:swarm --native-teams fix it' } as never)
+  expect(out.text).toContain('removed --native-teams in 0.5.5')
+})

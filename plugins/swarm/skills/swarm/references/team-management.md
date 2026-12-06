@@ -9,9 +9,8 @@ You are the coordinator. The roster in `<run>/members.json` is the team: who exi
 | `role` | `worker` (default), `verifier`, `coordinator` | `role=verifier` when registering a verifier |
 | `reviews` | On a verifier: the workers whose `READY` it reviews as each arrives, while that worker's context is still warm, instead of once the last worker is ready. Each early review is one verifier wake, so it pays from about three writers. Attention lists the verifier as unstarted from the first such `READY`: start it then | `reviews=<a,b>` or `reviews=all` when registering the verifier; `reviews=` clears it |
 | `profile` | The agent type behind a specialist (`explorer`, `investigator`, `architect`) or a `designer` | `profile=<type>` with `writes=0` for a specialist; `profile=designer` for a designer, which writes files |
-| `backend` | `native` on the coordinator's own entry when the run uses native Agent Teams (`native-teams.md`); the plugin then expects named teammates. Nothing else is set on the coordinator | `BOARD member coordinator backend=native`, before any member starts |
 | `paths` | The files and folders a writer may edit, relative to the project folder, separated by commas. The board refuses a path that another active writer claims, or a folder that holds one. In a shared checkout, hooks enforce `paths=` on edits (blocking writes to another writer's paths, outside the member's own `paths=`, or inside `.swarm/`), and `ready` refuses a commit that changes a file outside them or inside another writer's claim. A successor made with `replace` inherits them | `paths=Sources/Feed,Tests/FeedTests.swift` at registration, before the brief |
-| `consult` | Marks an architect that advises you on one question. Verification ignores it, so it never blocks or voids a candidate | `consult=1` at registration; `killed=1` once it has answered (in native mode, request teammate shutdown too) |
+| `consult` | Marks an architect that advises you on one question. Verification ignores it, so it never blocks or voids a candidate | `consult=1` at registration; `killed=1` once it has answered |
 | `writes` | `0` for a member that changes no files | You, for read-only members |
 | `group` | A numbered pool's name, reached with `@<group>` | `group=fix` |
 | `depends` | Members whose `READY` this one waits for. For workers only: a verifier waits for no member | `depends=a,b`; must stay acyclic |
@@ -33,7 +32,6 @@ Changing a member's assignment scope withdraws its previous report and asks it t
 Spawn all members of a stage in one message so they start together, in the background, exactly as step 6 of the `swarm` skill gives it: that step is the one place the Agent call's fields and the launch prompt are written down.
 
 - **Default mode:** omit `name`. Record the returned agent id.
-- **Native teams mode** (`--native-teams`, and only when the session has agent teams): as `native-teams.md` gives it: pass the roster name as `name`, do not pass worktree isolation, and record the teammate address Claude returns. Native mode shares one workspace.
 
 The hooks record each address when its agent starts. Check `BOARD status` after the spawn: for a member with no id (the hooks are not loaded, or missed it), record it at once with `BOARD member <name> id=<id>`. A member without an id cannot be woken, and `BOARD wake` keeps listing it.
 

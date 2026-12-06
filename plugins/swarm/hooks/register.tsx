@@ -385,9 +385,9 @@ function capCwd(member: Roster[string], agentId: string): string | undefined {
 }
 
 /** Whether a member works in the run's shared checkout, as its roster entry or its start says; unknown reads as not. */
-function inSharedCheckout(member: Roster[string], agentId: string, members: Roster): boolean {
+function inSharedCheckout(member: Roster[string], agentId: string, _members?: Roster): boolean {
   const isIsolated = member.isolated === '1' || isolatedAgents.has(agentId)
-  return !isIsolated && (member.isolated === '0' || sharedAgents.has(agentId) || members.coordinator?.backend === 'native')
+  return !isIsolated && (member.isolated === '0' || sharedAgents.has(agentId))
 }
 
 /** How a capped writer reports: a shared-checkout one leaves its edits in place, any other commits them first. */
@@ -1375,7 +1375,6 @@ async function deliver(
   const isStale = () => epoch !== generation || rev < appliedRev
   const script = `${$.plugin.root}/skills/swarm/scripts/board.py`
   const results = { pending: false, exhausted: [] as string[], relay: [] as SpecialistWake[], unaddressed: [] as typeof unaddressed }
-  const native = roster.coordinator?.backend === 'native'
   const toWake: { name: string; id: string; seq: number }[] = []
   for (const [name, member] of Object.entries(roster)) {
     if (epoch !== generation) break
@@ -1426,7 +1425,7 @@ async function deliver(
         const status = findAgent(agents, id)?.status
         if (status === 'pending' || status === 'running') continue
       }
-      results.relay.push({ name, id, seq, attempts: claim?.attempts ?? 0, told: member.told?.times ?? 0, native })
+      results.relay.push({ name, id, seq, attempts: claim?.attempts ?? 0, told: member.told?.times ?? 0, native: false })
       continue
     }
     toWake.push({ name, id, seq })
@@ -1447,7 +1446,7 @@ async function deliver(
       results.pending = true
       try {
         const text = `New board mentions through #${seq}. Run: python3 ${shellQuote(script)} ${shellQuote(dir)} read ${name}`
-        const { isDelivered } = await $.session.send({ to: native ? teammateName(id) : { agentId: id }, text })
+        const { isDelivered } = await $.session.send({ to: { agentId: id }, text })
         if (isDelivered) {
           // A failure the board routed to this member is that wake's cause, by the post's `route` field.
           const hit = posts.find(post => post.seq === seq)
@@ -4527,9 +4526,8 @@ export const register: Register = on => {
     }).catch(() => undefined)
     const state = await readState()
     if (!state) return { isDelivered: false, reason: 'Swarm could not read the run state. Retry after checking the board.' }
-    const native = state.members.coordinator?.backend === 'native'
     const matches = Object.entries(state.members).filter(([, member]) => member.id && !member.killed && !member.paused &&
-      SPECIALISTS.includes(member.profile ?? '') && (member.id === e.to || (native && teammateName(member.id) === e.to)))
+      SPECIALISTS.includes(member.profile ?? '') && member.id === e.to)
     const [name, member] = matches.length === 1 ? matches[0]! : []
     const budget = budgetOf(state)
     if (!name || !member?.id || state.closed || state.paused || (budget > 0 && tokensUsed(state.usage?.tokens) >= budget)) {
@@ -4828,10 +4826,10 @@ export const register: Register = on => {
         if (isUnrecorded && named && again.agentId) {
           const hasIsolation = spawnIsolations.has(e.tool_use_id)
           const iso = resumed?.isolated === '1' || isolatedAgents.has(again.agentId) || (e.resume && isolatedAgents.has(e.resume.agentId)) ||
-            (hasIsolation && !e.isTeammate && spawnIsolations.get(e.tool_use_id) === 'worktree')
+            (hasIsolation && spawnIsolations.get(e.tool_use_id) === 'worktree')
             ? '1'
             : resumed?.isolated === '0' || sharedAgents.has(again.agentId) || (e.resume && sharedAgents.has(e.resume.agentId)) ||
-              hasIsolation || e.isTeammate || state.members.coordinator?.backend === 'native'
+              hasIsolation
               ? '0'
               : undefined
           const startedArgs = ['started', named, again.teammateId ?? again.agentId, '']
@@ -4851,13 +4849,8 @@ export const register: Register = on => {
         }
         return again
       }
-      const native = state.members.coordinator?.backend === 'native'
-      if (native !== (e.isTeammate === true)) {
-        return {
-          deny: native
-            ? 'This run uses native Agent Teams. Enable Agent Teams and launch a named teammate without call-level worktree isolation.'
-            : 'This run uses background subagents. Omit name from the Agent call.',
-        }
+      if (e.isTeammate === true) {
+        return { deny: 'Swarm uses background subagents (native Agent Teams was removed in 0.5.5). Omit name from the Agent call.' }
       }
       // The model a member really starts on must be the one the roster and the run's limits allow:
       // a model= on the roster that the Agent call forgets would otherwise run on the type's default.
@@ -5003,7 +4996,7 @@ export const register: Register = on => {
         }
         // The table decides, not the session's alias or the agent file: a family name becomes the newest model
         // of that family, and a call that names no model gets its type's default.
-        const background = !e.isTeammate ? true : e.background
+        const background = true
         const started = await next(
           modelToUse !== e.model || background !== e.background || advisorNote
             ? { ...e, model: modelToUse, background, prompt: e.prompt + advisorNote }
@@ -5021,10 +5014,10 @@ export const register: Register = on => {
             return { model: started.model }
           }
           const hasIsolation = spawnIsolations.has(e.tool_use_id)
-          const isIsolated = hasIsolation && !e.isTeammate && spawnIsolations.get(e.tool_use_id) === 'worktree'
+          const isIsolated = hasIsolation && spawnIsolations.get(e.tool_use_id) === 'worktree'
           const address = started.teammateId ?? started.agentId
           const startedArgs = ['started', named, address, member.id ?? '']
-          if (hasIsolation || e.isTeammate) startedArgs.push(isIsolated ? 'isolated=1' : 'isolated=0')
+          if (hasIsolation) startedArgs.push(isIsolated ? 'isolated=1' : 'isolated=0')
           if (!(await recordedAddress(owned, startedArgs, launchIsCurrent))) {
             await retireLateSpawn($, started.agentId, started.teammateId)
             return { model: started.model }
@@ -5035,7 +5028,7 @@ export const register: Register = on => {
           if (started.model) agentModels.set(started.agentId, started.model)
           rosterMiss = undefined
           if (started.teammateId) learnTeammate($, started.agentId, started.teammateId)
-          if (hasIsolation || e.isTeammate) {
+          if (hasIsolation) {
             if (isIsolated) isolatedAgents.add(started.agentId)
             else sharedAgents.add(started.agentId)
           }
@@ -5460,6 +5453,10 @@ export const register: Register = on => {
   // A run that was killed gives the swarm skill's text back only to a new /swarm:swarm.
   on('skill.prompt', ($, e, next) => {
     if (e.pluginName !== $.plugin.name || !/^(?:swarm:)?(?:swarm|plan)$/.test(e.skill)) return next(e)
+    if (/^(?:swarm:)?swarm$/.test(e.skill) && (/--native-teams\b/.test(e.text) || /--native-teams\b/.test(commandArgs))) {
+      commandArgs = ''
+      return { text: 'Swarm removed --native-teams in 0.5.5; run /swarm:swarm without it.' }
+    }
     if (killedRun && /^(?:swarm:)?swarm$/.test(e.skill)) {
       return { text: 'The Swarm run of this conversation was ended with /swarm-kill: you are an ordinary assistant again, and run no board command and start no member unless the user starts a new run with /swarm:swarm.' }
     }

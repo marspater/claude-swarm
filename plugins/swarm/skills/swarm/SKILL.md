@@ -1,6 +1,6 @@
 ---
 description: "Run named worker agents in parallel on a shared board with a verifier for diffs and tests. Best for tasks that split cleanly across files or questions; uses quota faster. Usage: /swarm:swarm <task>"
-argument-hint: "[--native-teams (experimental)] <task, and how to check it>"
+argument-hint: "<task, and how to check it>"
 disable-model-invocation: true
 effort: medium
 allowed-tools: mcp__swarm__board, Bash(python3 ${CLAUDE_SKILL_DIR}/scripts/board.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/skills/swarm/scripts/board.py *), Bash(python3 ${CLAUDE_SKILL_DIR}/scripts/verify.py *), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/skills/swarm/scripts/verify.py *), Read(${CLAUDE_SKILL_DIR}/references/*), Read(${CLAUDE_PLUGIN_ROOT}/skills/swarm/references/*), Read(${CLAUDE_PLUGIN_ROOT}/agents/*)
@@ -34,7 +34,6 @@ These references are yours alone, and each one costs you context, so read one on
 | `agent-types.md` | Before step 2, only when a piece may need something other than a worker and a verifier: a designer, a specialist, a built-in agent, or another plugin's agent |
 | `messaging.md` | When posts are not reaching members, or for a protocol edge case: `re #N`, `FINDING`, a verdict's or a READY's fields |
 | `team-management.md` | When you add, replace or remove a member, when a member is stuck, after a restart or compaction, and when you close the run |
-| `native-teams.md` | Before step 1, only when the invocation starts with `--native-teams` (experimental): follow it wherever it differs from this skill |
 | `rlm.md` | Only when a piece means reading, in full, content over about 5,000 lines or 50K tokens: a log, a data export, a long document or a whole codebase |
 
 Never paste these into a member's prompt or brief: everything a member needs is in its own instructions and its brief. Each member type preloads its own role skill (`implementing`, `verifying`, `design-craft`, `exploring`, `investigating`, `architecting`); those are not yours to load.
@@ -97,7 +96,7 @@ EOF
 
 ## Start the swarm
 
-Before `init`, check that a swarm fits. When the task is one file, one question, a change that fits in a sentence, or one problem whose parts must change together, tell the user a single agent is cheaper and ask whether to run a swarm anyway. Ask, never refuse, and go on at once when the task or the user already insists on a swarm. A `/swarm:plan` result already in this conversation that the user accepted is the starting split: check it against the code, do not redo it. Use background subagents; if the invocation starts with `--native-teams`, Read `native-teams.md` first. Never change the session's global settings as part of a swarm.
+Before `init`, check that a swarm fits. When the task is one file, one question, a change that fits in a sentence, or one problem whose parts must change together, tell the user a single agent is cheaper and ask whether to run a swarm anyway. Ask, never refuse, and go on at once when the task or the user already insists on a swarm. A `/swarm:plan` result already in this conversation that the user accepted is the starting split: check it against the code, do not redo it. Use background subagents. Never change the session's global settings as part of a swarm.
 
 1. **Create and bind the run.** Pick a short kebab-case name for the folder that says what the run does, and call the board with `action: "init"`, `name` and `title`. The title is the team's name, then a colon and the task in a few words: `Clusterfuck Colony: verify the Xcode migration`. Invent the team name fresh for every run: swarm or hive themed, edgy and funny at once, with some sarcasm. The register runs from mildly hostile (`EpiPen Not Included`, `Unpaid Interns With Stingers`, `Gaslight, Gatekeep, Pollinate`) to unhinged and accurate (`Hive Mind, Zero Thoughts`, `Buzzed & Unsupervised`, `Sting First, Fix Shit Later`, `Token-Burning Bastards`). Profanity is welcome; slurs and real people's names are not. Do not reuse these examples. The name lives in the title, the pane and your replies. It never goes into a commit message, a branch name, a pull request, or a file in the project. Use the exact folder it prints as `<run>`. If `init` fails, tell the user what came back and stop. With the tool, `init` binds this conversation to the run. With the Bash fallback, follow `init` with `read coordinator` in its own Bash call, using the full command and run path. Never delete or move a folder under `.swarm` yourself, during housekeeping included: `python3 <script> <project>/.swarm prune` is the only cleanup, and it keeps what a later look at the run needs. If a Swarm notice says this conversation is already long, pass that on and ask before you start anyone: every wake re-reads the whole conversation.
 

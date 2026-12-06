@@ -591,9 +591,9 @@ def scenario():
         run(edge, "post", "a", "--ask", "@coordinator FINDING is it the cache?")
         assert [i["seq"] for i in json.loads(run(edge, "attention", "--json"))["items"] if i["kind"] == "question"] == [6]
         run(edge, "post", "coordinator", "--re=6", "@a no")
-        # the coordinator is the conversation: only its backend is set on the roster
+        # the coordinator is the conversation itself
         run(edge, "member", "coordinator", "model=opus", ok=False)
-        run(edge, "member", "coordinator", "backend=native")
+        run(edge, "member", "coordinator", "backend=native", ok=False)
         run(edge, "member", "a", "group=all", ok=False)
         run(edge, "member", "a", "group=Fix", ok=False)
         run(edge, "member", "a", "group=b", ok=False)  # a member's name
@@ -9035,6 +9035,64 @@ class M4BoardTests(unittest.TestCase):
         st = json.loads(run(self.swarm, "stats", "--json"))
         mine = next(r for r in st["runs"] if r["name"] == os.path.basename(d))
         assert mine["milestones"][1]["started_context"] == 46275
+
+    def test_closed_native_roster_in_stats_and_not_live(self):
+        d = self._git_init("detached_checks=off")[0]
+        key = "e" * 64
+        run(d, "bind", key)
+        run(d, "member", "w", "id=w1")
+        run(d, "close")
+        state = saved(d)
+        state["members"]["coordinator"]["backend"] = "native"
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        st = json.loads(run(self.swarm, "stats", "--json"))
+        assert any(r["name"] == os.path.basename(d) and r["status"] == "closed" for r in st["runs"])
+        assert not run(self.swarm, "restore", key).strip()
+
+    def test_owner_post_names_failure_lines_and_keeps_plain_when_none(self):
+        _, git = self._git_init()
+        for expect_lines, content in [(True, "collecting...\nok\nFAILED a.py:12 - AssertionError\n" + "noise\n" * 100),
+                                      (False, "a.py just failed\n")]:
+            d = run(os.path.join(self.swarm, f"b2-{int(expect_lines)}"), "init", "B2").strip()
+            run(d, "member", "w", "paths=a.py")
+            git("checkout", "-b", f"w-branch-{expect_lines}")
+            with open(os.path.join(self.project, "a.py"), "w") as f:
+                f.write("one\n" + ("x\n" if not expect_lines else ""))
+            git("add", "a.py")
+            git("commit", "-q", "-m", "w edit")
+            rev = git("rev-parse", "HEAD")
+            git("checkout", "-q", "-")
+            run(d, "ready", "w", rev, stdin="edited a.py")
+            verify_py = os.path.join(os.path.dirname(os.path.dirname(__file__)), "skills", "swarm", "scripts", "verify.py")
+            subprocess.check_output(
+                [sys.executable, verify_py, d, self.project, "prepare", "isolated", "--check", "pytest"], text=True,
+            )
+            log_path = os.path.join(d, "check.log")
+            with open(log_path, "w") as f:
+                f.write(content)
+            with open(os.path.join(d, "verification.json")) as f:
+                table = json.load(f)
+            table["check"] = {
+                "token": "tok1",
+                "state": "code-failure",
+                "digest": table.get("digest"),
+                "exact": table.get("exact"),
+                "reason": "exit",
+                "results": [{"class": "unit", "command": "pytest", "exit": 1, "seconds": 1.0, "reason": "exit", "log": log_path}],
+            }
+            with open(os.path.join(d, "verification.json"), "w") as f:
+                json.dump(table, f)
+            run(d, "checks", "--owed")
+            with open(os.path.join(d, "board.jsonl")) as f:
+                board_posts = [json.loads(line) for line in f]
+            fails = [p for p in board_posts if p.get("outcome") == "fail"]
+            assert fails, board_posts
+            ev = fails[-1]["raised"][0]["evidence"]
+            if expect_lines:
+                assert "(lines 3)" in ev, ev
+            else:
+                assert "(lines " not in ev, ev
 
 
 if __name__ == "__main__":
