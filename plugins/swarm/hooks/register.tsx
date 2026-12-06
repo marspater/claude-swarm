@@ -6742,7 +6742,7 @@ export const register: Register = on => {
         // and place detail/verdict aligned opposite the action pills in the footer so every card border shares
         // the exact same compact height as @coordinator across all window widths.
         const detailInBody = member.detail !== '' && showCoordinatorUnavailable
-        const showFooterDetail = member.detail !== '' && !detailInBody
+        const showFooterDetail = HeaderArt !== undefined && member.detail !== '' && !detailInBody
         const handoverFile = typeof member.handover === 'number' && member.handover > 0
           ? `${shown.dir}/handovers/${member.name}-${member.handover}.json`
           : undefined
@@ -6756,11 +6756,9 @@ export const register: Register = on => {
 
         const footerStatus = showFooterDetail ? (
           <Box key={`detail-${member.name}`} flexDirection="row" alignItems="center" columnGap="xs" flexShrink={1} minWidth={0}>
-            {HeaderArt && (
-              <Box flexShrink={0}>
-                <HeaderArt source={semanticIcon(detailIconOf(member.detail, member.status, isBroken))} alt={member.detail} width={12} height={12} />
-              </Box>
-            )}
+            <Box flexShrink={0}>
+              <HeaderArt source={semanticIcon(detailIconOf(member.detail, member.status, isBroken))} alt={member.detail} width={12} height={12} />
+            </Box>
             <Text size="caption" weight="semibold" color={detailColor} dimColor={member.status === 'closed' && detailColor === undefined} wrap="truncate-end">
               {member.detail}
             </Text>

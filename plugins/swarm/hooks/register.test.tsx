@@ -12678,4 +12678,12 @@ test('pane visual consistency: uniform member card structure across coordinator 
   expect(await ui.find({ type: 'Text', text: /^Last report: READY \(#2\)$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^Its conversation is not available here\.$/ })).toBeDefined()
   await ui.unmount()
+
+  // Terminal renders each worker's detail once (no duplicate footer detail) while keeping coordinator's unavailable caption.
+  const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await term.press({ key: 'tab-members' })
+  expect(await term.findAll({ type: 'Text', text: /^Last report: READY \(#2\)$/ })).toHaveLength(1)
+  expect(await term.findAll({ type: 'Text', text: /^Last report: READY \(#3\)$/ })).toHaveLength(1)
+  expect(await term.findAll({ type: 'Text', text: /^Its conversation is not available here\.$/ })).toHaveLength(1)
+  await term.unmount()
 })
