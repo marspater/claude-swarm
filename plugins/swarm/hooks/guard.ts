@@ -1213,7 +1213,7 @@ const DEV_NULL = '/dev/null'
 const DD_OUTPUT = 'of='
 // The git subcommands whose operands are the files they rewrite or remove.
 const GIT_NAMES_FILES = new Set(['rm', 'mv', 'restore'])
-// Stands for `$TMPDIR` at the start of a decoded word: the temporary folder, wherever it is, which no checkout lies in.
+// Stands for `$TMPDIR` at the start of a decoded word until the hooks' TMPDIR replaces it; a link under it may lead into a checkout.
 const TEMP_DIR = '\u0003'
 // Leads a word its command writes as a whole tree (`rm -r dir`, `mv dir x`), where another member's claim inside it is written too.
 const TREE = '\u0004'
@@ -1261,6 +1261,8 @@ const MODE_RECURSIVE = /^(?:-[RHLPfhvc]*R[RHLPfhvc]*|--recursive)$/
 // Over-reads `perl -Mstrict`: its files are then checked, never let through.
 // https://regex101.com/?flavor=javascript&regex=%5E-%5BA-Za-z%5D%2Ai&flags=gm&testString=-i%0A-ni%0A-i.bak%0A-e%0A--quiet
 const IN_PLACE = /^-[A-Za-z]*i/
+// The in-place letter of sed and perl: the rest of its cluster is its backup suffix (`-i.bak`, `-ie`), never more options.
+const IN_PLACE_LETTER = 'i'
 // A git option that names another repository or work tree. Matches "-C", "--git-dir=/x", "--work-tree"; rejects "-c" and "--no-pager".
 // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-C%7C--git-dir%7C--work-tree%29&flags=gm&testString=-C%0A--git-dir%3D%2Fx%0A--work-tree%0A-c%0A--no-pager
 const GIT_ELSEWHERE = /^(?:-C|--git-dir|--work-tree)/
@@ -1279,6 +1281,42 @@ const WRAPPER_CHDIR = /(?:^|[\s/])(?:env|sudo)\s(?:[^;&|]*\s)?(?:-[A-Za-z]*[CD]|
 const SETS_TMPDIR = /\bTMPDIR=/
 // The length of the `$TMPDIR` or `${TMPDIR}` that opens WORD at AT; 0 for any other `$` form.
 const tmpDirLength = (word: string, at: number): number => TMPDIR_HEAD.exec(word.slice(at))?.[0].length ?? 0
+export const TMPDIR_NAME = 'TMPDIR'
+// The most folders a leading `cd` sequence is followed into; past it the folder is unknown (each `cd x;` doubles them).
+const MAX_FOLDERS = 8
+
+/**
+ * Whether TEXT spells TMPDIR anywhere but right after a `$` the shell expands (`'$TMPDIR'`, `\$TMPDIR`, `"$"TMPDIR`,
+ * `$'…'`). `shellWords` drops the quotes that tell those apart, so such a statement's `$TMPDIR` words are not read.
+ */
+function quotesTmpDir(text: string): boolean {
+  if (text.includes("$'")) return true
+  const expanding = new Set<number>()
+  let quote = ''
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    if (quote === "'") {
+      if (ch === "'") quote = ''
+    } else if (ch === '\\') i++
+    else if (ch === '$') expanding.add(i)
+    else if (ch === '"') quote = quote ? '' : '"'
+    else if (ch === "'" && !quote) quote = "'"
+  }
+  for (let at = text.indexOf(TMPDIR_NAME); at >= 0; at = text.indexOf(TMPDIR_NAME, at + 1)) {
+    if (!expanding.has(at - 1) && !(text[at - 1] === '{' && expanding.has(at - 2))) return true
+  }
+  return false
+}
+
+/** A word `shellWords` already unquoted, as a path: `$TMPDIR` at its head stands for the temporary folder, and any other expansion is unread. */
+function literalWord(word: string, quotedTmpDir: boolean): { value: string; unreadable: boolean } {
+  const head = tmpDirLength(word, 0)
+  const value = head ? TEMP_DIR + word.slice(head) : word
+  return { value, unreadable: (head > 0 && quotedTmpDir) || SHELL_EXPANSION.test(value) }
+}
+
+/** At most MAX_FOLDERS folders, else the one unknown folder. */
+const capped = (dirs: ReadonlySet<string | undefined>): ReadonlySet<string | undefined> => dirs.size > MAX_FOLDERS ? new Set([undefined]) : dirs
 // A word that changes the shell's folder, wherever a command may start: "cd x", "{ cd x", "f(){ cd x", "a && pushd b";
 // not "abcd", "src/cd/x" or "cd.ts". Over-reads "echo cd": the command is then refused, never let through.
 // https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5B%5Cs%3B%26%7C%28%7B%21%5D%29%28%3F%3Acd%7Cpushd%7Cpopd%29%28%3F%3D%5B%5Cs%3B%26%7C%29%5D%7C%24%29&flags=gm&testString=cd%20x%0A%7B%20cd%20x%0Af%28%29%7B%20cd%20x%0Aa%20%26%26%20pushd%20b%0Aabcd%0Asrc%2Fcd%2Fx%0Acd.ts
@@ -1378,13 +1416,21 @@ export function isCachePath(rel: string): boolean {
   return rel.split('/').some(seg => WRITE_CACHE_DIRS.has(seg))
 }
 
-function resolveBashTarget(raw: string, dirs: ReadonlySet<string | undefined>): { paths: string[]; unreadable: boolean } {
-  const decoded = decodeShellWord(raw.trim())
-  if (decoded.unreadable) return { paths: [], unreadable: true }
-  const cleaned = decoded.value
+/**
+ * A target word as Bash writes it: DECODED is one `shellWords` gave (quotes already off), else a raw redirection target,
+ * decoded here once. `$TMPDIR` at its head becomes TMP_DIR, so the caller still resolves it: a link under it may lead anywhere.
+ */
+function resolveBashTarget(word: string, dirs: ReadonlySet<string | undefined>, tmpDir: string, decoded?: { quotedTmpDir: boolean }):
+  { paths: string[]; unreadable: boolean } {
+  const read = decoded ? literalWord(word, decoded.quotedTmpDir) : decodeShellWord(word.trim())
+  if (read.unreadable) return { paths: [], unreadable: true }
+  let cleaned = read.value
   if (!cleaned || cleaned === DEV_NULL || DESCRIPTOR.test(cleaned)) return { paths: [], unreadable: false }
-  // Under $TMPDIR there is no claim to check, unless `..` climbs out of it; anywhere else in a word it is unread.
-  if (cleaned.includes(TEMP_DIR)) return { paths: [], unreadable: !cleaned.startsWith(TEMP_DIR) || cleaned.includes('..') || cleaned.includes(TEMP_DIR, 1) }
+  // $TMPDIR is read at the head of a word only, and not climbed out of with `..`.
+  if (cleaned.includes(TEMP_DIR)) {
+    if (!cleaned.startsWith(TEMP_DIR) || cleaned.includes('..') || cleaned.includes(TEMP_DIR, 1)) return { paths: [], unreadable: true }
+    cleaned = tmpDir + cleaned.slice(TEMP_DIR.length)
+  }
   if (cleaned.startsWith('/')) return { paths: [cleaned], unreadable: false }
   const folders = [...dirs]
   if (folders.includes(undefined)) return { paths: [], unreadable: true }
@@ -1405,9 +1451,11 @@ function commandWriteOperands(words: readonly string[]): { operands: string[]; u
 
 /**
  * REST without its options: the words that are none, and the value of each option named in VALUED, given as the next
- * word (`-t dir`) or after `=` (`--size=0`). Everything after `--` is an operand.
+ * word (`-t dir`), attached to a short one, alone or last in a cluster (`-tdir`, `-ne s/a/b/`), or after `=` (`--size=0`).
+ * A letter in OWN_VALUE takes the rest of its cluster as its own (sed's `-i.bak`), so no letter after it is read.
+ * Everything after `--` is an operand.
  */
-function splitOptions(rest: readonly string[], valued: readonly string[] = []): { operands: string[]; values: Map<string, string> } {
+function splitOptions(rest: readonly string[], valued: readonly string[] = [], ownValue = ''): { operands: string[]; values: Map<string, string> } {
   const operands: string[] = []
   const values = new Map<string, string>()
   for (let j = 0; j < rest.length; j++) {
@@ -1420,12 +1468,25 @@ function splitOptions(rest: readonly string[], valued: readonly string[] = []): 
       operands.push(word)
       continue
     }
-    const equals = word.startsWith('--') ? word.indexOf('=') : -1
-    const name = equals < 0 ? word : word.slice(0, equals)
-    if (valued.includes(name)) values.set(name, equals < 0 ? rest[++j] ?? '' : word.slice(equals + 1))
+    if (word.startsWith('--')) {
+      const equals = word.indexOf('=')
+      const name = equals < 0 ? word : word.slice(0, equals)
+      if (valued.includes(name)) values.set(name, equals < 0 ? rest[++j] ?? '' : word.slice(equals + 1))
+      continue
+    }
+    const letters = word.slice(1)
+    const at = [...letters].findIndex((ch, k) => valued.includes(`-${ch}`) && !letters.slice(0, k).split('').some(c => ownValue.includes(c)))
+    if (at >= 0) values.set(`-${letters[at]}`, letters.slice(at + 1) || (rest[++j] ?? ''))
   }
   return { operands, values }
 }
+
+// A destination that is the folder itself or its parent, which always exist. Matches ".", "..", "src/..", "./"; rejects "src", "a.b" and "...".
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5C%2F%29%5C.%7B1%2C2%7D%5C%2F%2A%24&flags=gm&testString=.%0A..%0Asrc%2F..%0A.%2F%0Asrc%0Aa.b%0A...
+const HERE_OR_ABOVE = /(?:^|\/)\.{1,2}\/*$/
+// `cp -T`/`mv -T`: the destination is filled itself, never entered. Matches "-T", "-rT", "--no-target-directory"; rejects "-t" and "-r".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5BA-Za-z%5D%2AT%5BA-Za-z%5D%2A%7C--no-target-directory%29%24&flags=gm&testString=-T%0A-rT%0A--no-target-directory%0A-t%0A-r
+const NO_TARGET_DIRECTORY = /^(?:-[A-Za-z]*T[A-Za-z]*|--no-target-directory)$/
 
 /**
  * What `mv`, `cp`, `ln` and `install` write: the destination, and the file each source lands on there (the guard cannot
@@ -1442,7 +1503,12 @@ function destinations(cmd: string, rest: readonly string[]): string[] {
   // A glob or variable in a source's name stays in the word, so the target is read as unreadable.
   const landed = sources.map(src => `${dest.replace(TRAILING_SLASHES, '')}/${baseName(src.replace(TRAILING_SLASHES, ''))}`)
   const trees = cmd === 'mv' || (cmd === 'cp' && rest.some(w => RECURSIVE.test(w)))
-  return [...(cmd === 'mv' ? tree(sources) : []), dest, ...(trees ? tree(landed) : landed)]
+  // Without `-t`, a recursive copy may fill DEST itself (`-T`, no DEST yet, BSD's `cp -R a/ dest`), and so may one folder moved.
+  // `.` and `..` are folders that exist, so what goes there lands under its own name (`mv x .`), unless its contents
+  // are asked for: `-T`, or BSD's `cp -R a/ .`.
+  const fillsDest = rest.some(w => NO_TARGET_DIRECTORY.test(w)) || (cmd === 'cp' && sources.some(src => src.endsWith('/')))
+  const isWhole = trees && into === undefined && (cmd === 'cp' || sources.length === 1) && (fillsDest || !HERE_OR_ABOVE.test(dest))
+  return [...(cmd === 'mv' ? tree(sources) : []), isWhole ? TREE + dest : dest, ...(trees ? tree(landed) : landed)]
 }
 
 /** The files `chmod` or `chown` changes: its words without the flags and the mode or owner (which `--reference` replaces). */
@@ -1471,7 +1537,7 @@ function editedInPlace(rest: readonly string[]): string[] | undefined {
   // BSD sed's `-i ''`: the empty word is the backup suffix, not the script.
   const words = rest.filter((w, j) => !(w === '' && rest[j - 1] === '-i'))
   if (!words.some(w => IN_PLACE.test(w) || w.startsWith('--in-place'))) return undefined
-  const { operands, values } = splitOptions(words, ['-e', '-f', '--expression', '--file'])
+  const { operands, values } = splitOptions(words, ['-e', '-f', '--expression', '--file'], IN_PLACE_LETTER)
   // Without an option that gives the script, the first operand is the script.
   return values.size ? operands : operands.slice(1)
 }
@@ -1499,8 +1565,14 @@ function gitFiles(rest: readonly string[]): string[] | undefined {
 
 /** The folders `find` starts from when `-delete`, or `-exec` of a command that writes, changes what lies under them. */
 function findRoots(rest: readonly string[]): string[] | undefined {
-  const writes = rest.some((w, j) => w === '-delete' ||
-    (FIND_RUNS.test(w) && writeOperands(baseName(rest[j + 1]), []) !== undefined))
+  // What `-exec` runs: its words up to `;`, or to `+` after `{}`. A command left unnamed may write.
+  const runsWriter = (j: number): boolean => {
+    const end = rest.findIndex((w, k) => k > j && (w === ';' || (w === '+' && rest[k - 1] === '{}')))
+    const words = rest.slice(j + 1, end < 0 ? rest.length : end)
+    const at = executableIndex(words)
+    return words[at] === undefined || writeOperands(baseName(words[at]), words.slice(at + 1)) !== undefined
+  }
+  const writes = rest.some((w, j) => w === '-delete' || (FIND_RUNS.test(w) && runsWriter(j)))
   if (!writes) return undefined
   const first = rest.findIndex(w => FIND_EXPRESSION.test(w))
   const roots = rest.slice(0, first < 0 ? rest.length : first)
@@ -1529,14 +1601,34 @@ function writeOperands(cmd: string, rest: readonly string[]): string[] | undefin
   return WRITERS.get(cmd)?.(cmd, rest)
 }
 
-/** The folder a statement that is nothing but `cd <literal folder>` moves the shell to. */
-function plainCd(stmt: Statement): string | undefined {
+/** The folder a statement that is nothing but `cd <literal folder>` moves the shell to, with `$TMPDIR` read as TMP_DIR. */
+function plainCd(stmt: Statement, tmpDir: string): string | undefined {
   // In a pipeline `cd` runs in a subshell and moves nothing.
   if (stmt.next === '|' || stmt.inner?.length || stmt.unread) return undefined
   const words = withoutRedirects(shellWords(stmt.text)).words
   if (words.length !== 2 || words[0] !== 'cd' || !stmt.text.startsWith('cd') || words[1]!.startsWith('-')) return undefined
-  const decoded = decodeShellWord(words[1]!)
-  return decoded.unreadable || !decoded.value ? undefined : decoded.value
+  // `shellWords` took the quotes off already: the word is not decoded a second time.
+  const read = literalWord(words[1]!, quotesTmpDir(stmt.text))
+  if (read.unreadable || !read.value) return undefined
+  return read.value.startsWith(TEMP_DIR) ? tmpDir + read.value.slice(TEMP_DIR.length) : read.value
+}
+
+/**
+ * Where `cd TO` from FROM lands: Bash takes `..` off the folder as written, before it follows any link. Undefined when
+ * that climbs above `/` or FROM is unknown.
+ */
+function cdFolder(from: string | undefined, to: string): string | undefined {
+  if (!to.startsWith('/') && from === undefined) return undefined
+  const path = to.startsWith('/') ? to : `${from}/${to}`
+  if (!path.startsWith('/')) return undefined
+  const parts: string[] = []
+  for (const part of path.split('/')) {
+    if (part === '..') {
+      if (!parts.length) return undefined
+      parts.pop()
+    } else if (part && part !== '.') parts.push(part)
+  }
+  return `/${parts.join('/')}`
 }
 
 /** Whether a statement may change the folder its shell is in: `cd`, `pushd`, `popd` anywhere in it, `env -C`, `sudo -D`. */
@@ -1553,19 +1645,20 @@ function changesDir(stmt: Statement): boolean {
  * `..` and symlink segments are kept, so the caller resolves real paths before it checks `.swarm/` and `paths=`.
  * `unreadable`: a target is no literal path, or is relative to a folder this cannot follow. Only `cd <literal>`
  * statements that lead the command are followed, each to the folder it names and, where it may have failed, to the
- * one before it; any other change of folder leaves every relative target unreadable. A target under `$TMPDIR` is no checkout's and is left out.
+ * one before it; any other change of folder leaves every relative target unreadable. `$TMPDIR` at the head of a word
+ * is TMP_DIR (the hooks' own TMPDIR, which every Bash child inherits; '' when unset, as Bash expands it).
  * `trees`, when any: the targets written as a whole folder (`rm -r`, `mv`, `chmod -R`, `find -delete`, `git rm`), whose claimed files inside are written too.
  */
-export function bashWriteTargets(command: string, cwd: string): { targets: string[]; unreadable: boolean; trees?: string[] } {
+export function bashWriteTargets(command: string, cwd: string, tmpDir = ''): { targets: string[]; unreadable: boolean; trees?: string[] } {
   type Dirs = ReadonlySet<string | undefined>
   const targets: string[] = []
   const trees: string[] = []
   const scripts = scriptsRun(command)
   // A command that sets TMPDIR writes wherever it says.
   let unreadable = scripts.includes(UNREAD) || SETS_TMPDIR.test(command)
-  const add = (word: string, dirs: Dirs) => {
+  const add = (word: string, dirs: Dirs, decoded?: { quotedTmpDir: boolean }) => {
     const whole = word.startsWith(TREE)
-    const res = resolveBashTarget(whole ? word.slice(1) : word, dirs)
+    const res = resolveBashTarget(whole ? word.slice(1) : word, dirs, tmpDir, decoded)
     if (res.unreadable) unreadable = true
     targets.push(...res.paths)
     if (whole) trees.push(...res.paths)
@@ -1576,7 +1669,8 @@ export function bashWriteTargets(command: string, cwd: string): { targets: strin
     if (boardCalls(stmt.text).length && !hasOutputRedirect(stmt.text)) return
     const found = commandWriteOperands(withoutRedirects(shellWords(closesAfter(unwrap(stmt.text).text).text)).words)
     if (found.unreadable) unreadable = true
-    found.operands.forEach(op => add(op, dirs))
+    const decoded = { quotedTmpDir: quotesTmpDir(stmt.text) }
+    found.operands.forEach(op => add(op, dirs, decoded))
   }
   const top = scanShell(command)
   let dirs: Dirs = new Set([cwd || undefined])
@@ -1586,23 +1680,29 @@ export function bashWriteTargets(command: string, cwd: string): { targets: strin
   let lead = 0
   for (; lead < top.length; lead++) {
     const stmt = top[lead]!
-    const to = plainCd(stmt)
+    const to = plainCd(stmt, tmpDir)
     if (to === undefined) break
     for (const raw of scanRedirectTargets(stmt.text)) add(raw, dirs)
-    const moved = new Set(to.startsWith('/') ? [to] : [...dirs].map(d => d === undefined ? undefined : `${d}/${to}`))
+    // A `cd` after `||` is skipped when the one before it worked: the shell may still be where it was.
+    const moved = new Set([...[...dirs].map(d => cdFolder(d, to)), ...(top[lead - 1]?.next === '||' ? dirs : [])])
     if (stmt.next === '&&') {
-      failed = new Set([...failed, ...dirs])
-      dirs = moved
-    } else dirs = new Set([...dirs, ...moved])
+      failed = capped(new Set([...failed, ...dirs]))
+      dirs = capped(moved)
+    } else {
+      // The chain ends here: a `cd` it skipped after one that failed leaves the shell where that one did.
+      dirs = capped(new Set([...dirs, ...moved, ...failed]))
+      failed = new Set()
+    }
     moved.forEach(d => everywhere.add(d))
   }
+  if (capped(everywhere) !== everywhere) everywhere.add(undefined)
   const nested = scripts.slice(1).filter(script => script !== UNREAD).flatMap(scanShell)
   // Fail closed: one change of folder this does not follow, and no relative target is known.
   const nowhere: Dirs = new Set([undefined])
   const isLost = [...top.slice(lead), ...nested].some(changesDir)
   for (const stmt of top.slice(lead)) {
     collect(stmt, isLost ? nowhere : dirs)
-    if (stmt.next !== '&&' && stmt.next !== '|') dirs = new Set([...dirs, ...failed])
+    if (stmt.next !== '&&' && stmt.next !== '|') dirs = capped(new Set([...dirs, ...failed]))
   }
   nested.forEach(stmt => collect(stmt, isLost ? nowhere : everywhere))
   return { targets: [...new Set(targets)], unreadable, ...(trees.length ? { trees: [...new Set(trees)] } : {}) }

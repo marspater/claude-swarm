@@ -12604,6 +12604,7 @@ test('member Bash write guard: a cache folder passes neither .swarm/ nor a claim
   on('process.run', (_, e) => answer(board(e)))
   on('agent.list', () => ({ value: ['w', 'o', 'p', 'v'].map(name => ({ id: `${name}1`, description: `@${name}`, type: name === 'v' ? 'swarm:verifier' : 'swarm:worker', status: 'running' })) as never }))
   on('tool.call', () => ({ result: {} }))
+  mock.env(on, { TMPDIR: '/tmp/T' })
   const clock = mock.clock(on)
   await settle(clock, $)
   const bash = async (agentId: string, command: string) => (await toolCall($, { tool: 'Bash', agentId, command })).deny
@@ -12679,6 +12680,58 @@ test('isolated member relative Bash writes resolve against its worktree and syml
   expect((await toolCall($, { tool: 'Bash', agentId: 'bob-1', command: 'touch /project/src/bob/b.ts' })).deny).toContain('isolated to its own worktree')
   const linked = await toolCall($, { tool: 'Bash', agentId: 'bob-1', command: 'echo x > /tmp/project-link/.swarm/r/members.json' })
   expect(linked.deny).toContain('.swarm/')
+})
+
+test('member Bash write guard: a $TMPDIR target is resolved, so a link under it into the checkout is refused', async ($, on) => {
+  const state = { title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, p: { role: 'worker', id: 'p1', last_read_seq: 1 } } }
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [{ id: 'p1', description: '@p', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  on('fs.stat', (_, e) => e.path === '/tmp/T/link' ? { value: { realPath: '/project' } as never } : { deny: 'unavailable' })
+  mock.env(on, { TMPDIR: '/tmp/T' })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'p1', command })).deny
+  expect(await bash('echo x > "$TMPDIR/link/.swarm/r/members.json"')).toContain('.swarm/')
+  expect(await bash('echo x > "$TMPDIR/out.log" && cp a ${TMPDIR}/b')).toBeUndefined()
+})
+
+test('member Bash write guard: a tree that holds the run folder is refused like a write into it', async ($, on) => {
+  const state = { title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, p: { role: 'worker', id: 'p1', last_read_seq: 1 } } }
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [{ id: 'p1', description: '@p', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'p1', command })).deny
+  for (const command of ['rm -rf /project', 'rm -rf .', 'rm -rf ..', 'rm -rf /', 'find . -delete', 'chmod -R 700 /project']) {
+    expect([command, await bash(command)]).toEqual([command, expect.stringContaining('.swarm/')])
+  }
+  expect(await bash('rm -rf build src/gen')).toBeUndefined()
+})
+
+test('member Bash write guard: a worktree folder itself, and the folder of every worktree, are no shared member\'s to write', async ($, on) => {
+  const state = {
+    title: 'T',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      p: { role: 'worker', id: 'p1', last_read_seq: 1 },
+      b: { role: 'worker', id: 'b1', isolated: '1', paths: 'src/bob', last_read_seq: 1 },
+    },
+  }
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: ['p', 'b'].map(name => ({ id: `${name}1`, description: `@${name}`, type: 'swarm:worker', status: 'running' })) as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'p1', command })).deny
+  expect(await bash('chmod -R 755 /project/.claude/worktrees/agent-b1')).toContain("@b's worktree")
+  expect(await bash('rm -rf .claude/worktrees')).toContain("every member's worktree")
+  expect(await bash('rm -rf .claude')).toContain("every member's worktree")
+  expect(await bash('rm -rf .claude/cache')).toBeUndefined()
 })
 
 test('isolated member relative Bash writes resolve against its own worktree when the coordinator works in a worktree too', async ($, on) => {

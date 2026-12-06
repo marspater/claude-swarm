@@ -4,7 +4,7 @@ import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolC
 
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, boardCalls, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, runsHeldInit, shellQuote } from './command'
-import { APPROVE_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, blocksRelativeBoardLimit, capAllows, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap } from './guard'
+import { APPROVE_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, blocksRelativeBoardLimit, capAllows, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator } from './roster'
@@ -1114,10 +1114,12 @@ const OWN_WORKTREE = /^(.+)\/\.claude\/worktrees\/[^/]+$/
 // rejects "/app/src".
 // https://regex101.com/?flavor=javascript&regex=%5E%28.%2B%3F%29%5C%2F%5C.claude%5C%2Fworktrees%5C%2F%5B%5E%2F%5D%2B&flags=gm&testString=%2Fapp%2F.claude%2Fworktrees%2Fc%0A%2Fapp%2F.claude%2Fworktrees%2Fc%2Fsrc%0A%2Fapp%2Fsrc
 const UNDER_WORKTREE = /^(.+?)\/\.claude\/worktrees\/[^/]+/
-// A path inside a worktree, from the checkout: ".claude/worktrees/agent-a1/src/x.ts" → ("agent-a1", "src/x.ts");
-// rejects ".claude/worktrees/agent-a1" and "src/x.ts".
-// https://regex101.com/?flavor=javascript&regex=%5E%5C.claude%5C%2Fworktrees%5C%2F%28%5B%5E%2F%5D%2B%29%5C%2F%28.%2A%29%24&flags=gm&testString=.claude%2Fworktrees%2Fagent-a1%2Fsrc%2Fx.ts%0A.claude%2Fworktrees%2Fagent-a1%0Asrc%2Fx.ts
-const IN_WORKTREE = /^\.claude\/worktrees\/([^/]+)\/(.*)$/
+// A worktree or a path inside it, from the checkout: ".claude/worktrees/agent-a1/src/x.ts" → ("agent-a1", "src/x.ts"),
+// ".claude/worktrees/agent-a1" → ("agent-a1", undefined); rejects ".claude/worktrees" and "src/x.ts".
+// https://regex101.com/?flavor=javascript&regex=%5E%5C.claude%5C%2Fworktrees%5C%2F%28%5B%5E%2F%5D%2B%29%28%3F%3A%5C%2F%28.%2A%29%29%3F%24&flags=gm&testString=.claude%2Fworktrees%2Fagent-a1%2Fsrc%2Fx.ts%0A.claude%2Fworktrees%2Fagent-a1%0A.claude%2Fworktrees%0Asrc%2Fx.ts
+const IN_WORKTREE = /^\.claude\/worktrees\/([^/]+)(?:\/(.*))?$/
+// The folder that holds every member's worktree, from the checkout.
+const WORKTREES_DIR = '.claude/worktrees'
 // The worktree folder Swarm makes for a member, and its agent id: "agent-a1" → "a1"; rejects "feature-x".
 // https://regex101.com/?flavor=javascript&regex=%5Eagent-%28.%2B%29%24&flags=gm&testString=agent-a1%0Afeature-x
 const AGENT_FOLDER = /^agent-(.+)$/
@@ -1131,6 +1133,10 @@ function pathWithin(root: string, target: string): string | undefined {
   return target.startsWith(`${root}/`) ? target.slice(root.length + 1) : undefined
 }
 const COORDINATING = 'coordinating'
+/** The refusal of a write into the run folder; a specialist has the board tool alone, the others the board command as well. */
+function swarmDenial(member: Roster[string]): string {
+  return `Direct edits inside .swarm/ are not allowed. ${SPECIALISTS.includes(member.profile ?? '') ? 'Use the board tool to read or post.' : 'Read and post with the board tool, or the board command (board.py) in Bash.'}`
+}
 /** What the coordinator's card says of an open run when the roster says nothing of it, and the icon beside it. */
 function coordinatorStatus(isPaused: boolean, attention: number): { detail: string; icon: SemanticIconKind } {
   if (isPaused) return { detail: 'run paused', icon: 'paused' }
@@ -1161,6 +1167,8 @@ async function checkMemberWritePath(
   const realCwd = await resolveRealPath($, normCwd)
   const absTarget = rawTarget.startsWith('/') ? rawTarget : `${realCwd}/${rawTarget}`
   const realTarget = await resolveRealPath($, absTarget)
+  // A tree that holds the shell's folder holds the run folder too: `rm -rf .`, `rm -rf ..`, `rm -rf /`.
+  if (isTree && (realTarget === '/' || pathWithin(realTarget, realCwd) !== undefined)) return { deny: swarmDenial(member) }
   let rel = pathWithin(realCwd, realTarget)
   if (rel === undefined) {
     // A coordinator in a worktree of its own has the members' worktrees beside its folder, under
@@ -1189,6 +1197,9 @@ async function checkMemberWritePath(
       inProject = pathWithin(gitRoot, realCwd) ?? ''
     }
   }
+  if (isTree && rel !== undefined && pathCovers(rel, WORKTREES_DIR)) {
+    return { deny: `@${memberName} cannot write over ${rel}: it holds every member's worktree (${WORKTREES_DIR}/).` }
+  }
   // An isolated writer's paths= are relative to its own worktree, not to the shared checkout.
   const inWorktree = rel === undefined ? null : IN_WORKTREE.exec(rel)
   let foreign: string | undefined
@@ -1202,7 +1213,7 @@ async function checkMemberWritePath(
     if (isShared || owner !== undefined || (isIsolated && folder !== ownId && folder !== call.agentId)) {
       foreign = `@${memberName} cannot edit inside ${owner ? `@${owner}'s` : "another member's"} worktree (.claude/worktrees/${inWorktree[1]}): ${isShared ? 'it works in the shared checkout' : 'an isolated member edits only its own'}.`
     }
-    rel = inWorktree[2]!
+    rel = inWorktree[2] ?? ''
     // Git makes the worktree of a project below its repository's root under that root: the project is the same
     // folder inside it, and the rest of the worktree is outside every claim.
     if (isOutside && inProject && (rel === inProject || rel.startsWith(`${inProject}/`))) {
@@ -1216,8 +1227,7 @@ async function checkMemberWritePath(
   // A path outside the repository (/tmp, /dev/null, the home folder) is no one's claim: nothing below refuses it.
   if (rel !== undefined) {
     if (pathWithin(SWARM_DIR, rel) !== undefined || (isOutside && SWARM_SEGMENT.test(rel))) {
-      // A specialist has the board tool alone; a worker, a designer and a verifier have the board command as well.
-      return { deny: `Direct edits inside .swarm/ are not allowed. ${SPECIALISTS.includes(member.profile ?? '') ? 'Use the board tool to read or post.' : 'Read and post with the board tool, or the board command (board.py) in Bash.'}` }
+      return { deny: swarmDenial(member) }
     }
     // A command's cache and build output (`.pytest_cache`, `build/`) is no source edit: a read-only member's checks
     // write it, and it needs no claim of the member's own. It is still refused above, and below where another has it.
@@ -1282,7 +1292,16 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
       // coordinator's folder when that is a worktree too ("/app/.claude/worktrees/c" → "/app").
       const main = UNDER_WORKTREE.exec(cwd)?.[1] ?? cwd
       const shellCwd = isIsolated ? `${main}/.claude/worktrees/agent-${member.id ?? call.agentId}` : cwd
-      const { targets, unreadable, trees = [] } = bashWriteTargets(command, shellCwd)
+      // `$TMPDIR` is resolved like any path: a link under it may lead into the checkout. Bash children inherit this TMPDIR.
+      let tmpDir: string | undefined = ''
+      if (command.includes(TMPDIR_NAME)) {
+        try {
+          tmpDir = await $.env.get('TMPDIR')
+        } catch {
+          return { deny: `@${memberName} ran a Bash command that writes under $TMPDIR, and the guard could not read where that is. Write to a literal path.` }
+        }
+      }
+      const { targets, unreadable, trees = [] } = bashWriteTargets(command, shellCwd, tmpDir ?? '')
       // Refused for every member: an unread target may be `.swarm/`, another member's claim or another worktree.
       if (unreadable) {
         return { deny: `@${memberName} ran a Bash command that writes a file the guard cannot name: a path with a variable, a glob, \`~\` or a substitution, or one relative to a folder it cannot follow (a \`cd\` after the first command or inside a group, \`pushd\`, a nested script). Write to a literal path, absolute or after a leading \`cd <folder> &&\`${member.role === 'verifier' || member.writes === '0' ? '' : `; ask for a file outside your paths= with \`BOARD post ${memberName} --ask --needs=<file>\``}.` }
