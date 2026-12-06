@@ -2692,14 +2692,30 @@ function settledCompaction(owed: OwedCompaction): void {
   compactedRun = owed.run
   compactedAt = owed.turns
 }
+/** The key the run's roster is bound to; none when the roster cannot be read, and the board's lock then decides. */
+async function rosterBinding($: EngineInterface, runDir: string): Promise<string | undefined> {
+  try {
+    // The roster is the board's own JSON; only its binding is read here.
+    return (JSON.parse(await $.fs.read(`${runDir}/members.json`)) as { binding?: string }).binding
+  } catch {
+    return undefined
+  }
+}
+/** This conversation's key; empty when the session is going away, and the board call then goes without one. */
+async function ownKey($: EngineInterface): Promise<string> {
+  try {
+    return await lookupKey($)
+  } catch {
+    return ''
+  }
+}
 /** The board's next milestone, started once the boundary's compaction stood; a failure leaves the run waiting there. */
 async function startNextMilestone($: EngineInterface, owed: OwedCompaction, runDir: string, milestoneRecord: string): Promise<void> {
   const usage = await $.session.usage().catch(() => undefined)
   // Another conversation may bind the run at the boundary before a poll sees it: then the next milestone is its to start.
-  const binding = await $.fs.read(`${runDir}/members.json`).then(text => (JSON.parse(text) as { binding?: string }).binding, () => undefined)
+  const binding = await rosterBinding($, runDir)
+  const key = await ownKey($)
   if (owed.epoch !== sessionEpoch || isEnding || owed.milestone?.owner !== generation) return
-  // No key (the session is going away): the call goes without one and the board's own state decides.
-  const key = await lookupKey($).catch(() => '')
   if (binding && key && binding !== key) return
   const ctx = usage?.context?.tokens
   const args = ['milestone', '--next', ...(typeof ctx === 'number' && Number.isFinite(ctx) ? [`--context=${Math.round(ctx)}`] : []), ...(key ? [`--binding=${key}`] : [])]

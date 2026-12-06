@@ -2547,11 +2547,19 @@ def gate_in(run, name, token, expected_state):
     return state, entry, gate_rec
 
 
+def gate_checkout_moved(work):
+    """Whether HEAD of the gate checkout at WORK moved after it was added: its reflog then holds more than the add.
+    One a killed gate left where it was added holds nothing of its own, whatever became of the worker's commit
+    (an amend leaves that on no ref), and the next gate replaces it. True when Git cannot say."""
+    log = git(work, "reflog", "show", "--format=%H", "HEAD", optional=True)
+    return log is None or len(log.split()) != 1
+
+
 def gate_worktree_add(project, work, commit):
     """Create a detached worktree at WORK for COMMIT under the verification lock, checked as `integrate` checks its
     own: (error reason or None, the project folder in it, or None when nothing was created)."""
     if work.exists():
-        if (work / ".git").exists() and holds_commits(work, commit):
+        if (work / ".git").exists() and holds_commits(work, commit) and gate_checkout_moved(work):
             return GATE_CHECKOUT, None  # retained for its commits, as the gate's cleanup and `prune` retain it
         git(project, "worktree", "remove", "--force", str(work), optional=True)
     try:

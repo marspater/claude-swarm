@@ -5290,6 +5290,17 @@ class GateChecks(unittest.TestCase):
         head = subprocess.run(["git", "-C", str(kept), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         self.assertEqual(head, made)
 
+    def test_gate_replaces_the_checkout_a_killed_gate_left_at_an_amended_commit(self):
+        proj, board = self._project("true")
+        old = self._commit(proj, "a.py", "a = 1\n")
+        left = board / "gate-w1"
+        subprocess.run(["git", "-C", str(proj), "worktree", "add", "--detach", str(left), old], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(proj), "commit", "-q", "--amend", "-m", "amended"], check=True, capture_output=True)
+        new = subprocess.check_output(["git", "-C", str(proj), "rev-parse", "HEAD"], text=True).strip()
+        self.assertNotEqual(new, old)
+        token = self._queue_gate(board, "w1", new)
+        self.assertEqual(self._run_gate(board, proj, token), ("green", None))
+
 
 class M2AcceptClosePolicy(unittest.TestCase):
     """M2 (0.5.2): accept=user gate in verify.accept and close=preapproved in verify.commit."""
