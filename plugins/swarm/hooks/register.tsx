@@ -334,6 +334,16 @@ let coordinatorTurn: { turn: string; wake: string; source: string; calls: Map<st
 const heldBy = new Map<string, number>()
 // The rate-limit windows logged past RATE_LIMIT_NOTE percent, as `run folder, kind@resetsAt`, and the API failures logged: observed, never acted on.
 const RATE_LIMIT_NOTE = 90
+// The status a task notification carries: matches "<status>completed</status>"; rejects "<status>completed".
+// https://regex101.com/?flavor=javascript&regex=%3Cstatus%3E%28%5B%5E%3C%5D%2A%29%3C%5C%2Fstatus%3E&flags=g&testString=%3Cstatus%3Ecompleted%3C%2Fstatus%3E%0A%3Cstatus%3Ecompleted
+const STATUS_TAG = /<status>([^<]*)<\/status>/
+// The share of a member's context stop at which it is told to write its handover note.
+const CONTEXT_NOTE_SHARE = 0.75
+// The board's seconds (a wake claim's `until`) against Date.now() milliseconds.
+const MS_PER_SECOND = 1000
+// A handover's dead ends: at most this many entries of at most this many characters each.
+const HANDOVER_DEAD_ENDS = 3
+const HANDOVER_DEAD_END_CHARS = 280
 const rateLimitsLogged = new Set<string>()
 const API_LIMIT_FAILURES: ReadonlySet<string> = new Set(['rate_limit', 'overloaded'])
 // The coordinator's own: its steps carry it in the debug log as a member's do.
@@ -420,7 +430,7 @@ function spendNotes(agentId: string): string[] {
   const policy = ownedRoster ? currentPolicy(ownedRoster.dir) : undefined
   const kind = member?.[1].profile || member?.[1].role || 'worker'
   const stop = contextStop(kind, Number(policy?.context_cap) || undefined)
-  const noteAt = stop !== undefined && policy?.context_cap ? Math.min(CONTEXT_NOTE, Math.floor(0.75 * stop)) : CONTEXT_NOTE
+  const noteAt = stop !== undefined && policy?.context_cap ? Math.min(CONTEXT_NOTE, Math.floor(CONTEXT_NOTE_SHARE * stop)) : CONTEXT_NOTE
   if (held >= noteAt && !contextTold.has(agentId)) {
     contextTold.set(agentId, 'note')
     const stopTail = stop !== undefined
@@ -1560,7 +1570,7 @@ async function refresh($: EngineInterface): Promise<void> {
     }
     const coordinating = !!owned && isCoordinatorBusy && !state.closed && !state.paused
     // A wake claim runs out with no file changed, and the report's `quiet` with it: its end asks the report again.
-    const liveClaims = Object.entries(state.members).filter(([, m]) => (m.wake_claim?.until ?? 0) * 1000 > now).map(([name]) => name)
+    const liveClaims = Object.entries(state.members).filter(([, m]) => (m.wake_claim?.until ?? 0) * MS_PER_SECOND > now).map(([name]) => name)
     const key = JSON.stringify([dir, rosterText, agentStates, verification, liveClaims])
     let full = snapshot
     // While detached checks work, every poll asks again though no file changed: `attention` restarts a dead waiter or
@@ -1802,7 +1812,12 @@ async function refresh($: EngineInterface): Promise<void> {
             const wasPrompted = prompted
             if (acceptedPost) prompted = Math.max(prompted, acceptedPost.seq)
             // A notice not taken leaves its post untold, unless a later notice has moved the marker since.
-            const untold = () => { if (acceptedPost && prompted === acceptedPost.seq) prompted = wasPrompted }
+            const untaken = () => {
+              noticeHold = 0
+              wakeNext = wakeSource = ''
+              if (isFailWake) boundaryWoken = ''
+              if (prompted === acceptedPost?.seq) prompted = wasPrompted
+            }
             noticeHold = msAt + NOTICE_HOLD_MS
             wakeNext = 'milestone'
             wakeSource = boundary.accepted
@@ -1811,15 +1826,16 @@ async function refresh($: EngineInterface): Promise<void> {
             let prefix = ''
             if (isFailWake) prefix = nextWhy === undefined ? 'The conversation could not be compacted. ' : `milestone --next failed (${clipPlain(nextWhy, TOLD_CHARS)}). `
             void $.prompt.submit({
+              // Collapses each run of whitespace in the run title to one space, as "my   run" becomes "my run".
+              // https://regex101.com/?flavor=javascript&regex=%5Cs%2B&flags=g&testString=my%20%20%20run
               text: `Swarm: Milestone ${boundary.accepted} accepted\nRun: ${full.title.replace(/\s+/g, ' ')}\n${prefix}The run waits at the boundary; the handover record is at ${recAbs}. Tell the user, and either run milestone --next to start ${boundary.next} in this conversation, or have them start a new session and run /swarm:swarm resume.`,
             }).then(result => {
               if (!result.drop) logEvent($, dir, 'wake', wake)
               if (epoch !== generation) return
-              if (result.drop) { noticeHold = 0; wakeNext = wakeSource = ''; if (isFailWake) boundaryWoken = ''; untold() }
+              if (result.drop) untaken()
             }).catch(() => {
               if (epoch !== generation) return
-              noticeHold = 0; wakeNext = wakeSource = ''; if (isFailWake) boundaryWoken = ''
-              untold()
+              untaken()
             })
           }
         }
@@ -2202,7 +2218,7 @@ function repeatsBoard(e: Delivery & { readonly turnId?: string }, end: TurnEnd):
   // A failure, or a stop, is news the board does not hold. The notification's status: "<status>completed</status>" →
   // "completed"; "<status></status>" → "".
   // https://regex101.com/?flavor=javascript&regex=%3Cstatus%3E%28%5B%5E%3C%5D%2A%29%3C%5C%2Fstatus%3E&flags=gm&testString=%3Cstatus%3Ecompleted%3C%2Fstatus%3E%0A%3Cstatus%3E%3C%2Fstatus%3E%0Ano%20status
-  if (/<status>([^<]*)<\/status>/.exec(e.text)?.[1]?.trim() !== 'completed') return false
+  if (STATUS_TAG.exec(e.text)?.[1]?.trim() !== 'completed') return false
   const { name, member } = end
   const woken = Number(member.last_nudged_seq ?? 0)
   const newest = end.posts.filter(post => post.agent === name && post.seq > woken).reduce((seq, post) => Math.max(seq, post.seq), 0)
@@ -2368,12 +2384,18 @@ async function bashLimitDenial($: EngineInterface, command: string, calls: Parse
   // `[[ -n $X ]]`. A limit call that can be read is judged below either way.
   // A raise is refused everywhere: the board asks nobody for one, and with no run bound nothing below reads a hidden call.
   if (hasHiddenBoardLimit(command) && (/raise/.test(command.replace(/['"\\]/g, '')) || await read($, run))) return BUDGET_NEEDS_PLAIN_ARGS
+  // A milestone option that lifts a limit or starts the next one: matches "--next" and "budget=5"; rejects "--help".
+  // https://regex101.com/?flavor=javascript&regex=--%28%3F%3Anext%7Craise%29%7Cbudget%3D&flags=g&testString=--next%0Abudget%3D5%0A--help
+  // Quotes and backslashes stripped from the command before it is read, as "--'next'" becomes "--next".
+  // https://regex101.com/?flavor=javascript&regex=%5B%27%22%5C%5C%5D&flags=g&testString=--%27next%27
   if (hasHiddenBoardMilestone(command) && (/--(?:next|raise)|budget=/.test(command.replace(/['"\\]/g, '')) || await read($, run))) {
     return 'A milestone --next or budget change must be a plain top-level board.py <dir> milestone call.'
   }
   let hasRelative = false
   for (const call of calls) {
     if (call.action === 'milestone') {
+      // A path with a folder followed by "..": matches "a/.." and "x/../y"; rejects "../a" and "a/b".
+      // https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5C%2F%29%28%3F%21%5C.%5C.%28%3F%3A%5C%2F%7C%24%29%29%5B%5E%2F%5D%2B%5C%2F%5C.%5C.%28%3F%3A%5C%2F%7C%24%29&flags=gm&testString=a%2F..%0Ax%2F..%2Fy%0A..%2Fa%0Aa%2Fb
       if (SHELL_LIMIT_EXPANSION.test(call.dir) || /(?:^|\/)(?!\.\.(?:\/|$))[^/]+\/\.\.(?:\/|$)/.test(call.dir)) {
         return BUDGET_NEEDS_PLAIN_ARGS
       }
@@ -3621,7 +3643,7 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
       return { deny: 'dead_ends is at most three entries of at most 280 characters each, such as ["tried X: Y failed because Z"]' }
     }
     const trimmed = e.dead_ends.map(one => one.trim()).filter(Boolean)
-    if (trimmed.length > 3 || trimmed.some(one => one.length > 280)) {
+    if (trimmed.length > HANDOVER_DEAD_ENDS || trimmed.some(one => one.length > HANDOVER_DEAD_END_CHARS)) {
       return { deny: 'dead_ends is at most three entries of at most 280 characters each, such as ["tried X: Y failed because Z"]' }
     }
     handoverDeadEnds = trimmed
@@ -3666,9 +3688,13 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   const rawName = e.name?.trim() ?? ''
   const isMilestoneNext = action === 'milestone' && rawName === '--next'
   // Checked as stripped: "@" alone would otherwise pass as no name, and `resume` would resume the whole run.
+  // A member name: matches "parser" and "fix-1"; rejects "Parser" and "1fix".
+  // https://regex101.com/?flavor=javascript&regex=%5E%5Ba-z%5D%5Ba-z0-9_-%5D%2A%24&flags=gm&testString=parser%0Afix-1%0AParser%0A1fix
   if (action !== 'init' && !isMilestoneNext && ([['name', name], ['newName', newName], ...briefs.map(value => ['brief', value] as const)] as const).some(([field, value]) => given.includes(field) && !/^[a-z][a-z0-9_-]*$/.test(value))) {
     return { deny: 'A member name is lowercase letters, digits, underscores and hyphens, such as "parser".' }
   }
+  // A run folder name: matches "run-1.v2"; rejects ".hidden" and "a/b".
+  // https://regex101.com/?flavor=javascript&regex=%5E%5BA-Za-z0-9%5D%5BA-Za-z0-9_.-%5D%7B0%2C199%7D%24&flags=gm&testString=run-1.v2%0A.hidden%0Aa%2Fb
   if (action === 'init' && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/.test(rawName)) {
     return { deny: 'name is the run\'s folder name under .swarm: a letter or digit, then letters, digits, dots, underscores or hyphens.' }
   }
@@ -3677,6 +3703,8 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   if (isMilestoneNext && options.length > 0) {
     return { deny: 'milestone --next takes no options.' }
   }
+  // A key=value option: matches "budget=3000000" and "max_workers=4"; rejects "budget" and "=4".
+  // https://regex101.com/?flavor=javascript&regex=%5E%5BA-Za-z_%5D%5Cw%2A%3D%5B%5E%5Cn%5D%2A%24&flags=gm&testString=budget%3D3000000%0Amax_workers%3D4%0Abudget%0A%3D4
   if (!Array.isArray(options) || options.length > 40 || options.some(option => typeof option !== 'string' || !((allowRaise && option === '--raise') || /^[A-Za-z_]\w*=[^\n]*$/.test(option)))) {
     return { deny: allowRaise
       ? 'options are key=value strings (or "--raise"), such as "budget=3000000" or "max_workers=4".'
@@ -3726,6 +3754,8 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   const dir = action === 'init' ? `${await $.session.cwd()}/.swarm/${e.name!.trim()}` : owned
   const shown = action === 'show' ? showArgs(e) : []
   if ('deny' in shown) return shown
+  // A newline, carriage return, NUL or backslash in a path list: matches "src\main"; rejects "src/main".
+  // https://regex101.com/?flavor=javascript&regex=%5B%5Cn%5Cr%5C0%5C%5C%5D&flags=g&testString=src%5Cmain%0Asrc%2Fmain
   if (action === 'grant' && (!e.paths?.trim() || /[\n\r\0\\]/.test(e.paths))) {
     return { deny: 'grant takes paths as a nonempty comma-separated list of relative paths.' }
   }
@@ -4017,7 +4047,7 @@ export const register: Register = on => {
             out: { type: 'string', description: 'export: output path (default: summary.md).' },
             paths: { type: 'string', description: 'grant: paths' },
             needs: { type: 'array', items: { type: 'string' }, description: 'post: needed paths' },
-            dead_ends: { type: 'array', maxItems: 3, items: { type: 'string', maxLength: 280 }, description: 'handover: <=3 dead ends, <=280 chars each' },
+            dead_ends: { type: 'array', maxItems: HANDOVER_DEAD_ENDS, items: { type: 'string', maxLength: HANDOVER_DEAD_END_CHARS }, description: `handover: <=${HANDOVER_DEAD_ENDS} dead ends, <=${HANDOVER_DEAD_END_CHARS} chars each` },
           },
           required: ['action'],
         },
@@ -5328,7 +5358,7 @@ export const register: Register = on => {
       const mirrored = await mirrorHandback($, e, end).catch(() => undefined)
       const activeDir = ownedRoster && !ownedRoster.closed && end.owner === generation && !isEnding ? ownedRoster.dir : undefined
       const status = e.origin.kind === 'task-notification'
-        ? (/<status>([^<]*)<\/status>/.exec(e.text)?.[1]?.trim() ?? '')
+        ? (STATUS_TAG.exec(e.text)?.[1]?.trim() ?? '')
         : 'completed'
       const handback = Boolean(mirrored && !mirrored.reported && !end.readsOnly) || (e.origin.kind === 'peer' && !closingWrite(end) && !end.readsOnly) ||
         // closing words, or a message with no hand-back frame, that could be neither posted nor kept are said whole

@@ -11675,6 +11675,7 @@ test('M3: handover tool validation, stop prompt, context cap, guard, and pane ha
       coordinator: { role: 'coordinator', last_read_seq: 1 },
       w: { role: 'worker', id: 'w1', held: 130_000, handover: 2, last_read_seq: 1 },
       e: { role: 'worker', profile: 'explorer', writes: '0', id: 'e1', held: 130_000, last_read_seq: 1 },
+      iw: { role: 'worker', id: 'iw1', isolated: '1', held: 130_000, last_read_seq: 1 },
       v: { role: 'verifier', id: 'v1', held: 130_000, last_read_seq: 1 },
     },
   }
@@ -11733,6 +11734,10 @@ test('M3: handover tool validation, stop prompt, context cap, guard, and pane ha
   // the board call passes only through the installed script
   expect((await toolCall($, { tool: 'Bash', command: `python3 ${script} "${OWNED}" ready w --no-ask HEAD --uncovered='["x"]'`, agentId: 'w1' })).deny).toBeUndefined()
   expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" ready w --no-ask HEAD --uncovered='["x"]'`, agentId: 'w1' })).deny).toContain('handover')
+  // a shared member's relative run path is read from the checkout, as before the cap; an isolated member has no such folder
+  const relative = OWNED.slice(OWNED.indexOf('.swarm/'))
+  expect((await toolCall($, { tool: 'Bash', command: `python3 ${script} ${relative} ready w --no-ask HEAD --uncovered='["x"]'`, agentId: 'w1' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', command: `python3 ${script} ${relative} ready iw --no-ask HEAD --uncovered='["x"]'`, agentId: 'iw1' })).deny).toContain('handover')
   expect((await toolCall($, { tool: 'Read', file_path: '/project/a.ts', agentId: 'v1' })).deny).toBeUndefined()
   // an agent the roster does not name is no member, and the cap does not reach it
   expect((await toolCall($, { tool: 'Bash', command: 'ls', agentId: 'helper' })).deny).toBeUndefined()

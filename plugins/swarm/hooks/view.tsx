@@ -9,6 +9,8 @@ import { graphHeight, graphWidth } from './graph'
 export const PANE = 'swarm'
 const TITLE = 'Swarm Board'
 const SHORTCUT = 'swarm-board-shortcut'
+// A commit shown by its first seven characters.
+const SHORT_COMMIT = 7
 
 // Roster order picks the member's hue across the board and cards.
 export const HUES = ['claude', 'suggestion', 'planMode', 'ide', 'merged', 'permission', 'remember', 'autoAccept'] as const
@@ -400,7 +402,7 @@ export function GraphControls(
 }
 
 function milestoneRow(m: Milestone, tokensUsed?: number): string {
-  if (m.stage === 'accepted') return `✓ ${m.name} landed ${(m.landed ?? '').slice(0, 7)}`
+  if (m.stage === 'accepted') return `✓ ${m.name} landed ${(m.landed ?? '').slice(0, SHORT_COMMIT)}`
   if (m.stage !== 'started') return `· ${m.name} planned`
   const used = Math.max(0, (tokensUsed ?? 0) - (m.spent_at_start ?? 0))
   const of = m.budget ? ` of ${m.budget.toLocaleString()}` : ''

@@ -64,6 +64,8 @@ export const LEGACY_POLICY: Policy = {
 /** Fill missing policy keys with legacy defaults and clear context_cap unless handover is on and valid. */
 export function normalizePolicy(raw?: Partial<Policy>): Policy {
   const merged = raw ? { ...LEGACY_POLICY, ...raw } : { ...LEGACY_POLICY }
+  // A context cap of five to seven digits without a leading zero: matches "180000"; rejects "0180000" and "1234".
+  // https://regex101.com/?flavor=javascript&regex=%5E%5B1-9%5D%5Cd%7B4%2C6%7D%24&flags=gm&testString=180000%0A0180000%0A1234
   const cap = typeof merged.context_cap === 'string' && merged.handover === 'on' && /^[1-9]\d{4,6}$/.test(merged.context_cap)
     ? merged.context_cap
     : ''
