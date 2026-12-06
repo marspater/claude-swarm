@@ -2,7 +2,7 @@
 // as the shell runs it. Needs the engine only for the file system and git.
 import type { EngineInterface } from 'claude-code'
 
-import { boardCalls, CASE_PATTERN, closesAfter, COMMITTING, PRINTERS, printersMayRun, GIT_BUILTINS, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, RUNNERS, scanShell, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
+import { boardCalls, CASE_PATTERN, closesAfter, COMMITTING, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, isCommandAt, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, RUNNERS, scanShell, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
 import { pathCovers, type Roster } from './roster'
 
 export function normalizePath(p: string): string {
@@ -735,6 +735,30 @@ function executableIndex(words: readonly string[]): number {
   return at
 }
 
+/** Whether word I is an assignment before the command (`B=/p/board.py python3 …`): it names the script but never runs it. */
+const prefixAssignment = (words: readonly string[], i: number): boolean => assignment.test(words[i]!) && i < executableIndex(words)
+
+/**
+ * Whether the words around board.py, at SCRIPT_AT, may hand it ACTION unseen: GNU parallel appends its `:::` arguments,
+ * and a run-folder word holding a substitution, a word left unread or a value with the action splits into the action slot.
+ */
+/** Whether GNU parallel launches the statement: in its command word or behind a wrapper (`nice -n 5 parallel`), never as an argument. */
+function runsParallel(words: readonly string[], expand: (word: string) => string[]): boolean {
+  // Strips a path's directory, as "/usr/bin/parallel" becomes "parallel".
+  // https://regex101.com/?flavor=javascript&regex=%5E.%2A%5C%2F&flags=g&testString=%2Fusr%2Fbin%2Fparallel%0Aparallel
+  return words.some((word, k) => isCommandAt(words, k) && expand(word).some(value => value.replace(/^.*\//, '') === 'parallel'))
+}
+
+function boardActionHidden(words: readonly string[], scriptAt: number, action: string, expand: (word: string) => string[]): boolean {
+  const dir = words[scriptAt + 1] ?? ''
+  // Matches "$(echo r approve)" and "`echo r`"; rejects "$RUN" and "/p/.swarm/r".
+  // https://regex101.com/?flavor=javascript&regex=%5C%24%5C%28%7C%60&flags=gm&testString=%24%28echo%20r%20approve%29%0A%60echo%20r%60%0A%24RUN%0A%2Fp%2F.swarm%2Fr
+  return runsParallel(words, expand) || dir.includes(UNREAD) || /\$\(|`/.test(dir) ||
+    // Splits a run-folder word on whitespace: "r approve" gives "r", "approve".
+    // https://regex101.com/?flavor=javascript&regex=%5Cs%2B&flags=g&testString=r%20approve%0Ar
+    expand(dir).some(value => value.split(/\s+/).includes(action))
+}
+
 /** A Bash budget change has to be a top-level board call whose arguments can be checked before it runs. */
 export function hasHiddenBoardLimit(command: string): boolean {
   if (!/['"\\$`*?\[{]/.test(command) && !command.includes('limit') && !command.includes('board')) return false
@@ -744,12 +768,69 @@ export function hasHiddenBoardLimit(command: string): boolean {
   for (const { text, words, script } of statements) {
     const parsed = boardCalls(text)[0]
     if (script === command && parsed?.action === 'limit' && launches(words, file) === 'script') continue
-    const scriptAt = words.findIndex(word => expand(word).some(value => /(?:^|\/)board\.py$/.test(value) || globNames(value, file)))
+    const scriptAt = words.findIndex((word, i) => !prefixAssignment(words, i) && expand(word).some(value => BOARD_PY.test(value) || globNames(value, file)))
     if (scriptAt >= 0) {
-      const action = words[scriptAt + 2] ?? ''
-      if ((expand(action).includes('limit') || /[$`*?\[{]/.test(action)) &&
+      const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
+      if ((expand(action).includes('limit') || SPELLED.test(action) || boardActionHidden(words, scriptAt, 'limit', expand)) &&
           launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
     } else if ((words.some(word => expand(word).includes('limit')) || /\blimit\b/.test(text)) && launches(words, file, script)) {
+      return true
+    }
+  }
+  return false
+}
+
+// board.py as a word of its own or a path's last part. Matches "board.py", "/p/scripts/board.py"; rejects "xboard.py", "board.pyc".
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5C%2F%29board%5C.py%24&flags=gm&testString=board.py%0A%2Fp%2Fskills%2Fswarm%2Fscripts%2Fboard.py%0Axboard.py%0Aboard.pyc
+const BOARD_PY = /(?:^|\/)board\.py$/
+// The word milestone alone. Matches "echo milestone"; rejects "milestones".
+// https://regex101.com/?flavor=javascript&regex=%5Cbmilestone%5Cb&flags=g&testString=echo%20milestone%0Amilestones
+const MILESTONE_WORD = /\bmilestone\b/
+// The word approve alone. Matches "echo approve"; rejects "approved".
+// https://regex101.com/?flavor=javascript&regex=%5Cbapprove%5Cb&flags=g&testString=echo%20approve%0Aapproved
+const APPROVE_WORD = /\bapprove\b/
+// board.py's action: the run folder is the word between the script and it.
+const BOARD_ACTION_OFFSET = 2
+export function hasHiddenBoardMilestone(command: string): boolean {
+  // A quote, backslash, dollar, backtick, glob character or brace in the command: matches "echo $RUN" and "ls *.py"; rejects "echo run".
+  // https://regex101.com/?flavor=javascript&regex=%5B%27%22%5C%5C%24%60%2A%3F%5B%7B%5D&flags=g&testString=echo%20%24RUN%0Als%20%2A.py%0Aecho%20run
+  if (!/['"\\$`*?[{]/.test(command) && !command.includes('milestone') && !command.includes('board')) return false
+  const file = 'board.py'
+  const { statements, isCut, expand } = possibleCommands(command)
+  if (isCut) return true
+  for (const { text, words, script } of statements) {
+    const parsed = boardCalls(text)[0]
+    if (script === command && parsed?.action === 'milestone' && launches(words, file) === 'script') continue
+    const scriptAt = words.findIndex((word, i) => word !== '[' && word !== '[[' && !prefixAssignment(words, i) && expand(word).some(value => BOARD_PY.test(value) || globNames(value, file)))
+    if (scriptAt >= 0) {
+      const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
+      if ((expand(action).includes('milestone') || SPELLED.test(action) || action.includes(UNREAD) || boardActionHidden(words, scriptAt, 'milestone', expand)) &&
+          launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
+    } else if ((words.some(word => expand(word).includes('milestone')) || MILESTONE_WORD.test(text)) && launches(words, file, script)) {
+      return true
+    }
+  }
+  return false
+}
+
+// Why `board.py … approve` is refused to every agent: only the user's `/swarm-approve` command runs it.
+export const APPROVE_DENIAL = "approve is the user's: they type /swarm-approve accept|close"
+export function runsBoardApprove(command: string): boolean {
+  // The command names approve or board, or holds a quote, backslash, glob character or substitution: matches "echo approve" and "$X"; rejects "ls -la".
+  // https://regex101.com/?flavor=javascript&regex=approve%7Cboard%7C%5B%27%22%5C%5C%24%60%2A%3F%5B%7B%5D&flags=g&testString=echo%20approve%0A%24X%0Als%20-la
+  if (!/approve|board|['"\\$`*?[{]/.test(command)) return false
+  const file = 'board.py'
+  const { statements, isCut, expand } = possibleCommands(command)
+  if (isCut) return true
+  for (const { text, words, script } of statements) {
+    if (boardCalls(text).some(call => call.action === 'approve')) return true
+    const scriptAt = words.findIndex((word, i) => word !== '[' && word !== '[[' && !prefixAssignment(words, i) && expand(word).some(value => BOARD_PY.test(value) || globNames(value, file)))
+    if (scriptAt >= 0) {
+      const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
+      if ((expand(action).includes('approve') || SPELLED.test(action) || action.includes(UNREAD) || (!action && words.includes('xargs')) ||
+          boardActionHidden(words, scriptAt, 'approve', expand)) &&
+          launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
+    } else if ((words.some(word => expand(word).includes('approve')) || APPROVE_WORD.test(text)) && launches(words, file, script)) {
       return true
     }
   }
@@ -760,7 +841,25 @@ export function hasHiddenBoardLimit(command: string): boolean {
 export const VERIFY_CHECKS_DENIAL = 'Nothing ran: verify.py checks is run by the board alone, for the checks it queued. To run checks again after a timeout or an infrastructure failure, the coordinator runs the board\'s checks action. An action this guard cannot read counts as checks: type the run, the project and the action as plain words.'
 const VERIFY_SCRIPT = 'verify.py'
 // verify.py as a word of its own or a path's last part, never `test_verify.py`.
+// verify.py as a word of its own or a path's last part. Matches "verify.py", "/p/scripts/verify.py"; rejects "test_verify.py", "verify.pyc".
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5C%2F%29verify%5C.py%24&flags=gm&testString=verify.py%0A%2Fp%2Fscripts%2Fverify.py%0Atest_verify.py%0Averify.pyc
+const VERIFY_PY = /(?:^|\/)verify\.py$/
+// The word checks or gate alone. Matches "verify.py r p gate"; rejects "gates".
+// https://regex101.com/?flavor=javascript&regex=%5Cb%28%3F%3Achecks%7Cgate%29%5Cb&flags=g&testString=verify.py%20r%20p%20gate%0Agates
+const CHECKS_OR_GATE = /\b(?:checks|gate)\b/
 const NAMES_VERIFY = /(?:^|[\s/'"=])verify\.py\b/
+// python's -m at the start of a word, alone or at the end of a short-option cluster. Matches "-m", "-Bm", "-mverify";
+// rejects "--module", "m". runsVerifyModule reads the module from the rest of that word or the next one and compares its last dotted part with verify.
+// https://regex101.com/?flavor=javascript&regex=%5E-%5BA-Za-z%5D%2Am&flags=gm&testString=-m%0A-Bm%0A-mverify%0A--module%0Am
+const RUNS_M_FLAG = /^-[A-Za-z]*m/
+const runsVerifyModule = (script: string): boolean => {
+  // Shell words join quoted pieces, as "-m v'erify'" gives "-m", "verify".
+  const tokens = shellWords(script)
+  return tokens.some((token, i) => {
+    const flag = RUNS_M_FLAG.exec(token)
+    return flag !== null && (token.slice(flag[0].length) || tokens[i + 1] || '').split('.').pop() === 'verify'
+  })
+}
 // verify.py's positional words up to its action: the run folder, the project folder, the action.
 const VERIFY_ACTION_POSITIONALS = 3
 // A word a variable, a substitution or a glob may spell or split. Matches "$A", "`x`", "r*", "{a,b}"; rejects "checks".
@@ -774,19 +873,24 @@ const SPELLED = /[$`*?[{]/
  * or split, or one left unread. A line with fewer words, or a command that only names the file, runs no checks.
  */
 export function runsVerifyChecks(command: string): boolean {
-  if (!/verify|checks/.test(command)) return false
+  // The command names verify, checks or gate, or holds a quote, backslash, glob character or substitution: matches "verify.py r p gate" and "$X"; rejects "ls -la".
+  // https://regex101.com/?flavor=javascript&regex=verify%7Cchecks%7Cgate%7C%5B%27%22%5C%5C%24%60%2A%3F%5B%7B%5D&flags=g&testString=verify.py%20r%20p%20gate%0A%24X%0Als%20-la
+  if (!/verify|checks|gate|['"\\$`*?[{]/.test(command)) return false
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return true
   return statements.some(({ words, script }) => {
-    const scriptAt = words.findIndex(word => expand(word).some(value => /(?:^|\/)verify\.py$/.test(value) || globNames(value, VERIFY_SCRIPT)))
-    // Not a word of its own: `checks` in a script that also names verify.py may reach it (`echo … | xargs python3`).
-    if (scriptAt < 0) return NAMES_VERIFY.test(script) && /\bchecks\b/.test(script) && launches(words, VERIFY_SCRIPT, script) !== undefined
+    const scriptAt = words.findIndex((word, i) => word !== '[' && word !== '[[' && !prefixAssignment(words, i) && expand(word).some(value => VERIFY_PY.test(value) || globNames(value, VERIFY_SCRIPT)))
+    // Not a word of its own: `checks` or `gate` in a script that also names verify.py may reach it (`echo … | xargs python3`).
+    if (scriptAt < 0) return (NAMES_VERIFY.test(script) || runsVerifyModule(script)) && CHECKS_OR_GATE.test(script) && launches(words, VERIFY_SCRIPT, script) !== undefined
     if (launches(words.map((word, i) => i === scriptAt ? VERIFY_SCRIPT : word), VERIFY_SCRIPT) === undefined) return false
+    // GNU parallel appends its `:::` arguments, so the action may be any of them.
+    if (runsParallel(words, expand)) return true
     const after = words.slice(scriptAt + 1)
     const positionals = after.filter(word => !word.startsWith('-')).slice(0, VERIFY_ACTION_POSITIONALS)
-    // A word a variable, a substitution or a glob may spell or split may supply the action (`verify.py $A`).
-    const mayBeChecks = positionals.some(word =>
-      word.includes(UNREAD) || SPELLED.test(word) || expand(word).some(value => value.split(/\s+/).includes('checks')))
+    // A word a variable, a substitution or a glob may spell or split may supply the action (`verify.py $A`); a plain word
+    // is one argument, so only the action's own is read (a project folder named `gate` is none).
+    const mayBeChecks = positionals.some((word, i) => word.includes(UNREAD) || SPELLED.test(word) ||
+      (i === VERIFY_ACTION_POSITIONALS - 1 && (word === 'checks' || word === 'gate')))
     // A missing action is one xargs may append; any other short line is not the engine's (`verify.py input.json`).
     if (positionals.length < VERIFY_ACTION_POSITIONALS) return mayBeChecks || words.includes('xargs')
     // argparse reads past a `--`, so the action may stand anywhere after it; a literal unknown action is refused by it.
@@ -859,11 +963,11 @@ export function waitsOnLooseMatch(command: string): boolean {
 // The board commands a member may type in Bash: reading, and its own posts and reports, as the board tool takes
 // them. Those that name a member name itself.
 const MEMBER_READS = new Set(['show', 'status', 'plan', 'attention', 'tail'])
-const MEMBER_OWN = new Set(['read', 'post', 'verdict', 'ready', 'revise', 'sync'])
+const MEMBER_OWN = new Set(['read', 'post', 'verdict', 'ready', 'revise', 'sync', 'handover'])
 // A verifier's own board writes, its posts and its verdicts, and the one of them no other member gives: readiness is
 // a worker's, a verdict a verifier's alone.
 const VERIFIER_ONLY = new Set(['verdict'])
-const VERIFIER_OWN = new Set(['read', 'post', ...VERIFIER_ONLY])
+const VERIFIER_OWN = new Set(['read', 'post', 'handover', ...VERIFIER_ONLY])
 /** Whether WORD's last path part is a glob that FILE's name matches: `board.p?`, `boar*`, `[b]oard.py`. */
 const GLOB_WILDCARDS: Readonly<Record<string, string>> = { '*': '.*', '?': '.' }
 function globNames(word: string, file: string): boolean {
@@ -1017,4 +1121,41 @@ export function parsePaths(raw?: string): string[] {
 
 export function pathsOverlap(a: string[], b: string[]): boolean {
   return a.some(pa => b.some(pb => pathCovers(pa, pb) || pathCovers(pb, pa)))
+}
+
+const CAP_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set(['add', 'commit', 'status', 'diff', 'log', 'show', 'rev-parse'])
+
+// A git option that writes a file or runs a program. Matches "--output=x", "--output", "--ext-diff"; rejects "--stat", "--outputs".
+// https://regex101.com/?flavor=javascript&regex=%5E--%28%3F%3Aoutput%7Cext-diff%29%28%3F%3A%3D%7C%24%29&flags=gm&testString=--output%3Dx%0A--output%0A--ext-diff%0A--stat%0A--outputs
+const GIT_WRITES = /^--(?:output|ext-diff)(?:=|$)/
+// A word an expansion may turn into another option or a program run (zsh's `*(e:…:)` glob qualifier): SPELLED or a parenthesis.
+// Matches "--${F:-output}=x", "{--output=x,}", "src/*(e:x:)"; rejects "--stat", "src/a.ts".
+// https://regex101.com/?flavor=javascript&regex=%5B%24%60*%3F%5B%7B%28%5D&flags=gm&testString=--%24%7BF%3A-output%7D%3Dx%0A%7B--output%3Dx%2C%7D%0Asrc%2F*%28e%3Ax%3A%29%0A--stat%0Asrc%2Fa.ts
+const GIT_EXPANDS = /[$`*?[{(]/
+const capGitWordAllowed = (word: string): boolean => !GIT_WRITES.test(word) && !GIT_EXPANDS.test(word) && !word.includes(UNREAD)
+
+/** One statement of a capped member's command: plain git land/inspect, or one own board call that `isSafeBoard` accepts. */
+function capStatementAllowed(stmt: Statement, name: string, authorizedDir: string | undefined, isSafeBoard: (segment: string) => boolean, cwd?: string): boolean {
+  if (stmt.unread || (stmt.inner?.length ?? 0) > 0 || stmt.piped) return false
+  const words = shellWords(stmt.text)
+  if (words.length === 0) return false
+  if (words[0] === 'git') return CAP_GIT_SUBCOMMANDS.has(words[1] ?? '') && words.slice(2).every(capGitWordAllowed)
+  return boardCalls(stmt.text).length === 1 &&
+    actsAsAnother(stmt.text, name, { last_read_seq: 0 }, authorizedDir, cwd) === undefined &&
+    isSafeBoard(stmt.text)
+}
+
+/**
+ * Whether a non-read-only member at its context cap may run COMMAND (plain git land/inspect or one safe own board call
+ * per segment). `isSafeBoard` pins the board script and its actions (`isSafeMemberBoardBash`); without it no board call passes.
+ * `cwd` is the shared checkout a relative run folder is read from, as `memberCall` gives it; none for an isolated member.
+ */
+export function capAllows(command: string, name: string, authorizedDir?: string, isSafeBoard: (segment: string) => boolean = () => false, cwd?: string): boolean {
+  try {
+    if (!command.trim() || substitutions(command).length > 0 || hasOutputRedirect(command)) return false
+    const statements = scanShell(command)
+    return statements.length > 0 && statements.every(stmt => capStatementAllowed(stmt, name, authorizedDir, isSafeBoard, cwd))
+  } catch {
+    return false
+  }
 }

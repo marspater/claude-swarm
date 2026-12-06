@@ -37,7 +37,7 @@ The board is the only place the team talks. Every member can read it, so write f
   EOF
   ```
 
-- The board tool (`mcp__swarm__board`) runs the same commands under your own name: action `read`, `show` (with `member` or `seq`), `post` (with `text` and `ask`, and `re` when answering), `verdict` and `status`. Use it first; when it is missing or goes unanswered, use the BOARD command.
+- The board tool (`mcp__swarm__board`) runs the same commands under your own name: action `read`, `show` (with `member` or `seq`), `post` (with `text` and `ask`, and `re` when answering), `verdict`, `handover` (with `dead_ends`), and `status`. `BOARD handover <your-name>` reads `{"dead_ends": [...]}` on stdin. Use it first; when it is missing or goes unanswered, use the BOARD command.
 - A post reaches the members it mentions: `@name`, `@group`, or `@all`. A post with no mention wakes nobody.
 - Every `post` says whether it asks: `--ask` only when it needs an answer from the member it addresses, else `--no-ask` (tool field `ask`, required). Answer a question with `--re=N` (tool field `re: [N]`): only that closes a question. In native mode, never use `SendMessage` to coordinate with peers; respond with `SendMessage` only when Claude sends a native shutdown request.
 
@@ -51,6 +51,7 @@ The board is the only place the team talks. Every member can read it, so write f
    - `outcome: "blocked"` when the candidate itself could not be tested: the command and the blocker go in `note`.
    - The board numbers new defects (`F1`, `F2`); give no id for a new one. On your next verdict, rule on every open id in `rulings`: `{"F1": "resolved"}` closes it, `{"F1": "open"}` keeps it open, and a defect that failed again goes back in `findings` with its `id`. The board counts repeats and disputes and pauses the run for the user when one sticks.
 4. On a `SHUTDOWN` post, record any outstanding findings and end the turn. If your last board command printed `UNREAD:`, read the board again before ending the turn. In native mode, acknowledge Claude's shutdown request after recording any outstanding findings.
+5. Record `dead_ends` with the `handover` action when stopped at the ceiling or cap, before a hand-back that leaves work, or when asked: at most three entries, each under 280 characters, stating "what I tried, why it failed" (for example, a patch that broke X or a hypothesis a test ruled out); never progress or a plan. The board writes the revision, open findings, remaining scope, and next check itself, so write none of that.
 
 Your final reply in each turn is one line, for example `posted #14, waiting on @coordinator`. The detail belongs on the board, not in the reply. When your turn ends right after a board report, with no other tool after it, this reply is kept in a file beside that post and never reaches the board or the coordinator: anything the board must know goes in the report or in a new post.
 

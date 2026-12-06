@@ -32,3 +32,7 @@ Use the board tool's `ready` action to submit a finding when the evidence meets 
 - Propose a regression check with setup, trigger, expected result, and the outcome expected on the current code.
 
 > Source-traced. Two refresh attempts can start while the first promise is pending. `src/refresh.ts:44` checks the pending map and line 61 writes to it after awaiting the fetch. The scheduler can dispatch twice through `src/events.ts:18`. Install the pending entry before awaiting and clear it on completion. Test by holding the first fetch open, triggering a second refresh, and asserting a single fetch while both callers receive the result.
+
+## Handover
+
+Record `dead_ends` with the board tool's `handover` action when stopped at the ceiling or cap, before a hand-back that leaves work, or when asked: at most three entries, each under 280 characters, "what I tried, why it failed" (for example, a patch that broke X or a hypothesis a test ruled out); never progress or a plan. The board writes the revision, open findings, remaining scope, and next check itself, so write none of that.

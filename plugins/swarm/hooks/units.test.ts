@@ -1,14 +1,15 @@
 import { expect, test } from 'claude-code/testing'
-import type { Post } from '../types'
+import type { Milestone, MilestoneBoundary, Policy, Post } from '../types'
 import { filterAdvisor } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
-import { actsAsAnother, commitsInSharedCheckout, hasHiddenBoardLimit, resolveRealPath, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, capAllows, commitsInSharedCheckout, hasHiddenBoardLimit, hasHiddenBoardMilestone, resolveRealPath, runsBoardApprove, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, END, advisorSpent, checkLabel, checkOf, isChecking, unreadWake, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, reportOf, statusOf, targets, tokensUsed } from './roster'
+import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorSpent, checkLabel, checkOf, contextStop, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
+import { questionArgs } from './board-tool'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
 import { asksLiftBudget, bodyOf, briefOf, CAUSES, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
@@ -629,6 +630,10 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     decided_actions?: { board: string[]; verify: string[] }
     relayed_actions?: { board: string[]; tools: string[] }
     brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief' | 'addressed'>; expect: string }[]
+    policy?: { new: Policy; legacy: Policy }
+    wakes?: { name: string; occasion: WakeOccasion; expect: string | null }[]
+    context_stop?: { kind: string; cap: number | null; stop: number | null }[]
+    accept_policy?: { policy: Partial<Policy>; milestones: Milestone[]; boundary: MilestoneBoundary | null; expect: Policy['accept'] }[]
   }
   const bun = (globalThis as { Bun?: { file: (path: string) => { exists: () => Promise<boolean>; json: () => Promise<unknown> } } }).Bun
   if (bun === undefined) return
@@ -637,7 +642,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['actions', 'answers', 'brief', 'causes', 'context', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'kind', 'kinds', 'latest', 'outcomes', 'question', 'quoted', 'relayed_actions', 'report', 'rulings', 'targets'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'brief', 'causes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'kind', 'kinds', 'latest', 'outcomes', 'policy', 'question', 'quoted', 'relayed_actions', 'report', 'rulings', 'targets', 'wakes'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   for (const [kind, size, expected] of parity.effort ?? []) expect([kind, size, sizedEffort(kind, size || undefined)]).toEqual([kind, size, expected])
@@ -671,6 +676,48 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     const posts = one.posts.map((post, index) => ({ seq: index + 1, time: '', ...post }) as Post)
     expect([one.posts, edgesOf(posts)]).toEqual([one.posts, one.expect])
   }
+  if (parity.policy) expect(LEGACY_POLICY).toEqual(parity.policy.legacy)
+  for (const one of parity.wakes ?? []) expect([one.name, wakesCoordinator(one.occasion)]).toEqual([one.name, one.expect])
+  for (const one of parity.context_stop ?? []) expect([one.kind, one.cap, contextStop(one.kind, one.cap ?? undefined)]).toEqual([one.kind, one.cap, one.stop ?? undefined])
+  for (const one of parity.accept_policy ?? []) expect(acceptPolicy({ policy: one.policy, milestones: one.milestones, milestone_boundary: one.boundary })).toBe(one.expect)
+})
+
+test('capAllows permits only plain git land/inspect and safe own-member board calls', () => {
+  const dir = '/project/.swarm/run-1'
+  expect(capAllows('git commit -m "m"', 'w', dir)).toBe(true)
+  expect(capAllows('git add src/a.ts && git commit -m "m"', 'w', dir)).toBe(true)
+  const pinned = (segment: string) => segment.trim().startsWith('python3 /p/board.py ')
+  expect(capAllows(`python3 /p/board.py ${dir} ready w --no-ask HEAD --uncovered='["x"]'`, 'w', dir, pinned)).toBe(true)
+  expect(capAllows('rm x', 'w', dir)).toBe(false)
+  expect(capAllows('git -c a=b status', 'w', dir)).toBe(false)
+  expect(capAllows('git commit -m "$(x)"', 'w', dir)).toBe(false)
+  expect(capAllows('git status > out.txt', 'w', dir)).toBe(false)
+  expect(capAllows(`python3 /p/board.py ${dir} handover other`, 'w', dir, pinned)).toBe(false)
+  expect(capAllows(`python3 /p/board.py ${dir} handover w`, 'w', dir, pinned)).toBe(true)
+  // the caller's check pins the script and the action: any other board.py, or none given, is refused
+  expect(capAllows(`python3 /tmp/evil/board.py ${dir} ready w --no-ask HEAD`, 'w', dir, pinned)).toBe(false)
+  expect(capAllows(`python3 ./board.py ${dir} read w`, 'w', dir, pinned)).toBe(false)
+  expect(capAllows(`python3 /p/board.py ${dir} read w`, 'w', dir)).toBe(false)
+  // git's --output and --ext-diff write or run what the cap stops
+  expect(capAllows('git diff --output=src/a.ts', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('git diff --output src/a.ts', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('git diff "--output=src/a.ts"', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('git log -p --output=x', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('git show HEAD:src/a.ts --output=src/b.ts', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('git diff --ext-diff', 'w', dir, pinned)).toBe(false)
+  // an expansion may spell an option or run a program: a default value, a brace, zsh's glob qualifier, split quotes
+  expect(capAllows('git diff --${CAP_FLAG:-output}=/tmp/x', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('git diff {--output=x,}', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('git log src/*(e:touch\\ y:)', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('git diff "--out""put=x"', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('git diff', 'w', dir, pinned)).toBe(true)
+  expect(capAllows('git show HEAD', 'w', dir, pinned)).toBe(true)
+  // a relative run folder is read from the checkout the caller gives, as the uncapped guard reads it; none given, refused
+  expect(capAllows('python3 /p/board.py .swarm/run-1 ready w --no-ask HEAD', 'w', dir, pinned, '/project')).toBe(true)
+  expect(capAllows('python3 /p/board.py .swarm/run-1 ready w --no-ask HEAD', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('python3 /p/board.py .swarm/run-2 ready w --no-ask HEAD', 'w', dir, pinned, '/project')).toBe(false)
+  // an isolated writer's own landing: plain git in its worktree, no folder to read
+  expect(capAllows('git add -A && git commit -m "wip: parser" && git rev-parse HEAD', 'w', dir, pinned)).toBe(true)
 })
 
 test('a progress bar of any width draws a bounded number of notches, ten units apart at pane widths', () => {
@@ -2478,7 +2525,18 @@ test('verify.py checks is read in every spelling an agent may type it, and nothi
   ['python3 /p/verify.py R P accept c1', false],
   ['git log --grep checks', false],
   ['python3 /p/board.py R checks', false],
+  ['python3 /p/verify.py R P gate w1 --token=t1', true],
+  ['python3 /p/verify.py $X gate w1 --token=t1', true],
+  ['python3 /p/board.py R checks --gate=w1', false],
+  // a run or project folder that is named like an action is no action
+  ['python3 /p/verify.py /p/gate/.swarm/r gate test c1 v', false],
+  ['python3 /p/verify.py checks/.swarm/r checks test c1 v', false],
+  ["A='/r /p gate'; python3 /p/verify.py $A w1 --token=t", true],
   ] as const) expect([command, runsVerifyChecks(command)]).toEqual([command, expected])
+  expect(hasHiddenBoardLimit('python3 /p/board.py /p/.swarm/r-20260101-000000 limit gate=on')).toBe(false)
+  expect(runsBoardApprove('python3 /p/board.py /p/.swarm/r-20260101-000000 approve accept')).toBe(true)
+  expect(runsBoardApprove('A=approve; python3 /p/board.py /p/.swarm/r $A close')).toBe(true)
+  expect(runsBoardApprove('python3 /p/board.py /p/.swarm/r status')).toBe(false)
 })
 
 test('a candidate\'s check is kept in its own shape, and its words for the pane come from its fields', () => {
@@ -2522,4 +2580,104 @@ test('parse carries the attention report\'s check, and none from an older board'
   const check = { candidate: 'c1', token: 't1', state: 'queued', queued: 1, started: null, finished: null, reason: null, class: null, tries: 1 }
   expect(parse('/r', '', roster, [], 300, { items: [], members: {}, check }).check).toEqual(check)
   expect(parse('/r', '', roster, [], 300, { items: [], members: {} }).check).toBeNull()
+})
+
+test('parse carries the attention report\'s open gates in their own shape, and counts none on a closed run or from an older board', () => {
+  const roster = JSON.stringify({ title: 'r', members: { coordinator: { role: 'coordinator', last_read_seq: 0 } } })
+  const gate = { member: 'parser', seq: 1, commit: 'a'.repeat(40), state: 'running', token: 'gt1', queued: 1, started: 2 }
+  const report = { items: [], members: {}, gates: [gate, { member: 'x' }, { ...gate, seq: 1.5 }] }
+  const open = parse('/r', '', roster, [], 300, report)
+  expect(open.gates).toEqual([gate])
+  expect(isGating(open)).toBe(true)
+  expect(parse('/r', '', roster, [], 300, { items: [], members: {} }).gates).toEqual([])
+  expect(isGating(parse('/r', '', roster, [], 300, { items: [], members: {}, gates: [] }))).toBe(false)
+  const closed = parse('/r', '', JSON.stringify({ title: 'r', closed: true, members: {} }), [], 300, report)
+  expect([closed.gates, isGating(closed)]).toEqual([[], false])
+})
+
+test('review remediation: grant re, hidden approve/checks/milestone guards, and normalizePolicy', () => {
+  expect(questionArgs({ action: 'grant', name: 'w1', paths: 'src/', re: [4] })).toEqual(['--re=4'])
+  expect(questionArgs({ action: 'grant', name: 'w1', paths: 'src/', ask: true, re: [4] })).toHaveProperty('deny')
+
+  expect(runsBoardApprove("python3 b'o'ard.py /run a'p'prove accept")).toBe(true)
+  expect(runsBoardApprove("python3 b\\oard.py /run a\\pprove close")).toBe(true)
+  expect(runsBoardApprove("python3 board.py /run $'\\u0061pprove' accept")).toBe(true)
+  expect(runsBoardApprove('echo approve accept | xargs python3 board.py /run')).toBe(true)
+
+  expect(runsVerifyChecks("python3 v'e'rify.py /run /proj g'a'te")).toBe(true)
+  expect(runsVerifyChecks('python3 v\\erify.py /run /proj c\\hecks')).toBe(true)
+
+  expect(hasHiddenBoardMilestone('S=/p/board.py; python3 $S /run milestone --next')).toBe(true)
+  expect(hasHiddenBoardMilestone('sh -c "python3 /p/board.py /run milestone m1 --raise budget=90000"')).toBe(true)
+  expect(hasHiddenBoardMilestone('python3 /p/board.py /run milestone --next')).toBe(false)
+
+  expect(normalizePolicy({ handover: 'off', context_cap: '50000' }).context_cap).toBe('')
+  expect(normalizePolicy({ handover: 'on', context_cap: '50000' }).context_cap).toBe('50000')
+  expect(normalizePolicy({ handover: 'on', context_cap: 'bad' }).context_cap).toBe('')
+})
+
+test('an engine action hidden in the run-folder word, run through parallel, or run as a module is refused', () => {
+  // a substitution in the run-folder word splits into the action slot
+  expect(runsBoardApprove('python3 /p/board.py $(echo /p/.swarm/r approve) accept')).toBe(true)
+  expect(runsBoardApprove('python3 /p/board.py `echo /p/.swarm/r approve` accept')).toBe(true)
+  expect(runsBoardApprove('R="/p/.swarm/r approve"; python3 /p/board.py $R accept')).toBe(true)
+  expect(hasHiddenBoardLimit('python3 /p/board.py $(echo /p/.swarm/r limit) --raise budget=99999999')).toBe(true)
+  expect(hasHiddenBoardMilestone('python3 /p/board.py $(echo /p/.swarm/r milestone) --next')).toBe(true)
+  for (const plain of ['python3 /p/board.py "$RUN" read w', 'python3 /p/board.py /p/.swarm/r read w']) {
+    expect([plain, runsBoardApprove(plain), hasHiddenBoardLimit(plain), hasHiddenBoardMilestone(plain)]).toEqual([plain, false, false, false])
+  }
+
+  // GNU parallel appends its ::: arguments, so any action may reach the script
+  expect(runsBoardApprove('parallel python3 /p/board.py /p/.swarm/r ::: approve ::: accept')).toBe(true)
+  expect(runsBoardApprove('/opt/homebrew/bin/parallel python3 /p/board.py /p/.swarm/r ::: approve ::: accept')).toBe(true)
+  expect(hasHiddenBoardLimit('parallel python3 /p/board.py /p/.swarm/r ::: limit ::: budget=9')).toBe(true)
+  expect(hasHiddenBoardMilestone('parallel python3 /p/board.py /p/.swarm/r ::: milestone ::: --next')).toBe(true)
+  expect(runsVerifyChecks('parallel python3 /p/verify.py /r /p ::: gate ::: w')).toBe(true)
+  expect(runsBoardApprove('parallel echo ::: approve')).toBe(false)
+  expect(runsVerifyChecks('parallel echo ::: gate')).toBe(false)
+  // parallel counts where it launches, after a wrapper too, never as a report's word
+  expect(runsBoardApprove('nice -n 5 parallel python3 /p/board.py /p/.swarm/r ::: approve')).toBe(true)
+  expect(runsBoardApprove('xargs -I{} parallel python3 /p/board.py {} ::: approve')).toBe(true)
+  expect(runsBoardApprove('P=parallel; $P python3 /p/board.py /p/.swarm/r ::: approve')).toBe(true)
+  const said = 'python3 /p/board.py /p/.swarm/r post w parallel'
+  expect([runsBoardApprove(said), hasHiddenBoardLimit(said), hasHiddenBoardMilestone(said)]).toEqual([false, false, false])
+  expect(runsVerifyChecks('python3 /p/verify.py /r /p prepare shared --check parallel')).toBe(false)
+
+  // python -m runs the engine module as surely as its path does
+  expect(runsBoardApprove('PYTHONPATH=/p/scripts python3 -m board /p/.swarm/r approve accept')).toBe(true)
+  expect(runsBoardApprove('python3 -mboard /p/.swarm/r approve accept')).toBe(true)
+  expect(runsBoardApprove('python3 -m scripts.board /p/.swarm/r approve accept')).toBe(true)
+  expect(hasHiddenBoardLimit('python3 -m board /p/.swarm/r limit --raise budget=9')).toBe(true)
+  expect(hasHiddenBoardMilestone('python3 -m board /p/.swarm/r milestone --next')).toBe(true)
+  expect(runsVerifyChecks('cd /p/scripts && python3 -m verify /r /p gate w --token=T')).toBe(true)
+  expect(runsVerifyChecks('python3 -Bm verify /r /p gate w')).toBe(true)
+  expect(runsVerifyChecks("python3 -m 'verify' /r /p gate w")).toBe(true)
+  expect(runsVerifyChecks("python3 -m v'erify' /run /project gate parser --token=T")).toBe(true)
+  expect(runsVerifyChecks('python3 -m"verify" /r /p gate w')).toBe(true)
+  // an assignment before the command is never the script, so the launched one's action is read
+  expect(runsBoardApprove("B=/p/board.py python3 /p/board.py /run a'p'prove accept c1")).toBe(true)
+  expect(runsVerifyChecks("V=/p/verify.py python3 /p/verify.py /run /proj g'a'te")).toBe(true)
+  expect(hasHiddenBoardLimit("B=/p/board.py python3 /p/board.py /run l'i'mit w budget=9")).toBe(true)
+  expect(hasHiddenBoardMilestone("B=/p/board.py python3 /p/board.py /run m'i'lestone --next")).toBe(true)
+  expect(runsBoardApprove('B=/p/board.py python3 /p/board.py /run read w')).toBe(false)
+  expect(runsBoardApprove('python3 -Bm board /p/.swarm/r approve accept')).toBe(true)
+  expect(hasHiddenBoardMilestone('parallel python3 /p/board.py /p/.swarm/r milestone :::: args.txt')).toBe(true)
+  expect(hasHiddenBoardLimit('parallel python3 /p/board.py /p/.swarm/r limit :::: args.txt')).toBe(true)
+  expect(actsAsAnother('python3 -m board /r post other', 'w', { role: 'worker', last_read_seq: 0 })).toBeDefined()
+  expect(runsBoardApprove('python3 -B -m unittest tests.test_board.X.test_approve')).toBe(false)
+  expect(runsVerifyChecks('python3 -B -m unittest tests.test_verify.X.test_checks')).toBe(false)
+})
+
+test('a grant post on the board is read as no report and wakes nobody', () => {
+  const roster = JSON.stringify({ members: { coordinator: { role: 'coordinator' }, parser: { role: 'worker' } } })
+  const grant = { seq: 1, agent: 'coordinator', to: ['parser'], text: '@parser granted paths=b', time: '2026-01-01T00:00:00Z', kind: 'grant', ask: false }
+  expect(() => parse('/r', JSON.stringify(grant), roster, [])).not.toThrow()
+  expect(reportOf({ text: 'x', kind: 'grant', ask: false })).toBeUndefined()
+})
+
+test('an unread approval post wakes the coordinator with its candidate as the source', () => {
+  expect(unreadWake([{ seq: 4, approval: { what: 'commit', candidate: 'c1' } }])).toEqual({ triggers: ['approval'], sources: ['c1'] })
+  expect(unreadWake([{ seq: 3 }, { seq: 4, approval: { what: 'accept', candidate: 'c1' } }])).toEqual({ triggers: ['unread', 'approval'], sources: ['#3', 'c1'] })
+  // a close notice names no candidate: its post is the source
+  expect(unreadWake([{ seq: 5, approval: { what: 'close' } }])).toEqual({ triggers: ['unread'], sources: ['#5'] })
 })

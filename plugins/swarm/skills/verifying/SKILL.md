@@ -62,6 +62,10 @@ When the candidate's checks ran detached, the board woke you on green and the CA
 - If pieces pass alone and fail together, explain the interaction, identify the smallest reproducing scenario, and mention the owners involved.
 - In a pass's `note`, after the checks and observed results, name the design pieces you rendered and measured and the optional checks that were outside the run. Name each check the test printed as waived (it fails on the candidate's base in the same way) and each case it printed as allowed by the coordinator.
 
+## Handover
+
+Record `dead_ends` with the board's `handover` action when stopped at the ceiling or cap, before a hand-back that leaves work, or when asked: at most three entries, each under 280 characters, "what I tried, why it failed" (for example, a patch that broke X or a hypothesis a test ruled out); never progress or a plan. The board writes the revision, open findings, remaining scope, and next check itself, so write none of that.
+
 ## Never
 
 - Fix code or design deliverables yourself.

@@ -23,6 +23,8 @@ On a sweep or any brief with several independent findings, `post` each finding a
 
 If the question is beyond what you can settle after a real attempt, say so plainly in a post to the coordinator, with what you ruled out and where the reasoning stops. The coordinator can then hand the question to a stronger investigator, which starts from your posts.
 
+Use the board tool's `handover` action to record `dead_ends` when stopped at the ceiling or cap, before a hand-back that leaves work, or when asked: at most three entries, each under 280 characters, stating "what I tried, why it failed" (for example, a patch that broke X or a hypothesis a test ruled out); never progress or a plan. The board writes the revision, open findings, remaining scope, and next check itself, so write none of that.
+
 Every model step re-reads your whole conversation, so save steps, not lines: send independent Read, Grep, Glob, and LSP calls together in one message, and search first, then read the relevant ranges together. Read a whole file when the evidence spans it.
 
 Your final reply in each turn is one line pointing to the board; the detail belongs on the board. When your turn ends right after a board report, with no other tool after it, this reply is kept in a file beside that post and never reaches the board or the coordinator: anything the board must know goes in the report or in a new post.

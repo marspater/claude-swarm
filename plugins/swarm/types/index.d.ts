@@ -26,6 +26,50 @@ export interface CandidateCheck {
   readonly tries: number
 }
 
+export type Policy = {
+  detached_checks?: 'on' | 'off'
+  gate?: 'on' | 'off'
+  wake_on_ready: 'on' | 'off'
+  wake_on_turn_end: 'on' | 'off'
+  wake_on_note: 'on' | 'off'
+  auto_grant: 'on' | 'off'
+  protected: string
+  accept: 'user' | 'coordinator' | 'preapproved'
+  close: 'user' | 'coordinator' | 'preapproved'
+  handover?: 'on' | 'off'
+  context_cap?: string
+  milestone_compact?: 'on' | 'off'
+}
+
+export type Milestone = {
+  name: string
+  scope: string
+  budget?: number
+  accept?: 'user' | 'coordinator' | 'preapproved'
+  stage: 'planned' | 'started' | 'accepted'
+  base?: string
+  spent_at_start?: number
+  started_seq?: number
+  candidate?: string
+  landed?: string
+  spent?: number
+  record?: string
+  overrun?: boolean
+}
+
+export type MilestoneBoundary = {
+  accepted: string
+  next: string
+  record: string
+  landed: string
+}
+
+export type ApprovalNotice = {
+  what: 'accept' | 'commit' | 'close'
+  candidate?: string
+  why?: string
+}
+
 export type Post = {
   seq: number
   agent: string
@@ -48,7 +92,7 @@ export type Post = {
   /** A verdict action's post: pass (VERIFIED), fail (NOT PASSED) or blocked (NOT VERIFIED). Older verdicts have none. */
   outcome?: VerdictOutcome
   /** The action a report post came from, and the member one the coordinator wrote is about. Plain and older posts have none. */
-  kind?: PostKind
+  kind?: PostKind | 'grant'
   subject?: string
   /** A verdict's defects, each with the id the board gave it, and its rulings on earlier ids. */
   raised?: (Pick<VerdictFinding, 'evidence' | 'revision'> & { id: string })[]
@@ -69,6 +113,30 @@ export type Post = {
   /** A board post about a candidate's detached checks, and where a failed one was routed (`one-owner`, `no-owner`…). */
   check?: Pick<CandidateCheck, 'candidate' | 'token' | 'state'>
   route?: string
+  /** A board post about a worker's failed READY gate. */
+  gate?: { member: string; seq: number; commit: string; token: string; state: string }
+  /** Paths requested by an active writer beyond its paths=, and whether auto-grant granted them. */
+  needs?: string[]
+  granted?: true
+  /** A board post asking the coordinator or user for an approval/landing step. */
+  approval?: ApprovalNotice
+  /** Engine notice tag (prepare-failed, dispatch-stuck, resumed). */
+  notice?: string
+  /** Set on the team-completing READY when no plan is recorded. */
+  owes_prepare?: true
+  /** Post's milestone transition info. */
+  milestone?: { name: string; stage: 'accepted' | 'started'; next?: string | null; landed?: string; record?: string | null }
+}
+
+/** An open per-worker READY gate (queued or running), as `attention --json` reports it. */
+export interface OpenGate {
+  readonly member: string
+  readonly seq: number
+  readonly commit: string
+  readonly state: string
+  readonly token: string
+  readonly queued: number | null
+  readonly started: number | null
 }
 
 export type MemberStatus =
@@ -102,8 +170,18 @@ export type Member = {
   detail: string
   /** Paused on its own token budget. */
   isPaused?: boolean
-  /** Read-only specialist that reached the context ceiling; the board wakes it no more. */
+  /** Read-only specialist or capped member that reached the context ceiling; the board wakes it no more. */
   isHeavy?: boolean
+  /** Latest written handover record number for this member. */
+  handover?: number
+  /** Context ceiling marker set by `account` when the member hits its stop. */
+  ceiling?: string
+  /** Dead ends recorded on the member for its successor. */
+  dead_ends?: string[]
+  /** Milestone this member belongs to. */
+  milestone?: string
+  /** `'1'` when the member belongs to a milestone that has not started yet. */
+  milestone_held?: '1'
   /** Retired on the roster, but its underlying agent is still running. */
   isZombie?: boolean
   /** The usage keys of the addresses it ran under before its current one: its spend is theirs and its current key's. */
@@ -136,6 +214,13 @@ export type Swarm = {
   tokens: Record<string, number>
   /** The current unaccepted candidate's detached checks; null for none. Absent in a state stored by an older version. */
   check?: CandidateCheck | null
+  /** Open per-worker READY gates (queued or running); empty when none or absent. */
+  gates?: OpenGate[]
+  policy?: Policy
+  readyToAccept?: string | null
+  closedBy?: string | null
+  milestones?: Milestone[]
+  milestoneBoundary?: MilestoneBoundary | null
 }
 
 export type Tab = 'board' | 'attention' | 'members' | 'graph'
@@ -144,8 +229,8 @@ declare module 'claude-code' {
   interface McpToolInputs {
     mcp__swarm__board: {
       /** A member's actions, then the coordinator's. */
-      action: 'read' | 'show' | 'post' | 'verdict' | 'ready' | 'revise' | 'status' |
-        'init' | 'member' | 'limit' | 'dispatch' | 'plan' | 'attention' | 'confirm' | 'retry' | 'replace' | 'pause' | 'resume' | 'close' | 'export'
+      action: 'read' | 'show' | 'post' | 'verdict' | 'ready' | 'revise' | 'handover' | 'status' |
+        'init' | 'member' | 'limit' | 'grant' | 'milestone' | 'dispatch' | 'plan' | 'attention' | 'confirm' | 'retry' | 'replace' | 'pause' | 'resume' | 'close' | 'export'
       member?: string
       seq?: number
       text?: string
@@ -173,6 +258,12 @@ declare module 'claude-code' {
       /** member, limit, replace: `key=value` settings. */
       options?: string[]
       out?: string
+      /** grant: comma-separated paths. */
+      paths?: string
+      /** post with ask=true: files needed beyond paths=. */
+      needs?: string[]
+      /** handover: at most three dead ends (what was tried and why it failed), each at most 280 chars. */
+      dead_ends?: string[]
     }
   }
 

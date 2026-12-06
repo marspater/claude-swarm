@@ -25,8 +25,9 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import GIT_ENV_STRIP, atomic_write, clean_env, git  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import detached, event, verdict_word, dependencies, latest_reports, ledger, load, load_state, private, readiness, save, shown, unfenced, withdrawn_in
+from board import accept_policy, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, planned, private, readiness, save, shown, unfenced, withdrawn_in
 
+RUN_CLOSED = "the run is closed"
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
 
 
@@ -327,7 +328,7 @@ def inputs(run, mode, subset=None, *, allow_closed=False, among=None):
     AMONG, for a candidate already prepared, is the workers it holds."""
     state, posts = load(run)
     if state.get("closed") and not allow_closed:
-        raise ValueError("the run is closed")
+        raise ValueError(RUN_CLOSED)
     members = state["members"]
     ready = readiness(members, posts)
     # A consultant advises the coordinator: it contributes nothing to the candidate. A worker registered after the
@@ -337,6 +338,7 @@ def inputs(run, mode, subset=None, *, allow_closed=False, among=None):
     owing = {owner for finding in ledger(state, posts).values() if finding["open"] for owner in finding["owners"]}
     workers = [name for name, member in members.items()
                if member.get("role") == "worker" and not member.get("killed") and member.get("consult") != "1"
+               and member.get("milestone_held") != "1"
                and (among is None or name in among or (name not in ready and name in owing))]
     stray = sorted(set(subset or ()) - set(workers))
     if stray:
@@ -394,6 +396,9 @@ CHECK_CLASSES = ("compile", "unit", "integration", "hygiene")
 CHECK_CLASS = re.compile(r"^(compile|unit|integration|hygiene):(?!:)(.*)$", re.S)
 
 
+GATE_CLASS = re.compile(r"^(compile|hygiene|unit|integration):(?!:)(.*)$", re.DOTALL)
+
+
 def split_check(value):
     """(class, command) of one `--check` value: `unit:npm test` is a unit check, and a value with no class prefix (or
     one like `unit::x`, a command of its own) is an integration check, whole."""
@@ -402,6 +407,48 @@ def split_check(value):
     if not command.strip():
         raise ValueError("each verification check must be a nonempty command")
     return cls, command
+
+
+def split_gate(value):
+    """(class, command) of one `--gate` value: `compile` or `hygiene`, bare values as `compile`; `unit` and
+    `integration` refused."""
+    found = GATE_CLASS.match(value)
+    if found:
+        cls, command = found.group(1), found.group(2)
+        if cls in ("unit", "integration"):
+            raise ValueError("a gate runs compile or hygiene commands on one worker's commit; give unit and "
+                             "integration checks with --check")
+    else:
+        cls, command = "compile", value
+    if not command.strip():
+        raise ValueError("each gate must be a nonempty command")
+    return cls, command
+
+
+def plan_gates(plan):
+    """[(class, command)] of `--gate` entries in PLAN; empty unless PLAN is isolated."""
+    if not plan or plan[0] != "isolated":
+        return []
+    gates, rest = [], list(plan[1:])
+    while rest:
+        key, equals, value = rest.pop(0).partition("=")
+        if key == "--gate":
+            if not equals:
+                value = rest.pop(0) if rest else ""
+            gates.append(split_gate(value))
+    return gates
+
+
+def plan_base(plan):
+    """The `--base` ref recorded in PLAN, or None."""
+    rest, base = list(plan[1:]) if plan else [], None
+    while rest:
+        key, equals, value = rest.pop(0).partition("=")
+        if key == "--base":
+            if not equals:
+                value = rest.pop(0) if rest else None
+            base = value
+    return base
 
 
 def planned_checks(quick, checks):
@@ -1150,7 +1197,7 @@ def active_verifier(run, verifier):
 def isolated_base(project, onto, recorded):
     """The commit an isolated candidate is built on, the checkout's branch and its top folder, with a note on stderr
     for each member that did not branch from that commit."""
-    base = git(project, "rev-parse", "--verify", (onto or "HEAD") + "^{commit}").decode().strip()
+    base = git(project, "rev-parse", "--verify", (onto or "HEAD") + COMMIT_PEEL).decode().strip()
     branch = git(project, "symbolic-ref", "-q", "HEAD", optional=True)
     # A member that branched from somewhere else brings that history into the candidate with it: what is
     # tested is then neither the base nor the member's own branch. Said, not refused: it can be meant.
@@ -1693,7 +1740,7 @@ def log_name(identifier, number, index):
 def reserve(logs, identifier):
     """The next attempt's number, taken by creating its first log exclusively: two tests that counted the same
     logs at once still never write into one file."""
-    number = 1 + max((int(log.name.split("-")[1][len("attempt"):])
+    number = 1 + max((int(log.name[len(identifier) + 1:].split("-", 1)[0][len("attempt"):])
                       for log in logs.glob(f"{identifier}-attempt*-check*.log")), default=0)
     while True:
         try:
@@ -1805,14 +1852,8 @@ def record_baseline(run, name, add=True):
             pass
 
 
-def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_output):
-    """{index in RAN: (whether that failed check fails on the candidate's base in the same way, why)}. RAN is every
-    check as it ended here: (command, exit code, log). The base runs them once, in order, up to the last one in
-    question, so what an earlier check sets up is there on both sides. The same exit code is not enough: the candidate
-    may hold the old failure and a new one, so only identical failure output is waived, and a check with unstable or
-    no output stays failed. Once a check ends or prints otherwise on the base the two runs are no longer set up alike,
-    and nothing after it is waived."""
-    ran = ran[:next((index for index, (_, code, _) in enumerate(ran) if code is None), len(ran))]
+def unjudgeable_verdicts(ran):
+    """{index in RAN: (False, why)} of the failed checks whose output cannot be compared with the base's at all."""
     verdicts = {}
     for index, (_, returncode, log) in enumerate(ran):
         if not returncode:
@@ -1823,16 +1864,94 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
         elif returncode in (126, 127) or environment_failure(log.read_bytes().decode(errors="replace")):
             verdicts[index] = (False, "the check could not run here (a missing module, tool or network), which is no result "
                                       "on either side")
+    return verdicts
+
+
+def changed_dependency_inputs(candidate):
+    """The files the candidate changes against its base that are dependency inputs, sorted."""
+    changed = git(candidate["worktree"], "diff", "--no-renames", "--name-only", "-z", candidate["base"], candidate["commit"])
+    return sorted({os.fsdecode(name) for name in changed.split(b"\0") if name.rsplit(b"/", 1)[-1].decode(errors="replace")
+                   in DEPENDENCY_INPUTS or DEPENDENCY_NAMES.fullmatch(name.rsplit(b"/", 1)[-1].decode(errors="replace"))})
+
+
+def run_on_base(command, work, timeout, deadline, base_log, output_dir, on_start):
+    """(exit code of COMMAND on the base, whether it printed more than a check may). The code is None when it timed out
+    or overran."""
+    overran = False
+    try:
+        with base_log.open("wb") as output:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, 0)
+            on_base = run_check(command, work, min(timeout, remaining), output, output_dir=output_dir, on_start=on_start)
+    except subprocess.TimeoutExpired:
+        on_base = None
+    except CheckOutputLimit:
+        on_base, overran = None, True
+    finally:
+        if on_start is not None:
+            on_start(None)
+    return on_base, overran
+
+
+def base_verdict(returncode, on_base, overran, here, there, short, base_log):
+    """(whether the failed check fails on the base in the same way, why) by how it ended there: RETURNCODE and HERE
+    are the candidate's exit code and printed failure, ON_BASE, THERE and OVERRAN the base's."""
+    if overran:
+        why = "its output on the base is over %d MiB, more than a check may print" % (MAX_CHECK_OUTPUT >> 20)
+    elif on_base is None:
+        why = "it timed out on the base"
+    elif on_base == 0:
+        why = "it passes on the base %s" % short
+    elif on_base != returncode:
+        why = "it exits %d on the base %s and %d here" % (on_base, short, returncode)
+    elif there is None:
+        why = "its output on the base is over %d MB, more than is compared" % (COMPARED_BYTES >> 20)
+    elif here != there:
+        why = "it fails on the base %s too, with other output (log: %s)" % (short, base_log)
+    # Nothing, progress marks, counts, a banner: the same count may be another test on each side.
+    elif not any(map(names_failure, here.split("\n"))):
+        why = "it prints nothing that names a failure on either side, so nothing shows the two are one"
+    else:
+        return True, "it fails on the base %s with the same output (log: %s)" % (short, base_log)
+    return False, why
+
+
+def replay_on_base(ran, asked, verdicts, run_base, printed, short):
+    """Fill VERDICTS for the ASKED checks of RAN by running each on the base (RUN_BASE) and comparing what it PRINTED."""
+    diverged = None
+    for index, (command, returncode, log) in enumerate(ran[:asked[-1] + 1]):
+        if diverged is not None:
+            if index in asked:
+                verdicts[index] = (False, "an earlier check ends or prints otherwise on the base, so the two runs are not "
+                                          "set up alike: " + diverged)
+            continue
+        base_log = log.with_name(log.stem + "-base.log")
+        on_base, overran = run_base(command, base_log)
+        here, there = printed(log), printed(base_log)
+        if on_base != returncode or here is None or here != there:
+            diverged = command
+        if index in asked:
+            verdicts[index] = base_verdict(returncode, on_base, overran, here, there, short, base_log)
+
+
+def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_output, on_start=None):
+    """{index in RAN: (whether that failed check fails on the candidate's base in the same way, why)}. RAN is every
+    check as it ended here: (command, exit code, log). The base runs them once, in order, up to the last one in
+    question, so what an earlier check sets up is there on both sides. The same exit code is not enough: the candidate
+    may hold the old failure and a new one, so only identical failure output is waived, and a check with unstable or
+    no output stays failed. Once a check ends or prints otherwise on the base the two runs are no longer set up alike,
+    and nothing after it is waived."""
+    ran = ran[:next((index for index, (_, code, _) in enumerate(ran) if code is None), len(ran))]
+    verdicts = unjudgeable_verdicts(ran)
     asked = [index for index, (_, returncode, _) in enumerate(ran) if returncode and index not in verdicts]
     if not asked:
         return verdicts
-    changed = git(candidate["worktree"], "diff", "--no-renames", "--name-only", "-z", candidate["base"], candidate["commit"])
-    inputs = sorted({os.fsdecode(name) for name in changed.split(b"\0") if name.rsplit(b"/", 1)[-1].decode(errors="replace")
-                     in DEPENDENCY_INPUTS or DEPENDENCY_NAMES.fullmatch(name.rsplit(b"/", 1)[-1].decode(errors="replace"))})
+    inputs = changed_dependency_inputs(candidate)
     if inputs:
         why = "the candidate changes %s, so the base runs with other dependencies" % ", ".join(inputs)
         return {**verdicts, **dict.fromkeys(asked, (False, why))}
-    short, diverged = candidate["base"][:12], None
+    short = candidate["base"][:12]
     with tempfile.TemporaryDirectory(dir=run, prefix=f"baseline-{candidate['candidate']}-") as base_dir, \
          tempfile.TemporaryDirectory(dir=run, prefix="baseline-output-") as output_dir:
         baseline = Path(base_dir)
@@ -1845,48 +1964,10 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
 
             def printed(path):
                 return None if path.stat().st_size > COMPARED_BYTES else normalized_failure(path.read_bytes().decode(errors="replace"), roots)
-            for index, (command, returncode, log) in enumerate(ran[:asked[-1] + 1]):
-                if diverged is not None:
-                    if index in asked:
-                        verdicts[index] = (False, "an earlier check ends or prints otherwise on the base, so the two runs are not "
-                                                  "set up alike: " + diverged)
-                    continue
-                base_log = log.with_name(log.stem + "-base.log")
-                overran = False
-                try:
-                    with base_log.open("wb") as output:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise subprocess.TimeoutExpired(command, 0)
-                        on_base = run_check(command, work, min(timeout, remaining), output, output_dir=output_dir)
-                except subprocess.TimeoutExpired:
-                    on_base = None
-                except CheckOutputLimit:
-                    on_base, overran = None, True
-                here, there = printed(log), printed(base_log)
-                if on_base != returncode or here is None or here != there:
-                    diverged = command
-                if index not in asked:
-                    continue
-                if overran:
-                    why = "its output on the base is over %d MiB, more than a check may print" % (MAX_CHECK_OUTPUT >> 20)
-                elif on_base is None:
-                    why = "it timed out on the base"
-                elif on_base == 0:
-                    why = "it passes on the base %s" % short
-                elif on_base != returncode:
-                    why = "it exits %d on the base %s and %d here" % (on_base, short, returncode)
-                elif there is None:
-                    why = "its output on the base is over %d MB, more than is compared" % (COMPARED_BYTES >> 20)
-                elif here != there:
-                    why = "it fails on the base %s too, with other output (log: %s)" % (short, base_log)
-                # Nothing, progress marks, counts, a banner: the same count may be another test on each side.
-                elif not any(map(names_failure, here.split("\n"))):
-                    why = "it prints nothing that names a failure on either side, so nothing shows the two are one"
-                else:
-                    verdicts[index] = (True, "it fails on the base %s with the same output (log: %s)" % (short, base_log))
-                    continue
-                verdicts[index] = (False, why)
+
+            def run_base(command, base_log):
+                return run_on_base(command, work, timeout, deadline, base_log, output_dir, on_start)
+            replay_on_base(ran, asked, verdicts, run_base, printed, short)
         except (OSError, ValueError) as error:  # no such folder on the base, a worktree Git could not make: no comparison
             for index in asked:
                 verdicts.setdefault(index, (False, "the base could not be checked: %s" % error))
@@ -1899,6 +1980,7 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
     return verdicts
 
 
+COMMIT_PEEL = "^{commit}"  # a ref read as the commit it names
 START_FILE = "start-checks.json"  # how each quick check ended on the commit the run started from
 QUICK_TIMEOUT = 120  # a quick check is one the coordinator's own call can wait for
 
@@ -1912,7 +1994,7 @@ def start_commit(project, onto=None):
     head = found.decode().strip()
     if not onto:
         return head, ""
-    wanted = git(project, "rev-parse", "--verify", "-q", onto + "^{commit}", optional=True)
+    wanted = git(project, "rev-parse", "--verify", "-q", onto + COMMIT_PEEL, optional=True)
     if wanted is None or wanted.decode().strip() != head:
         return head, "the plan's --base %s is not the commit the folder holds (%s)" % (onto, head[:12])
     return head, ""
@@ -2288,7 +2370,7 @@ def checks_in(run, project, identifier, token, state):
     except ValueError as error:
         raise Stale(str(error)) from None
     if load_state(run).get("closed"):
-        raise Stale("the run is closed")
+        raise Stale(RUN_CLOSED)
     check = candidate.get("check")
     if not isinstance(check, dict) or check.get("token") != token:
         raise Stale("the checks of candidate %s are no longer token %s" % (identifier, token))
@@ -2358,15 +2440,24 @@ def detached_checks(run, project, identifier, token):
         candidate = checks_in(run, project, identifier, token, "queued")
         if superseded(run, candidate):  # a READY came while they waited for the lock: run nothing nobody will use
             return conclude(run, candidate, "infrastructure", "superseded", [])
+        try:
+            changed = dirty(candidate, untracked_sources(Path(candidate["path"])))
+        except (OSError, ValueError):
+            changed = True
+        if changed:
+            return conclude(run, candidate, "infrastructure", "dirty", [])
         candidate["check"].update(state="running", started=time.time())
         save_candidate(run, candidate)
         mark_running(run, identifier, token, None)
     check_event(run, candidate)
     untracked_before = untracked_sources(Path(candidate["path"]))
     logs, number, output_dir = attempt_logs(run, candidate)
-    results, _ = run_checks(candidate, logs, number, output_dir, timeout, deadline,
-                            lambda process: mark_running(run, identifier, token, process), detached=True)
-    verdicts = (same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir)
+
+    def on_start(process):
+        mark_running(run, identifier, token, process)
+
+    results, _ = run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start, detached=True)
+    verdicts = (same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir, on_start=on_start)
                 if candidate.get("baseline") else {})
     settle(results, verdicts, started_failing(run, candidate, project))
     # Before the outcome: checks that changed what they read say nothing of the work, whatever they exited.
@@ -2406,6 +2497,175 @@ def checks_action(run, project, identifier, token):
         return 3
     finally:
         unmark_running(run, token)
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+GATE_CHECKOUT = "checkout"  # the gate's reason when its checkout could not be made, or differs from its commit
+
+
+def gate_running_path(run, name):
+    return run / f".gate-running-{name}.json"
+
+
+def mark_gate_running(run, name, token, process):
+    """Record the process running NAME's gate for `stop_gates`."""
+    atomic_write(gate_running_path(run, name), json.dumps({
+        "member": name, "token": token, "pid": os.getpid(), "pgid": os.getpgid(0),
+        "check_pgid": None if process is None else process.pid}))
+
+
+def unmark_gate_running(run, name, token):
+    path = gate_running_path(run, name)
+    try:
+        mark = json.loads(path.read_text(encoding="utf-8"))
+        if mark.get("token") == token and mark.get("pid") == os.getpid():
+            path.unlink()
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def gate_event(run, name, gate_rec):
+    seconds = gate_rec.get("seconds")
+    event(run, "gate", member=name, seq=gate_rec.get("seq"), commit=gate_rec.get("commit"),
+          token=gate_rec.get("token"), state=gate_rec.get("state"), waited=gate_rec.get("waited"),
+          seconds=seconds, reason=gate_rec.get("reason"),
+          **{"class": failing_class(gate_rec.get("results") or [])})
+
+
+def gate_in(run, name, token, expected_state):
+    """(state, member_entry, gate_rec) under the board lock if NAME's gate has TOKEN and EXPECTED_STATE; else Stale."""
+    state = load_state(run)
+    if state.get("closed"):
+        raise Stale(RUN_CLOSED)
+    entry = (state.get("members") or {}).get(name)
+    gate_rec = entry.get("gate") if isinstance(entry, dict) else None
+    if not isinstance(gate_rec, dict) or gate_rec.get("token") != token:
+        raise Stale(f"the gate of @{name} is no longer token {token}")
+    if gate_rec.get("state") != expected_state:
+        raise Stale(f"the gate of @{name} is {gate_rec.get('state')}, not {expected_state}")
+    return state, entry, gate_rec
+
+
+def gate_checkout_moved(work):
+    """Whether HEAD of the gate checkout at WORK moved after it was added: its reflog then holds more than the add.
+    One a killed gate left where it was added holds nothing of its own, whatever became of the worker's commit
+    (an amend leaves that on no ref), and the next gate replaces it. True when Git cannot say."""
+    log = git(work, "reflog", "show", "--format=%H", "HEAD", optional=True)
+    return log is None or len(log.split()) != 1
+
+
+def gate_worktree_add(project, work, commit):
+    """Create a detached worktree at WORK for COMMIT under the verification lock, checked as `integrate` checks its
+    own: (error reason or None, the project folder in it, or None when nothing was created)."""
+    if work.exists():
+        if (work / ".git").exists() and holds_commits(work, commit) and gate_checkout_moved(work):
+            return GATE_CHECKOUT, None  # retained for its commits, as the gate's cleanup and `prune` retain it
+        git(project, "worktree", "remove", "--force", str(work), optional=True)
+    try:
+        git(project, "worktree", "add", "--detach", str(work), commit)
+    except (ValueError, OSError):
+        return GATE_CHECKOUT, None
+    root, run_data = repository(project)
+    folder = work / project.resolve().relative_to(root)
+    try:
+        check_integration_checkout(work, run_data)
+    except (ValueError, OSError):
+        return GATE_CHECKOUT, folder
+    return (None if folder.is_dir() else GATE_CHECKOUT), folder
+
+
+def gate_plan(run, project):
+    """(the plan's gate commands, None when it cannot be read; its --base as a commit id where Git knows it:
+    started_failing compares it with one)."""
+    plan = planned(str(run))
+    if plan is None:
+        return None, None
+    base = plan_base(plan)
+    found = git(project, "rev-parse", "--verify", "-q", base + COMMIT_PEEL, optional=True) if base else None
+    return plan_gates(plan), found.decode().strip() if found else base
+
+
+def gate_without_commands(cmds):
+    """(state, reason) of a gate with no command to run: green for a plan that has none, infrastructure for one that
+    cannot be read."""
+    return ("green", None) if cmds == [] else ("infrastructure", "plan")
+
+
+def gate_action(run, project, name, token):
+    """`verify.py RUN PROJECT gate NAME --token=T`, run by the board's gate waiter alone."""
+    name = name.lstrip("@").lower()
+    previous = {number: signal.signal(number, interrupted) for number in (signal.SIGTERM, signal.SIGHUP)}
+    work = run / f"gate-{name}"
+    commit = None
+    created = False
+    try:
+        with board_lock(run):
+            state, _, gate_rec = gate_in(run, name, token, "queued")
+            cmds, base = gate_plan(run, project)
+            if not cmds:
+                term_state, term_reason = gate_without_commands(cmds)
+                gate_rec.update(state=term_state, reason=term_reason, results=[], started=time.time(),
+                                finished=time.time(), waited=0.0, seconds=0.0)
+                save(str(run), state)
+                gate_event(run, name, gate_rec)
+                print(json.dumps({"member": name, "token": token, "state": term_state, "reason": term_reason}))
+                return 0
+            commit = gate_rec["commit"]
+            gate_rec.update(state="running", started=time.time())
+            save(str(run), state)
+            mark_gate_running(run, name, token, None)
+            gate_event(run, name, gate_rec)
+
+        t0 = time.monotonic()
+        cause, results = None, []
+        try:
+            with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT):
+                waited = round(time.monotonic() - t0, 3)
+                cause, folder = gate_worktree_add(project, work, commit)
+                created = folder is not None
+        except LockBusy:
+            waited = round(time.monotonic() - t0, 3)
+            cause = "lock-wait"
+
+        if cause is None:
+            timeout, attempt_timeout = check_timeouts()
+            deadline = time.monotonic() + attempt_timeout
+            synthetic = {"candidate": f"gate-{name}", "path": str(folder),
+                         "checks": [c for _, c in cmds], "classes": [cls for cls, _ in cmds],
+                         "mode": "isolated", "baseline": False}
+            if base:
+                synthetic["base"] = base
+            logs, number, output_dir = attempt_logs(run, synthetic)
+
+            def on_start(process):
+                mark_gate_running(run, name, token, process)
+
+            results, _ = run_checks(synthetic, logs, number, output_dir, timeout, deadline, on_start, detached=True)
+            settle(results, {}, started_failing(run, synthetic, project))
+
+        term_state, term_reason = outcome(results, cause)
+        seconds = round(sum(r.get("seconds") or 0 for r in results), 3)
+        with board_lock(run):
+            state, _, gate_rec = gate_in(run, name, token, "running")
+            gate_rec.update(state=term_state, reason=term_reason, results=results,
+                            finished=time.time(), waited=waited, seconds=seconds)
+            save(str(run), state)
+            gate_event(run, name, gate_rec)
+            print(json.dumps({"member": name, "token": token, "state": term_state, "reason": term_reason}))
+            return 0
+    except Stale as error:
+        print(f"stale: {error}", file=sys.stderr)
+        return 3
+    finally:
+        if created:
+            try:
+                with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT):
+                    if work.exists() and not holds_commits(work, commit):
+                        git(project, "worktree", "remove", "--force", str(work), optional=True)
+            except (OSError, ValueError):
+                pass
+        unmark_gate_running(run, name, token)
         for number, handler in previous.items():
             signal.signal(number, handler)
 
@@ -2690,7 +2950,7 @@ def recovery_file(run, identifier):
 
 def recover_index(run, project, identifier):
     with board_lock(run), tempfile.TemporaryDirectory() as scratch:
-        candidate_for(run, project, identifier)
+        candidate = candidate_for(run, project, identifier)
         recovery = recovery_file(run, identifier)
         if not recovery.is_file():
             raise ValueError("there is no pending index recovery for this candidate")
@@ -2718,11 +2978,32 @@ def recover_index(run, project, identifier):
         else:
             git(root, "-c", "core.splitIndex=false", "read-tree", revision, index=private)
             publish_index(root, live, original, private, revision, ref, None, lock_owner(run), recovery)
+        # The commit that stopped before this landed the candidate: noted as it would have.
+        note_landing(run, candidate, revision)
     print(f"RECOVERED INDEX {revision}")
+    close_by_policy(run)
+
+
+def note_landing(run, candidate, revision):
+    """Record REVISION as the commit accepted CANDIDATE landed as, and settle its milestone. Under the board lock."""
+    # The commit this candidate landed as: HEAD moving to it is no change to what was accepted (see `stands`).
+    candidate["landed"] = revision
+    try:
+        save_candidate(run, candidate)
+        # The run's start too, as `accept` keeps it: the next `prepare` replaces verification.json, READY or not.
+        state, posts = load(run)
+        state["start"] = revision
+        save(run, state)
+        land_milestone(run, state, posts, candidate, revision)
+    except (OSError, ValueError) as error:
+        # The commit is published and its recovery record gone: failing here would hide a landing that happened.
+        # Without the note, the next dispatch prepares a candidate anew, which is the only cost.
+        print(f"note: the commit landed, but its id could not be noted on the candidate ({error})", file=sys.stderr)
 
 
 def commit(run, project, identifier, message):
     """Land the immutable verified tree, and publish its index only after the ref update succeeds."""
+    nothing_to_commit = False
     with tempfile.TemporaryDirectory() as scratch:
         with board_lock(run):
             candidate = candidate_for(run, project, identifier)
@@ -2833,7 +3114,11 @@ def commit(run, project, identifier, message):
             if tree == (git(root, "rev-parse", "-q", "--verify", "HEAD^{tree}", optional=True) or b"").decode().strip():
                 publish_index(root, live, original, private, parent, ref, None, lock_owner(run))
                 print("Nothing to commit: HEAD already holds the verified files")
-                return
+                note_landing(run, candidate, parent)
+                nothing_to_commit = True
+        if nothing_to_commit:
+            close_by_policy(run)
+            return
         # Release the board lock for hooks and signing, which can block on a build or user input.
         msg = pending_commit_hooks(root, private, scratch, message)
         if git(root, "write-tree", index=private).decode().strip() != tree:
@@ -2854,23 +3139,13 @@ def commit(run, project, identifier, message):
                 command = shlex.join([sys.executable, os.path.abspath(__file__), str(run), str(project),
                                       "recover-index", identifier])
                 raise ValueError(f"{error}\nRecover the index with: {command}") from error
-            # The commit this candidate landed as: HEAD moving to it is no change to what was accepted (see `stands`).
-            candidate["landed"] = revision
-            try:
-                save_candidate(run, candidate)
-                # The run's start too, as `accept` keeps it: the next `prepare` replaces verification.json, READY or not.
-                state = load_state(run)
-                state["start"] = revision
-                save(run, state)
-            except (OSError, ValueError) as error:
-                # The commit is published and its recovery record gone: failing here would hide a landing that happened.
-                # Without the note, the next dispatch prepares a candidate anew, which is the only cost.
-                print(f"note: the commit landed, but its id could not be noted on the candidate ({error})", file=sys.stderr)
+            note_landing(run, candidate, revision)
         print(f"COMMITTED {identifier} {revision}", flush=True)
         try:
             commit_hook(root, "post-commit")
         except (OSError, ValueError) as error:
             print(f"Post-commit hook failed: {error}", file=sys.stderr)
+        close_by_policy(run)
 
 
 def accept(run, project, identifier):
@@ -2908,6 +3183,9 @@ def accept(run, project, identifier):
             raise ValueError("the candidate's checkout changed since it was prepared (a submodule filled in or emptied?); "
                              "prepare and test a new candidate")
         state, posts = load(run)
+        if accept_policy(state) == "user" and (state.get("approved") or {}).get("accept") != identifier:
+            raise ValueError(f"accept is the user's under this run's policy: tell them candidate {identifier} passed; "
+                             f"they approve it by typing /swarm-approve accept")
         verifier = candidate["verified_by"]
         expected_line = f"VERIFIED {identifier} {candidate.get('commit') or candidate.get('digest')}"
         latest_input_seq = max((seq for seq, _ in candidate["inputs"].values()), default=0)
@@ -2970,6 +3248,9 @@ def accept(run, project, identifier):
             landing_guards(found)
             guidance = landing(run, project, identifier)
         state, posts = load(run)
+        if accept_policy(state) == "user" and (state.get("approved") or {}).get("accept") != identifier:
+            raise ValueError(f"accept is the user's under this run's policy: tell them candidate {identifier} passed; "
+                             f"they approve it by typing /swarm-approve accept")
         state["accepted_seq"] = len(posts)  # the board counts failed verification cycles from here again
         # What landed is where the run's work starts now, as `ready` keeps it; no READY may come before the next `prepare`.
         landed = candidate["commit"] if candidate["mode"] == "isolated" else (
@@ -2979,7 +3260,15 @@ def accept(run, project, identifier):
         save(run, state)
         candidate["accepted"] = True
         save_candidate(run, candidate)
+        milestone_note = ""
+        if candidate.get("mode") == "isolated" and candidate.get("commit"):
+            try:
+                land_milestone(run, *load(run), candidate, candidate["commit"])
+            except (OSError, ValueError) as error:
+                milestone_note = f"note: the candidate was accepted, but its milestone could not be settled ({error}); the next board command settles it"
     print(f"ACCEPTED {identifier} {candidate['commit'] or candidate['digest']}")
+    if milestone_note:
+        print(milestone_note, file=sys.stderr)
     if guidance:
         print(guidance)
     integration = candidate.get("worktree") or candidate["path"]
@@ -3012,6 +3301,8 @@ def main():
     prep.add_argument("--quick-check", action="append", metavar="COMMAND",
                       help="a check of seconds (a formatter, a linter): run before the other checks, and with --when-ready "
                            "once at once on the commit the run starts from, so a failure already there is known as such")
+    prep.add_argument("--gate", action="append", metavar="CLASS:COMMAND",
+                      help="compile or hygiene check run on each worker's isolated READY when gate=on (with --when-ready)")
     prep.add_argument("--no-checks", action="store_true")
     prep.add_argument("--base", help="build an isolated candidate on this ref instead of the checkout's HEAD")
     prep.add_argument("--allow", action="append", metavar="KIND:TARGET",
@@ -3032,6 +3323,10 @@ def main():
                                   help="run a candidate's queued checks with no verifier (the board's waiter alone runs it)")
     detached.add_argument("candidate")
     detached.add_argument("--token", required=True)
+    gate_cmd = actions.add_parser("gate", allow_abbrev=False,
+                                  help="run a member's queued gate (the board's waiter alone runs it)")
+    gate_cmd.add_argument("member")
+    gate_cmd.add_argument("--token", required=True)
     actions.add_parser("accept", allow_abbrev=False).add_argument("candidate")
     landed = actions.add_parser("commit", allow_abbrev=False)
     landed.add_argument("candidate")
@@ -3046,6 +3341,8 @@ def main():
     log_command(run, args.action, typed_after(sys.argv, args.action))
     if args.action == "checks":
         sys.exit(checks_action(run, project, args.candidate, args.token))
+    if args.action == "gate":
+        sys.exit(gate_action(run, project, args.member, args.token))
     planned = False
     with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT if args.action == "test" else 0):
         if args.action == "prepare":
@@ -3073,6 +3370,17 @@ def main():
                 # A shared candidate runs in the user's checkout, with dependencies no fresh checkout of its base has.
                 raise ValueError("--baseline-diff is for an isolated candidate with checks")
             allowed = allowances(args.allow)
+            gates, seen_gates = [], set()
+            if args.gate:
+                if not args.when_ready:
+                    raise ValueError("--gate is recorded with --when-ready: the board runs it on each worker's READY")
+                if args.mode == "shared":
+                    raise ValueError("--gate is for an isolated candidate: a worker in the shared checkout cannot be gated alone")
+                for raw_gate in args.gate:
+                    cls, cmd = split_gate(raw_gate)
+                    if cmd not in seen_gates:
+                        seen_gates.add(cmd)
+                        gates.append((cls, cmd))
             if args.when_ready:
                 if subset is not None:
                     raise ValueError("--when-ready plans the whole candidate; a partial one is prepared by hand")
@@ -3082,6 +3390,7 @@ def main():
                 plan.extend("--quick-check=" + check for check in quick)
                 # As given, class and all: `same_plan` and the next prepare parse it as this one did.
                 plan.extend("--check=" + check for check in raw if split_check(check)[1] not in quick)
+                plan.extend(f"--gate={cls}:{cmd}" for cls, cmd in gates)
                 if args.no_checks:
                     plan.append("--no-checks")
                 if args.base is not None:
@@ -3092,8 +3401,9 @@ def main():
                     plan.append("--baseline-diff")
                 atomic_write(run / PLAN_FILE, json.dumps(plan))
                 planned = True
-                record = start_checks(run, project, quick, args.base) if quick else {"checks": {}}
-                for command in quick:
+                start_cmds = quick + [cmd for _, cmd in gates if cmd not in quick]
+                record = start_checks(run, project, start_cmds, args.base) if start_cmds else {"checks": {}}
+                for command in start_cmds:
                     entry = record["checks"][command]
                     if "skipped" in entry:
                         print("START CHECK not run: `%s`: %s" % (command, entry["skipped"]))
