@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -4261,6 +4262,10 @@ class BoardRegressions(unittest.TestCase):
         # the board actions the hooks sort a coordinator turn by are this board's own commands
         for listed in (vectors["decided_actions"]["board"], vectors["relayed_actions"]["board"]):
             assert set(listed) <= set(board.ARG_COUNTS), sorted(set(listed) - set(board.ARG_COUNTS))
+        # and the verify actions it lists are verify.py's own subcommands: argparse names them when asked for one that is not
+        refused = subprocess.run([sys.executable, VERIFY, "run", "project", "no-such-action"], capture_output=True, text=True).stderr
+        for action in vectors["decided_actions"]["verify"]:
+            assert "'%s'" % action in refused, (action, refused)
         for case in vectors["brief"]:  # a post with `ask` is a brief by its field alone; an older one by its BRIEF heading
             assert ",".join(board.briefed(case["post"])) == case["expect"], case
         for case in vectors["report"]:  # a member's last report, as the pane's noteReport (hooks/roster.ts reportOf) labels it
@@ -7061,9 +7066,16 @@ class DetachedChecks(unittest.TestCase):
         old = self._check(d, "running", [])
         orphan_pid = int(subprocess.check_output([
             sys.executable, "-c",
-            "import subprocess; p = subprocess.Popen(['sleep', '30'], start_new_session=True); print(p.pid)"
+            "import subprocess; p = subprocess.Popen(['sleep', '30'], start_new_session=True, stdin=subprocess.DEVNULL,"
+            " stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid)"  # no inherited pipe: check_output returns at once
         ], text=True).strip())
-        self.addCleanup(lambda: subprocess.run(["kill", "-9", str(orphan_pid)], capture_output=True))
+
+        def reap():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(orphan_pid, signal.SIGKILL)
+            until(lambda: gone(orphan_pid), 5)
+        self.addCleanup(reap)
+        assert not gone(orphan_pid), "the sleeper must be alive when recovery runs"
         with open(os.path.join(d, ".checks-running.json"), "w", encoding="utf-8") as f:
             json.dump({"candidate": cand, "token": old, "pid": 2 ** 22 + 7, "pgid": 2 ** 22 + 7, "check_pgid": orphan_pid}, f)
         module, started = board_module(), []
@@ -7290,6 +7302,9 @@ class GateBoardTests(unittest.TestCase):
         with mock.patch.object(module, "spawn_gate"), mock.patch("sys.stdin", io.StringIO("done")), \
              contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "ready", "w1", c1, "--no-ask"])
+        held = open(os.path.join(d, ".gate-waiter-w1"), "a")  # a waiter that lives: recovery in a real process starts none
+        self.addCleanup(held.close)
+        fcntl.flock(held, fcntl.LOCK_EX)
         gates = json.loads(run(d, "attention", "--json"))["gates"]
         assert len(gates) == 1, gates
         assert gates[0]["member"] == "w1"
@@ -8019,6 +8034,20 @@ class M2BoardTests(unittest.TestCase):
             g = saved(d)["members"]["w"]["gate"]
             assert saved(d)["closed"], (extra, g)
             assert (g["state"], g.get("reason")) == ("infrastructure", "killed"), (extra, g)
+
+    def test_approve_accept_refuses_a_candidate_other_than_the_one_the_user_was_shown(self):
+        d, cand = self._passed_shared("detached_checks=off accept=user")
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        code, _, err = engine.board(d, "approve", "accept", "shown-before")
+        assert code != 0, err
+        assert "not shown-before" in err, err
+        assert "approved" not in saved(d), saved(d)
+        assert table(d).get("accepted") is not True
+        code, _, err = engine.board(d, "approve", "close", cand)
+        assert code != 0, err
+        assert "takes no candidate" in err, err
+        run(d, "approve", "accept", cand)
+        assert table(d)["accepted"] is True
 
 
 class M3BoardTests(unittest.TestCase):

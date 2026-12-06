@@ -1209,7 +1209,7 @@ function baseName(word: string): string {
   return word.replace(/^.*\//, '')
 }
 // Where a command starts: after assignments, and after a command that runs the rest of its words with its options.
-function isCommandAt(words: readonly string[], k: number): boolean {
+export function isCommandAt(words: readonly string[], k: number): boolean {
   return words.slice(0, k).every((word, j) =>
     /^[A-Za-z_]\w*=/.test(word) || RUNNERS.has(baseName(word)) || /^[-+\d]/.test(word) || words[j - 1]?.startsWith('-'))
 }

@@ -2,7 +2,7 @@
 // as the shell runs it. Needs the engine only for the file system and git.
 import type { EngineInterface } from 'claude-code'
 
-import { boardCalls, CASE_PATTERN, closesAfter, COMMITTING, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, RUNNERS, scanShell, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
+import { boardCalls, CASE_PATTERN, closesAfter, COMMITTING, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, isCommandAt, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, RUNNERS, scanShell, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
 import { pathCovers, type Roster } from './roster'
 
 export function normalizePath(p: string): string {
@@ -739,11 +739,16 @@ function executableIndex(words: readonly string[]): number {
  * Whether the words around board.py, at SCRIPT_AT, may hand it ACTION unseen: GNU parallel appends its `:::` arguments,
  * and a run-folder word holding a substitution, a word left unread or a value with the action splits into the action slot.
  */
+/** Whether GNU parallel launches the statement: in its command word or behind a wrapper (`nice -n 5 parallel`), never as an argument. */
+function runsParallel(words: readonly string[], expand: (word: string) => string[]): boolean {
+  return words.some((word, k) => isCommandAt(words, k) && expand(word).some(value => value.replace(/^.*\//, '') === 'parallel'))
+}
+
 function boardActionHidden(words: readonly string[], scriptAt: number, action: string, expand: (word: string) => string[]): boolean {
   const dir = words[scriptAt + 1] ?? ''
   // Matches "$(echo r approve)" and "`echo r`"; rejects "$RUN" and "/p/.swarm/r".
   // https://regex101.com/?flavor=javascript&regex=%5C%24%5C%28%7C%60&flags=gm&testString=%24%28echo%20r%20approve%29%0A%60echo%20r%60%0A%24RUN%0A%2Fp%2F.swarm%2Fr
-  return words.some(word => word.replace(/^.*\//, '') === 'parallel') || dir.includes(UNREAD) || /\$\(|`/.test(dir) ||
+  return runsParallel(words, expand) || dir.includes(UNREAD) || /\$\(|`/.test(dir) ||
     expand(dir).some(value => value.split(/\s+/).includes(action))
 }
 
@@ -818,7 +823,14 @@ const NAMES_VERIFY = /(?:^|[\s/'"=])verify\.py\b/
 // python's -m, alone or in a cluster, naming the verify module, bare, quoted or in a package. Matches "-m verify",
 // "-Bm verify", "-m 'verify'", "-m scripts.verify"; rejects "-m unittest tests.test_verify".
 // https://regex101.com/?flavor=javascript&regex=-%5BA-Za-z%5D*m%5Cs*%5B'%22%5D%3F%28%3F%3A%5Cw%2B%5C.%29*verify%5Cb&flags=gm&testString=-m%20verify%0A-Bm%20verify%0A-m%20'verify'%0A-m%20scripts.verify%0A-m%20unittest%20tests.test_verify
-const RUNS_VERIFY_MODULE = /-[A-Za-z]*m\s*['"]?(?:\w+\.)*verify\b/
+const RUNS_M_FLAG = /^-[A-Za-z]*m/
+const runsVerifyModule = (script: string): boolean => {
+  const tokens = script.split(/[\s'"]+/)
+  return tokens.some((token, i) => {
+    const flag = RUNS_M_FLAG.exec(token)
+    return flag !== null && (token.slice(flag[0].length) || tokens[i + 1] || '').split('.').pop() === 'verify'
+  })
+}
 // verify.py's positional words up to its action: the run folder, the project folder, the action.
 const VERIFY_ACTION_POSITIONALS = 3
 // A word a variable, a substitution or a glob may spell or split. Matches "$A", "`x`", "r*", "{a,b}"; rejects "checks".
@@ -838,15 +850,16 @@ export function runsVerifyChecks(command: string): boolean {
   return statements.some(({ words, script }) => {
     const scriptAt = words.findIndex(word => word !== '[' && word !== '[[' && expand(word).some(value => /(?:^|\/)verify\.py$/.test(value) || globNames(value, VERIFY_SCRIPT)))
     // Not a word of its own: `checks` or `gate` in a script that also names verify.py may reach it (`echo … | xargs python3`).
-    if (scriptAt < 0) return (NAMES_VERIFY.test(script) || RUNS_VERIFY_MODULE.test(script)) && /\b(?:checks|gate)\b/.test(script) && launches(words, VERIFY_SCRIPT, script) !== undefined
+    if (scriptAt < 0) return (NAMES_VERIFY.test(script) || runsVerifyModule(script)) && /\b(?:checks|gate)\b/.test(script) && launches(words, VERIFY_SCRIPT, script) !== undefined
     if (launches(words.map((word, i) => i === scriptAt ? VERIFY_SCRIPT : word), VERIFY_SCRIPT) === undefined) return false
     // GNU parallel appends its `:::` arguments, so the action may be any of them.
-    if (words.some(word => word.replace(/^.*\//, '') === 'parallel')) return true
+    if (runsParallel(words, expand)) return true
     const after = words.slice(scriptAt + 1)
     const positionals = after.filter(word => !word.startsWith('-')).slice(0, VERIFY_ACTION_POSITIONALS)
-    // A word a variable, a substitution or a glob may spell or split may supply the action (`verify.py $A`).
-    const mayBeChecks = positionals.some(word =>
-      word.includes(UNREAD) || SPELLED.test(word) || expand(word).some(value => value.split(/\s+/).some(w => w === 'checks' || w === 'gate')))
+    // A word a variable, a substitution or a glob may spell or split may supply the action (`verify.py $A`); a plain word
+    // is one argument, so only the action's own is read (a project folder named `gate` is none).
+    const mayBeChecks = positionals.some((word, i) => word.includes(UNREAD) || SPELLED.test(word) ||
+      (i === VERIFY_ACTION_POSITIONALS - 1 && (word === 'checks' || word === 'gate')))
     // A missing action is one xargs may append; any other short line is not the engine's (`verify.py input.json`).
     if (positionals.length < VERIFY_ACTION_POSITIONALS) return mayBeChecks || words.includes('xargs')
     // argparse reads past a `--`, so the action may stand anywhere after it; a literal unknown action is refused by it.
@@ -1086,25 +1099,26 @@ const CAP_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set(['add', 'commit', 'stat
 const GIT_WRITES = /^--(?:output|ext-diff)(?:=|$)/
 
 /** One statement of a capped member's command: plain git land/inspect, or one own board call that `isSafeBoard` accepts. */
-function capStatementAllowed(stmt: Statement, name: string, authorizedDir: string | undefined, isSafeBoard: (segment: string) => boolean): boolean {
+function capStatementAllowed(stmt: Statement, name: string, authorizedDir: string | undefined, isSafeBoard: (segment: string) => boolean, cwd?: string): boolean {
   if (stmt.unread || (stmt.inner?.length ?? 0) > 0 || stmt.piped) return false
   const words = shellWords(stmt.text)
   if (words.length === 0) return false
   if (words[0] === 'git') return CAP_GIT_SUBCOMMANDS.has(words[1] ?? '') && !words.slice(2).some(word => GIT_WRITES.test(word))
   return boardCalls(stmt.text).length === 1 &&
-    actsAsAnother(stmt.text, name, { last_read_seq: 0 }, authorizedDir) === undefined &&
+    actsAsAnother(stmt.text, name, { last_read_seq: 0 }, authorizedDir, cwd) === undefined &&
     isSafeBoard(stmt.text)
 }
 
 /**
  * Whether a non-read-only member at its context cap may run COMMAND (plain git land/inspect or one safe own board call
  * per segment). `isSafeBoard` pins the board script and its actions (`isSafeMemberBoardBash`); without it no board call passes.
+ * `cwd` is the shared checkout a relative run folder is read from, as `memberCall` gives it; none for an isolated member.
  */
-export function capAllows(command: string, name: string, authorizedDir?: string, isSafeBoard: (segment: string) => boolean = () => false): boolean {
+export function capAllows(command: string, name: string, authorizedDir?: string, isSafeBoard: (segment: string) => boolean = () => false, cwd?: string): boolean {
   try {
     if (!command.trim() || substitutions(command).length > 0 || hasOutputRedirect(command)) return false
     const statements = scanShell(command)
-    return statements.length > 0 && statements.every(stmt => capStatementAllowed(stmt, name, authorizedDir, isSafeBoard))
+    return statements.length > 0 && statements.every(stmt => capStatementAllowed(stmt, name, authorizedDir, isSafeBoard, cwd))
   } catch {
     return false
   }

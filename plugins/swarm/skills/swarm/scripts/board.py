@@ -366,7 +366,7 @@ ARG_COUNTS = {
     "pause": (0, None), "resume": (0, 1), "close": (0, 1), "kill": (0, None), "status": (0, 0), "account": (3, 6), "tail": (0, 1),
     "event": (1, 2), "checks": (0, 1),
     "prune": (0, 2), "sync": (1, 2), "export": (0, 1),
-    "grant": (2, 3), "approve": (1, 1), "handover": (1, 1), "milestone": (1, None),
+    "grant": (2, 3), "approve": (1, 2), "handover": (1, 1), "milestone": (1, None),
 }
 READ_COMMANDS = {"show", "status", "plan", "attention", "wake", "export"}
 USAGE = __doc__.split("\n\n")[1]
@@ -6134,12 +6134,16 @@ def main(argv):
                 cand = ready_to_accept(d)
                 if cand is None:
                     sys.exit("no candidate is ready to accept")
+                if len(args) > 1 and args[1] != cand:  # the user approved the candidate shown, not one that replaced it
+                    sys.exit("candidate %s is ready to accept, not %s: review %s, then approve again" % (cand, args[1], cand))
                 state.setdefault("approved", {})["accept"] = cand
                 save(d, state)
                 event(d, "transition", what="approved", key="accept", candidate=cand)
                 print("approved accept %s" % cand)
                 land(cand, by="user")
             else:
+                if len(args) > 1:
+                    sys.exit("approve close takes no candidate")
                 pol = policy_of(state)
                 if pol["close"] != "user":
                     sys.exit("close is not the user's under this run's policy (close=%s): nothing to approve" % pol["close"])

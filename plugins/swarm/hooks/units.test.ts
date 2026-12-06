@@ -707,6 +707,12 @@ test('capAllows permits only plain git land/inspect and safe own-member board ca
   expect(capAllows('git diff --ext-diff', 'w', dir, pinned)).toBe(false)
   expect(capAllows('git diff', 'w', dir, pinned)).toBe(true)
   expect(capAllows('git show HEAD', 'w', dir, pinned)).toBe(true)
+  // a relative run folder is read from the checkout the caller gives, as the uncapped guard reads it; none given, refused
+  expect(capAllows('python3 /p/board.py .swarm/run-1 ready w --no-ask HEAD', 'w', dir, pinned, '/project')).toBe(true)
+  expect(capAllows('python3 /p/board.py .swarm/run-1 ready w --no-ask HEAD', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('python3 /p/board.py .swarm/run-2 ready w --no-ask HEAD', 'w', dir, pinned, '/project')).toBe(false)
+  // an isolated writer's own landing: plain git in its worktree, no folder to read
+  expect(capAllows('git add -A && git commit -m "wip: parser" && git rev-parse HEAD', 'w', dir, pinned)).toBe(true)
 })
 
 test('a progress bar of any width draws a bounded number of notches, ten units apart at pane widths', () => {
@@ -2517,6 +2523,10 @@ test('verify.py checks is read in every spelling an agent may type it, and nothi
   ['python3 /p/verify.py R P gate w1 --token=t1', true],
   ['python3 /p/verify.py $X gate w1 --token=t1', true],
   ['python3 /p/board.py R checks --gate=w1', false],
+  // a run or project folder that is named like an action is no action
+  ['python3 /p/verify.py /p/gate/.swarm/r gate test c1 v', false],
+  ['python3 /p/verify.py checks/.swarm/r checks test c1 v', false],
+  ["A='/r /p gate'; python3 /p/verify.py $A w1 --token=t", true],
   ] as const) expect([command, runsVerifyChecks(command)]).toEqual([command, expected])
   expect(hasHiddenBoardLimit('python3 /p/board.py /p/.swarm/r-20260101-000000 limit gate=on')).toBe(false)
   expect(runsBoardApprove('python3 /p/board.py /p/.swarm/r-20260101-000000 approve accept')).toBe(true)
@@ -2620,6 +2630,13 @@ test('an engine action hidden in the run-folder word, run through parallel, or r
   expect(runsVerifyChecks('parallel python3 /p/verify.py /r /p ::: gate ::: w')).toBe(true)
   expect(runsBoardApprove('parallel echo ::: approve')).toBe(false)
   expect(runsVerifyChecks('parallel echo ::: gate')).toBe(false)
+  // parallel counts where it launches, after a wrapper too, never as a report's word
+  expect(runsBoardApprove('nice -n 5 parallel python3 /p/board.py /p/.swarm/r ::: approve')).toBe(true)
+  expect(runsBoardApprove('xargs -I{} parallel python3 /p/board.py {} ::: approve')).toBe(true)
+  expect(runsBoardApprove('P=parallel; $P python3 /p/board.py /p/.swarm/r ::: approve')).toBe(true)
+  const said = 'python3 /p/board.py /p/.swarm/r post w parallel'
+  expect([runsBoardApprove(said), hasHiddenBoardLimit(said), hasHiddenBoardMilestone(said)]).toEqual([false, false, false])
+  expect(runsVerifyChecks('python3 /p/verify.py /r /p prepare shared --check parallel')).toBe(false)
 
   // python -m runs the engine module as surely as its path does
   expect(runsBoardApprove('PYTHONPATH=/p/scripts python3 -m board /p/.swarm/r approve accept')).toBe(true)
