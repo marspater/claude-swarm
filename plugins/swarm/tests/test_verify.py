@@ -5718,6 +5718,99 @@ class M4VerifyTests(unittest.TestCase):
             bad_log.write_bytes(b"\xffsetup\nok\n\xffFAILED src/app.py:42 - bad\n")
             assert verify.failure_lines(bad_log) == [(3, "\ufffdFAILED src/app.py:42 - bad")]
 
+    def test_prepare_symlink_links_ignored_top_level_folder_and_validates(self):
+        proj_str, d, git = self._git_project("detached_checks=off")
+        proj = Path(proj_str)
+        (proj / ".gitignore").write_text(".swarm\nnode_modules/\n")
+        (proj / "node_modules" / ".bin").mkdir(parents=True)
+        tool = proj / "node_modules" / ".bin" / "lint"
+        tool.write_text("#!/bin/sh\necho lint ok\n")
+        tool.chmod(0o755)
+        git("add", ".gitignore")
+        git("commit", "-q", "-m", "ignore node_modules")
+        run(sys.executable, SCRIPTS / "board.py", d, "member", "w1")
+        git("checkout", "-q", "-b", "w1-br")
+        (proj / "a.py").write_text("x = 1\n")
+        git("add", "a.py")
+        git("commit", "-q", "-m", "w1 change")
+        rev = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-")
+        run(sys.executable, SCRIPTS / "board.py", d, "ready", "w1", rev, text="done")
+
+        # Invalid --symlink values are refused
+        for bad in (".git", ".swarm", "../x", "a/b", "unignored"):
+            (proj / "unignored").mkdir(exist_ok=True)
+            proc = subprocess.run(
+                [sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+                 "--symlink", bad, "--check", "./node_modules/.bin/lint"],
+                capture_output=True, text=True,
+            )
+            assert proc.returncode != 0, (bad, proc.stdout, proc.stderr)
+
+        # Valid --symlink links node_modules into the isolated checkout so ./node_modules/.bin/lint passes
+        prep = json.loads(run(
+            sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+            "--symlink", "node_modules", "--check", "./node_modules/.bin/lint",
+        ))
+        cand_path = Path(prep["path"])
+        assert (cand_path / "node_modules").is_symlink()
+        run(sys.executable, SCRIPTS / "board.py", d, "member", "v", "role=verifier")
+        out = run(sys.executable, SCRIPTS / "verify.py", d, proj, "test", prep["candidate"], "v")
+        assert "VERIFIED" in out, out
+        # Accept succeeds: the injected node_modules symlink is excluded from source_digest consistently
+        run(sys.executable, SCRIPTS / "board.py", d, "verdict", "v", "--re=1",
+            text=json.dumps({"outcome": "pass", "candidate": prep["candidate"]}))
+        run(sys.executable, SCRIPTS / "verify.py", d, proj, "accept", prep["candidate"])
+        assert (proj / "a.py").read_text() == "x = 1\n"
+
+    def test_prepare_symlink_keep_standing_and_baseline_diff(self):
+        proj_str, d, git = self._git_project("detached_checks=off")
+        proj = Path(proj_str)
+        (proj / ".gitignore").write_text(".swarm\nnode_modules/\n")
+        (proj / "node_modules" / ".bin").mkdir(parents=True)
+        tool = proj / "node_modules" / ".bin" / "lint"
+        tool.write_text("#!/bin/sh\necho 'error: existing.py:1: base lint fail' >&2\nexit 1\n")
+        tool.chmod(0o755)
+        git("add", ".gitignore")
+        git("commit", "-q", "-m", "ignore node_modules")
+        run(sys.executable, SCRIPTS / "board.py", d, "member", "w1")
+        git("checkout", "-q", "-b", "w1-br")
+        (proj / "a.py").write_text("x = 1\n")
+        git("add", "a.py")
+        git("commit", "-q", "-m", "w1 change")
+        rev = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-")
+        run(sys.executable, SCRIPTS / "board.py", d, "ready", "w1", rev, text="done")
+
+        # 1. Candidate without --symlink, then --keep-standing WITH --symlink must NOT reuse the unlinked standing candidate
+        prep_plain = json.loads(run(
+            sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+            "--check", "true",
+        ))
+        assert prep_plain.get("standing") is not True
+        prep_linked = json.loads(run(
+            sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+            "--keep-standing", "--symlink", "node_modules", "--check", "true",
+        ))
+        assert prep_linked.get("standing") is not True
+        assert (Path(prep_linked["path"]) / "node_modules").is_symlink()
+        # Repeating with identical --symlink reuses standing candidate
+        prep_same = json.loads(run(
+            sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+            "--keep-standing", "--symlink", "node_modules", "--check", "true",
+        ))
+        assert prep_same.get("standing") is True
+        assert prep_same["candidate"] == prep_linked["candidate"]
+
+        # 2. --symlink + --baseline-diff injects the link into baseline checkout so identical lint failure is waived
+        prep_base = json.loads(run(
+            sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+            "--symlink", "node_modules", "--baseline-diff", "--check", "./node_modules/.bin/lint",
+        ))
+        run(sys.executable, SCRIPTS / "board.py", d, "member", "v", "role=verifier")
+        out = run(sys.executable, SCRIPTS / "verify.py", d, proj, "test", prep_base["candidate"], "v")
+        assert "VERIFIED" in out, out
+
 
 if __name__ == "__main__":
     unittest.main()

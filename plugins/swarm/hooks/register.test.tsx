@@ -5994,8 +5994,8 @@ test('guard: every common wrapper is read through, or refused for sure when it c
     ['xargs -I{} git {} -m x', 'watch -n 5 git status'],
     ['find . -name x -exec git commit -m x \\;', "watch -n 1 'git log --grep commit'"],
     ['cd /tmp/wt && find . -execdir git commit -m x {} +', 'sudo -u bob git status'],
-    [`bash >'out file' -c 'git commit -m x'`, `bash -c '>out printf ok'`],
-    [`bash -c '>out git commit -m x'`, `bash >> 'out file' -c 'git log --grep commit'`],
+    [`bash >'out file' -c 'git commit -m x'`, `bash -c '>/tmp/out printf ok'`],
+    [`bash -c '>out git commit -m x'`, `bash >> '/tmp/out file' -c 'git log --grep commit'`],
     ['watch -n 5 git commit -m x', 'cd /tmp/wt && sudo git commit -m x'],
     ["watch 'git commit -m x'", 'time -p git status'],
     ['sudo -u bob git commit -m x', 'env -i PATH=/usr/bin git log --grep commit'],
@@ -12561,6 +12561,49 @@ test('coordinator edit guard resolves relative paths against session cwd rather 
   await clock.advance(2000)
   expect((await toolCall($, { tool: 'Edit', file_path: '../src/a.ts', old_string: 'a', new_string: 'b' })).deny).toContain('Register a worker')
   expect((await toolCall($, { tool: 'Edit', file_path: '../../outside/a.ts', old_string: 'a', new_string: 'b' })).deny).toBeUndefined()
+})
+
+test('member Bash writes outside paths= are refused with --ask --needs hint while caches and /tmp pass', async ($, on) => {
+  const state = {
+    title: 'T',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      w: { role: 'worker', id: 'w1', paths: 'src/owned.ts', last_read_seq: 1 },
+    },
+  }
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [{ id: 'w1', description: '@w', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  expect((await toolCall($, { tool: 'Bash', agentId: 'w1', command: 'echo x > src/owned.ts' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', agentId: 'w1', command: 'echo x > /tmp/out.log && pytest -q' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', agentId: 'w1', command: 'mkdir -p .pytest_cache/v' })).deny).toBeUndefined()
+  const outside = await toolCall($, { tool: 'Bash', agentId: 'w1', command: 'echo x > src/other.ts' })
+  expect(outside.deny).toContain('--ask --needs=src/other.ts')
+  const swarmWrite = await toolCall($, { tool: 'Bash', agentId: 'w1', command: 'touch .swarm/hack' })
+  expect(swarmWrite.deny).toContain('.swarm/')
+})
+
+test('isolated member relative Bash writes resolve against its worktree and symlinked /tmp writes into repo are denied', async ($, on) => {
+  const state = {
+    title: 'T',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      bob: { role: 'worker', id: 'bob-1', mode: 'isolated', paths: 'src/bob', last_read_seq: 1 },
+    },
+  }
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [{ id: 'bob-1', description: '@bob', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  on('fs.stat', (_, e) => e.path === '/tmp/project-link' ? { value: { realPath: '/project' } as never } : { deny: 'unavailable' })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  expect((await toolCall($, { tool: 'Bash', agentId: 'bob-1', command: 'touch src/bob/b.ts' })).deny).toBeUndefined()
+  const linked = await toolCall($, { tool: 'Bash', agentId: 'bob-1', command: 'echo x > /tmp/project-link/.swarm/r/members.json' })
+  expect(linked.deny).toContain('.swarm/')
 })
 
 for (const [window, fireAt] of [[200_000, 150_000], [1_000_000, 180_000]] as const) {

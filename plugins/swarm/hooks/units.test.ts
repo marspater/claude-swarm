@@ -3,7 +3,7 @@ import type { Milestone, MilestoneBoundary, Policy, Post } from '../types'
 import { filterAdvisor } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
-import { actsAsAnother, capAllows, commitsInSharedCheckout, coordinatorEdit, hasHiddenBoardLimit, hasHiddenBoardMilestone, resolveRealPath, runsBoardApprove, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, bashWriteTargets, capAllows, commitsInSharedCheckout, coordinatorEdit, hasHiddenBoardLimit, hasHiddenBoardMilestone, isIgnoredWriteTarget, resolveRealPath, runsBoardApprove, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
@@ -2712,6 +2712,26 @@ test('formatToolCounts sorts largest bytes first and caps at 12 entries', () => 
   expect(parts.length).toBe(12)
   expect(parts[0]).toBe('Tool15:15:1500')
   expect(parts[11]).toBe('Tool4:4:400')
+})
+
+test('bashWriteTargets extracts repository writes and ignores caches, /tmp, $TMPDIR, and board calls', () => {
+  expect(bashWriteTargets('pytest -q && npm test', '/project')).toEqual({ targets: [], unreadable: false })
+  expect(bashWriteTargets('echo hi > /tmp/out.txt; echo x > $TMPDIR/a.log; mkdir -p .pytest_cache/x', '/project')).toEqual({ targets: ['/tmp/out.txt', '/tmp/a.log', '/project/.pytest_cache/x'], unreadable: false })
+  expect(bashWriteTargets('python3 /p/board.py /project/.swarm/r post w --no-ask', '/project')).toEqual({ targets: [], unreadable: false })
+  expect(bashWriteTargets('echo x > src/other.ts', '/project')).toEqual({ targets: ['/project/src/other.ts'], unreadable: false })
+  expect(bashWriteTargets('cd src && tee -a other.ts < /dev/null', '/project')).toEqual({ targets: ['/project/src/other.ts'], unreadable: false })
+  expect(bashWriteTargets('cp /tmp/a.txt src/b.ts', '/project')).toEqual({ targets: ['/project/src/b.ts'], unreadable: false })
+  expect(bashWriteTargets('sed -i "" "s/a/b/" src/c.ts', '/project')).toEqual({ targets: ['/project/src/c.ts'], unreadable: false })
+  expect(bashWriteTargets('echo x > $UNKNOWN/file.ts', '/project')).toEqual({ targets: [], unreadable: true })
+  expect(bashWriteTargets('echo x>src/other.ts', '/project')).toEqual({ targets: ['/project/src/other.ts'], unreadable: false })
+  expect(bashWriteTargets("echo x > .s'warm'/r/members.json", '/project')).toEqual({ targets: ['/project/.swarm/r/members.json'], unreadable: false })
+  expect(bashWriteTargets('mv src/bob/b.ts src/alice/b.ts', '/project')).toEqual({ targets: ['/project/src/bob/b.ts', '/project/src/alice/b.ts'], unreadable: false })
+  expect(bashWriteTargets('chmod 755 src/owned.ts', '/project')).toEqual({ targets: ['/project/src/owned.ts'], unreadable: false })
+  expect(bashWriteTargets('cd /tmp/missing || echo x > src/other.ts', '/project')).toEqual({ targets: ['/project/src/other.ts', '/tmp/missing/src/other.ts'], unreadable: false })
+  expect(bashWriteTargets('(cd /tmp); echo x > src/other.ts', '/project')).toEqual({ targets: ['/project/src/other.ts'], unreadable: false })
+  expect(bashWriteTargets('echo x > allowed/link/../file.ts', '/project')).toEqual({ targets: ['/project/allowed/link/../file.ts'], unreadable: false })
+  expect(isIgnoredWriteTarget('/project/.pytest_cache/v/cache')).toBe(true)
+  expect(isIgnoredWriteTarget('/project/src/a.ts')).toBe(false)
 })
 
 test('unified visual polish: 51x34 member bees, detailIconOf mapping, smooth bee/hive easing, and layered graph trails', () => {

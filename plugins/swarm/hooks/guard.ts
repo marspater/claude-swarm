@@ -1118,6 +1118,7 @@ export function actsAsAnother(
   return undefined
 }
 
+
 export function parsePaths(raw?: string): string[] {
   return (raw ?? '')
     .split(',')
@@ -1191,4 +1192,246 @@ export function coordinatorEdit(target: string, checkout: string): string | unde
     return `Swarm: the coordinator does not edit project files while a run is open (${normTarget}). Register a worker for the change, or end the run first.`
   }
   return undefined
+}
+
+const WRITE_CACHE_DIRS = new Set([
+  '.pytest_cache', '__pycache__', '.mypy_cache', '.ruff_cache', '.cache',
+  'node_modules', '.build', 'DerivedData', 'dist', 'build', 'target',
+  '.next', '.turbo', 'coverage', '.venv', 'venv',
+])
+const TMP_PREFIXES = ['/tmp/', '/private/tmp/', '/var/folders/']
+const SINGLE_TARGET_CMDS = new Set(['touch', 'mkdir', 'rm', 'rmdir', 'truncate', 'tee'])
+const MODE_TARGET_CMDS = new Set(['chmod', 'chown'])
+const DEST_TARGET_CMDS = new Set(['cp', 'install', 'ln'])
+
+/** Unquote a complete shell word by joining adjacent single-quoted, double-quoted, and backslash-escaped fragments. */
+function decodeShellWord(word: string): { value: string; unreadable: boolean } {
+  let out = ''
+  let unreadable = false
+  let i = 0
+  while (i < word.length) {
+    const ch = word[i]!
+    if (ch === "'") {
+      const end = word.indexOf("'", i + 1)
+      if (end < 0) return { value: '', unreadable: true }
+      out += word.slice(i + 1, end)
+      i = end + 1
+    } else if (ch === '"') {
+      i++
+      while (i < word.length && word[i] !== '"') {
+        const c = word[i]!
+        if (c === '\\' && i + 1 < word.length) {
+          out += word[i + 1]!
+          i += 2
+        } else if (c === '$' || c === '`') {
+          if (c === '$' && /^\$\{?TMPDIR\}?(?:\/|$)/.test(word.slice(i))) {
+            const m = /^\$\{?TMPDIR\}?/.exec(word.slice(i))!
+            out += '/tmp'
+            i += m[0].length
+          } else {
+            unreadable = true
+            i++
+          }
+        } else {
+          out += c
+          i++
+        }
+      }
+      if (i >= word.length || word[i] !== '"') return { value: '', unreadable: true }
+      i++
+    } else if (ch === '\\') {
+      if (i + 1 >= word.length) return { value: '', unreadable: true }
+      out += word[i + 1]!
+      i += 2
+    } else if (ch === '$' && /^\$\{?TMPDIR\}?(?:\/|$)/.test(word.slice(i))) {
+      const m = /^\$\{?TMPDIR\}?/.exec(word.slice(i))!
+      out += '/tmp'
+      i += m[0].length
+    } else if (/[$`~*?[{]/.test(ch)) {
+      unreadable = true
+      i++
+    } else {
+      out += ch
+      i++
+    }
+  }
+  return { value: out, unreadable }
+}
+
+/** Extract redirection targets outside quotes, handling both spaced and adjacent redirections (e.g. `x>file`). */
+function scanRedirectTargets(text: string): string[] {
+  const targets: string[] = []
+  let i = 0
+  let quote: "'" | '"' | '' = ''
+  while (i < text.length) {
+    const ch = text[i]!
+    if (quote === "'") {
+      if (ch === "'") quote = ''
+      i++
+      continue
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < text.length) { i += 2; continue }
+      if (ch === '"') quote = ''
+      i++
+      continue
+    }
+    if (ch === '\\' && i + 1 < text.length) { i += 2; continue }
+    if (ch === "'" || ch === '"') { quote = ch; i++; continue }
+    const m = /^(?:\d*>>?\|?|&>>?)\s*((?:"[^"]*"|'[^']*'|\\.|[^\s;|&>"'\\()])+)/.exec(text.slice(i))
+    if (m && (i === 0 || !/\d/.test(text[i - 1]!) || /^\d/.test(m[0]))) {
+      targets.push(m[1]!)
+      i += m[0].length
+      continue
+    }
+    i++
+  }
+  return targets
+}
+
+export function isIgnoredWriteTarget(target: string): boolean {
+  const norm = normalizePath(target)
+  if (norm === '/dev/null' || TMP_PREFIXES.some(p => norm === p.slice(0, -1) || norm.startsWith(p))) return true
+  return norm.split('/').some(seg => WRITE_CACHE_DIRS.has(seg))
+}
+
+function resolveBashTarget(raw: string, dirs: ReadonlySet<string | undefined>): { paths: string[]; unreadable: boolean } {
+  const decoded = decodeShellWord(raw.trim())
+  if (decoded.unreadable) return { paths: [], unreadable: true }
+  const cleaned = decoded.value
+  if (!cleaned || cleaned === '/dev/null' || /^&\d+$/.test(cleaned)) return { paths: [], unreadable: false }
+  if (cleaned.startsWith('/')) return { paths: [cleaned], unreadable: false }
+  const paths: string[] = []
+  for (const dir of dirs) {
+    if (dir === undefined) return { paths: [], unreadable: true }
+    paths.push(`${dir}/${cleaned}`)
+  }
+  return { paths, unreadable: false }
+}
+
+function commandWriteOperands(words: readonly string[]): string[] {
+  let i = 0
+  while (i < words.length) {
+    const w = words[i]!
+    if (/^[A-Za-z_]\w*=/.test(w)) { i++; continue }
+    const spec = PREFIXES.get(w)
+    if (!spec) break
+    i++
+    while (i < words.length && words[i]!.startsWith('-')) {
+      const opt = words[i]!
+      i++
+      if (opt === '--') break
+      if (opt.length === 2 && spec.valued.includes(opt[1]!) && i < words.length) i++
+      else if (opt.startsWith('--') && !opt.includes('=') && spec.long?.[opt.slice(2)]) i++
+    }
+    if (spec.operands) i += spec.operands
+  }
+  const cmd = words[i]
+  if (!cmd) return []
+  const rest = words.slice(i + 1)
+  if (SINGLE_TARGET_CMDS.has(cmd)) {
+    const out: string[] = []
+    let afterDash = false
+    for (const w of rest) {
+      if (!afterDash && w === '--') { afterDash = true; continue }
+      if (!afterDash && w.startsWith('-')) continue
+      out.push(w)
+    }
+    return out
+  }
+  if (MODE_TARGET_CMDS.has(cmd)) {
+    const operands: string[] = []
+    let afterDash = false
+    for (const w of rest) {
+      if (!afterDash && w === '--') { afterDash = true; continue }
+      if (!afterDash && w.startsWith('-')) continue
+      operands.push(w)
+    }
+    return operands.slice(1)
+  }
+  if (cmd === 'mv' || DEST_TARGET_CMDS.has(cmd)) {
+    const operands: string[] = []
+    let targetDir: string | undefined
+    let afterDash = false
+    for (let j = 0; j < rest.length; j++) {
+      const w = rest[j]!
+      if (!afterDash && w === '--') { afterDash = true; continue }
+      if (!afterDash && (w === '-t' || w === '--target-directory')) { targetDir = rest[++j]; continue }
+      if (!afterDash && w.startsWith('--target-directory=')) { targetDir = w.slice('--target-directory='.length); continue }
+      if (!afterDash && w.startsWith('-')) continue
+      operands.push(w)
+    }
+    if (cmd === 'mv') return targetDir !== undefined ? [...operands, targetDir] : (operands.length >= 2 ? operands : [])
+    if (targetDir !== undefined) return [targetDir]
+    return operands.length >= 2 ? [operands.at(-1)!] : []
+  }
+  if (cmd === 'dd') {
+    return rest.filter(w => w.startsWith('of=')).map(w => w.slice(3))
+  }
+  if (cmd === 'sed' || cmd === 'perl') {
+    let inPlace = false
+    let skipNext = false
+    let afterExpr = false
+    const files: string[] = []
+    let sawScript = false
+    for (let j = 0; j < rest.length; j++) {
+      const w = rest[j]!
+      if (skipNext) { skipNext = false; continue }
+      if (!afterExpr && w === '--') { afterExpr = true; continue }
+      if (!afterExpr && w.startsWith('-')) {
+        if (w === '-i' || w.startsWith('-i') || w === '--in-place' || w.startsWith('--in-place=') ||
+            (cmd === 'sed' && /^-[A-Za-z]*i/.test(w)) || (cmd === 'perl' && /^-[A-Za-z]*i/.test(w))) {
+          inPlace = true
+          if (w === '-i' && rest[j + 1] !== undefined && (rest[j + 1] === '""' || rest[j + 1] === "''" || rest[j + 1] === '')) skipNext = true
+        }
+        if (w === '-e' || w === '-f') { skipNext = true; sawScript = true }
+        continue
+      }
+      if (!sawScript) { sawScript = true; continue }
+      files.push(w)
+    }
+    return inPlace ? files : []
+  }
+  return []
+}
+
+/**
+ * Extract raw write targets from a member's Bash command, preserving `..` and symlink segments so the caller can
+ * resolve real paths before checking `.swarm/`, `/tmp`, cache directories, and `paths=`.
+ */
+export function bashWriteTargets(command: string, cwd: string): { targets: string[]; unreadable: boolean } {
+  const targets: string[] = []
+  let unreadable = false
+  let dirs = new Set<string | undefined>([cwd || undefined])
+  const hasFallback = /\|\||;\s*$/.test(command) || /\|\|/.test(command)
+  for (const stmt of scanShell(command)) {
+    if (stmt.unread) { unreadable = true; continue }
+    const words = shellWords(stmt.text)
+    if (words[0] === 'cd' && !stmt.piped && !stmt.inner?.length) {
+      const decoded = words[1] ? decodeShellWord(words[1]) : undefined
+      const nextDirs = new Set<string | undefined>()
+      if (hasFallback) for (const d of dirs) nextDirs.add(d)
+      if (!decoded || decoded.unreadable || !decoded.value) {
+        nextDirs.add(undefined)
+      } else if (decoded.value.startsWith('/')) {
+        nextDirs.add(decoded.value)
+      } else {
+        for (const d of dirs) nextDirs.add(d === undefined ? undefined : `${d}/${decoded.value}`)
+      }
+      dirs = nextDirs
+      continue
+    }
+    for (const raw of scanRedirectTargets(stmt.text)) {
+      const res = resolveBashTarget(raw, dirs)
+      if (res.unreadable) unreadable = true
+      targets.push(...res.paths)
+    }
+    if (boardCalls(stmt.text).length > 0 && !hasOutputRedirect(stmt.text)) continue
+    for (const op of commandWriteOperands(withoutRedirects(words).words)) {
+      const res = resolveBashTarget(op, dirs)
+      if (res.unreadable) unreadable = true
+      targets.push(...res.paths)
+    }
+  }
+  return { targets: [...new Set(targets)], unreadable }
 }

@@ -4301,6 +4301,9 @@ def prune(root, args):
                     made = {"integration-%s" % c.get("candidate"): c.get("commit")
                             for c in [candidate, *(candidate.get("superseded") if isinstance(candidate.get("superseded"), list) else [])]
                             if isinstance(c, dict) and isinstance(c.get("commit"), str)}
+                    cand_symlinks = {"integration-%s" % c.get("candidate"): (c.get("path"), c.get("symlinks"))
+                                     for c in [candidate, *(candidate.get("superseded") if isinstance(candidate.get("superseded"), list) else [])]
+                                     if isinstance(c, dict) and isinstance(c.get("symlinks"), list)}
                     baselines_path = os.path.join(root, run, verify.BASELINES_FILE)
                     try:
                         with open(baselines_path, encoding="utf-8") as f:
@@ -4324,11 +4327,21 @@ def prune(root, args):
                         # Forced only where a gate recorded adding it and it still stands there; any other is checked as ours are.
                         ours = is_gate and verify.gate_checkout_ours(verify.Path(path))
                         # Asked before anything is removed, so a dry run reports exactly what a prune would do.
+                        cpath, recorded_links = cand_symlinks.get(name, (None, ())) if is_integration else (None, ())
+                        link_base = cpath or path
+                        real_wt = os.path.realpath(path)
+                        if os.path.realpath(link_base) != real_wt and not os.path.realpath(link_base).startswith(real_wt + os.sep):
+                            link_base = path
+                        if not would:
+                            for s in recorded_links:
+                                sp = os.path.join(link_base, s)
+                                if os.path.islink(sp):
+                                    os.unlink(sp)
                         if os.path.realpath(path) not in known:
                             print("kept %s: Git does not know it as a worktree" % path)
                         elif not ours and (
                                 (wt_status := verify.git(path, "status", "--porcelain", "--untracked-files=all", "--ignored", optional=True)) is None
-                                or wt_status.strip()):
+                                or (b"\n".join(ln for ln in wt_status.splitlines() if ln not in {b"!! " + os.path.relpath(os.path.join(link_base, s), path).encode() for s in recorded_links}).strip() if would else wt_status.strip())):
                             # Ignored files count: `git worktree remove` refuses untracked ones but deletes those.
                             print("kept %s: worktree has uncommitted changes, or untracked or ignored files" % path)
                         elif not ours and verify.holds_commits(path, made.get(name)):
