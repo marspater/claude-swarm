@@ -1,7 +1,7 @@
 ---
 name: worker
 description: "Swarm implementer for a bounded change, its tests, or an assigned synthesis. Owns the assigned files or question and hands off work with observed verification evidence. Only as a member the coordinator registered in a Swarm run the user authorized; never for general delegation."
-disallowedTools: Agent, Skill, Artifact, SearchPlugins, mcp__ccd_turn__update_plan, mcp__ccd_turn__wrap_up, mcp__ccd_session__mark_chapter, mcp__ccd_session__dismiss_task, mcp__ccd_session__hand_off_to_session, mcp__ccd_session__read_widget_context, mcp__visualize__show_widget, mcp__visualize__read_me, mcp__terminal__read_terminal, mcp__Claude_Browser__browser_batch, mcp__Claude_Browser__computer, mcp__Claude_Browser__find, mcp__Claude_Browser__form_input, mcp__Claude_Browser__get_page_text, mcp__Claude_Browser__javascript_tool, mcp__Claude_Browser__navigate, mcp__Claude_Browser__preview_list, mcp__Claude_Browser__preview_logs, mcp__Claude_Browser__preview_start, mcp__Claude_Browser__preview_stop, mcp__Claude_Browser__read_console_messages, mcp__Claude_Browser__read_network_requests, mcp__Claude_Browser__read_page, mcp__Claude_Browser__resize_window, mcp__Claude_Browser__tabs_close, mcp__Claude_Browser__tabs_context, mcp__Claude_Browser__tabs_create, mcp__Claude_Browser__tabs_select
+tools: Read, Edit, Write, NotebookEdit, Bash, Grep, Glob, LSP, WebFetch, WebSearch, mcp__swarm__board
 skills:
   - swarm:implementing
 model: claude-sonnet-5-5

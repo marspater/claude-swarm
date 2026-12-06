@@ -8998,6 +8998,44 @@ class M4BoardTests(unittest.TestCase):
         assert saved(d)["members"]["wc"].get("milestone") == "c"
         assert "milestone_held" not in saved(d)["members"]["wc"]
 
+    def test_account_tools_and_stats_by_role(self):
+        import hashlib
+        d, _ = self._git_init("detached_checks=off")
+        run(d, "member", "w", "id=w1")
+        run(d, "member", "v", "role=verifier", "id=v1")
+        w_key = hashlib.sha256(b"swarm-agent:w1").hexdigest()
+        v_key = hashlib.sha256(b"swarm-agent:v1").hexdigest()
+        run(d, "account", "1" * 64, "coordinator", "100", "user:10,0,0,10,1000", "claude-opus-4-6", "tools=Read:2:1200,Bash:1:300")
+        run(d, "account", "2" * 64, w_key, "200", "wake:20,0,0,20,2000", "claude-sonnet-4-6", "tools=Edit:1:50")
+        run(d, "account", "3" * 64, w_key, "50", "wake:5,0,0,5,500", "claude-sonnet-4-6", "tools=bad-entry")
+        run(d, "account", "4" * 64, v_key, "80", "wake:8,0,0,8,800", "claude-sonnet-4-6")
+        steps = [e for e in board_events(d) if e["kind"] == "step"]
+        assert steps[0]["tools"] == {"Read": {"calls": 2, "bytes": 1200}, "Bash": {"calls": 1, "bytes": 300}}
+        assert steps[1]["tools"] == {"Edit": {"calls": 1, "bytes": 50}}
+        assert "tools" not in steps[2]
+        assert "tools" not in steps[3]
+        assert saved(d)["usage"]["tokens"][w_key] == 250
+        st = json.loads(run(self.swarm, "stats", "--json"))
+        by_role = st["tools_by_role"]
+        assert by_role["coordinator"] == {"steps_with_tools": 1, "steps_without_tools": 0, "tools": {"Read": {"calls": 2, "bytes": 1200}, "Bash": {"calls": 1, "bytes": 300}}}
+        assert by_role["workers"] == {"steps_with_tools": 1, "steps_without_tools": 1, "tools": {"Edit": {"calls": 1, "bytes": 50}}}
+        assert by_role["verifier"] == {"steps_with_tools": 0, "steps_without_tools": 1, "tools": {}}
+
+    def test_milestone_stats_falls_back_to_first_coordinator_step(self):
+        d, _ = self._git_init("detached_checks=off")
+        run(d, "milestone", "a", "scope=first")
+        run(d, "milestone", "b", "scope=second")
+        ev_path = os.path.join(d, "events.jsonl")
+        with open(ev_path, "a") as f:
+            for ev in [
+                {"time": "2026-12-06T10:00:00+0100", "kind": "milestone", "name": "b", "stage": "started"},
+                {"time": "2026-12-06T10:00:01+0100", "kind": "step", "actor": "coordinator", "charged": 100, "held": 46275},
+            ]:
+                f.write(json.dumps(ev) + "\n")
+        st = json.loads(run(self.swarm, "stats", "--json"))
+        mine = next(r for r in st["runs"] if r["name"] == os.path.basename(d))
+        assert mine["milestones"][1]["started_context"] == 46275
+
 
 if __name__ == "__main__":
     unittest.main()

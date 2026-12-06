@@ -1,7 +1,7 @@
 ---
 name: designer
 description: "Swarm designer for UI/UX and visual design. Owns screens and component specs, design tokens, icons and vector assets, app-icon artwork, and art direction inside its assigned paths. Delivers specs, assets, and reference previews for workers to build from; does not own production feature code. Strongest on native macOS and iOS. Only as a member the coordinator registered in a Swarm run the user authorized; never for general delegation."
-disallowedTools: Agent, Skill, Artifact, SearchPlugins, mcp__ccd_turn__update_plan, mcp__ccd_turn__wrap_up, mcp__ccd_session__mark_chapter, mcp__ccd_session__dismiss_task, mcp__ccd_session__hand_off_to_session, mcp__ccd_session__read_widget_context, mcp__visualize__show_widget, mcp__visualize__read_me, mcp__terminal__read_terminal
+disallowedTools: Agent, Skill, Artifact, SearchPlugins, Workflow, EnterWorktree, ExitWorktree, CronCreate, ScheduleWakeup, Monitor, RemoteTrigger, mcp__ccd_turn__update_plan, mcp__ccd_turn__wrap_up, mcp__ccd_session__mark_chapter, mcp__ccd_session__dismiss_task, mcp__ccd_session__hand_off_to_session, mcp__ccd_session__read_widget_context, mcp__visualize__show_widget, mcp__visualize__read_me, mcp__terminal__read_terminal
 skills:
   - swarm:design-craft
 model: claude-opus-5-5

@@ -1791,8 +1791,8 @@ function economyRun(on: On, briefs?: () => ({ agent: string; to: string[]; text:
     inv1: { role: 'worker', profile: 'investigator', ...(briefs ? {} : { id: 'inv1-1' }), last_read_seq: 1 },
   } }
   const { seen, answer, board } = owning(on, { board: () => posts(...(briefs?.() ?? [{ agent: 'coordinator', to: ['inv1'], text: '@inv1 BRIEF' }])), roster: () => JSON.stringify(state) })
-  const usage = { tokens: 10_000 }
-  on('session.usage', () => ({ value: { context: { tokens: usage.tokens }, total: { input: 0, output: 0 } } as never }))
+  const usage: { tokens: number; window?: number } = { tokens: 10_000 }
+  on('session.usage', () => ({ value: { context: { tokens: usage.tokens, ...(usage.window === undefined ? {} : { window: usage.window }) }, total: { input: 0, output: 0 } } as never }))
   const stages: Record<string, unknown>[] = []
   on('process.run', (_, e) => {
     if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {} }))
@@ -1805,7 +1805,7 @@ function economyRun(on: On, briefs?: () => ({ agent: string; to: string[]; text:
 }
 type Clock = Awaited<ReturnType<typeof mock.clock>>
 // The session settled, its conversation grown to TOKENS, and the session's own three tries at compacting gone by.
-async function growPast($: Engine, clock: Clock, usage: { tokens: number }, tokens = 130_000) {
+async function growPast($: Engine, clock: Clock, usage: { tokens: number }, tokens = 190_000) {
   await settle(clock, $)
   usage.tokens = tokens
   await clock.advance(2000)
@@ -8384,7 +8384,7 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   await endTurn('ct-light')
   expect(compactions).toEqual([])
   // An idle coordinator is compacted from the poll as well: no turn has to end at the right moment.
-  contextTokens = 130_000
+  contextTokens = 190_000
   await clock.advance(2000)
   await clock.advance(10)
   expect(compactions.length).toBe(1)
@@ -8392,8 +8392,8 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   expect(compactions[0]).toContain('the board is the memory of this run')
   // each stage is in the run's debug log: a run that was never compacted says why
   // every decision is there with its reason, once per change of it: asked from the first poll on and for seconds after, one line says so
-  expect(stages.filter(one => one.why === 'the conversation is under the threshold')).toEqual([{ stage: 'not-owed', why: 'the conversation is under the threshold', held: 10_000, least: 120_000 }])
-  expect(stages.slice(-2)).toEqual([{ stage: 'owed', held: 130_000, least: 120_000 }, { stage: 'done', route: 'session' }])
+  expect(stages.filter(one => one.why === 'the conversation is under the threshold')).toEqual([{ stage: 'not-owed', why: 'the conversation is under the threshold', held: 10_000, least: 180_000 }])
+  expect(stages.slice(-2)).toEqual([{ stage: 'owed', held: 190_000, least: 180_000 }, { stage: 'done', route: 'session' }])
   // one that stays long is not compacted again until a turn of the coordinator's has ended
   contextTokens = 190_000
   await clock.advance(4000)
@@ -10430,7 +10430,7 @@ test('a poll while the run\'s compaction is under way says nothing more of it', 
   })
   const clock = mock.clock(on)
   await settle(clock, $)
-  usage.tokens = 130_000
+  usage.tokens = 190_000
   await clock.advance(2000)
   await compacting.held
   // Seen live: every owed line was followed by "one is owed already", as the next poll asked again at once.
@@ -10438,7 +10438,7 @@ test('a poll while the run\'s compaction is under way says nothing more of it', 
   compacting.open()
   await clock.settle()
   expect(stages.filter(line => line.why === 'one is owed already')).toEqual([])
-  expect(stages.filter(line => line.stage !== 'not-owed')).toEqual([{ stage: 'owed', held: 130_000, least: 120_000 }, { stage: 'done', route: 'session' }])
+  expect(stages.filter(line => line.stage !== 'not-owed')).toEqual([{ stage: 'owed', held: 190_000, least: 180_000 }, { stage: 'done', route: 'session' }])
 })
 
 test('a long conversation is compacted before any member starts once each has its own brief on the board, and not on a shared one', async ($, on) => {
@@ -10452,7 +10452,7 @@ test('a long conversation is compacted before any member starts once each has it
   list.push({ agent: 'coordinator', to: ['inv1'], text: '@inv1 trace the stale cache', ask: false, brief: 'inv1' })
   await clock.advance(2000)
   await clock.settle()
-  expect(stages.filter(line => line.stage !== 'not-owed')).toEqual([{ stage: 'owed', held: 130_000, least: 120_000 }, { stage: 'done', route: 'session' }])
+  expect(stages.filter(line => line.stage !== 'not-owed')).toEqual([{ stage: 'owed', held: 190_000, least: 180_000 }, { stage: 'done', route: 'session' }])
 })
 
 for (const works of [true, false]) test(`a compaction the session's own call cannot make is asked by the /compact command (${works ? 'which compacts' : 'which fails, and is not asked again'})`, async ($, on) => {
@@ -11263,7 +11263,7 @@ test('a member whose run is paused or spent while it starts or resumes is stoppe
 test('a /compact command that failed as temporary is asked again once the pause is over, with no new turn and at the first threshold', async ($, on) => {
   const { usage, stages, asked } = commandCompactionFixture(on, $, () => false)
   const clock = mock.clock(on)
-  await growPast($, clock, usage, 150_000)
+  await growPast($, clock, usage, 190_000)
   expect(asked).toHaveLength(1)
   await clock.advance(60_000)
   expect(stages.filter(line => line.stage === 'failed')).toEqual([{ stage: 'failed', route: 'command', why: 'the /compact command raised no compaction in time', failure: 'temporary', stopped: false }])
@@ -12154,7 +12154,7 @@ for (const [binding, woken] of [[undefined, 1], ['another-conversation', 0]] as 
 
 test('M2: no idle wake while the run\'s compaction is under way', async ($, on) => {
   const { seen } = wakeRun(on, { list: [BRIEFED], quiet: { key: '1::', waiting_on: ['review'] } })
-  on('session.usage', () => ({ value: { context: { tokens: 130_000 }, total: { input: 0, output: 0 } } as never }))
+  on('session.usage', () => ({ value: { context: { tokens: 190_000 }, total: { input: 0, output: 0 } } as never }))
   const compacting = gate()
   on('session.compact', async () => {
     await compacting.wait()
@@ -12524,3 +12524,58 @@ test('briefed members wait for the user\'s plan approval: no spawn or idle wake 
   expect(wakes('spawn')).toBe(1)
   expect(seen.prompts.some(text => text.includes('@checker, @parser, @verifier have a brief'))).toBe(true)
 })
+
+test('a swarm member spawned with isolation remote is refused while worktree starts', async ($, on) => {
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator' }, w: { role: 'worker' } } }) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.spawn', () => ({ model: 'sonnet', agentId: 'a1' }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const remote = await toolCall($, { tool: 'Agent', tool_use_id: 'r1', subagent_type: 'swarm:worker', description: '@w: go', prompt: 'go', isolation: 'remote' } as never)
+  expect(remote.deny).toContain('isolation: "remote"')
+  const wt = await toolCall($, { tool: 'Agent', tool_use_id: 'w1', subagent_type: 'swarm:worker', description: '@w: go', prompt: 'go', isolation: 'worktree' })
+  expect(wt.deny).toBeUndefined()
+})
+
+test('coordinator edits inside the project are refused during an open run and allowed outside or after close', async ($, on) => {
+  let closed = false
+  const refusals: Record<string, unknown>[] = []
+  const { answer, board } = owning(on, {
+    board: () => '',
+    roster: () => JSON.stringify({ title: 'T', closed, members: { coordinator: { role: 'coordinator' }, w: { role: 'worker', id: 'a1', paths: 'src' } } }),
+  })
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'event' && e.argv[4] === 'refused') refusals.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
+    return answer(board(e))
+  })
+  on('agent.list', () => ({ value: [{ id: 'a1', description: '@w', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  expect((await toolCall($, { tool: 'Edit', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny).toContain('Register a worker')
+  expect((await toolCall($, { tool: 'Write', file_path: '/project/.swarm/note.md', content: 'x' })).deny).toContain('Register a worker')
+  expect((await toolCall($, { tool: 'NotebookEdit', notebook_path: '/project/a.ipynb', new_source: 'x' })).deny).toContain('Register a worker')
+  expect(refusals.map(r => r.tool)).toEqual(['Edit', 'Write', 'NotebookEdit'])
+  expect((await toolCall($, { tool: 'Write', file_path: '/tmp/brief.txt', content: 'ok' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Edit', agentId: 'a1', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny).toBeUndefined()
+  closed = true
+  await clock.advance(2000)
+  expect((await toolCall($, { tool: 'Edit', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny).toBeUndefined()
+})
+
+for (const [window, fireAt] of [[200_000, 150_000], [1_000_000, 180_000]] as const) {
+  test(`compaction threshold is min(180k, 75% of ${window})`, async ($, on) => {
+    const { usage, stages } = economyRun(on)
+    usage.window = window
+    usage.tokens = fireAt - 1
+    on('session.compact', () => ({ messages: [{ role: 'user', text: 'Summary.', toolUses: [] }] as never }))
+    const clock = mock.clock(on)
+    await settle(clock, $)
+    expect(stages.some(s => s.stage === 'owed')).toBe(false)
+    usage.tokens = fireAt
+    await clock.advance(2000)
+    await clock.settle()
+    expect(stages.filter(s => s.stage === 'owed')).toEqual([{ stage: 'owed', held: fireAt, least: fireAt }])
+  })
+}

@@ -363,7 +363,7 @@ ARG_COUNTS = {
     "replace": (2, None), "post": (1, None), "verdict": (1, None), "ready": (1, None), "revise": (1, None),
     "confirm": (2, 2), "read": (1, 4), "show": (0, 2), "wake": (0, 0),
     "claim": (3, 3), "unclaim": (3, 3), "woke": (3, 3), "rearm": (2, None), "bind": (1, 1),
-    "pause": (0, None), "resume": (0, 1), "close": (0, 1), "kill": (0, None), "status": (0, 0), "account": (3, 6), "tail": (0, 1),
+    "pause": (0, None), "resume": (0, 1), "close": (0, 1), "kill": (0, None), "status": (0, 0), "account": (3, 7), "tail": (0, 1),
     "event": (1, 2), "checks": (0, 1),
     "prune": (0, 2), "sync": (1, 2), "export": (0, 1),
     "grant": (2, 3), "approve": (1, 2), "handover": (1, 1), "milestone": (1, None),
@@ -3588,6 +3588,7 @@ def progress(state, member):
 # What a report spent before weighting, and what started its turn: `<wake>:<fresh input>,<cache writes>,<cache reads>,<output>`.
 # A step's report ends with the context that step read (`,<held>`): a turn's end sums several steps and says none.
 USAGE_DETAIL = re.compile(r"([a-z]+(?:\+[a-z]+){0,3}):([0-9]{1,15}),([0-9]{1,15}),([0-9]{1,15}),([0-9]{1,15})(?:,([0-9]{1,15}))?")
+TOOLS_DETAIL = re.compile(r"tools=([A-Za-z0-9_-]{1,80}:[1-9][0-9]{0,9}:[0-9]{1,15}(?:,[A-Za-z0-9_-]{1,80}:[1-9][0-9]{0,9}:[0-9]{1,15}){0,11})")
 # A read-only member's context past this is read again whole at every wake, and written again whole, at full price,
 # once its cache has gone cold. Seen live: three investigators resumed at 290k cost about 0.9M before one tool call.
 # The hooks hold the same figure (CONTEXT_STOP) and stop such a member's tools there.
@@ -3754,7 +3755,27 @@ def refusal_lines(log, cell):
 DETAIL_COLUMNS = ("Steps", "Fresh input", "Cache writes", "Cache reads", "Output")
 
 
+def parse_tools_detail(raw):
+    """Parse `tools=Name:calls:bytes,...`; return None when malformed so the charge still lands."""
+    match = TOOLS_DETAIL.fullmatch(raw)
+    if not match:
+        return None
+    parsed = {}
+    for entry in match.group(1).split(","):
+        name, calls, nbytes = entry.split(":")
+        prev = parsed.get(name)
+        parsed[name] = {
+            "calls": (prev["calls"] if prev else 0) + int(calls),
+            "bytes": (prev["bytes"] if prev else 0) + int(nbytes),
+        }
+    return parsed
+
+
 def account(d, args):
+    tools_detail = None
+    if len(args) > 4 and args[-1].startswith("tools="):
+        tools_detail = parse_tools_detail(args[-1])
+        args = args[:-1]
     turn, actor, count = args[:3]
     detail = USAGE_DETAIL.fullmatch(args[3]) if len(args) > 3 else None
     if len(args) > 3 and not detail:
@@ -3854,7 +3875,8 @@ def account(d, args):
         name = next((n for n, m in state["members"].items() if n != COORDINATOR and m.get("id") and actor in usage_keys(m)), actor)
         event(d, "step", actor=name, charged=int(count), **({"model": model} if model else {}), **(dict(zip(
             ("wake", "input", "cache_write", "cache_read", "output", "held"),
-            (detail[1], *(int(n) if n else None for n in detail.groups()[1:])))) if detail else {}))
+            (detail[1], *(int(n) if n else None for n in detail.groups()[1:])))) if detail else {}),
+            **({"tools": tools_detail} if tools_detail else {}))
     print(json.dumps(result))
 
 
@@ -4045,7 +4067,43 @@ def run_stats(path):
         "workers": sum(1 for name, m in members.items()
                        if name != COORDINATOR and m.get("role") == "worker" and (m.get("id") or m.get("spent_as"))),
         "milestones": milestone_stats(state, log),
+        "tools_by_role": tool_stats(members, log),
     }
+
+
+def tool_stats(members, log):
+    """Per-role tool call counts, bytes returned, and step coverage from step events."""
+    by_role = {}
+    for ev in log:
+        if ev.get("kind") != "step":
+            continue
+        actor = ev.get("actor")
+        if ev.get("wake") == "advisor":
+            role = "advisor"
+        elif actor == COORDINATOR:
+            role = "coordinator"
+        elif actor in members and kind_of(members[actor]) == "verifier":
+            role = "verifier"
+        else:
+            role = "workers"
+        bucket = by_role.setdefault(role, {"steps_with_tools": 0, "steps_without_tools": 0, "tools": {}})
+        tools = ev.get("tools")
+        if isinstance(tools, dict):
+            bucket["steps_with_tools"] += 1
+            for tname, counts in tools.items():
+                if not isinstance(counts, dict):
+                    continue
+                calls = counts.get("calls")
+                nbytes = counts.get("bytes")
+                if type(calls) is int and type(nbytes) is int:
+                    cur = bucket["tools"].setdefault(tname, {"calls": 0, "bytes": 0})
+                    cur["calls"] += calls
+                    cur["bytes"] += nbytes
+        else:
+            bucket["steps_without_tools"] += 1
+    for bucket in by_role.values():
+        bucket["tools"] = dict(sorted(bucket["tools"].items(), key=lambda item: (-item[1]["bytes"], -item[1]["calls"], item[0])))
+    return by_role
 
 
 def milestone_end_context(log, name):
@@ -4066,8 +4124,16 @@ def milestone_stats(state, log):
         if not isinstance(ms, dict):
             continue
         name = ms.get("name")
-        start_ctx = next((e.get("context") for e in log
+        start_idx = next((i for i, e in enumerate(log)
                           if e.get("kind") == "milestone" and e.get("name") == name and e.get("stage") == "started"), None)
+        start_ctx = log[start_idx].get("context") if start_idx is not None else None
+        if start_ctx is None and start_idx is not None:
+            for ev in log[start_idx + 1:]:
+                if ev.get("kind") == "milestone" and ev.get("name") == name and ev.get("stage") == "accepted":
+                    break
+                if ev.get("kind") == "step" and ev.get("actor") == COORDINATOR and type(ev.get("held")) is int:
+                    start_ctx = ev["held"]
+                    break
         end_ctx = milestone_end_context(log, name) if ms.get("stage") in ("started", "accepted") else None
         rows.append({
             "name": name,
@@ -4153,7 +4219,20 @@ def stats(root, args):
             else:
                 got["steps"] += 1
                 got["tokens"] += spent if type(spent) is int else 0
-    result = {"runs": rows, "wake_causes": causes, "coordinator_steps": sum(r.get("coordinator_steps", 0) for r in rows)}
+    tools_by_role = {}
+    for row in rows:
+        for role, bucket in (row.get("tools_by_role") or {}).items():
+            agg = tools_by_role.setdefault(role, {"steps_with_tools": 0, "steps_without_tools": 0, "tools": {}})
+            agg["steps_with_tools"] += bucket.get("steps_with_tools", 0)
+            agg["steps_without_tools"] += bucket.get("steps_without_tools", 0)
+            for tname, counts in (bucket.get("tools") or {}).items():
+                cur = agg["tools"].setdefault(tname, {"calls": 0, "bytes": 0})
+                cur["calls"] += counts.get("calls", 0)
+                cur["bytes"] += counts.get("bytes", 0)
+    for agg in tools_by_role.values():
+        agg["tools"] = dict(sorted(agg["tools"].items(), key=lambda item: (-item[1]["bytes"], -item[1]["calls"], item[0])))
+    result = {"runs": rows, "wake_causes": causes, "coordinator_steps": sum(r.get("coordinator_steps", 0) for r in rows),
+              "tools_by_role": tools_by_role}
     if "--json" in args:
         print(json.dumps(result, indent=1))
         return

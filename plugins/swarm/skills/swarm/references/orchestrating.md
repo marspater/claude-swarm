@@ -12,6 +12,7 @@ Each rule has one home. Commands and the order of steps are in the `swarm` skill
 | A side question whose answer only you need (where is X defined, what does this library do) | A one-shot subagent. Its answer comes back to you; post a summary if members need it |
 | Several pieces that can proceed without each other, across separate files, packages, suites or questions | A swarm |
 | One hard problem with tightly coupled parts | Not a swarm. Pieces that must change together belong to one worker |
+| Fewer than three pieces that can proceed alone (seen live: three sequential workers in `ac-tooling-followups` cost 864,732 coordinator and 224,292 verifier tokens against 857,255 for all workers) | No swarm. Tell the user a single agent is cheaper, and do it only if they still want a swarm |
 | A file or data set too large to read in one context | A swarm in the RLM shape: read `rlm.md` |
 
 Every member is its own agent with its own context. Three members cost roughly three conversations. Add a member only when it has a piece of its own.

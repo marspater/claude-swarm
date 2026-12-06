@@ -1159,3 +1159,24 @@ export function capAllows(command: string, name: string, authorizedDir?: string,
     return false
   }
 }
+
+/**
+ * Refusal when the coordinator tries to edit a path inside CHECKOUT while its run is open, or when TARGET cannot be
+ * resolved; undefined when TARGET is outside CHECKOUT.
+ */
+export function coordinatorEdit(target: string, checkout: string): string | undefined {
+  const rawTarget = target.trim()
+  const rawCheckout = checkout.trim()
+  if (!rawTarget || !rawCheckout || !rawCheckout.startsWith('/') || /[$`~*?[{]/.test(rawTarget)) {
+    return 'Swarm: could not resolve the file path while a run is open. Register a worker for the change, or end the run first.'
+  }
+  const normCheckout = normalizePath(rawCheckout)
+  const normTarget = rawTarget.startsWith('/') ? normalizePath(rawTarget) : normalizePath(`${normCheckout}/${rawTarget}`)
+  const inside = normCheckout === '/'
+    ? normTarget.startsWith('/')
+    : normTarget === normCheckout || normTarget.startsWith(`${normCheckout}/`)
+  if (inside) {
+    return `Swarm: the coordinator does not edit project files while a run is open (${normTarget}). Register a worker for the change, or end the run first.`
+  }
+  return undefined
+}
