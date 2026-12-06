@@ -44,16 +44,16 @@ const QUESTION_ACTIONS: ReadonlySet<string> = new Set(['post', 'ready', 'revise'
  * or why the call is refused before anything runs.
  */
 export function questionArgs(e: BoardInput): string[] | { deny: string } {
-  const isVerdict = e.action === 'verdict'
-  if (!QUESTION_ACTIONS.has(e.action) && !(isVerdict && e.ask === undefined)) {
-    return e.ask === undefined && e.re === undefined ? [] : { deny: 'ask belongs to the post, ready and revise actions, and re to those and verdict.' }
+  const isReplyOnly = e.action === 'verdict' || e.action === 'grant'
+  if (!QUESTION_ACTIONS.has(e.action) && !(isReplyOnly && e.ask === undefined)) {
+    return e.ask === undefined && e.re === undefined ? [] : { deny: 'ask belongs to the post, ready and revise actions, and re to those, verdict and grant.' }
   }
   // A READY that leaves `ask` out is passed on with neither flag: the board stores it as asking nothing.
   const isBareReady = e.action === 'ready' && e.ask === undefined
-  if (!isVerdict && !isBareReady && typeof e.ask !== 'boolean') return { deny: `${e.action} needs ask: true when the post needs an answer from its addressee, false when it does not.` }
+  if (!isReplyOnly && !isBareReady && typeof e.ask !== 'boolean') return { deny: `${e.action} needs ask: true when the post needs an answer from its addressee, false when it does not.` }
   if (!isPostList(e.re)) return { deny: 're is the list of post numbers this one answers, such as [4, 7].' }
   const replies = Array.isArray(e.re) && e.re.length ? [`--re=${e.re.join(',')}`] : []
-  return isVerdict || isBareReady ? replies : [e.ask ? '--ask' : '--no-ask', ...replies]
+  return isReplyOnly || isBareReady ? replies : [e.ask ? '--ask' : '--no-ask', ...replies]
 }
 /** Whether `re` is left out or a list of post numbers (positive safe integers). */
 function isPostList(re: unknown): boolean {

@@ -756,19 +756,39 @@ export function hasHiddenBoardLimit(command: string): boolean {
   return false
 }
 
+export function hasHiddenBoardMilestone(command: string): boolean {
+  if (!/['"\\$`*?\[{]/.test(command) && !command.includes('milestone') && !command.includes('board')) return false
+  const file = 'board.py'
+  const { statements, isCut, expand } = possibleCommands(command)
+  if (isCut) return true
+  for (const { text, words, script } of statements) {
+    const parsed = boardCalls(text)[0]
+    if (script === command && parsed?.action === 'milestone' && launches(words, file) === 'script') continue
+    const scriptAt = words.findIndex(word => word !== '[' && word !== '[[' && expand(word).some(value => /(?:^|\/)board\.py$/.test(value) || globNames(value, file)))
+    if (scriptAt >= 0) {
+      const action = words[scriptAt + 2] ?? ''
+      if ((expand(action).includes('milestone') || /[$`*?\[{]/.test(action) || action.includes(UNREAD)) &&
+          launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
+    } else if ((words.some(word => expand(word).includes('milestone')) || /\bmilestone\b/.test(text)) && launches(words, file, script)) {
+      return true
+    }
+  }
+  return false
+}
+
 // Why `board.py … approve` is refused to every agent: only the user's `/swarm-approve` command runs it.
 export const APPROVE_DENIAL = "approve is the user's: they type /swarm-approve accept|close"
 export function runsBoardApprove(command: string): boolean {
-  if (!/approve|board/.test(command)) return false
+  if (!/approve|board|['"\\$`*?\[{]/.test(command)) return false
   const file = 'board.py'
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return true
   for (const { text, words, script } of statements) {
     if (boardCalls(text).some(call => call.action === 'approve')) return true
-    const scriptAt = words.findIndex(word => expand(word).some(value => /(?:^|\/)board\.py$/.test(value) || globNames(value, file)))
+    const scriptAt = words.findIndex(word => word !== '[' && word !== '[[' && expand(word).some(value => /(?:^|\/)board\.py$/.test(value) || globNames(value, file)))
     if (scriptAt >= 0) {
       const action = words[scriptAt + 2] ?? ''
-      if ((expand(action).includes('approve') || /[$`*?\[{]/.test(action)) &&
+      if ((expand(action).includes('approve') || /[$`*?\[{]/.test(action) || action.includes(UNREAD) || (!action && words.includes('xargs'))) &&
           launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
     } else if ((words.some(word => expand(word).includes('approve')) || /\bapprove\b/.test(text)) && launches(words, file, script)) {
       return true
@@ -795,11 +815,11 @@ const SPELLED = /[$`*?[{]/
  * or split, or one left unread. A line with fewer words, or a command that only names the file, runs no checks.
  */
 export function runsVerifyChecks(command: string): boolean {
-  if (!/verify|checks|gate/.test(command)) return false
+  if (!/verify|checks|gate|['"\\$`*?\[{]/.test(command)) return false
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return true
   return statements.some(({ words, script }) => {
-    const scriptAt = words.findIndex(word => expand(word).some(value => /(?:^|\/)verify\.py$/.test(value) || globNames(value, VERIFY_SCRIPT)))
+    const scriptAt = words.findIndex(word => word !== '[' && word !== '[[' && expand(word).some(value => /(?:^|\/)verify\.py$/.test(value) || globNames(value, VERIFY_SCRIPT)))
     // Not a word of its own: `checks` or `gate` in a script that also names verify.py may reach it (`echo … | xargs python3`).
     if (scriptAt < 0) return NAMES_VERIFY.test(script) && /\b(?:checks|gate)\b/.test(script) && launches(words, VERIFY_SCRIPT, script) !== undefined
     if (launches(words.map((word, i) => i === scriptAt ? VERIFY_SCRIPT : word), VERIFY_SCRIPT) === undefined) return false

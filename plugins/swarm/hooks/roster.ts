@@ -61,6 +61,15 @@ export const LEGACY_POLICY: Policy = {
   milestone_compact: 'off',
 }
 
+/** Fill missing policy keys with legacy defaults and clear context_cap unless handover is on and valid. */
+export function normalizePolicy(raw?: Partial<Policy>): Policy {
+  const merged = raw ? { ...LEGACY_POLICY, ...raw } : { ...LEGACY_POLICY }
+  const cap = typeof merged.context_cap === 'string' && merged.handover === 'on' && /^[1-9][0-9]{4,6}$/.test(merged.context_cap)
+    ? merged.context_cap
+    : ''
+  return { ...merged, context_cap: cap }
+}
+
 const ACCEPT_ORDER: Readonly<Record<Policy['accept'], number>> = { user: 0, coordinator: 1, preapproved: 2 }
 
 /** Stricter of policy.accept and the active milestone's accept. Mirrors board.py accept_policy. */
@@ -806,7 +815,7 @@ export function parse(
       typeof g.state === 'string' && typeof g.token === 'string'
         ? [{ member: clean(g.member), seq: g.seq, commit: clean(g.commit), state: clean(g.state), token: clean(g.token),
              queued: seconds(g.queued), started: seconds(g.started) }] : []),
-    policy: report?.policy ?? LEGACY_POLICY,
+    policy: normalizePolicy(report?.policy ?? (state as { policy?: Partial<Policy> }).policy),
     readyToAccept: report?.ready_to_accept ?? null,
     closedBy: report?.closed_by ?? null,
     ...(Array.isArray((state as { milestones?: Milestone[] }).milestones) ? { milestones: (state as { milestones?: Milestone[] }).milestones } : {}),

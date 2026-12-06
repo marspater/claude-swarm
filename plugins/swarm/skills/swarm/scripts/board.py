@@ -3195,8 +3195,9 @@ def attention(state, posts, d=None):
     check_now = check_view(d, state)
     has_claim = any(isinstance(m.get("wake_claim"), dict) and m["wake_claim"].get("until", 0) > time.time()
                     for m in members.values())
-    if (closed or state.get("paused") or rta is not None or has_claim
-            or (d is not None and (waiter_running(d) or checks_running(d)))):
+    if (closed or state.get("paused") or rta is not None or has_claim or bool(gates)
+            or (d is not None and (waiter_running(d) or checks_running(d)
+                                   or any(gate_waiter_running(d, n) for n in members if n != COORDINATOR)))):
         quiet = None
     else:
         last_seq = posts[-1]["seq"] if posts else 0
@@ -3851,11 +3852,12 @@ def milestone_stats(state, log):
         start_ctx = next((e.get("context") for e in log
                           if e.get("kind") == "milestone" and e.get("name") == name and e.get("stage") == "started"), None)
         end_ctx = None
-        for ev in log:
-            if ev.get("kind") == "milestone" and ev.get("name") == name and ev.get("stage") == "accepted":
-                break
-            if ev.get("kind") == "step" and ev.get("actor") == COORDINATOR and type(ev.get("held")) is int:
-                end_ctx = ev["held"]
+        if ms.get("stage") in ("started", "accepted"):
+            for ev in log:
+                if ev.get("kind") == "milestone" and ev.get("name") == name and ev.get("stage") == "accepted":
+                    break
+                if ev.get("kind") == "step" and ev.get("actor") == COORDINATOR and type(ev.get("held")) is int:
+                    end_ctx = ev["held"]
         rows.append({
             "name": name,
             "stage": ms.get("stage"),
@@ -4160,7 +4162,9 @@ def init_args(args):
         key, val = match[1], match[2]
         allowed, _new, _legacy = POLICY[key]
         if key == "context_cap":
-            if not CONTEXT_CAP.fullmatch(val):
+            if val == "off":
+                val = ""
+            elif not CONTEXT_CAP.fullmatch(val):
                 sys.exit("init: context_cap is a token count of 10000 to 9999999, or off")
         elif allowed is None:
             try:
@@ -4172,7 +4176,7 @@ def init_args(args):
         found.setdefault(key, val)
         title = title[:match.start()].rstrip()
     policy = {key: found.get(key, new_val) for key, (_allowed, new_val, _legacy) in POLICY.items() if key != "context_cap"}
-    if "context_cap" in found:
+    if found.get("context_cap"):
         if policy.get("handover") != "on":
             sys.exit("context_cap needs handover=on")
         policy["context_cap"] = found["context_cap"]
@@ -4234,13 +4238,23 @@ def init(d, title, policy=None):
           "The user names another with limit budget=<tokens>, or budget= for none" % f"{DEFAULT_BUDGET:,}", file=sys.stderr)
 
 
+def has_pending_milestones(state):
+    """Whether STATE is at a milestone boundary or still has started/planned milestones."""
+    if state.get("milestone_boundary"):
+        return True
+    milestones = state.get("milestones")
+    return isinstance(milestones, list) and any(
+        isinstance(m, dict) and m.get("stage") in ("started", "planned") for m in milestones
+    )
+
+
 def close_by_policy(d):
     """Verify's entry after `commit` lands: close the run if open and policy.close == 'preapproved'."""
     d = os.path.abspath(d)
     with open(os.path.join(d, ".lock"), "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state, posts = load(d)
-        if state.get("closed") or policy_of(state)["close"] != "preapproved":
+        if state.get("closed") or has_pending_milestones(state) or policy_of(state)["close"] != "preapproved":
             return False
         members = state["members"]
         gaps = open_gaps(members, posts)
@@ -4442,7 +4456,7 @@ def main(argv):
         members = state["members"]
         budget, total = budget_usage(state)
         over_budget = bool(budget and total >= budget)
-        if state.get("closed") and cmd in {"member", "started", "replace", "post", "verdict", "limit", "retry", "pause", "resume", "handover", "milestone"}:
+        if state.get("closed") and cmd in {"member", "started", "replace", "post", "verdict", "limit", "retry", "pause", "resume", "handover", "milestone", "grant", "approve"}:
             sys.exit("the run is closed")
 
         def unread(name):
@@ -4566,6 +4580,8 @@ def main(argv):
                                     [COORDINATOR], approval={"what": "commit", "candidate": cand})
                 posts.append(post)
                 event(d, "transition", what="commit-owed", candidate=cand)
+                return True
+            if has_pending_milestones(state):
                 return True
             if policy_of(state)["close"] == "preapproved":
                 return close_run(by="engine")
@@ -5184,9 +5200,10 @@ def main(argv):
             if "milestone" in changes:
                 ms_name = changes["milestone"]
                 if not ms_name:
-                    if milestones and member.get("role", "worker") == "worker":
+                    if milestones and changes.get("role", member.get("role", "worker")) == "worker":
                         sys.exit("milestone= cannot be empty for a worker while milestones exist")
                     member.pop("milestone", None)
+                    changes.pop("milestone", None)
                 else:
                     target_ms = next((m for m in milestones if isinstance(m, dict) and m.get("name") == ms_name), None)
                     if target_ms is None or target_ms.get("stage") == "accepted":
@@ -5236,6 +5253,12 @@ def main(argv):
                 deps = dependencies(member)
                 if member.get("milestone"):
                     if any(members.get(dep, {}).get("milestone") != member.get("milestone") for dep in deps if dep in members):
+                        sys.exit("a later milestone waits for the earlier one by itself: drop depends=")
+                    if "milestone" in changes and any(
+                        other != name and not entry.get("killed") and name in dependencies(entry)
+                        and entry.get("milestone") != member.get("milestone")
+                        for other, entry in members.items()
+                    ):
                         sys.exit("a later milestone waits for the earlier one by itself: drop depends=")
             if "depends" in changes:
                 deps = dependencies(member)
@@ -5539,7 +5562,7 @@ def main(argv):
                             ctx_val = ev["held"]
                             break
                 nxt["stage"] = "started"
-                nxt["base"] = state.get("start")
+                nxt["base"] = boundary.get("landed") or state.get("start")
                 nxt["spent_at_start"] = total
                 nxt["started_seq"] = len(posts)
                 rec_rel = boundary.get("record")
@@ -5684,7 +5707,16 @@ def main(argv):
             target = known(args[0])
             if target == COORDINATOR:
                 sys.exit("handover takes a member name, not coordinator")
+            fcntl.flock(lock, fcntl.LOCK_UN)
             raw_in = sys.stdin.read().strip()
+            state, posts = relocked()
+            members = state["members"]
+            if state.get("closed"):
+                sys.exit("the run is closed")
+            if target not in members:
+                sys.exit("unknown member @%s" % target)
+            if policy_of(state)["handover"] != "on":
+                sys.exit("handover records are off for this run: limit handover=on")
             if raw_in:
                 try:
                     payload = json.loads(raw_in)

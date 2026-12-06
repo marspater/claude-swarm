@@ -4651,8 +4651,8 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   expect((await as('alice-1', { action: 'ready', text: 'done', ask: 'no' as unknown as boolean })).deny).toContain('ready needs ask')
   expect((await as('des-1', { action: 'revise', text: 'redo', ask: 'yes' as unknown as boolean /* a model may send a string */ })).deny).toContain('revise needs ask')
   expect((await as('alice-1', { action: 'post', text: 'hi', re: ['4'] as unknown as number[] })).deny).toBe('re is the list of post numbers this one answers, such as [4, 7].')
-  expect((await as('alice-1', { action: 'read', ask: true })).deny).toBe('ask belongs to the post, ready and revise actions, and re to those and verdict.')
-  expect((await as('ver-1', { action: 'verdict', outcome: 'pass', ask: true })).deny).toBe('ask belongs to the post, ready and revise actions, and re to those and verdict.')
+  expect((await as('alice-1', { action: 'read', ask: true })).deny).toBe('ask belongs to the post, ready and revise actions, and re to those, verdict and grant.')
+  expect((await as('ver-1', { action: 'verdict', outcome: 'pass', ask: true })).deny).toBe('ask belongs to the post, ready and revise actions, and re to those, verdict and grant.')
   expect((await as('ver-1', { action: 'verdict', outcome: 'pass', re: [0] })).deny).toBe('re is the list of post numbers this one answers, such as [4, 7].')
   expect((await as('alice-1', { action: 'post', text: 'hi', uncovered: [] })).deny).toBe('uncovered belongs to the ready action.')
   expect((await as('alice-1', { action: 'ready', text: 'hi', uncovered: 'x' as unknown as string[] })).deny).toContain('uncovered is a list')
@@ -11778,4 +11778,77 @@ test('M4: milestone boundary compaction, spawn deny, --next guard, --raise guard
   await ui.press({ key: 'tab-members' })
   expect(await ui.find({ type: 'Text', text: /✓ a landed 1234567/ })).toBeDefined()
   await ui.unmount()
+})
+
+test('review remediation: milestone --next/--raise via mcp board & abs bash, grant re, and resume milestone_held', async ($, on) => {
+  const recJson = JSON.stringify({ version: 1, member: 'coordinator', n: 1, reason: 'milestone', milestone: 'a' })
+  const state: {
+    policy: Record<string, string>
+    milestones: { name: string; scope: string; stage: string; budget?: number }[]
+    milestone_boundary: { accepted: string; next: string; record: string; landed: string } | null
+    members: Record<string, { role: string; id?: string; milestone?: string; milestone_held?: string; last_read_seq: number }>
+  } = {
+    policy: { milestone_compact: 'on', handover: 'on' },
+    milestones: [
+      { name: 'a', scope: 'phase a', stage: 'accepted' },
+      { name: 'b', scope: 'phase b', stage: 'planned', budget: 50000 },
+    ],
+    milestone_boundary: { accepted: 'a', next: 'b', record: 'handovers/coordinator-1.json', landed: '1234567890abcdef1234567890abcdef12345678' },
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 0 },
+      wb: { role: 'worker', id: 'agent-wb', milestone: 'b', milestone_held: '1', last_read_seq: 0 },
+    },
+  }
+  const seenCommands: string[] = []
+  const { answer, board } = owning(on, {
+    board: () => posts(),
+    roster: () => JSON.stringify(state),
+    read: p => p.endsWith('handovers/coordinator-1.json') ? recJson : undefined,
+  })
+  on('process.run', (_, e) => {
+    seenCommands.push(e.argv.slice(3).join(' '))
+    if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {}, policy: state.policy, quiet: null }))
+    return answer(board(e))
+  })
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({ value: [{ id: 'agent-wb', type: 'swarm:worker', status: 'idle' }] as never }))
+  mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+
+  // 1. bashLimitDenial with milestone_compact='off' allows abs path (was broken by missing await on resolveRunDir)
+  state.policy.milestone_compact = 'off'
+  const allowedBash = await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" milestone --next` })
+  expect(allowedBash.deny).toBeUndefined()
+
+  // 2. mcp__swarm__board milestone --next respects compaction guard when milestone_compact='on'
+  state.policy.milestone_compact = 'on'
+  const deniedTool = await toolCall($, { tool: 'mcp__swarm__board', action: 'milestone', name: '--next' })
+  expect(deniedTool.deny).toContain('compacting this conversation for milestone b')
+
+  // 3. mcp__swarm__board milestone --raise (denied without user figure, allowed after user names 90000) and grant with re are allowed
+  const raiseDenied = await toolCall($, { tool: 'mcp__swarm__board', action: 'milestone', name: 'b', options: ['--raise', 'budget=90000'] })
+  expect(raiseDenied.deny).toBeDefined()
+  await $.prompt.submit({ origin: { kind: 'composer' }, text: 'set budget 90000', wait: false })
+  const raisedTool = await toolCall($, { tool: 'mcp__swarm__board', action: 'milestone', name: 'b', options: ['--raise', 'budget=90000'] })
+  expect(raisedTool.deny).toBeUndefined()
+  expect(seenCommands.some(c => c.startsWith('milestone b --raise budget=90000'))).toBe(true)
+
+  const grantTool = await toolCall($, { tool: 'mcp__swarm__board', action: 'grant', name: 'wb', paths: 'src/', re: [2] })
+  expect(grantTool.deny).toBeUndefined()
+  expect(seenCommands.some(c => c.startsWith('grant wb paths=src/ --re=2'))).toBe(true)
+
+  // 4. agent.spawn with resume denies milestone_held member upfront
+  const resumeDenied = await $.agent.spawn({
+    tool_use_id: 'sp-res',
+    description: '@wb: resume b',
+    subagentType: 'swarm:worker',
+    prompt: 'Use the board.',
+    provider: { plugin: 'swarm', tier: 'core' as const },
+    parentModel: 'sonnet',
+    background: true,
+    fork: false,
+    resume: { agentId: 'agent-wb' },
+  } as never)
+  expect(resumeDenied.deny).toContain('belongs to milestone b')
 })

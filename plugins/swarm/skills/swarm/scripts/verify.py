@@ -2589,7 +2589,7 @@ def gate_action(run, project, name, token):
         print(f"stale: {error}", file=sys.stderr)
         return 3
     finally:
-        if created or work.exists():
+        if created:
             try:
                 with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT):
                     if work.exists() and not holds_commits(work, commit):

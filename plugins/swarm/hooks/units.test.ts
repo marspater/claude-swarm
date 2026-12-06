@@ -3,12 +3,13 @@ import type { Milestone, MilestoneBoundary, Policy, Post } from '../types'
 import { filterAdvisor } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
-import { actsAsAnother, capAllows, commitsInSharedCheckout, hasHiddenBoardLimit, resolveRealPath, runsBoardApprove, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, capAllows, commitsInSharedCheckout, hasHiddenBoardLimit, hasHiddenBoardMilestone, resolveRealPath, runsBoardApprove, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorSpent, checkLabel, checkOf, contextStop, isChecking, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
+import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorSpent, checkLabel, checkOf, contextStop, isChecking, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
+import { questionArgs } from './board-tool'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
 import { asksLiftBudget, bodyOf, briefOf, CAUSES, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
@@ -2550,4 +2551,25 @@ test('parse carries the attention report\'s check, and none from an older board'
   const check = { candidate: 'c1', token: 't1', state: 'queued', queued: 1, started: null, finished: null, reason: null, class: null, tries: 1 }
   expect(parse('/r', '', roster, [], 300, { items: [], members: {}, check }).check).toEqual(check)
   expect(parse('/r', '', roster, [], 300, { items: [], members: {} }).check).toBeNull()
+})
+
+test('review remediation: grant re, hidden approve/checks/milestone guards, and normalizePolicy', () => {
+  expect(questionArgs({ action: 'grant', name: 'w1', paths: 'src/', re: [4] })).toEqual(['--re=4'])
+  expect(questionArgs({ action: 'grant', name: 'w1', paths: 'src/', ask: true, re: [4] })).toHaveProperty('deny')
+
+  expect(runsBoardApprove("python3 b'o'ard.py /run a'p'prove accept")).toBe(true)
+  expect(runsBoardApprove("python3 b\\oard.py /run a\\pprove close")).toBe(true)
+  expect(runsBoardApprove("python3 board.py /run $'\\u0061pprove' accept")).toBe(true)
+  expect(runsBoardApprove('echo approve accept | xargs python3 board.py /run')).toBe(true)
+
+  expect(runsVerifyChecks("python3 v'e'rify.py /run /proj g'a'te")).toBe(true)
+  expect(runsVerifyChecks('python3 v\\erify.py /run /proj c\\hecks')).toBe(true)
+
+  expect(hasHiddenBoardMilestone('S=/p/board.py; python3 $S /run milestone --next')).toBe(true)
+  expect(hasHiddenBoardMilestone('sh -c "python3 /p/board.py /run milestone m1 --raise budget=90000"')).toBe(true)
+  expect(hasHiddenBoardMilestone('python3 /p/board.py /run milestone --next')).toBe(false)
+
+  expect(normalizePolicy({ handover: 'off', context_cap: '50000' }).context_cap).toBe('')
+  expect(normalizePolicy({ handover: 'on', context_cap: '50000' }).context_cap).toBe('50000')
+  expect(normalizePolicy({ handover: 'on', context_cap: 'bad' }).context_cap).toBe('')
 })

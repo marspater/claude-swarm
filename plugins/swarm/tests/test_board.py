@@ -7855,6 +7855,75 @@ class M4BoardTests(unittest.TestCase):
         code_acc, _, err_acc = engine.board(d, "milestone", "c", "scope=c", "accept=preapproved")
         assert code_acc != 0 and "never less" in err_acc
 
+    def test_review_remediation_milestone_and_policy_regressions(self):
+        # 1. close_by_policy does not close at an intermediate milestone boundary (even with close=preapproved)
+        d, _ = self._git_init("detached_checks=off close=preapproved accept=preapproved")
+        run(d, "milestone", "a", "scope=phase a")
+        run(d, "milestone", "b", "scope=phase b")
+        run(d, "member", "wa", "milestone=a")
+        run(d, "member", "wb", "milestone=b")
+        run(d, "member", "v", "role=verifier")
+        with open(os.path.join(self.project, "a.py"), "w") as f:
+            f.write("one\n")
+        run(d, "ready", "wa", stdin="done a")
+        cand = json.loads(subprocess.check_output([
+            sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project, "prepare", "shared", "--check", "true"], text=True))["candidate"]
+        subprocess.run([sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project, "test", cand, "v"], check=True, capture_output=True)
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        subprocess.run([sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project, "accept", cand], check=True, capture_output=True)
+        subprocess.run([sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project, "commit", cand, "-m", "land a"], check=True, capture_output=True)
+        st = saved(d)
+        assert not st.get("closed"), "intermediate milestone must not close under close=preapproved"
+        assert st.get("milestone_boundary") and st["milestone_boundary"]["next"] == "b"
+
+        # 2. milestone --next sets base to boundary.landed
+        landed = st["milestone_boundary"]["landed"]
+        run(d, "milestone", "--next")
+        st_next = saved(d)
+        assert st_next["milestones"][1]["base"] == landed
+
+        # 3. member creating verifier with milestone= succeeds & leaves no empty milestone key;
+        #    moving worker across milestones rejects reverse depends=
+        run(d, "milestone", "c", "scope=phase c")
+        run(d, "member", "v2", "role=verifier", "milestone=")
+        assert "milestone" not in saved(d)["members"]["v2"]
+        run(d, "member", "wc", "milestone=b", "depends=wb")
+        code_rev, _, err_rev = engine.board(d, "member", "wb", "milestone=c")
+        assert code_rev != 0 and "drop depends=" in err_rev
+
+        # 4. attention --json sets quiet=None while a gate is open
+        run(d, "limit", "gate=on")
+        with open(os.path.join(self.project, "b.py"), "w") as f:
+            f.write("two\n")
+        run(d, "ready", "wb", stdin="done b")
+        st_cur = saved(d)
+        with open(os.path.join(d, "board.jsonl"), encoding="utf-8") as bf:
+            wb_seq = max(p["seq"] for p in json.loads("[" + ",".join(bf.read().splitlines()) + "]") if p.get("agent") == "wb")
+        st_cur["members"]["wb"]["gate"] = {"seq": wb_seq, "commit": landed, "token": "tok1", "state": "running"}
+        with open(os.path.join(d, "members.json"), "w") as f:
+            json.dump(st_cur, f)
+        att = json.loads(run(d, "attention", "--json"))
+        assert att["quiet"] is None
+
+        # 5. milestone_stats keeps end_context=None on planned milestones
+        run(d, "event", "step", json.dumps({"actor": "coordinator", "held": 42000}))
+        st_json = json.loads(run(self.swarm, "stats", "--json"))
+        mine = next(r for r in st_json["runs"] if r["name"] == os.path.basename(d))
+        planned_ms = next(m for m in mine["milestones"] if m["name"] == "c")
+        assert planned_ms["end_context"] is None
+
+        # 6. grant and approve refused on closed run
+        run(d, "read", "coordinator")
+        run(d, "close")
+        code_g, _, err_g = engine.board(d, "grant", "wb", "paths=src/")
+        assert code_g != 0 and "closed" in err_g
+        code_ap, _, err_ap = engine.board(d, "approve", "close")
+        assert code_ap != 0 and "closed" in err_ap
+
+        # 7. init_args accepts context_cap=off
+        d_off = run(os.path.join(self.swarm, "cap-off"), "init", "cap-off", "context_cap=off").strip()
+        assert saved(d_off)["policy"].get("context_cap", "") == ""
+
 
 if __name__ == "__main__":
     unittest.main()

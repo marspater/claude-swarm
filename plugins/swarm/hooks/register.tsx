@@ -4,10 +4,10 @@ import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolC
 
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, boardCalls, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, runsHeldInit, shellQuote } from './command'
-import { APPROVE_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, blocksRelativeBoardLimit, capAllows, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, hasHiddenBoardLimit, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap } from './guard'
+import { APPROVE_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, blocksRelativeBoardLimit, capAllows, hasHiddenBoardLimit, hasHiddenBoardMilestone, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
-import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LEGACY_POLICY, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator } from './roster'
+import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf } from './palette'
 import { MEMBER_BEE_SIZE, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -567,7 +567,7 @@ const currentPolicy = (dir: string) => {
   const raw = lastReport?.dir === dir && lastReport.report.policy
     ? lastReport.report.policy
     : ownedRoster?.dir === dir ? ownedRoster.policy : undefined
-  return raw ? { ...LEGACY_POLICY, ...raw } : LEGACY_POLICY
+  return normalizePolicy(raw)
 }
 let opened = ''
 // Posts addressed to the coordinator that it has not read: told once in a tool result while it
@@ -742,7 +742,9 @@ function resetMonitoring(): void {
   appliedRev = 0
   syncedRev = 0
   stepped.unbind()
-  seen = seenBoard = seenAsked = seenRoster = activity = idleTold = spawnTold = engineCloseTold = compactedRun = bgWarnedRun = compactionDecision = ''
+  seen = seenBoard = seenAsked = seenRoster = activity = idleTold = spawnTold = compactedRun = bgWarnedRun = compactionDecision = ''
+  if (engineCloseTold !== closedRun) engineCloseTold = ''
+  boundaryAsked = boundaryFailed = boundaryWoken = ''
   idleSeen = undefined
   boardStat = undefined
   snapshot = undefined
@@ -1512,13 +1514,14 @@ async function refresh($: EngineInterface): Promise<void> {
     if (epoch !== generation) return
     const state = JSON.parse(rosterText) as { binding?: string; policy?: Partial<Policy>; members: Roster; paused?: string; paused_by?: string; closed?: boolean; milestone_boundary?: MilestoneBoundary | null; milestones?: Milestone[] } & BudgetState
     if (owned && state.binding && state.binding !== await lookupKey($)) {
+      if (epoch !== generation || isEnding) return
       dropRunPending(dir)
       resetMonitoring()
       agentRuns.clear()
       runEdge = { dir: '' }
       edgesAsked = ''
       strangers.clear()
-      await update($, run, () => '')
+      await update($, run, value => epoch === generation && !isEnding && value === dir ? '' : value)
       return
     }
     const isSpent = budgetOf(state) > 0 && tokensUsed(state.usage?.tokens) >= budgetOf(state)
@@ -1693,9 +1696,9 @@ async function refresh($: EngineInterface): Promise<void> {
     if (drove && state.closed && lastReport?.dir === dir && lastReport.report.closed_by === 'engine' &&
         wakesCoordinator({ on: 'closed', closed_by: 'engine' }) === 'approval' && engineCloseTold !== dir &&
         !isCoordinatorBusy && now >= noticeHold) {
-      engineCloseTold = dir
       const closeAt = await $.clock.now()
-      if (epoch === generation && isFresh()) {
+      if (epoch === generation && isFresh() && !isCoordinatorBusy && closeAt >= noticeHold) {
+        engineCloseTold = dir
         noticeHold = closeAt + NOTICE_HOLD_MS
         wakeNext = 'approval'
         wakeSource = 'close'
@@ -1781,7 +1784,7 @@ async function refresh($: EngineInterface): Promise<void> {
         const shouldWake = isFailWake ? boundaryWoken !== boundary.record : Boolean(acceptedPost)
         if (shouldWake) {
           const msAt = await $.clock.now()
-          if (epoch === generation && isFresh()) {
+          if (epoch === generation && isFresh() && !isCoordinatorBusy && msAt >= noticeHold) {
             if (isFailWake) boundaryWoken = boundary.record
             if (acceptedPost) prompted = Math.max(prompted, acceptedPost.seq)
             noticeHold = msAt + NOTICE_HOLD_MS
@@ -1830,10 +1833,13 @@ async function refresh($: EngineInterface): Promise<void> {
     const spawnKey = unstartedItems.map(item => `${item.member}#${item.seq}`).join(',')
     const askSpawn = spawnKey !== '' && spawnKey !== spawnTold
     const quietReport = lastReport?.dir === dir ? lastReport.report.quiet : undefined
-    const isIdlePoll = Boolean(
+    const mayBeIdle = Boolean(
       quietReport && !state.milestone_boundary && !full.members.some(m => m.role !== 'coordinator' && m.status === 'working') &&
-      !(await owesRunCompaction($, dir)) && !isCoordinatorBusy && !pending && !askRelay && !answerThrough && !askSpawn,
+      !isCoordinatorBusy && !pending && !askRelay && !answerThrough && !askSpawn,
     )
+    const owesCompact = mayBeIdle ? await owesRunCompaction($, dir) : false
+    if (epoch !== generation || !isFresh()) return
+    const isIdlePoll = mayBeIdle && !owesCompact
     const askIdle = Boolean(
       isIdlePoll && idleSeen && idleSeen.key === quietReport!.key && quietReport!.key !== idleTold,
     )
@@ -1926,7 +1932,7 @@ async function refresh($: EngineInterface): Promise<void> {
           if (askRelay && relayPrompted === keyToRelay) relayPrompted = ''
           if (answerThrough && prompted === answerThrough) prompted = 0
         })
-    } else if (!pending && await owesRunCompaction($, dir)) {
+    } else if (!pending && (owesCompact || await owesRunCompaction($, dir))) {
       // No turn is running to end: asked for now.
       $.clock.after(0, () => compactOwed($))
     }
@@ -2339,12 +2345,25 @@ async function bashLimitDenial($: EngineInterface, command: string, calls: Parse
   // `[[ -n $X ]]`. A limit call that can be read is judged below either way.
   // A raise is refused everywhere: the board asks nobody for one, and with no run bound nothing below reads a hidden call.
   if (hasHiddenBoardLimit(command) && (/raise/.test(command.replace(/['"\\]/g, '')) || await read($, run))) return BUDGET_NEEDS_PLAIN_ARGS
+  if (hasHiddenBoardMilestone(command) && (/--(?:next|raise)|budget=/.test(command.replace(/['"\\]/g, '')) || await read($, run))) {
+    return 'A milestone --next or budget change must be a plain top-level board.py <dir> milestone call.'
+  }
   let hasRelative = false
   for (const call of calls) {
     if (call.action === 'milestone') {
+      if (SHELL_LIMIT_EXPANSION.test(call.dir) || /(?:^|\/)(?!\.\.(?:\/|$))[^/]+\/\.\.(?:\/|$)/.test(call.dir)) {
+        return BUDGET_NEEDS_PLAIN_ARGS
+      }
       const words = shellWords(call.rest).slice(1)
+      if (words.some(word => SHELL_LIMIT_EXPANSION.test(word))) return BUDGET_NEEDS_PLAIN_ARGS
+      let target: string | undefined
+      if (call.dir.startsWith('/')) {
+        target = await resolveRunDir($, call.dir)
+      } else {
+        const cwd = await $.session.cwd().catch(() => '')
+        target = cwd ? await resolveRunDir($, `${cwd}/${call.dir}`) : await read($, run)
+      }
       if (words.includes('--next')) {
-        const target = call.dir.startsWith('/') ? resolveRunDir($, call.dir) : await read($, run)
         if (!target) return 'Swarm could not read the run folder for milestone --next.'
         const raw = await $.fs.read(`${target}/members.json`).catch(() => undefined)
         if (raw === undefined) return 'Swarm could not read the roster for milestone --next.'
@@ -2358,8 +2377,6 @@ async function bashLimitDenial($: EngineInterface, command: string, calls: Parse
       const mName = words.find(w => !w.startsWith('-') && !w.includes('='))
       const options = words.filter(w => w !== mName && (w === '--raise' || /^budget=/.test(w)))
       if (options.length > 0) {
-        if (SHELL_LIMIT_EXPANSION.test(call.dir)) return BUDGET_NEEDS_PLAIN_ARGS
-        const target = call.dir.startsWith('/') ? resolveRunDir($, call.dir) : await read($, run)
         const raw = target ? await $.fs.read(`${target}/members.json`).catch(() => undefined) : undefined
         const parsed = raw ? (() => { try { return JSON.parse(raw) as { milestones?: Milestone[] } } catch { return undefined } })() : undefined
         const ms = parsed?.milestones?.find(m => m.name === mName)
@@ -2601,6 +2618,7 @@ function settledCompaction(owed: OwedCompaction): void {
 }
 /** A compaction that stood (SKIP undefined) or that a hook vetoed, which is final. */
 function compacted($: EngineInterface, owed: OwedCompaction, route: Route, skip: string | undefined): void {
+  if (owed.epoch !== sessionEpoch || isEnding) return
   if (owedCompaction === owed) owedCompaction = undefined
   settledCompaction(owed)
   // One that stood clears an earlier failure that may pass: a later one is asked once more again.
@@ -2613,14 +2631,19 @@ function compacted($: EngineInterface, owed: OwedCompaction, route: Route, skip:
   if (owed.milestone) {
     if (skip === undefined && owed.run) {
       const runDir = owed.run
+      const milestoneRecord = owed.milestone.record
       void (async () => {
         const usage = await $.session.usage().catch(() => undefined)
+        if (owed.epoch !== sessionEpoch || isEnding) return
         const ctx = usage?.context?.tokens
         const args = ['milestone', '--next', ...(typeof ctx === 'number' && Number.isFinite(ctx) ? [`--context=${Math.round(ctx)}`] : [])]
         const res = await boardCommand($, runDir, args).catch(() => undefined)
+        if (owed.epoch !== sessionEpoch || isEnding) return
         if (!res || res.exitCode !== 0) {
+          boundaryFailed = milestoneRecord
           $.ui.toast(`Swarm: milestone --next failed (${res?.stderr?.trim() || 'board error'}).`)
         }
+        void refresh($)
       })()
       return
     }
@@ -2685,11 +2708,14 @@ async function compactByCommand($: EngineInterface, owed: OwedCompaction, instru
     compactionRetry = retry
     $.clock.after(COMPACTION_COOLDOWN_MS, () => { retry.isCooling = false })
   }
-  if (stopped && owed.milestone) {
-    boundaryFailed = owed.milestone.record
-    logCompaction($, owed.run, { stage: Stage.failed, route: Route.command, why: clipPlain(why, WHY_CHARS), failure: isTemporary ? Failure.temporary : Failure.unsupported, stopped, milestone: owed.milestone.next })
-    $.ui.toast(`Swarm: milestone ${owed.milestone.accepted} is accepted, but the coordinator's conversation could not be compacted, so the run waits at the boundary. The handover record is at ${owed.run}/${owed.milestone.record}.`)
-    return
+  if (owed.milestone) {
+    if (stopped) {
+      boundaryFailed = owed.milestone.record
+      logCompaction($, owed.run, { stage: Stage.failed, route: Route.command, why: clipPlain(why, WHY_CHARS), failure: isTemporary ? Failure.temporary : Failure.unsupported, stopped, milestone: owed.milestone.next })
+      $.ui.toast(`Swarm: milestone ${owed.milestone.accepted} is accepted, but the coordinator's conversation could not be compacted, so the run waits at the boundary. The handover record is at ${owed.run}/${owed.milestone.record}.`)
+      return
+    }
+    boundaryAsked = ''
   }
   // A kill's is never told as a run's, whose advice is for a run that goes on.
   if (owed.instructions === undefined) return $.ui.toast('Swarm: the conversation could not be compacted. Run /compact to drop the run from the context.')
@@ -3596,16 +3622,22 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   // A shared brief names several members, comma-separated; each is checked as a name, and board.py resolves a group.
   const briefs = [...new Set((e.brief ?? '').split(',').map(one))]
   const briefed = given.includes('brief') ? briefs.join(',') : ''
+  const rawName = e.name?.trim() ?? ''
+  const isMilestoneNext = action === 'milestone' && rawName === '--next'
   // Checked as stripped: "@" alone would otherwise pass as no name, and `resume` would resume the whole run.
-  if (action !== 'init' && ([['name', name], ['newName', newName], ...briefs.map(value => ['brief', value] as const)] as const).some(([field, value]) => given.includes(field) && !/^[a-z][a-z0-9_-]*$/.test(value))) {
+  if (action !== 'init' && !isMilestoneNext && ([['name', name], ['newName', newName], ...briefs.map(value => ['brief', value] as const)] as const).some(([field, value]) => given.includes(field) && !/^[a-z][a-z0-9_-]*$/.test(value))) {
     return { deny: 'A member name is lowercase letters, digits, underscores and hyphens, such as "parser".' }
   }
-  if (action === 'init' && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/.test(e.name?.trim() ?? '')) {
+  if (action === 'init' && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/.test(rawName)) {
     return { deny: 'name is the run\'s folder name under .swarm: a letter or digit, then letters, digits, dots, underscores or hyphens.' }
   }
   const options = e.options ?? []
-  if (!Array.isArray(options) || options.length > 40 || options.some(option => typeof option !== 'string' || !((action === 'limit' && option === '--raise') || /^[A-Za-z_]\w*=[^\n]*$/.test(option)))) {
-    return { deny: action === 'limit'
+  const allowRaise = action === 'limit' || action === 'milestone'
+  if (isMilestoneNext && options.length > 0) {
+    return { deny: 'milestone --next takes no options.' }
+  }
+  if (!Array.isArray(options) || options.length > 40 || options.some(option => typeof option !== 'string' || !((allowRaise && option === '--raise') || /^[A-Za-z_]\w*=[^\n]*$/.test(option)))) {
+    return { deny: allowRaise
       ? 'options are key=value strings (or "--raise"), such as "budget=3000000" or "max_workers=4".'
       : 'options are key=value strings, such as "role=verifier" or "paths=src/a,src/b".' }
   }
@@ -3635,6 +3667,16 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   const owned = await read($, run)
   // init is how the skill may make a run with this tool; anything else needs the run this conversation drives.
   if (action !== 'init' && !owned) return { deny: NO_RUN_BOARD }
+  if (isMilestoneNext) {
+    const raw = await $.fs.read(`${owned}/members.json`).catch(() => undefined)
+    if (raw === undefined) return { deny: 'Swarm could not read the roster for milestone --next.' }
+    let parsed: { milestone_boundary?: MilestoneBoundary; policy?: Partial<Policy> }
+    try { parsed = JSON.parse(raw) as typeof parsed } catch { return { deny: 'Swarm could not read the roster for milestone --next.' } }
+    if (parsed.milestone_boundary && parsed.policy?.milestone_compact === 'on'
+        && compactionStopped?.epoch !== sessionEpoch && boundaryFailed !== parsed.milestone_boundary.record) {
+      return { deny: `Swarm is compacting this conversation for milestone ${parsed.milestone_boundary.next} and starts it itself` }
+    }
+  }
   const dir = action === 'init' ? `${await $.session.cwd()}/.swarm/${e.name!.trim()}` : owned
   const shown = action === 'show' ? showArgs(e) : []
   if ('deny' in shown) return shown
@@ -3649,7 +3691,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
       case 'member':
       case 'retry': return [action, name, ...options]
       case 'limit': return [action, ...(needsRaise ? ['--raise'] : []), ...options]
-      case 'milestone': return [action, name, ...(needsRaise ? ['--raise'] : []), ...options]
+      case 'milestone': return isMilestoneNext ? [action, '--next'] : [action, name, ...(needsRaise ? ['--raise'] : []), ...options]
       case 'grant': return [action, name, `paths=${e.paths!.trim()}`, ...grantAsked]
       case 'post': return [action, 'coordinator', ...asked, ...(briefed ? [`--brief=${briefed}`] : [])]
       case 'read': return [action, 'coordinator', `--max-bytes=${PAGE}`, '--attention']
@@ -4509,6 +4551,9 @@ export const register: Register = on => {
         if (!entry && !isUnrecorded) return { deny: 'This agent is no member of this Swarm run, so it is not resumed: a swarm: agent runs only as a member its coordinator registered. Use a general-purpose or Explore agent for other work.' }
         const memberName = entryPair?.[0] ?? named ?? ''
         const targetEntry = entry ?? resumed!
+        if (targetEntry.milestone_held === '1') {
+          return { deny: `@${memberName} belongs to milestone ${targetEntry.milestone}, which has not started` }
+        }
         if (entry?.paused || resumed?.paused) {
           const pausedReason = entry?.paused || resumed?.paused
           return { deny: `@${memberName} is paused (${pausedReason}). Raise it with the board's member ${memberName} budget=<tokens>, then resume ${memberName}, before resuming it.` }
@@ -5220,24 +5265,25 @@ export const register: Register = on => {
     const turnPolicy = ownedRoster && !ownedRoster.closed ? currentPolicy(ownedRoster.dir) : undefined
     if (turnPolicy?.wake_on_turn_end === 'off' && sender && end && end.owner === generation) {
       const mirrored = await mirrorHandback($, e, end).catch(() => undefined)
+      const activeDir = ownedRoster && !ownedRoster.closed && end.owner === generation && !isEnding ? ownedRoster.dir : undefined
       const status = e.origin.kind === 'task-notification'
         ? (/<status>([^<]+)<\/status>/.exec(e.text)?.[1]?.trim() || 'completed')
         : 'completed'
       const handback = Boolean(mirrored && !mirrored.reported && !end.readsOnly) || (e.origin.kind === 'peer' && !closingWrite(end) && !end.readsOnly)
       const trigger = wakesCoordinator({ on: 'turn-end', status, handback, policy: turnPolicy })
       if (trigger === null) {
-        logEvent($, ownedRoster!.dir, 'turn-end', { ...handing, outcome: 'dropped: wake_on_turn_end=off', dropped: true, ...(mirrored?.kept && { kept: mirrored.kept }) })
+        if (activeDir) logEvent($, activeDir, 'turn-end', { ...handing, outcome: 'dropped: wake_on_turn_end=off', dropped: true, ...(mirrored?.kept && { kept: mirrored.kept }) })
         return dropped({ drop: "Swarm: a member's turn ended; the board holds what it left." })
       }
-      logEvent($, ownedRoster!.dir, 'turn-end', { ...handing, outcome: 'passed to the coordinator', ...(mirrored?.kept && { kept: mirrored.kept }) })
+      if (activeDir) logEvent($, activeDir, 'turn-end', { ...handing, outcome: 'passed to the coordinator', ...(mirrored?.kept && { kept: mirrored.kept }) })
       if (mirrored) e = { ...e, text: mirrored.text }
-      if (!isCoordinatorBusy && wakeNext === '' && (e.origin.kind === 'peer' || e.origin.kind === 'task-notification')) {
+      if (activeDir && !isCoordinatorBusy && wakeNext === '' && (e.origin.kind === 'peer' || e.origin.kind === 'task-notification')) {
         wakeNext = 'member'
         const by = handing.member ? `:@${handing.member}` : ''
         wakeSource = `${e.origin.kind === 'peer' ? 'turn-end' : e.origin.kind}${by}`
-        logEvent($, ownedRoster!.dir, 'wake', { member: 'coordinator', trigger: 'member', source: wakeSource })
+        logEvent($, activeDir, 'wake', { member: 'coordinator', trigger: 'member', source: wakeSource })
       }
-      if (!isCoordinatorBusy && (e.origin.kind === 'peer' || e.origin.kind === 'task-notification')) await holdNotices($)
+      if (activeDir && !isCoordinatorBusy && (e.origin.kind === 'peer' || e.origin.kind === 'task-notification')) await holdNotices($)
       return next(e)
     }
     if (end && repeatsBoard(e, end)) {

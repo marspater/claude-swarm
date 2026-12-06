@@ -5357,6 +5357,21 @@ class M4VerifyTests(unittest.TestCase):
         subprocess.run([sys.executable, SCRIPTS / "verify.py", d2, proj2, "accept", cand2], check=True, capture_output=True)
         assert json.loads((Path(d2) / "members.json").read_text())["milestones"][0]["stage"] == "accepted"
 
+    def test_stale_gate_action_does_not_remove_unowned_worktree(self):
+        b = lambda d, *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
+        proj, d, _ = self._git_project("detached_checks=off")
+        b(d, "member", "w1")
+        live_worktree = Path(d) / "gate-w1"
+        live_worktree.mkdir(parents=True)
+        sentinel = live_worktree / "keep.txt"
+        sentinel.write_text("active")
+        proc = subprocess.run(
+            [sys.executable, SCRIPTS / "verify.py", d, proj, "gate", "w1", "--token=stale-tok"],
+            capture_output=True, text=True,
+        )
+        assert proc.returncode == 3
+        assert sentinel.exists(), "stale gate_action must not delete a worktree it did not create"
+
 
 if __name__ == "__main__":
     unittest.main()
