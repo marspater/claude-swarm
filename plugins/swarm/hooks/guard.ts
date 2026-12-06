@@ -735,6 +735,9 @@ function executableIndex(words: readonly string[]): number {
   return at
 }
 
+/** Whether word I is an assignment before the command (`B=/p/board.py python3 …`): it names the script but never runs it. */
+const prefixAssignment = (words: readonly string[], i: number): boolean => assignment.test(words[i]!) && i < executableIndex(words)
+
 /**
  * Whether the words around board.py, at SCRIPT_AT, may hand it ACTION unseen: GNU parallel appends its `:::` arguments,
  * and a run-folder word holding a substitution, a word left unread or a value with the action splits into the action slot.
@@ -765,7 +768,7 @@ export function hasHiddenBoardLimit(command: string): boolean {
   for (const { text, words, script } of statements) {
     const parsed = boardCalls(text)[0]
     if (script === command && parsed?.action === 'limit' && launches(words, file) === 'script') continue
-    const scriptAt = words.findIndex(word => expand(word).some(value => BOARD_PY.test(value) || globNames(value, file)))
+    const scriptAt = words.findIndex((word, i) => !prefixAssignment(words, i) && expand(word).some(value => BOARD_PY.test(value) || globNames(value, file)))
     if (scriptAt >= 0) {
       const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
       if ((expand(action).includes('limit') || SPELLED.test(action) || boardActionHidden(words, scriptAt, 'limit', expand)) &&
@@ -798,7 +801,7 @@ export function hasHiddenBoardMilestone(command: string): boolean {
   for (const { text, words, script } of statements) {
     const parsed = boardCalls(text)[0]
     if (script === command && parsed?.action === 'milestone' && launches(words, file) === 'script') continue
-    const scriptAt = words.findIndex(word => word !== '[' && word !== '[[' && expand(word).some(value => BOARD_PY.test(value) || globNames(value, file)))
+    const scriptAt = words.findIndex((word, i) => word !== '[' && word !== '[[' && !prefixAssignment(words, i) && expand(word).some(value => BOARD_PY.test(value) || globNames(value, file)))
     if (scriptAt >= 0) {
       const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
       if ((expand(action).includes('milestone') || SPELLED.test(action) || action.includes(UNREAD) || boardActionHidden(words, scriptAt, 'milestone', expand)) &&
@@ -821,7 +824,7 @@ export function runsBoardApprove(command: string): boolean {
   if (isCut) return true
   for (const { text, words, script } of statements) {
     if (boardCalls(text).some(call => call.action === 'approve')) return true
-    const scriptAt = words.findIndex(word => word !== '[' && word !== '[[' && expand(word).some(value => BOARD_PY.test(value) || globNames(value, file)))
+    const scriptAt = words.findIndex((word, i) => word !== '[' && word !== '[[' && !prefixAssignment(words, i) && expand(word).some(value => BOARD_PY.test(value) || globNames(value, file)))
     if (scriptAt >= 0) {
       const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
       if ((expand(action).includes('approve') || SPELLED.test(action) || action.includes(UNREAD) || (!action && words.includes('xargs')) ||
@@ -850,9 +853,8 @@ const NAMES_VERIFY = /(?:^|[\s/'"=])verify\.py\b/
 // https://regex101.com/?flavor=javascript&regex=%5E-%5BA-Za-z%5D%2Am&flags=gm&testString=-m%0A-Bm%0A-mverify%0A--module%0Am
 const RUNS_M_FLAG = /^-[A-Za-z]*m/
 const runsVerifyModule = (script: string): boolean => {
-  // Splits a script on blanks and quotes, as "-m 'verify'" gives "-m", "verify".
-  // https://regex101.com/?flavor=javascript&regex=%5B%5Cs%27%22%5D%2B&flags=g&testString=-m%20%27verify%27
-  const tokens = script.split(/[\s'"]+/)
+  // Shell words join quoted pieces, as "-m v'erify'" gives "-m", "verify".
+  const tokens = shellWords(script)
   return tokens.some((token, i) => {
     const flag = RUNS_M_FLAG.exec(token)
     return flag !== null && (token.slice(flag[0].length) || tokens[i + 1] || '').split('.').pop() === 'verify'
@@ -877,7 +879,7 @@ export function runsVerifyChecks(command: string): boolean {
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return true
   return statements.some(({ words, script }) => {
-    const scriptAt = words.findIndex(word => word !== '[' && word !== '[[' && expand(word).some(value => VERIFY_PY.test(value) || globNames(value, VERIFY_SCRIPT)))
+    const scriptAt = words.findIndex((word, i) => word !== '[' && word !== '[[' && !prefixAssignment(words, i) && expand(word).some(value => VERIFY_PY.test(value) || globNames(value, VERIFY_SCRIPT)))
     // Not a word of its own: `checks` or `gate` in a script that also names verify.py may reach it (`echo … | xargs python3`).
     if (scriptAt < 0) return (NAMES_VERIFY.test(script) || runsVerifyModule(script)) && CHECKS_OR_GATE.test(script) && launches(words, VERIFY_SCRIPT, script) !== undefined
     if (launches(words.map((word, i) => i === scriptAt ? VERIFY_SCRIPT : word), VERIFY_SCRIPT) === undefined) return false
@@ -1126,13 +1128,18 @@ const CAP_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set(['add', 'commit', 'stat
 // A git option that writes a file or runs a program. Matches "--output=x", "--output", "--ext-diff"; rejects "--stat", "--outputs".
 // https://regex101.com/?flavor=javascript&regex=%5E--%28%3F%3Aoutput%7Cext-diff%29%28%3F%3A%3D%7C%24%29&flags=gm&testString=--output%3Dx%0A--output%0A--ext-diff%0A--stat%0A--outputs
 const GIT_WRITES = /^--(?:output|ext-diff)(?:=|$)/
+// A word an expansion may turn into another option or a program run (zsh's `*(e:…:)` glob qualifier): SPELLED or a parenthesis.
+// Matches "--${F:-output}=x", "{--output=x,}", "src/*(e:x:)"; rejects "--stat", "src/a.ts".
+// https://regex101.com/?flavor=javascript&regex=%5B%24%60*%3F%5B%7B%28%5D&flags=gm&testString=--%24%7BF%3A-output%7D%3Dx%0A%7B--output%3Dx%2C%7D%0Asrc%2F*%28e%3Ax%3A%29%0A--stat%0Asrc%2Fa.ts
+const GIT_EXPANDS = /[$`*?[{(]/
+const capGitWordAllowed = (word: string): boolean => !GIT_WRITES.test(word) && !GIT_EXPANDS.test(word) && !word.includes(UNREAD)
 
 /** One statement of a capped member's command: plain git land/inspect, or one own board call that `isSafeBoard` accepts. */
 function capStatementAllowed(stmt: Statement, name: string, authorizedDir: string | undefined, isSafeBoard: (segment: string) => boolean, cwd?: string): boolean {
   if (stmt.unread || (stmt.inner?.length ?? 0) > 0 || stmt.piped) return false
   const words = shellWords(stmt.text)
   if (words.length === 0) return false
-  if (words[0] === 'git') return CAP_GIT_SUBCOMMANDS.has(words[1] ?? '') && !words.slice(2).some(word => GIT_WRITES.test(word))
+  if (words[0] === 'git') return CAP_GIT_SUBCOMMANDS.has(words[1] ?? '') && words.slice(2).every(capGitWordAllowed)
   return boardCalls(stmt.text).length === 1 &&
     actsAsAnother(stmt.text, name, { last_read_seq: 0 }, authorizedDir, cwd) === undefined &&
     isSafeBoard(stmt.text)

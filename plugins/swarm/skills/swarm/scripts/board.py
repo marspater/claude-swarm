@@ -29,7 +29,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off]  prints the run folder i
        board.py DIR rearm TURN_MS ID...           after agent ID's turn of TURN_MS: wake it again for mentions it left unread
        board.py DIR pause [REASON]                 pause automation while awaiting a decision
        board.py DIR resume [NAME | --budget]       resume automation, or one member its own token budget paused; --budget lifts only a pause the budget set
-       board.py DIR milestone NAME| --next ...     define or update a milestone, or start the next milestone after compaction
+       board.py DIR milestone NAME| --next ...     define or update a milestone, or start the next milestone after compaction (--binding=KEY: only while that conversation holds the run)
        board.py DIR handover NAME                  write a handover record for NAME, reading optional {"dead_ends": [...]} on stdin
        board.py DIR bind KEY                       bind this run to a private lookup key
        board.py .swarm restore KEY                 find the run for a private lookup key
@@ -393,7 +393,8 @@ def event(d, kind, /, **fields):
 
 
 def logged_args(cmd, args):
-    return [] if cmd in UNLOGGED_ARGS else [arg if len(arg) <= 160 else arg[:160] + "…" for arg in args[:8]]
+    return [] if cmd in UNLOGGED_ARGS else [arg if len(arg) <= 160 else arg[:160] + "…" for arg in args[:8]
+                                            if not arg.startswith("--binding=")]  # a conversation's key, as bind's
 
 
 @contextlib.contextmanager
@@ -4394,6 +4395,22 @@ def has_pending_milestones(state):
     )
 
 
+def next_milestone_context(state, extra):
+    """The --context=N of `milestone --next`'s EXTRA arguments, or None; exits when --binding=KEY names a conversation
+    that no longer holds the run (another took it at the boundary)."""
+    ctx_val = None
+    for arg in extra:
+        key, _, value = arg.partition("=")
+        if key == "--context" and re.fullmatch(r"\d{1,15}", value, re.ASCII):
+            ctx_val = int(value)
+        elif key == "--binding" and BIND_KEY.fullmatch(value):
+            if state.get("binding") not in (None, value):
+                sys.exit("another conversation took this run at the milestone boundary: the next milestone is its to start")
+        else:
+            sys.exit("milestone --next accepts only --context=N and --binding=KEY")
+    return ctx_val
+
+
 def close_by_policy(d):
     """Verify's entry after `commit` lands: close the run if open and policy.close == 'preapproved'."""
     d = os.path.abspath(d)
@@ -5703,12 +5720,7 @@ def main(argv):
 
         elif cmd == "milestone":
             if args[0] == "--next":
-                ctx_val = None
-                for extra_a in args[1:]:
-                    if re.fullmatch(r"--context=\d{1,15}", extra_a, re.ASCII):
-                        ctx_val = int(extra_a.partition("=")[2])
-                    else:
-                        sys.exit("milestone --next accepts only --context=N")
+                ctx_val = next_milestone_context(state, args[1:])
                 boundary = state.get("milestone_boundary")
                 if not isinstance(boundary, dict) or not boundary.get("next"):
                     sys.exit("no milestone boundary is pending")

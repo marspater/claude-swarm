@@ -25,7 +25,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import GIT_ENV_STRIP, atomic_write, clean_env, git  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import accept_policy, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, private, readiness, save, shown, unfenced, withdrawn_in
+from board import accept_policy, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, planned, private, readiness, save, shown, unfenced, withdrawn_in
 
 RUN_CLOSED = "the run is closed"
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
@@ -2501,6 +2501,9 @@ def checks_action(run, project, identifier, token):
             signal.signal(number, handler)
 
 
+GATE_CHECKOUT = "checkout"  # the gate's reason when its checkout could not be made, or differs from its commit
+
+
 def gate_running_path(run, name):
     return run / f".gate-running-{name}.json"
 
@@ -2545,25 +2548,40 @@ def gate_in(run, name, token, expected_state):
 
 
 def gate_worktree_add(project, work, commit):
-    """Create a detached worktree at WORK for COMMIT under the verification lock; returns error reason or None."""
+    """Create a detached worktree at WORK for COMMIT under the verification lock, checked as `integrate` checks its
+    own: (error reason or None, the project folder in it, or None when nothing was created)."""
     if work.exists():
+        if (work / ".git").exists() and holds_commits(work, commit):
+            return GATE_CHECKOUT, None  # retained for its commits, as the gate's cleanup and `prune` retain it
         git(project, "worktree", "remove", "--force", str(work), optional=True)
     try:
         git(project, "worktree", "add", "--detach", str(work), commit)
-        return None
     except (ValueError, OSError):
-        return "checkout"
+        return GATE_CHECKOUT, None
+    root, run_data = repository(project)
+    folder = work / project.resolve().relative_to(root)
+    try:
+        check_integration_checkout(work, run_data)
+    except (ValueError, OSError):
+        return GATE_CHECKOUT, folder
+    return (None if folder.is_dir() else GATE_CHECKOUT), folder
 
 
 def gate_plan(run, project):
-    """(the plan's gate commands, its --base as a commit id where Git knows it: started_failing compares it with one)."""
-    try:
-        plan = json.loads((run / PLAN_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        plan = []
+    """(the plan's gate commands, None when it cannot be read; its --base as a commit id where Git knows it:
+    started_failing compares it with one)."""
+    plan = planned(str(run))
+    if plan is None:
+        return None, None
     base = plan_base(plan)
     found = git(project, "rev-parse", "--verify", "-q", base + COMMIT_PEEL, optional=True) if base else None
     return plan_gates(plan), found.decode().strip() if found else base
+
+
+def gate_without_commands(cmds):
+    """(state, reason) of a gate with no command to run: green for a plan that has none, infrastructure for one that
+    cannot be read."""
+    return ("green", None) if cmds == [] else ("infrastructure", "plan")
 
 
 def gate_action(run, project, name, token):
@@ -2578,11 +2596,12 @@ def gate_action(run, project, name, token):
             state, _, gate_rec = gate_in(run, name, token, "queued")
             cmds, base = gate_plan(run, project)
             if not cmds:
-                gate_rec.update(state="green", reason=None, results=[], started=time.time(),
+                term_state, term_reason = gate_without_commands(cmds)
+                gate_rec.update(state=term_state, reason=term_reason, results=[], started=time.time(),
                                 finished=time.time(), waited=0.0, seconds=0.0)
                 save(str(run), state)
                 gate_event(run, name, gate_rec)
-                print(json.dumps({"member": name, "token": token, "state": "green", "reason": None}))
+                print(json.dumps({"member": name, "token": token, "state": term_state, "reason": term_reason}))
                 return 0
             commit = gate_rec["commit"]
             gate_rec.update(state="running", started=time.time())
@@ -2595,8 +2614,8 @@ def gate_action(run, project, name, token):
         try:
             with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT):
                 waited = round(time.monotonic() - t0, 3)
-                cause = gate_worktree_add(project, work, commit)
-                created = cause is None
+                cause, folder = gate_worktree_add(project, work, commit)
+                created = folder is not None
         except LockBusy:
             waited = round(time.monotonic() - t0, 3)
             cause = "lock-wait"
@@ -2604,7 +2623,7 @@ def gate_action(run, project, name, token):
         if cause is None:
             timeout, attempt_timeout = check_timeouts()
             deadline = time.monotonic() + attempt_timeout
-            synthetic = {"candidate": f"gate-{name}", "path": str(work),
+            synthetic = {"candidate": f"gate-{name}", "path": str(folder),
                          "checks": [c for _, c in cmds], "classes": [cls for cls, _ in cmds],
                          "mode": "isolated", "baseline": False}
             if base:
@@ -2923,7 +2942,7 @@ def recovery_file(run, identifier):
 
 def recover_index(run, project, identifier):
     with board_lock(run), tempfile.TemporaryDirectory() as scratch:
-        candidate_for(run, project, identifier)
+        candidate = candidate_for(run, project, identifier)
         recovery = recovery_file(run, identifier)
         if not recovery.is_file():
             raise ValueError("there is no pending index recovery for this candidate")
@@ -2951,7 +2970,27 @@ def recover_index(run, project, identifier):
         else:
             git(root, "-c", "core.splitIndex=false", "read-tree", revision, index=private)
             publish_index(root, live, original, private, revision, ref, None, lock_owner(run), recovery)
+        # The commit that stopped before this landed the candidate: noted as it would have.
+        note_landing(run, candidate, revision)
     print(f"RECOVERED INDEX {revision}")
+    close_by_policy(run)
+
+
+def note_landing(run, candidate, revision):
+    """Record REVISION as the commit accepted CANDIDATE landed as, and settle its milestone. Under the board lock."""
+    # The commit this candidate landed as: HEAD moving to it is no change to what was accepted (see `stands`).
+    candidate["landed"] = revision
+    try:
+        save_candidate(run, candidate)
+        # The run's start too, as `accept` keeps it: the next `prepare` replaces verification.json, READY or not.
+        state, posts = load(run)
+        state["start"] = revision
+        save(run, state)
+        land_milestone(run, state, posts, candidate, revision)
+    except (OSError, ValueError) as error:
+        # The commit is published and its recovery record gone: failing here would hide a landing that happened.
+        # Without the note, the next dispatch prepares a candidate anew, which is the only cost.
+        print(f"note: the commit landed, but its id could not be noted on the candidate ({error})", file=sys.stderr)
 
 
 def commit(run, project, identifier, message):
@@ -3067,6 +3106,7 @@ def commit(run, project, identifier, message):
             if tree == (git(root, "rev-parse", "-q", "--verify", "HEAD^{tree}", optional=True) or b"").decode().strip():
                 publish_index(root, live, original, private, parent, ref, None, lock_owner(run))
                 print("Nothing to commit: HEAD already holds the verified files")
+                note_landing(run, candidate, parent)
                 nothing_to_commit = True
         if nothing_to_commit:
             close_by_policy(run)
@@ -3091,19 +3131,7 @@ def commit(run, project, identifier, message):
                 command = shlex.join([sys.executable, os.path.abspath(__file__), str(run), str(project),
                                       "recover-index", identifier])
                 raise ValueError(f"{error}\nRecover the index with: {command}") from error
-            # The commit this candidate landed as: HEAD moving to it is no change to what was accepted (see `stands`).
-            candidate["landed"] = revision
-            try:
-                save_candidate(run, candidate)
-                # The run's start too, as `accept` keeps it: the next `prepare` replaces verification.json, READY or not.
-                state, posts = load(run)
-                state["start"] = revision
-                save(run, state)
-                land_milestone(run, state, posts, candidate, revision)
-            except (OSError, ValueError) as error:
-                # The commit is published and its recovery record gone: failing here would hide a landing that happened.
-                # Without the note, the next dispatch prepares a candidate anew, which is the only cost.
-                print(f"note: the commit landed, but its id could not be noted on the candidate ({error})", file=sys.stderr)
+            note_landing(run, candidate, revision)
         print(f"COMMITTED {identifier} {revision}", flush=True)
         try:
             commit_hook(root, "post-commit")

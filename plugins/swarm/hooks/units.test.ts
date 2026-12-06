@@ -705,6 +705,11 @@ test('capAllows permits only plain git land/inspect and safe own-member board ca
   expect(capAllows('git log -p --output=x', 'w', dir, pinned)).toBe(false)
   expect(capAllows('git show HEAD:src/a.ts --output=src/b.ts', 'w', dir, pinned)).toBe(false)
   expect(capAllows('git diff --ext-diff', 'w', dir, pinned)).toBe(false)
+  // an expansion may spell an option or run a program: a default value, a brace, zsh's glob qualifier, split quotes
+  expect(capAllows('git diff --${CAP_FLAG:-output}=/tmp/x', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('git diff {--output=x,}', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('git log src/*(e:touch\\ y:)', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('git diff "--out""put=x"', 'w', dir, pinned)).toBe(false)
   expect(capAllows('git diff', 'w', dir, pinned)).toBe(true)
   expect(capAllows('git show HEAD', 'w', dir, pinned)).toBe(true)
   // a relative run folder is read from the checkout the caller gives, as the uncapped guard reads it; none given, refused
@@ -2647,6 +2652,14 @@ test('an engine action hidden in the run-folder word, run through parallel, or r
   expect(runsVerifyChecks('cd /p/scripts && python3 -m verify /r /p gate w --token=T')).toBe(true)
   expect(runsVerifyChecks('python3 -Bm verify /r /p gate w')).toBe(true)
   expect(runsVerifyChecks("python3 -m 'verify' /r /p gate w")).toBe(true)
+  expect(runsVerifyChecks("python3 -m v'erify' /run /project gate parser --token=T")).toBe(true)
+  expect(runsVerifyChecks('python3 -m"verify" /r /p gate w')).toBe(true)
+  // an assignment before the command is never the script, so the launched one's action is read
+  expect(runsBoardApprove("B=/p/board.py python3 /p/board.py /run a'p'prove accept c1")).toBe(true)
+  expect(runsVerifyChecks("V=/p/verify.py python3 /p/verify.py /run /proj g'a'te")).toBe(true)
+  expect(hasHiddenBoardLimit("B=/p/board.py python3 /p/board.py /run l'i'mit w budget=9")).toBe(true)
+  expect(hasHiddenBoardMilestone("B=/p/board.py python3 /p/board.py /run m'i'lestone --next")).toBe(true)
+  expect(runsBoardApprove('B=/p/board.py python3 /p/board.py /run read w')).toBe(false)
   expect(runsBoardApprove('python3 -Bm board /p/.swarm/r approve accept')).toBe(true)
   expect(hasHiddenBoardMilestone('parallel python3 /p/board.py /p/.swarm/r milestone :::: args.txt')).toBe(true)
   expect(hasHiddenBoardLimit('parallel python3 /p/board.py /p/.swarm/r limit :::: args.txt')).toBe(true)

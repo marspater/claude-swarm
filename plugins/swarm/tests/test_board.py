@@ -8389,6 +8389,32 @@ class M4BoardTests(unittest.TestCase):
         d = run(os.path.join(self.swarm, "m4"), "init", f"M4 {extra}".strip()).strip()
         return d, git
 
+    def test_milestone_next_is_refused_to_a_conversation_that_lost_the_run_at_the_boundary(self):
+        d, _ = self._git_init()
+        run(d, "milestone", "a", "scope=phase a")
+        run(d, "milestone", "b", "scope=phase b")
+        run(d, "bind", "a" * 64)
+        st = saved(d)
+        st["milestones"][0]["stage"] = "accepted"
+        st["milestone_boundary"] = {"accepted": "a", "next": "b", "record": None, "landed": None}
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        run(d, "bind", "b" * 64)  # a takeover at the boundary
+        code, _, err = engine.board(d, "milestone", "--next", "--binding=" + "a" * 64)
+        assert code != 0, err
+        assert "milestone_boundary" in saved(d)
+        run(d, "milestone", "--next", "--context=5000", "--binding=" + "b" * 64)
+        assert saved(d)["milestones"][1]["stage"] == "started", saved(d)["milestones"]
+        with open(os.path.join(d, "events.jsonl"), encoding="utf-8") as f:
+            assert "b" * 64 not in f.read()
+        st = saved(d)  # an unowned run at a boundary is any conversation's, as bind and adopt read it
+        st.pop("binding")
+        st["milestones"][1]["stage"] = "planned"
+        st["milestone_boundary"] = {"accepted": "a", "next": "b", "record": None, "landed": None}
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        run(d, "milestone", "--next", "--binding=" + "c" * 64)
+
     def test_milestone_overrun_resume_and_next(self):
         import hashlib
         d, git = self._git_init("detached_checks=off")

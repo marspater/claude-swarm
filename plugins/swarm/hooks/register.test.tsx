@@ -1678,7 +1678,7 @@ test('the hive follows roster actions, coordinator turns and sleep', async ($, o
 // The engine beneath a conversation that owns RUN, as the tests below share it.
 const OWNED = '/project/.swarm/demo-20261116-101010'
 type On = Parameters<Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>>[1]
-function owning(on: On, files: { board: () => string; roster: () => string; session?: () => string; cwd?: () => string; read?: (path: string) => string | undefined; hold?: (path: string) => Promise<void> | undefined; end?: () => Promise<void>; exists?: boolean | ((path: string) => boolean) }) {
+function owning(on: On, files: { board: () => string; roster: () => string; session?: () => string; cwd?: () => string; read?: (path: string) => string | undefined; hold?: (path: string) => Promise<void> | undefined; end?: () => Promise<void>; submit?: () => Promise<void> | undefined; exists?: boolean | ((path: string) => boolean) }) {
   const seen = { commands: [] as string[], prompts: [] as string[], toasts: [] as string[], isDeaf: false, restore: '' }
   on('command.register', () => ({ value: { command: 'swarm-board' } }))
   on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
@@ -1702,8 +1702,10 @@ function owning(on: On, files: { board: () => string; roster: () => string; sess
     seen.toasts.push(e.text)
     return { value: undefined }
   })
-  on('prompt.submit', (_, e) => {
+  on('prompt.submit', async (_, e) => {
     seen.prompts.push(e.text)
+    // A prompt the test holds is answered once it lets go, deaf or not as the test says by then.
+    await files.submit?.()
     if (seen.isDeaf) throw new Error('no prompt is taken')
     return { text: e.text }
   })
@@ -11619,6 +11621,67 @@ test('M2: spawn wake once per set, idle wake on two consecutive quiet polls, app
   expect(seen.commands.filter(c => c.startsWith('event wake ') && c.includes('"trigger":"approval"') && c.includes('"source":"close"')).length).toBe(1)
 })
 
+test('an engine-close notice that fails after the run is let go is told again on a later poll', async ($, on) => {
+  const policy = { wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '', accept: 'user', close: 'coordinator' }
+  const state: Record<string, unknown> = { title: 'Engine close', policy, members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }
+  let closedBy: string | null = null
+  let held: ReturnType<typeof gate> | undefined
+  const { seen, answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: [], text: 'PLAN' }), roster: () => JSON.stringify(state), submit: async () => {
+    // only the held notice fails, once it is let go
+    const hold = held
+    held = undefined
+    if (hold) { await hold.wait(); throw new Error('the notice was not taken') }
+  } })
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({ value: [] as never }))
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {}, policy, quiet: null, closed_by: closedBy }))
+    return answer(board(e))
+  })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+  await clock.advance(2000)
+  const told = () => seen.prompts.filter(text => text.includes('closed the run by its policy')).length
+  const hold = gate()
+  held = hold
+  state.closed = true
+  closedBy = 'engine'
+  await clock.advance(2000)
+  await hold.held
+  expect(told()).toBe(1)
+  // the run is let go while the notice waits, and the notice then fails
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c1', reason: 'answer', usage: { model: 'm', input_tokens: 10, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } })
+  hold.open()
+  for (let i = 0; i < 20; i++) await clock.advance(2000)
+  expect(told()).toBe(2)
+})
+
+test('a run another conversation took over and this one took back is charged its turns again', async ($, on) => {
+  const state: Record<string, unknown> = { title: 'Taken back', members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }
+  const { seen, answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: [], text: 'PLAN' }), roster: () => JSON.stringify(state) })
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({ value: [] as never }))
+  on('process.run', (_, e) => e.argv[3] === 'attention' ? answer(JSON.stringify({ items: [], members: {} })) : answer(board(e)))
+  const clock = mock.clock(on)
+  const usage = { model: 'm', input_tokens: 10, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
+  const charged = () => seen.commands.filter(c => c.startsWith('account ')).length
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer', usage })
+  await clock.advance(2000)
+  expect(charged()).toBe(1)
+  state.binding = 'another-conversation'
+  await clock.advance(2000)
+  // the binding comes back to this conversation, as `bind` writes it at a milestone boundary
+  delete state.binding
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c1', reason: 'answer', usage })
+  await clock.advance(2000)
+  expect(charged()).toBe(2)
+})
+
 test('the pane shows the checks and their age on every surface, read again when the candidate\'s record changes', async ($, on) => {
   const { files, clock } = await checkRun($, on)
   files.check = { ...CHECKED, state: 'queued', queued: 0, started: null, finished: null, reason: null, class: null, tries: 1 }
@@ -11676,6 +11739,7 @@ test('M3: handover tool validation, stop prompt, context cap, guard, and pane ha
       w: { role: 'worker', id: 'w1', held: 130_000, handover: 2, last_read_seq: 1 },
       e: { role: 'worker', profile: 'explorer', writes: '0', id: 'e1', held: 130_000, last_read_seq: 1 },
       iw: { role: 'worker', id: 'iw1', isolated: '1', held: 130_000, last_read_seq: 1 },
+      sw: { role: 'worker', id: 'sw1', isolated: '0', held: 130_000, last_read_seq: 1 },
       v: { role: 'verifier', id: 'v1', held: 130_000, last_read_seq: 1 },
     },
   }
@@ -11689,6 +11753,8 @@ test('M3: handover tool validation, stop prompt, context cap, guard, and pane ha
     value: [
       { id: 'w1', description: '@w', type: 'swarm:worker', status: 'running' },
       { id: 'e1', description: '@e', type: 'swarm:explorer', status: 'running' },
+      { id: 'iw1', description: '@iw', type: 'swarm:worker', status: 'running' },
+      { id: 'sw1', description: '@sw', type: 'swarm:worker', status: 'running' },
       { id: 'v1', description: '@v', type: 'swarm:verifier', status: 'running' },
     ] as never,
   }))
@@ -11738,6 +11804,17 @@ test('M3: handover tool validation, stop prompt, context cap, guard, and pane ha
   const relative = OWNED.slice(OWNED.indexOf('.swarm/'))
   expect((await toolCall($, { tool: 'Bash', command: `python3 ${script} ${relative} ready w --no-ask HEAD --uncovered='["x"]'`, agentId: 'w1' })).deny).toBeUndefined()
   expect((await toolCall($, { tool: 'Bash', command: `python3 ${script} ${relative} ready iw --no-ask HEAD --uncovered='["x"]'`, agentId: 'iw1' })).deny).toContain('handover')
+  // an isolated writer lands its work at the cap: plain add, commit, rev-parse, then ready with the full id
+  const full = 'a'.repeat(40)
+  for (const command of ['git add src/a.ts', 'git commit -m "m"', 'git rev-parse HEAD', `python3 ${script} "${OWNED}" ready iw --no-ask ${full} --uncovered='["x"]'`]) {
+    expect([command, (await toolCall($, { tool: 'Bash', command, agentId: 'iw1' })).deny]).toEqual([command, undefined])
+  }
+  expect((await toolCall($, { tool: 'mcp__swarm__board', action: 'ready', text: 'r', ask: false, commit: full, uncovered: ['x'], agentId: 'iw1' })).deny).toBeUndefined()
+  // a shared-checkout writer may not commit: it reports with no commit and leaves its edits in place
+  const sharedStop = (await toolCall($, { tool: 'Edit', file_path: '/project/a.ts', old_string: 'a', new_string: 'b', agentId: 'sw1' })).deny ?? ''
+  expect(sharedStop).toContain('do not commit')
+  expect(sharedStop).not.toContain('git commit')
+  expect((await toolCall($, { tool: 'Bash', command: `python3 ${script} "${OWNED}" ready sw --no-ask --uncovered='["x"]'`, agentId: 'sw1' })).deny).toBeUndefined()
   expect((await toolCall($, { tool: 'Read', file_path: '/project/a.ts', agentId: 'v1' })).deny).toBeUndefined()
   // an agent the roster does not name is no member, and the cap does not reach it
   expect((await toolCall($, { tool: 'Bash', command: 'ls', agentId: 'helper' })).deny).toBeUndefined()
@@ -11870,7 +11947,8 @@ test('M4: milestone boundary compaction, spawn deny, --next guard, --raise guard
   // Poll triggers boundary compaction -> --next -> milestone wake (no pause prompt)
   await clock.advance(2000)
   expect(compactCalls.some(c => c.includes(recJson))).toBe(true)
-  expect(seen.commands.some(c => c.includes('milestone --next --context=12345'))).toBe(true)
+  // The conversation's own key rides along, so the board refuses a --next from one that lost the run at the boundary.
+  expect(seen.commands.some(c => c.includes('milestone --next --context=12345 --binding=') && c.split('--binding=')[1]?.length === 64)).toBe(true)
   for (let i = 0; i < 6; i++) await clock.advance(2000)
   expect(seen.commands.some(c => c.startsWith('event wake ') && c.includes('"trigger":"milestone"'))).toBe(true)
   expect(seen.prompts.some(p => p.includes('Run paused'))).toBe(false)
@@ -12073,7 +12151,7 @@ test('M4: a budget on a new or planned milestone, or a first one on a started mi
 
 // A run waiting at milestone a's boundary with milestone_compact on. NEXT answers `milestone --next`; HEADLESS refuses
 // the session's own compaction call, so the /compact command (which raises no event) is asked.
-function boundaryRun(on: On, options: { next?: { exitCode: number; stderr: string }; headless?: boolean; refuseCommand?: boolean; compact?: 'on' | 'off'; read?: number; compacting?: { wait: () => Promise<void> } }) {
+function boundaryRun(on: On, options: { next?: { exitCode: number; stderr: string }; headless?: boolean; refuseCommand?: boolean; compact?: 'on' | 'off'; read?: number; compacting?: { wait: () => Promise<void> }; files?: (path: string) => string | undefined }) {
   const policy = { wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '', accept: 'coordinator', close: 'coordinator', milestone_compact: options.compact ?? 'on' }
   const boundary = { accepted: 'a', next: 'b', record: 'handovers/coordinator-1.json', landed: '1234567890abcdef' }
   const state: Record<string, unknown> & { binding?: string; members: { coordinator: { role: string; last_read_seq: number } } } = {
@@ -12084,7 +12162,7 @@ function boundaryRun(on: On, options: { next?: { exitCode: number; stderr: strin
   const list = [{ agent: 'coordinator', to: ['coordinator'], text: 'MILESTONE a accepted', milestone: { name: 'a', stage: 'accepted', ...boundary } }]
   const { seen, answer, board } = owning(on, {
     board: () => posts(...list), roster: () => JSON.stringify(state),
-    read: p => p.endsWith(boundary.record) ? '{"version":1,"member":"coordinator","n":1,"reason":"milestone","milestone":"a"}' : undefined,
+    read: p => p.endsWith(boundary.record) ? '{"version":1,"member":"coordinator","n":1,"reason":"milestone","milestone":"a"}' : options.files?.(p),
   })
   on('tool.call', () => ({ result: {} }))
   on('agent.list', () => ({ value: [] as never }))
@@ -12194,6 +12272,32 @@ test('M4: a milestone compaction that ends after the run changed hands runs no m
   compacting.open()
   for (let i = 0; i < 3; i++) await clock.advance(2000)
   expect(seen.commands.some(c => c.startsWith('milestone --next'))).toBe(false)
+})
+
+// Another conversation that binds the run before any poll sees it: the compaction's end still starts nothing in it.
+test('M4: a milestone compaction that ends right after another conversation bound the run runs no milestone --next', async ($, on) => {
+  const compacting = gate()
+  const { seen, state } = boundaryRun(on, { compacting })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  await compacting.held
+  state.binding = 'another-conversation'
+  compacting.open()
+  for (let i = 0; i < 3; i++) await clock.advance(2000)
+  expect(seen.commands.some(c => c.startsWith('milestone --next'))).toBe(false)
+})
+
+// A relative run folder after a `cd` is read by the board from the folder the shell went to, not the session's.
+test('M4: milestone --next with a relative run folder is refused while Swarm compacts, wherever a cd took the shell', async ($, on) => {
+  const compacting = gate()
+  // the session's folder holds a run of that name too, with no boundary
+  boundaryRun(on, { compacting, files: p => p === `/project/${OWNED.slice(OWNED.lastIndexOf('/') + 1)}/members.json` ? '{"members":{"coordinator":{"role":"coordinator"}}}' : undefined })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  await compacting.held
+  const relative = `cd /project/.swarm && python3 /p/board.py ${OWNED.slice(OWNED.lastIndexOf('/') + 1)} milestone --next`
+  expect((await toolCall($, { tool: 'Bash', command: relative })).deny).toContain('absolute path')
+  compacting.open()
 })
 
 // /swarm:swarm resume typed in the conversation that compacts leaves the boundary's compaction owed: its failure is told and opens --next.

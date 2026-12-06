@@ -384,6 +384,19 @@ function capCwd(member: Roster[string], agentId: string): string | undefined {
   return isIsolated || !dir.includes('/.swarm/') ? undefined : dir.slice(0, dir.lastIndexOf('/.swarm/'))
 }
 
+/** Whether a member works in the run's shared checkout, as its roster entry or its start says; unknown reads as not. */
+function inSharedCheckout(member: Roster[string], agentId: string, members: Roster): boolean {
+  const isIsolated = member.isolated === '1' || isolatedAgents.has(agentId)
+  return !isIsolated && (member.isolated === '0' || sharedAgents.has(agentId) || members.coordinator?.backend === 'native')
+}
+
+/** How a capped writer reports: a shared-checkout one leaves its edits in place, any other commits them first. */
+function capLanding(member: Roster[string], agentId: string): string {
+  if (inSharedCheckout(member, agentId, ownedRoster?.members ?? {})) return ' You work in the shared checkout: do not commit. Report with ready and no commit id (Bash `ready <name>`, or the board tool\'s ready without commit) and uncovered listing the rest; your edits stay in place for the verifier.'
+  const lostNote = member.isolated === '1' ? ' and are lost to your successor' : ''
+  return ` Commit only what is consistent, with plain git add and git commit (a message without $, \`, *, ?, [, { or parentheses), then run git rev-parse HEAD and report with ready giving that full commit id (Bash \`ready <name> <id>\`, or the board tool's ready with commit=<id>) and uncovered listing the rest: \`ready HEAD\` is refused while edits are uncommitted. Uncommitted edits stay in your checkout${lostNote}.`
+}
+
 function contextCeiling(agentId: string, tool: string, command?: string): string | undefined {
   if (tool === BOARD_TOOL) return undefined
   const found = memberOfAgent(agentId)
@@ -407,10 +420,7 @@ function contextCeiling(agentId: string, tool: string, command?: string): string
   const handoverLead = policy?.handover === 'on'
     ? 'First, if something you tried failed, record it with the board tool\'s handover action: dead_ends, at most three entries of at most 280 characters each, what you tried and why it failed, so your successor does not repeat it. Leave it out if nothing failed. The board writes the rest of your handover (revision, open findings, remaining scope) itself. '
     : ''
-  const lostNote = found[1].isolated === '1' ? ' and are lost to your successor' : ''
-  const writerTail = !isReadOnly
-    ? ` Commit only what is consistent, with plain git add and git commit, then run git rev-parse HEAD and report with ready giving that full commit id (Bash \`ready <name> <id>\`, or the board tool's ready with commit=<id>) and uncovered listing the rest: \`ready HEAD\` is refused while edits are uncommitted. Uncommitted edits stay in your checkout${lostNote}.`
-    : ''
+  const writerTail = isReadOnly ? '' : capLanding(found[1], agentId)
   return `${handoverLead}Your context holds about ${compact(held)} tokens, past the ceiling of ${compact(stop)}: every further step reads all of it again, so this tool call was not run. Report now with the board tool's ready action: your findings and what you covered in text, ask false (true only if it needs an answer), and uncovered listing what you did not reach, such as ["the settings sheet"], or [] if you finished your scope. Then end your turn. The coordinator starts a fresh member for the rest.${writerTail}`
 }
 /** What a member is told once with a tool result: its context is getting dear, or the run is near its budget. */
@@ -736,6 +746,14 @@ async function refreshTalk($: EngineInterface): Promise<void> {
   }
 }
 
+/** The engine-close notice for DIR never reached the coordinator: a later poll tells it again, also after a release. */
+function closeNoticeUnsent(dir: string, epoch: number): void {
+  if (engineCloseTold === dir) engineCloseTold = ''
+  if (epoch !== generation) return
+  noticeHold = 0
+  wakeNext = wakeSource = ''
+}
+
 function dropRunPending(dir: string): void {
   if (!dir) return
   retiredRuns.add(dir)
@@ -927,6 +945,8 @@ async function own($: EngineInterface, dir: string, restoreGeneration?: number):
       strangers.clear()
     }
     closedRun = ''
+    // A run taken back (a milestone boundary's bind) is charged again; the old ownership's pending was dropped with it.
+    retiredRuns.delete(dir)
     // Keep retired ids for late hand-backs. An earlier kill's owed compaction must not take away the new run's rules.
     if (dir !== killedRun) {
       killedRun = ''
@@ -1055,11 +1075,7 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
   Promise<{ deny?: string; headWatch?: { checkout: string; name: string } }> {
   const { command } = call
   const isIsolated = member.isolated === '1' || isolatedAgents.has(call.agentId)
-  const isShared = !isIsolated && (
-    member.isolated === '0' ||
-    sharedAgents.has(call.agentId) ||
-    members.coordinator?.backend === 'native'
-  )
+  const isShared = inSharedCheckout(member, call.agentId, members)
   const checkout = activeDir.includes('/.swarm/') ? activeDir.slice(0, activeDir.lastIndexOf('/.swarm/')) : ''
   if (call.tool === 'Edit' || call.tool === 'Write' || call.tool === 'NotebookEdit') {
     const rawTarget = call.target
@@ -1730,14 +1746,8 @@ async function refresh($: EngineInterface): Promise<void> {
           text: 'Swarm closed the run by its policy after landing its candidate. Report to the user, then end.',
         }).then(result => {
           if (!result.drop) logEvent($, dir, 'wake', wake)
-          if (epoch !== generation) return
-          if (result.drop) { noticeHold = 0; wakeNext = wakeSource = ''; engineCloseTold = '' }
-        }).catch(() => {
-          if (epoch !== generation) return
-          noticeHold = 0
-          wakeNext = wakeSource = ''
-          engineCloseTold = ''
-        })
+          else closeNoticeUnsent(dir, epoch)
+        }).catch(() => closeNoticeUnsent(dir, epoch))
       }
     }
     if (owned) {
@@ -2379,6 +2389,57 @@ function mayLimit(command: string): boolean {
   }
 }
 
+const MILESTONE_NEXT_NEEDS_ABSOLUTE = 'Nothing ran: milestone --next names the run by the absolute path init printed.'
+/** Why a board `milestone` call may not run as written; undefined when it may. */
+async function milestoneCallDenial($: EngineInterface, call: ParsedBoardCall): Promise<string | undefined> {
+  // A path with a folder followed by "..": matches "a/.." and "x/../y"; rejects "../a" and "a/b".
+  // https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5C%2F%29%28%3F%21%5C.%5C.%28%3F%3A%5C%2F%7C%24%29%29%5B%5E%2F%5D%2B%5C%2F%5C.%5C.%28%3F%3A%5C%2F%7C%24%29&flags=gm&testString=a%2F..%0Ax%2F..%2Fy%0A..%2Fa%0Aa%2Fb
+  if (SHELL_LIMIT_EXPANSION.test(call.dir) || /(?:^|\/)(?!\.\.(?:\/|$))[^/]+\/\.\.(?:\/|$)/.test(call.dir)) {
+    return BUDGET_NEEDS_PLAIN_ARGS
+  }
+  const words = shellWords(call.rest).slice(1)
+  if (words.some(word => SHELL_LIMIT_EXPANSION.test(word))) return BUDGET_NEEDS_PLAIN_ARGS
+  const target = await milestoneTarget($, call.dir)
+  if (words.includes('--next')) {
+    // A relative run folder is read from wherever a `cd` took the shell, which this cannot follow.
+    if (!call.dir.startsWith('/')) return MILESTONE_NEXT_NEEDS_ABSOLUTE
+    const denial = await milestoneNextDenial($, target)
+    if (denial) return denial
+  }
+  return milestoneBudgetDenial($, target, words)
+}
+/** The run folder a `milestone` call names, read from the session's folder when relative. */
+async function milestoneTarget($: EngineInterface, dir: string): Promise<string | undefined> {
+  if (dir.startsWith('/')) return resolveRunDir($, dir)
+  const cwd = await $.session.cwd().catch(() => '')
+  return cwd ? resolveRunDir($, `${cwd}/${dir}`) : read($, run)
+}
+/** A `milestone --next` the coordinator may not run: the roster cannot be read, or Swarm compacts for the boundary. */
+async function milestoneNextDenial($: EngineInterface, target: string | undefined): Promise<string | undefined> {
+  if (!target) return 'Swarm could not read the run folder for milestone --next.'
+  const raw = await $.fs.read(`${target}/members.json`).catch(() => undefined)
+  if (raw === undefined) return 'Swarm could not read the roster for milestone --next.'
+  let parsed: { milestone_boundary?: MilestoneBoundary; policy?: Partial<Policy> }
+  try { parsed = JSON.parse(raw) as typeof parsed } catch { return 'Swarm could not read the roster for milestone --next.' }
+  if (parsed.milestone_boundary && parsed.policy?.milestone_compact === 'on'
+      && compactionStopped?.epoch !== sessionEpoch && boundaryFailed !== parsed.milestone_boundary.record) {
+    return `Swarm is compacting this conversation for milestone ${parsed.milestone_boundary.next} and starts it itself`
+  }
+  return undefined
+}
+/** A milestone budget the coordinator may not set: a raise of a started one's budget is the user's figure alone. */
+async function milestoneBudgetDenial($: EngineInterface, target: string | undefined, words: string[]): Promise<string | undefined> {
+  const mName = words.find(w => !w.startsWith('-') && !w.includes('='))
+  const options = words.filter(w => w !== mName && (w === '--raise' || w.startsWith('budget=')))
+  if (options.length === 0) return undefined
+  const raw = target ? await $.fs.read(`${target}/members.json`).catch(() => undefined) : undefined
+  const parsed = raw ? (() => { try { return JSON.parse(raw) as { milestones?: Milestone[] } } catch { return undefined } })() : undefined
+  const ms = parsed?.milestones?.find(m => m.name === mName)
+  const standing = ms?.stage === 'started' ? (ms.budget ?? 0) : 0
+  // Only a raise of a started milestone's budget is the user's: a new, planned or unbudgeted one is the plan's.
+  return (standing > 0 || options.includes('--raise')) && breaksBudget(options, standing) ? BUDGET_IS_USERS : undefined
+}
+
 async function bashLimitDenial($: EngineInterface, command: string, calls: ParsedBoardCall[]): Promise<string | undefined> {
   // A guess (any `$var` or glob may be board.py), so only while this conversation drives a run: with none, it refused
   // `[[ -n $X ]]`. A limit call that can be read is judged below either way.
@@ -2394,41 +2455,8 @@ async function bashLimitDenial($: EngineInterface, command: string, calls: Parse
   let hasRelative = false
   for (const call of calls) {
     if (call.action === 'milestone') {
-      // A path with a folder followed by "..": matches "a/.." and "x/../y"; rejects "../a" and "a/b".
-      // https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5C%2F%29%28%3F%21%5C.%5C.%28%3F%3A%5C%2F%7C%24%29%29%5B%5E%2F%5D%2B%5C%2F%5C.%5C.%28%3F%3A%5C%2F%7C%24%29&flags=gm&testString=a%2F..%0Ax%2F..%2Fy%0A..%2Fa%0Aa%2Fb
-      if (SHELL_LIMIT_EXPANSION.test(call.dir) || /(?:^|\/)(?!\.\.(?:\/|$))[^/]+\/\.\.(?:\/|$)/.test(call.dir)) {
-        return BUDGET_NEEDS_PLAIN_ARGS
-      }
-      const words = shellWords(call.rest).slice(1)
-      if (words.some(word => SHELL_LIMIT_EXPANSION.test(word))) return BUDGET_NEEDS_PLAIN_ARGS
-      let target: string | undefined
-      if (call.dir.startsWith('/')) {
-        target = await resolveRunDir($, call.dir)
-      } else {
-        const cwd = await $.session.cwd().catch(() => '')
-        target = cwd ? await resolveRunDir($, `${cwd}/${call.dir}`) : await read($, run)
-      }
-      if (words.includes('--next')) {
-        if (!target) return 'Swarm could not read the run folder for milestone --next.'
-        const raw = await $.fs.read(`${target}/members.json`).catch(() => undefined)
-        if (raw === undefined) return 'Swarm could not read the roster for milestone --next.'
-        let parsed: { milestone_boundary?: MilestoneBoundary; policy?: Partial<Policy> }
-        try { parsed = JSON.parse(raw) as typeof parsed } catch { return 'Swarm could not read the roster for milestone --next.' }
-        if (parsed.milestone_boundary && parsed.policy?.milestone_compact === 'on'
-            && compactionStopped?.epoch !== sessionEpoch && boundaryFailed !== parsed.milestone_boundary.record) {
-          return `Swarm is compacting this conversation for milestone ${parsed.milestone_boundary.next} and starts it itself`
-        }
-      }
-      const mName = words.find(w => !w.startsWith('-') && !w.includes('='))
-      const options = words.filter(w => w !== mName && (w === '--raise' || w.startsWith('budget=')))
-      if (options.length > 0) {
-        const raw = target ? await $.fs.read(`${target}/members.json`).catch(() => undefined) : undefined
-        const parsed = raw ? (() => { try { return JSON.parse(raw) as { milestones?: Milestone[] } } catch { return undefined } })() : undefined
-        const ms = parsed?.milestones?.find(m => m.name === mName)
-        const standing = ms?.stage === 'started' ? (ms.budget ?? 0) : 0
-        // Only a raise of a started milestone's budget is the user's: a new, planned or unbudgeted one is the plan's.
-        if ((standing > 0 || options.includes('--raise')) && breaksBudget(options, standing)) return BUDGET_IS_USERS
-      }
+      const denial = await milestoneCallDenial($, call)
+      if (denial) return denial
       continue
     }
     if (call.action !== 'limit') continue
@@ -2667,9 +2695,14 @@ function settledCompaction(owed: OwedCompaction): void {
 /** The board's next milestone, started once the boundary's compaction stood; a failure leaves the run waiting there. */
 async function startNextMilestone($: EngineInterface, owed: OwedCompaction, runDir: string, milestoneRecord: string): Promise<void> {
   const usage = await $.session.usage().catch(() => undefined)
+  // Another conversation may bind the run at the boundary before a poll sees it: then the next milestone is its to start.
+  const binding = await $.fs.read(`${runDir}/members.json`).then(text => (JSON.parse(text) as { binding?: string }).binding, () => undefined)
   if (owed.epoch !== sessionEpoch || isEnding || owed.milestone?.owner !== generation) return
+  // No key (the session is going away): the call goes without one and the board's own state decides.
+  const key = await lookupKey($).catch(() => '')
+  if (binding && key && binding !== key) return
   const ctx = usage?.context?.tokens
-  const args = ['milestone', '--next', ...(typeof ctx === 'number' && Number.isFinite(ctx) ? [`--context=${Math.round(ctx)}`] : [])]
+  const args = ['milestone', '--next', ...(typeof ctx === 'number' && Number.isFinite(ctx) ? [`--context=${Math.round(ctx)}`] : []), ...(key ? [`--binding=${key}`] : [])]
   const res = await boardCommand($, runDir, args).catch(() => undefined)
   if (owed.epoch !== sessionEpoch || isEnding || owed.milestone?.owner !== generation) return
   if (res?.exitCode !== 0) {

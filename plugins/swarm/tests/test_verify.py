@@ -5243,6 +5243,53 @@ class GateChecks(unittest.TestCase):
         g5 = self._gate_state(board2, "w1")
         self.assertEqual((g5["state"], g5["reason"]), ("infrastructure", "lock-wait"))
 
+    def _run_gate(self, board, proj, token):
+        res = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj), "gate", "w1",
+                              "--token=" + token], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        gate = self._gate_state(board, "w1")
+        return gate["state"], gate["reason"]
+
+    def test_unreadable_plan_gives_no_green_gate(self):
+        proj, board = self._project("true")
+        token = self._queue_gate(board, "w1", self._commit(proj, "a.py", "a = 1\n"))
+        (board / "verification-plan.json").write_text("{", encoding="utf-8")
+        self.assertEqual(self._run_gate(board, proj, token), ("infrastructure", "plan"))
+
+    def test_gate_checkout_a_hook_rewrote_is_infrastructure(self):
+        proj, board = self._project("true")
+        token = self._queue_gate(board, "w1", self._commit(proj, "a.py", "a = 1\n"))
+        hook = proj / ".git" / "hooks" / "post-checkout"
+        hook.write_text("#!/bin/sh\necho changed >> a.py\n", encoding="utf-8")
+        hook.chmod(0o755)
+        self.assertEqual(self._run_gate(board, proj, token), ("infrastructure", "checkout"))
+        self.assertFalse((board / "gate-w1").exists())
+
+    def test_gate_runs_in_the_project_folder_of_its_checkout(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        VerifyRegressions._init_git(self, repo)
+        api = repo / "services" / "api"
+        api.mkdir(parents=True)
+        board = Path(run(sys.executable, SCRIPTS / "board.py", api / ".swarm" / "g", "init", "Gates")).resolve()
+        run(sys.executable, SCRIPTS / "board.py", board, "member", "w1")
+        (board / "verification-plan.json").write_text(json.dumps(["isolated", "--check=true", "--gate=test -f marker"]))
+        token = self._queue_gate(board, "w1", self._commit(repo, "services/api/marker", "x\n"))
+        self.assertEqual(self._run_gate(board, api, token), ("green", None))
+
+    def test_gate_keeps_a_checkout_retained_for_its_commits(self):
+        proj, board = self._project("true")
+        c1 = self._commit(proj, "a.py", "a = 1\n")
+        kept = board / "gate-w1"
+        subprocess.run(["git", "-C", str(proj), "worktree", "add", "--detach", str(kept), c1], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(kept), "commit", "-q", "--allow-empty", "-m", "made by a gate"], check=True,
+                       capture_output=True)
+        made = subprocess.check_output(["git", "-C", str(kept), "rev-parse", "HEAD"], text=True).strip()
+        token = self._queue_gate(board, "w1", self._commit(proj, "b.py", "b = 1\n"))
+        self.assertEqual(self._run_gate(board, proj, token), ("infrastructure", "checkout"))
+        head = subprocess.run(["git", "-C", str(kept), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(head, made)
+
 
 class M2AcceptClosePolicy(unittest.TestCase):
     """M2 (0.5.2): accept=user gate in verify.accept and close=preapproved in verify.commit."""
@@ -5390,6 +5437,72 @@ class M4VerifyTests(unittest.TestCase):
         subprocess.run([sys.executable, SCRIPTS / "board.py", d2, "verdict", "v"], input=verdict2, text=True, check=True, capture_output=True)
         subprocess.run([sys.executable, SCRIPTS / "verify.py", d2, proj2, "accept", cand2], check=True, capture_output=True)
         assert json.loads((Path(d2) / "members.json").read_text())["milestones"][0]["stage"] == "accepted"
+
+    def _shared_milestone_accepted(self, commit_first=False, policy="detached_checks=off"):
+        """A shared candidate for milestone a of a, b, accepted; with COMMIT_FIRST the worker committed its change. A
+        POLICY with close=preapproved has no milestones."""
+        b = lambda d, *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
+        proj, d, git = self._git_project(policy)
+        if "close=preapproved" in policy:
+            b(d, "member", "wa")
+        else:
+            b(d, "milestone", "a", "scope=phase a")
+            b(d, "milestone", "b", "scope=phase b")
+            b(d, "member", "wa", "milestone=a")
+            b(d, "member", "wb", "milestone=b")
+        b(d, "member", "v", "role=verifier")
+        with open(os.path.join(proj, "src", "a.py"), "w") as f:
+            f.write("one\n")
+        if commit_first:
+            git("commit", "-q", "-am", "by hand")
+        b(d, "ready", "wa", text="done a")
+        cand = json.loads(subprocess.check_output([
+            sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "shared", "--check", "true"], text=True))["candidate"]
+        subprocess.run([sys.executable, SCRIPTS / "verify.py", d, proj, "test", cand, "v"], check=True, capture_output=True)
+        verdict = json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}})
+        subprocess.run([sys.executable, SCRIPTS / "board.py", d, "verdict", "v"], input=verdict, text=True, check=True, capture_output=True)
+        subprocess.run([sys.executable, SCRIPTS / "verify.py", d, proj, "accept", cand], check=True, capture_output=True)
+        return proj, d, git, cand
+
+    def test_a_shared_milestone_lands_when_head_already_holds_its_files(self):
+        proj, d, _git, cand = self._shared_milestone_accepted(commit_first=True)
+        out = run(sys.executable, SCRIPTS / "verify.py", d, proj, "commit", cand, "-m", "land a")
+        assert "Nothing to commit" in out, out
+        st = json.loads((Path(d) / "members.json").read_text())
+        assert st["milestones"][0]["stage"] == "accepted", st["milestones"]
+        assert st.get("milestone_boundary", {}).get("next") == "b", st.get("milestone_boundary")
+
+    def test_a_shared_milestone_lands_when_recover_index_finishes_its_commit(self):
+        proj, d, git, cand = self._shared_milestone_accepted()
+        self._commit_stopped_at_index(proj, d, cand)
+        assert json.loads((Path(d) / "members.json").read_text())["milestones"][0]["stage"] == "started"
+        out = run(sys.executable, SCRIPTS / "verify.py", d, proj, "recover-index", cand)
+        assert "RECOVERED INDEX" in out, out
+        st = json.loads((Path(d) / "members.json").read_text())
+        assert st["milestones"][0]["stage"] == "accepted", st["milestones"]
+        assert st["milestones"][0]["landed"] == git("rev-parse", "HEAD"), st["milestones"]
+
+    def test_recover_index_closes_a_run_whose_policy_closes_it(self):
+        proj, d, _git, cand = self._shared_milestone_accepted(policy="detached_checks=off close=preapproved")
+        self._commit_stopped_at_index(proj, d, cand)
+        run(sys.executable, SCRIPTS / "verify.py", d, proj, "recover-index", cand)
+        assert json.loads((Path(d) / "members.json").read_text()).get("closed") is True
+
+    def _commit_stopped_at_index(self, proj, d, cand):
+        sys.path.insert(0, str(SCRIPTS))
+        self.addCleanup(sys.path.remove, str(SCRIPTS))
+        import verify
+        from unittest import mock
+        real_replace = os.replace
+
+        def replace(src, dest):
+            if Path(src).name == "index.lock":
+                raise OSError("injected index publication failure")
+            return real_replace(src, dest)
+
+        with mock.patch.object(verify.os, "replace", side_effect=replace):
+            with self.assertRaisesRegex(ValueError, "recover-index"):
+                verify.commit(Path(d), Path(proj).resolve(), cand, "land a")
 
     def test_commit_survives_a_milestone_landing_that_raises(self):
         b = lambda d, *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
