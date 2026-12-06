@@ -613,10 +613,12 @@ export function drawGraph(
       }
       const headMotion = motion()
       active.push(
+        '<path class="motion packet-trail" d="M0 -1.7L1.5 -0.85V0.85L0 1.7L-1.5 0.85V-0.85Z" opacity="0">' +
+        motion(TAIL_DELAY_MS * 2) + opacity('.26', TAIL_DELAY_MS * 2) + '</path>' +
         '<path class="motion packet-tail" d="M0 -2.4L2.1 -1.2V1.2L0 2.4L-2.1 1.2V-1.2Z" opacity="0">' +
-        motion(TAIL_DELAY_MS) + opacity('.48', TAIL_DELAY_MS) + '</path>' +
+        motion(TAIL_DELAY_MS) + opacity('.52', TAIL_DELAY_MS) + '</path>' +
         '<path class="motion packet-halo" d="M0 -7.5L6.5 -3.75V3.75L0 7.5L-6.5 3.75V-3.75Z" opacity="0">' +
-        headMotion + opacity('.3') + '</path>' +
+        headMotion + opacity('.34') + '</path>' +
         '<path class="motion packet" d="M0 -4L3.5 -2V2L0 4L-3.5 2V-2Z" opacity="0">' +
         headMotion + opacity('1') + '</path>',
       )
@@ -725,11 +727,12 @@ export function drawGraph(
     const emphasis = sender ? ' sender' : recipient ? ' recipient' : ''
     const rect = `x="${-p.half}" y="${-PILL_HEIGHT / 2}" width="${p.half * 2}" height="${PILL_HEIGHT}" rx="13"`
     const moving = animate || loopRoutes
-    // A recipient lights up as the packet lands. The sender of a post that names nobody has no line to
-    // show it, so its own outline answers instead.
-    const arrival = moving && (recipient || (sender && current?.to.length === 0))
-      ? `<rect class="motion arrival" ${rect} opacity="0">${pulse(recipient ? TRAVEL_MS - 34 : 0)}</rect>`
-      : ''
+    // A recipient lights up as the packet lands; the sender pulses gently as the packet launches.
+    const arrival = moving && recipient
+      ? `<rect class="motion arrival" ${rect} opacity="0">${pulse(TRAVEL_MS - 34)}</rect>`
+      : moving && sender
+        ? `<rect class="motion arrival" ${rect} opacity="0">${pulse(0)}</rect>`
+        : ''
     if (moving && sender && isCurrentBroadcast) {
       const duration = loopRoutes ? ROUTE_LOOP_MS : TRAVEL_MS
       const motionMarks = loopRoutes ? [0, TRAVEL_MS, duration] : [0, duration]
@@ -870,12 +873,14 @@ export function drawGraph(
       ? `.route-base{stroke:var(--accent);opacity:.15;animation:gr ${ROUTE_LOOP_MS}ms ease-in-out ${loopDelay(ms, ROUTE_LOOP_MS)} infinite}@keyframes gr{0%,55%,100%{opacity:.13}24%{opacity:.26}}`
       : '.route-base{stroke:var(--accent);opacity:.15}') +
     '.route{stroke:var(--accent)}.motion-route{stroke-dasharray:102 102}.tip-current{fill:var(--accent)}' +
-    '.packet-tail{fill:var(--accent)}.packet-halo{fill:var(--packet)}.packet{fill:var(--packet);stroke:var(--accent);stroke-width:1.4;stroke-linejoin:round}' +
-    '.pill{fill:var(--pill);stroke:var(--border);filter:url(#sh);transition:stroke .16s ease,fill .16s ease}' +
-    '.node:hover>.pill{stroke:var(--accent)}' +
+    '.packet-trail,.packet-tail{fill:var(--accent)}.packet-halo{fill:var(--packet)}.packet{fill:var(--packet);stroke:var(--accent);stroke-width:1.4;stroke-linejoin:round}' +
+    '.pill{fill:var(--pill);stroke:var(--border);filter:url(#sh);transition:stroke .16s ease,fill .16s ease,stroke-width .16s ease}' +
+    '.node:hover>.pill{stroke:var(--accent)}.node:hover>.pill{stroke-width:1.6}' +
     '.hive-grid,.coord-hex-outer,.coord-hex,.coord-crown,.node-hex-socket{stroke-linejoin:round}' +
     '.hive-grid{fill:var(--tint);fill-opacity:.18;stroke:var(--accent);stroke-opacity:.14;stroke-width:1}' +
-    '.coord-hex-outer{stroke:var(--status-coordinating);stroke-opacity:.32;stroke-width:1}' +
+    (liveMotion
+      ? `.coord-hex-outer{stroke:var(--status-coordinating);stroke-opacity:.32;stroke-width:1;animation:coord-breath 4.2s ease-in-out ${loopDelay(ms, 4200)} infinite}@keyframes coord-breath{0%,100%{stroke-opacity:.22}50%{stroke-opacity:.52}}`
+      : '.coord-hex-outer{stroke:var(--status-coordinating);stroke-opacity:.32;stroke-width:1}') +
     '.coord-hex{fill:var(--tint);fill-opacity:.35;stroke:var(--status-coordinating);stroke-opacity:.78;stroke-width:1.75}' +
     '.coord-crown{fill:var(--status-coordinating);fill-opacity:.18;stroke:var(--status-coordinating);stroke-opacity:.68;stroke-width:1.15}' +
     '.node-hex-socket{fill:var(--tint);fill-opacity:.28;stroke:var(--border);stroke-opacity:.38;stroke-width:.85}' +
@@ -914,7 +919,7 @@ export function drawGraph(
     '@media(prefers-reduced-motion:reduce){' +
     (liveMotion ? '.motion,.motion-route,.p-ping,.p-alert{display:none}' : '.motion,.motion-route{display:none}') + '.reduced-route{display:inline}' +
     (loopRoutes ? '.route-base{animation:none;opacity:.15}' : '') +
-    (liveMotion ? '.p-wait,.p-queue,.p-pause,.p-stop,.p-sig{animation:none;opacity:1}' : pausedMotion ? '.p-pause{animation:none;opacity:1}' : '') +
+    (liveMotion ? '.p-wait,.p-queue,.p-pause,.p-stop,.p-sig,.coord-hex-outer{animation:none}.p-wait,.p-queue,.p-pause,.p-stop,.p-sig{opacity:1}.coord-hex-outer{stroke-opacity:.32}' : pausedMotion ? '.p-pause{animation:none;opacity:1}' : '') +
     '.history-edge,.edge,.tip,.pill{transition:none}}' +
     '</style>' +
     `<g clip-path="url(#stage)">` +
