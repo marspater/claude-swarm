@@ -4275,12 +4275,20 @@ export const register: Register = on => {
           const activeDir = await read($, run)
           const isOpen = Boolean(activeDir) && !(ownedRoster?.dir === activeDir && ownedRoster.closed)
           if (isOpen) {
+            const cwd = await $.session.cwd().catch(() => '')
             const checkout = activeDir.includes('/.swarm/')
               ? activeDir.slice(0, activeDir.lastIndexOf('/.swarm/'))
-              : await $.session.cwd().catch(() => '')
+              : cwd
             const realCheckout = checkout ? await resolveRealPath($, normalizePath(checkout)) : ''
             const rawTarget = e.tool === 'NotebookEdit' ? String(e.notebook_path ?? '') : String(e.file_path ?? '')
-            const absTarget = rawTarget && realCheckout ? (rawTarget.startsWith('/') ? rawTarget : `${realCheckout}/${rawTarget}`) : rawTarget
+            const realCwd = rawTarget && !rawTarget.startsWith('/') && cwd ? await resolveRealPath($, normalizePath(cwd)) : ''
+            const absTarget = !rawTarget
+              ? ''
+              : rawTarget.startsWith('/')
+                ? rawTarget
+                : realCwd
+                  ? `${realCwd}/${rawTarget}`
+                  : ''
             const realTarget = absTarget && absTarget.startsWith('/') && !/[$`~*?[{]/.test(absTarget)
               ? await resolveRealPath($, absTarget)
               : absTarget

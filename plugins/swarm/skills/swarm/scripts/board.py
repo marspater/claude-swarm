@@ -5285,7 +5285,7 @@ def main(argv):
             import verify  # late: verify.py imports this module
             try:
                 hits = verify.failure_lines(verify.Path(log_path))
-            except OSError:
+            except (OSError, ValueError):
                 return ""
             return " (lines %s)" % ", ".join(str(n) for n, _ in hits) if hits else ""
 

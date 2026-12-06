@@ -12518,6 +12518,19 @@ test('coordinator edits inside the project are refused during an open run and al
   expect((await toolCall($, { tool: 'Edit', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny).toBeUndefined()
 })
 
+test('coordinator edit guard resolves relative paths against session cwd rather than run checkout', async ($, on) => {
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator' } } }), cwd: () => '/project/subdir' })
+  on('process.run', (_, e) => answer(board(e)))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project/subdir', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+  await clock.advance(2000)
+  expect((await toolCall($, { tool: 'Edit', file_path: '../src/a.ts', old_string: 'a', new_string: 'b' })).deny).toContain('Register a worker')
+  expect((await toolCall($, { tool: 'Edit', file_path: '../../outside/a.ts', old_string: 'a', new_string: 'b' })).deny).toBeUndefined()
+})
+
 for (const [window, fireAt] of [[200_000, 150_000], [1_000_000, 180_000]] as const) {
   test(`compaction threshold is min(180k, 75% of ${window})`, async ($, on) => {
     const { usage, stages } = economyRun(on)
