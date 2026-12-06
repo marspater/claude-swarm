@@ -12524,6 +12524,8 @@ test('coordinator edits inside the project are refused during an open run and al
   const { answer, board } = owning(on, {
     board: () => '',
     roster: () => JSON.stringify({ title: 'T', closed, members: { coordinator: { role: 'coordinator' }, w: { role: 'worker', id: 'a1', paths: 'src' } } }),
+    // A link that is there but cannot be read: where it leads is unknown, and it may lead into the project.
+    exists: path => path === '/tmp/project-link',
   })
   on('process.run', (_, e) => {
     if (e.argv[3] === 'event' && e.argv[4] === 'refused') refusals.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
@@ -12538,6 +12540,7 @@ test('coordinator edits inside the project are refused during an open run and al
   expect((await toolCall($, { tool: 'NotebookEdit', notebook_path: '/project/a.ipynb', new_source: 'x' })).deny).toContain('Register a worker')
   expect(refusals.map(r => r.tool)).toEqual(['Edit', 'Write', 'NotebookEdit'])
   expect((await toolCall($, { tool: 'Write', file_path: '/tmp/brief.txt', content: 'ok' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Write', file_path: '/tmp/project-link/src/a.ts', content: 'x' })).deny).toContain('could not resolve')
   expect((await toolCall($, { tool: 'Edit', agentId: 'a1', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny).toBeUndefined()
   closed = true
   await clock.advance(2000)

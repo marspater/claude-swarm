@@ -4285,13 +4285,13 @@ export const register: Register = on => {
             const checkout = activeDir.includes('/.swarm/')
               ? activeDir.slice(0, activeDir.lastIndexOf('/.swarm/'))
               : cwd
-            const realCheckout = checkout ? await resolveRealPath($, normalizePath(checkout)) : ''
+            const realCheckout = checkout ? await resolveRealPath($, normalizePath(checkout), true) : ''
             const rawTarget = e.tool === 'NotebookEdit' ? String(e.notebook_path ?? '') : String(e.file_path ?? '')
-            const realCwd = rawTarget && !rawTarget.startsWith('/') && cwd ? await resolveRealPath($, normalizePath(cwd)) : ''
+            const realCwd = rawTarget && !rawTarget.startsWith('/') && cwd ? await resolveRealPath($, normalizePath(cwd), true) : ''
             const relTarget = rawTarget && realCwd ? `${realCwd}/${rawTarget}` : ''
             const absTarget = rawTarget.startsWith('/') ? rawTarget : relTarget
             const realTarget = absTarget && absTarget.startsWith('/') && !UNRESOLVED_PATH.test(absTarget)
-              ? await resolveRealPath($, absTarget)
+              ? await resolveRealPath($, absTarget, true)
               : absTarget
             const denied = coordinatorEdit(realTarget, realCheckout)
             if (denied) return { deny: denied }

@@ -1796,7 +1796,10 @@ def failure_lines(log, most=3):
                         break
             text = raw.decode(errors="replace").rstrip("\r\n")
             if names_failure(text):
-                hits.append((lineno, text[:300]))
+                # The excerpt starts at the line's start, or at the failure word when that lies past the excerpt.
+                word = FAILURE_WORD.search(text[:4000])
+                start = 0 if word.end() <= 300 else word.start()
+                hits.append((lineno, text[start:start + 300]))
                 if len(hits) >= most:
                     break
     return hits

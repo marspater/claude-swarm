@@ -5711,6 +5711,9 @@ class M4VerifyTests(unittest.TestCase):
             long_log = Path(tmp) / "long.log"
             long_log.write_bytes(b"x" * 5000 + b"\n" + b"y" * 70000 + b"\nFAILED tests/t.py::test_a - boom\nafter\n")
             assert verify.failure_lines(long_log) == [(3, "FAILED tests/t.py::test_a - boom")], verify.failure_lines(long_log)
+            # A failure far into its line is still what the excerpt shows.
+            long_log.write_text(" " * 350 + "FAILED src/app.py:42 - bad value\n")
+            assert verify.failure_lines(long_log) == [(1, "FAILED src/app.py:42 - bad value")], verify.failure_lines(long_log)
             bad_log = Path(tmp) / "nonutf8.log"
             bad_log.write_bytes(b"\xffsetup\nok\n\xffFAILED src/app.py:42 - bad\n")
             assert verify.failure_lines(bad_log) == [(3, "\ufffdFAILED src/app.py:42 - bad")]

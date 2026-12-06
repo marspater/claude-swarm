@@ -20,7 +20,12 @@ export function normalizePath(p: string): string {
   return (isAbs ? '/' : '') + parts.join('/')
 }
 
-export async function resolveRealPath($: EngineInterface, absPath: string): Promise<string> {
+/**
+ * ABSPATH with every link in it followed. A part that cannot be read is taken as written: it may be a file yet to be
+ * made. With IS_STRICT, a part that exists but cannot be read gives '' (a link nobody could follow may lead anywhere),
+ * which a guard reads as no answer.
+ */
+export async function resolveRealPath($: EngineInterface, absPath: string, isStrict = false): Promise<string> {
   if (!absPath.startsWith('/')) return absPath
   let current = '/'
   for (const seg of absPath.split('/')) {
@@ -34,6 +39,7 @@ export async function resolveRealPath($: EngineInterface, absPath: string): Prom
     }
     const next = current === '/' ? `/${seg}` : `${current}/${seg}`
     const st = await $.fs.stat(next, { resolve: true }).catch(() => undefined)
+    if (st === undefined && isStrict && await $.fs.exists(next).catch(() => true)) return ''
     current = st?.realPath ? normalizePath(st.realPath) : next
   }
   return current
