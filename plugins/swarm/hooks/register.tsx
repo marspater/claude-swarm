@@ -9,11 +9,11 @@ import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength } from './text'
-import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf } from './palette'
-import { MEMBER_BEE_SIZE, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
+import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf } from './palette'
+import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
-import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine } from './view'
+import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl } from './view'
 import { boardAnswer, boardCommand, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt } from './runs'
 import { turnActions, turnOutcome } from './turns'
 import { type Delivery, senderOf, HANDBACK_MIN, HANDBACK, unframed, HANDBACK_POST, type TurnEnd, keepClosingNow, type Mirrored, type HandBack, partsOf } from './handback'
@@ -5939,21 +5939,24 @@ export const register: Register = on => {
     const hueOf = (name: string) => HUES[(memberOrder.get(name) ?? -1) % HUES.length] ?? 'subtle'
     const inactiveToggle = (count: number) =>
       count === 0 && !hiding ? (
-        <Text dimColor>No inactive members</Text>
+        <Text size="caption" dimColor>No inactive members</Text>
       ) : (
-        <Button
-          key="hide-inactive"
-          plain
-          dimColor={!hiding}
-          onPress={() => update($, hideInactive, isOn => !isOn)}
-          label={`${hiding ? 'Show inactive' : 'Hide inactive'} (${count})`}
-        />
+        pillButton($, e, {
+          key: 'hide-inactive',
+          label: `${hiding ? 'Show inactive' : 'Hide inactive'} (${count})`,
+          variant: hiding ? 'primary' : 'secondary',
+          onPress: () => update($, hideInactive, isOn => !isOn),
+        })
       )
 
     // The buttons that change a run act on the one this conversation owns, while it is open: never on a run only looked at.
     const isDriven = !browsed && !shown.isClosed && (await read($, run)) === shown.dir
     // A run looked at is read once, so what could not be read is read again only on a press, in place.
-    const retry = browsed && <Button key="run-retry" plain label={retryingRun !== 0 && retryingRun === browseGen ? 'Retrying…' : 'Retry'} onPress={() => reloadBrowsed($)} />
+    const retry = browsed && pillButton($, e, {
+      key: 'run-retry',
+      label: retryingRun !== 0 && retryingRun === browseGen ? 'Retrying…' : 'Retry',
+      onPress: () => reloadBrowsed($),
+    })
     const working = shown.members.filter(m => m.status === 'working').length
     const coordinating = shown.members.filter(m => m.status === 'coordinating').length
     const waiting = shown.members.filter(m => m.role !== 'coordinator' && m.status === 'waiting').length
@@ -6074,9 +6077,9 @@ export const register: Register = on => {
           ))}
           {unseen > 0 && <Text dimColor>{`… and ${unseen} more`}</Text>}
           {(unseen > 0 || routePages > 1) && (
-            <Box flexDirection="row" gap="sm" flexWrap="wrap">
-              {unseen > 0 && <Button key="routes-more" plain dimColor label={`Show ${Math.min(page, unseen)} more routes`} onPress={() => showPages(routePages + 1)} />}
-              {routePages > 1 && <Button key="routes-fewer" plain dimColor label="Show fewer routes" onPress={() => showPages(1)} />}
+            <Box flexDirection="row" gap="xs" flexWrap="wrap" alignItems="center">
+              {unseen > 0 && pillButton($, e, { key: 'routes-more', label: `Show ${Math.min(page, unseen)} more routes`, onPress: () => showPages(routePages + 1) })}
+              {routePages > 1 && pillButton($, e, { key: 'routes-fewer', label: 'Show fewer routes', onPress: () => showPages(1) })}
             </Box>
           )}
         </Box>
@@ -6100,28 +6103,37 @@ export const register: Register = on => {
         ? [inspectedPost, ...shown.posts] : shown.posts)
       const before = (page ?? shown.posts)[0]?.seq ?? 1
       const historyControls = (page || before > 1) && (
-        <Box flexDirection="row" flexWrap="wrap" gap="sm" alignItems="center">
+        <Box flexDirection="row" flexWrap="wrap" gap="xs" alignItems="center">
           {page && <Text size="caption" dimColor tabular>{`Posts #${before}–#${page.at(-1)?.seq} of ${shown.total ?? shown.posts.length}`}</Text>}
-          {page && <Button key="history-latest" plain label="Back to latest posts" onPress={() => {
-            boardNavigation++
-            return update($, history, () => null)
-          }} />}
-          {before > 1 && <Button key="history-page" plain label={loadingHistory !== 0 && loadingHistory === boardNavigation ? 'Loading…' : page ? 'Older posts' : 'Browse older posts'} onPress={async () => {
-            const navigation = ++boardNavigation
-            loadingHistory = navigation
-            $.ui.invalidate('ui.render')
-            try {
-              const loaded = await boardCommand($, shown.dir, ['show', `--before=${before}`, '--json']).catch(() => undefined)
-              if ((await shownSwarm($)).dir !== shown.dir || navigation !== boardNavigation) return
-              const posts = loaded?.exitCode === 0 && !loaded.isStdoutTruncated ? parsePosts(loaded.stdout, {}) : []
-              if (!posts.length) { $.ui.toast('Could not load earlier board posts.'); return }
-              await update($, history, current => navigation === boardNavigation ? { dir: shown.dir, posts } : current)
-              await update($, expanded, current => navigation === boardNavigation ? 0 : current)
-            } finally {
-              if (loadingHistory === navigation) loadingHistory = 0
+          {page && pillButton($, e, {
+            key: 'history-latest',
+            label: 'Back to latest posts',
+            variant: 'primary',
+            onPress: () => {
+              boardNavigation++
+              return update($, history, () => null)
+            },
+          })}
+          {before > 1 && pillButton($, e, {
+            key: 'history-page',
+            label: loadingHistory !== 0 && loadingHistory === boardNavigation ? 'Loading…' : page ? 'Older posts' : 'Browse older posts',
+            onPress: async () => {
+              const navigation = ++boardNavigation
+              loadingHistory = navigation
               $.ui.invalidate('ui.render')
-            }
-          }} />}
+              try {
+                const loaded = await boardCommand($, shown.dir, ['show', `--before=${before}`, '--json']).catch(() => undefined)
+                if ((await shownSwarm($)).dir !== shown.dir || navigation !== boardNavigation) return
+                const posts = loaded?.exitCode === 0 && !loaded.isStdoutTruncated ? parsePosts(loaded.stdout, {}) : []
+                if (!posts.length) { $.ui.toast('Could not load earlier board posts.'); return }
+                await update($, history, current => navigation === boardNavigation ? { dir: shown.dir, posts } : current)
+                await update($, expanded, current => navigation === boardNavigation ? 0 : current)
+              } finally {
+                if (loadingHistory === navigation) loadingHistory = 0
+                $.ui.invalidate('ui.render')
+              }
+            },
+          })}
         </Box>
       )
       const terms = (wanted.match(/(?:kind:)?not\s+(?:passed|verified)(?!\S)|\S+/g) ?? []).map(t => t.replace(/\s+/g, ' '))
@@ -6168,9 +6180,11 @@ export const register: Register = on => {
               onSubmit={value => update($, query, () => value.trim())}
             />
           </Box>
-          {terms.length > 0 && (
-            <Button key="board-search-clear" plain label={`Clear filter (${matching.length} of ${available.length})`} onPress={() => update($, query, () => '')} />
-          )}
+          {terms.length > 0 && pillButton($, e, {
+            key: 'board-search-clear',
+            label: `Clear filter (${matching.length} of ${available.length})`,
+            onPress: () => update($, query, () => ''),
+          })}
         </Box>
       )
       // The person posts in the coordinator's name, and the coordinator is told with its next tool call.
@@ -6274,24 +6288,18 @@ export const register: Register = on => {
                   rowGap="xs"
                   minWidth={0}
                 >
-                  {showCollapse && (
-                    <Button
-                      key="collapse-history"
-                      plain
-                      dimColor
-                      label={collapsed ? `Show history (${shown.posts.length - 1})` : 'Collapse history'}
-                      onPress={() => update($, latestOnly, value => !value)}
-                    />
-                  )}
+                  {showCollapse && pillButton($, e, {
+                    key: 'collapse-history',
+                    label: collapsed ? `Show history (${shown.posts.length - 1})` : 'Collapse history',
+                    onPress: () => update($, latestOnly, value => !value),
+                  })}
                   {showEarlier && (
                     <Box flexGrow={1} flexShrink={0} flexDirection="row" justifyContent="flex-end">
-                      <Button
-                        key="earlier-posts"
-                        plain
-                        dimColor
-                        label={`↑ Show earlier posts (${older})`}
-                        onPress={() => update($, earlier, count => count + 6)}
-                      />
+                      {pillButton($, e, {
+                        key: 'earlier-posts',
+                        label: `↑ Show earlier posts (${older})`,
+                        onPress: () => update($, earlier, count => count + 6),
+                      })}
                     </Box>
                   )}
                 </Box>
@@ -6343,14 +6351,18 @@ export const register: Register = on => {
                         plain
                         label={`@${post.agent}`}
                         onPress={async () => { if (!(await viewAgent($, memberOf(post.agent)))) await feedOf(post.agent) }}
-                      />
+                      >
+                        <Text weight="semibold" color={hueOf(post.agent)}>@{post.agent}</Text>
+                      </Button>
                       {post.to.length > 0 && (
-                        <Text dimColor>{`→ ${(isOpen ? post.to : post.to.slice(0, 2)).map(name => `@${name}`).join(' ')}`}</Text>
+                        <Text size="caption" dimColor>{`→ ${(isOpen ? post.to : post.to.slice(0, 2)).map(name => `@${name}`).join(' ')}`}</Text>
                       )}
                       {/* The rest of the recipients, on a press: an opened post names them all. */}
-                      {post.to.length > 2 && !(isOpen && hasMore) && (
-                        <Button key={`recipients-${post.seq}`} plain dimColor label={isOpen ? 'Show fewer' : `+${post.to.length - 2} more`} onPress={() => toggle(post.seq)} />
-                      )}
+                      {post.to.length > 2 && !(isOpen && hasMore) && pillButton($, e, {
+                        key: `recipients-${post.seq}`,
+                        label: isOpen ? 'Show fewer' : `+${post.to.length - 2} more`,
+                        onPress: () => toggle(post.seq),
+                      })}
                       {kind !== undefined && (
                         <Box flexDirection="row" alignItems="center" columnGap="xs">
                           {HeaderArt && <Box flexShrink={0}><HeaderArt source={semanticIcon(verdictIconOf(kind.label))} alt={kind.label} width={12} height={12} /></Box>}
@@ -6375,49 +6387,33 @@ export const register: Register = on => {
                     </Box>
                   )}
                   {(hasMore || canViewGraph || isInspected || revision !== undefined) && (
-                    <Box flexDirection="row" gap="sm" flexWrap="wrap">
-                      {isInspected && (
-                        <Button
-                          key={`dismiss-${post.seq}`}
-                          plain
-                          dimColor
-                          label="✕ Dismiss"
-                          onPress={async () => {
-                            await update($, inspected, () => null)
-                            if (open === post.seq) await update($, expanded, () => 0)
-                          }}
-                        />
-                      )}
-                      {hasMore && (
-                        <Button
-                          key={`more-${post.seq}`}
-                          plain
-                          dimColor
-                          onPress={() => toggle(post.seq)}
-                          label={isOpen ? '▴ Show less' : '▾ Show more'}
-                        />
-                      )}
-                      {revision !== undefined && (
-                        <Button
-                          key={`diff-${post.seq}`}
-                          plain
-                          dimColor
-                          label={isDiffOpen ? '▴ Hide diff' : isDiffLoading ? 'Loading diff…' : 'View diff'}
-                          onPress={() => isDiffOpen ? update($, diff, () => NO_DIFF) : showDiff($, shown.dir, post.seq, revision, since, since ? post.except : undefined)}
-                        />
-                      )}
-                      {canViewGraph && (
-                        <Button
-                          key={`graph-post-${post.seq}`}
-                          plain
-                          dimColor
-                          label="View in graph"
-                          onPress={async () => {
-                            await seek($, post.seq)
-                            await update($, tab, () => 'graph')
-                          }}
-                        />
-                      )}
+                    <Box flexDirection="row" gap="xs" flexWrap="wrap" alignItems="center">
+                      {isInspected && pillButton($, e, {
+                        key: `dismiss-${post.seq}`,
+                        label: '✕ Dismiss',
+                        onPress: async () => {
+                          await update($, inspected, () => null)
+                          if (open === post.seq) await update($, expanded, () => 0)
+                        },
+                      })}
+                      {hasMore && pillButton($, e, {
+                        key: `more-${post.seq}`,
+                        label: isOpen ? '▴ Show less' : '▾ Show more',
+                        onPress: () => toggle(post.seq),
+                      })}
+                      {revision !== undefined && pillButton($, e, {
+                        key: `diff-${post.seq}`,
+                        label: isDiffOpen ? '▴ Hide diff' : isDiffLoading ? 'Loading diff…' : 'View diff',
+                        onPress: () => isDiffOpen ? update($, diff, () => NO_DIFF) : showDiff($, shown.dir, post.seq, revision, since, since ? post.except : undefined),
+                      })}
+                      {canViewGraph && pillButton($, e, {
+                        key: `graph-post-${post.seq}`,
+                        label: 'View in graph',
+                        onPress: async () => {
+                          await seek($, post.seq)
+                          await update($, tab, () => 'graph')
+                        },
+                      })}
                     </Box>
                   )}
                 </Box>
@@ -6490,71 +6486,55 @@ export const register: Register = on => {
                 <Text>{item.text}</Text>
               </Box>
               {hasActions && (
-              <Box flexDirection="row" gap="sm" flexWrap="wrap">
-                {item.seq > 0 && (
-                  <Button
-                    key={`attention-open-${itemKey}`}
-                    plain
-                    dimColor
-                    label={`Open post #${item.seq}`}
-                    onPress={() => openPost(item.seq)}
-                  />
-                )}
-                {item.kind === 'unreachable' && isDriven && (
-                  <Button
-                    key={`attention-recover-${itemKey}`}
-                    plain
-                    label="Ask coordinator to recover"
-                    onPress={() => ask(`Swarm: Recover @${item.member}\n@${item.member} is unreachable (board post #${item.seq}). Run the board's retry command for it once. If it is still unreachable after that, use the board's replace command to register a successor with its brief and history, then spawn the successor.`)}
-                  />
-                )}
-                {item.kind === 'paused' && isSpent && isDriven && (
-                  <Button
-                    key={`attention-budget-${itemKey}`}
-                    plain
-                    label="+500k & resume"
-                    onPress={() => raiseOnce(shown.dir, 'run', () => control($, shown.dir, ['limit', '--raise', `budget=+${RUN_RAISE}`], ['resume', '--budget']))}
-                  />
-                )}
-                {item.kind === 'paused' && !isSpent && isDriven && (
-                  <Button
-                    key={`attention-resume-run-${itemKey}`}
-                    plain
-                    label="Resume run"
-                    onPress={() => control($, shown.dir, ['resume'])}
-                  />
-                )}
-                {item.kind === 'member_paused' && isDriven && (
-                  <Button key={`attention-resume-${itemKey}`} plain label="+250k & resume"
-                    onPress={() => raiseOnce(shown.dir, `member\n${item.member}`, () => control($, shown.dir, ['member', item.member, `budget=+${MEMBER_RAISE}`], ['resume', item.member]))} />
-                )}
-                {item.kind === 'ignored' && isDriven && (
-                  <Button key={`attention-retry-${itemKey}`} plain label="Retry" onPress={() => control($, shown.dir, ['retry', item.member])} />
-                )}
-                {item.kind === 'review' && isDriven && (
-                  <Button
-                    key={`attention-review-${itemKey}`}
-                    plain
-                    label="Ask coordinator to review"
-                    onPress={() => ask(`Swarm: Review @${item.member}'s finding\n@${item.member}'s finding awaits your review (board post #${item.seq}). Read it with the board's show --post=${item.seq}, then accept it with the board's confirm command or answer @${item.member} on the board.`)}
-                  />
-                )}
-                {isPlainAsk && isDriven && (
-                  <Button
-                    key={`attention-ask-${itemKey}`}
-                    plain
-                    label={item.member === 'coordinator' ? 'Tell coordinator' : 'Ask coordinator to handle'}
-                    onPress={() => ask(`Swarm: Needs your attention\n${item.text}${item.seq ? ` It is board post #${item.seq}: read it with the board's show --post=${item.seq}.` : ''} Deal with it now, or tell the user why it stands.`)}
-                  />
-                )}
-                {item.kind === 'rework' && isDriven && (
-                  <Button
-                    key={`attention-rework-${itemKey}`}
-                    plain
-                    label="Ask coordinator to intervene"
-                    onPress={() => ask(`Swarm: @${item.member} keeps failing verification\n@${item.member} has not passed verification several times in a row${item.seq ? ` (board post #${item.seq})` : ''}. Read its NOT PASSED posts with the board's show command, then decide: give it a narrower brief, replace it, or pause the run and ask the user.`)}
-                  />
-                )}
+              <Box flexDirection="row" gap="xs" flexWrap="wrap" alignItems="center">
+                {item.seq > 0 && pillButton($, e, {
+                  key: `attention-open-${itemKey}`,
+                  label: `Open post #${item.seq}`,
+                  onPress: () => openPost(item.seq),
+                })}
+                {item.kind === 'unreachable' && isDriven && pillButton($, e, {
+                  key: `attention-recover-${itemKey}`,
+                  label: 'Ask coordinator to recover',
+                  onPress: () => ask(`Swarm: Recover @${item.member}\n@${item.member} is unreachable (board post #${item.seq}). Run the board's retry command for it once. If it is still unreachable after that, use the board's replace command to register a successor with its brief and history, then spawn the successor.`),
+                })}
+                {item.kind === 'paused' && isSpent && isDriven && pillButton($, e, {
+                  key: `attention-budget-${itemKey}`,
+                  label: '+500k & resume',
+                  variant: 'primary',
+                  onPress: () => raiseOnce(shown.dir, 'run', () => control($, shown.dir, ['limit', '--raise', `budget=+${RUN_RAISE}`], ['resume', '--budget'])),
+                })}
+                {item.kind === 'paused' && !isSpent && isDriven && pillButton($, e, {
+                  key: `attention-resume-run-${itemKey}`,
+                  label: 'Resume run',
+                  variant: 'primary',
+                  onPress: () => control($, shown.dir, ['resume']),
+                })}
+                {item.kind === 'member_paused' && isDriven && pillButton($, e, {
+                  key: `attention-resume-${itemKey}`,
+                  label: '+250k & resume',
+                  variant: 'primary',
+                  onPress: () => raiseOnce(shown.dir, `member\n${item.member}`, () => control($, shown.dir, ['member', item.member, `budget=+${MEMBER_RAISE}`], ['resume', item.member])),
+                })}
+                {item.kind === 'ignored' && isDriven && pillButton($, e, {
+                  key: `attention-retry-${itemKey}`,
+                  label: 'Retry',
+                  onPress: () => control($, shown.dir, ['retry', item.member]),
+                })}
+                {item.kind === 'review' && isDriven && pillButton($, e, {
+                  key: `attention-review-${itemKey}`,
+                  label: 'Ask coordinator to review',
+                  onPress: () => ask(`Swarm: Review @${item.member}'s finding\n@${item.member}'s finding awaits your review (board post #${item.seq}). Read it with the board's show --post=${item.seq}, then accept it with the board's confirm command or answer @${item.member} on the board.`),
+                })}
+                {isPlainAsk && isDriven && pillButton($, e, {
+                  key: `attention-ask-${itemKey}`,
+                  label: item.member === 'coordinator' ? 'Tell coordinator' : 'Ask coordinator to handle',
+                  onPress: () => ask(`Swarm: Needs your attention\n${item.text}${item.seq ? ` It is board post #${item.seq}: read it with the board's show --post=${item.seq}.` : ''} Deal with it now, or tell the user why it stands.`),
+                })}
+                {item.kind === 'rework' && isDriven && pillButton($, e, {
+                  key: `attention-rework-${itemKey}`,
+                  label: 'Ask coordinator to intervene',
+                  onPress: () => ask(`Swarm: @${item.member} keeps failing verification\n@${item.member} has not passed verification several times in a row${item.seq ? ` (board post #${item.seq})` : ''}. Read its NOT PASSED posts with the board's show command, then decide: give it a narrower brief, replace it, or pause the run and ask the user.`),
+                })}
               </Box>
               )}
             </Box>
@@ -6617,15 +6597,15 @@ export const register: Register = on => {
             paddingY="xs"
           >
             <Box flexDirection="row" alignItems="center" columnGap="sm" flexShrink={1} minWidth={0}>
-              <Button key="talk-back" plain label="‹ Members" onPress={() => { closeTalk($); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) }} />
-              {member && member.status !== 'closed' && (
+              {pillButton($, e, { key: 'talk-back', label: '‹ Members', onPress: () => { closeTalk($); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) } })}
+              {member && (
                 HeaderArt ? (
                   <Box flexShrink={0}>
                     <HeaderArt source={statusDot(talkStatus, memberOffset, open.name)} alt={talkStatus} width={12} height={12} />
                   </Box>
-                ) : (
+                ) : member.status !== 'closed' ? (
                   <Text color={statusInk(talkStatus)}>{terminalStatusGlyph(member.status, talkPaused)}</Text>
-                )
+                ) : null
               )}
               <Box flexShrink={1} minWidth={0}>
                 <Text wrap="truncate-end">
@@ -6634,9 +6614,7 @@ export const register: Register = on => {
                 </Text>
               </Box>
             </Box>
-            {member && member.posts > 0 && (
-              <Button key="talk-posts" plain dimColor label="Posts" onPress={() => feedOf(open.name)} />
-            )}
+            {member && member.posts > 0 && pillButton($, e, { key: 'talk-posts', label: 'Posts', onPress: () => feedOf(open.name) })}
           </Box>
           {open.rows.length === 0 ? (
             <Box flexDirection="row" alignItems="center" columnGap="xs" borderStyle="round" borderColor="subtle" borderDimColor paddingX="sm" paddingY="xs" minWidth={0}>
@@ -6648,17 +6626,15 @@ export const register: Register = on => {
           ) : draw(open.rows[0]!, 0)}
           {from > 1 ? (
             <Box flexDirection="row" justifyContent="flex-end">
-              <Button
-                key="talk-earlier"
-                plain
-                dimColor
-                label={`↑ Show earlier (${hidden})`}
-                onPress={() => {
+              {pillButton($, e, {
+                key: 'talk-earlier',
+                label: `↑ Show earlier (${hidden})`,
+                onPress: () => {
                   // By what it shows, not by identity: a poll since this was drawn may have put a new object in its place.
                   if (talk && talk.dir === open.dir && talk.agentId === open.agentId) talk = { ...talk, more: talk.more + 6 }
                   $.ui.invalidate('ui.render')
-                }}
-              />
+                },
+              })}
             </Box>
           ) : open.skipped > 0 && (
             <Text size="caption" dimColor>{`${open.skipped} earlier entries are not kept here.`}</Text>
@@ -6668,133 +6644,13 @@ export const register: Register = on => {
       )
     } else if (current === 'members') {
       const memberOffset = phase(slot('members'), shown.dir, 'cards', now)
-      const beeScale = 2
-      const beeWidth = MEMBER_BEE_SIZE.width * beeScale
-      const beeHeight = MEMBER_BEE_SIZE.height * beeScale
+      const beeWidth = MEMBER_BEE_PX.width
+      const beeHeight = MEMBER_BEE_PX.height
       const isCompact = HeaderArt !== undefined && columns < 42
       const unitSpace = isCompact ? '\u00a0' : ' '
-      const card = (member: Member) => {
-        const last = shown.posts.findLast(post => post.agent === member.name)
-        const hue = hueOf(member.name)
-        const accent = memberAccents[hue]
-        const motionOffset = memberOffset + (memberOrder.get(member.name) ?? 0) * 173
-        const memberPaused = !shown.isClosed && (shown.isPaused === true || isMemberBudgetPaused(member))
-        const isBroken = ['failed', 'unreachable', 'stopped'].includes(member.status)
-        const effectiveStatus = memberPaused && !keptThroughPause(member.status) ? 'paused' : member.status
-        const statusColor = statusInk(effectiveStatus)
-        const plan = [
-          member.owns === '' ? '' : `owns ${member.owns}`,
-          member.depends.length === 0 ? '' : `after ${member.depends.map(name => `@${name}`).join(', ')}`,
-        ].filter(part => part !== '').join(' · ')
-
-        // The coordinator's conversation is this session's main one, and only for a run it drives or drove.
-        const canOpenTalk = member.role === 'coordinator' ? hasMainTalk : member.id !== undefined && member.status !== 'killed'
-        const hasActions = canOpenTalk || member.posts > 0 || member.role === 'coordinator'
-        const summaryCount = last && headingOf(last) ? 2 : 1
-        const summaryLines = last ? bodyOf(last).split('\n').slice(0, summaryCount).filter(l => l.trim() !== '').join(' · ') : ''
-        const meta = [member.role === 'coordinator' ? '' : member.type, `${member.model} ${member.effort}`.trim()].filter(Boolean).join(' · ')
-        // Allow for card border, padding, column gap, and the bee's width + inset when fitting name and model.
-        const identityWidth = visualWidth(member.name) + 3 + .8 * visualWidth(meta)
-        const stackIdentity = HeaderArt !== undefined && (isCompact || identityWidth > columns - Math.ceil(beeWidth / 8) - 7)
-        const memberSpend = spentBy(member)
-        const detailColor = member.status === 'closed'
-          ? (member.detail.includes('NOT PASSED') || member.detail.includes('NOT VERIFIED') ? 'error'
-            : member.detail.includes('VERIFIED') || member.detail.includes('READY') ? 'success'
-              : member.detail.includes('PARTIAL PASS') || member.detail.includes('Partial pass') || member.detail.includes('REVISE') || member.detail.includes('SHUTDOWN') ? 'warning'
-                : undefined)
-          : isBroken || member.status === 'killed' ? 'error'
-            : member.detail === 'reported ready' ? 'success'
-              : 'warning'
-        const identity = (
-          <Text wrap="truncate-end">
-            <Text weight="semibold" color={hue} strikethrough={member.status === 'killed'}>@{member.name}</Text>
-            {!stackIdentity && meta && <Text size="caption" dimColor>{`  ${meta}`}</Text>}
-          </Text>
-        )
-        const status = (
-          <Box flexDirection="row" alignItems={isCompact ? 'flex-start' : 'center'} columnGap="xs" minWidth={0}>
-            {member.status === 'closed' ? null : HeaderArt ? (
-              <Box flexShrink={0}>
-                <HeaderArt source={statusDot(effectiveStatus, motionOffset, member.name)} alt={effectiveStatus} width={12} height={12} />
-              </Box>
-            ) : <Text color={statusColor}>{terminalStatusGlyph(member.status, memberPaused)}</Text>}
-            <Box flexShrink={1} minWidth={0}>
-              <Text tabular size={HeaderArt ? 'caption' : undefined} wrap={isCompact ? 'wrap' : 'truncate-end'}>
-                <Text dimColor>{`${effectiveStatus} ·${unitSpace}${counted(member.posts, 'post').replace(' ', unitSpace)}`}</Text>
-                {memberSpend > 0 && <Text dimColor>{` ·${unitSpace}${compact(memberSpend)}${unitSpace}tokens`}</Text>}
-              </Text>
-            </Box>
-            {member.unread > 0 && member.status !== 'killed' && (
-              <Box flexShrink={0}>
-                <Text tabular size={HeaderArt ? 'caption' : undefined} weight="semibold" color="warning">{`·${unitSpace}${member.unread}${unitSpace}unread`}</Text>
-              </Box>
-            )}
-          </Box>
-        )
-
-        return (
-          <Box
-            key={member.name}
-            flexDirection="column"
-            gap="xs"
-            borderStyle="round"
-            borderColor={HeaderArt ? accent : hue}
-            borderDimColor
-            hover={{ borderDimColor: false }}
-            paddingX="sm"
-            paddingY="xs"
-            minWidth={0}
-          >
-            {HeaderArt ? (
-              <Box flexDirection="row" alignItems="flex-start" columnGap="sm" minWidth={0}>
-                <Box flexDirection="column" gap="xs" flexGrow={1} flexShrink={1} minWidth={0}>
-                  {identity}
-                  {stackIdentity && meta && <Text size="caption" dimColor wrap="truncate-end">{meta}</Text>}
-                  {status}
-                </Box>
-                <Box key={`bee-${member.name}`} flexShrink={0} paddingTop="xs" paddingRight="sm">
-                  <HeaderArt
-                    source={memberBee(accent, member.status, motionOffset, member.name, memberPaused, member.role === 'coordinator')}
-                    alt={`Bee for ${member.name}`}
-                    width={beeWidth}
-                    height={beeHeight}
-                  />
-                </Box>
-              </Box>
-            ) : identity}
-            {!HeaderArt && status}
-            {member.detail !== '' && (
-              <Text color={detailColor} dimColor={member.status === 'closed' && detailColor === undefined} wrap="truncate-end">{member.detail}</Text>
-            )}
-            {member.status !== 'killed' && plan !== '' && <Text size="caption" dimColor wrap="truncate-end">{plan}</Text>}
-            {last !== undefined && (
-              <Text size="caption" dimColor tabular wrap="truncate-end">
-                {`#${last.seq}${summaryLines ? `  ${summaryLines}` : ''}`}
-              </Text>
-            )}
-            {typeof member.handover === 'number' && member.handover > 0 && (() => {
-              const handoverFile = `${shown.dir}/handovers/${member.name}-${member.handover}.json`
-              return (
-                <Box flexDirection="row" columnGap="xs" alignItems="center">
-                  <Link href={`file://${encodeURI(handoverFile)}`} label={`handover ${member.handover}`} />
-                  <Text size="caption" dimColor wrap="truncate-end">{handoverFile}</Text>
-                </Box>
-              )
-            })()}
-            {hasActions && (
-              <Box flexDirection="row" columnGap="sm" rowGap="xs" flexWrap="wrap" alignItems="center">
-                {canOpenTalk && (
-                  <Button key={`view-${member.name}`} plain dimColor label="Open conversation" onPress={async () => { if (!(await viewAgent($, member))) await feedOf(member.name) }} />
-                )}
-                {member.posts > 0 && (
-                  <Button key={`feed-${member.name}`} plain dimColor label="Posts" onPress={() => feedOf(member.name)} />
-                )}
-                {member.role === 'coordinator' && !hasMainTalk && <Text size="caption" dimColor>Its conversation is not available here.</Text>}
-              </Box>
-            )}
-          </Box>
-        )
-      }
+      const metaOf = (member: Member) =>
+        [member.role === 'coordinator' ? 'coordinator' : member.type, `${member.model} ${member.effort}`.trim()].filter(Boolean).join(' · ')
+      const maxIdentityCols = columns - Math.ceil(beeWidth / 8) - 7
       const hasMainTalk = await drivesHere($, shown.dir)
       const memberTokenEntries = await Promise.all(shown.members.map(async member => {
         const key = member.role === 'coordinator'
@@ -6821,10 +6677,203 @@ export const register: Register = on => {
         ['Other', shown.members.filter(m => !needsAttnNames.has(m.name) && !knownStatuses.has(m.status))],
       ]
       const visibleGroups = groups.filter(([, list]) => list.length > 0)
+      // Stack identity uniformly across all visible cards so every member card keeps the exact same border height on resize.
+      const stackIdentity = HeaderArt !== undefined && (isCompact || visibleGroups.some(([, list]) =>
+        list.some(member => visualWidth(member.name) + 3 + .8 * visualWidth(metaOf(member)) > maxIdentityCols),
+      ))
+      const card = (member: Member) => {
+        const last = shown.posts.findLast(post => post.agent === member.name)
+        const hue = hueOf(member.name)
+        const accent = memberAccents[hue]
+        const motionOffset = memberOffset + (memberOrder.get(member.name) ?? 0) * 173
+        const memberPaused = !shown.isClosed && (shown.isPaused === true || isMemberBudgetPaused(member))
+        const isBroken = ['failed', 'unreachable', 'stopped'].includes(member.status)
+        const effectiveStatus = memberPaused && !keptThroughPause(member.status) ? 'paused' : member.status
+        const statusColor = statusInk(effectiveStatus)
+        const plan = [
+          member.owns === '' ? '' : `owns ${member.owns}`,
+          member.depends.length === 0 ? '' : `after ${member.depends.map(name => `@${name}`).join(', ')}`,
+        ].filter(part => part !== '').join(' · ')
+
+        // The coordinator's conversation is this session's main one, and only for a run it drives or drove.
+        const canOpenTalk = member.role === 'coordinator' ? hasMainTalk : member.id !== undefined && member.status !== 'killed'
+        const showCoordinatorUnavailable = member.role === 'coordinator' && !hasMainTalk
+        const hasButtons = canOpenTalk || member.posts > 0
+        const summaryCount = last && headingOf(last) ? 2 : 1
+        const summaryLines = last ? bodyOf(last).split('\n').slice(0, summaryCount).filter(l => l.trim() !== '').join(' · ') : ''
+        const meta = metaOf(member)
+        const memberSpend = spentBy(member)
+        const detailColor = member.status === 'closed'
+          ? (member.detail.includes('NOT PASSED') || member.detail.includes('NOT VERIFIED') ? 'error'
+            : member.detail.includes('VERIFIED') || member.detail.includes('READY') ? 'success'
+              : member.detail.includes('PARTIAL PASS') || member.detail.includes('Partial pass') || member.detail.includes('REVISE') || member.detail.includes('SHUTDOWN') ? 'warning'
+                : undefined)
+          : isBroken || member.status === 'killed' ? 'error'
+            : member.detail === 'reported ready' ? 'success'
+              : 'warning'
+        const identity = (
+          <Text wrap="truncate-end">
+            <Text weight="semibold" color={hue} strikethrough={member.status === 'killed'}>@{member.name}</Text>
+            {!stackIdentity && meta && <Text size="caption" dimColor>{`  ${meta}`}</Text>}
+          </Text>
+        )
+        const status = (
+          <Box flexDirection="row" alignItems={isCompact ? 'flex-start' : 'center'} columnGap="xs" minWidth={0}>
+            {HeaderArt ? (
+              <Box flexShrink={0}>
+                <HeaderArt source={statusDot(effectiveStatus, motionOffset, member.name)} alt={effectiveStatus} width={12} height={12} />
+              </Box>
+            ) : member.status === 'closed' ? null : <Text color={statusColor}>{terminalStatusGlyph(member.status, memberPaused)}</Text>}
+            <Box flexShrink={1} minWidth={0}>
+              <Text tabular size={HeaderArt ? 'caption' : undefined} wrap={isCompact ? 'wrap' : 'truncate-end'}>
+                <Text dimColor>{`${effectiveStatus} ·${unitSpace}${counted(member.posts, 'post').replace(' ', unitSpace)}`}</Text>
+                {memberSpend > 0 && <Text dimColor>{` ·${unitSpace}${compact(memberSpend)}${unitSpace}tokens`}</Text>}
+              </Text>
+            </Box>
+            {member.unread > 0 && member.status !== 'killed' && (
+              <Box flexShrink={0}>
+                <Text tabular size={HeaderArt ? 'caption' : undefined} weight="semibold" color="warning">{`·${unitSpace}${member.unread}${unitSpace}unread`}</Text>
+              </Box>
+            )}
+          </Box>
+        )
+
+        // Rich surfaces render an exact 2-line context block (padded with non-breaking space when fewer)
+        // and place detail/verdict aligned opposite the action pills in the footer so every card border shares
+        // the exact same compact height as @coordinator across all window widths.
+        const detailInBody = member.detail !== '' && showCoordinatorUnavailable
+        const showFooterDetail = member.detail !== '' && !detailInBody
+        const handoverFile = typeof member.handover === 'number' && member.handover > 0
+          ? `${shown.dir}/handovers/${member.name}-${member.handover}.json`
+          : undefined
+        const contextRows: { key: string; text: string; color?: typeof detailColor; dim?: boolean; tabular?: boolean }[] = []
+        if (detailInBody) contextRows.push({ key: 'detail', text: member.detail, color: detailColor, dim: member.status === 'closed' && detailColor === undefined })
+        if (member.status !== 'killed' && plan !== '') contextRows.push({ key: 'plan', text: plan, dim: true })
+        if (last !== undefined) contextRows.push({ key: 'last', text: `#${last.seq}${summaryLines ? `  ${summaryLines}` : ''}`, dim: true, tabular: true })
+        const bodyLimit = handoverFile ? 1 : 2
+        const visibleRows = HeaderArt ? contextRows.slice(0, bodyLimit) : contextRows
+        const padCount = HeaderArt ? Math.max(0, 2 - visibleRows.length - (handoverFile ? 1 : 0)) : 0
+
+        const footerStatus = showFooterDetail ? (
+          <Box key={`detail-${member.name}`} flexDirection="row" alignItems="center" columnGap="xs" flexShrink={1} minWidth={0}>
+            {HeaderArt && (
+              <Box flexShrink={0}>
+                <HeaderArt source={semanticIcon(detailIconOf(member.detail, member.status, isBroken))} alt={member.detail} width={12} height={12} />
+              </Box>
+            )}
+            <Text size="caption" weight="semibold" color={detailColor} dimColor={member.status === 'closed' && detailColor === undefined} wrap="truncate-end">
+              {member.detail}
+            </Text>
+          </Box>
+        ) : showCoordinatorUnavailable ? (
+          <Box flexShrink={1} minWidth={0}>
+            <Text size="caption" dimColor wrap="truncate-end">Its conversation is not available here.</Text>
+          </Box>
+        ) : null
+
+        return (
+          <Box
+            key={member.name}
+            flexDirection="column"
+            gap="xs"
+            borderStyle="round"
+            borderColor={HeaderArt ? accent : hue}
+            borderDimColor
+            hover={{ borderDimColor: false }}
+            paddingX="sm"
+            paddingY="xs"
+            minWidth={0}
+          >
+            {HeaderArt ? (
+              <Box flexDirection="row" alignItems="center" columnGap="sm" minWidth={0}>
+                <Box flexDirection="column" gap="xs" flexGrow={1} flexShrink={1} minWidth={0}>
+                  {identity}
+                  {stackIdentity && <Text size="caption" dimColor wrap="truncate-end">{meta || '\u00a0'}</Text>}
+                  {status}
+                </Box>
+                <Box key={`bee-${member.name}`} flexShrink={0} paddingRight="xs">
+                  <HeaderArt
+                    source={memberBee(accent, member.status, motionOffset, member.name, memberPaused, member.role === 'coordinator')}
+                    alt={`Bee for ${member.name}`}
+                    width={beeWidth}
+                    height={beeHeight}
+                  />
+                </Box>
+              </Box>
+            ) : identity}
+            {!HeaderArt && status}
+            {!HeaderArt && member.detail !== '' && (
+              <Text color={detailColor} dimColor={member.status === 'closed' && detailColor === undefined} wrap="truncate-end">{member.detail}</Text>
+            )}
+            {HeaderArt && (
+              <Box key={`body-${member.name}`} flexDirection="column" gap="xs" minWidth={0}>
+                {visibleRows.map(row => (
+                  <Text key={row.key} size="caption" color={row.color} dimColor={row.dim} tabular={row.tabular} wrap="truncate-end">
+                    {row.text}
+                  </Text>
+                ))}
+                {handoverFile && (
+                  <Box key="handover" flexDirection="row" columnGap="xs" alignItems="center" minWidth={0}>
+                    <Link href={`file://${encodeURI(handoverFile)}`} label={`handover ${member.handover}`} />
+                    <Text size="caption" dimColor wrap="truncate-end">{handoverFile}</Text>
+                  </Box>
+                )}
+                {Array.from({ length: padCount }, (_, idx) => (
+                  <Text key={`pad-${idx}`} size="caption">{'\u00a0'}</Text>
+                ))}
+              </Box>
+            )}
+            {!HeaderArt && member.status !== 'killed' && plan !== '' && <Text size="caption" dimColor wrap="truncate-end">{plan}</Text>}
+            {!HeaderArt && last !== undefined && (
+              <Text size="caption" dimColor tabular wrap="truncate-end">
+                {`#${last.seq}${summaryLines ? `  ${summaryLines}` : ''}`}
+              </Text>
+            )}
+            {!HeaderArt && handoverFile && (
+              <Box flexDirection="row" columnGap="xs" alignItems="center">
+                <Link href={`file://${encodeURI(handoverFile)}`} label={`handover ${member.handover}`} />
+                <Text size="caption" dimColor wrap="truncate-end">{handoverFile}</Text>
+              </Box>
+            )}
+            {(HeaderArt || hasButtons || footerStatus) && (
+              <Box
+                key={`footer-${member.name}`}
+                flexDirection="row"
+                justifyContent="space-between"
+                alignItems="center"
+                columnGap="sm"
+                rowGap="xs"
+                flexWrap={isCompact ? 'wrap' : 'nowrap'}
+                paddingY={HeaderArt && !hasButtons ? 'xs' : undefined}
+                minWidth={0}
+              >
+                <Box flexDirection="row" columnGap="xs" rowGap="xs" flexWrap="wrap" alignItems="center" flexShrink={0}>
+                  {canOpenTalk && pillButton($, e, {
+                    key: `view-${member.name}`,
+                    label: 'Open conversation',
+                    onPress: async () => { if (!(await viewAgent($, member))) await feedOf(member.name) },
+                  })}
+                  {member.posts > 0 && pillButton($, e, {
+                    key: `feed-${member.name}`,
+                    label: 'Posts',
+                    onPress: () => feedOf(member.name),
+                  })}
+                  {HeaderArt && !hasButtons && (
+                    <Text size="caption" dimColor>{member.status === 'not started' ? 'Not started yet' : 'No posts yet'}</Text>
+                  )}
+                </Box>
+                {footerStatus}
+              </Box>
+            )}
+          </Box>
+        )
+      }
       body = (
         <Box flexDirection="column" marginTop="sm" gap="md">
           {MilestoneLine($, e, { milestones: shown.milestones, boundary: shown.milestoneBoundary, tokensUsed: total, mode: 'list' })}
-          {shown.members.length > 0 && <Box flexDirection="row" justifyContent="flex-end">{inactiveToggle(inactive.size)}</Box>}
+          {shown.members.length > 0 && visibleGroups.length === 0 && (
+            <Box flexDirection="row" justifyContent="flex-end">{inactiveToggle(inactive.size)}</Box>
+          )}
           {shown.members.length === 0 ? (
             <Box flexDirection="row" alignItems="center" columnGap="xs" borderStyle="round" borderColor="subtle" borderDimColor paddingX="sm" paddingY="xs" minWidth={0}>
               {HeaderArt && <Box flexShrink={0}><HeaderArt source={semanticIcon('info')} alt="Info" width={12} height={12} /></Box>}
@@ -6840,10 +6889,10 @@ export const register: Register = on => {
                   <Text dimColor>All members are inactive.</Text>
                 </Box>
               </Box>
-              <Button key="show-inactive-empty" plain label={`Show inactive (${inactive.size})`} onPress={() => update($, hideInactive, () => false)} />
+              {pillButton($, e, { key: 'show-inactive-empty', label: `Show inactive (${inactive.size})`, onPress: () => update($, hideInactive, () => false) })}
             </Box>
           ) : (
-            visibleGroups.map(([title, list]) => {
+            visibleGroups.map(([title, list], groupIdx) => {
               const groupTone: Record<string, StatusToken> = {
                 'Needs attention': 'failed',
                 Active: 'working',
@@ -6854,13 +6903,16 @@ export const register: Register = on => {
               }
               return (
                 <Box key={title} flexDirection="column" gap="xs">
-                  <Box flexDirection="row" alignItems="center" columnGap="xs" minWidth={0}>
-                    {HeaderArt && (
-                      <Box flexShrink={0}>
-                        <HeaderArt source={sectionHex(groupTone[title] ?? 'inactive')} alt={title} width={12} height={12} />
-                      </Box>
-                    )}
-                    <Text size="caption" weight="semibold" dimColor tabular>{`${title} · ${list.length}`}</Text>
+                  <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap="sm" rowGap="xs" flexWrap="wrap" minWidth={0}>
+                    <Box flexDirection="row" alignItems="center" columnGap="xs" minWidth={0}>
+                      {HeaderArt && (
+                        <Box flexShrink={0}>
+                          <HeaderArt source={sectionHex(groupTone[title] ?? 'inactive')} alt={title} width={12} height={12} />
+                        </Box>
+                      )}
+                      <Text size="caption" weight="semibold" dimColor tabular>{`${title} · ${list.length}`}</Text>
+                    </Box>
+                    {groupIdx === 0 && inactiveToggle(inactive.size)}
                   </Box>
                   <Box flexDirection="column" gap="sm" minWidth={0}>
                     {[...list].sort(byName).map(card)}
@@ -6951,7 +7003,7 @@ export const register: Register = on => {
       const last = shown.posts.length - 1
       const feedMembers = shown.members.filter(member => !hidden.has(member.name) && member.posts > 0)
       const timelineRatio = (index + 1) / shown.posts.length
-      const timelineBarWidth = Math.max(160, Math.min(2400, Math.round((columns - 3) * 8.5)))
+      const timelineBarWidth = Math.max(120, Math.min(2400, Math.round((columns - 3) * 8.5)))
       const timelineOffset = phase(slot('timeline'), shown.dir, `${progressUnits(timelineRatio)}/${playing}/${isLiveVisible}/${timelineBarWidth}`, now)
       const liveOffset = isLiveVisible ? phase(slot('live'), shown.dir, 'live', now, false, true) : 0
       body = (
@@ -7018,18 +7070,10 @@ export const register: Register = on => {
       const feedMembers = shown.members.filter(member => !hiddenSet.has(member.name) && member.posts > 0)
       body = (
         <Box flexDirection="column" marginTop="sm" gap="sm" minWidth={0}>
-          <Box flexDirection="row" columnGap="sm" rowGap="xs" alignItems="center" flexWrap="wrap" minWidth={0}>
-            {hasBroadcast ? (
-              <Button
-                key="expand-all"
-                plain
-                dimColor={!isExpanded}
-                label={isExpanded ? 'Collapse @all' : 'Expand @all'}
-                onPress={() => update($, expandAll, isOn => !isOn)}
-              />
-            ) : (
-              <Text key="expand-all" dimColor>Expand @all</Text>
-            )}
+          <Box flexDirection="row" columnGap="xs" rowGap="xs" alignItems="center" flexWrap="wrap" minWidth={0}>
+            {hasBroadcast
+              ? pillButton($, e, { key: 'expand-all', label: isExpanded ? 'Collapse @all' : 'Expand @all', variant: isExpanded ? 'primary' : 'secondary', onPress: () => update($, expandAll, isOn => !isOn) })
+              : disabledControl($, e, 'expand-all', 'Expand @all')}
             {inactiveToggle(hideable.length)}
           </Box>
           {routeList(isExpanded, hiddenSet)}
@@ -7057,7 +7101,7 @@ export const register: Register = on => {
     const budgetTone: BarTone = budgetRatio >= 0.9 ? 'error' : budgetRatio >= 0.75 ? 'warning' : 'accent'
     const isHeaderLive = !browsed && !shown.isClosed && !shown.isPaused
     const budgetBarWidth = columns < 40 ? 80 : columns < 80 ? 120 : 180
-    const dividerWidth = Math.max(160, Math.min(4096, Math.round((columns - 1) * 8.5)))
+    const dividerWidth = Math.max(120, Math.min(4096, Math.round((columns - 1) * 8.5)))
     const budgetOffset = phase(slot('budget'), shown.dir, `${budgetPercent}/${budgetTone}/${isHeaderLive}/${tabView}/${budgetBarWidth}`, now)
 
     return (
@@ -7069,8 +7113,13 @@ export const register: Register = on => {
           <Box flexDirection="column" gap="xs" flexGrow={1} flexShrink={1} minWidth={0}>
             <Text size="heading" weight="semibold" wrap="wrap">{isTitleCut && titleOpen !== shown.dir ? clip(shown.title, titleRoom) : shown.title}</Text>
             {isTitleCut && (
-              <Button key="title-more" plain dimColor label={titleOpen === shown.dir ? 'Show less of the title' : 'Show the whole title'}
-                onPress={() => { titleOpen = titleOpen === shown.dir ? '' : shown.dir; $.ui.invalidate('ui.render') }} />
+              <Box flexDirection="row" alignItems="center">
+                {pillButton($, e, {
+                  key: 'title-more',
+                  label: titleOpen === shown.dir ? 'Show less of the title' : 'Show the whole title',
+                  onPress: () => { titleOpen = titleOpen === shown.dir ? '' : shown.dir; $.ui.invalidate('ui.render') },
+                })}
+              </Box>
             )}
             <Text dimColor tabular wrap="truncate-end">
               {shown.isClosed ? 'Closed' : shown.isPaused ? <Text color="warning" weight="medium">Paused</Text> : activeSummary}
@@ -7111,30 +7160,31 @@ export const register: Register = on => {
           </Box>
         )}
         <Box flexDirection="row" justifyContent="space-between" columnGap="sm" rowGap="xs" flexWrap="wrap" alignItems="center" marginTop="xs" minWidth={0}>
-          <Box flexDirection="row" columnGap="sm" rowGap="xs" flexWrap="wrap" alignItems="center" flexShrink={1} minWidth={0}>
+          <Box flexDirection="row" columnGap="xs" rowGap="xs" flexWrap="wrap" alignItems="center" flexShrink={1} minWidth={0}>
             <Text size="caption" weight="semibold" dimColor>Run</Text>
             {/* At an end of the history the list showed, the step is text, as a replay step that leads nowhere is. */}
             {runEdge.dir === shown.dir && runEdge.older === false
-              ? <Text key="run-prev" dimColor>‹ Prev run</Text>
-              : <Button key="run-prev" plain label="‹ Prev run" onPress={async () => { await browse($, 1); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) }} />}
+              ? disabledControl($, e, 'run-prev', '‹ Prev run')
+              : pillButton($, e, { key: 'run-prev', label: '‹ Prev run', onPress: async () => { await browse($, 1); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) } })}
             {runEdge.dir === shown.dir && runEdge.newer === false
-              ? <Text key="run-next" dimColor>Next run ›</Text>
-              : <Button key="run-next" plain label="Next run ›" onPress={async () => { await browse($, -1); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) }} />}
-            <Button key="run-export" plain dimColor hover={{ scope: 'run-export', dimColor: false }} label={exportingRun !== 0 ? 'Exporting…' : 'Export MD'} onPress={() => exportRun($, shown.dir)} />
-            {isDriven && (
-              <Button
-                key="run-pause"
-                plain
-                dimColor={!shown.isPaused}
-                hover={shown.isPaused ? undefined : { scope: 'run-pause', dimColor: false }}
-                label={shown.isPaused ? 'Resume run' : 'Pause run'}
-                onPress={() => control($, shown.dir, shown.isPaused ? ['resume'] : ['pause', 'paused from the pane'])}
-              />
-            )}
-            {browsed && <Text weight="semibold" color="warning">Not the live run · read-only</Text>}
-            {browsed && <Button key="run-live" plain label="Back to live run" onPress={async () => { await browse($, 0); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) }} />}
+              ? disabledControl($, e, 'run-next', 'Next run ›')
+              : pillButton($, e, { key: 'run-next', label: 'Next run ›', onPress: async () => { await browse($, -1); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) } })}
+            {pillButton($, e, { key: 'run-export', label: exportingRun !== 0 ? 'Exporting…' : 'Export MD', onPress: () => exportRun($, shown.dir) })}
+            {isDriven && pillButton($, e, {
+              key: 'run-pause',
+              label: shown.isPaused ? 'Resume run' : 'Pause run',
+              variant: shown.isPaused ? 'primary' : 'secondary',
+              onPress: () => control($, shown.dir, shown.isPaused ? ['resume'] : ['pause', 'paused from the pane']),
+            })}
+            {browsed && <Text size="caption" weight="semibold" color="warning">Not the live run · read-only</Text>}
+            {browsed && pillButton($, e, {
+              key: 'run-live',
+              label: 'Back to live run',
+              variant: 'primary',
+              onPress: async () => { await browse($, 0); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) },
+            })}
           </Box>
-          <Button key="pane-close" plain dimColor hover={{ scope: 'pane-close', dimColor: false }} label="Close" onPress={() => void $.ui.close({ id: PANE }).catch(() => undefined)} />
+          {pillButton($, e, { key: 'pane-close', label: 'Close', onPress: () => void $.ui.close({ id: PANE }).catch(() => undefined) })}
         </Box>
         {HeaderArt && (
           <Box marginTop="xs" alignItems="center">

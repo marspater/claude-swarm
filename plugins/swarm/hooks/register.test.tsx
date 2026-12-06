@@ -142,7 +142,7 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
         expect(first?.type).toBe('Text')
         expect(second?.props.flexDirection).toBe('row')
       } else {
-        expect(first?.props).toMatchObject({ flexDirection: 'row', alignItems: 'flex-start' })
+        expect(first?.props).toMatchObject({ flexDirection: 'row', alignItems: 'center' })
         expect(card.props.borderColor).toMatch(/^#[\da-f]{6}$/i)
         expect(card.props.borderDimColor).toBe(true)
         const [identity, art] = first?.children ?? []
@@ -150,9 +150,9 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
         expect(identity?.children?.[0]?.type).toBe('Text')
         expect(identity?.children?.at(-1)?.props.flexDirection).toBe('row')
         expect(art?.props).toMatchObject({ flexShrink: 0 })
-        if (surface === 'desktop') expect(art?.props).toMatchObject({ paddingTop: 'xs', paddingRight: 'sm' })
+        if (surface === 'desktop') expect(art?.props).toMatchObject({ paddingRight: 'xs' })
         expect(art?.children?.[0]?.type).toBe('Svg')
-        expect(art?.children?.[0]?.props).toMatchObject({ alt: `Bee for ${card.key}`, width: 48, height: 32 })
+        expect(art?.children?.[0]?.props).toMatchObject({ alt: `Bee for ${card.key}`, width: 51, height: 34 })
         const beeSource = art?.children?.[0]?.props.source
         expect(typeof beeSource).toBe('string')
         expect(beeSource as string).toContain(`class="bee-body" fill="${card.props.borderColor}"`)
@@ -170,7 +170,7 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
         await ui.redraw({ ...PANE.props, bodyColumns })
         const bees = (await ui.findAll({ type: 'Svg' })).filter(svg => String(svg.props.alt).startsWith('Bee for '))
         expect(bees).toHaveLength(cards.length)
-        expect(bees.every(bee => bee.props.width === 48 && bee.props.height === 32)).toBe(true)
+        expect(bees.every(bee => bee.props.width === 51 && bee.props.height === 34)).toBe(true)
         expect((await parserBee())?.props.source).toBe(wideBee?.props.source)
         expect(await ui.find({ key: 'feed-parser' })).toBeDefined()
       }
@@ -9972,7 +9972,7 @@ test('the Members tab renders a coordinator and 12 visible working members withi
   expect(bees.map(bee => bee.props.alt).sort()).toEqual(['Bee for coordinator', ...workers.map(name => `Bee for ${name}`)].sort())
   let totalBytes = 0
   for (const bee of bees) {
-    expect(bee.props).toMatchObject({ width: 48, height: 32 })
+    expect(bee.props).toMatchObject({ width: 51, height: 34 })
     expect(typeof bee.props.source).toBe('string')
     const source = bee.props.source as string
     totalBytes += new TextEncoder().encode(source).length
@@ -12586,4 +12586,96 @@ test('/swarm:swarm --native-teams answers with the removal notice', async ($, on
   await clock.advance(0)
   const out = await $.skill.prompt({ pluginName: 'swarm', skill: 'swarm:swarm', text: '/swarm:swarm --native-teams fix it' } as never)
   expect(out.text).toContain('removed --native-teams in 0.5.5')
+})
+
+test('pane visual consistency: uniform member card structure across coordinator and workers, unified pill controls, and 51x34 bees on resize', async ($, on) => {
+  const closedDir = '/project/.swarm/closed-20261206-190000'
+  const roster = JSON.stringify({
+    title: 'Closed hotfix run',
+    closed: true,
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 3 },
+      'board-fix': { role: 'worker', id: 'w1', owns: 'board.py claims and pruning', model: 'sonnet', effort: 'medium', last_read_seq: 3 },
+      'hooks-cmd': { role: 'worker', id: 'w2', owns: 'hooks/command.ts splitter', model: 'sonnet', effort: 'medium', last_read_seq: 3 },
+    },
+  })
+  const board = [
+    { seq: 1, agent: 'coordinator', to: ['board-fix', 'hooks-cmd'], text: '@board-fix @hooks-cmd BRIEF', time: '2026-12-06T19:00:00+0100' },
+    { seq: 2, agent: 'board-fix', to: ['coordinator'], text: '@coordinator READY\nFixed board.py.', kind: 'ready', time: '2026-12-06T19:01:00+0100' },
+    { seq: 3, agent: 'hooks-cmd', to: ['coordinator'], text: '@coordinator READY\nFixed command.ts.', kind: 'ready', time: '2026-12-06T19:02:00+0100' },
+  ].map(p => JSON.stringify(p)).join('\n') + '\n'
+  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
+  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/project' }))
+  on('session.id', () => ({ value: 'other-conv' }))
+  on('fs.exists', () => ({ value: true }))
+  on('fs.list', () => ({ value: [{ name: 'earlier-20261205-100000', kind: 'dir' }, { name: 'closed-20261206-190000', kind: 'dir' }] as never }))
+  on('fs.read', (_, e) => ({
+    value: e.path.endsWith('/current') ? 'closed-20261206-190000\n'
+      : e.path === `${closedDir}/board.jsonl` ? board
+        : roster,
+  }))
+  on('agent.list', () => ({ value: [] }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  const clock = mock.clock(on)
+
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, bodyColumns: 56 } })
+
+  // Run bar buttons share uniform secondary pill chrome (no plain text buttons mixed with pills).
+  for (const key of ['run-prev', 'run-export', 'pane-close']) {
+    const btn = await ui.find({ type: 'Button', key })
+    expect(btn?.props.variant).toBe('secondary')
+    expect(btn?.props.plain).toBeUndefined()
+  }
+  expect(await ui.find({ type: 'Button', key: 'run-next' })).toBeUndefined()
+
+  // Graph replay transport buttons all share uniform secondary pill chrome alongside Play.
+  await ui.press({ key: 'tab-graph' })
+  for (const key of ['replay-first', 'replay-back', 'replay-play', 'hide-inactive', 'graph-routes']) {
+    const btn = await ui.find({ type: 'Button', key })
+    expect(btn?.props.variant).toBe('secondary')
+    expect(btn?.props.plain).toBeUndefined()
+  }
+  expect(await ui.find({ type: 'Button', key: 'replay-next' })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'replay-last' })).toBeUndefined()
+
+  // Members tab: @coordinator and workers share identical 3-band structure (header + 2-row body + aligned footer).
+  await ui.press({ key: 'tab-members' })
+  const checkMemberParity = async () => {
+    const cards = (await ui.findAll({ type: 'Box' })).filter(box => box.props.borderStyle === 'round')
+    expect(cards).toHaveLength(3)
+    const headerRowCounts = new Set<number>()
+    for (const card of cards) {
+      type Node = { type?: string; key?: string; props?: Record<string, unknown>; children?: Node[] }
+      const children = (card.children ?? []) as Node[]
+      expect(children).toHaveLength(3)
+      const [header, bodyBox, footer] = children
+      const identityCol = header?.children?.[0]
+      headerRowCounts.add((identityCol?.children ?? []).length)
+      expect((bodyBox?.children ?? [])).toHaveLength(2)
+      expect(footer?.props?.justifyContent).toBe('space-between')
+      const beeSvg = header?.children?.[1]?.children?.[0]
+      expect(beeSvg?.props).toMatchObject({ width: 51, height: 34 })
+    }
+    // Group-wide stackIdentity keeps every card's header line count identical at every window width.
+    expect(headerRowCounts.size).toBe(1)
+  }
+
+  for (const bodyColumns of [80, 56, 38, 28]) {
+    await ui.redraw({ ...PANE.props, bodyColumns })
+    await checkMemberParity()
+  }
+
+  // Card action buttons use uniform secondary pill chrome and footer carries coordinator/report status.
+  for (const key of ['feed-coordinator', 'view-board-fix', 'feed-board-fix', 'view-hooks-cmd', 'feed-hooks-cmd']) {
+    const btn = await ui.find({ type: 'Button', key })
+    expect(btn?.props.variant).toBe('secondary')
+    expect(btn?.props.plain).toBeUndefined()
+  }
+  expect(await ui.find({ type: 'Text', text: /^Last report: READY \(#2\)$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Its conversation is not available here\.$/ })).toBeDefined()
+  await ui.unmount()
 })

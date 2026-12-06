@@ -4,10 +4,10 @@ import { filterAdvisor } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
 import { actsAsAnother, capAllows, commitsInSharedCheckout, coordinatorEdit, hasHiddenBoardLimit, hasHiddenBoardMilestone, resolveRealPath, runsBoardApprove, runsVerifyChecks, waitsOnLooseMatch } from './guard'
-import { BOARD_ACTIONS, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
+import { BOARD_ACTIONS, MEMBER_BEE_PX, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
-import { beehivePalette, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
+import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
 import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorSpent, checkLabel, checkOf, contextStop, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
@@ -2712,4 +2712,43 @@ test('formatToolCounts sorts largest bytes first and caps at 12 entries', () => 
   expect(parts.length).toBe(12)
   expect(parts[0]).toBe('Tool15:15:1500')
   expect(parts[11]).toBe('Tool4:4:400')
+})
+
+test('unified visual polish: 51x34 member bees, detailIconOf mapping, smooth bee/hive easing, and layered graph trails', () => {
+  expect(MEMBER_BEE_PX).toEqual({ width: 51, height: 34 })
+  expect(MEMBER_BEE_PX.width / MEMBER_BEE_PX.height).toBe(MEMBER_BEE_SIZE.width / MEMBER_BEE_SIZE.height)
+
+  expect(detailIconOf('Last report: VERIFIED (#19)', 'closed', false)).toBe('pass')
+  expect(detailIconOf('Last report: READY (#13)', 'closed', false)).toBe('ready')
+  expect(detailIconOf('Last report: NOT PASSED (#8)', 'closed', false)).toBe('error')
+  expect(detailIconOf('its token budget is spent', 'waiting', false)).toBe('paused')
+  expect(detailIconOf('No outcome recorded', 'closed', false)).toBe('info')
+  expect(detailIconOf('waiting for @parser', 'waiting', false)).toBe('warn')
+
+  // Calm and active bees glide with cubic-bezier easing while keeping stepped pixel wing flaps.
+  const workingBee = memberBee('#628fd2', 'working', 200, 'worker-a')
+  const closedBee = memberBee('#c26952', 'closed', 200, 'coordinator', false, true)
+  expect(workingBee).toContain('cubic-bezier(.4,0,.6,1)')
+  expect(workingBee).toContain('steps(1,end)')
+  expect(closedBee).toContain('cubic-bezier(.4,0,.6,1)')
+
+  // Sleeping hive breathes smoothly and active hive keeps crisp integer orbits.
+  const sleepHive = hiveArt('sleep', 250)
+  expect(sleepHive).toContain('cubic-bezier(.4,0,.6,1)')
+  expect(sleepHive).not.toMatch(/translate\([^)]*\.\d+px/)
+
+  // Graph adds a secondary comet trail and living coordinator hex breath with reduced-motion opt-out.
+  const sample = {
+    title: 'T', dir: '/r', isClosed: false, attention: [], budget: 0, tokens: {},
+    posts: [post('@verifier READY', ['verifier'])],
+    members: [
+      { name: 'coordinator', role: 'coordinator', type: 'coordinator', model: 'opus', effort: 'high', status: 'coordinating', detail: '', owns: '', depends: [], posts: 0, unread: 0 },
+      { name: 'parser', role: 'worker', type: 'worker', model: 'sonnet', effort: 'medium', status: 'working', detail: '', owns: '', depends: [], posts: 1, unread: 0 },
+      { name: 'verifier', role: 'verifier', type: 'verifier', model: 'sonnet', effort: 'medium', status: 'waiting', detail: '', owns: '', depends: [], posts: 0, unread: 0 },
+    ],
+  }
+  const liveGraph = graphSvg(sample, 1, new Set(), false, true, true, 120)
+  expect(liveGraph).toContain('packet-trail')
+  expect(liveGraph).toContain('@keyframes coord-breath')
+  expect(liveGraph).toContain('.coord-hex-outer{animation:none}')
 })

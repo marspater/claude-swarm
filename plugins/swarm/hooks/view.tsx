@@ -63,6 +63,35 @@ export type RichRenderEvent = Extract<AnyRenderEvent, { surface: 'desktop' | 'vs
 // surface is no literal, and with it in the union `e.surface !== 'terminal'` no longer narrows the table to one with Svg.
 export type AnyRenderEvent = ResolveInput
 
+/** Unified compact pill button for toolbars and card actions so every control shares identical height and chrome. */
+export function pillButton(
+  $: EngineInterface,
+  e: AnyRenderEvent,
+  props: {
+    key: string
+    label: string
+    onPress: () => void | Promise<unknown>
+    variant?: 'primary' | 'secondary'
+  },
+) {
+  const { Button, Text } = $.ui.resolve(e)
+  return (
+    <Button key={props.key} variant={props.variant ?? 'secondary'} label={props.label} onPress={props.onPress}>
+      <Text size="caption" weight="medium">{props.label}</Text>
+    </Button>
+  )
+}
+
+/** Non-interactive slot matching pillButton's horizontal rhythm and caption typography for unavailable steps. */
+export function disabledControl($: EngineInterface, e: AnyRenderEvent, key: string, label: string) {
+  const { Box, Text } = $.ui.resolve(e)
+  return (
+    <Box paddingX="xs" alignItems="center">
+      <Text key={key} size="caption" dimColor>{label}</Text>
+    </Box>
+  )
+}
+
 export function GraphMembersStrip(
   $: EngineInterface,
   e: AnyRenderEvent,
@@ -91,7 +120,9 @@ export function GraphMembersStrip(
             ) : (
               <Text color={hue}>{isCoord ? '⬢' : '⬡'}</Text>
             )}
-            <Button key={`graph-feed-${member.name}`} plain label={`@${member.name}`} onPress={() => onFeed(member.name)} />
+            <Button key={`graph-feed-${member.name}`} plain label={`@${member.name}`} onPress={() => onFeed(member.name)}>
+              <Text size="caption" weight="medium" color={hue}>@{member.name}</Text>
+            </Button>
           </Box>
         )
       })}
@@ -140,10 +171,12 @@ export function GraphPostCard(
             plain
             label={`@${post.agent}`}
             onPress={onOpenAgent}
-          />
-          <Text dimColor>{post.to.length ? `→ ${(detailsOpen ? post.to : post.to.slice(0, 2)).map(name => `@${name}`).join(' ')}` : '· no mentions'}</Text>
+          >
+            <Text weight="semibold" color={hue}>@{post.agent}</Text>
+          </Button>
+          <Text size="caption" dimColor>{post.to.length ? `→ ${(detailsOpen ? post.to : post.to.slice(0, 2)).map(name => `@${name}`).join(' ')}` : '· no mentions'}</Text>
           {post.to.length > 2 && !(detailsOpen && strippedGraphBody.length > CLIP) && (
-            <Button key="graph-post-recipients" plain dimColor label={detailsOpen ? 'Show fewer' : `+${post.to.length - 2} more`} onPress={onToggleDetails} />
+            pillButton($, e, { key: 'graph-post-recipients', label: detailsOpen ? 'Show fewer' : `+${post.to.length - 2} more`, onPress: onToggleDetails })
           )}
           {postKind !== undefined && (
             <Box flexDirection="row" alignItems="center" columnGap="xs">
@@ -163,13 +196,9 @@ export function GraphPostCard(
         </Box>
       )}
       {strippedGraphBody.length > CLIP && (
-        <Button
-          key="graph-post-details"
-          plain
-          dimColor
-          label={detailsOpen ? '▴ Show less' : '▾ Show more'}
-          onPress={onToggleDetails}
-        />
+        <Box flexDirection="row" alignItems="center">
+          {pillButton($, e, { key: 'graph-post-details', label: detailsOpen ? '▴ Show less' : '▾ Show more', onPress: onToggleDetails })}
+        </Box>
       )}
     </Box>
   )
@@ -289,18 +318,14 @@ export function GraphRouteList(
     content: ReturnType<typeof shortcut>
   },
 ) {
-  const { Box, Button } = $.ui.resolve(e)
+  const { Box } = $.ui.resolve(e)
   const { listed, onToggle, content } = props
   return (
     <Box flexDirection="column" gap="sm" minWidth={0}>
       {/* The host reads a drawing's alt and nothing inside it: the routes in words are one press away, in reach of the keyboard. */}
-      <Button
-        key="graph-routes"
-        plain
-        dimColor
-        label={listed ? 'Hide the route list' : 'List the routes'}
-        onPress={onToggle}
-      />
+      <Box flexDirection="row" alignItems="center">
+        {pillButton($, e, { key: 'graph-routes', label: listed ? 'Hide the route list' : 'List the routes', onPress: onToggle })}
+      </Box>
       {listed && <Box key="graph-route-list" flexDirection="column" minWidth={0}>{content}</Box>}
     </Box>
   )
@@ -329,12 +354,12 @@ export function GraphControls(
     onToggleExpand: () => Promise<boolean>
   },
 ) {
-  const { Box, Text, Button, Svg } = $.ui.resolve(e)
+  const { Box, Text, Svg } = $.ui.resolve(e)
   const { shown, isLiveVisible, live, browsed: isBrowsed, index, last, playing, isExpanded, hasBroadcast, liveOffset, timelineRatio, timelineBarWidth, timelineOffset, inactiveControl, onSeek, onPlay, onToggleExpand } = props
-  // A step that leads nowhere is text, not a control that does nothing.
+  // A step that leads nowhere is text, not a control that does nothing; active steps share one uniform pill size with Play.
   const step = (key: string, label: string, seq: number | undefined) => seq === undefined
-    ? <Text key={key} dimColor>{label}</Text>
-    : <Button key={key} plain onPress={() => onSeek(seq)}>{label}</Button>
+    ? disabledControl($, e, key, label)
+    : pillButton($, e, { key, label, onPress: () => onSeek(seq) })
   return (
     <Box
       key="graph-controls"
@@ -352,40 +377,35 @@ export function GraphControls(
         {isLiveVisible ? (
           <Box flexDirection="row" alignItems="center" gap="xs">
             <Box flexShrink={0}><Svg key="live-indicator" source={liveIndicator(liveOffset)} alt="Live activity" width={16} height={16} /></Box>
-            <Text weight="semibold" color="success">Live</Text>
+            <Text size="caption" weight="semibold" color="success">Live</Text>
           </Box>
         ) : (
-          <Box flexDirection="row" alignItems="center" gap="sm">
-            <Text dimColor={!shown.isPaused || shown.isClosed || !live} color={live && shown.isPaused && !shown.isClosed ? 'warning' : undefined} weight={live && shown.isPaused && !shown.isClosed ? 'medium' : undefined} tabular>
+          <Box flexDirection="row" alignItems="center" gap="xs">
+            <Text size="caption" dimColor={!shown.isPaused || shown.isClosed || !live} color={live && shown.isPaused && !shown.isClosed ? 'warning' : undefined} weight={live && shown.isPaused && !shown.isClosed ? 'semibold' : 'medium'} tabular>
               {live ? (shown.isPaused && !shown.isClosed ? 'Paused' : 'Latest post') : `Post ${index + 1} of ${shown.posts.length}`}
             </Text>
-            {!live && (
-              <Button key="replay-live" plain label={shown.isClosed || isBrowsed ? 'Latest' : 'Go live'} onPress={() => onSeek(0)} />
-            )}
+            {!live && pillButton($, e, {
+              key: 'replay-live',
+              label: shown.isClosed || isBrowsed ? 'Latest' : 'Go live',
+              variant: 'primary',
+              onPress: () => onSeek(0),
+            })}
           </Box>
         )}
-        <Box flexDirection="row" columnGap="sm" rowGap="xs" alignItems="center" flexWrap="wrap" minWidth={0}>
-          {hasBroadcast ? (
-            <Button
-              key="expand-all"
-              plain
-              dimColor={!isExpanded}
-              label={isExpanded ? 'Collapse @all' : 'Expand @all'}
-              onPress={onToggleExpand}
-            />
-          ) : (
-            <Text key="expand-all" dimColor>Expand @all</Text>
-          )}
+        <Box flexDirection="row" columnGap="xs" rowGap="xs" alignItems="center" flexWrap="wrap" minWidth={0}>
+          {hasBroadcast
+            ? pillButton($, e, { key: 'expand-all', label: isExpanded ? 'Collapse @all' : 'Expand @all', variant: isExpanded ? 'primary' : 'secondary', onPress: onToggleExpand })
+            : disabledControl($, e, 'expand-all', 'Expand @all')}
           {inactiveControl}
         </Box>
       </Box>
-      <Box flexDirection="row" gap="xs" alignItems="center" flexWrap="wrap" minWidth={0}>
+      <Box flexDirection="row" columnGap="xs" rowGap="xs" alignItems="center" flexWrap="wrap" minWidth={0}>
         <Text size="caption" weight="semibold" dimColor>Replay</Text>
         {step('replay-first', 'First', index > 0 ? shown.posts[0]!.seq : undefined)}
         {step('replay-back', '‹ Prev', index > 0 ? shown.posts[index - 1]!.seq : undefined)}
         {last > 0
-          ? <Button key="replay-play" variant={playing ? 'primary' : 'secondary'} label={playing ? 'Pause' : 'Play'} onPress={onPlay} />
-          : <Text key="replay-play" dimColor>Play</Text>}
+          ? pillButton($, e, { key: 'replay-play', label: playing ? 'Pause' : 'Play', variant: playing ? 'primary' : 'secondary', onPress: onPlay })
+          : disabledControl($, e, 'replay-play', 'Play')}
         {step('replay-next', 'Next ›', index < last ? shown.posts[index + 1]!.seq : undefined)}
         {step('replay-last', 'Last', index < last ? shown.posts[last]!.seq : undefined)}
       </Box>

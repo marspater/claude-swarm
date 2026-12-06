@@ -274,25 +274,29 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
 
   if (status === 'working') {
     extraCss = '.pulse{opacity:0}'
-    animTarget = '.pulse'
+    animTarget = '.pulse,.core-dot'
     animCss =
-      `.pulse{transform-box:fill-box;transform-origin:center;animation:sw-pulse 2.8s ${easeOut} ${delayOf(2800)} infinite}` +
-      '@keyframes sw-pulse{0%{transform:scale(.96);opacity:0}18%{opacity:.46}82%,100%{transform:scale(1.34);opacity:0}}'
+      `.pulse{transform-box:fill-box;transform-origin:center;animation:sw-pulse 2.6s ${easeOut} ${delayOf(2600)} infinite}` +
+      `.core-dot{transform-box:fill-box;transform-origin:center;animation:sw-core 2.6s ${easeInOut} ${delayOf(2600)} infinite}` +
+      '@keyframes sw-pulse{0%{transform:scale(.96);opacity:0}18%{opacity:.52}82%,100%{transform:scale(1.34);opacity:0}}' +
+      '@keyframes sw-core{0%,100%{transform:scale(1)}45%{transform:scale(1.06)}}'
     glyph =
       `<path class="pulse" d="${DOT_HEX_FILL}" fill="none" stroke="${color}" stroke-width="1.15" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>` +
-      `<path d="${DOT_HEX_FILL}" fill="${color}"/>` +
-      '<circle cx="5.1" cy="4.8" r=".7" fill="#fff" opacity=".4"/>'
+      `<path class="core-dot" d="${DOT_HEX_FILL}" fill="${color}"/>` +
+      '<circle cx="5.1" cy="4.8" r=".7" fill="#fff" opacity=".44"/>'
   } else if (status === 'coordinating') {
     extraCss = '.aura{opacity:0}'
-    animTarget = '.aura'
+    animTarget = '.aura,.coord-core'
     animCss =
-      `.aura{transform-box:fill-box;transform-origin:center;animation:sw-aura 3.4s ${easeOut} ${delayOf(3400)} infinite}` +
-      '@keyframes sw-aura{0%{transform:scale(.95);opacity:0}20%{opacity:.48}82%,100%{transform:scale(1.18);opacity:0}}'
+      `.aura{transform-box:fill-box;transform-origin:center;animation:sw-aura 3.2s ${easeOut} ${delayOf(3200)} infinite}` +
+      `.coord-core{transform-box:fill-box;transform-origin:center;animation:sw-ccore 3.2s ${easeInOut} ${delayOf(3200)} infinite}` +
+      '@keyframes sw-aura{0%{transform:scale(.95);opacity:0}20%{opacity:.52}82%,100%{transform:scale(1.18);opacity:0}}' +
+      '@keyframes sw-ccore{0%,100%{transform:scale(1)}50%{transform:scale(1.07)}}'
     glyph =
       `<path class="aura" d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.15" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>` +
       `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-opacity=".55" stroke-width="1.15" stroke-linejoin="round"/>` +
-      `<path d="M6 3.1L8.9 6L6 8.9L3.1 6Z" fill="${color}"/>` +
-      '<circle cx="5.4" cy="5.2" r=".55" fill="#fff" opacity=".35"/>'
+      `<path d="M6 3.1L8.9 6L6 8.9L3.1 6Z" class="coord-core" fill="${color}"/>` +
+      '<circle cx="5.4" cy="5.2" r=".55" fill="#fff" opacity=".38"/>'
   } else if (status === 'waiting') {
     animTarget = '.breathe'
     animCss =
@@ -492,7 +496,7 @@ export function progressBar(
       ? `<clipPath id="bf"><rect x="0" y="0" width="${fillW}" height="6" rx="3"/></clipPath>`
       : '') +
     (glowing
-      ? '<linearGradient id="sg" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#fff" stop-opacity="0"/><stop offset="45%" stop-color="#fff" stop-opacity=".58"/><stop offset="65%" stop-color="#fff" stop-opacity=".42"/><stop offset="100%" stop-color="#fff" stop-opacity="0"/></linearGradient>'
+      ? '<linearGradient id="sg" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#fff" stop-opacity="0"/><stop offset="28%" stop-color="#fff" stop-opacity=".22"/><stop offset="52%" stop-color="#fff" stop-opacity=".62"/><stop offset="76%" stop-color="#fff" stop-opacity=".2"/><stop offset="100%" stop-color="#fff" stop-opacity="0"/></linearGradient>'
       : '') +
     '</defs>'
 
@@ -575,4 +579,13 @@ export function attentionIconOf(kind: string, tone: string | undefined): 'warn' 
   if (tone === 'error') return 'error'
   if (tone === 'warning') return 'warn'
   return 'info'
+}
+
+export function detailIconOf(detail: string, status: string, isBroken: boolean): SemanticIconKind {
+  if (detail.includes('NOT PASSED') || detail.includes('NOT VERIFIED') || isBroken || status === 'killed') return 'error'
+  if (detail.includes('VERIFIED')) return 'pass'
+  if (detail.includes('READY') || detail === 'reported ready') return 'ready'
+  if (detail === 'its token budget is spent') return 'paused'
+  if (detail === 'No outcome recorded') return 'info'
+  return 'warn'
 }
