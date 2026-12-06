@@ -1479,17 +1479,25 @@ def drop_stale(run, project, previous):
                   "which removing it would lose", file=sys.stderr)
 
 
-def remove_symlinks(folder, symlinks):
+def swarm_link(folder, name, project):
+    """Whether FOLDER/NAME is still the link `apply_symlinks` made from PROJECT: a link the user replaced, or a file or
+    folder put in its place, is the checkout's own content."""
+    if not isinstance(name, str) or name in ("", ".", "..") or "/" in name or os.sep in name or not project:
+        return False  # a top-level name, as `validate_symlinks` let it in: nothing else is ever looked for
+    try:
+        return os.readlink(Path(folder) / name) == str(Path(project) / name)
+    except OSError:
+        return False
+
+
+def remove_symlinks(folder, symlinks, project):
     """Take the --symlink links out of FOLDER, a checkout's project folder, so that Git reads the checkout as it made
-    it. Only ever a link, never what it points to; one that cannot be removed stays, and the checkout is then kept as
-    one holding a file of its own."""
+    it. Only ever a link Swarm made from PROJECT, never what it points to; one that cannot be removed stays, and the
+    checkout is then kept as one holding a file of its own."""
     for name in symlinks or ():
-        if not isinstance(name, str) or name in ("", ".", "..") or "/" in name or os.sep in name:
-            continue  # a top-level name, as `validate_symlinks` let it in: nothing else is ever looked for
-        link = Path(folder) / name
         try:
-            if link.is_symlink():
-                link.unlink()
+            if swarm_link(folder, name, project):
+                (Path(folder) / name).unlink()
         except OSError:
             pass
 
@@ -1503,7 +1511,7 @@ def unlink_candidate(candidate):
         Path(folder).resolve().relative_to(Path(worktree).resolve())
     except (ValueError, OSError):
         return
-    remove_symlinks(folder, candidate["symlinks"])
+    remove_symlinks(folder, candidate["symlinks"], candidate.get("project"))
 
 
 def plan_symlinks(plan):
@@ -2107,7 +2115,7 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
                 verdicts.setdefault(index, (False, "the base could not be checked: %s" % error))
         finally:
             if work is not None:
-                remove_symlinks(work, symlinks)
+                remove_symlinks(work, symlinks, project)
             if baseline.exists():
                 git(project, "worktree", "remove", "--force", str(baseline), optional=True)
             # Gone, or never a worktree (Git could not add it) and so removed with the temporary folder.
@@ -2148,12 +2156,14 @@ def failure_digest(log, roots):
     return hashlib.sha256(printed.encode()).hexdigest()
 
 
-def start_check(project, command, log, output_dir, root):
+def start_check(project, command, log, output_dir, root, links=()):
     """How COMMAND ended in PROJECT as its commit holds it: {"exit": code, "log": LOG, "digest": its failure's, as
     `failure_digest` gives it with ROOT, PROJECT's checkout, taken out}, or {"skipped": why} when the folder is already
     edited or the check is no quick one; "changed" names files it left changed."""
     # Only the commit's own files are the start: a folder already edited would be measured as the run's work is.
-    edited = pending_changes(project)
+    # LINKS, the --symlink links a throwaway checkout was given, are no edit: Git lists one as untracked when the
+    # ignore rule names a directory only (`node_modules/`), and the gate command was then never measured.
+    edited = [name for name in pending_changes(project) if name not in links]
     if edited:
         return {"skipped": "the folder already differs from its commit in %s"
                 % ", ".join(shown(os.fsdecode(name)) for name in edited[:5])}
@@ -2166,7 +2176,7 @@ def start_check(project, command, log, output_dir, root):
             entry = {"skipped": str(error), "log": str(log)}
     if entry.get("exit"):
         entry["digest"] = failure_digest(log, [str(root), str(Path(root).resolve()), str(output_dir)])
-    left = pending_changes(project)
+    left = [name for name in pending_changes(project) if name not in links]
     if left:  # said, never undone: the files are the user's
         entry["changed"] = [shown(os.fsdecode(name)) for name in left[:8]]
     return entry
@@ -2191,8 +2201,9 @@ def start_apart(run, project, head, commands, measure, symlinks=()):
             if not folder.is_dir():
                 raise ValueError("the project folder is not in commit %s" % head[:12])
             apply_symlinks(project, folder, symlinks)  # as the gate's own checkout has them; removed with the checkout
+            links = {os.fsencode(os.path.relpath(folder / name, work)) for name in symlinks}
             for command in commands:
-                entries[command] = measure(command, folder, work)
+                entries[command] = measure(command, folder, work, links)
                 entries[command].pop("changed", None)  # in a checkout thrown away: nothing of the user's
         except (OSError, ValueError) as error:
             for command in commands:
@@ -2228,9 +2239,9 @@ def start_checks(run, project, commands, onto=None, apart=(), symlinks=()):
     # One output folder for the sequence, as `test` gives a candidate's checks one: what a check leaves there for the
     # next is there on both sides.
     with tempfile.TemporaryDirectory(dir=run, prefix="start-output-") as output_dir:
-        def measure(command, folder, root):
+        def measure(command, folder, root, links=()):
             log = logs / ("start-%s-check%02d.log" % (head[:12], len(record["checks"]) + 1))
-            record["checks"][command] = start_check(folder, command, log, output_dir, root)
+            record["checks"][command] = start_check(folder, command, log, output_dir, root, links)
             return record["checks"][command]
 
         todo = [command for command in commands if command not in record["checks"]]
@@ -2875,7 +2886,7 @@ def run_gate_commands(run, project, gate, cmds, base, folder):
     try:
         results, _ = run_checks(synthetic, logs, number, output_dir, timeout, deadline, on_start, detached=True)
     finally:
-        remove_symlinks(folder, symlinks)  # before the checkout is read for what the commands changed
+        remove_symlinks(folder, symlinks, project)  # before the checkout is read for what the commands changed
     work = run / f"gate-{name}"
     settle(results, {}, gate_started_failing(run, project, commit, results,
                                              [str(work), str(work.resolve()), str(output_dir)]))

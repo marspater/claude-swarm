@@ -2723,8 +2723,9 @@ def unanswered(members, posts):
         # A worker's READY is its answer to what the coordinator asked of it before: the rework it was sent back for is
         # in the report, and `readiness` held the old READY back until now. Read off the post's kind and its sender,
         # never its words. A member's own question to a peer still closes only by its number.
+        # A confirmed finding is a READY in the coordinator's name: it answers for its subject, the investigator.
         if post.get("kind") == "ready":
-            pending.pop((COORDINATOR, responder), None)
+            pending.pop((COORDINATOR, successor(post.get("subject", sender), members)), None)
         for recipient in post.get("to") or ():  # `readiness` reads a READY about to be posted, addressed to nobody yet
             target = successor(recipient, members)
             if asking and target in members and not members[target].get("killed"):
@@ -4353,10 +4354,12 @@ def prune(root, args):
                         # Asked before anything is removed, so a dry run reports exactly what a prune would do.
                         # A candidate's --symlink links are Swarm's own, not a file the checkout holds: Git lists one
                         # as untracked, or as ignored when a rule names it without a slash. They go only with the checkout.
+                        # Only while still the link Swarm made: a file or other link put in its place is the user's.
                         links = {mark + os.fsencode(os.path.relpath(
                             os.path.join(os.path.realpath(str(linked[name].get("path"))), link), os.path.realpath(path)))
                                  for link in (linked[name]["symlinks"] if is_integration and name in linked else ())
-                                 if isinstance(link, str) for mark in (b"?? ", b"!! ")}
+                                 if verify.swarm_link(str(linked[name].get("path")), link, linked[name].get("project"))
+                                 for mark in (b"?? ", b"!! ")}
                         if os.path.realpath(path) not in known:
                             print("kept %s: Git does not know it as a worktree" % path)
                         elif not ours and (
@@ -6712,9 +6715,10 @@ def main(argv):
                       "such as {\"%s\": \"resolved\"}" % (", ".join(new), new[0]))
             if stuck:
                 print("paused: %s. The coordinator asks the user how to go on" % stuck)
-            if cmd == "post" and post.get("re") and sender != COORDINATOR:
+            if cmd == "post" and post.get("re"):
                 # An answer by number may settle the coordinator's question that held this member's READY back
-                # (`readiness`): the team may be complete again, with no new READY to say so.
+                # (`readiness`), and so may the coordinator withdrawing it: the team may be complete again, with no
+                # new READY to say so.
                 run_plan(sender)
 
         elif cmd in {"ready", "revise"}:

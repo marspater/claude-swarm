@@ -7909,6 +7909,37 @@ class M2BoardTests(unittest.TestCase):
         run(d, "ready", "w", stdin="again")
         assert now() == (True, ["question"])
 
+    def test_a_confirmed_finding_answers_the_coordinators_question_to_the_investigator(self):
+        d, _, _ = self._git_project()
+        run(d, "member", "inv", "profile=investigator", "writes=0")
+        run(d, "post", "coordinator", "--ask", "@inv where does the leak start?")
+        run(d, "ready", "inv", stdin="Found: the cache never evicts.")
+        run(d, "confirm", "inv", str(board_posts(d)[-1]["seq"]))
+        # The confirmed READY is the coordinator's, about the investigator: it settles the question it was put.
+        report = json.loads(run(d, "attention", "--json"))
+        assert [item for item in report["items"] if item["kind"] == "question"] == [], report["items"]
+        assert report["members"]["inv"]["ready"] is True, report["members"]["inv"]
+
+    def test_the_coordinator_withdrawing_its_question_dispatches_the_plan(self):
+        d, project, git = self._git_project("detached_checks=off")
+        run(d, "member", "w")
+        git("switch", "-q", "-c", "w")
+        with open(os.path.join(project, "w.py"), "w") as f:
+            f.write("two\n")
+        git("add", "w.py")
+        git("commit", "-q", "-m", "w")
+        commit = git("rev-parse", "HEAD")
+        git("switch", "-q", "main")
+        run(d, "ready", "w", commit, stdin="done")
+        run(d, "post", "coordinator", "--ask", "@w is the fixture right?")
+        question = board_posts(d)[-1]["seq"]
+        subprocess.run([sys.executable, VERIFY, d, project, "prepare", "isolated", "--when-ready", "--check", "true"],
+                       check=True, capture_output=True, text=True)
+        verification = os.path.join(d, "verification.json")
+        assert not os.path.exists(verification)  # the open question holds the READY back
+        run(d, "post", "coordinator", "--re=%d" % question, stdin="never mind")
+        assert os.path.exists(verification)
+
     def test_owes_prepare_notice_quiet_and_approve(self):
         d, project, _ = self._git_project("accept=user close=user")
         run(d, "member", "w")

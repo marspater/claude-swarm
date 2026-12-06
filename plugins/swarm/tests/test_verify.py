@@ -5158,6 +5158,9 @@ class GateChecks(unittest.TestCase):
         out = run(*base, "prepare", "isolated", "--when-ready", "--check", "true", "--gate", "test -e node_modules/ok",
                   "--symlink", "node_modules")
         self.assertNotIn("START CHECK FAILS", out)  # measured apart, in a checkout that has the folder too
+        # Measured, not skipped: under `node_modules/` Git lists the link as untracked, and that read as an edit.
+        measured = json.loads((board / "start-checks.json").read_text())["checks"]["test -e node_modules/ok"]
+        self.assertEqual(measured.get("exit"), 0, measured)
         git = ["git", "-C", str(proj)]
         subprocess.run([*git, "checkout", "-q", "-b", "work"], check=True, capture_output=True)
         commit = self._commit(proj, "a.py", "x = 1\n")
@@ -5860,6 +5863,79 @@ class M4VerifyTests(unittest.TestCase):
         run(sys.executable, SCRIPTS / "board.py", swarm, "prune")
         assert not work.exists()
         assert (proj / "node_modules" / "kept").exists() and (proj / "vendor" / "kept").exists()
+
+    def _linked_candidate(self, *extra):
+        """A run with a ready worker and an isolated candidate linking node_modules and vendor: (proj, d, git, prep)."""
+        proj_str, d, git = self._git_project("detached_checks=off")
+        proj = Path(proj_str)
+        (proj / ".gitignore").write_text(".swarm\nnode_modules/\nvendor\n")
+        for name in ("node_modules", "vendor", "other"):
+            (proj / name).mkdir()
+            (proj / name / "kept").write_text("x\n")
+        git("add", ".gitignore")
+        git("commit", "-q", "-m", "ignore")
+        run(sys.executable, SCRIPTS / "board.py", d, "member", "w1")
+        git("checkout", "-q", "-b", "w1-br")
+        (proj / "a.py").write_text("x = 1\n")
+        git("add", "a.py")
+        git("commit", "-q", "-m", "w1 change")
+        rev = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-")
+        run(sys.executable, SCRIPTS / "board.py", d, "ready", "w1", rev, text="done")
+        prep = json.loads(run(sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+                              "--symlink", "node_modules", "--symlink", "vendor", "--check", "true"))
+        return proj, d, git, prep
+
+    def test_prune_keeps_what_replaced_a_candidates_link(self):
+        proj, d, _, prep = self._linked_candidate()
+        work = Path(prep["path"])
+        state_path = Path(d) / "members.json"
+        state = json.loads(state_path.read_text())
+        state["closed"] = True
+        state_path.write_text(json.dumps(state))
+        swarm = Path(d).parent
+        prune = lambda *a: run(sys.executable, SCRIPTS / "board.py", swarm, "prune", *a)
+        made = {name: os.readlink(work / name) for name in ("node_modules", "vendor")}
+        # A file of the user's where the link was is no link of Swarm's: it is not read past, nor removed.
+        (work / "node_modules").unlink()
+        (work / "node_modules").write_text("mine\n")
+        for args in (("--dry-run",), ()):
+            out = prune(*args)
+            assert "kept" in out and "remove worktree" not in out, out
+            assert (work / "node_modules").read_text() == "mine\n"
+        # Nor is a link to another folder, put where Swarm's was.
+        (work / "node_modules").unlink()
+        os.symlink(made["node_modules"], str(work / "node_modules"))
+        (work / "vendor").unlink()
+        os.symlink(str(proj / "other"), str(work / "vendor"))
+        out = prune()
+        assert "kept" in out and os.readlink(work / "vendor") == str(proj / "other"), out
+        # Swarm's own links again: the checkout goes, and nothing they point to.
+        (work / "vendor").unlink()
+        os.symlink(made["vendor"], str(work / "vendor"))
+        prune()
+        assert not work.exists()
+        assert all((proj / name / "kept").exists() for name in ("node_modules", "vendor", "other"))
+
+    def test_a_superseded_checkout_keeps_a_link_that_replaced_its_own(self):
+        proj, d, git, prep = self._linked_candidate()
+        work = Path(prep["path"])
+        (work / "vendor").unlink()
+        os.symlink(str(proj / "other"), str(work / "vendor"))
+        (work / "note.txt").write_text("mine\n")
+        git("checkout", "-q", "w1-br")
+        (proj / "b.py").write_text("y = 1\n")
+        git("add", "b.py")
+        git("commit", "-q", "-m", "w1 again")
+        rev = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-")
+        run(sys.executable, SCRIPTS / "board.py", d, "ready", "w1", rev, text="again")
+        again = json.loads(run(sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+                               "--symlink", "node_modules", "--symlink", "vendor", "--check", "true"))
+        assert again["candidate"] != prep["candidate"]
+        # Kept for note.txt, and the replacement link with it: only Swarm's own link was taken out.
+        assert (work / "note.txt").exists() and os.readlink(work / "vendor") == str(proj / "other")
+        assert not os.path.lexists(work / "node_modules")
 
     def test_prepare_symlink_keep_standing_and_baseline_diff(self):
         proj_str, d, git = self._git_project("detached_checks=off")
