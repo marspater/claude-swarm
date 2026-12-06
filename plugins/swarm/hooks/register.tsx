@@ -7,9 +7,9 @@ import { COMMITTING, COORDINATOR_READ, RUN, boardCalls, type ParsedBoardCall, ru
 import { APPROVE_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, blocksRelativeBoardLimit, capAllows, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
-import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator } from './roster'
+import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength } from './text'
-import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf } from './palette'
+import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
@@ -1106,6 +1106,37 @@ function resolveGitRoot($: EngineInterface, realCwd: string): Promise<string | u
 
 /** A member's tool call as the guard reads it: plain values, read off the event once. */
 type MemberCall = { agentId: string; tool: string; target: string; command: string; isBackground: boolean }
+// A folder that is itself a worktree, and the main checkout it lies under: "/app/.claude/worktrees/c" → "/app";
+// rejects "/app/.claude/worktrees/c/src" and "/app".
+// https://regex101.com/?flavor=javascript&regex=%5E%28.%2B%29%5C%2F%5C.claude%5C%2Fworktrees%5C%2F%5B%5E%2F%5D%2B%24&flags=gm&testString=%2Fapp%2F.claude%2Fworktrees%2Fc%0A%2Fapp%2F.claude%2Fworktrees%2Fc%2Fsrc%0A%2Fapp
+const OWN_WORKTREE = /^(.+)\/\.claude\/worktrees\/[^/]+$/
+// A folder in or under a worktree, and the main checkout: "/app/.claude/worktrees/c" → "/app", "/app/.claude/worktrees/c/src" → "/app";
+// rejects "/app/src".
+// https://regex101.com/?flavor=javascript&regex=%5E%28.%2B%3F%29%5C%2F%5C.claude%5C%2Fworktrees%5C%2F%5B%5E%2F%5D%2B&flags=gm&testString=%2Fapp%2F.claude%2Fworktrees%2Fc%0A%2Fapp%2F.claude%2Fworktrees%2Fc%2Fsrc%0A%2Fapp%2Fsrc
+const UNDER_WORKTREE = /^(.+?)\/\.claude\/worktrees\/[^/]+/
+// A path inside a worktree, from the checkout: ".claude/worktrees/agent-a1/src/x.ts" → ("agent-a1", "src/x.ts");
+// rejects ".claude/worktrees/agent-a1" and "src/x.ts".
+// https://regex101.com/?flavor=javascript&regex=%5E%5C.claude%5C%2Fworktrees%5C%2F%28%5B%5E%2F%5D%2B%29%5C%2F%28.%2A%29%24&flags=gm&testString=.claude%2Fworktrees%2Fagent-a1%2Fsrc%2Fx.ts%0A.claude%2Fworktrees%2Fagent-a1%0Asrc%2Fx.ts
+const IN_WORKTREE = /^\.claude\/worktrees\/([^/]+)\/(.*)$/
+// The worktree folder Swarm makes for a member, and its agent id: "agent-a1" → "a1"; rejects "feature-x".
+// https://regex101.com/?flavor=javascript&regex=%5Eagent-%28.%2B%29%24&flags=gm&testString=agent-a1%0Afeature-x
+const AGENT_FOLDER = /^agent-(.+)$/
+// The run folder anywhere in a path. Matches ".swarm/x", "svc/.swarm", "svc/.swarm/board"; rejects "svc/.swarmed" and "a.swarm/x".
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5C%2F%29%5C.swarm%28%3F%3A%5C%2F%7C%24%29&flags=gm&testString=.swarm%2Fx%0Asvc%2F.swarm%0Asvc%2F.swarm%2Fboard%0Asvc%2F.swarmed%0Aa.swarm%2Fx
+const SWARM_SEGMENT = /(?:^|\/)\.swarm(?:\/|$)/
+const SWARM_DIR = '.swarm'
+/** TARGET as a path from ROOT: '' for ROOT itself, undefined when it lies outside. */
+function pathWithin(root: string, target: string): string | undefined {
+  if (target === root) return ''
+  return target.startsWith(`${root}/`) ? target.slice(root.length + 1) : undefined
+}
+const COORDINATING = 'coordinating'
+/** What the coordinator's card says of an open run when the roster says nothing of it, and the icon beside it. */
+function coordinatorStatus(isPaused: boolean, attention: number): { detail: string; icon: SemanticIconKind } {
+  if (isPaused) return { detail: 'run paused', icon: 'paused' }
+  if (attention) return { detail: `${counted(attention, 'item')} to look at`, icon: 'warn' }
+  return { detail: COORDINATING, icon: 'ready' }
+}
 /**
  * What the roster says of one file a member writes: a refusal, or nothing. RAW_TARGET is an Edit, Write or NotebookEdit
  * path, or with VIA_BASH one target `bashWriteTargets` read off a Bash command: that one may lie in a cache or
@@ -1130,32 +1161,20 @@ async function checkMemberWritePath(
   const realCwd = await resolveRealPath($, normCwd)
   const absTarget = rawTarget.startsWith('/') ? rawTarget : `${realCwd}/${rawTarget}`
   const realTarget = await resolveRealPath($, absTarget)
-  let rel = realTarget === realCwd
-    ? ''
-    : realTarget.startsWith(`${realCwd}/`)
-      ? realTarget.slice(realCwd.length + 1)
-      : undefined
+  let rel = pathWithin(realCwd, realTarget)
   if (rel === undefined) {
     // A coordinator in a worktree of its own has the members' worktrees beside its folder, under
     // the main checkout: they are guarded there as they are under this one.
-    const wtMain = /^(.+)\/\.claude\/worktrees\/[^/]+$/.exec(realCwd)?.[1]
-    if (wtMain && (realTarget === wtMain || realTarget.startsWith(`${wtMain}/`))) {
-      if (realTarget.startsWith(`${wtMain}/.claude/worktrees/`) || isIsolated) {
-        rel = realTarget === wtMain ? '' : realTarget.slice(wtMain.length + 1)
-      }
-    }
+    const wtMain = OWN_WORKTREE.exec(realCwd)?.[1]
+    if (wtMain && (realTarget.startsWith(`${wtMain}/.claude/worktrees/`) || isIsolated)) rel = pathWithin(wtMain, realTarget)
     if (rel === undefined) {
       const link = await $.fs.read(`${normCwd}/.git`).catch(() => '')
       // A linked worktree's main checkout: "gitdir: /src/app/.git/worktrees/w1" → "/src/app"; "gitdir: /src/app/.git" is none.
       // https://regex101.com/?flavor=javascript&regex=%5Egitdir%3A%5Cs%2A%28%5CS.%2A%29%5C%2F%5C.git%5C%2Fworktrees%5C%2F%5B%5E%2F%5D%2B%24&flags=gm&testString=gitdir%3A%20%2Fsrc%2Fapp%2F.git%2Fworktrees%2Fw1%0Agitdir%3A%20%2Fsrc%2Fapp%2F.git
       const main = /^gitdir:\s*(\S.*)\/\.git\/worktrees\/[^/]+$/.exec(link.trim())?.[1]
-      const absMain = main ? (main.startsWith('/') ? normalizePath(main) : normalizePath(`${normCwd}/${main}`)) : undefined
+      const absMain = main && normalizePath(main.startsWith('/') ? main : `${normCwd}/${main}`)
       const realMain = absMain ? await resolveRealPath($, absMain) : undefined
-      if (realMain && (realTarget === realMain || realTarget.startsWith(`${realMain}/`))) {
-        if (realTarget.startsWith(`${realMain}/.claude/worktrees/`) || isIsolated) {
-          rel = realTarget === realMain ? '' : realTarget.slice(realMain.length + 1)
-        }
-      }
+      if (realMain && (realTarget.startsWith(`${realMain}/.claude/worktrees/`) || isIsolated)) rel = pathWithin(realMain, realTarget)
     }
   }
   let isOutside = false
@@ -1164,19 +1183,19 @@ async function checkMemberWritePath(
     // A project below its repository's root (a monorepo's service): the rest of the repository is guarded too.
     // paths= are read from the project folder, so no claim covers a path out there, and it is named from the root.
     const gitRoot = await resolveGitRoot($, realCwd)
-    if (gitRoot && (realTarget === gitRoot || realTarget.startsWith(`${gitRoot}/`))) {
-      rel = realTarget === gitRoot ? '' : realTarget.slice(gitRoot.length + 1)
+    rel = gitRoot ? pathWithin(gitRoot, realTarget) : undefined
+    if (gitRoot && rel !== undefined) {
       isOutside = true
-      inProject = realCwd.startsWith(`${gitRoot}/`) ? realCwd.slice(gitRoot.length + 1) : ''
+      inProject = pathWithin(gitRoot, realCwd) ?? ''
     }
   }
   // An isolated writer's paths= are relative to its own worktree, not to the shared checkout.
-  const inWorktree = rel === undefined ? null : /^\.claude\/worktrees\/([^/]+)\/(.*)$/.exec(rel)
+  const inWorktree = rel === undefined ? null : IN_WORKTREE.exec(rel)
   let foreign: string | undefined
   if (inWorktree) {
     // Its own only: not a worktree at all for a member of the shared checkout, and not the one
     // whose folder carries another member's agent id.
-    const folder = /^agent-(.+)$/.exec(inWorktree[1]!)?.[1]
+    const folder = AGENT_FOLDER.exec(inWorktree[1]!)?.[1]
     const owner = folder === undefined ? undefined
       : Object.entries(members).find(([name, other]) => name !== memberName && other.id === folder)?.[0]
     const ownId = member.id ?? call.agentId
@@ -1191,12 +1210,12 @@ async function checkMemberWritePath(
       isOutside = false
     }
   }
-  if (!inWorktree && isIsolated && rel !== undefined && rel !== '.swarm' && !rel.startsWith('.swarm/')) {
+  if (!inWorktree && isIsolated && rel !== undefined && pathWithin(SWARM_DIR, rel) === undefined) {
     foreign = `@${memberName} is isolated to its own worktree (.claude/worktrees/agent-${member.id ?? call.agentId}/) and cannot edit "${rel}" in the shared checkout.`
   }
   // A path outside the repository (/tmp, /dev/null, the home folder) is no one's claim: nothing below refuses it.
   if (rel !== undefined) {
-    if (rel === '.swarm' || rel.startsWith('.swarm/') || (isOutside && /(?:^|\/)\.swarm(?:\/|$)/.test(rel))) {
+    if (pathWithin(SWARM_DIR, rel) !== undefined || (isOutside && SWARM_SEGMENT.test(rel))) {
       // A specialist has the board tool alone; a worker, a designer and a verifier have the board command as well.
       return { deny: `Direct edits inside .swarm/ are not allowed. ${SPECIALISTS.includes(member.profile ?? '') ? 'Use the board tool to read or post.' : 'Read and post with the board tool, or the board command (board.py) in Bash.'}` }
     }
@@ -1220,7 +1239,7 @@ async function checkMemberWritePath(
       }
     }
     const ownPaths = parsePaths(member.paths)
-    if (!isCache && ownPaths.length > 0 && (isOutside || !ownPaths.some(p => pathCovers(p, rel)))) {
+    if (!isCache && ownPaths.length && (isOutside || !ownPaths.some(p => pathCovers(p, rel)))) {
       return { deny: `@${memberName} may only edit its claimed paths (${ownPaths.join(', ')}), not "${rel}".${askHint}` }
     }
   }
@@ -1261,7 +1280,7 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
     if (cwd) {
       // An isolated member's shell starts in its own worktree, which Git puts under the main checkout: beside the
       // coordinator's folder when that is a worktree too ("/app/.claude/worktrees/c" → "/app").
-      const main = /^(.+?)\/\.claude\/worktrees\/[^/]+/.exec(cwd)?.[1] ?? cwd
+      const main = UNDER_WORKTREE.exec(cwd)?.[1] ?? cwd
       const shellCwd = isIsolated ? `${main}/.claude/worktrees/agent-${member.id ?? call.agentId}` : cwd
       const { targets, unreadable, trees = [] } = bashWriteTargets(command, shellCwd)
       // Refused for every member: an unread target may be `.swarm/`, another member's claim or another worktree.
@@ -1270,7 +1289,7 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
       }
       for (const target of targets) {
         const checked = await checkMemberWritePath($, call, memberName, member, members, isIsolated, isShared, cwd, target, true, trees.includes(target))
-        if (checked.deny !== undefined) return checked
+        if (checked.deny) return checked
       }
     }
     // A commit the guard cannot read (a script, a tool that commits) still moves HEAD. A background
@@ -6742,10 +6761,8 @@ export const register: Register = on => {
         // what the run needs of it now. Without them its card had one line and no status where every other has both.
         const isCoordinator = member.role === 'coordinator'
         const planLine = isCoordinator ? `owns the run · ${counted(shown.members.filter(other => other.role !== 'coordinator').length, 'member')}` : plan
-        const detail = member.detail !== '' || !isCoordinator || shown.isClosed ? member.detail
-          : shown.isPaused ? 'run paused'
-            : shown.attention.length > 0 ? `${counted(shown.attention.length, 'item')} to look at`
-              : 'coordinating'
+        const own = isCoordinator && !member.detail && !shown.isClosed ? coordinatorStatus(Boolean(shown.isPaused), shown.attention.length) : undefined
+        const detail = own?.detail ?? member.detail
 
         // The coordinator's conversation is this session's main one, and only for a run it drives or drove.
         const canOpenTalk = member.role === 'coordinator' ? hasMainTalk : member.id !== undefined && member.status !== 'killed'
@@ -6755,16 +6772,15 @@ export const register: Register = on => {
         const summaryLines = last ? bodyOf(last).split('\n').slice(0, summaryCount).filter(l => l.trim() !== '').join(' · ') : ''
         const meta = metaOf(member)
         const memberSpend = spentBy(member)
-        const detailColor = member.status === 'closed' || member.detail.startsWith('Last report:')
+        const detailColor = member.status === 'closed' || member.detail.startsWith(LAST_REPORT)
           ? (member.detail.includes('NOT PASSED') || member.detail.includes('NOT VERIFIED') ? 'error'
             : member.detail.includes('VERIFIED') || member.detail.includes('READY') ? 'success'
               : member.detail.includes('PARTIAL PASS') || member.detail.includes('Partial pass') || member.detail.includes('REVISE') || member.detail.includes('SHUTDOWN') ? 'warning'
                 : undefined)
           : isBroken || member.status === 'killed' ? 'error'
-            : detail === 'reported ready' || detail === 'coordinating' ? 'success'
+            : detail === 'reported ready' || detail === COORDINATING ? 'success'
               : 'warning'
-        const detailIcon = !isCoordinator || detail === member.detail ? detailIconOf(detail, member.status, isBroken)
-          : detail === 'coordinating' ? 'ready' : shown.isPaused ? 'paused' : 'warn'
+        const detailIcon = own?.icon ?? detailIconOf(detail, member.status, isBroken)
         const identity = (
           <Text wrap="truncate-end">
             <Text weight="semibold" color={hue} strikethrough={member.status === 'killed'}>@{member.name}</Text>
@@ -6795,14 +6811,14 @@ export const register: Register = on => {
         // Rich surfaces render an exact 2-line context block (padded with non-breaking space when fewer)
         // and place detail/verdict aligned opposite the action pills in the footer so every card border shares
         // the exact same compact height as @coordinator across all window widths.
-        const detailInBody = detail !== '' && showCoordinatorUnavailable
-        const showFooterDetail = HeaderArt !== undefined && detail !== '' && !detailInBody
+        const detailInBody = Boolean(detail) && showCoordinatorUnavailable
+        const showFooterDetail = HeaderArt !== undefined && Boolean(detail) && !detailInBody
         const handoverFile = typeof member.handover === 'number' && member.handover > 0
           ? `${shown.dir}/handovers/${member.name}-${member.handover}.json`
           : undefined
         const contextRows: { key: string; text: string; color?: typeof detailColor; dim?: boolean; tabular?: boolean }[] = []
         if (detailInBody) contextRows.push({ key: 'detail', text: detail, color: detailColor, dim: member.status === 'closed' && detailColor === undefined })
-        if (member.status !== 'killed' && planLine !== '') contextRows.push({ key: 'plan', text: planLine, dim: true })
+        if (member.status !== 'killed' && planLine) contextRows.push({ key: 'plan', text: planLine, dim: true })
         if (last !== undefined) contextRows.push({ key: 'last', text: `#${last.seq}${summaryLines ? `  ${summaryLines}` : ''}`, dim: true, tabular: true })
         const bodyLimit = handoverFile ? 1 : 2
         const visibleRows = HeaderArt ? contextRows.slice(0, bodyLimit) : contextRows
@@ -6854,7 +6870,7 @@ export const register: Register = on => {
               </Box>
             ) : identity}
             {!HeaderArt && status}
-            {!HeaderArt && detail !== '' && (
+            {!HeaderArt && Boolean(detail) && (
               <Text color={detailColor} dimColor={member.status === 'closed' && detailColor === undefined} wrap="truncate-end">{detail}</Text>
             )}
             {HeaderArt && (
@@ -6875,7 +6891,7 @@ export const register: Register = on => {
                 ))}
               </Box>
             )}
-            {!HeaderArt && member.status !== 'killed' && planLine !== '' && <Text size="caption" dimColor wrap="truncate-end">{planLine}</Text>}
+            {!HeaderArt && member.status !== 'killed' && Boolean(planLine) && <Text size="caption" dimColor wrap="truncate-end">{planLine}</Text>}
             {!HeaderArt && last !== undefined && (
               <Text size="caption" dimColor tabular wrap="truncate-end">
                 {`#${last.seq}${summaryLines ? `  ${summaryLines}` : ''}`}

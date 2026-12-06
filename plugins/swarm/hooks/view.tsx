@@ -66,7 +66,7 @@ export type AnyRenderEvent = ResolveInput
 /**
  * The pane's controls share one pill, so every one has the same height and chrome:
  * - an action is the pill (`pillButton`), primary when it is the step to take or a toggle that is on;
- * - a step that cannot be taken now is the same pill, dimmed (`disabledControl`);
+ * - a step that cannot be taken now is that pill's empty outline, as tall as the pills beside it (`disabledControl`);
  * - a tab is a pill inside the one bordered bar that holds the tabs, centred (`TAB_BAR`);
  * - a label that does nothing has no pill at all.
  */
@@ -109,8 +109,8 @@ export function rowLabel($: EngineInterface, e: AnyRenderEvent, label: string) {
 /**
  * A step that cannot be taken now: an empty outline the size of the pill it is when it can. In the app a bordered box
  * pads itself 12px above and below unless told otherwise, so it has no vertical padding and its row stretches it
- * (`STEP_ROW`; the host has no `alignSelf: 'stretch'`) to the height the pills beside it set, whatever the app's density. `minHeight` is only the floor for
- * a row that holds no pill, under a pill's height at every line height the app has. `single` is a pill's own corner
+ * (`STEP_ROW`; the host has no `alignSelf: 'stretch'`) to the height the pills beside it set, whatever the app's density.
+ * `minHeight` is only the floor for a row that holds no pill, under a pill's height at every line height the app has. `single` is a pill's own corner
  * (`round` is rounder).
  * A terminal draws no such outline, so there it is the host's button, dimmed. The key is `off-<key>`, so nothing
  * looking for the step itself finds a button to press.

@@ -1479,7 +1479,7 @@ def drop_stale(run, project, previous):
                   "which removing it would lose", file=sys.stderr)
 
 
-def swarm_link(folder, name, project):
+def swarm_link(folder: "str | Path", name: object, project: "str | Path | None") -> bool:
     """Whether FOLDER/NAME is still the link `apply_symlinks` made from PROJECT: a link the user replaced, or a file or
     folder put in its place, is the checkout's own content."""
     if not isinstance(name, str) or name in ("", ".", "..") or "/" in name or os.sep in name or not project:
@@ -1490,19 +1490,22 @@ def swarm_link(folder, name, project):
         return False
 
 
-def remove_symlinks(folder, symlinks, project):
+def remove_symlinks(folder: "str | Path", symlinks: "list[str] | tuple[str, ...] | None", project: "str | Path | None") -> None:
     """Take the --symlink links out of FOLDER, a checkout's project folder, so that Git reads the checkout as it made
     it. Only ever a link Swarm made from PROJECT, never what it points to; one that cannot be removed stays, and the
     checkout is then kept as one holding a file of its own."""
     for name in symlinks or ():
+        if not swarm_link(folder, name, project):
+            continue
         try:
-            if swarm_link(folder, name, project):
-                (Path(folder) / name).unlink()
-        except OSError:
-            pass
+            (Path(folder) / name).unlink()
+        except OSError as error:
+            # Not fatal, and not silent: the checkout is kept for the file it then holds, and this says which and why.
+            print(f"The --symlink link {Path(folder) / name} could not be removed ({error.strerror or error}): "
+                  "its checkout is kept", file=sys.stderr)
 
 
-def unlink_candidate(candidate):
+def unlink_candidate(candidate: dict) -> None:
     """`remove_symlinks` in CANDIDATE's own checkout, and only where its folder lies inside its worktree."""
     worktree, folder = candidate.get("worktree"), candidate.get("path")
     if not (candidate.get("symlinks") and worktree and folder):
@@ -1514,12 +1517,12 @@ def unlink_candidate(candidate):
     remove_symlinks(folder, candidate["symlinks"], candidate.get("project"))
 
 
-def plan_symlinks(plan):
+def plan_symlinks(plan: "list[str] | None") -> list[str]:
     """The --symlink names of a recorded plan, as `prepare --when-ready` validated them."""
     return [value for key, _, value in (argument.partition("=") for argument in (plan or [])[1:]) if key == "--symlink"]
 
 
-def validate_symlinks(project, raw_symlinks):
+def validate_symlinks(project: Path, raw_symlinks: "list[str] | tuple[str, ...] | None") -> tuple[str, ...]:
     """Validate --symlink values: ignored top-level folder names in PROJECT, no '..', never .git or .swarm (in any
     case: a volume that ignores case reads .SWARM as the run data)."""
     seen = []
@@ -1536,7 +1539,7 @@ def validate_symlinks(project, raw_symlinks):
     return tuple(seen)
 
 
-def apply_symlinks(project, work, symlinks):
+def apply_symlinks(project: Path, work: Path, symlinks: "list[str] | tuple[str, ...]") -> None:
     """Symlink validated ignored top-level folders from PROJECT into isolated checkout WORK."""
     for name in symlinks:
         if git(work, "ls-files", "--", name):

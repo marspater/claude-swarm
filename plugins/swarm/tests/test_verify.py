@@ -5149,6 +5149,21 @@ class GateChecks(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(self._gate_state(board, "w2")["results"][0]["reason"], "exit")
 
+    def test_a_link_that_cannot_be_removed_is_named_not_swallowed(self):
+        from unittest import mock
+        verify = self._verify()
+        with tempfile.TemporaryDirectory() as tmp:
+            project, work = Path(tmp) / "p", Path(tmp) / "w"
+            (project / "deps").mkdir(parents=True)
+            work.mkdir()
+            os.symlink(str(project / "deps"), str(work / "deps"))
+            err = io.StringIO()
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError(13, "Permission denied")), \
+                    contextlib.redirect_stderr(err):
+                verify.remove_symlinks(work, ["deps"], project)  # still returns: the kept checkout is the consequence
+            self.assertIn("could not be removed (Permission denied)", err.getvalue())
+            self.assertTrue(os.path.islink(work / "deps"))
+
     def test_gate_and_start_checkouts_get_the_plans_symlinks(self):
         proj, board = self._project()
         self._commit(proj, ".gitignore", ".swarm\nnode_modules/\n")

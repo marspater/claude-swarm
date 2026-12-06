@@ -536,7 +536,7 @@ def lock_held(path):
         return False
 
 
-def verification_running(d):
+def verification_running(d: str) -> bool:
     """Whether a verification action holds the lock of run D's checkout: the coordinator's own `commit` among them,
     which runs the repository's commit hooks, for minutes, after the turn that started it has ended."""
     import verify  # late
