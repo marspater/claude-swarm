@@ -3,7 +3,7 @@ import type { Milestone, MilestoneBoundary, Policy, Post } from '../types'
 import { filterAdvisor } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
-import { actsAsAnother, capAllows, commitsInSharedCheckout, hasHiddenBoardLimit, hasHiddenBoardMilestone, resolveRealPath, runsBoardApprove, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, capAllows, commitsInSharedCheckout, coordinatorEdit, hasHiddenBoardLimit, hasHiddenBoardMilestone, resolveRealPath, runsBoardApprove, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
@@ -11,7 +11,7 @@ import { beehivePalette, hairlineDivider, hexDivider, liveIndicator, progressBar
 import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorSpent, checkLabel, checkOf, contextStop, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
-import { asksLiftBudget, bodyOf, briefOf, CAUSES, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
+import { asksLiftBudget, bodyOf, briefOf, CAUSES, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, time: '2026-11-16T14:03:22+0100' })
 
@@ -632,6 +632,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief' | 'addressed'>; expect: string }[]
     policy?: { new: Policy; legacy: Policy }
     wakes?: { name: string; occasion: WakeOccasion; expect: string | null }[]
+    tools?: { counts: [string, number, number][] | null; detail: string }[]
     context_stop?: { kind: string; cap: number | null; stop: number | null }[]
     accept_policy?: { policy: Partial<Policy>; milestones: Milestone[]; boundary: MilestoneBoundary | null; expect: Policy['accept'] }[]
   }
@@ -642,7 +643,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'brief', 'causes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'kind', 'kinds', 'latest', 'outcomes', 'policy', 'question', 'quoted', 'relayed_actions', 'report', 'rulings', 'targets', 'wakes'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'brief', 'causes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'kind', 'kinds', 'latest', 'outcomes', 'policy', 'question', 'quoted', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   for (const [kind, size, expected] of parity.effort ?? []) expect([kind, size, sizedEffort(kind, size || undefined)]).toEqual([kind, size, expected])
@@ -678,6 +679,10 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   }
   if (parity.policy) expect(LEGACY_POLICY).toEqual(parity.policy.legacy)
   for (const one of parity.wakes ?? []) expect([one.name, wakesCoordinator(one.occasion)]).toEqual([one.name, one.expect])
+  // The board parses what this writes: a detail it refuses (counts null) is one the hooks never produce.
+  for (const one of parity.tools ?? []) {
+    if (one.counts) expect(formatToolCounts(new Map(one.counts.map(([name, calls, bytes]) => [name, [calls, bytes]])))).toBe(one.detail)
+  }
   for (const one of parity.context_stop ?? []) expect([one.kind, one.cap, contextStop(one.kind, one.cap ?? undefined)]).toEqual([one.kind, one.cap, one.stop ?? undefined])
   for (const one of parity.accept_policy ?? []) expect(acceptPolicy({ policy: one.policy, milestones: one.milestones, milestone_boundary: one.boundary })).toBe(one.expect)
 })
@@ -2680,4 +2685,31 @@ test('an unread approval post wakes the coordinator with its candidate as the so
   expect(unreadWake([{ seq: 3 }, { seq: 4, approval: { what: 'accept', candidate: 'c1' } }])).toEqual({ triggers: ['unread', 'approval'], sources: ['#3', 'c1'] })
   // a close notice names no candidate: its post is the source
   expect(unreadWake([{ seq: 5, approval: { what: 'close' } }])).toEqual({ triggers: ['unread'], sources: ['#5'] })
+})
+
+test('coordinatorEdit refuses paths inside the project or unresolvable paths and allows outside ones', () => {
+  expect(coordinatorEdit('/project/src/a.ts', '/project')).toContain('Register a worker')
+  expect(coordinatorEdit('/project/.swarm/run/notes.md', '/project')).toContain('Register a worker')
+  expect(coordinatorEdit('src/a.ts', '/project')).toContain('Register a worker')
+  expect(coordinatorEdit('/project/src/../../project/a.ts', '/project')).toContain('Register a worker')
+  expect(coordinatorEdit('/project/../tmp/brief.txt', '/project')).toBeUndefined()
+  expect(coordinatorEdit('/tmp/brief.txt', '/project')).toBeUndefined()
+  expect(coordinatorEdit('/project-other/a.ts', '/project')).toBeUndefined()
+  expect(coordinatorEdit('', '/project')).toContain('could not resolve')
+  expect(coordinatorEdit('$HOME/a.ts', '/project')).toContain('could not resolve')
+})
+
+test('formatToolCounts sorts largest bytes first and caps at 12 entries', () => {
+  const counts = new Map<string, [number, number]>([
+    ['Bash', [1, 900]],
+    ['Read', [3, 41200]],
+  ])
+  expect(formatToolCounts(counts)).toBe('tools=Read:3:41200,Bash:1:900')
+  const many = new Map<string, [number, number]>()
+  for (let i = 1; i <= 15; i++) many.set(`Tool${i}`, [i, i * 100])
+  const formatted = formatToolCounts(many)
+  const parts = formatted.replace(/^tools=/, '').split(',')
+  expect(parts.length).toBe(12)
+  expect(parts[0]).toBe('Tool15:15:1500')
+  expect(parts[11]).toBe('Tool4:4:400')
 })

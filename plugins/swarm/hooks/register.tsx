@@ -4,11 +4,11 @@ import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolC
 
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, boardCalls, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, runsHeldInit, shellQuote } from './command'
-import { APPROVE_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, blocksRelativeBoardLimit, capAllows, hasHiddenBoardLimit, hasHiddenBoardMilestone, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap } from './guard'
+import { APPROVE_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, blocksRelativeBoardLimit, capAllows, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator } from './roster'
-import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength } from './text'
+import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf } from './palette'
 import { MEMBER_BEE_SIZE, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
@@ -385,9 +385,9 @@ function capCwd(member: Roster[string], agentId: string): string | undefined {
 }
 
 /** Whether a member works in the run's shared checkout, as its roster entry or its start says; unknown reads as not. */
-function inSharedCheckout(member: Roster[string], agentId: string, members: Roster): boolean {
+function inSharedCheckout(member: Roster[string], agentId: string, _members?: Roster): boolean {
   const isIsolated = member.isolated === '1' || isolatedAgents.has(agentId)
-  return !isIsolated && (member.isolated === '0' || sharedAgents.has(agentId) || members.coordinator?.backend === 'native')
+  return !isIsolated && (member.isolated === '0' || sharedAgents.has(agentId))
 }
 
 /** How a capped writer reports: a shared-checkout one leaves its edits in place, any other commits them first. */
@@ -551,6 +551,37 @@ const spawnEfforts = new Map<string, string | undefined>()
 const spawnIsolations = new Map<string, string | undefined>()
 const sharedAgents = new Set<string>()
 const isolatedAgents = new Set<string>()
+const actorTools = new Map<string, Map<string, [number, number]>>()
+const stepTools = new Map<string, string>()
+
+function toolResultBytes(answer: ToolCallResult): number {
+  if (typeof answer.text === 'string') return byteLength(answer.text)
+  if ('result' in answer && answer.result !== undefined) {
+    try {
+      return byteLength(typeof answer.result === 'string' ? answer.result : (JSON.stringify(answer.result) ?? ''))
+    } catch {
+      return 0
+    }
+  }
+  return 0
+}
+
+function recordToolCall(actor: string, tool: string, bytes: number): void {
+  let byTool = actorTools.get(actor)
+  if (!byTool) {
+    byTool = new Map()
+    actorTools.set(actor, byTool)
+  }
+  const prev = byTool.get(tool)
+  byTool.set(tool, [(prev?.[0] ?? 0) + 1, (prev?.[1] ?? 0) + Math.max(0, bytes)])
+}
+
+function takeActorTools(actor: string): string {
+  const byTool = actorTools.get(actor)
+  if (!byTool || byTool.size === 0) return ''
+  actorTools.delete(actor)
+  return formatToolCounts(byTool)
+}
 // A background Bash command that watches or polls: refused to the coordinator, whom every event would wake.
 const WATCHER_BG_RE = /\b(sleep|watch|tail\s+-f|while|until|pgrep|lsof)\b|\bboard\.py\b|\bverify\.py\b|\.swarm\b|\.lock\b/
 
@@ -604,7 +635,15 @@ const MENTION_GRACE_MS = 10_000
 // one, or until the last member stops, or this long. Questions, findings and verdicts are never held.
 const ROUTINE_GRACE_MS = 600_000
 // The coordinator's conversation at this size makes every further wake dear: the person is told once per run.
+// The swarm skill itself, with or without the plugin's prefix. Matches "swarm", "swarm:swarm"; rejects "swarm:plan", "plan".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Aswarm%3A%29%3Fswarm%24&flags=gm&testString=swarm%0Aswarm%3Aswarm%0Aswarm%3Aplan%0Aplan
+const SWARM_SKILL = /^(?:swarm:)?swarm$/
+// The removed flag as its own word. Matches "--native-teams", "x --native-teams y"; rejects "--native-teamsx".
+// https://regex101.com/?flavor=javascript&regex=--native-teams%5Cb&flags=gm&testString=--native-teams%0Ax%20--native-teams%20y%0A--native-teamsx
+const NATIVE_TEAMS_FLAG = /--native-teams\b/
 const HEAVY_CONVERSATION = 180_000
+// The share of the model's window a conversation may fill before it is compacted, when that is under HEAVY_CONVERSATION.
+const WINDOW_SHARE = 0.75
 let owed = NONE
 const KILL_DROP = 'Swarm: a member retired by /swarm-kill reported back; it was not passed on.'
 // A task of this many characters is saved to a file, and this much of its start stays in the conversation.
@@ -776,7 +815,7 @@ function resetMonitoring(): void {
   appliedRev = 0
   syncedRev = 0
   stepped.unbind()
-  seen = seenBoard = seenAsked = seenRoster = activity = idleTold = spawnTold = compactedRun = bgWarnedRun = compactionDecision = ''
+  seen = seenBoard = seenAsked = seenRoster = activity = idleTold = spawnTold = bgWarnedRun = compactionDecision = ''
   if (engineCloseTold !== closedRun) engineCloseTold = ''
   boundaryAsked = boundaryFailed = boundaryWoken = ''
   boundaryNextFailed = undefined
@@ -996,7 +1035,7 @@ async function initNotes($: EngineInterface): Promise<string[]> {
     notes.push(`Swarm: This conversation runs in a Git worktree of its own (${cwd}). The app can refuse a member's file edits outside that folder, and a member started with isolation: "worktree" works outside it. Before you start a writer with worktree isolation, tell the user: either the writers share this folder with owners that do not overlap, or the run is started from a conversation on the main checkout.`)
   }
   if (held >= LONG_CONVERSATION) {
-    notes.push(`Swarm: This conversation already holds about ${compact(held)} tokens, and each time you are woken during the run all of them are read again. Swarm compacts it by itself at the first idle point once every member has its own brief on the board, so write every brief now, from all you know: put in each one everything its member needs, because after the compaction the board is your memory. If you must wait for the user's go-ahead before the team starts, post the briefs first (a brief starts nobody) and name every question still open in that one message: the compaction comes while you wait, and its summary keeps what the message asks. Tell the user in one line that this happens.`)
+    notes.push(`Swarm: This conversation already holds about ${compact(held)} tokens, and each time you are woken during the run all of them are read again. Swarm compacts it by itself at the first idle point once every member has its own brief on the board and the context reaches the compaction threshold (at most 180,000 tokens, or 75% of the model's window), so write every brief now, from all you know: put in each one everything its member needs, because after the compaction the board is your memory. If you must wait for the user's go-ahead before the team starts, post the briefs first (a brief starts nobody) and name every question still open in that one message: the compaction comes while you wait, and its summary keeps what the message asks. Tell the user in one line that this happens.`)
   }
   return notes
 }
@@ -1344,7 +1383,6 @@ async function deliver(
   const isStale = () => epoch !== generation || rev < appliedRev
   const script = `${$.plugin.root}/skills/swarm/scripts/board.py`
   const results = { pending: false, exhausted: [] as string[], relay: [] as SpecialistWake[], unaddressed: [] as typeof unaddressed }
-  const native = roster.coordinator?.backend === 'native'
   const toWake: { name: string; id: string; seq: number }[] = []
   for (const [name, member] of Object.entries(roster)) {
     if (epoch !== generation) break
@@ -1395,7 +1433,7 @@ async function deliver(
         const status = findAgent(agents, id)?.status
         if (status === 'pending' || status === 'running') continue
       }
-      results.relay.push({ name, id, seq, attempts: claim?.attempts ?? 0, told: member.told?.times ?? 0, native })
+      results.relay.push({ name, id, seq, attempts: claim?.attempts ?? 0, told: member.told?.times ?? 0, native: false })
       continue
     }
     toWake.push({ name, id, seq })
@@ -1416,7 +1454,7 @@ async function deliver(
       results.pending = true
       try {
         const text = `New board mentions through #${seq}. Run: python3 ${shellQuote(script)} ${shellQuote(dir)} read ${name}`
-        const { isDelivered } = await $.session.send({ to: native ? teammateName(id) : { agentId: id }, text })
+        const { isDelivered } = await $.session.send({ to: id.includes('@') ? teammateName(id) : { agentId: id }, text })
         if (isDelivered) {
           // A failure the board routed to this member is that wake's cause, by the post's `route` field.
           const hit = posts.find(post => post.seq === seq)
@@ -2276,7 +2314,6 @@ const runCompact = (dir: string, title: string, root: string) =>
   'you read, tool output, and whatever the board holds (briefs, reports, the roster, usage). End with: the board is ' +
   `the memory of this run; on every wake read it first (the board tool's read action), and Read ${root}/skills/swarm/SKILL.md ` +
   'again before the next step whose rules are no longer in view.'
-let compactedRun = ''
 let compactedAt = -1
 // The run's compaction in its debug log, by stage: not-owed (with the reason), owed, done, skipped, failed.
 const COMPACTION = 'compaction'
@@ -2485,12 +2522,12 @@ async function bashLimitDenial($: EngineInterface, command: string, calls: Parse
   return blocked ? denial ?? BUDGET_NEEDS_PLAIN_ARGS : undefined
 }
 /**
- * Owes the run's compaction when the coordinator is idle with a long conversation: first once the team is deployed or,
- * before that, once every member has its own brief on the board (LONG), then whenever the conversation has grown back
- * (HEAVY). Never with a mention unread, a wake to relay or a
- * pause to answer: those are what the next turn is for. Asked at each end of the coordinator's turn and at each poll
- * while it is idle. Seen live: checked at a turn's end alone, a conversation went from 106k to 180k tokens over two
- * runs and 43 steps with a team deployed and was never compacted, five idle minutes included.
+ * Owes the run's compaction when the coordinator is idle and its conversation has reached the compaction threshold:
+ * the smaller of HEAVY_CONVERSATION and 75% of the model's context window, once the team is deployed or every member has
+ * its own brief on the board. Never with a mention unread, a wake to relay or a pause to answer: those are what the
+ * next turn is for. Asked at each end of the coordinator's turn and at each poll while it is idle. Seen live: checked
+ * at a turn's end alone, a conversation went from 106k to 180k tokens over two runs and 43 steps with a team deployed
+ * and was never compacted, five idle minutes included.
  */
 const NOT_BRIEFED = 'no member has started, and not every member has its own brief on the board'
 /**
@@ -2535,9 +2572,13 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
     return false
   }
   // undefined when the host could not be asked, 0 when it answered with no figure: two reasons, never one.
-  const held = await $.session.usage().then(usage => usage.context.tokens ?? 0, () => undefined)
+  const usage = await $.session.usage().catch(() => undefined)
+  const held = usage === undefined ? undefined : (usage.context.tokens ?? 0)
   const late = blocked()
-  const least = compactedRun === dir ? HEAVY_CONVERSATION : LONG_CONVERSATION
+  const window = usage?.context.window
+  const least = typeof window === 'number' && Number.isFinite(window) && window > 0
+    ? Math.min(HEAVY_CONVERSATION, Math.floor(window * WINDOW_SHARE))
+    : HEAVY_CONVERSATION
   if (late) {
     decided({ stage: Stage.notOwed, why: late })
     return false
@@ -2690,13 +2731,12 @@ function compactOwed($: EngineInterface): void {
   )
 }
 /**
- * A run's compaction that ended for good (it stood, was vetoed, or stopped) marks its idle stretch and its run: none
- * again in that stretch, and the next only once the conversation is HEAVY. One that failed in a way that may pass marks
- * neither, so its retry after the cooldown is owed on the same stretch and threshold.
+ * A run's compaction that ended for good (it stood, was vetoed, or stopped) marks its idle stretch: none again in that
+ * stretch. One that failed in a way that may pass marks nothing, so its retry after the cooldown is owed on the same
+ * stretch.
  */
 function settledCompaction(owed: OwedCompaction): void {
   if (owed.run === undefined || owed.turns === undefined) return
-  compactedRun = owed.run
   compactedAt = owed.turns
 }
 /** The key the run's roster is bound to; none when the roster cannot be read, and the board's lock then decides. */
@@ -2727,7 +2767,7 @@ async function startNextMilestone($: EngineInterface, owed: OwedCompaction, runD
   if (!key) return nextMilestoneFailed($, milestoneRecord, "this conversation's key could not be read")
   if (binding && binding !== key) return
   const ctx = usage?.context?.tokens
-  const args = ['milestone', '--next', ...(typeof ctx === 'number' && Number.isFinite(ctx) ? [`--context=${Math.round(ctx)}`] : []), `--binding=${key}`]
+  const args = ['milestone', '--next', ...(typeof ctx === 'number' && Number.isFinite(ctx) && ctx > 0 ? [`--context=${Math.round(ctx)}`] : []), `--binding=${key}`]
   const res = await boardCommand($, runDir, args).catch(() => undefined)
   if (owed.epoch !== sessionEpoch || isEnding || owed.milestone?.owner !== generation) return
   if (res?.exitCode !== 0) return nextMilestoneFailed($, milestoneRecord, res?.stderr?.trim() || 'board error')
@@ -2984,6 +3024,7 @@ async function account(
   model = '',
   wakeAs = '',
   advisorHistory: string[] = [],
+  tools = '',
 ): Promise<number | false | undefined> {
   const at = typeof owner === 'string' ? owner : undefined
   const isCurrent = () => expectedEpoch === sessionEpoch && !isEnding && (at !== undefined || owner === generation)
@@ -3033,7 +3074,7 @@ async function account(
   // The model is a label on the charge: one the board would refuse is left off, never the reason the charge fails.
   const label = /^[A-Za-z0-9._:@/[\]-]{1,100}$/.test(model) ? [model] : []
   if (label.length && advisorHistory.length > 1) label.push(advisorHistory.join(','))
-  const result = await boardCommand($, dir, ['account', turn, actor, String(amount), ...(detail ? [`${wake}:${detail}`, ...label] : [])])
+  const result = await boardCommand($, dir, ['account', turn, actor, String(amount), ...(detail ? [`${wake}:${detail}`, ...label, ...(tools ? [tools] : [])] : [])])
   if (result.exitCode !== 0 || result.stdout.trim() === '') return false
   if (expectedEpoch !== sessionEpoch || isEnding) return amount
   // The board took the charge (exit 0): an answer it printed malformed is charged in full, never retried as a failure.
@@ -4046,6 +4087,8 @@ export const register: Register = on => {
     spawnIsolations.clear()
     sharedAgents.clear()
     isolatedAgents.clear()
+    actorTools.clear()
+    stepTools.clear()
     isCoordinatorBusy = isEnding = isRefreshOwed = isPaneOpen = isWatched = isBandWatched = false
     activeCoordinatorTurnId = undefined
     // A start that follows no session.end (a reload) still opens its run's pane and reads its state anew.
@@ -4159,6 +4202,7 @@ export const register: Register = on => {
         return { deny: `The board tool failed (${error instanceof Error ? error.message : String(error)}). End your turn and report this sentence to the coordinator.` }
       }
     })()
+    if (answer.deny === undefined) recordToolCall(actor, BOARD_TOOL, toolResultBytes(answer))
     logRefusal($, e.agentId, BOARD_TOOL, answer)
     return answer
   }).catch(($, e) => {
@@ -4200,6 +4244,9 @@ export const register: Register = on => {
       moods.delete(actor)
       moods.set(actor, toolMood(e.tool, e.tool === 'Bash' ? String(e.command) : ''))
       const agentCall = e.tool === 'Agent' && typeof e.tool_use_id === 'string' ? e.tool_use_id : undefined
+      if (e.tool === 'Agent' && SWARM_AGENTS.has(String(e.subagent_type ?? '')) && e.isolation === 'remote') {
+        return { deny: 'Swarm members cannot use isolation: "remote": a remote agent cannot reach the project\'s .swarm folder. Use default (shared) or isolation: "worktree".' }
+      }
       if (agentCall && e.tool === 'Agent') {
         spawnEfforts.set(agentCall, e.effort)
         spawnIsolations.set(agentCall, e.isolation)
@@ -4221,6 +4268,7 @@ export const register: Register = on => {
         increments = asked
         if (increments.length) budgetBefore = await standingBudget($, read($, run))
       }
+      const isCoordinatorEdit = e.agentId === undefined && (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit')
       const isCoordinatorBg = e.agentId === undefined && (e.tool === 'Monitor' || (e.tool === 'Bash' && e.run_in_background === true))
       const isMemberGuard = e.agentId !== undefined && (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit' || e.tool === 'Bash')
       let bgWarning: string | undefined
@@ -4229,6 +4277,26 @@ export const register: Register = on => {
       // A shared-checkout writer's command whose HEAD is read before and after it.
       let headWatch: { checkout: string; name: string } | undefined
       try {
+        if (isCoordinatorEdit) {
+          const activeDir = await read($, run)
+          const isOpen = Boolean(activeDir) && !(ownedRoster?.dir === activeDir && ownedRoster.closed)
+          if (isOpen) {
+            const cwd = await $.session.cwd().catch(() => '')
+            const checkout = activeDir.includes('/.swarm/')
+              ? activeDir.slice(0, activeDir.lastIndexOf('/.swarm/'))
+              : cwd
+            const realCheckout = checkout ? await resolveRealPath($, normalizePath(checkout), true) : ''
+            const rawTarget = e.tool === 'NotebookEdit' ? String(e.notebook_path ?? '') : String(e.file_path ?? '')
+            const realCwd = rawTarget && !rawTarget.startsWith('/') && cwd ? await resolveRealPath($, normalizePath(cwd), true) : ''
+            const relTarget = rawTarget && realCwd ? `${realCwd}/${rawTarget}` : ''
+            const absTarget = rawTarget.startsWith('/') ? rawTarget : relTarget
+            const realTarget = absTarget && absTarget.startsWith('/') && !UNRESOLVED_PATH.test(absTarget)
+              ? await resolveRealPath($, absTarget, true)
+              : absTarget
+            const denied = coordinatorEdit(realTarget, realCheckout)
+            if (denied) return { deny: denied }
+          }
+        }
         if (isCoordinatorBg || isMemberGuard) {
           // The ownership this call is checked under: a roster read for a run that lost it meanwhile is not published.
           const owner = generation
@@ -4315,6 +4383,9 @@ export const register: Register = on => {
         // An agent the roster does not name runs no approve either: /swarm-approve runs it, never as a tool call.
         if (guarded === undefined && command && runsBoardApprove(command)) return { deny: APPROVE_DENIAL }
       } catch (error) {
+        if (isCoordinatorEdit) {
+          return { deny: 'Swarm could not check this edit against the open run, so it was refused. Register a worker for the change, or end the run first.' }
+        }
         // Fail closed for a known member of the owned run; only safe own-member board commands pass so it can report.
         if (guarded === undefined) throw error
         if (e.tool !== 'Bash' || !isSafeMemberBoardBash(command, guarded[0], guarded[1], normalizePath(`${$.plugin.root}/skills/swarm/scripts/board.py`))) {
@@ -4431,6 +4502,7 @@ export const register: Register = on => {
     // shortcut: the run read is the one this conversation drives; a raise of another run in the same failed command
     // gives the word back. Upgrade if a coordinator is seen raising a run it does not drive.
     if (increments.length && (answer.deny !== undefined || (answer.isError && await standingBudget($, read($, run)) === budgetBefore))) giveIncrements(increments)
+    if (answer.deny === undefined) recordToolCall(e.agentId ?? 'coordinator', e.tool, toolResultBytes(answer))
     logRefusal($, e.agentId, e.tool, answer)
     return answer
   }).catch(async ($, e, next) => {
@@ -4463,9 +4535,8 @@ export const register: Register = on => {
     }).catch(() => undefined)
     const state = await readState()
     if (!state) return { isDelivered: false, reason: 'Swarm could not read the run state. Retry after checking the board.' }
-    const native = state.members.coordinator?.backend === 'native'
     const matches = Object.entries(state.members).filter(([, member]) => member.id && !member.killed && !member.paused &&
-      SPECIALISTS.includes(member.profile ?? '') && (member.id === e.to || (native && teammateName(member.id) === e.to)))
+      SPECIALISTS.includes(member.profile ?? '') && member.id === e.to)
     const [name, member] = matches.length === 1 ? matches[0]! : []
     const budget = budgetOf(state)
     if (!name || !member?.id || state.closed || state.paused || (budget > 0 && tokensUsed(state.usage?.tokens) >= budget)) {
@@ -4573,6 +4644,9 @@ export const register: Register = on => {
   on('agent.spawn', async ($, e, next) => {
     const answer = await (async () => {
       if (!SWARM_AGENTS.has(e.subagentType)) return next(e)
+      if (e.tool_use_id && spawnIsolations.get(e.tool_use_id) === 'remote') {
+        return { deny: 'Swarm members cannot use isolation: "remote": a remote agent cannot reach the project\'s .swarm folder. Use default (shared) or isolation: "worktree".' }
+      }
       const epoch = sessionEpoch
       let requestedUnder = generation
       const named = parseDescribedName(e.description)
@@ -4761,10 +4835,10 @@ export const register: Register = on => {
         if (isUnrecorded && named && again.agentId) {
           const hasIsolation = spawnIsolations.has(e.tool_use_id)
           const iso = resumed?.isolated === '1' || isolatedAgents.has(again.agentId) || (e.resume && isolatedAgents.has(e.resume.agentId)) ||
-            (hasIsolation && !e.isTeammate && spawnIsolations.get(e.tool_use_id) === 'worktree')
+            (hasIsolation && spawnIsolations.get(e.tool_use_id) === 'worktree')
             ? '1'
             : resumed?.isolated === '0' || sharedAgents.has(again.agentId) || (e.resume && sharedAgents.has(e.resume.agentId)) ||
-              hasIsolation || e.isTeammate || state.members.coordinator?.backend === 'native'
+              hasIsolation
               ? '0'
               : undefined
           const startedArgs = ['started', named, again.teammateId ?? again.agentId, '']
@@ -4784,13 +4858,8 @@ export const register: Register = on => {
         }
         return again
       }
-      const native = state.members.coordinator?.backend === 'native'
-      if (native !== (e.isTeammate === true)) {
-        return {
-          deny: native
-            ? 'This run uses native Agent Teams. Enable Agent Teams and launch a named teammate without call-level worktree isolation.'
-            : 'This run uses background subagents. Omit name from the Agent call.',
-        }
+      if (e.isTeammate === true) {
+        return { deny: 'Swarm uses background subagents (native Agent Teams was removed in 0.5.5). Omit name from the Agent call.' }
       }
       // The model a member really starts on must be the one the roster and the run's limits allow:
       // a model= on the roster that the Agent call forgets would otherwise run on the type's default.
@@ -4936,7 +5005,7 @@ export const register: Register = on => {
         }
         // The table decides, not the session's alias or the agent file: a family name becomes the newest model
         // of that family, and a call that names no model gets its type's default.
-        const background = !e.isTeammate ? true : e.background
+        const background = true
         const started = await next(
           modelToUse !== e.model || background !== e.background || advisorNote
             ? { ...e, model: modelToUse, background, prompt: e.prompt + advisorNote }
@@ -4954,10 +5023,10 @@ export const register: Register = on => {
             return { model: started.model }
           }
           const hasIsolation = spawnIsolations.has(e.tool_use_id)
-          const isIsolated = hasIsolation && !e.isTeammate && spawnIsolations.get(e.tool_use_id) === 'worktree'
+          const isIsolated = hasIsolation && spawnIsolations.get(e.tool_use_id) === 'worktree'
           const address = started.teammateId ?? started.agentId
           const startedArgs = ['started', named, address, member.id ?? '']
-          if (hasIsolation || e.isTeammate) startedArgs.push(isIsolated ? 'isolated=1' : 'isolated=0')
+          if (hasIsolation) startedArgs.push(isIsolated ? 'isolated=1' : 'isolated=0')
           if (!(await recordedAddress(owned, startedArgs, launchIsCurrent))) {
             await retireLateSpawn($, started.agentId, started.teammateId)
             return { model: started.model }
@@ -4968,7 +5037,7 @@ export const register: Register = on => {
           if (started.model) agentModels.set(started.agentId, started.model)
           rosterMiss = undefined
           if (started.teammateId) learnTeammate($, started.agentId, started.teammateId)
-          if (hasIsolation || e.isTeammate) {
+          if (hasIsolation) {
             if (isIsolated) isolatedAgents.add(started.agentId)
             else sharedAgents.add(started.agentId)
           }
@@ -5068,14 +5137,22 @@ export const register: Register = on => {
       if (spent && turn) {
         const at = owner ?? (e.agentId === undefined ? undefined : rGen)
         if (at !== undefined && !turnRuns.has(e.turnId)) rememberTurnRun(e.turnId, at)
+        const stepKey = `${e.turnId}:${e.index}`
+        const toolsArg = takeActorTools(e.agentId ?? 'coordinator')
+        if (toolsArg) stepTools.set(stepKey, toolsArg)
         // The turn's end waits for this charge. Planning steps that begin before a run is bound fall to that end.
         turn.landing = turn.landing
-          .then(() => at === undefined ? undefined : account($, e.turnId, `${e.turnId}:${e.index}`, e.agentId, delta, at, sEpoch,
+          .then(() => at === undefined ? undefined : account($, e.turnId, stepKey, e.agentId, delta, at, sEpoch,
             // A member's step also says what context it read: the board keeps it, to refuse a wake that would only pay for it again.
-            withHeld(stepped.detail(turn, e.index), e.agentId), spent.model))
+            withHeld(stepped.detail(turn, e.index), e.agentId), spent.model, '', [], stepTools.get(stepKey) ?? ''))
           .catch(() => false as const)
           // One never sent is no longer pending under its own report: its turn's end charges it.
-          .then(landed => { if (sEpoch === sessionEpoch && !isEnding && landed !== false) stepped.landed(turn, landed ?? 0, e.index) })
+          .then(landed => {
+            if (sEpoch === sessionEpoch && !isEnding && landed !== false) {
+              stepTools.delete(stepKey)
+              stepped.landed(turn, landed ?? 0, e.index)
+            }
+          })
         if (snapshot && !snapshot.isClosed && at === snapshot.dir && windingDown !== snapshot.dir && isWindingDown(tokensUsed(snapshot.tokens) + delta, snapshot.budget)) {
           windingDown = snapshot.dir
           windBudget = snapshot.budget
@@ -5156,9 +5233,10 @@ export const register: Register = on => {
             for (const [index, amount] of [...owing.pending]) {
               if (sEpoch !== sessionEpoch || isEnding) break
               const report = index === END ? endReport(turnId, owing) : `${turnId}:${index}`
-              const accepted = await account($, turnId, report, owing.agentId, amount, under, sEpoch, withHeld(stepped.detail(owing, index), owing.agentId)).catch(() => false as const)
+              const accepted = await account($, turnId, report, owing.agentId, amount, under, sEpoch, withHeld(stepped.detail(owing, index), owing.agentId), '', '', [], stepTools.get(report) ?? '').catch(() => false as const)
               // Taken already (0) or nothing to charge (undefined) is settled too: left owing, it is sent at every turn's end.
               if (accepted !== false) {
+                stepTools.delete(report)
                 stepped.landed(owing, accepted ?? 0, index)
                 if (accepted) isCharged = true
               }
@@ -5315,6 +5393,8 @@ export const register: Register = on => {
     spawnIsolations.clear()
     sharedAgents.clear()
     isolatedAgents.clear()
+    actorTools.clear()
+    stepTools.clear()
     opened = closedRun = titleOpen = ''
     loadingDiffSeq = 0
     loadingHistory = retryingRun = 0
@@ -5382,6 +5462,10 @@ export const register: Register = on => {
   // A run that was killed gives the swarm skill's text back only to a new /swarm:swarm.
   on('skill.prompt', ($, e, next) => {
     if (e.pluginName !== $.plugin.name || !/^(?:swarm:)?(?:swarm|plan)$/.test(e.skill)) return next(e)
+    if (SWARM_SKILL.test(e.skill) && (NATIVE_TEAMS_FLAG.test(e.text) || NATIVE_TEAMS_FLAG.test(commandArgs))) {
+      commandArgs = ''
+      return { text: 'Swarm removed --native-teams in 0.5.5; run /swarm:swarm without it.' }
+    }
     if (killedRun && /^(?:swarm:)?swarm$/.test(e.skill)) {
       return { text: 'The Swarm run of this conversation was ended with /swarm-kill: you are an ordinary assistant again, and run no board command and start no member unless the user starts a new run with /swarm:swarm.' }
     }

@@ -1956,5 +1956,12 @@
   {"policy": {"accept": "coordinator"}, "milestones": [{"name": "core", "stage": "started"}], "boundary": null, "expect": "coordinator"},
   {"policy": {"accept": "preapproved"}, "milestones": [{"name": "core", "stage": "accepted", "accept": "user"}, {"name": "cli", "stage": "planned", "accept": "preapproved"}], "boundary": {"accepted": "core", "next": "cli"}, "expect": "user"},
   {"policy": {"accept": "user"}, "milestones": [{"name": "core", "stage": "started", "accept": "coordinator"}], "boundary": null, "expect": "user"}
+ ],
+ "tools": [
+  {"counts": [["Read", 3, 41200], ["Bash", 1, 900]], "detail": "tools=Read:3:41200,Bash:1:900"},
+  {"counts": [["mcp__swarm__board", 12, 0], ["Web-Fetch_2", 1, 0]], "detail": "tools=mcp__swarm__board:12:0,Web-Fetch_2:1:0"},
+  {"counts": [["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 1, 999999999999999]], "detail": "tools=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx:1:999999999999999"},
+  {"counts": null, "detail": "tools=Read:0:10"},
+  {"counts": null, "detail": "tools=a b:1:1"}
  ]
 }

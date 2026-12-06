@@ -5685,6 +5685,39 @@ class M4VerifyTests(unittest.TestCase):
         assert proc.returncode == 3
         assert sentinel.exists(), "stale gate_action must not delete a worktree it did not create"
 
+    def test_show_check_prints_early_failure_line_before_long_tail(self):
+        import io
+        if str(SCRIPTS) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS))
+        import verify
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "check.log"
+            log.write_text("setup\nok\nFAILED src/app.py:42 - bad value\n" + "".join(f"noise line {i}\n" for i in range(500)))
+            buf = io.StringIO()
+            old_stdout = sys.stdout
+            class _Tee:
+                def __init__(self): self.buffer = io.BytesIO()
+                def write(self, s): return buf.write(s)
+                def flush(self): pass
+            tee = _Tee()
+            sys.stdout = tee
+            try:
+                verify.show_check(log, 1, "exit", 1.2)
+            finally:
+                sys.stdout = old_stdout
+            out = buf.getvalue() + tee.buffer.getvalue().decode()
+            assert "line 3: FAILED src/app.py:42 - bad value" in out, out
+            # A line longer than one read (and one longer than the skip's own chunk) still counts as one line.
+            long_log = Path(tmp) / "long.log"
+            long_log.write_bytes(b"x" * 5000 + b"\n" + b"y" * 70000 + b"\nFAILED tests/t.py::test_a - boom\nafter\n")
+            assert verify.failure_lines(long_log) == [(3, "FAILED tests/t.py::test_a - boom")], verify.failure_lines(long_log)
+            # A failure far into its line is still what the excerpt shows.
+            long_log.write_text(" " * 350 + "FAILED src/app.py:42 - bad value\n")
+            assert verify.failure_lines(long_log) == [(1, "FAILED src/app.py:42 - bad value")], verify.failure_lines(long_log)
+            bad_log = Path(tmp) / "nonutf8.log"
+            bad_log.write_bytes(b"\xffsetup\nok\n\xffFAILED src/app.py:42 - bad\n")
+            assert verify.failure_lines(bad_log) == [(3, "\ufffdFAILED src/app.py:42 - bad")]
+
 
 if __name__ == "__main__":
     unittest.main()

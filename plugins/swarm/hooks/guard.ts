@@ -20,7 +20,12 @@ export function normalizePath(p: string): string {
   return (isAbs ? '/' : '') + parts.join('/')
 }
 
-export async function resolveRealPath($: EngineInterface, absPath: string): Promise<string> {
+/**
+ * ABSPATH with every link in it followed. A part that cannot be read is taken as written: it may be a file yet to be
+ * made. With IS_STRICT, a part that exists but cannot be read, or one the host gives no landing place for (a link that
+ * leads nowhere yet, or one a hook withheld), gives '': such a link may lead anywhere, and a guard reads '' as no answer.
+ */
+export async function resolveRealPath($: EngineInterface, absPath: string, isStrict = false): Promise<string> {
   if (!absPath.startsWith('/')) return absPath
   let current = '/'
   for (const seg of absPath.split('/')) {
@@ -34,6 +39,7 @@ export async function resolveRealPath($: EngineInterface, absPath: string): Prom
     }
     const next = current === '/' ? `/${seg}` : `${current}/${seg}`
     const st = await $.fs.stat(next, { resolve: true }).catch(() => undefined)
+    if (isStrict && (st ? !st.realPath : await $.fs.exists(next).catch(() => true))) return ''
     current = st?.realPath ? normalizePath(st.realPath) : next
   }
   return current
@@ -1158,4 +1164,31 @@ export function capAllows(command: string, name: string, authorizedDir?: string,
   } catch {
     return false
   }
+}
+
+// A path the shell or the host would still expand, so where it lands cannot be read from its text.
+// Matches "~/notes.md", "src/*.ts", "$HOME/a"; rejects "/project/src/a.ts".
+// https://regex101.com/?flavor=javascript&regex=%5B%24%60~%2A%3F%5B%7B%5D&flags=gm&testString=~%2Fnotes.md%0Asrc%2F%2A.ts%0A%24HOME%2Fa%0A%2Fproject%2Fsrc%2Fa.ts
+export const UNRESOLVED_PATH = /[$`~*?[{]/
+
+/**
+ * Refusal when the coordinator tries to edit a path inside CHECKOUT while its run is open, or when it cannot be told
+ * where the edit lands (no TARGET, no absolute CHECKOUT, or a TARGET still to be expanded); undefined when TARGET is
+ * outside CHECKOUT.
+ */
+export function coordinatorEdit(target: string, checkout: string): string | undefined {
+  const rawTarget = target.trim()
+  const rawCheckout = checkout.trim()
+  if (!rawTarget || !rawCheckout || !rawCheckout.startsWith('/') || UNRESOLVED_PATH.test(rawTarget)) {
+    return 'Swarm: could not resolve the file path while a run is open. Register a worker for the change, or end the run first.'
+  }
+  const normCheckout = normalizePath(rawCheckout)
+  const normTarget = rawTarget.startsWith('/') ? normalizePath(rawTarget) : normalizePath(`${normCheckout}/${rawTarget}`)
+  const inside = normCheckout === '/'
+    ? normTarget.startsWith('/')
+    : normTarget === normCheckout || normTarget.startsWith(`${normCheckout}/`)
+  if (inside) {
+    return `Swarm: the coordinator does not edit project files while a run is open (${normTarget}). Register a worker for the change, or end the run first.`
+  }
+  return undefined
 }

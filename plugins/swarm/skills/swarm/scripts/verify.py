@@ -1775,6 +1775,36 @@ def names_failure(line):
     return bool(FAILURE_WORD.search(line) and FAILURE_ID.search(line)) and not COUNTS_ONLY.fullmatch(line)
 
 
+def failure_lines(log, most=3):
+    """Return up to MOST (lineno, text) pairs from LOG for lines matching names_failure."""
+    hits = []
+    with log.open("rb") as f:
+        lineno = 0
+        while True:
+            raw = f.readline(4096)
+            if not raw:
+                break
+            lineno += 1
+            if not raw.endswith(b"\n"):
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk or b"\n" in chunk:
+                        # Seek back to right after the newline if there's more in chunk
+                        if b"\n" in chunk:
+                            nl = chunk.index(b"\n")
+                            f.seek(-(len(chunk) - nl - 1), os.SEEK_CUR)
+                        break
+            text = raw.decode(errors="replace").rstrip("\r\n")
+            if names_failure(text):
+                # The excerpt starts at the line's start, or at the failure word when that lies past the excerpt.
+                word = FAILURE_WORD.search(text[:4000])
+                start = 0 if word.end() <= 300 else word.start()
+                hits.append((lineno, text[start:start + 300]))
+                if len(hits) >= most:
+                    break
+    return hits
+
+
 # The toolchain could not run: that is no verdict on the change, on either side, so it is never waived.
 ENVIRONMENT_FAILURE = [re.compile(pattern, flags) for pattern, flags in (
     (r"ModuleNotFoundError:\s*No module named\b", re.I), (r"ImportError:\s*No module named\b", re.I),
@@ -2201,11 +2231,20 @@ def abort_note(reason, timeout, remaining):
 def show_check(log, returncode, note, elapsed):
     """What `test` prints of one check that ran: its end, and the lines of its log worth reading."""
     size, count = log.stat().st_size, lines_in(log)
-    shown_lines, tail = excerpt(log, count, *(
-        (FAIL_LINES, FAIL_BYTES) if returncode != 0 else
-        (WHOLE_LINES, WHOLE_BYTES) if count <= WHOLE_LINES and size <= WHOLE_BYTES else (PASS_LINES, PASS_BYTES)))
+    hits = failure_lines(log) if returncode != 0 else []
+    header = "\n".join(f"line {lineno}: {text}" for lineno, text in hits)
+    header_bytes = len(header.encode()) + (1 if header else 0)
+    if returncode != 0:
+        shown_lines, tail = excerpt(log, count, FAIL_LINES, max(0, FAIL_BYTES - header_bytes))
+    elif count <= WHOLE_LINES and size <= WHOLE_BYTES:
+        shown_lines, tail = excerpt(log, count, WHOLE_LINES, WHOLE_BYTES)
+    else:
+        shown_lines, tail = excerpt(log, count, PASS_LINES, PASS_BYTES)
     print("%s in %.1fs, %d lines (%d bytes) of output, log: %s" % (
         note.capitalize() if returncode is None else f"Exit {returncode}", elapsed, count, size, log), flush=True)
+    if header:
+        sys.stdout.buffer.write(header.encode() + b"\n")
+        sys.stdout.buffer.flush()
     if tail:
         # As bytes: the output may hold what the terminal's encoding cannot.
         sys.stdout.buffer.write(tail.encode() + b"\n")

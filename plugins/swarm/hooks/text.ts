@@ -511,6 +511,26 @@ const utf8Encoder = new TextEncoder()
 
 export const byteLength = (text: string) => utf8Encoder.encode(text).length
 
+const TOOL_SUMMARY_LIMIT = 12
+const TOOL_NAME_MAX = 80
+// Any character the board's tool-name pattern does not take; each becomes "_": "Web Fetch/2" -> "Web_Fetch_2", "Read" is unchanged.
+// https://regex101.com/?flavor=javascript&regex=%5B%5EA-Za-z0-9_-%5D&flags=g&testString=Web%20Fetch%2F2%0ARead
+const NOT_TOOL_NAME = /[^A-Za-z0-9_-]/g
+
+/** Format per-actor tool call counts and result bytes (`tools=Read:3:41200,Bash:1:900`), at most 12 entries, largest first. */
+export function formatToolCounts(counts: ReadonlyMap<string, readonly [number, number]>): string {
+  const entries = [...counts.entries()]
+    .map(([name, [calls, bytes]]): [string, number, number] => [
+      name.replace(NOT_TOOL_NAME, '_').slice(0, TOOL_NAME_MAX),
+      Math.max(0, Math.trunc(calls)),
+      Math.max(0, Math.trunc(bytes)),
+    ])
+    .filter(([name, calls]) => name.length > 0 && calls > 0)
+    .sort((a, b) => (b[2] - a[2]) || (b[1] - a[1]) || a[0].localeCompare(b[0]))
+    .slice(0, TOOL_SUMMARY_LIMIT)
+  return entries.length ? `tools=${entries.map(([name, calls, bytes]) => `${name}:${calls}:${bytes}`).join(',')}` : ''
+}
+
 /** Compaction instructions for a milestone boundary, keeping the record JSON verbatim (clipped at 8k). */
 export function milestoneCompact(recordJson: string, recordPath: string, nextName: string, acceptedName: string, pluginRoot: string): string {
   const clipped = recordJson.length > RECORD_CLIP ? `${recordJson.slice(0, RECORD_CLIP - 1)}…` : recordJson

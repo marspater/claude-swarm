@@ -783,52 +783,6 @@ test('only Swarm-origin notices get the Swarm transcript label', async $ => {
   await typed.unmount()
 })
 
-test('a restored run enforces the chosen backend for new workers', async ($, on) => {
-  const run = '/project/.swarm/demo-20261116-101010'
-  let backend = 'subagents'
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, event) => ({ cwd: event.cwd }))
-  on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('process.run', (_, event) => ({
-    value: {
-      exitCode: 0, stdout: event.argv.includes('restore') ? run : '', stderr: '',
-      isStdoutTruncated: false, isStderrTruncated: false,
-    },
-  }))
-  on('fs.read', (_, event) => ({
-    value: event.path === `${run}/members.json` ? JSON.stringify({ members: {
-      coordinator: { backend }, parser: {},
-      explorer: { profile: 'explorer' }, investigator: { profile: 'investigator' }, architect: { profile: 'architect' },
-    } }) : '',
-  }))
-  on('agent.spawn', () => ({ model: 'sonnet', agentId: 'started' }))
-  mock.clock(on)
-
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  const spawn = {
-    tool_use_id: 'fixture',
-    prompt: 'Use the board.',
-    description: '@parser: read the brief',
-    subagentType: 'swarm:worker',
-    provider: { plugin: 'swarm', tier: 'core' as const },
-    parentModel: 'sonnet',
-    background: true,
-    fork: false,
-  }
-  expect((await $.agent.spawn({ ...spawn, isTeammate: true })).deny).toContain('Omit name')
-  expect((await $.agent.spawn(spawn)).agentId).toBe('started')
-  backend = 'native'
-  expect((await $.agent.spawn(spawn)).deny).toContain('native Agent Teams')
-  expect((await $.agent.spawn({ ...spawn, isTeammate: true })).agentId).toBe('started')
-  for (const profile of ['explorer', 'investigator', 'architect']) {
-    const specialist = { ...spawn, description: `@${profile}: read the brief`, subagentType: `swarm:${profile}` }
-    expect((await $.agent.spawn(specialist)).deny).toContain('native Agent Teams')
-    expect((await $.agent.spawn({ ...specialist, isTeammate: true })).agentId).toBe('started')
-  }
-})
-
-
 test('a read-only specialist can report to the board under its own assignment', async ($, on) => {
   const directory = '/project/.swarm/demo-20261116-101010'
   const agents = [
@@ -1791,8 +1745,8 @@ function economyRun(on: On, briefs?: () => ({ agent: string; to: string[]; text:
     inv1: { role: 'worker', profile: 'investigator', ...(briefs ? {} : { id: 'inv1-1' }), last_read_seq: 1 },
   } }
   const { seen, answer, board } = owning(on, { board: () => posts(...(briefs?.() ?? [{ agent: 'coordinator', to: ['inv1'], text: '@inv1 BRIEF' }])), roster: () => JSON.stringify(state) })
-  const usage = { tokens: 10_000 }
-  on('session.usage', () => ({ value: { context: { tokens: usage.tokens }, total: { input: 0, output: 0 } } as never }))
+  const usage: { tokens: number; window?: number } = { tokens: 10_000 }
+  on('session.usage', () => ({ value: { context: { tokens: usage.tokens, ...(usage.window === undefined ? {} : { window: usage.window }) }, total: { input: 0, output: 0 } } as never }))
   const stages: Record<string, unknown>[] = []
   on('process.run', (_, e) => {
     if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {} }))
@@ -1805,7 +1759,7 @@ function economyRun(on: On, briefs?: () => ({ agent: string; to: string[]; text:
 }
 type Clock = Awaited<ReturnType<typeof mock.clock>>
 // The session settled, its conversation grown to TOKENS, and the session's own three tries at compacting gone by.
-async function growPast($: Engine, clock: Clock, usage: { tokens: number }, tokens = 130_000) {
+async function growPast($: Engine, clock: Clock, usage: { tokens: number }, tokens = 190_000) {
   await settle(clock, $)
   usage.tokens = tokens
   await clock.advance(2000)
@@ -2520,6 +2474,32 @@ test('a step whose write failed is charged at its turn\'s end under its own repo
   expect(run.seen.prompts.map(text => text.split('\n')[0])).toEqual(['Swarm: Run paused at token budget'])
 })
 
+test('a step\'s charge names the tools called before it, with their calls and result sizes', async ($, on) => {
+  const roster = JSON.stringify({ title: 'Demo swarm', members: { coordinator: { role: 'coordinator', last_read_seq: 0 } } })
+  const { seen, answer, board } = owning(on, { board: () => '', roster: () => roster })
+  on('process.run', (_, e) => {
+    const stdout = board(e) // records the command
+    return answer(e.argv[3] === 'account' ? JSON.stringify({ title: 'Demo swarm', total: 0, budget: 0, paused: false }) : stdout)
+  })
+  on('agent.list', () => ({ value: [] }))
+  on('tool.call', (_, e) => ({ result: { stdout: e.tool === 'Bash' && String(e.command).includes(' init ') ? `${OWNED}\n` : 'ok' } as never }))
+  mock.clock(on)
+  const spent = { model: 'm', input_tokens: 250, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const, usage: spent }
+  })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  for await (const _ of $.turn.step({ turnId: 'work', index: 0, model: 'm', messageCount: 1 })) { /* no chunks */ }
+  await toolCall($, { tool: 'Bash', command: 'python3 /p/board.py /project/.swarm/demo init "Demo swarm"' })
+  await toolCall($, { tool: 'Bash', command: 'ls /tmp' })
+  for await (const _ of $.turn.step({ turnId: 'work', index: 1, model: 'm', messageCount: 2 })) { /* no chunks */ }
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId: 'work', usage: spent })
+  const tools = seen.commands.filter(command => command.startsWith('account')).flatMap(command => command.split(' ').filter(word => word.startsWith('tools=')))
+  // Two Bash calls came before the second step: its charge carries them, name, calls and bytes, and nothing of what they ran.
+  expect(tools.map(word => word.split(':').slice(0, 2).join(':'))).toEqual(['tools=Bash:2'])
+  expect(Number(tools[0]?.split(':')[2]) > 0).toBe(true)
+})
+
 test('the run is bound from its first planning command, and only a real read of its board answers its mentions', async ($, on) => {
   const roster = JSON.stringify({ title: 'Demo swarm', members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 } } })
   const { seen, answer, board } = owning(on, { board: () => posts({ agent: 'parser', to: ['coordinator'], text: '@coordinator which file?' }), roster: () => roster })
@@ -2926,12 +2906,12 @@ test('a pause nobody made in front of the coordinator is told to it once, and a 
   expect(stored.teammates).toEqual({ a9: 'art@team', b2: 'bob@team' })
 })
 
-test('session.send relays specialist wakes, gates on budget/pause, and matches native teammates', async ($, on) => {
+test('session.send relays specialist wakes and gates on budget/pause', async ($, on) => {
   const run = '/project/.swarm/demo-20261116-101010'
-  const scout = { role: 'worker', profile: 'explorer', writes: '0', id: 'scout@team', last_read_seq: 0 }
+  const scout = { role: 'worker', profile: 'explorer', writes: '0', id: 'scout-1', last_read_seq: 0 }
   const state: { members: Record<string, unknown>; paused?: string; closed?: boolean; limits?: Record<string, string>; usage?: { tokens: Record<string, number> } } = {
     members: {
-      coordinator: { backend: 'native', last_read_seq: 0 },
+      coordinator: { last_read_seq: 0 },
       scout,
     },
   }
@@ -2962,26 +2942,26 @@ test('session.send relays specialist wakes, gates on budget/pause, and matches n
   mock.clock(on)
 
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  const res = await $.session.send({ to: 'scout', text: `  ${wakeMessage(4)}\n`, origin: { kind: 'model' } } as never)
+  const res = await $.session.send({ to: 'scout-1', text: `  ${wakeMessage(4)}\n`, origin: { kind: 'model' } } as never)
   expect(res.isDelivered).toBe(true)
-  expect(commands).toContain('claim scout scout@team 4')
+  expect(commands).toContain('claim scout scout-1 4')
   expect(commands).toContain('woke scout 4 0123456789abcdef0123456789abcdef')
   // the relay is a wake of its own in the debug log, named by the post that caused it
   expect(commands).toContain(`event wake ${JSON.stringify({ member: 'scout', trigger: 'relay', source: '#4' })}`)
 
   scout.last_read_seq = 4
-  const stale = await $.session.send({ to: 'scout', text: wakeMessage(4), origin: { kind: 'model' } } as never)
+  const stale = await $.session.send({ to: 'scout-1', text: wakeMessage(4), origin: { kind: 'model' } } as never)
   expect(stale).toEqual({ isDelivered: false, reason: '@scout already read through #4.' })
-  expect(commands.filter(command => command === 'claim scout scout@team 4')).toHaveLength(1)
+  expect(commands.filter(command => command === 'claim scout scout-1 4')).toHaveLength(1)
 
   readDuringClaim = true
-  const caughtUp = await $.session.send({ to: 'scout', text: wakeMessage(5), origin: { kind: 'model' } } as never)
+  const caughtUp = await $.session.send({ to: 'scout-1', text: wakeMessage(5), origin: { kind: 'model' } } as never)
   expect(caughtUp).toEqual({ isDelivered: false, reason: '@scout already read through #5.' })
-  expect(commands).toContain('claim scout scout@team 5')
+  expect(commands).toContain('claim scout scout-1 5')
   expect(sends).toBe(1)
 
   state.paused = 'awaiting coordinator'
-  const blocked = await $.session.send({ to: 'scout', text: wakeMessage(6), origin: { kind: 'model' } } as never)
+  const blocked = await $.session.send({ to: 'scout-1', text: wakeMessage(6), origin: { kind: 'model' } } as never)
   expect(blocked.isDelivered).toBe(false)
 })
 
@@ -3722,12 +3702,12 @@ test('a replacement is not started while the member it replaces is still running
   expect(started.agentId).toBe('new')
 })
 
-test('hardening: native retired enforcement, immediate sync after coordinator commands, and zombie replace notice', async ($, on) => {
+test('hardening: retired enforcement, immediate sync after coordinator commands, and zombie replace notice', async ($, on) => {
   const state: Record<string, unknown> = {
-    title: 'Native swarm',
+    title: 'Swarm',
     members: {
-      coordinator: { role: 'coordinator', backend: 'native', last_read_seq: 1 },
-      parser: { role: 'worker', id: 'parser@demo', killed: '1', last_read_seq: 1 },
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      parser: { role: 'worker', id: 'tm-1', killed: '1', last_read_seq: 1 },
       worker: { role: 'worker', id: 'w-1', last_read_seq: 1 },
     },
   }
@@ -3738,7 +3718,7 @@ test('hardening: native retired enforcement, immediate sync after coordinator co
   on('process.run', (_, e) => answer(board(e)))
   on('agent.list', () => ({
     value: [
-      { id: 'tm-1', teammateId: 'parser@demo', description: '@parser', type: 'swarm:worker', status: 'waiting' },
+      { id: 'tm-1', description: '@parser', type: 'swarm:worker', status: 'waiting' },
       { id: 'w-1', description: '@worker', type: 'swarm:worker', status: 'waiting' },
     ] as never,
   }))
@@ -8384,7 +8364,7 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   await endTurn('ct-light')
   expect(compactions).toEqual([])
   // An idle coordinator is compacted from the poll as well: no turn has to end at the right moment.
-  contextTokens = 130_000
+  contextTokens = 190_000
   await clock.advance(2000)
   await clock.advance(10)
   expect(compactions.length).toBe(1)
@@ -8392,8 +8372,8 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   expect(compactions[0]).toContain('the board is the memory of this run')
   // each stage is in the run's debug log: a run that was never compacted says why
   // every decision is there with its reason, once per change of it: asked from the first poll on and for seconds after, one line says so
-  expect(stages.filter(one => one.why === 'the conversation is under the threshold')).toEqual([{ stage: 'not-owed', why: 'the conversation is under the threshold', held: 10_000, least: 120_000 }])
-  expect(stages.slice(-2)).toEqual([{ stage: 'owed', held: 130_000, least: 120_000 }, { stage: 'done', route: 'session' }])
+  expect(stages.filter(one => one.why === 'the conversation is under the threshold')).toEqual([{ stage: 'not-owed', why: 'the conversation is under the threshold', held: 10_000, least: 180_000 }])
+  expect(stages.slice(-2)).toEqual([{ stage: 'owed', held: 190_000, least: 180_000 }, { stage: 'done', route: 'session' }])
   // one that stays long is not compacted again until a turn of the coordinator's has ended
   contextTokens = 190_000
   await clock.advance(4000)
@@ -10430,7 +10410,7 @@ test('a poll while the run\'s compaction is under way says nothing more of it', 
   })
   const clock = mock.clock(on)
   await settle(clock, $)
-  usage.tokens = 130_000
+  usage.tokens = 190_000
   await clock.advance(2000)
   await compacting.held
   // Seen live: every owed line was followed by "one is owed already", as the next poll asked again at once.
@@ -10438,7 +10418,7 @@ test('a poll while the run\'s compaction is under way says nothing more of it', 
   compacting.open()
   await clock.settle()
   expect(stages.filter(line => line.why === 'one is owed already')).toEqual([])
-  expect(stages.filter(line => line.stage !== 'not-owed')).toEqual([{ stage: 'owed', held: 130_000, least: 120_000 }, { stage: 'done', route: 'session' }])
+  expect(stages.filter(line => line.stage !== 'not-owed')).toEqual([{ stage: 'owed', held: 190_000, least: 180_000 }, { stage: 'done', route: 'session' }])
 })
 
 test('a long conversation is compacted before any member starts once each has its own brief on the board, and not on a shared one', async ($, on) => {
@@ -10452,7 +10432,7 @@ test('a long conversation is compacted before any member starts once each has it
   list.push({ agent: 'coordinator', to: ['inv1'], text: '@inv1 trace the stale cache', ask: false, brief: 'inv1' })
   await clock.advance(2000)
   await clock.settle()
-  expect(stages.filter(line => line.stage !== 'not-owed')).toEqual([{ stage: 'owed', held: 130_000, least: 120_000 }, { stage: 'done', route: 'session' }])
+  expect(stages.filter(line => line.stage !== 'not-owed')).toEqual([{ stage: 'owed', held: 190_000, least: 180_000 }, { stage: 'done', route: 'session' }])
 })
 
 for (const works of [true, false]) test(`a compaction the session's own call cannot make is asked by the /compact command (${works ? 'which compacts' : 'which fails, and is not asked again'})`, async ($, on) => {
@@ -11263,7 +11243,7 @@ test('a member whose run is paused or spent while it starts or resumes is stoppe
 test('a /compact command that failed as temporary is asked again once the pause is over, with no new turn and at the first threshold', async ($, on) => {
   const { usage, stages, asked } = commandCompactionFixture(on, $, () => false)
   const clock = mock.clock(on)
-  await growPast($, clock, usage, 150_000)
+  await growPast($, clock, usage, 190_000)
   expect(asked).toHaveLength(1)
   await clock.advance(60_000)
   expect(stages.filter(line => line.stage === 'failed')).toEqual([{ stage: 'failed', route: 'command', why: 'the /compact command raised no compaction in time', failure: 'temporary', stopped: false }])
@@ -12154,7 +12134,7 @@ for (const [binding, woken] of [[undefined, 1], ['another-conversation', 0]] as 
 
 test('M2: no idle wake while the run\'s compaction is under way', async ($, on) => {
   const { seen } = wakeRun(on, { list: [BRIEFED], quiet: { key: '1::', waiting_on: ['review'] } })
-  on('session.usage', () => ({ value: { context: { tokens: 130_000 }, total: { input: 0, output: 0 } } as never }))
+  on('session.usage', () => ({ value: { context: { tokens: 190_000 }, total: { input: 0, output: 0 } } as never }))
   const compacting = gate()
   on('session.compact', async () => {
     await compacting.wait()
@@ -12523,4 +12503,87 @@ test('briefed members wait for the user\'s plan approval: no spawn or idle wake 
   for (let i = 0; i < 3; i++) await clock.advance(2000)
   expect(wakes('spawn')).toBe(1)
   expect(seen.prompts.some(text => text.includes('@checker, @parser, @verifier have a brief'))).toBe(true)
+})
+
+test('a swarm member spawned with isolation remote is refused while worktree starts', async ($, on) => {
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator' }, w: { role: 'worker' } } }) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.spawn', () => ({ model: 'sonnet', agentId: 'a1' }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const remote = await toolCall($, { tool: 'Agent', tool_use_id: 'r1', subagent_type: 'swarm:worker', description: '@w: go', prompt: 'go', isolation: 'remote' } as never)
+  expect(remote.deny).toContain('isolation: "remote"')
+  const wt = await toolCall($, { tool: 'Agent', tool_use_id: 'w1', subagent_type: 'swarm:worker', description: '@w: go', prompt: 'go', isolation: 'worktree' })
+  expect(wt.deny).toBeUndefined()
+})
+
+test('coordinator edits inside the project are refused during an open run and allowed outside or after close', async ($, on) => {
+  let closed = false
+  const refusals: Record<string, unknown>[] = []
+  const { answer, board } = owning(on, {
+    board: () => '',
+    roster: () => JSON.stringify({ title: 'T', closed, members: { coordinator: { role: 'coordinator' }, w: { role: 'worker', id: 'a1', paths: 'src' } } }),
+    // A link that is there but cannot be read: where it leads is unknown, and it may lead into the project.
+    exists: path => path === '/tmp/project-link',
+  })
+  // A link that leads nowhere yet: the host answers with no landing place, and a write through it would make the file.
+  on('fs.stat', (_, e) => e.path === '/tmp/dangling' ? { value: { kind: 'file', size: 0, mtimeMs: 1, isLink: true } as never } : { deny: 'none' })
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'event' && e.argv[4] === 'refused') refusals.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
+    return answer(board(e))
+  })
+  on('agent.list', () => ({ value: [{ id: 'a1', description: '@w', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  expect((await toolCall($, { tool: 'Edit', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny).toContain('Register a worker')
+  expect((await toolCall($, { tool: 'Write', file_path: '/project/.swarm/note.md', content: 'x' })).deny).toContain('Register a worker')
+  expect((await toolCall($, { tool: 'NotebookEdit', notebook_path: '/project/a.ipynb', new_source: 'x' })).deny).toContain('Register a worker')
+  expect(refusals.map(r => r.tool)).toEqual(['Edit', 'Write', 'NotebookEdit'])
+  expect((await toolCall($, { tool: 'Write', file_path: '/tmp/brief.txt', content: 'ok' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Write', file_path: '/tmp/project-link/src/a.ts', content: 'x' })).deny).toContain('could not resolve')
+  expect((await toolCall($, { tool: 'Write', file_path: '/tmp/dangling', content: 'x' })).deny).toContain('could not resolve')
+  expect((await toolCall($, { tool: 'Edit', agentId: 'a1', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny).toBeUndefined()
+  closed = true
+  await clock.advance(2000)
+  expect((await toolCall($, { tool: 'Edit', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny).toBeUndefined()
+})
+
+test('coordinator edit guard resolves relative paths against session cwd rather than run checkout', async ($, on) => {
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator' } } }), cwd: () => '/project/subdir' })
+  on('process.run', (_, e) => answer(board(e)))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project/subdir', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+  await clock.advance(2000)
+  expect((await toolCall($, { tool: 'Edit', file_path: '../src/a.ts', old_string: 'a', new_string: 'b' })).deny).toContain('Register a worker')
+  expect((await toolCall($, { tool: 'Edit', file_path: '../../outside/a.ts', old_string: 'a', new_string: 'b' })).deny).toBeUndefined()
+})
+
+for (const [window, fireAt] of [[200_000, 150_000], [1_000_000, 180_000]] as const) {
+  test(`compaction threshold is min(180k, 75% of ${window})`, async ($, on) => {
+    const { usage, stages } = economyRun(on)
+    usage.window = window
+    usage.tokens = fireAt - 1
+    on('session.compact', () => ({ messages: [{ role: 'user', text: 'Summary.', toolUses: [] }] as never }))
+    const clock = mock.clock(on)
+    await settle(clock, $)
+    expect(stages.some(s => s.stage === 'owed')).toBe(false)
+    usage.tokens = fireAt
+    await clock.advance(2000)
+    await clock.settle()
+    expect(stages.filter(s => s.stage === 'owed')).toEqual([{ stage: 'owed', held: fireAt, least: fireAt }])
+  })
+}
+
+test('/swarm:swarm --native-teams answers with the removal notice', async ($, on) => {
+  owning(on, { board: () => '', roster: () => JSON.stringify({ members: { coordinator: { role: 'coordinator' } } }) })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await clock.advance(0)
+  const out = await $.skill.prompt({ pluginName: 'swarm', skill: 'swarm:swarm', text: '/swarm:swarm --native-teams fix it' } as never)
+  expect(out.text).toContain('removed --native-teams in 0.5.5')
 })

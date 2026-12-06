@@ -591,9 +591,9 @@ def scenario():
         run(edge, "post", "a", "--ask", "@coordinator FINDING is it the cache?")
         assert [i["seq"] for i in json.loads(run(edge, "attention", "--json"))["items"] if i["kind"] == "question"] == [6]
         run(edge, "post", "coordinator", "--re=6", "@a no")
-        # the coordinator is the conversation: only its backend is set on the roster
+        # the coordinator is the conversation itself
         run(edge, "member", "coordinator", "model=opus", ok=False)
-        run(edge, "member", "coordinator", "backend=native")
+        run(edge, "member", "coordinator", "backend=native", ok=False)
         run(edge, "member", "a", "group=all", ok=False)
         run(edge, "member", "a", "group=Fix", ok=False)
         run(edge, "member", "a", "group=b", ok=False)  # a member's name
@@ -4247,7 +4247,7 @@ class BoardRegressions(unittest.TestCase):
         # A kind of vector added to the file and checked here by nobody would let drift through unseen.
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
-                                "relayed_actions", "brief", "policy", "wakes"}, sorted(vectors)
+                                "relayed_actions", "brief", "policy", "wakes", "tools"}, sorted(vectors)
         for case in vectors["context_stop"]:
             assert board.context_stop(case["kind"], case["cap"]) == case["stop"], case
         for case in vectors["accept_policy"]:
@@ -4261,6 +4261,10 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors["policy"]["new"]) == set(vectors["policy"]["legacy"]) == set(board.POLICY) - {"detached_checks", "gate"}
         for case in vectors["wakes"]:
             assert board.wakes_coordinator(case["occasion"]) == case["expect"], case
+        # the hooks write a step's tool counts, the board parses them: one format on both sides
+        for case in vectors["tools"]:
+            expect = None if case["counts"] is None else {name: {"calls": calls, "bytes": size} for name, calls, size in case["counts"]}
+            assert board.parse_tools_detail(case["detail"]) == expect, case
         assert board.CAUSES == tuple(vectors["causes"]), vectors["causes"]  # the closed set a new finding's cause is one of
         # the board actions the hooks sort a coordinator turn by are this board's own commands
         for listed in (vectors["decided_actions"]["board"], vectors["relayed_actions"]["board"]):
@@ -8997,6 +9001,108 @@ class M4BoardTests(unittest.TestCase):
         run(d, "member", "wc")
         assert saved(d)["members"]["wc"].get("milestone") == "c"
         assert "milestone_held" not in saved(d)["members"]["wc"]
+
+    def test_account_tools_and_stats_by_role(self):
+        import hashlib
+        d, _ = self._git_init("detached_checks=off")
+        run(d, "member", "w", "id=w1")
+        run(d, "member", "v", "role=verifier", "id=v1")
+        w_key = hashlib.sha256(b"swarm-agent:w1").hexdigest()
+        v_key = hashlib.sha256(b"swarm-agent:v1").hexdigest()
+        run(d, "account", "1" * 64, "coordinator", "100", "user:10,0,0,10,1000", "claude-opus-4-6", "tools=Read:2:1200,Bash:1:300")
+        run(d, "account", "2" * 64, w_key, "200", "wake:20,0,0,20,2000", "claude-sonnet-4-6", "tools=Edit:1:50")
+        run(d, "account", "3" * 64, w_key, "50", "wake:5,0,0,5,500", "claude-sonnet-4-6", "tools=bad-entry")
+        run(d, "account", "4" * 64, v_key, "80", "wake:8,0,0,8,800", "claude-sonnet-4-6")
+        steps = [e for e in board_events(d) if e["kind"] == "step"]
+        assert steps[0]["tools"] == {"Read": {"calls": 2, "bytes": 1200}, "Bash": {"calls": 1, "bytes": 300}}
+        assert steps[1]["tools"] == {"Edit": {"calls": 1, "bytes": 50}}
+        assert "tools" not in steps[2]
+        assert "tools" not in steps[3]
+        assert saved(d)["usage"]["tokens"][w_key] == 250
+        st = json.loads(run(self.swarm, "stats", "--json"))
+        by_role = st["tools_by_role"]
+        assert by_role["coordinator"] == {"steps_with_tools": 1, "steps_without_tools": 0, "tools": {"Read": {"calls": 2, "bytes": 1200}, "Bash": {"calls": 1, "bytes": 300}}}
+        assert by_role["workers"] == {"steps_with_tools": 1, "steps_without_tools": 1, "tools": {"Edit": {"calls": 1, "bytes": 50}}}
+        assert by_role["verifier"] == {"steps_with_tools": 0, "steps_without_tools": 1, "tools": {}}
+
+    def test_milestone_stats_falls_back_to_first_coordinator_step(self):
+        d, _ = self._git_init("detached_checks=off")
+        run(d, "milestone", "a", "scope=first")
+        run(d, "milestone", "b", "scope=second")
+        ev_path = os.path.join(d, "events.jsonl")
+        with open(ev_path, "a") as f:
+            for ev in [
+                {"time": "2026-12-06T10:00:00+0100", "kind": "milestone", "name": "b", "stage": "started"},
+                {"time": "2026-12-06T10:00:01+0100", "kind": "step", "actor": "coordinator", "charged": 100, "held": 46275},
+            ]:
+                f.write(json.dumps(ev) + "\n")
+        st = json.loads(run(self.swarm, "stats", "--json"))
+        mine = next(r for r in st["runs"] if r["name"] == os.path.basename(d))
+        assert mine["milestones"][1]["started_context"] == 46275
+
+    def test_closed_native_roster_in_stats_and_not_live(self):
+        d = self._git_init("detached_checks=off")[0]
+        key = "e" * 64
+        run(d, "bind", key)
+        run(d, "member", "w", "id=w1")
+        run(d, "close")
+        state = saved(d)
+        state["members"]["coordinator"]["backend"] = "native"
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        st = json.loads(run(self.swarm, "stats", "--json"))
+        assert any(r["name"] == os.path.basename(d) and r["status"] == "closed" for r in st["runs"])
+        assert not run(self.swarm, "restore", key).strip()
+
+    def test_owner_post_names_failure_lines_and_keeps_plain_when_none(self):
+        _, git = self._git_init()
+        # The third log is gone when the post is built: the post says so, where a silent omission would read as a log
+        # that names no failing line.
+        for case, (expect_lines, content) in enumerate([(True, "collecting...\nok\nFAILED a.py:12 - AssertionError\n" + "noise\n" * 100),
+                                                        (False, "a.py just failed\n"), (False, None)]):
+            d = run(os.path.join(self.swarm, f"b2-{case}"), "init", "B2").strip()
+            run(d, "member", "w", "paths=a.py")
+            git("checkout", "-b", f"w-branch-{case}")
+            with open(os.path.join(self.project, "a.py"), "w") as f:
+                f.write("one\n" + "x\n" * case)
+            git("add", "a.py")
+            git("commit", "-q", "-m", "w edit")
+            rev = git("rev-parse", "HEAD")
+            git("checkout", "-q", "-")
+            run(d, "ready", "w", rev, stdin="edited a.py")
+            verify_py = os.path.join(os.path.dirname(os.path.dirname(__file__)), "skills", "swarm", "scripts", "verify.py")
+            subprocess.check_output(
+                [sys.executable, verify_py, d, self.project, "prepare", "isolated", "--check", "pytest"], text=True,
+            )
+            log_path = os.path.join(d, "check.log")
+            if content is not None:
+                with open(log_path, "w") as f:
+                    f.write(content)
+            with open(os.path.join(d, "verification.json")) as f:
+                table = json.load(f)
+            table["check"] = {
+                "token": "tok1",
+                "state": "code-failure",
+                "digest": table.get("digest"),
+                "exact": table.get("exact"),
+                "reason": "exit",
+                "results": [{"class": "unit", "command": "pytest", "exit": 1, "seconds": 1.0, "reason": "exit", "log": log_path}],
+            }
+            with open(os.path.join(d, "verification.json"), "w") as f:
+                json.dump(table, f)
+            run(d, "checks", "--owed")
+            with open(os.path.join(d, "board.jsonl")) as f:
+                board_posts = [json.loads(line) for line in f]
+            if content is None:  # no log names the owner's file: the coordinator gets it, and is told the log is gone
+                assert board_posts[-1].get("route") == "no-owner" and "(log unreadable)" in board_posts[-1]["text"], board_posts
+                continue
+            fails = [p for p in board_posts if p.get("outcome") == "fail"]
+            assert fails, board_posts
+            ev = fails[-1]["raised"][0]["evidence"]
+            if expect_lines:
+                assert "(lines 3)" in ev, ev
+            else:
+                assert "(lines " not in ev, ev
 
 
 if __name__ == "__main__":
