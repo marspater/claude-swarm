@@ -5511,9 +5511,10 @@ class M4VerifyTests(unittest.TestCase):
                 raise OSError("injected index publication failure")
             return real_replace(src, dest)
 
+        run_folder, project = Path(d), Path(proj).resolve()
         with mock.patch.object(verify.os, "replace", side_effect=replace):
             with self.assertRaisesRegex(ValueError, "recover-index"):
-                verify.commit(Path(d), Path(proj).resolve(), cand, "land a")
+                verify.commit(run_folder, project, cand, "land a")
 
     def test_commit_survives_a_milestone_landing_that_raises(self):
         b = lambda d, *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
