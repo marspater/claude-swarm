@@ -22,8 +22,8 @@ export function normalizePath(p: string): string {
 
 /**
  * ABSPATH with every link in it followed. A part that cannot be read is taken as written: it may be a file yet to be
- * made. With IS_STRICT, a part that exists but cannot be read gives '' (a link nobody could follow may lead anywhere),
- * which a guard reads as no answer.
+ * made. With IS_STRICT, a part that exists but cannot be read, or one the host gives no landing place for (a link that
+ * leads nowhere yet, or one a hook withheld), gives '': such a link may lead anywhere, and a guard reads '' as no answer.
  */
 export async function resolveRealPath($: EngineInterface, absPath: string, isStrict = false): Promise<string> {
   if (!absPath.startsWith('/')) return absPath
@@ -39,7 +39,7 @@ export async function resolveRealPath($: EngineInterface, absPath: string, isStr
     }
     const next = current === '/' ? `/${seg}` : `${current}/${seg}`
     const st = await $.fs.stat(next, { resolve: true }).catch(() => undefined)
-    if (st === undefined && isStrict && await $.fs.exists(next).catch(() => true)) return ''
+    if (isStrict && (st ? !st.realPath : await $.fs.exists(next).catch(() => true))) return ''
     current = st?.realPath ? normalizePath(st.realPath) : next
   }
   return current
