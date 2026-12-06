@@ -503,6 +503,10 @@ export type Report = {
   closed_by?: string | null
 }
 
+// Outside these a member that waits for nothing it can name says its last report instead: a verifier's verdict is
+// no READY, and its card had no status where every other had one.
+const SAYS_NOTHING = new Set(['killed', 'coordinating', 'failed', 'working'])
+
 // What a member that is not working is waiting for, in words.
 export function detailOf(status: string, hint: Report['members'][string] | undefined, _isPaused = false, isMemberPaused = false): string {
   if (status === 'killed' || status === 'coordinating' || status === 'failed') return ''
@@ -795,7 +799,7 @@ export function parse(
       depends: hint?.depends ?? [],
       owns: clean(typeof hint?.owns === 'string' ? hint.owns : ''),
       status,
-      detail: isClosed ? (status !== 'closed' || member.role === 'coordinator' ? '' : reported.get(name) ?? 'No outcome recorded') : isZombie ? `still ${zombie.status} (${zombie.id})` : detailOf(status, hint, Boolean(state.paused), isMemberPaused),
+      detail: isClosed ? (status !== 'closed' || member.role === 'coordinator' ? '' : reported.get(name) ?? 'No outcome recorded') : isZombie ? `still ${zombie.status} (${zombie.id})` : detailOf(status, hint, Boolean(state.paused), isMemberPaused) || (!SAYS_NOTHING.has(status) && member.role !== 'coordinator' ? reported.get(name) ?? '' : ''),
       ...(isMemberPaused ? { isPaused: true as const } : {}),
       ...(isHeavy ? { isHeavy: true as const } : {}),
       ...(typeof member.handover === 'number' && Number.isInteger(member.handover) && member.handover > 0 ? { handover: member.handover } : {}),

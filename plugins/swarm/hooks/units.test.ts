@@ -162,6 +162,12 @@ test('multi-segment board calls, wakeSequence bounds, and roster status/closed-r
     ['coordinator', 'closed', ''], ['constructor', 'closed', 'Last report: READY (#3)'],
     ['checker', 'closed', 'Last report: PARTIAL PASS of @constructor, @x (#2)'], ['old', 'killed', ''],
   ])
+  // On an open run a verifier's verdict is no READY: its card says its last report, where it had no status at all.
+  const open = parse('/project/.swarm/demo-20261116-101010', reports, JSON.stringify({
+    title: 'Open',
+    members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, checker: { role: 'verifier', id: 'a1', last_read_seq: 2 } },
+  }), [], 300)
+  expect(open.members.map(m => [m.name, m.detail])).toEqual([['coordinator', ''], ['checker', 'Last report: PARTIAL PASS of @constructor, @x (#2)']])
   // only a full commit id goes on to git's command line
   expect(ended.posts.map(post => (post as { base?: string }).base)).toEqual(['b'.repeat(40), undefined, undefined])
   expect(verdictOf(ended.posts[1]!)).toEqual({ label: 'PARTIAL PASS', color: 'warning', covered: ['constructor', 'x'] })

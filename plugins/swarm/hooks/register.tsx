@@ -6755,7 +6755,7 @@ export const register: Register = on => {
         const summaryLines = last ? bodyOf(last).split('\n').slice(0, summaryCount).filter(l => l.trim() !== '').join(' · ') : ''
         const meta = metaOf(member)
         const memberSpend = spentBy(member)
-        const detailColor = member.status === 'closed'
+        const detailColor = member.status === 'closed' || member.detail.startsWith('Last report:')
           ? (member.detail.includes('NOT PASSED') || member.detail.includes('NOT VERIFIED') ? 'error'
             : member.detail.includes('VERIFIED') || member.detail.includes('READY') ? 'success'
               : member.detail.includes('PARTIAL PASS') || member.detail.includes('Partial pass') || member.detail.includes('REVISE') || member.detail.includes('SHUTDOWN') ? 'warning'
