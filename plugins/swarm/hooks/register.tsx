@@ -13,7 +13,7 @@ import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, secti
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
-import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl } from './view'
+import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, TAB_BAR } from './view'
 import { boardAnswer, boardCommand, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt } from './runs'
 import { turnActions, turnOutcome } from './turns'
 import { type Delivery, senderOf, HANDBACK_MIN, HANDBACK, unframed, HANDBACK_POST, type TurnEnd, keepClosingNow, type Mirrored, type HandBack, partsOf } from './handback'
@@ -7213,6 +7213,7 @@ export const register: Register = on => {
               key: 'run-pause',
               label: shown.isPaused ? 'Resume run' : 'Pause run',
               variant: shown.isPaused ? 'primary' : 'secondary',
+              ...(shown.isPaused ? {} : { tone: 'caution' as const }),
               onPress: () => control($, shown.dir, shown.isPaused ? ['resume'] : ['pause', 'paused from the pane']),
             })}
             {browsed && <Text size="caption" weight="semibold" color="warning">Not the live run · read-only</Text>}
@@ -7223,14 +7224,14 @@ export const register: Register = on => {
               onPress: async () => { await browse($, 0); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) },
             })}
           </Box>
-          {pillButton($, e, { key: 'pane-close', label: 'Close', onPress: () => void $.ui.close({ id: PANE }).catch(() => undefined) })}
+          {pillButton($, e, { key: 'pane-close', label: 'Close', tone: 'quiet', onPress: () => void $.ui.close({ id: PANE }).catch(() => undefined) })}
         </Box>
         {HeaderArt && (
           <Box marginTop="xs" alignItems="center">
             <HeaderArt source={hexDivider(dividerWidth)} alt="Section divider" width={dividerWidth} height={9} />
           </Box>
         )}
-        <Box flexDirection="row" gap="xs" flexWrap="wrap" marginTop="sm">
+        <Box key="tab-bar" flexDirection="row" gap="xs" flexWrap="wrap" marginTop="sm" {...(e.surface === 'terminal' ? {} : TAB_BAR)}>
           {TABS.map((name, tabIdx) => {
             const hasAlert = name === 'attention' && shown.attention.length > 0
             const hasUrgent = hasAlert && shown.attention.some(item =>

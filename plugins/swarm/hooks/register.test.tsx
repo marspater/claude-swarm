@@ -132,7 +132,7 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
     expect(await ui.find({ type: 'Text', text: /working · 1 post$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /1 unread/ })).toBeDefined()
     // Who it is and how it is doing share the art row. Details and actions start below that row.
-    const cards = (await ui.findAll({ type: 'Box' })).filter(box => box.props.borderStyle === 'round')
+    const cards = (await ui.findAll({ type: 'Box' })).filter(box => box.props.borderStyle === 'round' && box.key !== 'tab-bar' && !String(box.key ?? '').startsWith('off-'))
     expect(cards.length).toBeGreaterThan(2)
     for (const card of cards) {
       type Row = { type: string; key?: string; props: Record<string, unknown>; text?: string; children?: Row[] }
@@ -12734,6 +12734,14 @@ test('pane visual consistency: uniform member card structure across coordinator 
     expect(btn?.props.plain).toBeUndefined()
   }
   expect(await ui.find({ type: 'Button', key: 'run-next' })).toBeUndefined()
+  // A step that is off is the outline of its pill, empty; a label that does nothing has no outline; an action is filled.
+  expect((await ui.find({ type: 'Box', key: 'off-run-next' }))?.props).toMatchObject({ borderStyle: 'round', borderDimColor: true })
+  expect((await ui.find({ type: 'Text', text: /^Next run ›$/ }))?.props.dimColor).toBe(true)
+  // The tabs sit in one bordered bar of their own, apart from the actions.
+  expect((await ui.find({ type: 'Box', key: 'tab-bar' }))?.props).toMatchObject({ borderStyle: 'round', borderDimColor: true })
+  // Close only puts the pane away: its label is toned down beside the run's actions.
+  expect((await ui.find({ type: 'Text', text: /^Close$/ }))?.props.dimColor).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /^Export MD$/ }))?.props.dimColor).toBe(false)
 
   // Graph replay transport buttons all share uniform secondary pill chrome alongside Play.
   await ui.press({ key: 'tab-graph' })
@@ -12748,7 +12756,7 @@ test('pane visual consistency: uniform member card structure across coordinator 
   // Members tab: @coordinator and workers share identical 3-band structure (header + 2-row body + aligned footer).
   await ui.press({ key: 'tab-members' })
   const checkMemberParity = async () => {
-    const cards = (await ui.findAll({ type: 'Box' })).filter(box => box.props.borderStyle === 'round')
+    const cards = (await ui.findAll({ type: 'Box' })).filter(box => box.props.borderStyle === 'round' && box.key !== 'tab-bar' && !String(box.key ?? '').startsWith('off-'))
     expect(cards).toHaveLength(3)
     const headerRowCounts = new Set<number>()
     for (const card of cards) {
@@ -12784,6 +12792,10 @@ test('pane visual consistency: uniform member card structure across coordinator 
 
   // Terminal renders each worker's detail once (no duplicate footer detail) while keeping coordinator's unavailable caption.
   const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  // A border costs a terminal two rows: there the tabs have no bar and a step that is off is struck through.
+  expect((await term.find({ type: 'Box', key: 'tab-bar' }))?.props.borderStyle).toBeUndefined()
+  expect(await term.find({ type: 'Box', key: 'off-run-next' })).toBeUndefined()
+  expect((await term.find({ type: 'Text', text: /^Next run ›$/ }))?.props).toMatchObject({ dimColor: true, strikethrough: true })
   await term.press({ key: 'tab-members' })
   expect(await term.findAll({ type: 'Text', text: /^Last report: READY \(#2\)$/ })).toHaveLength(1)
   expect(await term.findAll({ type: 'Text', text: /^Last report: READY \(#3\)$/ })).toHaveLength(1)
