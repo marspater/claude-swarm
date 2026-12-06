@@ -7615,7 +7615,7 @@ class GateBoardTests(unittest.TestCase):
         with open(os.path.join(d, ".gate-running-w.json"), "w", encoding="utf-8") as f:
             json.dump({"token": "tok", "member": "w", "check_pgid": 999999}, f)
         started = []
-        with mock.patch.object(module, "stop_recovered_group", lambda *_a: False), \
+        with mock.patch.object(module, "stop_recovered_group", return_value=False), \
              mock.patch.object(module.subprocess, "Popen", lambda argv, **_kw: started.append(argv)), \
              contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "show"])

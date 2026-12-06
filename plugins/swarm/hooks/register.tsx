@@ -1840,7 +1840,7 @@ async function refresh($: EngineInterface): Promise<void> {
     const quietReport = lastReport?.dir === dir ? lastReport.report.quiet : undefined
     const mayBeIdle = Boolean(
       quietReport && !state.milestone_boundary && !full.members.some(m => m.role !== 'coordinator' && m.status === 'working') &&
-      !isCoordinatorBusy && !pending && !askRelay && !(owed.last > prompted) && !askSpawn && !owedCompaction,
+      !isCoordinatorBusy && !pending && !askRelay && owed.last <= prompted && !askSpawn && !owedCompaction,
     )
     const owesCompact = mayBeIdle ? await owesRunCompaction($, dir) : false
     if (epoch !== generation || !isFresh()) return

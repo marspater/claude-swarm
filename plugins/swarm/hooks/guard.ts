@@ -759,7 +759,7 @@ export function hasHiddenBoardLimit(command: string): boolean {
     const scriptAt = words.findIndex(word => expand(word).some(value => /(?:^|\/)board\.py$/.test(value) || globNames(value, file)))
     if (scriptAt >= 0) {
       const action = words[scriptAt + 2] ?? ''
-      if ((expand(action).includes('limit') || /[$`*?\[{]/.test(action) || boardActionHidden(words, scriptAt, 'limit', expand)) &&
+      if ((expand(action).includes('limit') || SPELLED.test(action) || boardActionHidden(words, scriptAt, 'limit', expand)) &&
           launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
     } else if ((words.some(word => expand(word).includes('limit')) || /\blimit\b/.test(text)) && launches(words, file, script)) {
       return true
@@ -817,8 +817,8 @@ const VERIFY_SCRIPT = 'verify.py'
 const NAMES_VERIFY = /(?:^|[\s/'"=])verify\.py\b/
 // python's -m, alone or in a cluster, naming the verify module, bare, quoted or in a package. Matches "-m verify",
 // "-Bm verify", "-m 'verify'", "-m scripts.verify"; rejects "-m unittest tests.test_verify".
-// https://regex101.com/?flavor=javascript&regex=-%5BA-Za-z%5D*m%5Cs*%5B'%22%5D%3F%28%3F%3A%5B%5Cw.%5D*%5C.%29%3Fverify%5Cb&flags=gm&testString=-m%20verify%0A-Bm%20verify%0A-m%20'verify'%0A-m%20scripts.verify%0A-m%20unittest%20tests.test_verify
-const RUNS_VERIFY_MODULE = /-[A-Za-z]*m\s*['"]?(?:[\w.]*\.)?verify\b/
+// https://regex101.com/?flavor=javascript&regex=-%5BA-Za-z%5D*m%5Cs*%5B'%22%5D%3F%28%3F%3A%5Cw%2B%5C.%29*verify%5Cb&flags=gm&testString=-m%20verify%0A-Bm%20verify%0A-m%20'verify'%0A-m%20scripts.verify%0A-m%20unittest%20tests.test_verify
+const RUNS_VERIFY_MODULE = /-[A-Za-z]*m\s*['"]?(?:\w+\.)*verify\b/
 // verify.py's positional words up to its action: the run folder, the project folder, the action.
 const VERIFY_ACTION_POSITIONALS = 3
 // A word a variable, a substitution or a glob may spell or split. Matches "$A", "`x`", "r*", "{a,b}"; rejects "checks".

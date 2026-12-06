@@ -128,12 +128,16 @@ function readyWake({ post, consult, ceiling, policy }: PostOccasion): string | n
   return ceiling || consult || uncovered || post.owes_prepare === true || policy.wake_on_ready === 'on' ? 'unread' : null
 }
 
+function outcomeWake(post: PostOccasion['post'], policy: PostOccasion['policy']): string | null {
+  return post.outcome === 'pass' && policy.accept === 'preapproved' && post.partial !== true ? null : 'unread'
+}
+
 function postWake(occasion: PostOccasion): string | null {
   const { post, policy } = occasion
   if (!post.to.includes('coordinator')) return null
   const flagged = flaggedWake(post)
   if (flagged !== undefined) return flagged
-  if (post.outcome) return post.outcome === 'pass' && policy.accept === 'preapproved' && post.partial !== true ? null : 'unread'
+  if (post.outcome) return outcomeWake(post, policy)
   if (post.handback === true) return occasion.ceiling || policy.wake_on_turn_end === 'on' ? 'unread' : null
   if (post.kind === 'ready') return readyWake(occasion)
   if (post.kind === 'revise') return policy.wake_on_ready === 'on' ? 'unread' : null
@@ -142,14 +146,15 @@ function postWake(occasion: PostOccasion): string | null {
   return policy.wake_on_note === 'on' ? 'unread' : null
 }
 
+function turnEndWake(occasion: Extract<WakeOccasion, { on: 'turn-end' }>): string | null {
+  if (occasion.policy.wake_on_turn_end === 'on' || occasion.status !== 'completed') return 'member'
+  return occasion.handback ? 'member' : null
+}
+
 /** Whether OCCASION wakes the coordinator, and under what trigger, or null. Mirrors board.py wakes_coordinator. */
 export function wakesCoordinator(occasion: WakeOccasion): string | null {
   if (occasion.on === 'post') return postWake(occasion)
-  if (occasion.on === 'turn-end') {
-    if (occasion.policy.wake_on_turn_end === 'on') return 'member'
-    if (occasion.status !== 'completed') return 'member'
-    return occasion.handback ? 'member' : null
-  }
+  if (occasion.on === 'turn-end') return turnEndWake(occasion)
   if (occasion.on === 'unstarted') return occasion.policy.wake_on_ready === 'off' ? 'spawn' : null
   if (occasion.on === 'idle') return 'idle'
   if (occasion.on === 'pause') return 'pause'
