@@ -5211,8 +5211,10 @@ class FindingLedger(unittest.TestCase):
         # The stronger model that takes the work over takes its defects too, and its brief lists them.
         run(d, "replace", "w", "w2", "model=opus")
         brief = self._post(d, 3)["text"]
-        assert "open findings on this work are yours" in brief and "- F1 (#2, unit): the retry sends two fetches" in brief \
-            and "- F2 (#2, unit): the key is raw" in brief and '"status": "fixed" or "disputed"' in brief, brief
+        assert "open findings on this work are yours" in brief, brief
+        assert "- F1 (#2, unit): the retry sends two fetches" in brief, brief
+        assert "- F2 (#2, unit): the key is raw" in brief, brief
+        assert '"status": "fixed" or "disputed"' in brief, brief
         assert "F1 (the retry sends two fetches); F2 (the key is raw)" in self._refused(d, "ready", "w2", stdin="all done")
         run(d, "ready", "w2", answers(F1=("fixed", "retry.py:4"), F2=("fixed", "api.py:42")), stdin="fixed")
         # Retired with no successor, a member takes its findings with it.
@@ -6958,6 +6960,31 @@ class DetachedChecks(unittest.TestCase):
         routes = [e for e in board_events(d) if e["kind"] == "route"]
         assert [(e["finding"], e["to"], e["why"]) for e in routes] == [("F%d" % n, "w", "one-owner") for n in (1, 2, 3)], routes
 
+    def test_a_failure_whose_one_owner_is_stopped_goes_to_the_coordinator(self):
+        import hashlib
+        d, project, git = self._git_project()
+        run(d, "limit", "context_cap=120000")
+        run(d, "member", "w", "id=w1")
+        run(d, "member", "v", "role=verifier")
+        commit = self._commit(git, project, "w", ["a.py"], "round 1")
+        run(d, "ready", "w", commit, stdin="done")
+        run(d, "account", "1" * 64, hashlib.sha256(b"swarm-agent:w1").hexdigest(), "100", "mention:10,20,30,40,130000")
+        assert board_module().heavy("w", saved(d)["members"]["w"], board_posts(d), 120000)  # past its stop, report made
+        seq = max(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
+        put_table(d, {"candidate": "c1", "project": project, "path": project, "digest": "d1",
+                      "mode": "isolated", "inputs": {"w": [seq, commit]}, "checks": ["pytest"]})
+        log = self._log(d, "round.log", "a.py:1: AssertionError")
+        token = self._check(d, "code-failure", [{"command": "pytest", "class": "unit", "exit": 1, "seconds": 1.0,
+                                                 "log": log, "reason": "exit"}])
+        run(d, "checks", "--owed")
+        post = board_posts(d)[-1]
+        assert (post["agent"], post["to"], post["route"], post["check"]["token"]) == ("coordinator", ["coordinator"], "owner-stopped", token), post
+        assert "outcome" not in post, post
+        assert not post.get("findings"), post
+        assert not post.get("raised"), post
+        routed = [e for e in board_events(d) if e["kind"] == "route"]
+        assert [(e["finding"], e["to"], e["why"], e["token"]) for e in routed] == [(None, "coordinator", "owner-stopped", token)], routed
+
     def test_routing_requires_attribution_for_every_failing_result(self):
         d, project, git = self._git_project()
         run(d, "member", "w1")
@@ -7013,14 +7040,17 @@ class DetachedChecks(unittest.TestCase):
                                           "log": "/tmp/ok.log", "reason": None}])
         run(d, "checks", "--owed")
         green_posts = [p for p in board_posts(d) if p.get("requests") == cand]
-        assert len(green_posts) == 1 and "v1" in green_posts[0]["to"], green_posts
+        assert len(green_posts) == 1, green_posts
+        assert "v1" in green_posts[0]["to"], green_posts
         subprocess.run([sys.executable, VERIFY, d, project, "prepare", "isolated", "--when-ready", "--check", "true"],
                        check=True, capture_output=True, text=True)
         run(d, "replace", "v1", "v2")
         all_cand = [p for p in board_posts(d) if p.get("requests") == cand]
         assert len(all_cand) == 2, all_cand
-        assert "v2" in all_cand[1]["to"] and "v1" not in all_cand[1]["to"], all_cand[1]
-        assert all_cand[1]["check"]["token"] == token and all_cand[1]["check"]["state"] == "green", all_cand[1]
+        assert "v2" in all_cand[1]["to"], all_cand[1]
+        assert "v1" not in all_cand[1]["to"], all_cand[1]
+        assert all_cand[1]["check"]["token"] == token, all_cand[1]
+        assert all_cand[1]["check"]["state"] == "green", all_cand[1]
 
     def test_restart_recovery_stops_surviving_check_process_group(self):
         d, project = self._fresh()
@@ -7043,7 +7073,8 @@ class DetachedChecks(unittest.TestCase):
         assert gone(orphan_pid)
         assert not os.path.exists(os.path.join(d, ".checks-running.json"))
         check = table(d)["check"]
-        assert (check["state"], check["reason"]) == ("queued", "recovered") and check["token"] != old, check
+        assert (check["state"], check["reason"]) == ("queued", "recovered"), check
+        assert check["token"] != old, check
         # If recovery cannot confirm the old group ended, it reports an infrastructure failure instead of requeueing.
         old2 = self._check(d, "running", [])
         with open(os.path.join(d, ".checks-running.json"), "w", encoding="utf-8") as f:
@@ -7089,6 +7120,41 @@ class GateBoardTests(unittest.TestCase):
         path = os.path.join(d, ".gate-waiter-" + name)
         until(lambda: not board_module().lock_held(path), 20)
 
+    @staticmethod
+    def _queue_gate(d, name, seq, commit, token):
+        roster = saved(d)
+        roster["members"][name]["gate"] = {
+            "seq": seq, "commit": commit, "token": token, "state": "queued",
+            "queued": time.time(), "started": None, "finished": None,
+            "waited": None, "seconds": None, "reason": None, "results": []}
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+
+    @staticmethod
+    def _serve_gate(d, name, *steps):
+        """`checks --gate=NAME` with verify.py's `gate` faked: its i-th call writes STEPS[i] onto the member's gate (a dict
+        of fields) or runs it (a function); any other verify.py call is real. The argv of every call."""
+        module, calls, real_run = board_module(), [], subprocess.run
+
+        def fake(argv, **kw):
+            calls.append(argv)
+            if "gate" not in argv:
+                return real_run(argv, **kw)
+            step = steps[sum("gate" in c for c in calls) - 1]
+            if callable(step):
+                step()
+            else:
+                roster = saved(d)
+                roster["members"][name]["gate"].update(started=time.time(), finished=time.time(), waited=0.0, seconds=0.1, **step)
+                with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+                    json.dump(roster, f)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.object(module.subprocess, "run", side_effect=fake), \
+             mock.patch.object(module, "spawn_checks"), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "checks", "--gate=" + name])
+        return calls
+
     def test_policy_and_default_off(self):
         d_def, project, git = self._git_project(extra="")
         assert {"detached_checks": "on", "gate": "off"}.items() <= saved(d_def)["policy"].items()
@@ -7114,30 +7180,27 @@ class GateBoardTests(unittest.TestCase):
 
     def test_shared_member_is_never_gated(self):
         d, project, git = self._git_project()
-        run(d, "member", "w1")
-        run(d, "member", "w2", "isolated=0")
-        run(d, "member", "r", "writes=0")
-        c1 = self._commit(git, project, "a.py", "w1")
-        # 1. shared plan with gate=on
-        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
-            json.dump(["shared", "--check=true"], f)
+        for name, *extra in (("w1",), ("w2", "isolated=0"), ("w3",), ("r", "writes=0")):
+            run(d, "member", name, *extra)
+        c1, c2, c3 = (self._commit(git, project, f, f) for f in ("a.py", "b.py", "c.py"))
+        gates = ["--check=true", "--gate=compile:true"]
         module, spawned = board_module(), []
-        with mock.patch.object(module, "spawn_gate", lambda *a: spawned.append(a)), \
-             mock.patch("sys.stdin", io.StringIO("done")), contextlib.redirect_stdout(io.StringIO()):
-            module.main([BOARD, d, "ready", "w1", "--no-ask"])
-        assert "gate" not in saved(d)["members"]["w1"] and not spawned
-        # 2. isolated plan with isolated=0
-        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
-            json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
-        with mock.patch.object(module, "spawn_gate", lambda *a: spawned.append(a)), \
-             mock.patch("sys.stdin", io.StringIO("done")), contextlib.redirect_stdout(io.StringIO()):
-            module.main([BOARD, d, "ready", "w2", "--no-ask"])
-        assert "gate" not in saved(d)["members"]["w2"] and not spawned
-        # 3. writes=0 READY
-        with mock.patch.object(module, "spawn_gate", lambda *a: spawned.append(a)), \
-             mock.patch("sys.stdin", io.StringIO("done")), contextlib.redirect_stdout(io.StringIO()):
-            module.main([BOARD, d, "ready", "r", "--no-ask"])
-        assert "gate" not in saved(d)["members"]["r"] and not spawned
+
+        def ready(name, *revision):
+            with mock.patch.object(module, "spawn_gate", lambda *a: spawned.append(a)), mock.patch.object(module, "spawn_checks"), \
+                 mock.patch("sys.stdin", io.StringIO("done")), contextlib.redirect_stdout(io.StringIO()):
+                module.main([BOARD, d, "ready", name, *revision, "--no-ask"])
+        for plan, name, revision in ((["shared", *gates], "w1", [c1]),  # a shared plan with a gate
+                                     (["isolated", *gates], "w2", [c2]),  # an isolated plan, a member at isolated=0
+                                     (["isolated", *gates], "r", [])):  # a read-only report carries no commit
+            with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+                json.dump(plan, f)
+            ready(name, *revision)
+            assert "gate" not in saved(d)["members"][name], name
+            assert not spawned, name
+        ready("w3", c3)  # control: an isolated writer's READY with a commit is gated
+        assert spawned == [(d, "w3")], spawned
+        assert saved(d)["members"]["w3"]["gate"]["state"] == "queued", spawned
 
     def test_failed_gate_wakes_only_its_worker_and_withdraws_ready(self):
         d, project, git = self._git_project()
@@ -7179,11 +7242,15 @@ class GateBoardTests(unittest.TestCase):
         added = board_posts(d)[before_count:]
         assert len(added) == 1, added
         post = added[0]
-        assert post["to"] == ["w1"] and post["rejects"] == ["w1"] and post["gate"]["token"] == token, post
-        assert post["raised"][0]["cause"] == "compile" and "coordinator" not in post["to"], post
+        assert post["to"] == ["w1"], post
+        assert post["rejects"] == ["w1"], post
+        assert post["gate"]["token"] == token, post
+        assert post["raised"][0]["cause"] == "compile", post
+        assert "coordinator" not in post["to"], post
         assert not os.path.exists(os.path.join(d, "verification.json"))
         ready = board_module().readiness(saved(d)["members"], board_posts(d))
-        assert "w1" not in ready and "w2" in ready, ready
+        assert "w1" not in ready, ready
+        assert "w2" in ready, ready
 
     def test_candidate_held_while_gate_open_and_end_to_end(self):
         d, project, git = self._git_project()
@@ -7201,7 +7268,8 @@ class GateBoardTests(unittest.TestCase):
         with mock.patch.object(module, "spawn_gate"), mock.patch("sys.stdin", io.StringIO("done 2")), \
              contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "ready", "w2", c2, "--no-ask"])
-        out = run(d, "dispatch")
+        with mock.patch.object(module, "spawn_gate"):  # recovery would start waiters that race the two below
+            out = run(d, "dispatch")
         assert "waits for the gate of" in out, out
         assert not os.path.exists(os.path.join(d, "verification.json"))
         # Now let the waiters run end-to-end with real verify.py: candidate is prepared once both pass.
@@ -7209,8 +7277,33 @@ class GateBoardTests(unittest.TestCase):
         run(d, "checks", "--gate=w2")
         self._wait_gate_lock(d, "w1")
         self._wait_gate_lock(d, "w2")
-        until(lambda: not module.checks_running(d), 20)
+        until(lambda: (table(d) or {}).get("check", {}).get("state") not in LIVE and not module.checks_running(d), 20)
         assert os.path.exists(os.path.join(d, "verification.json"))
+
+    def test_attention_gates_lists_the_open_gate_and_empties_when_terminal_or_off(self):
+        d, project, git = self._git_project()
+        run(d, "member", "w1")
+        c1 = self._commit(git, project, "a.py", "w1")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
+        module = board_module()
+        with mock.patch.object(module, "spawn_gate"), mock.patch("sys.stdin", io.StringIO("done")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "ready", "w1", c1, "--no-ask"])
+        gates = json.loads(run(d, "attention", "--json"))["gates"]
+        assert len(gates) == 1, gates
+        assert gates[0]["member"] == "w1"
+        assert gates[0]["seq"] == saved(d)["members"]["w1"]["gate"]["seq"]
+        assert gates[0]["state"] == "queued"
+        run(d, "limit", "gate=off")
+        assert json.loads(run(d, "attention", "--json"))["gates"] == []
+        run(d, "limit", "gate=on")
+        assert len(json.loads(run(d, "attention", "--json"))["gates"]) == 1
+        roster = saved(d)
+        roster["members"]["w1"]["gate"]["state"] = "green"
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        assert json.loads(run(d, "attention", "--json"))["gates"] == []
 
     def test_older_commit_void_and_revise_during_gate(self):
         d, project, git = self._git_project()
@@ -7221,25 +7314,51 @@ class GateBoardTests(unittest.TestCase):
         seq1 = max(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
         run(d, "ready", "w", c2, stdin="r2")
         seq2 = max(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
-        roster = saved(d)
-        roster["members"]["w"]["gate"] = {
-            "seq": seq1, "commit": c1, "token": "old-tok", "state": "code-failure",
-            "queued": time.time(), "started": time.time(), "finished": time.time(),
-            "waited": 0.0, "seconds": 0.1, "reason": "exit",
-            "results": [{"command": "exit 2", "class": "compile", "exit": 2, "seconds": 0.1, "log": "/tmp/o.log", "reason": "exit"}]}
-        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
-            json.dump(roster, f)
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
+        failed = {"state": "code-failure", "reason": "exit", "results": [
+            {"command": "exit 2", "class": "compile", "exit": 2, "seconds": 0.1, "log": "/tmp/o.log", "reason": "exit"}]}
+        # The gate of READY #a ends in a failure while #b is the latest report: it acts on nothing and plans nothing.
+        self._queue_gate(d, "w", seq1, c1, "old-tok")
         before = len(board_posts(d))
-        run(d, "checks", "--gate=w")
-        assert len(board_posts(d)) == before  # seq1 != seq2 -> void
-        # Revise during a gate also posts nothing.
+        calls = self._serve_gate(d, "w", failed)
+        assert sum("gate" in c for c in calls) == 1, calls
+        assert len(board_posts(d)) == before
+        assert not os.path.exists(os.path.join(d, "verification.json"))
+        # A revise withdraws the READY the gate was for: its failure is void too.
         run(d, "revise", "w", "changing")
-        roster = saved(d)
-        roster["members"]["w"]["gate"]["seq"] = seq2
-        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
-            json.dump(roster, f)
-        run(d, "checks", "--gate=w")
-        assert not [p for p in board_posts(d)[before:] if p.get("outcome") == "fail"]
+        self._queue_gate(d, "w", seq2, c2, "tok2")
+        before = len(board_posts(d))
+        calls = self._serve_gate(d, "w", failed)
+        assert sum("gate" in c for c in calls) == 1, calls
+        assert len(board_posts(d)) == before
+        assert not os.path.exists(os.path.join(d, "verification.json"))
+
+    def test_newer_gate_replaces_the_older_while_it_runs(self):
+        d, project, git = self._git_project()
+        run(d, "member", "w")
+        c1 = self._commit(git, project, "a.py", "r1")
+        c2 = self._commit(git, project, "a.py", "r2")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
+        module = board_module()
+
+        def ready(commit):
+            with mock.patch.object(module, "spawn_gate"), mock.patch.object(module, "spawn_checks"), \
+                 mock.patch("sys.stdin", io.StringIO("done")), contextlib.redirect_stdout(io.StringIO()):
+                module.main([BOARD, d, "ready", "w", commit, "--no-ask"])
+        ready(c1)
+        first = saved(d)["members"]["w"]["gate"]["token"]
+        failed = {"state": "code-failure", "reason": "exit", "results": [
+            {"command": "exit 2", "class": "compile", "exit": 2, "seconds": 0.1, "log": "/tmp/n.log", "reason": "exit"}]}
+        # READY #b lands while the gate of #a runs: the waiter goes on to #b's gate, and only that result acts.
+        calls = self._serve_gate(d, "w", lambda: ready(c2), failed)
+        assert sum("gate" in c for c in calls) == 2, calls
+        gate = saved(d)["members"]["w"]["gate"]
+        assert gate["token"] != first, gate
+        assert gate["commit"] == c2, gate
+        posted = [p for p in board_posts(d) if p.get("gate")]
+        assert [(p["gate"]["token"], p["gate"]["commit"]) for p in posted] == [(gate["token"], c2)], posted
 
     def test_pass_through_timeout_infra_and_failing_before(self):
         d, project, git = self._git_project()
@@ -7250,36 +7369,19 @@ class GateBoardTests(unittest.TestCase):
         seq1 = max(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
         with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
             json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
-        module = board_module()
-        for state, reason, results in (
-            ("timeout", "timeout", [{"command": "sleep 5", "class": "compile", "exit": None, "seconds": 1.0, "log": "/tmp/t.log", "reason": "timeout"}]),
-            ("infrastructure", "cannot-run", [{"command": "missing", "class": "compile", "exit": 127, "seconds": 0.1, "log": "/tmp/c.log", "reason": "cannot-run"}]),
-            ("infrastructure", "lock-wait", []),
-            ("code-failure", "failing-before", [{"command": "false", "class": "compile", "exit": 1, "seconds": 0.1, "log": "/tmp/f.log", "reason": "failing-before"}]),
+        for step in (
+            {"state": "timeout", "reason": "timeout", "results": [{"command": "sleep 5", "class": "compile", "exit": None, "seconds": 1.0, "log": "/tmp/t.log", "reason": "timeout"}]},
+            {"state": "infrastructure", "reason": "cannot-run", "results": [{"command": "missing", "class": "compile", "exit": 127, "seconds": 0.1, "log": "/tmp/c.log", "reason": "cannot-run"}]},
+            {"state": "infrastructure", "reason": "lock-wait", "results": []},
+            {"state": "code-failure", "reason": "failing-before", "results": [{"command": "false", "class": "compile", "exit": 1, "seconds": 0.1, "log": "/tmp/f.log", "reason": "failing-before"}]},
+            {"state": "running", "reason": None, "results": []},  # verify.py ended with no outcome
         ):
-            roster = saved(d)
-            roster["members"]["w"]["gate"] = {
-                "seq": seq1, "commit": c1, "token": "tok-" + reason, "state": "queued",
-                "queued": time.time(), "started": None, "finished": None,
-                "waited": None, "seconds": None, "reason": None, "results": []}
-            with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
-                json.dump(roster, f)
-
-            real_run = subprocess.run
-
-            def fake_pass(argv, _s=state, _r=reason, _res=results, **kw):
-                if len(argv) > 4 and argv[4] == "gate":
-                    r = saved(d)
-                    r["members"]["w"]["gate"].update(state=_s, reason=_r, results=_res, started=time.time(), finished=time.time(), waited=0.0, seconds=0.1)
-                    with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
-                        json.dump(r, f)
-                    return subprocess.CompletedProcess(argv, 0, "", "")
-                return real_run(argv, **kw)
-
-            with mock.patch.object(module.subprocess, "run", side_effect=fake_pass), \
-                 mock.patch.object(module, "spawn_checks"), contextlib.redirect_stdout(io.StringIO()):
-                module.main([BOARD, d, "checks", "--gate=w"])
-            assert not [p for p in board_posts(d) if p.get("gate")]
+            self._queue_gate(d, "w", seq1, c1, "tok-" + str(step["reason"]))
+            calls = self._serve_gate(d, "w", step)
+            assert sum("gate" in c for c in calls) == 1, calls
+            assert sum("prepare" in c for c in calls) == 1, (step["reason"], calls)  # the candidate is prepared
+            assert not [p for p in board_posts(d) if p.get("gate")], step["reason"]
+        assert saved(d)["members"]["w"]["gate"]["reason"] == "crashed"
         assert os.path.exists(os.path.join(d, "verification.json"))
 
     def test_kill_recovery_prune_pause_supersede_and_stats(self):
@@ -7317,7 +7419,8 @@ class GateBoardTests(unittest.TestCase):
         with mock.patch.object(module, "spawn_gate", lambda *a: spawned.append(a)), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d2, "show"])
         rec = saved(d2)["members"]["w"]["gate"]
-        assert (rec["state"], rec["reason"]) == ("queued", "recovered") and rec["token"] != "dead-tok"
+        assert (rec["state"], rec["reason"]) == ("queued", "recovered")
+        assert rec["token"] != "dead-tok"
         assert spawned == [(d2, "w")], spawned
 
         # Prune: removes dead gate-x with ignored output, keeps live gate-live, dry-run removes nothing.
@@ -7330,10 +7433,13 @@ class GateBoardTests(unittest.TestCase):
         with open(os.path.join(d2, ".gate-waiter-live"), "a") as lockf:
             fcntl.flock(lockf, fcntl.LOCK_EX)
             dry = run(os.path.join(project2, ".swarm"), "prune", "--dry-run")
-            assert "would remove worktree" in dry and "gate-x" in dry and "gate-live" not in dry
+            assert "would remove worktree" in dry
+            assert "gate-x" in dry
+            assert "gate-live" not in dry
             assert os.path.isdir(os.path.join(d2, "gate-x"))
             out = run(os.path.join(project2, ".swarm"), "prune")
-            assert "remove worktree" in out and not os.path.exists(os.path.join(d2, "gate-x"))
+            assert "remove worktree" in out
+            assert not os.path.exists(os.path.join(d2, "gate-x"))
             assert os.path.isdir(os.path.join(d2, "gate-live"))
 
         # Pause after 3 gate failures (paused_by == "gate") + stats excludes gate posts from failed_verdicts.
@@ -7368,8 +7474,10 @@ class GateBoardTests(unittest.TestCase):
                 module.main([BOARD, d3, "checks", "--gate=w"])
         assert saved(d3).get("paused_by") == "gate", saved(d3)
         st = json.loads(run(os.path.join(project3, ".swarm"), "stats", "--json"))["runs"][0]
-        assert st["failed_verdicts"] == 0 and st["gate_failures"] == {"compile": 3}, st
-        assert st["gates"]["count"] == 3 and st["gates"]["failed"] == 3, st
+        assert st["failed_verdicts"] == 0, st
+        assert st["gate_failures"] == {"compile": 3}, st
+        assert st["gates"]["count"] == 3, st
+        assert st["gates"]["failed"] == 3, st
 
         # Supersede: new READY with open gate while previous candidate's check runs stops that check.
         d4, project4, git4 = self._git_project()
@@ -7401,6 +7509,121 @@ class GateBoardTests(unittest.TestCase):
         until(lambda: table(d4)["check"]["reason"] == "superseded", 10)
         assert table(d4)["check"]["state"] == "infrastructure"
 
+    def test_kill_stops_a_running_gate_a_newer_ready_queued_over(self):
+        d, project, git = self._git_project()
+        run(d, "member", "w")
+        c1 = self._commit(git, project, "a.py", "r1")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--gate=compile:sleep 30"], f)
+        run(d, "ready", "w", c1, stdin="one")
+        path = os.path.join(d, ".gate-running-w.json")
+        until(lambda: os.path.exists(path) and json.loads(open(path).read()).get("check_pgid"), 15)
+        with open(path, encoding="utf-8") as f:
+            running = json.load(f)
+
+        def cleanup():
+            for pgid in (running.get("check_pgid"), running.get("pgid")):
+                with contextlib.suppress(OSError):
+                    os.killpg(pgid, 9)
+            self._wait_gate_lock(d, "w")
+        self.addCleanup(cleanup)
+        c2 = self._commit(git, project, "a.py", "r2")
+        run(d, "ready", "w", c2, stdin="two")  # the waiter lock is held: queued under a new token, no new waiter
+        assert saved(d)["members"]["w"]["gate"]["token"] != running["token"]
+        run(d, "kill")
+        until(lambda: not board_module().gate_waiter_running(d, "w"), 10)
+        until(lambda: gone(running["check_pgid"]), 5)
+
+    def _queued_gate(self, d, project, git):
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        c1 = self._commit(git, project, "a.py", "r1")
+        run(d, "ready", "w", c1, stdin="r1")
+        seq1 = max(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
+        roster = saved(d)
+        roster["members"]["w"]["gate"] = {
+            "seq": seq1, "commit": c1, "token": "tok", "state": "queued", "queued": time.time(), "started": None,
+            "finished": None, "waited": None, "seconds": None, "reason": None, "results": []}
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+
+    def test_gate_verify_left_queued_ends_crashed_and_passes_through(self):
+        d, project, git = self._git_project()
+        self._queued_gate(d, project, git)
+        module, real_run, calls = board_module(), subprocess.run, []
+
+        def wrote_nothing(argv, **kw):
+            if argv[5:6] == ["gate"]:
+                calls.append(argv)
+                if len(calls) > 1:
+                    raise RuntimeError("verify gate ran again for a gate it never moved")
+                return subprocess.CompletedProcess(argv, 1, "", "")
+            return real_run(argv, **kw)
+
+        with mock.patch.object(module.subprocess, "run", side_effect=wrote_nothing), \
+             mock.patch.object(module, "spawn_checks"), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "checks", "--gate=w"])
+        g = saved(d)["members"]["w"]["gate"]
+        assert (g["state"], g["reason"]) == ("infrastructure", "crashed"), g
+        assert os.path.exists(os.path.join(d, "verification.json"))
+
+    def test_gate_verify_died_running_kills_its_command(self):
+        d, project, git = self._git_project()
+        self._queued_gate(d, project, git)
+        module, real_run, procs = board_module(), subprocess.run, []
+
+        def died_running(argv, **kw):
+            if argv[5:6] == ["gate"]:
+                proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+                procs.append(proc)
+                self.addCleanup(proc.wait)
+                self.addCleanup(proc.kill)
+                with open(os.path.join(d, ".gate-running-w.json"), "w", encoding="utf-8") as f:
+                    json.dump({"token": "tok", "member": "w", "check_pgid": proc.pid}, f)
+                r = saved(d)
+                r["members"]["w"]["gate"].update(state="running", started=time.time())
+                with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+                    json.dump(r, f)
+                return subprocess.CompletedProcess(argv, -9, "", "")
+            return real_run(argv, **kw)
+
+        with mock.patch.object(module.subprocess, "run", side_effect=died_running), \
+             mock.patch.object(module, "spawn_checks"), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "checks", "--gate=w"])
+        g = saved(d)["members"]["w"]["gate"]
+        assert (g["state"], g["reason"]) == ("infrastructure", "crashed"), g
+        until(lambda: procs[0].poll() is not None, 5)
+        assert not os.path.exists(os.path.join(d, ".gate-running-w.json"))
+
+    def test_recovery_keeps_an_unspawned_gate_queued_and_owes_a_crashed_ones_dispatch(self):
+        d, project, git = self._git_project()
+        self._queued_gate(d, project, git)
+        module = board_module()
+
+        def no_spawn(*_a):
+            raise OSError("no processes left")
+        with mock.patch.object(module, "spawn_gate", no_spawn), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "show"])
+        assert saved(d)["members"]["w"]["gate"]["state"] == "queued"  # the next locking command tries again
+
+        roster = saved(d)
+        roster["members"]["w"]["gate"]["state"] = "running"
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        with open(os.path.join(d, ".gate-running-w.json"), "w", encoding="utf-8") as f:
+            json.dump({"token": "tok", "member": "w", "check_pgid": 999999}, f)
+        started = []
+        with mock.patch.object(module, "stop_recovered_group", lambda *_a: False), \
+             mock.patch.object(module.subprocess, "Popen", lambda argv, **_kw: started.append(argv)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "show"])
+        g = saved(d)["members"]["w"]["gate"]
+        assert (g["state"], g["reason"]) == ("infrastructure", "crashed"), g
+        assert saved(d)["owed_dispatch"]["author"] == "w", saved(d).get("owed_dispatch")
+        assert [argv[-2:] for argv in started] == [["dispatch", "--owed"]], started
+
 
 class M2BoardTests(unittest.TestCase):
     """M2 (0.5.2): policy table, grant, post --needs + auto_grant, approve, land, close_run, quiet, stats."""
@@ -7428,17 +7651,24 @@ class M2BoardTests(unittest.TestCase):
     def test_policy_init_limit_and_legacy_reads(self):
         d, project, _ = self._git_project("wake_on_ready=on accept=user close=preapproved")
         pol = saved(d)["policy"]
-        assert pol["wake_on_ready"] == "on" and pol["accept"] == "user" and pol["close"] == "preapproved", pol
-        assert pol["wake_on_turn_end"] == "off" and pol["auto_grant"] == "off", pol
+        assert pol["wake_on_ready"] == "on", pol
+        assert pol["accept"] == "user", pol
+        assert pol["close"] == "preapproved", pol
+        assert pol["wake_on_turn_end"] == "off", pol
+        assert pol["auto_grant"] == "off", pol
         # Bad value refuses with no folder made.
         bad_dir = os.path.join(project, ".swarm", "bad")
         code, _, err = engine.board(bad_dir, "init", "Bad", "accept=nobody")
-        assert code != 0 and "accept takes" in err and not os.path.exists(bad_dir)
+        assert code != 0
+        assert "accept takes" in err
+        assert not os.path.exists(bad_dir)
         # limit refuses accept/close, allows other policy keys.
         code2, _, err2 = engine.board(d, "limit", "accept=preapproved")
-        assert code2 != 0 and "do not change with limit" in err2
+        assert code2 != 0
+        assert "do not change with limit" in err2
         run(d, "limit", "auto_grant=on", "protected=docs/*.md")
-        assert saved(d)["policy"]["auto_grant"] == "on" and saved(d)["policy"]["protected"] == "docs/*.md"
+        assert saved(d)["policy"]["auto_grant"] == "on"
+        assert saved(d)["policy"]["protected"] == "docs/*.md"
         # Legacy roster reads legacy defaults.
         legacy = saved(d)
         del legacy["policy"]
@@ -7458,9 +7688,12 @@ class M2BoardTests(unittest.TestCase):
         run(d, "grant", "w1", "paths=src/c.py", "--re=1")
         assert saved(d)["members"]["w1"]["paths"] == "src/a.py,src/c.py"
         gpost = board_posts(d)[-1]
-        assert gpost["kind"] == "grant" and gpost["re"] == [1] and gpost["to"] == ["w1"], gpost
+        assert gpost["kind"] == "grant", gpost
+        assert gpost["re"] == [1], gpost
+        assert gpost["to"] == ["w1"], gpost
         st = json.loads(run(os.path.join(project, ".swarm"), "stats", "--json"))["runs"][0]
-        assert st["widened"] == 1 and st["grants"] == {"engine": 0, "coordinator": 1}, st
+        assert st["widened"] == 1, st
+        assert st["grants"] == {"engine": 0, "coordinator": 1}, st
 
         # auto_grant=on: unclaimed existing file granted automatically; request gets granted:true, coordinator_wake null.
         run(d, "limit", "auto_grant=on")
@@ -7468,7 +7701,8 @@ class M2BoardTests(unittest.TestCase):
         run(d, "post", "w1", "--ask", "--needs=src/d.py", stdin="need d.py")
         assert saved(d)["members"]["w1"]["paths"] == "src/a.py,src/c.py,src/d.py"
         req_post = board_posts(d)[-2]
-        assert req_post["granted"] is True and board_posts(d)[-1]["kind"] == "grant", board_posts(d)[-2:]
+        assert req_post["granted"] is True, board_posts(d)[-2:]
+        assert board_posts(d)[-1]["kind"] == "grant", board_posts(d)[-2:]
         assert json.loads(run(d, "attention", "--json"))["coordinator_wake"] is None
 
         # Refused reasons: claimed, protected (package.json & .github/workflows/x.yml), broad (.), not-a-file (src), too-many (>5).
@@ -7490,6 +7724,21 @@ class M2BoardTests(unittest.TestCase):
             trans = [e for e in board_events(d) if e["kind"] == "transition" and e.get("what") == "grant-refused"][-1]
             assert trans["why"] == expected_why, (bad_needs, trans)
 
+    def test_attention_quiet_key_and_valid_wake_claim(self):
+        d, project, _ = self._git_project()
+        run(d, "member", "w")
+        quiet = json.loads(run(d, "attention", "--json"))["quiet"]
+        assert isinstance(quiet, dict), quiet
+        assert quiet["key"] == "0::", quiet  # last seq 0, no candidate, no check
+        run(d, "post", "w", "--no-ask", stdin="hello")
+        key = json.loads(run(d, "attention", "--json"))["quiet"]["key"]
+        assert key == "%d::" % board_posts(d)[-1]["seq"], key
+        roster = saved(d)
+        roster["members"]["w"]["wake_claim"] = {"token": "t" * 32, "seq": 1, "attempts": 1, "until": time.time() + 60}
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        assert json.loads(run(d, "attention", "--json"))["quiet"] is None
+
     def test_owes_prepare_notice_quiet_and_approve(self):
         d, project, _ = self._git_project("accept=user close=user")
         run(d, "member", "w")
@@ -7506,12 +7755,148 @@ class M2BoardTests(unittest.TestCase):
         assert board_posts(d)[-1].get("owes_prepare") is True
         # close under close=user refused; approve close closes.
         code, _, err = engine.board(d, "close")
-        assert code != 0 and "/swarm-approve close" in err
+        assert code != 0
+        assert "/swarm-approve close" in err
         code2, _, err2 = engine.board(d, "approve", "accept")
-        assert code2 != 0 and "no candidate is ready" in err2
+        assert code2 != 0
+        assert "no candidate is ready" in err2
         run(d, "read", "coordinator")
         run(d, "approve", "close")
-        assert saved(d)["closed"] is True and saved(d)["closed_by"] == "user"
+        assert saved(d)["closed"] is True
+        assert saved(d)["closed_by"] == "user"
+
+    def test_grant_and_needs_refusals_and_their_stats(self):
+        d, project, _ = self._git_project()
+        for member in (("w1", "paths=src/a.py"), ("w2", "paths=src/b.py"), ("r", "writes=0"), ("free",), ("dead", "paths=src/c.py")):
+            run(d, "member", *member)
+        run(d, "member", "dead", "killed=1")
+        for args, said in ((("grant", "ghost", "paths=src/c.py"), "unknown member @ghost"),
+                           (("grant", "dead", "paths=src/c.py"), "is not an active writer"),
+                           (("grant", "r", "paths=src/c.py"), "is not an active writer"),
+                           (("grant", "free", "paths=src/c.py"), "claims no paths="),
+                           (("grant", "w1", "paths=src/a.py"), "already cover"),
+                           (("grant", "w1", "paths=src/b.py"), "@w2 both claim")):
+            code, _, err = engine.board(d, *args)
+            assert code != 0, (args, err)
+            assert said in err, (args, err)
+        for args, said in ((("post", "w1", "--needs=src/c.py"), "requires --ask"),
+                           (("post", "w1", "--ask", "--needs"), "--needs takes paths as"),
+                           (("post", "w1", "--ask", "--needs=src\\c.py"), "backslashes"),
+                           (("post", "coordinator", "--ask", "--needs=src/c.py"), "only for active writers"),
+                           (("post", "r", "--ask", "--needs=src/c.py"), "only for active writers")):
+            code, _, err = engine.board(d, *args, stdin="need c")
+            assert code != 0, (args, err)
+            assert said in err, (args, err)
+        assert saved(d)["members"]["w1"]["paths"] == "src/a.py"
+        assert not [p for p in board_posts(d) if p.get("needs")]
+        # A refused auto-grant and an idle wake are counted by `stats`.
+        run(d, "limit", "auto_grant=on")
+        run(d, "post", "w1", "--ask", "--needs=src/b.py", stdin="need b")
+        run(d, "event", "wake", json.dumps({"trigger": "idle"}))
+        st = json.loads(run(os.path.join(project, ".swarm"), "stats", "--json"))["runs"][0]
+        assert st["transitions"].get("grant-refused") == 1, st
+        assert st["idle_wakes"] == 1, st
+
+    def test_an_ask_wakes_the_coordinator_under_every_policy(self):
+        for extra, legacy_roster in (("", False), ("accept=preapproved", False), ("", True)):
+            d, project, _ = self._git_project(extra)
+            run(d, "member", "w1", "paths=src/a.py")
+            if legacy_roster:
+                roster = saved(d)
+                del roster["policy"]
+                with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+                    json.dump(roster, f)
+            run(d, "read", "coordinator")
+            run(d, "post", "w1", "--ask", "--needs=src/c.py", stdin="need c")
+            wake = json.loads(run(d, "attention", "--json"))["coordinator_wake"]
+            assert wake == {"seq": board_posts(d)[-1]["seq"], "trigger": "unread"}, (extra, legacy_roster, wake)
+
+    def test_engine_posts_that_wake_a_quiet_policy_carry_a_notice(self):
+        # prepare-failed: the plan's base is no commit, so the READY that completes the team cannot prepare it.
+        d, project, git = self._git_project("detached_checks=off")
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--base=" + "0" * 40], f)
+        with open(os.path.join(project, "src/a.py"), "w") as f:
+            f.write("two\n")
+        git("add", "src/a.py")
+        git("commit", "-q", "-m", "w")
+        run(d, "read", "coordinator")
+        run(d, "ready", "w", git("rev-parse", "HEAD"), stdin="done")
+        failed = board_posts(d)[-1]
+        assert failed["notice"] == "prepare-failed", failed
+        assert "could not be prepared" in failed["text"], failed
+        wake = json.loads(run(d, "attention", "--json"))["coordinator_wake"]
+        assert wake == {"seq": failed["seq"], "trigger": "unread"}, wake
+        # dispatch-stuck: the waiter of an owed dispatch finds its deadline past.
+        roster = saved(d)
+        roster["owed_dispatch"] = {"token": "t", "author": "w"}
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        run(d, "read", "coordinator")
+        with mock.patch.object(board_module(), "OWED_WAIT_S", 0), contextlib.redirect_stdout(io.StringIO()):  # in this process: it is patched
+            board_module().main([BOARD, d, "dispatch", "--owed"])
+        stuck = board_posts(d)[-1]
+        assert stuck["notice"] == "dispatch-stuck", stuck
+        assert saved(d)["owed_dispatch"]["failed"], stuck
+        wake = json.loads(run(d, "attention", "--json"))["coordinator_wake"]
+        assert wake == {"seq": stuck["seq"], "trigger": "unread"}, wake
+        # resumed: a pause lifted before anyone started.
+        d2, _, _ = self._git_project()
+        run(d2, "member", "w")
+        run(d2, "read", "coordinator")
+        run(d2, "pause", "wait")
+        run(d2, "resume")
+        resumed = board_posts(d2)[-1]
+        assert resumed["notice"] == "resumed", resumed
+        wake = json.loads(run(d2, "attention", "--json"))["coordinator_wake"]
+        assert wake == {"seq": resumed["seq"], "trigger": "unread"}, wake
+
+    def test_a_team_completing_ready_under_a_recorded_plan_owes_nothing(self):
+        d, project, _ = self._git_project("detached_checks=off")
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["shared", "--check=true"], f)
+        run(d, "ready", "w", stdin="done")
+        ready = [p for p in board_posts(d) if p.get("kind") == "ready"][-1]
+        assert "owes_prepare" not in ready, ready
+        assert os.path.exists(os.path.join(d, "verification.json"))  # the plan was prepared by that READY
+
+    def test_approve_accept_lands_for_the_user_and_is_refused_otherwise(self):
+        d, cand = self._passed_shared("detached_checks=off accept=user")
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        assert table(d).get("accepted") is not True
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
+        run(d, "approve", "accept")
+        assert table(d)["accepted"] is True
+        assert [p["approval"] for p in board_posts(d) if p.get("approval")] == [{"what": "commit", "candidate": cand}]
+        approved = [e for e in board_events(d) if e["kind"] == "transition" and e.get("what") == "approved"]
+        assert [(e["key"], e["candidate"]) for e in approved] == [("accept", cand)], approved
+        # Under any other policy the user has nothing to approve.
+        for extra in ("", "accept=preapproved"):
+            d2, _, _ = self._git_project(extra)
+            code, _, err = engine.board(d2, "approve", "accept")
+            assert code != 0, (extra, err)
+            assert "is not the user's" in err, (extra, err)
+
+    def test_a_busy_checkout_refuses_the_accept_and_the_approval_post_wakes(self):
+        d, cand = self._passed_shared("detached_checks=off accept=preapproved")
+        project = os.path.dirname(os.path.dirname(d))
+        with open(os.path.join(project, ".git", ".verification.lock"), "a") as held:  # another verification action
+            fcntl.flock(held, fcntl.LOCK_EX)
+            run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        approvals = [p for p in board_posts(d) if p.get("approval")]
+        assert len(approvals) == 1, approvals
+        assert approvals[0]["approval"]["what"] == "accept", approvals
+        assert approvals[0]["approval"]["candidate"] == cand, approvals
+        assert "already running" in approvals[0]["approval"]["why"], approvals
+        refused = [e for e in board_events(d) if e["kind"] == "transition" and e.get("what") == "accept-refused"]
+        assert [e["candidate"] for e in refused] == [cand], refused
+        assert table(d).get("accepted") is not True
+        wake = json.loads(run(d, "attention", "--json"))["coordinator_wake"]
+        assert wake == {"seq": approvals[0]["seq"], "trigger": "approval"}, wake
 
     def test_accept_preapproved_shared_and_isolated_end_to_end(self):
         # Shared checkout end-to-end with real verify.py: verdict pass -> accepted:true, one approval {what:commit} post.
@@ -7523,6 +7908,7 @@ class M2BoardTests(unittest.TestCase):
         run(d, "ready", "w", stdin="done")
         cand = json.loads(subprocess.check_output([
             sys.executable, VERIFY, d, project, "prepare", "shared", "--check", "true"], text=True))["candidate"]
+        run(d, "read", "coordinator")
         subprocess.run([sys.executable, VERIFY, d, project, "test", cand, "v"], check=True, capture_output=True)
         verdict = json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}})
         subprocess.run([sys.executable, BOARD, d, "verdict", "v"], input=verdict, text=True, check=True, capture_output=True)
@@ -7530,9 +7916,16 @@ class M2BoardTests(unittest.TestCase):
             tbl = json.load(f)
         assert tbl.get("accepted") is True, tbl
         approvals = [p for p in board_posts(d) if p.get("approval")]
-        assert len(approvals) == 1 and approvals[0]["approval"] == {"what": "commit", "candidate": cand}, approvals
+        assert len(approvals) == 1, approvals
+        assert approvals[0]["approval"] == {"what": "commit", "candidate": cand}, approvals
         att = json.loads(run(d, "attention", "--json"))
         assert att["coordinator_wake"] == {"seq": approvals[0]["seq"], "trigger": "approval"}, att
+        # The pass itself, and every other post since the coordinator read, wakes nobody: only the approval does.
+        module, wake_state = board_module(), saved(d)
+        unread = [p for p in board_posts(d) if p["seq"] > wake_state["members"]["coordinator"]["last_read_seq"]]
+        assert any(p.get("outcome") == "pass" for p in unread), unread
+        assert {p["seq"] for p in unread if module.wakes_coordinator(
+            {"on": "post", "post": p, "policy": module.policy_of(wake_state)})} == {approvals[0]["seq"]}, unread
 
         # Isolated checkout with accept=preapproved, close=preapproved -> closes automatically.
         d2, project2, git2 = self._git_project("detached_checks=off accept=preapproved close=preapproved")
@@ -7549,7 +7942,83 @@ class M2BoardTests(unittest.TestCase):
         subprocess.run([sys.executable, VERIFY, d2, project2, "test", cand2, "v"], check=True, capture_output=True)
         verdict2 = json.dumps({"outcome": "pass", "candidate": cand2, "rejects": [], "findings": [], "rulings": {}})
         subprocess.run([sys.executable, BOARD, d2, "verdict", "v"], input=verdict2, text=True, check=True, capture_output=True)
-        assert saved(d2).get("closed") is True and saved(d2).get("closed_by") == "engine"
+        assert saved(d2).get("closed") is True
+        assert saved(d2).get("closed_by") == "engine"
+
+    def test_engine_posts_in_the_coordinators_name_print_no_backlog(self):
+        d, project, _ = self._git_project("auto_grant=on")
+        run(d, "member", "w1", "paths=src/a.py")
+        run(d, "read", "coordinator")
+        out = run(d, "post", "w1", "--ask", "--needs=src/d.py", stdin="need d.py")
+        assert board_posts(d)[-1]["kind"] == "grant", out
+        assert "UNREAD" not in out, out
+
+    def _passed_shared(self, extra):
+        d, project, _ = self._git_project(extra)
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        with open(os.path.join(project, "src/a.py"), "w") as f:
+            f.write("two\n")
+        run(d, "ready", "w", stdin="done")
+        cand = json.loads(subprocess.check_output([
+            sys.executable, VERIFY, d, project, "prepare", "shared", "--check", "true"], text=True))["candidate"]
+        subprocess.run([sys.executable, VERIFY, d, project, "test", cand, "v"], check=True, capture_output=True)
+        return d, cand
+
+    def _verdict_with_accept(self, d, cand, fake_accept):
+        module, real_run = board_module(), subprocess.run
+
+        def fake(argv, **kw):
+            if "accept" in argv:
+                return fake_accept(argv)
+            return real_run(argv, **kw)
+        verdict_json = json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}})
+        out = io.StringIO()
+        with mock.patch.object(module.subprocess, "run", side_effect=fake), \
+             mock.patch("sys.stdin", io.StringIO(verdict_json)), contextlib.redirect_stdout(out):
+            module.main([BOARD, d, "verdict", "v"])
+        return out.getvalue()
+
+    def test_land_rechecks_closed_after_relock_and_survives_an_unstartable_accept(self):
+        d, cand = self._passed_shared("detached_checks=off accept=preapproved close=coordinator")
+
+        def killed_meanwhile(argv):
+            r = saved(d)
+            r.update(closed=True, closed_by="user")
+            with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+                json.dump(r, f)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        self._verdict_with_accept(d, cand, killed_meanwhile)
+        assert not [p for p in board_posts(d) if p.get("approval")], board_posts(d)[-1]
+        assert saved(d)["closed_by"] == "user"
+
+        d2, cand2 = self._passed_shared("detached_checks=off accept=preapproved close=coordinator")
+
+        def unstartable(_argv):
+            raise OSError("Resource temporarily unavailable")
+        out = self._verdict_with_accept(d2, cand2, unstartable)
+        approvals = [p for p in board_posts(d2) if p.get("approval")]
+        assert [p["approval"]["what"] for p in approvals] == ["accept"], (approvals, out)
+        assert "address @coordinator" not in out, (approvals, out)
+
+    def test_approve_close_and_close_by_policy_stop_gates(self):
+        module = board_module()
+        for extra in ("gate=on close=user", "gate=on close=preapproved"):
+            d, project, _ = self._git_project(extra)
+            run(d, "member", "w")
+            roster = saved(d)
+            roster["members"]["w"]["gate"] = {"seq": 1, "commit": "c" * 40, "token": "t", "state": "queued",
+                                              "queued": time.time(), "started": None, "finished": None, "results": []}
+            with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+                json.dump(roster, f)
+            with mock.patch.object(module, "spawn_gate"), contextlib.redirect_stdout(io.StringIO()):
+                if extra.endswith("user"):
+                    module.main([BOARD, d, "approve", "close"])
+                else:
+                    assert module.close_by_policy(d)
+            g = saved(d)["members"]["w"]["gate"]
+            assert saved(d)["closed"], (extra, g)
+            assert (g["state"], g.get("reason")) == ("infrastructure", "killed"), (extra, g)
 
 
 class M3BoardTests(unittest.TestCase):
@@ -7578,13 +8047,18 @@ class M3BoardTests(unittest.TestCase):
             "posts", "closing_words", "held",
         }
         assert set(rec) == expected_keys
-        assert rec["version"] == 1 and rec["member"] == "w" and rec["n"] == 1
-        assert rec["reason"] == "replace" and rec["successor"] == "w2"
+        assert rec["version"] == 1
+        assert rec["member"] == "w"
+        assert rec["n"] == 1
+        assert rec["reason"] == "replace"
+        assert rec["successor"] == "w2"
         assert rec["dead_ends"] == []
         with open(os.path.join(d, "events.jsonl")) as f:
             evs = [json.loads(l) for l in f.read().splitlines() if l.strip()]
         ho = [e for e in evs if e.get("kind") == "handover" and e.get("member") == "w"]
-        assert len(ho) == 1 and ho[0]["dead_ends"] == 0 and ho[0]["written"] is True
+        assert len(ho) == 1
+        assert ho[0]["dead_ends"] == 0
+        assert ho[0]["written"] is True
 
         # Read-only member past CONTEXT_STOP via account writes ceiling record with dead_ends == []
         import hashlib
@@ -7593,16 +8067,20 @@ class M3BoardTests(unittest.TestCase):
         run(d, "account", "1" * 64, e_key, "100", "mention:10,20,30,40,205000")
         with open(os.path.join(d, "handovers", "e-1.json")) as f:
             rec_e = json.load(f)
-        assert rec_e["reason"] == "ceiling" and rec_e["dead_ends"] == []
+        assert rec_e["reason"] == "ceiling"
+        assert rec_e["dead_ends"] == []
         assert saved(d)["members"]["e"].get("ceiling") == "1"
 
     def test_fourth_dead_end_refused_and_clipping(self):
         d = self._init("detached_checks=off")
         run(d, "member", "w")
         code, _, err = engine.board(d, "handover", "w", stdin=json.dumps({"dead_ends": ["1", "2", "3", "4"]}))
-        assert code != 0 and "at most three" in err
+        assert code != 0
+        assert "at most three" in err
         assert not os.path.exists(os.path.join(d, "handovers", "w-1.json"))
         assert "dead_ends" not in saved(d)["members"]["w"]
+        assert "handover" not in saved(d)["members"]["w"]
+        assert not [e for e in board_events(d) if e["kind"] == "handover"]
 
         long_de = "x" * 400
         path = run(d, "handover", "w", stdin=json.dumps({"dead_ends": ["a", " ", long_de, "c"]})).strip()
@@ -7610,7 +8088,85 @@ class M3BoardTests(unittest.TestCase):
         with open(path) as f:
             rec = json.load(f)
         assert len(rec["dead_ends"]) == 3
-        assert len(rec["dead_ends"][1]) == 280 and rec["dead_ends"][1].endswith("…")
+        assert len(rec["dead_ends"][1]) == 280
+        assert rec["dead_ends"][1].endswith("…")
+
+    def test_requests_are_numbered_and_a_failed_write_still_posts_the_brief(self):
+        d = self._init("detached_checks=off")
+        run(d, "member", "w")
+        paths = [run(d, "handover", "w", stdin=json.dumps({"dead_ends": [str(n)]})).strip() for n in (1, 2)]
+        assert [os.path.basename(path) for path in paths] == ["w-1.json", "w-2.json"], paths
+        assert saved(d)["members"]["w"]["handover"] == 2
+        module, real_write = board_module(), board_module().atomic_write
+
+        def refuse_records(path, *args, **kw):
+            if os.sep + "handovers" + os.sep in path:
+                raise OSError("disk full")
+            return real_write(path, *args, **kw)
+        with mock.patch.object(module, "atomic_write", side_effect=refuse_records), contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d, "replace", "w", "w2"])
+        assert "Handover record: not written (disk full)" in board_posts(d)[-1]["text"], board_posts(d)[-1]
+        assert not os.path.exists(os.path.join(d, "handovers", "w-3.json"))
+        assert saved(d)["members"]["w"]["handover"] == 2
+        assert saved(d)["members"]["w"]["replaced_by"] == "w2"
+        wrote = [e for e in board_events(d) if e["kind"] == "handover"][-1]
+        assert (wrote["n"], wrote["reason"], wrote["written"]) == (3, "replace", False), wrote
+
+    def test_next_check_of_a_green_a_legacy_and_a_foreign_candidate(self):
+        next_check = board_module().handover_next_check
+        green = {"members": ["w"], "checks": ["npm test"], "classes": ["unit"],
+                 "check": {"state": "green", "results": [{"class": "unit", "command": "npm test", "exit": 0, "reason": None}]}}
+        assert next_check(green, "w") is None
+        legacy = {"members": ["w"], "checks": ["npm test"]}  # prepared before checks were detached: no `check`
+        assert next_check(legacy, "w") == {"class": "integration", "command": "npm test", "exit": None, "log": None, "reason": None}
+        assert next_check(legacy, "other") is None  # a member the candidate does not hold
+        assert next_check(None, "w") is None
+
+    def test_policy_refusals_and_the_off_replace_brief(self):
+        for args, said in ((("X", "handover=off", "context_cap=120000"), "context_cap needs handover=on"),
+                           (("X", "context_cap=9999"), "context_cap is a token count of 10000 to 9999999, or off")):
+            code, _, err = engine.board(os.path.join(self.swarm, "refused"), "init", *args)
+            assert code != 0, (args, err)
+            assert said in err, (args, err)
+        d = self._init("detached_checks=off", "context_cap=120000")
+        for arg, said in (("handover=off", "context_cap needs handover=on"),
+                          ("context_cap=9999", "context_cap is a token count of 10000 to 9999999, or off")):
+            code, _, err = engine.board(d, "limit", arg)
+            assert code != 0, (arg, err)
+            assert said in err, (arg, err)
+        assert (saved(d)["policy"]["handover"], saved(d)["policy"]["context_cap"]) == ("on", "120000")
+        # With records off, a replace keeps the brief as it was before them: bare findings, no record, no folder.
+        d = self._init("detached_checks=off", "handover=off")
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        fail(d, "v", ["w"], "the retry sends two fetches")
+        run(d, "replace", "w", "w2")
+        brief = board_posts(d)[-1]["text"]
+        assert "\n- F1 (#2): the retry sends two fetches" in brief, brief
+        assert "Handover record:" not in brief, brief
+        assert "Revision:" not in brief, brief
+        assert not os.path.exists(os.path.join(d, "handovers"))
+        # A run whose roster has no policy at all reads as off too.
+        roster = saved(d)
+        del roster["policy"]
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        code, _, err = engine.board(d, "handover", "w2")
+        assert code != 0, err
+        assert "handover records are off" in err, err
+
+    def test_stats_reconstruction_is_null_before_any_substantive_command(self):
+        d = self._init("detached_checks=off")
+        run(d, "member", "w", "id=w1")
+        run(d, "replace", "w", "w2")
+        with open(os.path.join(d, "events.jsonl"), "a") as f:
+            for ev in ({"time": "2026-12-04T10:00:01+0100", "kind": "step", "actor": "w2", "charged": 100},
+                       {"time": "2026-12-04T10:00:02+0100", "kind": "command", "command": "read", "args": ["w2"]},
+                       {"time": "2026-12-04T10:00:03+0100", "kind": "command", "command": "post", "args": ["w2", "--handback"]}):
+                f.write(json.dumps(ev) + "\n")
+        mine = next(r for r in json.loads(run(self.swarm, "stats", "--json"))["runs"] if r["name"] == os.path.basename(d))
+        assert mine["reconstruction"] == [{"member": "w2", "predecessor": "w", "tokens": None, "steps": None, "shed": None}], mine
 
     def test_successor_brief_uses_record_fields_not_board_prose(self):
         git = lambda *a: subprocess.check_output(["git", "-C", self.project, *a], text=True).strip()
@@ -7658,13 +8214,16 @@ class M3BoardTests(unittest.TestCase):
         assert "ready" in brief
         assert "- x" in brief
         assert "F1" in brief
-        assert "npm test" in brief and "/tmp/u.log" in brief
+        assert "npm test" in brief
+        assert "/tmp/u.log" in brief
         assert "tried caching: broke auth" in brief
         assert os.path.join(d, "handovers", "w-2.json") in brief
-        assert commit_b not in brief and "F9" not in brief
+        assert commit_b not in brief
+        assert "F9" not in brief
         with open(os.path.join(d, "handovers", "w-2.json")) as f:
             rec2 = json.load(f)
-        assert rec2["revision_from"] == "ready" and rec2["ready_seq"] == 3
+        assert rec2["revision_from"] == "ready"
+        assert rec2["ready_seq"] == 3
 
     def test_record_never_read_for_decision(self):
         import builtins
@@ -7708,12 +8267,15 @@ class M3BoardTests(unittest.TestCase):
         d_off = self._init("detached_checks=off", "handover=off")
         run(d_off, "member", "w")
         code, _, err = engine.board(d_off, "handover", "w", stdin="{}")
-        assert code != 0 and "handover records are off" in err
+        assert code != 0
+        assert "handover records are off" in err
         code2, _, err2 = engine.board(d_off, "limit", "context_cap=120000")
-        assert code2 != 0 and "context_cap needs handover=on" in err2
+        assert code2 != 0
+        assert "context_cap needs handover=on" in err2
 
         d = self._init("detached_checks=off", "context_cap=120000")
-        assert saved(d)["policy"]["handover"] == "on" and saved(d)["policy"]["context_cap"] == "120000"
+        assert saved(d)["policy"]["handover"] == "on"
+        assert saved(d)["policy"]["context_cap"] == "120000"
         import hashlib
         w_key, v_key = hashlib.sha256(b"swarm-agent:w1").hexdigest(), hashlib.sha256(b"swarm-agent:v1").hexdigest()
         run(d, "member", "w", "id=w1")
@@ -7738,6 +8300,20 @@ class M3BoardTests(unittest.TestCase):
         assert saved(d)["members"]["w"].get("ceiling") == "1"
         run(d, "limit", "context_cap=off")
         assert "context_cap" not in saved(d)["policy"]
+
+    def test_ready_from_a_ceiling_member_wakes_the_coordinator(self):
+        d = self._init("detached_checks=off")
+        run(d, "member", "w1")
+        run(d, "member", "w2")  # not ready: the READY below owes no prepare, which would wake on its own
+        run(d, "read", "coordinator")
+        run(d, "ready", "w1", stdin="done")
+        seq = board_posts(d)[-1]["seq"]
+        assert json.loads(run(d, "attention", "--json"))["coordinator_wake"] is None
+        roster = saved(d)
+        roster["members"]["w1"]["ceiling"] = "1"
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        assert json.loads(run(d, "attention", "--json"))["coordinator_wake"] == {"seq": seq, "trigger": "unread"}
 
     def test_stats_handovers_reconstruction_and_workers(self):
         d = self._init("detached_checks=off")
@@ -7793,15 +8369,21 @@ class M4BoardTests(unittest.TestCase):
         run(d, "member", "wb", "milestone=b")
         assert saved(d)["members"]["wb"].get("milestone_held") == "1"
         code, _, err = engine.board(d, "started", "wb", "wb1", "wb1")
-        assert code != 0 and "belongs to milestone b" in err
+        assert code != 0
+        assert "belongs to milestone b" in err
 
         res = json.loads(run(d, "account", "1" * 64, hashlib.sha256(b"swarm-agent:wa1").hexdigest(), "1200"))
-        assert res.get("milestone_paused") == "a"
+        assert res.get("milestone_paused") == "a"  # the milestone's budget, not the run's
+        assert res["paused"] is False
         st = saved(d)
         assert st.get("paused_by") == "milestone-budget"
         assert st["milestones"][0].get("overrun") is True
+        assert [(e["name"], e["used"]) for e in board_events(d) if e["kind"] == "milestone" and e.get("stage") == "overrun"] == [("a", 1200)]
+        assert "spent_at_start" not in st["milestones"][1], st["milestones"]
+        assert st["milestones"][1]["budget"] == 5000, st["milestones"]
         code_r, _, err_r = engine.board(d, "resume")
-        assert code_r != 0 and "raise it first" in err_r
+        assert code_r != 0
+        assert "raise it first" in err_r
         code_nr, _, _ = engine.board(d, "milestone", "a", "budget=9000")
         assert code_nr != 0  # needs --raise
         run(d, "milestone", "a", "--raise", "budget=9000")
@@ -7811,7 +8393,8 @@ class M4BoardTests(unittest.TestCase):
         import pathlib
         before = [pathlib.Path(os.path.join(d, fn)).read_bytes() for fn in ("members.json", "board.jsonl", "events.jsonl")]
         plan_out = run(d, "plan")
-        assert "milestone a started" in plan_out and "milestone b planned" in plan_out
+        assert "milestone a started" in plan_out
+        assert "milestone b planned" in plan_out
         after = [pathlib.Path(os.path.join(d, fn)).read_bytes() for fn in ("members.json", "board.jsonl", "events.jsonl")]
         assert before == after
 
@@ -7830,6 +8413,12 @@ class M4BoardTests(unittest.TestCase):
         st2 = saved(d)
         assert st2.get("paused_by") == "milestone-boundary"
         assert os.path.isfile(os.path.join(d, st2["milestone_boundary"]["record"]))
+        with open(os.path.join(d, st2["milestone_boundary"]["record"]), encoding="utf-8") as f:
+            handed = json.load(f)
+        assert (handed["revision"], handed["remaining_scope"]) == (st2["milestone_boundary"]["landed"], ["second"]), handed
+        run(d, "post", "v", stdin="@coordinator a note at the boundary")  # neither a post nor an account lifts the wait
+        run(d, "account", "2" * 64, hashlib.sha256(b"swarm-agent:wa1").hexdigest(), "10")
+        assert saved(d).get("paused_by") == "milestone-boundary"
         code_res2, _, _ = engine.board(d, "resume")
         assert code_res2 != 0
         # bind takeover allowed at boundary, refused after --next
@@ -7837,13 +8426,131 @@ class M4BoardTests(unittest.TestCase):
         run(d, "milestone", "--next", "--context=5000")
         assert "milestone_boundary" not in saved(d)
         assert saved(d)["members"]["wb"].get("milestone_held") is None
+        spent = board_module().budget_usage(saved(d))[1]
+        assert saved(d)["milestones"][1]["spent_at_start"] == spent == 1210, saved(d)["milestones"]  # b's budget starts whole
+        assert [p["milestone"]["name"] for p in board_posts(d) if p.get("milestone", {}).get("stage") == "started"] == ["b"]
+        # After the boundary the next candidate holds only its own members, not wa's landed commit.
+        run(d, "started", "wb", "wb1", "")
+        with open(os.path.join(self.project, "a.py"), "w") as f:
+            f.write("two\n")
+        run(d, "ready", "wb", stdin="done b")
+        subprocess.check_output([sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project, "prepare", "shared", "--check", "true"], text=True)
+        assert list(table(d)["inputs"]) == ["wb"], table(d)["inputs"]
         code_bind2, _, _ = engine.board(d, "bind", "b" * 64)
         assert code_bind2 != 0
         code_next2, _, _ = engine.board(d, "milestone", "--next")
         assert code_next2 != 0
         st_json = json.loads(run(self.swarm, "stats", "--json"))
         mine = next(r for r in st_json["runs"] if r["name"] == os.path.basename(d))
-        assert len(mine["milestones"]) == 2 and mine["milestones"][0]["stage"] == "accepted" and mine["milestones"][1]["started_context"] == 5000
+        assert len(mine["milestones"]) == 2
+        assert mine["milestones"][0]["stage"] == "accepted"
+        assert mine["milestones"][1]["started_context"] == 5000
+
+    def _accepted_shared(self, d):
+        """Milestone a's candidate prepared, tested, passed and accepted in the shared checkout; its id. Not yet committed."""
+        verify_py = os.path.join(os.path.dirname(BOARD), "verify.py")
+        run(d, "member", "v", "role=verifier")
+        with open(os.path.join(self.project, "a.py"), "w") as f:
+            f.write("one\n")
+        run(d, "ready", "wa", stdin="done a")
+        cand = json.loads(subprocess.check_output([sys.executable, verify_py, d, self.project, "prepare", "shared", "--check", "true"], text=True))["candidate"]
+        subprocess.run([sys.executable, verify_py, d, self.project, "test", cand, "v"], check=True, capture_output=True)
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        subprocess.run([sys.executable, verify_py, d, self.project, "accept", cand], check=True, capture_output=True)
+        return cand
+
+    @staticmethod
+    def _snapshot(d):
+        found = []
+        for name in ("members.json", "board.jsonl", "events.jsonl", "verification.json"):
+            with open(os.path.join(d, name), "rb") as f:
+                found.append(f.read())
+        return found
+
+    def test_plan_is_a_read_that_recovers_nothing(self):
+        d, _ = self._git_init("detached_checks=off")
+        run(d, "milestone", "a", "scope=first")
+        run(d, "member", "wa", "milestone=a")
+        run(d, "member", "v", "role=verifier")
+        with open(os.path.join(self.project, "a.py"), "w") as f:
+            f.write("one\n")
+        run(d, "ready", "wa", stdin="done a")
+        cand = json.loads(subprocess.check_output([sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project,
+                                                   "prepare", "shared", "--check", "true"], text=True))["candidate"]
+        found = table(d)
+        found["check"] = {"state": "running", "token": "t", "candidate": cand}  # its waiter is gone: any other command requeues it
+        put_table(d, found)
+        before = self._snapshot(d)
+        run(d, "plan")
+        assert self._snapshot(d) == before
+
+    def test_a_landing_verify_did_not_settle_is_settled_once_by_the_next_command(self):
+        d, git = self._git_init("detached_checks=off")
+        run(d, "milestone", "a", "scope=first")
+        run(d, "milestone", "b", "scope=second")
+        run(d, "member", "wa", "milestone=a")
+        run(d, "member", "wb", "milestone=b")
+        self._accepted_shared(d)
+        git("commit", "-q", "-am", "land a")  # the commit landed, and verify.py ended before it settled the milestone
+        landed = git("rev-parse", "HEAD")
+        found = table(d)
+        found["landed"] = saved(d)["milestones"][0]["base"]  # an accepted candidate that landed nothing new settles nothing
+        put_table(d, found)
+        run(d, "member", "wb", "effort=high")
+        assert saved(d)["milestones"][0]["stage"] == "started"
+        assert "milestone_boundary" not in saved(d)
+        found["landed"] = landed
+        put_table(d, found)
+        before = self._snapshot(d)
+        run(d, "plan")  # a read: it settles nothing
+        code, _, _ = engine.board(d, "plan", "x")
+        assert code != 0
+        assert self._snapshot(d) == before
+        assert saved(d)["milestones"][0]["stage"] == "started"
+        run(d, "member", "wb", "effort=low")  # any other command settles it
+        assert (saved(d)["milestones"][0]["stage"], saved(d)["milestones"][0]["landed"]) == ("accepted", landed), saved(d)["milestones"]
+        assert saved(d)["milestone_boundary"]["landed"] == landed
+        run(d, "member", "wb", "effort=medium")  # and no later one does it again
+        assert len([p for p in board_posts(d) if p.get("milestone", {}).get("stage") == "accepted"]) == 1
+        assert len([e for e in board_events(d) if e["kind"] == "milestone" and e.get("stage") == "accepted"]) == 1
+
+    def test_an_isolated_boundary_holds_the_next_member_until_next_and_prepares_only_its_work(self):
+        d, git = self._git_init("detached_checks=off")
+        verify_py = os.path.join(os.path.dirname(BOARD), "verify.py")
+        run(d, "milestone", "a", "scope=first")
+        run(d, "milestone", "b", "scope=second")
+        run(d, "member", "wa", "milestone=a")
+        run(d, "member", "wb", "milestone=b")
+        run(d, "member", "v", "role=verifier")
+
+        def work(branch, name):
+            git("checkout", "-qb", branch)
+            with open(os.path.join(self.project, name), "w") as f:
+                f.write(branch + "\n")
+            git("add", name)
+            git("commit", "-q", "-m", branch)
+            commit = git("rev-parse", "HEAD")
+            git("checkout", "-q", "-")
+            return commit
+        run(d, "ready", "wa", work("wa-br", "a.py"), stdin="done a")
+        run(d, "read", "coordinator")
+
+        def prepared():
+            return json.loads(subprocess.check_output([sys.executable, verify_py, d, self.project, "prepare", "isolated", "--check", "true"], text=True))["candidate"]
+        cand = prepared()
+        subprocess.run([sys.executable, verify_py, d, self.project, "test", cand, "v"], check=True, capture_output=True)
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        subprocess.run([sys.executable, verify_py, d, self.project, "accept", cand], check=True, capture_output=True)
+        assert saved(d)["milestones"][0]["stage"] == "accepted"  # an isolated accept lands it
+        code, _, err = engine.board(d, "started", "wb", "wb1", "")
+        assert code != 0, err
+        assert "belongs to milestone b" in err, err
+        run(d, "milestone", "--next")
+        run(d, "started", "wb", "wb1", "")
+        run(d, "ready", "wb", work("wb-br", "b.py"), stdin="done b")
+        run(d, "read", "coordinator")
+        prepared()  # not refused for the commits wa's accepted work landed
+        assert list(table(d)["inputs"]) == ["wb"], table(d)["inputs"]
 
     def test_cross_milestone_depends_and_accept_narrowing_refused(self):
         d, _ = self._git_init("detached_checks=off accept=coordinator")
@@ -7851,9 +8558,11 @@ class M4BoardTests(unittest.TestCase):
         run(d, "milestone", "b", "scope=b")
         run(d, "member", "wa", "milestone=a")
         code_dep, _, err_dep = engine.board(d, "member", "wb", "milestone=b", "depends=wa")
-        assert code_dep != 0 and "drop depends=" in err_dep
+        assert code_dep != 0
+        assert "drop depends=" in err_dep
         code_acc, _, err_acc = engine.board(d, "milestone", "c", "scope=c", "accept=preapproved")
-        assert code_acc != 0 and "never less" in err_acc
+        assert code_acc != 0
+        assert "never less" in err_acc
 
     def test_review_remediation_milestone_and_policy_regressions(self):
         # 1. close_by_policy does not close at an intermediate milestone boundary (even with close=preapproved)
@@ -7874,7 +8583,8 @@ class M4BoardTests(unittest.TestCase):
         subprocess.run([sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project, "commit", cand, "-m", "land a"], check=True, capture_output=True)
         st = saved(d)
         assert not st.get("closed"), "intermediate milestone must not close under close=preapproved"
-        assert st.get("milestone_boundary") and st["milestone_boundary"]["next"] == "b"
+        assert st.get("milestone_boundary")
+        assert st["milestone_boundary"]["next"] == "b"
 
         # 2. milestone --next sets base to boundary.landed
         landed = st["milestone_boundary"]["landed"]
@@ -7889,7 +8599,8 @@ class M4BoardTests(unittest.TestCase):
         assert "milestone" not in saved(d)["members"]["v2"]
         run(d, "member", "wc", "milestone=b", "depends=wb")
         code_rev, _, err_rev = engine.board(d, "member", "wb", "milestone=c")
-        assert code_rev != 0 and "drop depends=" in err_rev
+        assert code_rev != 0
+        assert "drop depends=" in err_rev
 
         # 4. attention --json sets quiet=None while a gate is open
         run(d, "limit", "gate=on")
@@ -7902,8 +8613,14 @@ class M4BoardTests(unittest.TestCase):
         st_cur["members"]["wb"]["gate"] = {"seq": wb_seq, "commit": landed, "token": "tok1", "state": "running"}
         with open(os.path.join(d, "members.json"), "w") as f:
             json.dump(st_cur, f)
-        att = json.loads(run(d, "attention", "--json"))
+        with open(os.path.join(d, ".gate-waiter-wb"), "a") as waiter:  # a live waiter: recovery spawns none
+            fcntl.flock(waiter, fcntl.LOCK_EX)
+            att = json.loads(run(d, "attention", "--json"))
         assert att["quiet"] is None
+        st_cur = saved(d)
+        del st_cur["members"]["wb"]["gate"]  # the gate has no waiter any more: no later command may start one
+        with open(os.path.join(d, "members.json"), "w") as f:
+            json.dump(st_cur, f)
 
         # 5. milestone_stats keeps end_context=None on planned milestones
         run(d, "event", "step", json.dumps({"actor": "coordinator", "held": 42000}))
@@ -7916,13 +8633,86 @@ class M4BoardTests(unittest.TestCase):
         run(d, "read", "coordinator")
         run(d, "close")
         code_g, _, err_g = engine.board(d, "grant", "wb", "paths=src/")
-        assert code_g != 0 and "closed" in err_g
+        assert code_g != 0
+        assert "closed" in err_g
         code_ap, _, err_ap = engine.board(d, "approve", "close")
-        assert code_ap != 0 and "closed" in err_ap
+        assert code_ap != 0
+        assert "closed" in err_ap
 
         # 7. init_args accepts context_cap=off
         d_off = run(os.path.join(self.swarm, "cap-off"), "init", "cap-off", "context_cap=off").strip()
         assert saved(d_off)["policy"].get("context_cap", "") == ""
+
+    def _land_shared(self, d, worker, n):
+        verify_py = os.path.join(os.path.dirname(BOARD), "verify.py")
+        with open(os.path.join(self.project, "a.py"), "w") as f:
+            f.write("land %d\n" % n)
+        run(d, "ready", worker, stdin="done %d" % n)
+        run(d, "read", "coordinator")
+        cand = json.loads(subprocess.check_output([
+            sys.executable, verify_py, d, self.project, "prepare", "shared", "--check", "true"], text=True))["candidate"]
+        subprocess.run([sys.executable, verify_py, d, self.project, "test", cand, "v"], check=True, capture_output=True)
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        return cand
+
+    def test_pass_under_a_milestone_narrowed_accept_wakes_the_coordinator(self):
+        self._git_init()
+        d = run(os.path.join(self.swarm, "narrow"), "init", "Narrow", "detached_checks=off", "accept=preapproved").strip()
+        run(d, "milestone", "a", "scope=a", "accept=coordinator")
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        self._land_shared(d, "w", 1)
+        passed = [p for p in board_posts(d) if p.get("outcome") == "pass"][-1]
+        att = json.loads(run(d, "attention", "--json"))
+        assert att["coordinator_wake"] == {"seq": passed["seq"], "trigger": "unread"}, att
+        assert att["policy"]["accept"] == "preapproved", att["policy"]
+
+    def test_failed_milestone_handover_write_blocks_no_command(self):
+        verify_py = os.path.join(os.path.dirname(BOARD), "verify.py")
+        d, _ = self._git_init("detached_checks=off")
+        run(d, "milestone", "a", "scope=a")
+        run(d, "milestone", "b", "scope=b")
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        cand = self._land_shared(d, "w", 1)
+        with open(os.path.join(d, "handovers"), "w") as f:
+            f.write("not a folder\n")
+        subprocess.run([sys.executable, verify_py, d, self.project, "accept", cand], check=True, capture_output=True)
+        subprocess.run([sys.executable, verify_py, d, self.project, "commit", cand, "-m", "land a"], check=True, capture_output=True)
+        code, _, err = engine.board(d, "kill")
+        assert code == 0, err
+        assert "could not be settled" in err, err
+        assert saved(d)["closed"] is True
+
+    def test_a_first_budget_on_a_started_milestone_is_no_raise(self):
+        d, _ = self._git_init("detached_checks=off")
+        run(d, "milestone", "a", "scope=a")
+        run(d, "milestone", "a", "budget=5000")  # a bound where there was none tightens: no --raise
+        assert saved(d)["milestones"][0]["budget"] == 5000
+        for lift in ("budget=9000", "budget="):
+            code, _, err = engine.board(d, "milestone", "a", lift)
+            assert code == 1, err
+            assert "--raise" in err, err
+
+    def test_milestone_added_after_the_last_one_landed_starts(self):
+        verify_py = os.path.join(os.path.dirname(BOARD), "verify.py")
+        d, _ = self._git_init("detached_checks=off")
+        run(d, "milestone", "a", "scope=a")
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        cand = self._land_shared(d, "w", 1)
+        subprocess.run([sys.executable, verify_py, d, self.project, "accept", cand], check=True, capture_output=True)
+        subprocess.run([sys.executable, verify_py, d, self.project, "commit", cand, "-m", "land a"], check=True, capture_output=True)
+        run(d, "show")
+        assert saved(d)["milestones"][0]["stage"] == "accepted"
+        assert not saved(d).get("closed")
+        run(d, "milestone", "c", "scope=c")
+        c = saved(d)["milestones"][-1]
+        assert c["stage"] == "started", c
+        assert c["base"] == saved(d)["start"], c
+        run(d, "member", "wc")
+        assert saved(d)["members"]["wc"].get("milestone") == "c"
+        assert "milestone_held" not in saved(d)["members"]["wc"]
 
 
 if __name__ == "__main__":

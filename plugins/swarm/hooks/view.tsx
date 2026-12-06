@@ -399,6 +399,14 @@ export function GraphControls(
   )
 }
 
+function milestoneRow(m: Milestone, tokensUsed?: number): string {
+  if (m.stage === 'accepted') return `✓ ${m.name} landed ${(m.landed ?? '').slice(0, 7)}`
+  if (m.stage !== 'started') return `· ${m.name} planned`
+  const used = Math.max(0, (tokensUsed ?? 0) - (m.spent_at_start ?? 0))
+  const of = m.budget ? ` of ${m.budget.toLocaleString()}` : ''
+  return `▶ ${m.name} used ${used.toLocaleString()}${of}`
+}
+
 /** Pure milestone summary/list for the pane header and members tab; holds no atom. */
 export function MilestoneLine($: EngineInterface, e: ResolveInput, { milestones, boundary, tokensUsed, compacting, mode }: {
   milestones?: readonly Milestone[]
@@ -425,12 +433,7 @@ export function MilestoneLine($: EngineInterface, e: ResolveInput, { milestones,
   return (
     <Box flexDirection="column">
       {milestones.map(m => {
-        const spent = m.stage === 'accepted' ? (m.spent ?? 0) : m.stage === 'started' ? Math.max(0, (tokensUsed ?? 0) - (m.spent_at_start ?? 0)) : 0
-        const row = m.stage === 'accepted'
-          ? `✓ ${m.name} landed ${(m.landed ?? '').slice(0, 7)}`
-          : m.stage === 'started'
-            ? `▶ ${m.name} used ${spent.toLocaleString()}${m.budget ? ` of ${m.budget.toLocaleString()}` : ''}`
-            : `· ${m.name} planned`
+        const row = milestoneRow(m, tokensUsed)
         return (
           <Text key={`ms-${m.name}`} size="caption" color={m.overrun ? 'warning' : undefined} dimColor={m.stage === 'planned'} wrap="truncate-end">
             {`${row}${m.overrun ? ' (over budget)' : ''}`}

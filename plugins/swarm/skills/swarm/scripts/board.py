@@ -94,6 +94,14 @@ NAME = re.compile(r"[a-z](?:[a-z0-9_-]*[a-z0-9])?")  # ends in a letter or digit
 COORDINATOR = "coordinator"
 VERIFICATION_FILE = "verification.json"  # the candidate on the table, in a run folder
 BRIEF_FLAG = "--brief="
+GATE_FLAG = "--gate="
+NEEDS_FLAG = "--needs="
+SWARM_DIR = ".swarm"  # the project folder that holds every run
+LOCK_FILE = ".lock"
+VERIFY_SCRIPT = "verify.py"
+SEE_POST = "see the post"
+FAILED_IN_A_ROW = "@%s failed verification %d times in a row"
+HANDOVER_USAGE = 'handover reads {"dead_ends": ["what was tried and failed", ...]} on stdin'
 WAKE_LEASE_SECONDS = 15
 WAKE_ATTEMPTS = 3
 REWORK_WARNING, REWORK_PAUSE = 2, 3  # failed verification cycles in a row
@@ -439,16 +447,17 @@ def hold_milestones(state):
         return
     started = {m.get("name") for m in milestones if isinstance(m, dict) and m.get("stage") == "started"}
     for name, member in members.items():
-        if name == COORDINATOR or not isinstance(member, dict):
-            continue
-        if member.get("killed"):
-            member.pop("milestone_held", None)
-            continue
-        ms = member.get("milestone")
-        if ms and ms not in started:
-            member["milestone_held"] = "1"
-        else:
-            member.pop("milestone_held", None)
+        if name != COORDINATOR and isinstance(member, dict):
+            hold_member(member, started)
+
+
+def hold_member(member, started):
+    """Set or clear MEMBER's milestone_held: a live member whose milestone is not among STARTED is held."""
+    ms = member.get("milestone")
+    if not member.get("killed") and ms and ms not in started:
+        member["milestone_held"] = "1"
+    else:
+        member.pop("milestone_held", None)
 
 
 def save(d, state):
@@ -542,11 +551,11 @@ POLICY = {
     "context_cap": (None, "", ""),
     "milestone_compact": (("on", "off"), "off", "off"),
 }
-CONTEXT_CAP = re.compile(r"[1-9][0-9]{4,6}")
+CONTEXT_CAP = re.compile(r"[1-9]\d{4,6}", re.ASCII)
 INIT_ONLY_POLICY = {"accept", "close"}
 POLICY_ARG = re.compile(r"(%s)=(\S*)" % "|".join(POLICY))
 POLICY_TAIL = re.compile(r"(?<!\S)(%s)=(\S*)\Z" % "|".join(POLICY))
-PROTECTED_ROOT_SEGMENTS = {".git", ".github", ".swarm"}
+PROTECTED_ROOT_SEGMENTS = {".git", ".github", SWARM_DIR}
 PROTECTED_BASENAMES = {"claude.md", "agents.md"}
 PROTECTED_ROOT_FILES = {
     "package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "yarn.lock",
@@ -554,7 +563,7 @@ PROTECTED_ROOT_FILES = {
     "cargo.toml", "cargo.lock", "package.swift", "package.resolved", "go.mod", "go.sum", "go.work",
 }
 CHECKS_WAITER, CHECKS_RUNNING = ".checks-waiter", ".checks-running.json"
-GATE_WAITER_PREFIX, GATE_RUNNING_PREFIX = ".gate-waiter-", ".gate-running-"
+GATE_WAITER_PREFIX, GATE_RUNNING_PREFIX, JSON_EXT = ".gate-waiter-", ".gate-running-", ".json"
 LIVE_CHECK = ("queued", "running")
 RERUNNABLE = ("timeout", "infrastructure")
 FAILING = ("exit", "signal", "output-limit", "failing-before")  # a result that is a code failure, as verify.py records it
@@ -569,18 +578,21 @@ PATH_WORD = re.compile(r"[\w./-]+")
 def policy_of(state):
     """Full policy dict for STATE: stored value first if valid, else the legacy default."""
     stored = state.get("policy") if isinstance(state, dict) and isinstance(state.get("policy"), dict) else {}
-    resolved = {}
-    for key, (allowed, _new, legacy) in POLICY.items():
-        val = stored.get(key)
-        if key == "context_cap":
-            resolved[key] = val if isinstance(val, str) and CONTEXT_CAP.fullmatch(val) else legacy
-        elif allowed is None:
-            resolved[key] = val if isinstance(val, str) else legacy
-        else:
-            resolved[key] = val if val in allowed else legacy
+    resolved = {key: policy_value(key, allowed, legacy, stored.get(key)) for key, (allowed, _new, legacy) in POLICY.items()}
     if resolved.get("handover") != "on":
         resolved["context_cap"] = ""
     return resolved
+
+
+def policy_value(key, allowed, legacy, val):
+    """Stored VAL for policy KEY when valid, else LEGACY."""
+    if key == "context_cap":
+        valid = isinstance(val, str) and CONTEXT_CAP.fullmatch(val)
+    elif allowed is None:
+        valid = isinstance(val, str)
+    else:
+        valid = val in allowed
+    return val if valid else legacy
 
 
 def cap(state):
@@ -630,6 +642,104 @@ def handover_path(d, name, n):
     return os.path.join(os.path.abspath(d), "handovers", "%s-%d.json" % (name, n))
 
 
+def handover_revision(state, posts, name, ready, extra):
+    """(revision, revision_from, ready_seq) a handover records for NAME: as EXTRA gives them, else its standing READY,
+    its stood, or the start."""
+    if "revision" in extra:
+        return extra["revision"], extra.get("revision_from"), extra.get("ready_seq")
+    member = state["members"][name]
+    standing_ready = ready if ready is not None else readiness(state["members"], posts).get(name)
+    if standing_ready and standing_ready.get("revision"):
+        return standing_ready["revision"], "ready", standing_ready.get("seq")
+    if member.get("stood"):
+        return member["stood"], "stood", None
+    if state.get("start"):
+        return state["start"], "start", None
+    return None, None, None
+
+
+def handover_verified(candidate_obj, name, revision):
+    """Whether the verified or accepted candidate CANDIDATE_OBJ holds NAME at REVISION."""
+    return bool(
+        isinstance(candidate_obj, dict) and revision is not None
+        and (candidate_obj.get("verified_by") or candidate_obj.get("accepted"))
+        and isinstance(candidate_obj.get("inputs"), dict)
+        and isinstance(candidate_obj["inputs"].get(name), list)
+        and len(candidate_obj["inputs"][name]) >= 2
+        and candidate_obj["inputs"][name][1] == revision
+    )
+
+
+def handover_remaining(member, posts, name):
+    """The uncovered list of NAME's newest READY, or None."""
+    mine_ready = [p for p in assigned(member, posts) if p.get("agent") == name and p.get("kind") == "ready"]
+    newest = mine_ready[-1] if mine_ready else None
+    return list(newest["uncovered"]) if newest and isinstance(newest.get("uncovered"), list) else None
+
+
+def handover_findings(state, posts, name, reason, successor):
+    """The open findings a handover for NAME carries: its successor's on a replace, every one for the coordinator."""
+    open_findings = []
+    for fid, finding in ledger(state, posts).items():
+        if finding["open"] and finding_matches(finding["owners"], name, reason, successor):
+            open_findings.append({
+                "id": fid,
+                "seq": finding["seq"],
+                "revision": finding.get("revision"),
+                "cause": finding.get("cause"),
+                "text": (finding.get("text") or "")[:160],
+            })
+    return open_findings
+
+
+def finding_matches(owners, name, reason, successor):
+    if reason == "replace" and successor:
+        return successor in owners
+    return name == COORDINATOR or name in owners
+
+
+def handover_next_check(candidate_obj, name):
+    """The check NAME has to make pass next on the candidate it is in: its first failing result, else its first check."""
+    if not isinstance(candidate_obj, dict) or name not in (candidate_obj.get("members") or []):
+        return None
+    chk = candidate_obj.get("check") if isinstance(candidate_obj.get("check"), dict) else None
+    fail_res = first_failure(chk)
+    if fail_res:
+        return {
+            "class": fail_res.get("class") or "integration",
+            "command": fail_res.get("command"),
+            "exit": fail_res.get("exit"),
+            "log": fail_res.get("log"),
+            "reason": fail_res.get("reason"),
+        }
+    if candidate_obj.get("checks") and (not chk or chk.get("state") != "green"):
+        classes = candidate_obj.get("classes") if isinstance(candidate_obj.get("classes"), list) else []
+        return {
+            "class": classes[0] if classes else "integration",
+            "command": candidate_obj["checks"][0],
+            "exit": None,
+            "log": None,
+            "reason": None,
+        }
+    return None
+
+
+def first_failure(chk):
+    """The first result of check record CHK that did not pass and was not waived, or None."""
+    results = chk.get("results") if chk and isinstance(chk.get("results"), list) else []
+    return next((r for r in results if isinstance(r, dict) and r.get("reason") not in (None, "waived")), None)
+
+
+def handover_closing_words(d, name):
+    """NAME's distinct closing words from run D's turn-end events, oldest first."""
+    closing_words = []
+    for ev in events_of(d):
+        kept = ev.get("kept")
+        if ev.get("kind") == "turn-end" and ev.get("member") == name and isinstance(kept, str) and kept and kept not in closing_words:
+            closing_words.append(kept)
+    return closing_words
+
+
 def write_handover(d, state, posts, name, reason, successor=None, ready=None, *, swallow_error=False, out=None, **extra):
     """Build and write a version-1 handover record for NAME, set member.handover, and emit the handover event."""
     members = state["members"]
@@ -638,81 +748,16 @@ def write_handover(d, state, posts, name, reason, successor=None, ready=None, *,
     member = members[name]
     n = (member.get("handover") if type(member.get("handover")) is int else 0) + 1
     written_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    if "revision" in extra:
-        revision = extra["revision"]
-        revision_from = extra.get("revision_from")
-        ready_seq = extra.get("ready_seq")
-    else:
-        standing_ready = ready if ready is not None else readiness(members, posts).get(name)
-        if standing_ready and standing_ready.get("revision"):
-            revision, revision_from, ready_seq = standing_ready["revision"], "ready", standing_ready.get("seq")
-        elif member.get("stood"):
-            revision, revision_from, ready_seq = member["stood"], "stood", None
-        elif state.get("start"):
-            revision, revision_from, ready_seq = state["start"], "start", None
-        else:
-            revision = revision_from = ready_seq = None
+    revision, revision_from, ready_seq = handover_revision(state, posts, name, ready, extra)
     candidate_obj = table_of(d)
     candidate_id = candidate_obj.get("candidate") if isinstance(candidate_obj, dict) else None
-    verified = bool(
-        isinstance(candidate_obj, dict) and revision is not None
-        and (candidate_obj.get("verified_by") or candidate_obj.get("accepted"))
-        and isinstance(candidate_obj.get("inputs"), dict)
-        and isinstance(candidate_obj["inputs"].get(name), list)
-        and len(candidate_obj["inputs"][name]) >= 2
-        and candidate_obj["inputs"][name][1] == revision
-    )
-    if "remaining_scope" in extra:
-        remaining_scope = extra["remaining_scope"]
-    else:
-        mine_ready = [p for p in assigned(member, posts) if p.get("agent") == name and p.get("kind") == "ready"]
-        newest = mine_ready[-1] if mine_ready else None
-        remaining_scope = list(newest["uncovered"]) if newest and isinstance(newest.get("uncovered"), list) else None
-    open_findings = []
-    for fid, finding in ledger(state, posts).items():
-        if not finding["open"]:
-            continue
-        owners = finding["owners"]
-        matched = (successor in owners) if (reason == "replace" and successor) else (True if name == COORDINATOR else name in owners)
-        if matched:
-            open_findings.append({
-                "id": fid,
-                "seq": finding["seq"],
-                "revision": finding.get("revision"),
-                "cause": finding.get("cause"),
-                "text": (finding.get("text") or "")[:160],
-            })
-    next_check = None
-    if isinstance(candidate_obj, dict) and name in (candidate_obj.get("members") or []):
-        chk = candidate_obj.get("check") if isinstance(candidate_obj.get("check"), dict) else None
-        results = chk.get("results") if chk and isinstance(chk.get("results"), list) else []
-        fail_res = next((r for r in results if isinstance(r, dict) and r.get("reason") not in (None, "waived")), None)
-        if fail_res:
-            next_check = {
-                "class": fail_res.get("class") or "integration",
-                "command": fail_res.get("command"),
-                "exit": fail_res.get("exit"),
-                "log": fail_res.get("log"),
-                "reason": fail_res.get("reason"),
-            }
-        elif candidate_obj.get("checks") and (not chk or chk.get("state") != "green"):
-            classes = candidate_obj.get("classes") if isinstance(candidate_obj.get("classes"), list) else []
-            next_check = {
-                "class": classes[0] if classes else "integration",
-                "command": candidate_obj["checks"][0],
-                "exit": None,
-                "log": None,
-                "reason": None,
-            }
+    verified = handover_verified(candidate_obj, name, revision)
+    remaining_scope = extra["remaining_scope"] if "remaining_scope" in extra else handover_remaining(member, posts, name)
+    open_findings = handover_findings(state, posts, name, reason, successor)
+    next_check = handover_next_check(candidate_obj, name)
     dead_ends = list(member.get("dead_ends") or [])
     posts_seqs = [p["seq"] for p in posts if p.get("agent") == name]
-    closing_words = []
-    seen_cw = set()
-    for ev in events_of(d):
-        if ev.get("kind") == "turn-end" and ev.get("member") == name and isinstance(ev.get("kept"), str) and ev["kept"]:
-            if ev["kept"] not in seen_cw:
-                seen_cw.add(ev["kept"])
-                closing_words.append(ev["kept"])
+    closing_words = handover_closing_words(d, name)
     held = member.get("held")
     succ_val = successor if reason == "replace" else None
     record = {
@@ -739,110 +784,143 @@ def write_handover(d, state, posts, name, reason, successor=None, ready=None, *,
     for m_key in ("milestone", "next_milestone"):
         if m_key in extra:
             record[m_key] = extra[m_key]
+    store_handover(d, state, record, swallow_error, out)
+    return record
+
+
+def store_handover(d, state, record, swallow_error, out):
+    """Write handover RECORD, set its member's handover number, fill OUT, and emit the handover event."""
+    name, n = record["member"], record["n"]
     path = handover_path(d, name, n)
     write_error = None
     written = False
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         atomic_write(path, json.dumps(record, indent=1) + "\n")
-        member["handover"] = n
+        state["members"][name]["handover"] = n
         written = True
     except OSError as err:
         write_error = str(err)
         if not swallow_error:
-            event(d, "handover", member=name, n=n, revision=revision, dead_ends=len(dead_ends),
-                  reason=reason, successor=succ_val, held=held, cap=cap(state), written=False)
+            event(d, "handover", member=name, n=n, revision=record["revision"], dead_ends=len(record["dead_ends"]),
+                  reason=record["reason"], successor=record["successor"], held=record["held"], cap=cap(state), written=False)
             raise
     if out is not None:
         out["path"] = path
         out["error"] = write_error
         out["written"] = written
-    event(d, "handover", member=name, n=n, revision=revision, dead_ends=len(dead_ends),
-          reason=reason, successor=succ_val, held=held, cap=cap(state), written=written)
-    return record
+    event(d, "handover", member=name, n=n, revision=record["revision"], dead_ends=len(record["dead_ends"]),
+          reason=record["reason"], successor=record["successor"], held=record["held"], cap=cap(state), written=written)
 
 
-def land_milestone(d, state, posts, candidate, landed):
-    """Settle the started milestone if CANDIDATE landed a new commit for it. Called under board lock."""
-    milestones = state.get("milestones") if isinstance(state.get("milestones"), list) else None
-    if not milestones or not isinstance(candidate, dict):
-        return False
-    cur = next((m for m in milestones if isinstance(m, dict) and m.get("stage") == "started"), None)
-    if cur is None or not isinstance(landed, str) or not COMMIT.fullmatch(landed) or landed == cur.get("base"):
-        return False
-    inputs_map = candidate.get("inputs") if isinstance(candidate.get("inputs"), dict) else {}
-    members = state.get("members") or {}
-    if not any(isinstance(members.get(n), dict) and members[n].get("milestone") == cur.get("name") for n in inputs_map):
-        return False
-    _budget, total = budget_usage(state)
-    cur["stage"] = "accepted"
-    cur["candidate"] = candidate.get("candidate")
-    cur["landed"] = landed
-    cur["spent"] = total - (cur.get("spent_at_start") or 0)
-
+def retire_milestone_members(members, posts, milestone):
+    """Retire every live member of MILESTONE, keeping its standing READY revision as stood; return their names."""
     ready_map = readiness(members, posts)
     retired = []
     for name, member in members.items():
-        if name == COORDINATOR or not isinstance(member, dict) or member.get("killed"):
+        if name == COORDINATOR or not isinstance(member, dict) or member.get("killed") or member.get("milestone") != milestone:
             continue
-        if member.get("milestone") == cur["name"]:
-            if name in ready_map and ready_map[name].get("revision"):
-                member["stood"] = ready_map[name]["revision"]
-            member["killed"] = "1"
-            member["why"] = "milestone %s accepted" % cur["name"]
-            member["retired_at"] = len(posts)
-            for pop_k in ("wake_claim", "told", "last_nudged_seq", "paused"):
-                member.pop(pop_k, None)
-            retired.append(name)
+        if name in ready_map and ready_map[name].get("revision"):
+            member["stood"] = ready_map[name]["revision"]
+        member["killed"] = "1"
+        member["why"] = "milestone %s accepted" % milestone
+        member["retired_at"] = len(posts)
+        for pop_k in ("wake_claim", "told", "last_nudged_seq", "paused"):
+            member.pop(pop_k, None)
+        retired.append(name)
+    return retired
 
-    planned_list = [m for m in milestones if isinstance(m, dict) and m.get("stage") == "planned"]
-    nxt = planned_list[0] if planned_list else None
-    rec_rel = None
-    if nxt is not None:
-        meta = {}
-        write_handover(
-            d, state, posts, COORDINATOR, "milestone",
-            revision=landed,
-            remaining_scope=[m.get("scope", "") for m in planned_list],
-            milestone=cur["name"],
-            next_milestone={k: nxt.get(k) for k in ("name", "scope", "budget", "accept") if nxt.get(k) is not None},
-            swallow_error=False,
-            out=meta,
-        )
-        rec_rel = os.path.relpath(meta["path"], os.path.abspath(d))
-        cur["record"] = rec_rel
-        state["milestone_boundary"] = {
-            "accepted": cur["name"],
-            "next": nxt["name"],
-            "record": rec_rel,
-            "landed": landed,
-        }
-        if not state.get("paused") or state.get("paused_by") == "milestone-budget":
-            state["paused"] = "milestone %s accepted; milestone %s starts after the coordinator's conversation is compacted" % (cur["name"], nxt["name"])
-            state["paused_by"] = "milestone-boundary"
 
-    m_field = {
-        "name": cur["name"],
-        "stage": "accepted",
-        "next": nxt["name"] if nxt else None,
-        "landed": landed,
+def open_boundary(d, state, posts, cur, planned_list, landed):
+    """Write the coordinator's milestone handover and hold the run at the boundary to PLANNED_LIST[0]; return the
+    record's path relative to run D."""
+    nxt = planned_list[0]
+    meta = {}
+    write_handover(
+        d, state, posts, COORDINATOR, "milestone",
+        revision=landed,
+        remaining_scope=[m.get("scope", "") for m in planned_list],
+        milestone=cur["name"],
+        next_milestone={k: nxt.get(k) for k in ("name", "scope", "budget", "accept") if nxt.get(k) is not None},
+        swallow_error=False,
+        out=meta,
+    )
+    rec_rel = os.path.relpath(meta["path"], os.path.abspath(d))
+    cur["record"] = rec_rel
+    state["milestone_boundary"] = {
+        "accepted": cur["name"],
+        "next": nxt["name"],
         "record": rec_rel,
+        "landed": landed,
     }
+    if not state.get("paused") or state.get("paused_by") == "milestone-budget":
+        state["paused"] = "milestone %s accepted; milestone %s starts after the coordinator's conversation is compacted" % (cur["name"], nxt["name"])
+        state["paused_by"] = "milestone-boundary"
+    return rec_rel
+
+
+def landing_milestone(state, candidate, landed):
+    """The started milestone CANDIDATE settles by landing new commit LANDED with one of its members, or None."""
+    milestones = state.get("milestones") if isinstance(state.get("milestones"), list) else None
+    if not milestones or not isinstance(candidate, dict):
+        return None
+    cur = next((m for m in milestones if isinstance(m, dict) and m.get("stage") == "started"), None)
+    if cur is None or not isinstance(landed, str) or not COMMIT.fullmatch(landed) or landed == cur.get("base"):
+        return None
+    inputs_map = candidate.get("inputs") if isinstance(candidate.get("inputs"), dict) else {}
+    members = state.get("members") or {}
+    if not any(isinstance(members.get(n), dict) and members[n].get("milestone") == cur.get("name") for n in inputs_map):
+        return None
+    return cur
+
+
+def milestone_post(posts, cur, nxt, landed, rec_rel):
+    """The coordinator's MILESTONE post for accepted milestone CUR, NXT the one after it or None."""
     if nxt is not None:
         text = "MILESTONE %s accepted: candidate %s landed as %s. Next: %s (%s). Handover record: %s. The run waits at the boundary until milestone --next." % (
-            cur["name"], candidate.get("candidate"), landed, nxt["name"], nxt.get("scope", ""), rec_rel)
+            cur["name"], cur["candidate"], landed, nxt["name"], nxt.get("scope", ""), rec_rel)
     else:
         text = "MILESTONE %s accepted: candidate %s landed as %s. It was the last milestone." % (
-            cur["name"], candidate.get("candidate"), landed)
-    post = {
+            cur["name"], cur["candidate"], landed)
+    return {
         "seq": len(posts) + 1,
         "agent": COORDINATOR,
         "text": text,
         "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "to": [COORDINATOR],
         "ask": False,
-        "milestone": m_field,
+        "milestone": {
+            "name": cur["name"],
+            "stage": "accepted",
+            "next": nxt["name"] if nxt else None,
+            "landed": landed,
+            "record": rec_rel,
+        },
     }
+
+
+def land_milestone(d, state, posts, candidate, landed):
+    """Settle the started milestone if CANDIDATE landed a new commit for it. Called under board lock."""
+    cur = landing_milestone(state, candidate, landed)
+    if cur is None:
+        return False
+    milestones = state["milestones"]
+    members = state.get("members") or {}
+    _budget, total = budget_usage(state)
+    cur["stage"] = "accepted"
+    cur["candidate"] = candidate.get("candidate")
+    cur["landed"] = landed
+    cur["spent"] = total - (cur.get("spent_at_start") or 0)
+
+    retired = retire_milestone_members(members, posts, cur["name"])
+
+    planned_list = [m for m in milestones if isinstance(m, dict) and m.get("stage") == "planned"]
+    nxt = planned_list[0] if planned_list else None
+    rec_rel = None
+    if nxt is not None:
+        rec_rel = open_boundary(d, state, posts, cur, planned_list, landed)
+
+    post = milestone_post(posts, cur, nxt, landed, rec_rel)
     state["pending_post"] = post
     save(d, state)
     append_post(d, post)
@@ -874,25 +952,24 @@ def clean_protected(raw):
 
 def is_protected(path, policy):
     """Whether project-relative PATH matches the built-in protected set or policy.protected."""
-    import fnmatch
     low = path.lower()
     first, _, _ = low.partition("/")
     if first in PROTECTED_ROOT_SEGMENTS or first.startswith(".claude"):
         return True
     if os.path.basename(low) in PROTECTED_BASENAMES:
         return True
-    if "/" not in low and (low in PROTECTED_ROOT_FILES or low.endswith(".lock")):
+    if "/" not in low and (low in PROTECTED_ROOT_FILES or low.endswith(LOCK_FILE)):
         return True
     extra = policy.get("protected", "")
-    for entry in (extra.split(",") if extra else ()):
-        if not entry:
-            continue
-        if any(c in entry for c in "*?["):
-            if fnmatch.fnmatchcase(low, entry.lower()):
-                return True
-        elif path_covers(entry, path):
-            return True
-    return False
+    return any(entry and policy_protects(entry, path, low) for entry in (extra.split(",") if extra else ()))
+
+
+def policy_protects(entry, path, low):
+    """Whether one policy.protected ENTRY, a glob or a path, covers PATH (LOW is its lower case)."""
+    import fnmatch
+    if any(c in entry for c in "*?["):
+        return fnmatch.fnmatchcase(low, entry.lower())
+    return path_covers(entry, path)
 
 
 def wakes_coordinator(occasion):
@@ -900,48 +977,9 @@ def wakes_coordinator(occasion):
     on = occasion.get("on")
     policy = occasion.get("policy") or {}
     if on == "post":
-        post = occasion.get("post") or {}
-        if COORDINATOR not in (post.get("to") or ()):
-            return None
-        if post.get("approval"):
-            return "approval"
-        if post.get("milestone"):
-            return "milestone"
-        if post.get("check"):
-            return "route" if post.get("route") else "check"
-        if post.get("ask") is True:
-            return None if post.get("granted") is True else "unread"
-        if "ask" not in post:
-            return "unread"
-        if post.get("notice"):
-            return "unread"
-        if post.get("outcome"):
-            if post.get("outcome") == "pass" and policy.get("accept") == "preapproved" and post.get("partial") is not True:
-                return None
-            return "unread"
-        if post.get("handback") is True:
-            if occasion.get("ceiling"):
-                return "unread"
-            return "unread" if policy.get("wake_on_turn_end") == "on" else None
-        kind = post.get("kind")
-        if kind == "ready":
-            uncovered = post.get("uncovered")
-            if occasion.get("ceiling") or occasion.get("consult") or (isinstance(uncovered, list) and len(uncovered) > 0) or post.get("owes_prepare") is True or policy.get("wake_on_ready") == "on":
-                return "unread"
-            return None
-        if kind == "revise":
-            return "unread" if policy.get("wake_on_ready") == "on" else None
-        if kind == "finding":
-            return "unread"
-        if kind == "grant":
-            return None
-        return "unread" if policy.get("wake_on_note") == "on" else None
+        return post_wake(occasion, policy)
     if on == "turn-end":
-        if policy.get("wake_on_turn_end") == "on":
-            return "member"
-        if occasion.get("status") != "completed":
-            return "member"
-        return "member" if occasion.get("handback") else None
+        return turn_end_wake(occasion, policy)
     if on == "unstarted":
         return "spawn" if policy.get("wake_on_ready") == "off" else None
     if on == "idle":
@@ -951,6 +989,65 @@ def wakes_coordinator(occasion):
     if on == "closed":
         return "approval" if occasion.get("closed_by") == "engine" else None
     return None
+
+
+def post_wake(occasion, policy):
+    """wakes_coordinator for a post: its marks first, then its kind."""
+    post = occasion.get("post") or {}
+    if COORDINATOR not in (post.get("to") or ()):
+        return None
+    if post.get("approval"):
+        return "approval"
+    if post.get("milestone"):
+        return "milestone"
+    if post.get("check"):
+        return "route" if post.get("route") else "check"
+    if post.get("ask") is True:
+        return None if post.get("granted") is True else "unread"
+    if "ask" not in post or post.get("notice"):
+        return "unread"
+    if post.get("outcome"):
+        return outcome_wake(post, policy)
+    return kind_wake(post, occasion, policy)
+
+
+def outcome_wake(post, policy):
+    """post_wake for a verdict: a full PASS waits under preapproved accept."""
+    if post.get("outcome") == "pass" and policy.get("accept") == "preapproved" and post.get("partial") is not True:
+        return None
+    return "unread"
+
+
+def kind_wake(post, occasion, policy):
+    """post_wake past the marks: a hand-back, then the post's kind."""
+    if post.get("handback") is True:
+        if occasion.get("ceiling"):
+            return "unread"
+        return "unread" if policy.get("wake_on_turn_end") == "on" else None
+    kind = post.get("kind")
+    if kind == "ready":
+        return ready_wake(post, occasion, policy)
+    if kind == "revise":
+        return "unread" if policy.get("wake_on_ready") == "on" else None
+    if kind == "finding":
+        return "unread"
+    if kind == "grant":
+        return None
+    return "unread" if policy.get("wake_on_note") == "on" else None
+
+
+def ready_wake(post, occasion, policy):
+    """kind_wake for a READY: it wakes when it leaves scope uncovered, owes a prepare, or is a ceiling's or a consult's."""
+    uncovered = post.get("uncovered")
+    if occasion.get("ceiling") or occasion.get("consult") or (isinstance(uncovered, list) and len(uncovered) > 0) or post.get("owes_prepare") is True or policy.get("wake_on_ready") == "on":
+        return "unread"
+    return None
+
+
+def turn_end_wake(occasion, policy):
+    if policy.get("wake_on_turn_end") == "on" or occasion.get("status") != "completed":
+        return "member"
+    return "member" if occasion.get("handback") else None
 
 
 def ready_to_accept(d):
@@ -983,7 +1080,7 @@ def gate_waiter_running(d, name):
 
 def gate_running_record(d, name):
     try:
-        with open(os.path.join(d, GATE_RUNNING_PREFIX + name + ".json"), encoding="utf-8") as f:
+        with open(os.path.join(d, GATE_RUNNING_PREFIX + name + JSON_EXT), encoding="utf-8") as f:
             running = json.load(f)
     except (OSError, ValueError):
         return {}
@@ -991,7 +1088,7 @@ def gate_running_record(d, name):
 
 
 def spawn_gate(d, name):
-    subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), os.path.abspath(d), "checks", "--gate=" + name],
+    subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), os.path.abspath(d), "checks", GATE_FLAG + name],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
@@ -1015,7 +1112,7 @@ def end_gate(d, state, name, reason):
 
 def plan_has_gates(d):
     plan = planned(d)
-    return bool(plan and plan[0] == "isolated" and any(a.startswith("--gate=") for a in plan[1:]))
+    return bool(plan and plan[0] == "isolated" and any(a.startswith(GATE_FLAG) for a in plan[1:]))
 
 
 def gated_ready(d, state, member, revision):
@@ -1122,6 +1219,11 @@ def spawn_checks(d):
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
+def spawn_dispatch(d):
+    subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), os.path.abspath(d), "dispatch", "--owed"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
 def owe_checks(d, table):
     """Start the checks waiter unless one runs. One that cannot be started ends the check (spawn-error), never retried."""
     if checks_running(d):
@@ -1161,7 +1263,7 @@ def group_alive(pgid):
         return True  # EPERM or similar: cannot establish that the group ended
 
 
-def stop_recovered_group(d, running):
+def stop_recovered_group(running):
     """Stop any surviving waiter or check process group recorded in RUNNING; True when no live check remains."""
     pid, pgid, inner = running.get("pid"), running.get("pgid"), running.get("check_pgid")
     pid_alive = False
@@ -1172,19 +1274,18 @@ def stop_recovered_group(d, running):
         signal_group(pgid, signal.SIGTERM)
     if group_alive(inner):
         signal_group(inner, signal.SIGTERM)
-    deadline = time.monotonic() + STOP_WAIT_S
-    while (group_alive(inner) or pid_alive) and time.monotonic() < deadline:
-        time.sleep(STOP_POLL_S)
-        if pid_alive:
-            try:
-                pid_alive = os.getpgid(pid) == pgid
-            except OSError:
-                pid_alive = False
+    pid_alive = wait_recovered_group(pid, pgid, inner, pid_alive, STOP_WAIT_S)
     if group_alive(inner):
         signal_group(inner, signal.SIGKILL)
     if pid_alive:
         signal_group(pgid, signal.SIGKILL)
-    deadline = time.monotonic() + 0.5
+    pid_alive = wait_recovered_group(pid, pgid, inner, pid_alive, 0.5)
+    return not group_alive(inner) and not pid_alive
+
+
+def wait_recovered_group(pid, pgid, inner, pid_alive, seconds):
+    """Wait up to SECONDS for group INNER and process PID (while it is in PGID) to end; return whether PID still is."""
+    deadline = time.monotonic() + seconds
     while (group_alive(inner) or pid_alive) and time.monotonic() < deadline:
         time.sleep(STOP_POLL_S)
         if pid_alive:
@@ -1192,7 +1293,7 @@ def stop_recovered_group(d, running):
                 pid_alive = os.getpgid(pid) == pgid
             except OSError:
                 pid_alive = False
-    return not group_alive(inner) and not pid_alive
+    return pid_alive
 
 
 def recover_checks(d, state, posts):
@@ -1201,55 +1302,75 @@ def recover_checks(d, state, posts):
     table = None if state.get("closed") else table_of(d)
     check = check_of(table)
     if check and not checks_running(d):
-        if check.get("state") not in LIVE_CHECK:
-            # The waiter that ran it died before it posted. Not owe_checks: a spawn that fails must not end it again.
-            if check.get("reason") not in UNPOSTED and not any(
-                    isinstance(p.get("check"), dict) and p["check"].get("token") == check.get("token") for p in posts):
-                with contextlib.suppress(OSError):
-                    spawn_checks(d)
-        else:
-            if check["state"] == "running":
-                running = running_record(d)
-                if running.get("token") == check.get("token") and not stop_recovered_group(d, running):
-                    end_check(d, table, "crashed")
-                    with contextlib.suppress(OSError):
-                        os.remove(os.path.join(d, CHECKS_RUNNING))
-                    with contextlib.suppress(OSError):
-                        spawn_checks(d)
-                else:
-                    with contextlib.suppress(OSError):
-                        os.remove(os.path.join(d, CHECKS_RUNNING))
-                    check.update(state="queued", token=uuid.uuid4().hex, reason="recovered", queued=time.time(), started=None, results=[])
-                    write_table(d, table)
-                    check_event(d, table.get("candidate"), check)
-                    owe_checks(d, table)
-            else:
-                owe_checks(d, table)
+        recover_check(d, table, check, posts)
     if state.get("closed"):
         return
     for name, member in (state.get("members") or {}).items():
         if name == COORDINATOR or member.get("killed"):
             continue
         gate_rec = member.get("gate")
-        if not isinstance(gate_rec, dict) or gate_rec.get("state") not in LIVE_CHECK or gate_waiter_running(d, name):
-            continue
-        if gate_rec["state"] == "running":
-            running = gate_running_record(d, name)
-            if running.get("token") == gate_rec.get("token") and not stop_recovered_group(d, running):
-                end_gate(d, state, name, "crashed")
-                with contextlib.suppress(OSError):
-                    os.remove(os.path.join(d, GATE_RUNNING_PREFIX + name + ".json"))
-                continue
+        if isinstance(gate_rec, dict) and gate_rec.get("state") in LIVE_CHECK and not gate_waiter_running(d, name):
+            recover_gate(d, state, name, gate_rec)
+
+
+def recover_check(d, table, check, posts):
+    """recover_checks for the candidate's CHECK, whose waiter is gone."""
+    if check.get("state") not in LIVE_CHECK:
+        # The waiter that ran it died before it posted. Not owe_checks: a spawn that fails must not end it again.
+        if check.get("reason") not in UNPOSTED and not any(
+                isinstance(p.get("check"), dict) and p["check"].get("token") == check.get("token") for p in posts):
             with contextlib.suppress(OSError):
-                os.remove(os.path.join(d, GATE_RUNNING_PREFIX + name + ".json"))
-            gate_rec.update(state="queued", token=uuid.uuid4().hex, reason="recovered", queued=time.time(),
-                            started=None, finished=None, waited=None, seconds=None, results=[])
-            save(d, state)
-            gate_event(d, name, gate_rec)
+                spawn_checks(d)
+        return
+    if check["state"] != "running":
+        owe_checks(d, table)
+        return
+    running = running_record(d)
+    if running.get("token") == check.get("token") and not stop_recovered_group(running):
+        end_check(d, table, "crashed")
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(d, CHECKS_RUNNING))
+        with contextlib.suppress(OSError):
+            spawn_checks(d)
+        return
+    with contextlib.suppress(OSError):
+        os.remove(os.path.join(d, CHECKS_RUNNING))
+    check.update(state="queued", token=uuid.uuid4().hex, reason="recovered", queued=time.time(), started=None, results=[])
+    write_table(d, table)
+    check_event(d, table.get("candidate"), check)
+    owe_checks(d, table)
+
+
+def recover_gate(d, state, name, gate_rec):
+    """recover_checks for NAME's live gate GATE_REC, whose waiter is gone."""
+    if gate_rec["state"] == "running":
+        running = gate_running_record(d, name)
+        if running.get("token") == gate_rec.get("token") and not stop_recovered_group(running):
+            end_gate(d, state, name, "crashed")
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(d, GATE_RUNNING_PREFIX + name + JSON_EXT))
+            owe_crashed_gate(d, state, name)
+            return
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(d, GATE_RUNNING_PREFIX + name + JSON_EXT))
+        gate_rec.update(state="queued", token=uuid.uuid4().hex, reason="recovered", queued=time.time(),
+                        started=None, finished=None, waited=None, seconds=None, results=[])
+        save(d, state)
+        gate_event(d, name, gate_rec)
+    with contextlib.suppress(OSError):  # left queued: the next locking command tries again
+        spawn_gate(d, name)
+
+
+def owe_crashed_gate(d, state, name):
+    # The pass-through the waiter would have taken, owed to the dispatch waiter: this may be a read command.
+    state["owed_dispatch"] = {"token": uuid.uuid4().hex, "author": name}
+    save(d, state)
+    if not waiter_running(d):
         try:
-            spawn_gate(d, name)
-        except OSError:
-            end_gate(d, state, name, "spawn-error")
+            spawn_dispatch(d)
+        except OSError as error:
+            state["owed_dispatch"]["failed"] = "its waiter could not be started (%s)" % error
+            save(d, state)
 
 
 def signal_group(pgid, signum):
@@ -1320,13 +1441,13 @@ def stop_gates(d, state, reason):
         gate_rec = entry.get("gate")
         if not isinstance(gate_rec, dict) or gate_rec.get("state") not in LIVE_CHECK:
             continue
-        running = gate_running_record(d, name)
-        if gate_waiter_running(d, name) and running.get("token") == gate_rec.get("token"):
-            end_group(d, running, GATE_WAITER_PREFIX + name)
+        # Any token: a newer READY queues over a gate still running, and that run's waiter must stop too.
+        if gate_waiter_running(d, name):
+            end_group(d, gate_running_record(d, name), GATE_WAITER_PREFIX + name)
         if gate_rec.get("state") in LIVE_CHECK:
             end_gate(d, state, name, reason)
         with contextlib.suppress(OSError):
-            os.remove(os.path.join(d, GATE_RUNNING_PREFIX + name + ".json"))
+            os.remove(os.path.join(d, GATE_RUNNING_PREFIX + name + JSON_EXT))
 
 
 def superseded_checks(d, table):
@@ -1444,7 +1565,7 @@ def queued_check(d, state):
 
 def run_verify_checks(d, table, token, fd):
     """verify.py `checks` of the table's candidate with TOKEN, in this waiter's session, holding the waiter lock FD."""
-    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify.py")
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), VERIFY_SCRIPT)
     with contextlib.suppress(OSError):  # one that cannot start leaves the check as it was: the caller ends it, crashed
         subprocess.run([sys.executable, "-B", script, os.path.abspath(d), str(table.get("project")), "checks",
                         str(table.get("candidate")), "--token=" + token], pass_fds=(fd,), stdin=subprocess.DEVNULL,
@@ -3028,7 +3149,7 @@ def attention(state, posts, d=None):
         if name in team and own and len(failed) >= REWORK_WARNING:
             step = stronger(state, name)
             items.append({"kind": "rework", "member": name, "seq": failed[-1],
-                          "text": "@%s failed verification %d times in a row. " % (name, len(failed)) + (
+                          "text": (FAILED_IN_A_ROW + ". ") % (name, len(failed)) + (
                               "Replace it once on %s without asking the user: stop its agent, run `replace %s <new name> "
                               "model=%s`, resume if the run is paused (a paused run starts no member), then spawn the "
                               "successor. The count carries over, so the successor's next NOT PASSED pauses the run"
@@ -3041,7 +3162,7 @@ def attention(state, posts, d=None):
             items.append({"kind": "dispute", "member": owners[0], "seq": max(finding["judged"].values()),
                           "text": "@%s disputes %s and @%s keeps it open: %s. Settle it: decide, or give a consultant the "
                                   "finding and both positions. Then resume, and have @%s rule {\"%s\": \"resolved\"} in a verdict or tell @%s to fix it"
-                                  % (owners[0], finding["id"], verifier_name, finding["text"][:160] or "see the post",
+                                  % (owners[0], finding["id"], verifier_name, finding["text"][:160] or SEE_POST,
                                      verifier_name, finding["id"], owners[0])})
     usage = state.get("usage", {})
     tokens = usage.get("tokens", {})
@@ -3181,6 +3302,7 @@ def attention(state, posts, d=None):
     rta = None if closed or d is None else ready_to_accept(d)
     coord_seen = (members.get(COORDINATOR) or {}).get("last_read_seq", 0)
     coord_wake = None
+    wake_policy = dict(policy, accept=accept_policy(state))  # a started milestone may narrow accept; the report keeps the run's
     for post in reversed(posts):
         if post["seq"] <= coord_seen:
             break
@@ -3188,7 +3310,7 @@ def attention(state, posts, d=None):
             "on": "post", "post": post,
             "consult": (members.get(post.get("agent")) or {}).get("consult") == "1",
             "ceiling": bool((members.get(post.get("agent")) or {}).get("ceiling")),
-            "policy": policy})
+            "policy": wake_policy})
         if trig:
             coord_wake = {"seq": post["seq"], "trigger": trig}
             break
@@ -3653,7 +3775,7 @@ def account(d, args):
 
 
 def binding_file(root, key):
-    if os.path.basename(os.path.abspath(root)) != ".swarm" or not BIND_KEY.fullmatch(key):
+    if os.path.basename(os.path.abspath(root)) != SWARM_DIR or not BIND_KEY.fullmatch(key):
         sys.exit("invalid run binding")
     return os.path.join(root, ".bindings", key)
 
@@ -3842,6 +3964,17 @@ def run_stats(path):
     }
 
 
+def milestone_end_context(log, name):
+    """The coordinator's last held context in LOG before milestone NAME was accepted, or None."""
+    end_ctx = None
+    for ev in log:
+        if ev.get("kind") == "milestone" and ev.get("name") == name and ev.get("stage") == "accepted":
+            break
+        if ev.get("kind") == "step" and ev.get("actor") == COORDINATOR and type(ev.get("held")) is int:
+            end_ctx = ev["held"]
+    return end_ctx
+
+
 def milestone_stats(state, log):
     """Per-milestone stats with started_context and end_context from events.jsonl."""
     rows = []
@@ -3851,13 +3984,7 @@ def milestone_stats(state, log):
         name = ms.get("name")
         start_ctx = next((e.get("context") for e in log
                           if e.get("kind") == "milestone" and e.get("name") == name and e.get("stage") == "started"), None)
-        end_ctx = None
-        if ms.get("stage") in ("started", "accepted"):
-            for ev in log:
-                if ev.get("kind") == "milestone" and ev.get("name") == name and ev.get("stage") == "accepted":
-                    break
-                if ev.get("kind") == "step" and ev.get("actor") == COORDINATOR and type(ev.get("held")) is int:
-                    end_ctx = ev["held"]
+        end_ctx = milestone_end_context(log, name) if ms.get("stage") in ("started", "accepted") else None
         rows.append({
             "name": name,
             "stage": ms.get("stage"),
@@ -3870,33 +3997,42 @@ def milestone_stats(state, log):
     return rows
 
 
+def reconstruction_cost(log, succ):
+    """(tokens, steps, found) SUCC spent in LOG before its first substantive command; found is False when it made none."""
+    tokens = 0
+    steps = 0
+    for ev in log:
+        kind = ev.get("kind")
+        if kind == "step" and ev.get("actor") == succ:
+            if type(ev.get("charged")) is int:
+                tokens += ev["charged"]
+            steps += 1
+        elif kind == "command" and substantive_by(ev, succ):
+            return tokens, steps, True
+    return tokens, steps, False
+
+
+def substantive_by(ev, succ):
+    """Whether command event EV is a post, READY, revise or verdict by SUCC that is no hand-back."""
+    if ev.get("command") not in {"post", "ready", "revise", "verdict"}:
+        return False
+    cargs = ev.get("args") or []
+    first_pos = next((a for a in cargs if isinstance(a, str) and not a.startswith("--")), None)
+    return first_pos == succ and "--handback" not in cargs
+
+
 def reconstruction_stats(members, log):
     """Per-replacement reconstruction tokens/steps before first substantive command, plus predecessor shed."""
-    counted_cmds = {"post", "ready", "revise", "verdict"}
     rows = []
     for pred, member in members.items():
         succ = member.get("replaced_by")
         if not succ:
             continue
-        tokens = 0
-        steps = 0
-        found_cmd = False
         shed = None
         for ev in log:
             if ev.get("kind") == "step" and ev.get("actor") == pred and type(ev.get("held")) is int:
                 shed = ev["held"]
-        for ev in log:
-            kind = ev.get("kind")
-            if kind == "step" and ev.get("actor") == succ:
-                if type(ev.get("charged")) is int:
-                    tokens += ev["charged"]
-                steps += 1
-            elif kind == "command" and ev.get("command") in counted_cmds:
-                cargs = ev.get("args") or []
-                first_pos = next((a for a in cargs if isinstance(a, str) and not a.startswith("--")), None)
-                if first_pos == succ and "--handback" not in cargs:
-                    found_cmd = True
-                    break
+        tokens, steps, found_cmd = reconstruction_cost(log, succ)
         rows.append({
             "member": succ,
             "predecessor": pred,
@@ -3913,7 +4049,7 @@ def stats(root, args):
     if len(limits) > 1 or len(set(args)) != len(args) or set(args) - {"--json", *("--runs=" + n for n in limits)}:
         sys.exit("stats accepts --runs=N and --json")
     root = os.path.abspath(root)
-    if os.path.basename(root) != ".swarm" or not os.path.isdir(root):
+    if os.path.basename(root) != SWARM_DIR or not os.path.isdir(root):
         sys.exit("stats takes the project's .swarm folder")
     found = [(os.path.join(base, name), name) for base in (root, os.path.join(root, "archive")) if os.path.isdir(base)
              for name in os.listdir(base) if RUN_NAME.fullmatch(name) and os.path.isdir(os.path.join(base, name))]
@@ -3966,7 +4102,7 @@ def prune(root, args):
     if len(spans) > 1 or len(set(args)) != len(args) or set(args) - {"--dry-run", *("--days=" + span for span in spans)}:
         sys.exit("prune accepts --days=N and --dry-run")
     root = os.path.abspath(root)  # Git is handed paths under it: a relative one that starts with "-" would read as an option
-    if os.path.basename(root) != ".swarm" or not os.path.isdir(root):
+    if os.path.basename(root) != SWARM_DIR or not os.path.isdir(root):
         sys.exit("prune takes the project's .swarm folder")
     would, older = "would " if "--dry-run" in args else "", time.time() - int(spans[0] if spans else 14) * 86400
     import verify  # late: verify.py imports this module
@@ -4081,7 +4217,7 @@ def prune(root, args):
             if not would:
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 try:
-                    held = open(os.path.join(source, ".lock"), "a")
+                    held = open(os.path.join(source, LOCK_FILE), "a")
                 except OSError:  # a read-only copy has no board command writing in it
                     held = open(os.path.join(source, "members.json"), "rb")
                 with held:
@@ -4145,7 +4281,7 @@ def show(post):
 def private(d):
     """Run data holds code, check output and whatever a member printed: only its owner may open the run folder.
     Everything inside it, the journal and the verification logs among them, is then out of other accounts' reach."""
-    if os.path.basename(os.path.dirname(os.path.abspath(d))) != ".swarm":  # only a run folder, as `init` makes them
+    if os.path.basename(os.path.dirname(os.path.abspath(d))) != SWARM_DIR:  # only a run folder, as `init` makes them
         return
     try:
         status = os.stat(d)
@@ -4183,13 +4319,37 @@ def init_args(args):
     return title, policy
 
 
+def new_run_folder(parent, name):
+    """Make a fresh run folder for NAME under PARENT and return its name."""
+    run = "%s-%s" % (name, time.strftime("%Y%m%d-%H%M%S"))
+    while True:  # mkdir is atomic, so two runs started in the same second get two folders
+        try:
+            os.mkdir(os.path.join(parent, run), 0o700)
+            return run
+        except FileExistsError:
+            run += "x"
+
+
+def ignore_swarm(parent):
+    """Keep the whole .swarm folder PARENT out of git; a .gitignore already there is the project's own."""
+    try:
+        with open(os.path.join(parent, ".gitignore"), "x", encoding="utf-8") as f:
+            f.write("*\n")
+    except FileExistsError:
+        with open(os.path.join(parent, ".gitignore"), encoding="utf-8") as f:
+            if "*" not in [line.strip() for line in f]:
+                print("note: %s does not ignore everything, so run data will show in git status. "
+                      "Verification leaves it out of the source fingerprint either way."
+                      % os.path.join(parent, ".gitignore"), file=sys.stderr)
+
+
 def init(d, title, policy=None):
     if policy is None:
         policy = {key: new_val for key, (_allowed, new_val, _legacy) in POLICY.items()}
     elif isinstance(policy, str):
         policy = {key: (policy if key == "detached_checks" else new_val) for key, (_allowed, new_val, _legacy) in POLICY.items()}
     parent, name = os.path.split(os.path.abspath(d))
-    if os.path.basename(parent) != ".swarm":  # never write a "*" .gitignore anywhere else
+    if os.path.basename(parent) != SWARM_DIR:  # never write a "*" .gitignore anywhere else
         sys.exit("DIR must be <project>/.swarm/<swarm-name>")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}", name) or not title.strip():
         sys.exit("init requires a run name starting with a letter or digit and using letters, digits, dots, underscores or hyphens, and a nonempty title")
@@ -4198,23 +4358,9 @@ def init(d, title, policy=None):
     # and of two runs started at once neither reads a .gitignore the other is still writing.
     with open(os.path.join(parent, ".adopt.lock"), "w") as choosing:
         fcntl.flock(choosing, fcntl.LOCK_EX)
-        run = "%s-%s" % (name, time.strftime("%Y%m%d-%H%M%S"))
-        while True:  # mkdir is atomic, so two runs started in the same second get two folders
-            try:
-                os.mkdir(os.path.join(parent, run), 0o700)
-                break
-            except FileExistsError:
-                run += "x"
+        run = new_run_folder(parent, name)
         d = os.path.join(parent, run)
-        try:  # keeps the whole .swarm folder out of git; a file already there is the project's own
-            with open(os.path.join(parent, ".gitignore"), "x", encoding="utf-8") as f:
-                f.write("*\n")
-        except FileExistsError:
-            with open(os.path.join(parent, ".gitignore"), encoding="utf-8") as f:
-                if "*" not in [line.strip() for line in f]:
-                    print("note: %s does not ignore everything, so run data will show in git status. "
-                          "Verification leaves it out of the source fingerprint either way."
-                          % os.path.join(parent, ".gitignore"), file=sys.stderr)
+        ignore_swarm(parent)
         open(os.path.join(d, "board.jsonl"), "a").close()
         state = {"title": title, "members": {COORDINATOR: {"role": COORDINATOR, "last_read_seq": 0}},
                  "limits": {"budget": str(DEFAULT_BUDGET)}, "auto_budget": True, "policy": policy}
@@ -4251,7 +4397,7 @@ def has_pending_milestones(state):
 def close_by_policy(d):
     """Verify's entry after `commit` lands: close the run if open and policy.close == 'preapproved'."""
     d = os.path.abspath(d)
-    with open(os.path.join(d, ".lock"), "a+") as lock:
+    with open(os.path.join(d, LOCK_FILE), "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state, posts = load(d)
         if state.get("closed") or has_pending_milestones(state) or policy_of(state)["close"] != "preapproved":
@@ -4270,6 +4416,8 @@ def close_by_policy(d):
             del state["pending_post"]
             save(d, state)
             return False
+        stop_checks(d, "killed")
+        stop_gates(d, state, "killed")
         state["closed"] = True
         state["closed_by"] = "engine"
         state.pop("paused", None)
@@ -4426,13 +4574,13 @@ def main(argv):
         return
 
     try:
-        lock = open(os.path.join(d, ".lock"), "a")
+        lock = open(os.path.join(d, LOCK_FILE), "a")
         lock_mode = fcntl.LOCK_EX
     except OSError:
         if cmd not in READ_COMMANDS:
             raise
         try:
-            lock = open(os.path.join(d, ".lock"), "rb")
+            lock = open(os.path.join(d, LOCK_FILE), "rb")
         except FileNotFoundError:  # an old read-only copy may lack a lock file
             lock = open(os.path.join(d, "members.json"), "rb")
         lock_mode = fcntl.LOCK_SH
@@ -4451,7 +4599,12 @@ def main(argv):
             except (OSError, ValueError):
                 vc = None
             landed = landed_commit(vc)
-            if landed and land_milestone(d, state, posts, vc, landed):
+            try:
+                settled = bool(landed) and land_milestone(d, state, posts, vc, landed)
+            except (OSError, ValueError) as error:  # never blocks the command, kill included; reloaded below
+                print("note: milestone could not be settled (%s); the next board command tries again" % error, file=sys.stderr)
+                settled = True  # the reload drops what land_milestone changed in memory before it failed
+            if settled:
                 state, posts = load(d, repair=False)
         members = state["members"]
         budget, total = budget_usage(state)
@@ -4539,9 +4692,11 @@ def main(argv):
             if gaps:
                 event(d, "transition", what="close-refused", why="gaps")
                 post = post_message(COORDINATOR, "@coordinator The run could not close automatically: open context-ceiling gaps remain.",
-                                    [COORDINATOR], save_roster=True, approval={"what": "close"})
+                                    [COORDINATOR], save_roster=True, told=False, approval={"what": "close"})
                 posts.append(post)
                 return False
+            stop_checks(d, "killed")
+            stop_gates(d, state, "killed")
             state["closed"] = True
             state["closed_by"] = by
             state.pop("paused", None)
@@ -4556,19 +4711,24 @@ def main(argv):
             nonlocal state, posts, members
             run_dir = os.path.abspath(d)
             project = os.path.dirname(os.path.dirname(run_dir))
-            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify.py")
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), VERIFY_SCRIPT)
             fcntl.flock(lock, fcntl.LOCK_UN)
-            done = subprocess.run([sys.executable, "-B", script, run_dir, project, "accept", cand],
-                                  capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            try:
+                done = subprocess.run([sys.executable, "-B", script, run_dir, project, "accept", cand],
+                                      capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            except OSError as error:  # the pass is saved: the coordinator hears of it below, as of any refusal
+                done = subprocess.CompletedProcess([], 1, "", str(error))
             state, posts = relocked()
             members = state["members"]
+            if state.get("closed"):  # killed or closed while the lock was let go
+                return False
             if done.returncode != 0:
                 lines = [ln.strip() for ln in done.stderr.strip().splitlines() if ln.strip()]
                 why = lines[-1] if lines else "accept failed"
                 event(d, "transition", what="accept-refused", candidate=cand, why=why)
                 post = post_message(COORDINATOR, "@coordinator Candidate %s could not be accepted automatically (%s). "
                                     "Resolve it, then run: verify.py %s %s accept %s" % (cand, why, run_dir, project, cand),
-                                    [COORDINATOR], approval={"what": "accept", "candidate": cand, "why": why})
+                                    [COORDINATOR], told=False, approval={"what": "accept", "candidate": cand, "why": why})
                 posts.append(post)
                 return False
             table = table_of(d) or {}
@@ -4577,7 +4737,7 @@ def main(argv):
             if mode == "shared":
                 stdout = done.stdout.strip()
                 post = post_message(COORDINATOR, "@coordinator Candidate %s is accepted (shared checkout). Commit with:\n%s" % (cand, stdout),
-                                    [COORDINATOR], approval={"what": "commit", "candidate": cand})
+                                    [COORDINATOR], told=False, approval={"what": "commit", "candidate": cand})
                 posts.append(post)
                 event(d, "transition", what="commit-owed", candidate=cand)
                 return True
@@ -4587,7 +4747,7 @@ def main(argv):
                 return close_run(by="engine")
             post = post_message(COORDINATOR, "@coordinator Candidate %s landed. Close the run (close=coordinator) or "
                                 "ask the user to type /swarm-approve close (close=user), then report." % cand,
-                                [COORDINATOR], approval={"what": "close", "candidate": cand})
+                                [COORDINATOR], told=False, approval={"what": "close", "candidate": cand})
             posts.append(post)
             return True
 
@@ -4698,11 +4858,11 @@ def main(argv):
                         stop_checks(d, "superseded")
                 print("the planned candidate waits for the gate of " + ", ".join("@" + name for name in waiting_gates))
                 return None
-            plan_args = [arg for arg in plan if not arg.startswith("--gate=")]
+            plan_args = [arg for arg in plan if not arg.startswith(GATE_FLAG)]
             fcntl.flock(lock, fcntl.LOCK_UN)
             run_dir = os.path.abspath(d)
             project = os.path.dirname(os.path.dirname(run_dir))
-            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify.py")
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), VERIFY_SCRIPT)
             done = subprocess.run([sys.executable, "-B", script, run_dir, project, "prepare", *plan_args, "--keep-standing"],
                                   capture_output=True, text=True, stdin=subprocess.DEVNULL)
             state, posts = relocked()
@@ -4837,9 +4997,7 @@ def main(argv):
             if waiter or waiter_running(d):
                 return
             try:
-                subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), os.path.abspath(d), "dispatch", "--owed"],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 start_new_session=True)
+                spawn_dispatch(d)
             except OSError as error:  # what was saved stays saved; the dispatch waits for `dispatch`, and attention says so
                 state["owed_dispatch"]["failed"] = "its waiter could not be started (%s)" % error
                 save(d, state)
@@ -4979,7 +5137,7 @@ def main(argv):
             if not state.get("paused"):  # the verdict's pause, as `verdict` counts it
                 seq = len(posts) + 1
                 failed = repeated(state, posts + [{"seq": seq, "agent": COORDINATOR, "text": text, "to": [owner], **fields}])
-                stuck = next(("@%s failed verification %d times in a row" % (name, len(seqs)) for name, seqs in failed.items()
+                stuck = next((FAILED_IN_A_ROW % (name, len(seqs)) for name, seqs in failed.items()
                               if seqs[-1] == seq and len(seqs) >= REWORK_PAUSE), "")
             if stuck:
                 state["paused"], state["paused_by"] = stuck, "check"
@@ -5042,7 +5200,7 @@ def main(argv):
             if not state.get("paused"):
                 seq = len(posts) + 1
                 failed = repeated(state, posts + [{"seq": seq, "agent": COORDINATOR, "text": text, "to": [name], **fields}])
-                stuck = next(("@%s failed verification %d times in a row" % (who, len(seqs)) for who, seqs in failed.items()
+                stuck = next((FAILED_IN_A_ROW % (who, len(seqs)) for who, seqs in failed.items()
                               if seqs[-1] == seq and len(seqs) >= REWORK_PAUSE), "")
             if stuck:
                 state["paused"], state["paused_by"] = stuck, "gate"
@@ -5055,7 +5213,7 @@ def main(argv):
             nonlocal state, posts, members
             run_dir = os.path.abspath(d)
             project = os.path.dirname(os.path.dirname(run_dir))
-            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify.py")
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), VERIFY_SCRIPT)
             with open(os.path.join(d, GATE_WAITER_PREFIX + name), "a") as waiter:
                 try:
                     fcntl.flock(waiter, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -5089,9 +5247,12 @@ def main(argv):
                     gate_rec = entry.get("gate") if isinstance(entry, dict) else None
                     if not isinstance(gate_rec, dict) or gate_rec.get("token") != token:
                         continue
-                    if gate_rec.get("state") == "queued":
-                        continue
-                    if gate_rec.get("state") == "running":
+                    if gate_rec.get("state") in LIVE_CHECK:  # gates never requeue: verify wrote no outcome, nor will
+                        running = gate_running_record(d, name)
+                        if running.get("token") == token and foreign_group(running.get("check_pgid")):
+                            signal_group(running["check_pgid"], signal.SIGKILL)  # its command runs in a session of its own
+                        with contextlib.suppress(OSError):
+                            os.remove(os.path.join(d, GATE_RUNNING_PREFIX + name + JSON_EXT))
                         end_gate(d, state, name, "crashed")
                     latest = latest_reports(posts).get(name)
                     if (not entry or entry.get("killed") or not isinstance(latest, dict)
@@ -5335,8 +5496,8 @@ def main(argv):
                 run_plan(COORDINATOR)  # so may a retirement, of the last worker that was not ready
 
         elif cmd == "checks":  # the coordinator's rerun; with --owed or --gate=NAME, the waiter's own
-            if len(args) == 1 and args[0].startswith("--gate="):
-                target = args[0][len("--gate="):].lstrip("@").lower()
+            if len(args) == 1 and args[0].startswith(GATE_FLAG):
+                target = args[0][len(GATE_FLAG):].lstrip("@").lower()
                 if not target or target not in members or target == COORDINATOR:
                     return
                 return serve_gate(target)
@@ -5544,7 +5705,7 @@ def main(argv):
             if args[0] == "--next":
                 ctx_val = None
                 for extra_a in args[1:]:
-                    if re.fullmatch(r"--context=[0-9]{1,15}", extra_a):
+                    if re.fullmatch(r"--context=\d{1,15}", extra_a, re.ASCII):
                         ctx_val = int(extra_a.partition("=")[2])
                     else:
                         sys.exit("milestone --next accepts only --context=N")
@@ -5618,7 +5779,7 @@ def main(argv):
                     b_raw = given["budget"]
                     if b_raw in ("", "0"):
                         new_budget = None
-                    elif re.fullmatch(r"[0-9]{1,15}", b_raw):
+                    elif re.fullmatch(r"\d{1,15}", b_raw, re.ASCII):
                         new_budget = int(b_raw)
                     else:
                         sys.exit("budget= takes a non-negative integer token count (0 or empty clears it)")
@@ -5640,12 +5801,14 @@ def main(argv):
                 if existing is not None and existing.get("stage") == "started":
                     cur_b = existing.get("budget")
                     used_ms = total - (existing.get("spent_at_start") or 0)
-                    if not raising and ((cur_b is not None and new_budget is None) or (new_budget is not None and (cur_b is None or new_budget > cur_b))):
+                    if not raising and cur_b is not None and (new_budget is None or new_budget > cur_b):
                         sys.exit("raising milestone %s's budget requires --raise (only with the user's figure)" % ms_name)
                     if new_budget is not None and 0 < new_budget <= used_ms:
                         sys.exit("milestone %s has used %d tokens, so budget=%d would pause it at once" % (ms_name, used_ms, new_budget))
                 if existing is None:
-                    is_first = len(milestones) == 0
+                    # Started at once when none runs or waits: also after the last one landed, or it would stay planned.
+                    is_first = not state.get("milestone_boundary") and not any(
+                        isinstance(m, dict) and m.get("stage") in ("started", "planned") for m in milestones)
                     entry = {"name": ms_name, "scope": sc, "stage": "started" if is_first else "planned"}
                     if new_budget is not None:
                         entry["budget"] = new_budget
@@ -5678,7 +5841,12 @@ def main(argv):
                         print("note: sum of milestone budgets (%d) exceeds run budget (%d)" % (total_ms_b, budget))
                 for ms in milestones:
                     ms_b = ms.get("budget")
-                    ms_u = ms.get("spent", 0) if ms.get("stage") == "accepted" else (total - (ms.get("spent_at_start") or 0)) if ms.get("stage") == "started" else 0
+                    if ms.get("stage") == "accepted":
+                        ms_u = ms.get("spent", 0)
+                    elif ms.get("stage") == "started":
+                        ms_u = total - (ms.get("spent_at_start") or 0)
+                    else:
+                        ms_u = 0
                     b_txt = (" budget %d, used %d" % (ms_b, ms_u)) if ms_b else ""
                     a_txt = (" accept %s" % ms["accept"]) if ms.get("accept") else ""
                     print("milestone %s %s%s%s" % (ms["name"], ms["stage"], b_txt, a_txt))
@@ -5721,13 +5889,13 @@ def main(argv):
                 try:
                     payload = json.loads(raw_in)
                 except ValueError:
-                    sys.exit('handover reads {"dead_ends": ["what was tried and failed", ...]} on stdin')
+                    sys.exit(HANDOVER_USAGE)
                 if not isinstance(payload, dict) or set(payload) - {"dead_ends"}:
-                    sys.exit('handover reads {"dead_ends": ["what was tried and failed", ...]} on stdin')
+                    sys.exit(HANDOVER_USAGE)
                 if "dead_ends" in payload:
                     raw_de = payload["dead_ends"]
                     if not isinstance(raw_de, list) or not all(isinstance(entry, str) for entry in raw_de):
-                        sys.exit('handover reads {"dead_ends": ["what was tried and failed", ...]} on stdin')
+                        sys.exit(HANDOVER_USAGE)
                     cleaned = [entry.strip() for entry in raw_de if entry.strip()]
                     if len(cleaned) > 3:
                         sys.exit("at most three dead ends; nothing was written")
@@ -5876,7 +6044,7 @@ def main(argv):
                 if rec["open_findings"]:
                     f_lines = [
                         "- %s (#%d%s): %s" % (
-                            f["id"], f["seq"], ", " + f["cause"] if f.get("cause") else "", f["text"] or "see the post")
+                            f["id"], f["seq"], ", " + f["cause"] if f.get("cause") else "", f["text"] or SEE_POST)
                         for f in rec["open_findings"]
                     ]
                     findings_block = (
@@ -5897,7 +6065,7 @@ def main(argv):
                 cw_block = ("\nClosing words: " + ", ".join(rec["closing_words"])) if rec["closing_words"] else ""
                 tail = "\n%s\n%s\n%s%s\n%s%s%s" % (rec_line, rev_line, scope_line, findings_block, nc_line, de_block, cw_block)
             else:
-                inherited = ["%s (#%d): %s" % (name, finding["seq"], finding["text"][:160] or "see the post")
+                inherited = ["%s (#%d): %s" % (name, finding["seq"], finding["text"][:160] or SEE_POST)
                              for name, finding in ledger(state, posts).items() if finding["open"] and new in finding["owners"]]
                 tail = ("\nThe verifier's open findings on this work are yours. Answer each in your READY's answers, "
                         "{\"F1\": {\"status\": \"fixed\" or \"disputed\", \"evidence\": \"...\"}}:\n- " + "\n- ".join(inherited)) if inherited else ""
@@ -5988,7 +6156,7 @@ def main(argv):
                 ask, replies, args = question_flags(cmd, args, posts)
                 handback = "--handback" in args  # a member's closing report, posted by it or by the hooks for it
                 brief_flags = [arg[len(BRIEF_FLAG):] for arg in args if arg.startswith(BRIEF_FLAG)]
-                needs_flags = [arg[len("--needs="):] for arg in args if arg.startswith("--needs=")]
+                needs_flags = [arg[len(NEEDS_FLAG):] for arg in args if arg.startswith(NEEDS_FLAG)]
                 if "--brief" in args:  # with no `=`, its member would be read as the text
                     sys.exit("--brief takes the member as --brief=NAME. Nothing was posted")
                 if "--needs" in args:
@@ -6005,7 +6173,7 @@ def main(argv):
                                 needs.append(tok)
                     if not needs:
                         sys.exit("--needs requires at least one path. Nothing was posted")
-                args = [arg for arg in args if arg != "--handback" and not arg.startswith(BRIEF_FLAG) and not arg.startswith("--needs=")]
+                args = [arg for arg in args if arg != "--handback" and not arg.startswith(BRIEF_FLAG) and not arg.startswith(NEEDS_FLAG)]
                 question = {"ask": ask, **({"re": replies} if replies else {}), **({"handback": True} if handback else {}),
                             **({"needs": needs} if needs else {})}
                 if not args:
@@ -6199,7 +6367,7 @@ def main(argv):
                 seq = len(posts) + 1
                 after = posts + [{"seq": seq, "agent": sender, "text": text, "to": recipients, **verdict}]
                 failed = repeated(state, after)
-                stuck = next(("@%s failed verification %d times in a row" % (name, len(seqs)) for name, seqs in failed.items()
+                stuck = next((FAILED_IN_A_ROW % (name, len(seqs)) for name, seqs in failed.items()
                               if seqs[-1] == seq and len(seqs) >= REWORK_PAUSE), "")
                 # A worker that disputed a finding and a verifier that keeps it open will not settle it between them:
                 # another round of rework only repeats the two positions.
@@ -6271,7 +6439,7 @@ def main(argv):
                 posts.append(post)
                 post_message(COORDINATOR, "@%s granted paths=%s; your paths= are now %s"
                              % (sender, ",".join(grant_added), members[sender]["paths"]),
-                             [sender], kind="grant", re=[post["seq"]])
+                             [sender], told=False, kind="grant", re=[post["seq"]])
                 event(d, "grant", member=sender, paths=grant_added, by="engine", re=[post["seq"]])
             elif grant_refused is not None:
                 event(d, "transition", what="grant-refused", member=sender, path=grant_refused[0],
@@ -7202,7 +7370,7 @@ def main(argv):
             # The board tool writes past the Write tool's permission prompt: keep the report in the project or the run.
             # PROJECT/.swarm/RUN, or PROJECT/.swarm/archive/RUN once prune has moved it: the project is above `.swarm`.
             swarm = os.path.dirname(os.path.abspath(d))
-            if os.path.basename(swarm) == "archive" and os.path.basename(os.path.dirname(swarm)) == ".swarm":
+            if os.path.basename(swarm) == "archive" and os.path.basename(os.path.dirname(swarm)) == SWARM_DIR:
                 swarm = os.path.dirname(swarm)
             real, project = os.path.realpath(path), os.path.dirname(swarm)
             if not any(os.path.commonpath([real, base]) == base for base in map(os.path.realpath, (project, d))):

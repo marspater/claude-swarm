@@ -5115,6 +5115,18 @@ class GateChecks(unittest.TestCase):
         self.assertEqual(gate["state"], "code-failure")
         self.assertEqual(gate["results"][0]["reason"], "failing-before")
 
+    def test_gate_resolves_a_base_ref_to_its_commit(self):
+        proj, board = self._project()
+        base = [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj)]
+        out = run(*base, "prepare", "isolated", "--when-ready", "--base", "main", "--check", "true", "--gate", "false")
+        self.assertIn("START CHECK FAILS: `false`", out)
+        subprocess.run(["git", "-C", str(proj), "checkout", "-q", "-b", "work"], check=True, capture_output=True)
+        commit = self._commit(proj, "a.py", "x = 1\n")
+        token = self._queue_gate(board, "w1", commit)
+        res = subprocess.run([*base, "gate", "w1", "--token=" + token], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._gate_state(board, "w1")["results"][0]["reason"], "failing-before")
+
     def test_lock_free_while_running_and_waited_recorded(self):
         verify = self._verify()
         proj, board = self._project("sleep 2")
@@ -5142,6 +5154,10 @@ class GateChecks(unittest.TestCase):
             proc2 = subprocess.Popen([sys.executable, str(SCRIPTS / "verify.py"), str(board2), str(proj2),
                                       "gate", "w1", "--token=" + token2],
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            # The gate marks itself running before it starts waiting: the 1.5 s then counts from inside its own wait.
+            deadline = time.monotonic() + 15
+            while self._gate_state(board2, "w1")["state"] != "running" and time.monotonic() < deadline:
+                time.sleep(0.02)
             time.sleep(1.5)
         out2, err2 = proc2.communicate(timeout=20)
         self.assertEqual(proc2.returncode, 0, err2)
@@ -5253,6 +5269,24 @@ class M2AcceptClosePolicy(unittest.TestCase):
                        input=verdict, text=True, check=True, capture_output=True)
         return proj, board, vbase, cand
 
+    def test_accept_rechecks_approval_with_the_milestone_narrowed_accept(self):
+        from unittest import mock
+        proj, board, vbase, cand = self._setup(["detached_checks=off"])
+        sys.path.insert(0, str(SCRIPTS))
+        self.addCleanup(sys.path.remove, str(SCRIPTS))
+        import verify
+        real, calls = verify.load, []
+
+        def narrowed_second(run_dir, **kw):
+            state, posts = real(run_dir, **kw)
+            calls.append(1)
+            if len(calls) == 3:  # the load after the landing: a started milestone has narrowed accept to the user
+                state["milestones"] = [{"name": "m", "stage": "started", "accept": "user"}]
+            return state, posts
+
+        with mock.patch.object(verify, "load", narrowed_second), self.assertRaisesRegex(ValueError, "accept is the user's"):
+            verify.accept(board, proj, cand)
+
     def test_accept_under_user_policy_and_commit_close_by_policy(self):
         # 1. accept=user refused without approval, refused for wrong candidate, accepted with approval; close=preapproved closes on commit
         proj, board, vbase, cand = self._setup(["detached_checks=off", "accept=user", "close=preapproved"])
@@ -5356,6 +5390,35 @@ class M4VerifyTests(unittest.TestCase):
         subprocess.run([sys.executable, SCRIPTS / "board.py", d2, "verdict", "v"], input=verdict2, text=True, check=True, capture_output=True)
         subprocess.run([sys.executable, SCRIPTS / "verify.py", d2, proj2, "accept", cand2], check=True, capture_output=True)
         assert json.loads((Path(d2) / "members.json").read_text())["milestones"][0]["stage"] == "accepted"
+
+    def test_commit_survives_a_milestone_landing_that_raises(self):
+        b = lambda d, *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
+        proj, d, git = self._git_project("detached_checks=off")
+        b(d, "member", "wa")
+        b(d, "member", "v", "role=verifier")
+        with open(os.path.join(proj, "src", "a.py"), "w") as f:
+            f.write("one\n")
+        b(d, "ready", "wa", text="done a")
+        cand = json.loads(subprocess.check_output([
+            sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "shared", "--check", "true"], text=True))["candidate"]
+        subprocess.run([sys.executable, SCRIPTS / "verify.py", d, proj, "test", cand, "v"], check=True, capture_output=True)
+        verdict = json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}})
+        subprocess.run([sys.executable, SCRIPTS / "board.py", d, "verdict", "v"], input=verdict, text=True, check=True, capture_output=True)
+        subprocess.run([sys.executable, SCRIPTS / "verify.py", d, proj, "accept", cand], check=True, capture_output=True)
+        out, err = io.StringIO(), io.StringIO()
+        sys.path.insert(0, str(SCRIPTS))
+        try:
+            import verify
+            from unittest import mock
+            with mock.patch.object(verify, "land_milestone", side_effect=OSError("disk full")), \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                verify.commit(Path(d), Path(proj).resolve(), cand, "land a")
+        finally:
+            sys.path.remove(str(SCRIPTS))
+        assert "COMMITTED" in out.getvalue(), out.getvalue()
+        assert "note: the commit landed" in err.getvalue(), err.getvalue()
+        assert "disk full" in err.getvalue(), err.getvalue()
+        assert git("log", "-1", "--format=%s") == "land a"
 
     def test_stale_gate_action_does_not_remove_unowned_worktree(self):
         b = lambda d, *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)

@@ -8,7 +8,7 @@ import { BOARD_ACTIONS, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSumma
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorSpent, checkLabel, checkOf, contextStop, isChecking, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
+import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorSpent, checkLabel, checkOf, contextStop, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
 import { asksLiftBudget, bodyOf, briefOf, CAUSES, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
@@ -686,13 +686,27 @@ test('capAllows permits only plain git land/inspect and safe own-member board ca
   const dir = '/project/.swarm/run-1'
   expect(capAllows('git commit -m "m"', 'w', dir)).toBe(true)
   expect(capAllows('git add src/a.ts && git commit -m "m"', 'w', dir)).toBe(true)
-  expect(capAllows(`python3 /p/board.py ${dir} ready w --no-ask HEAD --uncovered='["x"]'`, 'w', dir)).toBe(true)
+  const pinned = (segment: string) => segment.trim().startsWith('python3 /p/board.py ')
+  expect(capAllows(`python3 /p/board.py ${dir} ready w --no-ask HEAD --uncovered='["x"]'`, 'w', dir, pinned)).toBe(true)
   expect(capAllows('rm x', 'w', dir)).toBe(false)
   expect(capAllows('git -c a=b status', 'w', dir)).toBe(false)
   expect(capAllows('git commit -m "$(x)"', 'w', dir)).toBe(false)
   expect(capAllows('git status > out.txt', 'w', dir)).toBe(false)
-  expect(capAllows(`python3 /p/board.py ${dir} handover other`, 'w', dir)).toBe(false)
-  expect(capAllows(`python3 /p/board.py ${dir} handover w`, 'w', dir)).toBe(true)
+  expect(capAllows(`python3 /p/board.py ${dir} handover other`, 'w', dir, pinned)).toBe(false)
+  expect(capAllows(`python3 /p/board.py ${dir} handover w`, 'w', dir, pinned)).toBe(true)
+  // the caller's check pins the script and the action: any other board.py, or none given, is refused
+  expect(capAllows(`python3 /tmp/evil/board.py ${dir} ready w --no-ask HEAD`, 'w', dir, pinned)).toBe(false)
+  expect(capAllows(`python3 ./board.py ${dir} read w`, 'w', dir, pinned)).toBe(false)
+  expect(capAllows(`python3 /p/board.py ${dir} read w`, 'w', dir)).toBe(false)
+  // git's --output and --ext-diff write or run what the cap stops
+  expect(capAllows('git diff --output=src/a.ts', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('git diff --output src/a.ts', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('git diff "--output=src/a.ts"', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('git log -p --output=x', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('git show HEAD:src/a.ts --output=src/b.ts', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('git diff --ext-diff', 'w', dir, pinned)).toBe(false)
+  expect(capAllows('git diff', 'w', dir, pinned)).toBe(true)
+  expect(capAllows('git show HEAD', 'w', dir, pinned)).toBe(true)
 })
 
 test('a progress bar of any width draws a bounded number of notches, ten units apart at pane widths', () => {
@@ -2553,6 +2567,19 @@ test('parse carries the attention report\'s check, and none from an older board'
   expect(parse('/r', '', roster, [], 300, { items: [], members: {} }).check).toBeNull()
 })
 
+test('parse carries the attention report\'s open gates in their own shape, and counts none on a closed run or from an older board', () => {
+  const roster = JSON.stringify({ title: 'r', members: { coordinator: { role: 'coordinator', last_read_seq: 0 } } })
+  const gate = { member: 'parser', seq: 1, commit: 'a'.repeat(40), state: 'running', token: 'gt1', queued: 1, started: 2 }
+  const report = { items: [], members: {}, gates: [gate, { member: 'x' }, { ...gate, seq: 1.5 }] }
+  const open = parse('/r', '', roster, [], 300, report)
+  expect(open.gates).toEqual([gate])
+  expect(isGating(open)).toBe(true)
+  expect(parse('/r', '', roster, [], 300, { items: [], members: {} }).gates).toEqual([])
+  expect(isGating(parse('/r', '', roster, [], 300, { items: [], members: {}, gates: [] }))).toBe(false)
+  const closed = parse('/r', '', JSON.stringify({ title: 'r', closed: true, members: {} }), [], 300, report)
+  expect([closed.gates, isGating(closed)]).toEqual([[], false])
+})
+
 test('review remediation: grant re, hidden approve/checks/milestone guards, and normalizePolicy', () => {
   expect(questionArgs({ action: 'grant', name: 'w1', paths: 'src/', re: [4] })).toEqual(['--re=4'])
   expect(questionArgs({ action: 'grant', name: 'w1', paths: 'src/', ask: true, re: [4] })).toHaveProperty('deny')
@@ -2572,4 +2599,55 @@ test('review remediation: grant re, hidden approve/checks/milestone guards, and 
   expect(normalizePolicy({ handover: 'off', context_cap: '50000' }).context_cap).toBe('')
   expect(normalizePolicy({ handover: 'on', context_cap: '50000' }).context_cap).toBe('50000')
   expect(normalizePolicy({ handover: 'on', context_cap: 'bad' }).context_cap).toBe('')
+})
+
+test('an engine action hidden in the run-folder word, run through parallel, or run as a module is refused', () => {
+  // a substitution in the run-folder word splits into the action slot
+  expect(runsBoardApprove('python3 /p/board.py $(echo /p/.swarm/r approve) accept')).toBe(true)
+  expect(runsBoardApprove('python3 /p/board.py `echo /p/.swarm/r approve` accept')).toBe(true)
+  expect(runsBoardApprove('R="/p/.swarm/r approve"; python3 /p/board.py $R accept')).toBe(true)
+  expect(hasHiddenBoardLimit('python3 /p/board.py $(echo /p/.swarm/r limit) --raise budget=99999999')).toBe(true)
+  expect(hasHiddenBoardMilestone('python3 /p/board.py $(echo /p/.swarm/r milestone) --next')).toBe(true)
+  for (const plain of ['python3 /p/board.py "$RUN" read w', 'python3 /p/board.py /p/.swarm/r read w']) {
+    expect([plain, runsBoardApprove(plain), hasHiddenBoardLimit(plain), hasHiddenBoardMilestone(plain)]).toEqual([plain, false, false, false])
+  }
+
+  // GNU parallel appends its ::: arguments, so any action may reach the script
+  expect(runsBoardApprove('parallel python3 /p/board.py /p/.swarm/r ::: approve ::: accept')).toBe(true)
+  expect(runsBoardApprove('/opt/homebrew/bin/parallel python3 /p/board.py /p/.swarm/r ::: approve ::: accept')).toBe(true)
+  expect(hasHiddenBoardLimit('parallel python3 /p/board.py /p/.swarm/r ::: limit ::: budget=9')).toBe(true)
+  expect(hasHiddenBoardMilestone('parallel python3 /p/board.py /p/.swarm/r ::: milestone ::: --next')).toBe(true)
+  expect(runsVerifyChecks('parallel python3 /p/verify.py /r /p ::: gate ::: w')).toBe(true)
+  expect(runsBoardApprove('parallel echo ::: approve')).toBe(false)
+  expect(runsVerifyChecks('parallel echo ::: gate')).toBe(false)
+
+  // python -m runs the engine module as surely as its path does
+  expect(runsBoardApprove('PYTHONPATH=/p/scripts python3 -m board /p/.swarm/r approve accept')).toBe(true)
+  expect(runsBoardApprove('python3 -mboard /p/.swarm/r approve accept')).toBe(true)
+  expect(runsBoardApprove('python3 -m scripts.board /p/.swarm/r approve accept')).toBe(true)
+  expect(hasHiddenBoardLimit('python3 -m board /p/.swarm/r limit --raise budget=9')).toBe(true)
+  expect(hasHiddenBoardMilestone('python3 -m board /p/.swarm/r milestone --next')).toBe(true)
+  expect(runsVerifyChecks('cd /p/scripts && python3 -m verify /r /p gate w --token=T')).toBe(true)
+  expect(runsVerifyChecks('python3 -Bm verify /r /p gate w')).toBe(true)
+  expect(runsVerifyChecks("python3 -m 'verify' /r /p gate w")).toBe(true)
+  expect(runsBoardApprove('python3 -Bm board /p/.swarm/r approve accept')).toBe(true)
+  expect(hasHiddenBoardMilestone('parallel python3 /p/board.py /p/.swarm/r milestone :::: args.txt')).toBe(true)
+  expect(hasHiddenBoardLimit('parallel python3 /p/board.py /p/.swarm/r limit :::: args.txt')).toBe(true)
+  expect(actsAsAnother('python3 -m board /r post other', 'w', { role: 'worker', last_read_seq: 0 })).toBeDefined()
+  expect(runsBoardApprove('python3 -B -m unittest tests.test_board.X.test_approve')).toBe(false)
+  expect(runsVerifyChecks('python3 -B -m unittest tests.test_verify.X.test_checks')).toBe(false)
+})
+
+test('a grant post on the board is read as no report and wakes nobody', () => {
+  const roster = JSON.stringify({ members: { coordinator: { role: 'coordinator' }, parser: { role: 'worker' } } })
+  const grant = { seq: 1, agent: 'coordinator', to: ['parser'], text: '@parser granted paths=b', time: '2026-01-01T00:00:00Z', kind: 'grant', ask: false }
+  expect(() => parse('/r', JSON.stringify(grant), roster, [])).not.toThrow()
+  expect(reportOf({ text: 'x', kind: 'grant', ask: false })).toBeUndefined()
+})
+
+test('an unread approval post wakes the coordinator with its candidate as the source', () => {
+  expect(unreadWake([{ seq: 4, approval: { what: 'commit', candidate: 'c1' } }])).toEqual({ triggers: ['approval'], sources: ['c1'] })
+  expect(unreadWake([{ seq: 3 }, { seq: 4, approval: { what: 'accept', candidate: 'c1' } }])).toEqual({ triggers: ['unread', 'approval'], sources: ['#3', 'c1'] })
+  // a close notice names no candidate: its post is the source
+  expect(unreadWake([{ seq: 5, approval: { what: 'close' } }])).toEqual({ triggers: ['unread'], sources: ['#5'] })
 })

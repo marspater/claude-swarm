@@ -64,7 +64,7 @@ export const LEGACY_POLICY: Policy = {
 /** Fill missing policy keys with legacy defaults and clear context_cap unless handover is on and valid. */
 export function normalizePolicy(raw?: Partial<Policy>): Policy {
   const merged = raw ? { ...LEGACY_POLICY, ...raw } : { ...LEGACY_POLICY }
-  const cap = typeof merged.context_cap === 'string' && merged.handover === 'on' && /^[1-9][0-9]{4,6}$/.test(merged.context_cap)
+  const cap = typeof merged.context_cap === 'string' && merged.handover === 'on' && /^[1-9]\d{4,6}$/.test(merged.context_cap)
     ? merged.context_cap
     : ''
   return { ...merged, context_cap: cap }
@@ -111,33 +111,40 @@ export type WakeOccasion =
   | { on: 'pause' }
   | { on: 'closed'; closed_by: string | null }
 
+type PostOccasion = Extract<WakeOccasion, { on: 'post' }>
+
+// The rules a post's own flags settle, in board.py's order; undefined when none of them does.
+function flaggedWake(post: PostOccasion['post']): string | null | undefined {
+  if (post.approval) return 'approval'
+  if (post.milestone) return 'milestone'
+  if (post.check) return post.route ? 'route' : 'check'
+  if (post.ask === true) return post.granted === true ? null : 'unread'
+  if (post.ask === undefined || post.notice) return 'unread'
+  return undefined
+}
+
+function readyWake({ post, consult, ceiling, policy }: PostOccasion): string | null {
+  const uncovered = Array.isArray(post.uncovered) && post.uncovered.length > 0
+  return ceiling || consult || uncovered || post.owes_prepare === true || policy.wake_on_ready === 'on' ? 'unread' : null
+}
+
+function postWake(occasion: PostOccasion): string | null {
+  const { post, policy } = occasion
+  if (!post.to.includes('coordinator')) return null
+  const flagged = flaggedWake(post)
+  if (flagged !== undefined) return flagged
+  if (post.outcome) return post.outcome === 'pass' && policy.accept === 'preapproved' && post.partial !== true ? null : 'unread'
+  if (post.handback === true) return occasion.ceiling || policy.wake_on_turn_end === 'on' ? 'unread' : null
+  if (post.kind === 'ready') return readyWake(occasion)
+  if (post.kind === 'revise') return policy.wake_on_ready === 'on' ? 'unread' : null
+  if (post.kind === 'finding') return 'unread'
+  if (post.kind === 'grant') return null
+  return policy.wake_on_note === 'on' ? 'unread' : null
+}
+
 /** Whether OCCASION wakes the coordinator, and under what trigger, or null. Mirrors board.py wakes_coordinator. */
 export function wakesCoordinator(occasion: WakeOccasion): string | null {
-  if (occasion.on === 'post') {
-    const { post, consult, policy } = occasion
-    if (!post.to.includes('coordinator')) return null
-    if (post.approval) return 'approval'
-    if (post.milestone) return 'milestone'
-    if (post.check) return post.route ? 'route' : 'check'
-    if (post.ask === true) return post.granted === true ? null : 'unread'
-    if (post.ask === undefined) return 'unread'
-    if (post.notice) return 'unread'
-    if (post.outcome) {
-      if (post.outcome === 'pass' && policy.accept === 'preapproved' && post.partial !== true) return null
-      return 'unread'
-    }
-    if (post.handback === true) return occasion.ceiling || policy.wake_on_turn_end === 'on' ? 'unread' : null
-    if (post.kind === 'ready') {
-      if (occasion.ceiling || consult || (Array.isArray(post.uncovered) && post.uncovered.length > 0) || post.owes_prepare === true || policy.wake_on_ready === 'on') {
-        return 'unread'
-      }
-      return null
-    }
-    if (post.kind === 'revise') return policy.wake_on_ready === 'on' ? 'unread' : null
-    if (post.kind === 'finding') return 'unread'
-    if ((post.kind as string | undefined) === 'grant') return null
-    return policy.wake_on_note === 'on' ? 'unread' : null
-  }
+  if (occasion.on === 'post') return postWake(occasion)
   if (occasion.on === 'turn-end') {
     if (occasion.policy.wake_on_turn_end === 'on') return 'member'
     if (occasion.status !== 'completed') return 'member'
@@ -175,15 +182,17 @@ export function checkLabel(swarm: Pick<Swarm, 'check' | 'isClosed'>, nowMs: numb
 
 /**
  * What started a wake for unread posts, and what caused it: a post carrying `check` is woken as `route` when the board
- * routed a failure in it, else as `check`, its source the candidate; any other post (or one known only by its number)
- * as `unread`, its source the newest such post. Read off the posts' fields alone.
+ * routed a failure in it, else as `check`, its source the candidate; an approval notice that names a candidate as
+ * `approval`, its source that candidate; any other post (or one known only by its number) as `unread`, its source the
+ * newest such post. Read off the posts' fields alone.
  */
-export function unreadWake(pending: readonly Pick<Post, 'seq' | 'check' | 'route'>[]): { triggers: string[]; sources: string[] } {
-  const checks = pending.filter(post => post.check)
-  const plain = pending.findLast(post => !post.check)?.seq
+export function unreadWake(pending: readonly Pick<Post, 'seq' | 'check' | 'route' | 'approval'>[]): { triggers: string[]; sources: string[] } {
+  const approved = pending.flatMap(post => post.approval?.candidate ? [post.approval.candidate] : [])
+  const checks = pending.filter(post => post.check && !post.approval?.candidate)
+  const plain = pending.findLast(post => !post.check && !post.approval?.candidate)?.seq
   return {
-    triggers: [...(plain ? ['unread'] : []), ...new Set(checks.map(post => post.route ? 'route' : 'check'))],
-    sources: [...(plain ? [`#${plain}`] : []), ...new Set(checks.map(post => post.check!.candidate))],
+    triggers: [...(plain ? ['unread'] : []), ...new Set(checks.map(post => post.route ? 'route' : 'check')), ...(approved.length ? ['approval'] : [])],
+    sources: [...(plain ? [`#${plain}`] : []), ...new Set(checks.map(post => post.check!.candidate)), ...new Set(approved)],
   }
 }
 
@@ -589,7 +598,7 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
   if (rejected) kept.rejects = rejected
   if (typeof candidate === 'string') kept.candidate = clean(candidate)
   if (isOutcome(outcome)) kept.outcome = outcome
-  if (isPostKind(kind) || kind === 'grant') kept.kind = kind as PostKind
+  if (isPostKind(kind) || kind === 'grant') kept.kind = kind
   if (typeof subject === 'string') kept.subject = clean(subject)
   if (Array.isArray(raised)) {
     kept.raised = raised.filter(isRecord).flatMap(one => typeof one.id === 'string' && typeof one.evidence === 'string'
@@ -644,7 +653,7 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
  * `journal_view` labels it alike (tests/parity.json `report`).
  */
 export function reportOf(post: Pick<Post, 'text' | 'partial' | 'members' | 'outcome' | 'kind' | 'ask'>): ReturnType<typeof verdictOf> {
-  if (post.ask !== undefined && !post.kind && !post.outcome) return undefined
+  if ((post.ask !== undefined && !post.kind && !post.outcome) || post.kind === 'grant') return undefined
   // Typed whole for verdictOf, which reads only these fields of a post.
   const kind = verdictOf((post.kind && !post.outcome ? { ...post, text: KIND_WORDS[post.kind] } : post) as Post)
   return kind?.label === 'BRIEF' ? undefined : kind

@@ -92,7 +92,7 @@ export type Post = {
   /** A verdict action's post: pass (VERIFIED), fail (NOT PASSED) or blocked (NOT VERIFIED). Older verdicts have none. */
   outcome?: VerdictOutcome
   /** The action a report post came from, and the member one the coordinator wrote is about. Plain and older posts have none. */
-  kind?: PostKind
+  kind?: PostKind | 'grant'
   subject?: string
   /** A verdict's defects, each with the id the board gave it, and its rulings on earlier ids. */
   raised?: (Pick<VerdictFinding, 'evidence' | 'revision'> & { id: string })[]

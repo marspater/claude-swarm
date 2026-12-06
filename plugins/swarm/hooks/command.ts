@@ -1143,6 +1143,10 @@ function programRuns(args: readonly string[], i: number, j: number, file: string
   const rest = args.slice(at + 1)
   if (word[j] === 'c') return namesFile([value, ...rest], file) ? 'other' : undefined
   if (READING_MODULES.has(value)) return 'reader'
+  // `-m board` or `-m scripts.board` runs the engine script as a module: the module's last dotted part names it.
+  // Strips "scripts." from "scripts.board"; leaves "board" as is.
+  // https://regex101.com/?flavor=javascript&regex=%5E.*%5C.&flags=gm&testString=scripts.board%0Aboard
+  if (value.replace(/^.*\./, '') === file.replace(/\.py$/, '')) return 'other'
   return namesFile(rest, file) ? 'other' : undefined
 }
 /**

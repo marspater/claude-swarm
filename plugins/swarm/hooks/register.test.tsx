@@ -7750,6 +7750,11 @@ test('the coordinator\'s Bash fails closed on a guard error only for a command t
   const checks = `python3 /p/verify.py "${OWNED}" /project checks c1 --token=t1`
   expect((await bash(checks)).deny).toContain('verify.py checks is run by the board alone')
   expect((await toolCall($, { tool: 'Bash', command: checks, agentId: 'helper' })).deny).toContain('verify.py checks is run by the board alone')
+  // approve, a milestone budget and --next are the user's too: the loose wait reads the run, which throws
+  const loose = 'while pkill -0 -f "build -x"; do sleep 1; done; '
+  expect((await bash(`${loose}python3 /p/board.py "${OWNED}" approve accept`)).deny).toContain("approve is the user's")
+  expect((await bash(`${loose}python3 /p/board.py "${OWNED}" milestone m1 --raise budget=90000`)).deny).toContain('set run limits')
+  expect((await bash(`${loose}python3 /p/board.py "${OWNED}" milestone --next`)).deny).toContain('set run limits')
   // a command that sets no limit runs as before
   expect((await bash('while pkill -0 -f "build -x"; do sleep 1; done')).deny).toBeUndefined()
 })
@@ -11399,11 +11404,24 @@ test('a gate failure post to a worker wakes it with trigger gate and no coordina
   expect(wakes()).toContainEqual({ member: 'parser', trigger: 'gate', source: '#2' })
 })
 
-test('while gates are open, no stall wake fires even when every worker is idle', async ($, on) => {
-  const { files, clock, wakes } = await checkRun($, on)
+// An open gate is work as a running check is: the last READY waits as routine, a hand-back is kept for the next wake, and
+// the hive shows the run at work. With no gate open the same READY wakes the coordinator, so each of them can fail.
+test('while a READY gate is open the last READY and a hand-back wake nobody, and with none open the READY wakes the coordinator', async ($, on) => {
+  const { files, list, clock, wakes } = await checkRun($, on)
   files.gates = [{ member: 'parser', seq: 1, commit: 'a'.repeat(40), state: 'running', token: 'gt1', queued: 1, started: 2 }]
+  list.push({ agent: 'parser', to: ['coordinator'], text: 'READY\nparser done', ask: false, kind: 'ready' })
   for (let i = 0; i < 6; i++) await clock.advance(12_000)
   expect(wakes()).toEqual([])
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await clock.advance(2000)
+  expect((await ui.findAll({ type: 'Svg' })).some(art => String(art.props.alt) === 'Swarm hive: verify')).toBe(true)
+  await ui.unmount()
+  await $.turn.start({ text: '', turnId: 'p1', agentId: 'a1' } as never)
+  await toolCall($, { tool: 'Bash', command: 'npm test', agentId: 'a1' })
+  expect((await plainHandBack($, 'parser done, nothing more.')).drop).toContain('while others still work')
+  files.gates = []
+  for (let i = 0; i < 2; i++) await clock.advance(12_000)
+  expect(wakes()).toEqual([{ member: 'coordinator', trigger: 'unread', source: '#2' }])
 })
 
 // Checks still running are the run's work: the last READY waits as routine, nobody is called stalled, and a turn end
@@ -11559,10 +11577,16 @@ test('M2: spawn wake once per set, idle wake on two consecutive quiet polls, app
   expect(seen.commands.filter(c => c.includes('"trigger":"idle"')).length).toBe(0)
   quiet = { key: '1::', waiting_on: ['review'] }
   state.title = 'M2 wakes q3'
+  const idleWakes = () => seen.commands.filter(c => c.startsWith('event wake ') && c.includes('"trigger":"idle"')).length
+  // q3 repeats q1's key after a gap: it is a first quiet poll, not a second
   await clock.advance(2000)
+  expect(idleWakes()).toBe(0)
   await clock.advance(2000)
-  expect(seen.commands.filter(c => c.startsWith('event wake ') && c.includes('"trigger":"idle"')).length).toBe(1)
+  expect(idleWakes()).toBe(1)
   expect(seen.commands.filter(c => c.startsWith('event idle ')).length).toBe(1)
+  // the same key, polled again, is told once
+  for (let i = 0; i < 3; i++) await clock.advance(2000)
+  expect(idleWakes()).toBe(1)
 
   // /swarm-approve accept runs approve accept
   await $.command.run({ command: 'swarm-approve', args: 'accept' } as never)
@@ -11620,6 +11644,17 @@ test('verify.py checks is refused to the coordinator, to members and to any othe
   expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" checks` })).deny).toBeUndefined()
 })
 
+test('board.py approve is refused to the coordinator and to a subagent the roster does not name', async ($, on) => {
+  await checkRun($, on)
+  const approve = `python3 /p/board.py "${OWNED}" approve accept`
+  expect((await toolCall($, { tool: 'Bash', command: approve })).deny).toContain("approve is the user's")
+  expect((await toolCall($, { tool: 'Bash', command: approve, agentId: 'helper' })).deny).toContain("approve is the user's")
+  // a member of the run, in any spelling, is refused too
+  for (const spelled of [`python3 /p/b'o'ard.py "${OWNED}" a'p'prove accept`, `python3 /p/b\\oard.py "${OWNED}" a\\pprove close`, `python3 /p/board.py "${OWNED}" $'\\u0061pprove' accept`, `echo approve accept | xargs python3 /p/board.py "${OWNED}"`]) {
+    expect((await toolCall($, { tool: 'Bash', command: spelled, agentId: 'a1' })).deny).toBeDefined()
+  }
+})
+
 test('M3: handover tool validation, stop prompt, context cap, guard, and pane handover link', async ($, on) => {
   const reads: string[] = []
   const stdins: string[] = []
@@ -11629,7 +11664,7 @@ test('M3: handover tool validation, stop prompt, context cap, guard, and pane ha
     members: {
       coordinator: { role: 'coordinator', last_read_seq: 1 },
       w: { role: 'worker', id: 'w1', held: 130_000, handover: 2, last_read_seq: 1 },
-      e: { role: 'worker', profile: 'explorer', writes: '0', id: 'e1', held: 205_000, last_read_seq: 1 },
+      e: { role: 'worker', profile: 'explorer', writes: '0', id: 'e1', held: 130_000, last_read_seq: 1 },
       v: { role: 'verifier', id: 'v1', held: 130_000, last_read_seq: 1 },
     },
   }
@@ -11646,7 +11681,10 @@ test('M3: handover tool validation, stop prompt, context cap, guard, and pane ha
       { id: 'v1', description: '@v', type: 'swarm:verifier', status: 'running' },
     ] as never,
   }))
+  // The installed board script, as the hooks run it.
+  let script = ''
   on('process.run', (_, e) => {
+    if (!script && e.argv[1]?.endsWith('/board.py')) script = e.argv[1]
     if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {}, policy: state.policy, quiet: null }))
     if (e.argv[3] === 'handover') {
       stdins.push(String(e.init?.stdin ?? ''))
@@ -11667,37 +11705,87 @@ test('M3: handover tool validation, stop prompt, context cap, guard, and pane ha
   expect(okHo.deny).toBeUndefined()
   expect(stdins.at(-1)).toBe(JSON.stringify({ dead_ends: ['tried x'] }))
 
-  // Specialist stop prompt asks for dead_ends when handover=on
+  // Specialist stop prompt asks for dead_ends when handover=on; at 130k only the cap stops it (its own ceiling is 200k)
   const specDeny = (await toolCall($, { tool: 'Bash', command: 'ls', agentId: 'e1' })).deny ?? ''
   expect(specDeny).toContain('handover')
   expect(specDeny).toContain('dead_ends')
 
   // Capped worker: Edit / rm / git -c / $(x) denied; git commit / ready / board tool allowed; verifier not stopped
-  expect((await toolCall($, { tool: 'Edit', file_path: '/project/a.ts', old_string: 'a', new_string: 'b', agentId: 'w1' })).deny).toContain('handover')
+  const writerStop = (await toolCall($, { tool: 'Edit', file_path: '/project/a.ts', old_string: 'a', new_string: 'b', agentId: 'w1' })).deny ?? ''
+  expect(writerStop).toContain('handover')
+  // ready HEAD is refused while edits stay uncommitted: the prompt names the commit id instead
+  expect(writerStop).toContain('git rev-parse HEAD')
+  expect(writerStop).not.toContain('ready, HEAD')
   expect((await toolCall($, { tool: 'Bash', command: 'rm x', agentId: 'w1' })).deny).toContain('handover')
   expect((await toolCall($, { tool: 'Bash', command: 'git -c a=b status', agentId: 'w1' })).deny).toContain('handover')
   expect((await toolCall($, { tool: 'Bash', command: 'git commit -m "$(x)"', agentId: 'w1' })).deny).toContain('handover')
   expect((await toolCall($, { tool: 'Bash', command: 'git commit -m "m"', agentId: 'w1' })).deny).toBeUndefined()
-  expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" ready w --no-ask HEAD --uncovered='["x"]'`, agentId: 'w1' })).deny).toBeUndefined()
+  // the board call passes only through the installed script
+  expect((await toolCall($, { tool: 'Bash', command: `python3 ${script} "${OWNED}" ready w --no-ask HEAD --uncovered='["x"]'`, agentId: 'w1' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" ready w --no-ask HEAD --uncovered='["x"]'`, agentId: 'w1' })).deny).toContain('handover')
   expect((await toolCall($, { tool: 'Read', file_path: '/project/a.ts', agentId: 'v1' })).deny).toBeUndefined()
+  // an agent the roster does not name is no member, and the cap does not reach it
+  expect((await toolCall($, { tool: 'Bash', command: 'ls', agentId: 'helper' })).deny).toBeUndefined()
 
   // Guard: handover other refused, handover self allowed
   expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" handover e`, agentId: 'v1' })).deny).toContain('acts only as itself')
   expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" handover v`, agentId: 'v1' })).deny).toBeUndefined()
-  expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" handover w`, agentId: 'w1' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', command: `python3 ${script} "${OWNED}" handover w`, agentId: 'w1' })).deny).toBeUndefined()
 
   // Pane draws handover Link/text and never reads /handovers/
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'tab-members' })
   await clock.advance(2000)
-  const links = await ui.findAll({ type: 'Link' })
-  const pathText = await ui.find({ type: 'Text', text: /\/handovers\/w-2\.json/ })
-  expect(
-    links.some(l => String(l.props.href ?? '').endsWith('/handovers/w-2.json'))
-    || pathText !== undefined,
-  ).toBe(true)
+  // the test host draws a Link as a Text of its label, so the label alone says the Link is there
+  expect(await ui.find({ type: 'Text', text: /^handover 2$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /\/handovers\/w-2\.json/ })).toBeDefined()
   expect(reads.some(p => p.includes('/handovers/'))).toBe(false)
   await ui.unmount()
+})
+
+// Without handover on, a stopped read-only member is not asked for dead ends: the prompt names no handover. A worker
+// under a cap is told at three quarters of it, once, with the result of a call that was let through.
+test('M3: with no handover a stopped member is not asked for dead_ends, and a worker is told its cap at 90k of 120k', async ($, on) => {
+  const policy: Record<string, string> = { wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '', accept: 'coordinator', close: 'coordinator' }
+  const state = { title: 'M3 cap', policy, members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    w: { role: 'worker', id: 'w1', last_read_seq: 1 },
+    e: { role: 'worker', profile: 'explorer', writes: '0', id: 'e1', held: 205_000, last_read_seq: 1 },
+  } }
+  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['w'], text: '@w BRIEF' }), roster: () => JSON.stringify(state) })
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({ value: [
+    { id: 'w1', description: '@w', type: 'swarm:worker', status: 'running' },
+    { id: 'e1', description: '@e', type: 'swarm:explorer', status: 'running' },
+  ] as never }))
+  let input = 0
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const, serverToolUses: [],
+      usage: { model: 'claude-sonnet-5-5', input_tokens: input, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
+  })
+  on('process.run', (_, e) => answer(e.argv[3] === 'attention' ? JSON.stringify({ items: [], members: {}, policy, quiet: null }) : board(e)))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const stop = (await toolCall($, { tool: 'Bash', command: 'ls', agentId: 'e1' })).deny ?? ''
+  expect(stop).toContain('this tool call was not run')
+  expect(stop).not.toContain('dead_ends')
+  expect(stop).not.toContain('handover')
+  // a worker steps to 90k under a 120k cap: told once, and still let through
+  policy.handover = 'on'
+  policy.context_cap = '120000'
+  await clock.advance(2000)
+  const step = async (index: number) => {
+    for await (const _ of $.turn.step({ turnId: 'w-turn', index, model: 'claude-sonnet-5-5', messageCount: 1, agentId: 'w1' })) { /* no chunks */ }
+  }
+  input = 89_000
+  await step(0)
+  expect((await toolCall($, { tool: 'Bash', command: 'ls', agentId: 'w1' })).context).toBeUndefined()
+  input = 90_000
+  await step(1)
+  const told = await toolCall($, { tool: 'Bash', command: 'ls', agentId: 'w1' })
+  expect(told.deny).toBeUndefined()
+  expect(told.context?.join('\n')).toContain('at 120k your tools stop and you must report')
+  expect((await toolCall($, { tool: 'Bash', command: 'ls', agentId: 'w1' })).context).toBeUndefined()
 })
 
 test('M4: milestone boundary compaction, spawn deny, --next guard, --raise guard, and MilestoneLine pane', async ($, on) => {
@@ -11851,4 +11939,256 @@ test('review remediation: milestone --next/--raise via mcp board & abs bash, gra
     resume: { agentId: 'agent-wb' },
   } as never)
   expect(resumeDenied.deny).toContain('belongs to milestone b')
+})
+
+// A run under the 0.5 wake policy (POLICY over it): LIST is its board, QUIET the attention report's `quiet`.
+function wakeRun(on: On, options: {
+  list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[]
+  policy?: Record<string, string>
+  milestones?: Record<string, unknown>[]
+  quiet?: { key: string; waiting_on: string[] }
+  agents?: () => unknown[]
+}) {
+  const policy = { wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '', accept: 'coordinator', close: 'coordinator', ...options.policy }
+  const state: { title: string; policy: Record<string, string>; milestones: Record<string, unknown>[]; binding?: string; members: { coordinator: { role: string; id?: string; last_read_seq: number }; parser: { role: string; id?: string; last_read_seq: number } } } = {
+    title: 'Wake swarm', policy, milestones: options.milestones ?? [],
+    members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', ...(options.agents && { id: 'a1' }), last_read_seq: 1 } },
+  }
+  const { seen, answer, board } = owning(on, { board: () => posts(...options.list), roster: () => JSON.stringify(state) })
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({ value: (options.agents?.() ?? []) as never }))
+  on('process.run', (_, e) => answer(e.argv[3] === 'attention'
+    ? JSON.stringify({ items: [], members: {}, policy, quiet: options.quiet ?? null })
+    : board(e)))
+  const wakes = () => seen.commands.filter(c => c.startsWith('event wake ')).map(c => JSON.parse(c.slice('event wake '.length)) as Record<string, string>)
+  return { seen, state, wakes }
+}
+const BRIEFED = { agent: 'coordinator', to: ['parser'], text: '@parser BRIEF', ask: false, brief: 'parser' }
+
+test('M2: a pass under a milestone that narrows a preapproved run wakes the coordinator, and an approval post wakes it naming its candidate', async ($, on) => {
+  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [
+    BRIEFED,
+    { agent: 'parser', to: ['coordinator'], text: 'VERIFIED c1', ask: false, outcome: 'pass', candidate: 'c1' },
+  ]
+  const { state, wakes } = wakeRun(on, { list, policy: { accept: 'preapproved' }, milestones: [{ name: 'a', scope: 'a', stage: 'started', accept: 'coordinator' }] })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  for (let i = 0; i < 6; i++) await clock.advance(2000)
+  expect(wakes()).toEqual([{ member: 'coordinator', trigger: 'unread', source: '#2' }])
+  state.members.coordinator.last_read_seq = 2
+  list.push({ agent: 'coordinator', to: ['coordinator'], text: '@coordinator c1 waits for your commit', ask: false, approval: { what: 'commit', candidate: 'c1' } })
+  for (let i = 0; i < 8; i++) await clock.advance(2000)
+  expect(wakes().slice(1)).toEqual([{ member: 'coordinator', trigger: 'approval', source: 'c1' }])
+})
+
+test('M2: no idle wake while an unread wake waits out its grace', async ($, on) => {
+  const list = [BRIEFED, { agent: 'parser', to: ['coordinator'], text: '@coordinator which lexer?', ask: true }]
+  const { wakes } = wakeRun(on, { list, quiet: { key: '2::', waiting_on: ['unread'] } })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  for (let i = 0; i < 6; i++) await clock.advance(2000)
+  expect(wakes().map(wake => wake.trigger)).toEqual(['unread'])
+})
+
+test('M2: no idle wake while a member works, and one once it has stopped', async ($, on) => {
+  let status = 'running'
+  const { wakes } = wakeRun(on, { list: [BRIEFED], quiet: { key: '1::', waiting_on: ['review'] }, agents: () => [{ id: 'a1', description: '@parser', type: 'swarm:worker', status }] })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  for (let i = 0; i < 4; i++) await clock.advance(2000)
+  expect(wakes()).toEqual([])
+  status = 'completed'
+  for (let i = 0; i < 4; i++) await clock.advance(2000)
+  expect(wakes()).toEqual([{ member: 'coordinator', trigger: 'idle', source: '1::' }])
+})
+
+// The board's `binding` names the conversation that owns the run: another key frees this conversation of it, and it
+// is woken for nothing in it. Without a binding the same unanswered question wakes it.
+for (const [binding, woken] of [[undefined, 1], ['another-conversation', 0]] as const) {
+  test(`M2: ${binding ? 'a run bound to another conversation wakes this one for nothing' : 'a run with no binding wakes the coordinator for a question'}`, async ($, on) => {
+    const list = [BRIEFED, { agent: 'parser', to: ['coordinator'], text: '@coordinator which lexer?', ask: true }]
+    const { state, wakes } = wakeRun(on, { list })
+    const clock = mock.clock(on)
+    await settle(clock, $)
+    state.binding = binding
+    for (let i = 0; i < 6; i++) await clock.advance(2000)
+    expect(wakes()).toHaveLength(woken)
+  })
+}
+
+test('M2: no idle wake while the run\'s compaction is under way', async ($, on) => {
+  const { seen } = wakeRun(on, { list: [BRIEFED], quiet: { key: '1::', waiting_on: ['review'] } })
+  on('session.usage', () => ({ value: { context: { tokens: 130_000 }, total: { input: 0, output: 0 } } as never }))
+  const compacting = gate()
+  on('session.compact', async () => {
+    await compacting.wait()
+    return { messages: [{ role: 'user', text: 'The summary.', toolUses: [] }] as never }
+  })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  await compacting.held
+  for (let i = 0; i < 4; i++) await clock.advance(2000)
+  expect(seen.commands.filter(c => c.startsWith('event idle '))).toEqual([])
+  compacting.open()
+  await clock.settle()
+})
+
+test('M4: a budget on a new or planned milestone, or a first one on a started milestone, needs no figure of the user\'s; raising a started one does', async ($, on) => {
+  const milestones: Record<string, unknown>[] = [{ name: 'a', scope: 'a', stage: 'started' }, { name: 'b', scope: 'b', stage: 'planned', budget: 50000 }]
+  const { seen } = wakeRun(on, { list: [BRIEFED], milestones })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const tool = (name: string, options: string[]) => toolCall($, { tool: 'mcp__swarm__board', action: 'milestone', name, options })
+  const bash = (rest: string) => toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" milestone ${rest}` })
+  expect((await tool('n', ['scope=x', 'budget=800000'])).deny).toBeUndefined()
+  expect((await bash('n2 scope=y budget=800000')).deny).toBeUndefined()
+  expect((await tool('b', ['budget=70000'])).deny).toBeUndefined()
+  expect((await tool('a', ['budget=5000'])).deny).toBeUndefined()
+  expect((await bash('a budget=5000')).deny).toBeUndefined()
+  // none of them is sent as a raise
+  expect(seen.commands.filter(c => c.startsWith('milestone ') && c.includes('--raise'))).toEqual([])
+  milestones[0]!.budget = 5000
+  expect((await tool('a', ['budget=9000'])).deny).toContain('the budget is the user\'s')
+  expect((await bash('a budget=9000')).deny).toContain('the budget is the user\'s')
+  expect((await bash('a --raise budget=9000')).deny).toContain('the budget is the user\'s')
+})
+
+// A run waiting at milestone a's boundary with milestone_compact on. NEXT answers `milestone --next`; HEADLESS refuses
+// the session's own compaction call, so the /compact command (which raises no event) is asked.
+function boundaryRun(on: On, options: { next?: { exitCode: number; stderr: string }; headless?: boolean; refuseCommand?: boolean; compact?: 'on' | 'off'; read?: number }) {
+  const policy = { wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '', accept: 'coordinator', close: 'coordinator', milestone_compact: options.compact ?? 'on' }
+  const boundary = { accepted: 'a', next: 'b', record: 'handovers/coordinator-1.json', landed: '1234567890abcdef' }
+  const state = {
+    title: 'Boundary swarm', policy, milestone_boundary: boundary, paused: 'milestone a accepted', paused_by: 'milestone-boundary',
+    milestones: [{ name: 'a', scope: 'a', stage: 'accepted' }, { name: 'b', scope: 'b', stage: 'planned' }],
+    members: { coordinator: { role: 'coordinator', last_read_seq: options.read ?? 1 } },
+  }
+  const list = [{ agent: 'coordinator', to: ['coordinator'], text: 'MILESTONE a accepted', milestone: { name: 'a', stage: 'accepted', ...boundary } }]
+  const { seen, answer, board } = owning(on, {
+    board: () => posts(...list), roster: () => JSON.stringify(state),
+    read: p => p.endsWith(boundary.record) ? '{"version":1,"member":"coordinator","n":1,"reason":"milestone","milestone":"a"}' : undefined,
+  })
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({ value: [] as never }))
+  on('session.usage', () => ({ value: { context: { tokens: 12_345 } } as never }))
+  let compacts = 0
+  on('session.compact', () => {
+    compacts++
+    if (options.headless) throw new Error('not available in a headless (-p / SDK) session yet')
+    return { messages: [{ role: 'assistant', text: 'compacted', toolUses: [] }] } as never
+  })
+  const asked: string[] = []
+  on('command.run', (_, e) => {
+    if (e.command === 'compact') asked.push(String(e.args))
+    if (options.refuseCommand) throw new Error('compact is not available in this session')
+    return { text: '' }
+  })
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {}, policy, quiet: null }))
+    const stdout = board(e)
+    if (e.argv[3] === 'milestone' && e.argv[4] === '--next' && options.next) {
+      return { value: { exitCode: options.next.exitCode, stdout: '', stderr: options.next.stderr, isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    return answer(stdout)
+  })
+  const wakes = () => seen.commands.filter(c => c.startsWith('event wake ')).map(c => JSON.parse(c.slice('event wake '.length)) as Record<string, string>)
+  return { seen, asked, state, wakes, compacts: () => compacts }
+}
+
+test('M4: a milestone compaction that failed as temporary is asked again only after the pause', async ($, on) => {
+  const { asked } = boundaryRun(on, { headless: true })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  for (let tries = 0; tries < 3; tries++) await clock.advance(1000)
+  expect(asked).toHaveLength(1)
+  await clock.advance(60_000)
+  for (let i = 0; i < 5; i++) await clock.advance(2000)
+  expect(asked).toHaveLength(1)
+  await clock.advance(300_000)
+  for (let i = 0; i < 5; i++) await clock.advance(2000)
+  expect(asked).toHaveLength(2)
+})
+
+// Neither the session's call nor /compact compacts: the run stays paused at the boundary, is told once, and --next is never run.
+test('M4: a failed milestone compaction leaves the run paused, with one boundary wake, the toast and the record', async ($, on) => {
+  const { seen, state, wakes } = boundaryRun(on, { headless: true, refuseCommand: true })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  for (let tries = 0; tries < 3; tries++) await clock.advance(1000)
+  for (let i = 0; i < 8; i++) await clock.advance(2000)
+  expect(seen.commands.some(c => c.startsWith('milestone --next'))).toBe(false)
+  expect(state.paused_by).toBe('milestone-boundary')
+  expect(seen.toasts.filter(t => t.includes('could not be compacted, so the run waits at the boundary'))).toHaveLength(1)
+  expect(wakes()).toEqual([{ member: 'coordinator', trigger: 'milestone', source: 'a' }])
+  const told = seen.prompts.filter(p => p.includes('Milestone a accepted'))
+  expect(told).toHaveLength(1)
+  expect(told[0]).toContain('The conversation could not be compacted. The run waits at the boundary')
+  expect(seen.prompts.some(p => p.includes('Run paused'))).toBe(false)
+  const failed = seen.commands.filter(c => c.startsWith('event compaction ')).map(c => JSON.parse(c.slice('event compaction '.length)) as Record<string, unknown>)
+  expect(failed.filter(line => line.stage === 'failed' && line.milestone === 'b' && line.stopped === true)).toHaveLength(1)
+})
+
+// milestone_compact off compacts nothing and says so by one boundary prompt, keyed on the accepted post the coordinator has not read.
+for (const [read, woken] of [[0, 1], [1, 0]] as const) {
+  test(`M4: with milestone_compact off the boundary post ${read ? 'already read' : 'unread'} wakes the coordinator ${woken} time${woken === 1 ? '' : 's'}, and nothing is compacted`, async ($, on) => {
+    const { seen, state, wakes, compacts } = boundaryRun(on, { compact: 'off', read })
+    const clock = mock.clock(on)
+    await settle(clock, $)
+    for (let i = 0; i < 6; i++) await clock.advance(2000)
+    expect(wakes()).toHaveLength(woken)
+    if (woken) {
+      expect(wakes()[0]).toEqual({ member: 'coordinator', trigger: 'milestone', source: 'a' })
+      expect(seen.prompts.filter(p => p.includes('Milestone a accepted'))).toHaveLength(1)
+      expect(seen.prompts[0]).not.toContain('could not be compacted')
+      state.members.coordinator.last_read_seq = 1
+      for (let i = 0; i < 6; i++) await clock.advance(2000)
+      expect(wakes()).toHaveLength(1)
+    }
+    expect(compacts()).toBe(0)
+    expect(seen.commands.some(c => c.startsWith('milestone --next'))).toBe(false)
+  })
+}
+
+test('M4: a failed milestone --next after a compaction that stood tells the coordinator --next failed, not the compaction', async ($, on) => {
+  const { seen } = boundaryRun(on, { next: { exitCode: 1, stderr: 'the board is locked' } })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  for (let i = 0; i < 6; i++) await clock.advance(2000)
+  const told = seen.prompts.filter(p => p.includes('Milestone a accepted'))
+  expect(told).toHaveLength(1)
+  expect(told[0]).toContain('milestone --next failed (the board is locked)')
+  expect(told[0]).not.toContain('could not be compacted')
+})
+
+test('M2: wake_on_turn_end=off passes a notification whose status is missing or empty, and closing words that could not be kept', async ($, on) => {
+  const policy = { wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '', accept: 'coordinator', close: 'coordinator' }
+  const state = { title: 'M2 turn-end', policy, members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 } } }
+  const list = [BRIEFED, { agent: 'parser', to: ['coordinator'], text: 'READY\ndone', ask: false, kind: 'ready' }]
+  const { answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state) })
+  // the board takes each READY: the turn closes on that write
+  on('tool.call', (_, e) => ({ result: { stdout: String((e as { command?: unknown }).command ?? '').includes(' ready ') ? 'posted #2 -> @coordinator\n' : '' } }))
+  on('process.run', (_, e) => answer(e.argv[3] === 'attention' ? JSON.stringify({ items: [], members: {}, policy, quiet: null }) : board(e)))
+  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'completed' }] as never }))
+  on('fs.write', () => { throw new Error('disk full') })
+  mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+  const endOnReady = async (turnId: string) => {
+    await $.turn.start({ text: '', turnId, agentId: 'a1' } as never)
+    await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" ready parser --no-ask`, agentId: 'a1' })
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId, reason: 'answer', agentId: 'a1' } as never)
+  }
+  for (const [turnId, status] of [['p1', ''], ['p2', '<status></status>']] as const) {
+    await endOnReady(turnId)
+    const told = await $.prompt.submit({ text: `<task-notification><task-id>a1</task-id>${status}</task-notification>`, origin: { kind: 'task-notification' }, wait: false })
+    expect(told.drop).toBeUndefined()
+  }
+  // its own board write closed the turn, and its words could not be kept in a file: they are said whole
+  await endOnReady('p3')
+  const said = await $.prompt.submit({
+    text: '<agent-message from="a1">\n[Subagent hand-back]\nThe lexer keeps tabs now; the parser reads them as spaces.\n</agent-message>',
+    origin: { kind: 'peer' }, wait: false,
+  })
+  expect(said.drop).toBeUndefined()
 })
