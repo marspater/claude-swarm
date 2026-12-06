@@ -294,6 +294,9 @@ def lock_directory(project, run):
     return Path(os.fsdecode(git_dir.rstrip(b"\n"))) if git_dir else Path(run).parent
 
 
+LOCK_GRACE = 0.5
+
+
 class LockBusy(ValueError):
     """The verification lock was not taken in time: told apart from a refusal inside the locked action."""
 
@@ -304,7 +307,9 @@ def verification_lock(directory, wait=0):
     of asking: a verifier's test waits its turn, since every verifier is sent the same candidate and a refusal read
     as a result was posted as NOT VERIFIED, which withdrew the pass the other verifier had just earned."""
     with (directory / ".verification.lock").open("a") as lock:
-        deadline, told = time.monotonic() + wait, False
+        # Never refused in under LOCK_GRACE: the board's `attention` probes this lock for an instant to see whether an
+        # action runs, and a refusal over that would be read as another action in the way.
+        deadline, told = time.monotonic() + max(wait, LOCK_GRACE), not wait
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -356,15 +361,27 @@ def inputs(run, mode, subset=None, *, allow_closed=False, among=None):
     if stray:
         raise ValueError("--members takes the active workers a candidate holds, and not " + ", ".join("@" + n for n in stray))
     result = {}
+    # A new candidate does not wait for a worker whose report cannot change it (`observers`) and that has reported
+    # nothing yet: it is left out of the candidate anyway, below. Seen live: two fixes stood READY for six minutes with
+    # no check queued, while the candidate waited for two read-only investigators nobody depended on to finish reading,
+    # and the coordinator slept. A finding on the board is the coordinator's to confirm first, as before, and a run of
+    # observers alone has their reports for its product and waits for them.
+    reported = latest_reports(posts)
+    watching = {name for name in (observers(members, workers, owing) if among is None and subset is None else ())
+                if reported.get(name, {}).get("kind") != "finding"}
+    if len(watching) == len(workers):
+        watching = set()
     for name in workers:
         member = members[name]
         if subset is not None and name not in subset:
             continue
+        if name not in ready and name in watching:
+            continue
         if name not in ready:
             reported = latest_reports(posts).get(name, {}).get("kind") == "ready"
             raise ValueError(f"waiting for READY from @{name}" + (
-                ": its last one no longer counts, because a NOT PASSED followed it or a member it depends on is not ready"
-                if reported else ""))
+                ": its last one no longer counts, because a NOT PASSED followed it, a member it depends on is not "
+                "ready, or a question the coordinator put to it since is still open" if reported else ""))
         post = ready[name]
         revision = post.get("revision")
         wants_commit = mode == "isolated" and member.get("writes") != "0"

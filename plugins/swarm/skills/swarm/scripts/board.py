@@ -536,6 +536,17 @@ def lock_held(path):
         return False
 
 
+def verification_running(d):
+    """Whether a verification action holds the lock of run D's checkout: the coordinator's own `commit` among them,
+    which runs the repository's commit hooks, for minutes, after the turn that started it has ended."""
+    import verify  # late
+    try:
+        folder = verify.lock_directory(verify.Path(os.path.dirname(os.path.dirname(os.path.abspath(d)))), d)
+        return lock_held(str(folder / ".verification.lock"))
+    except (OSError, ValueError):
+        return False
+
+
 def waiter_running(d):
     """Whether an owed dispatch's waiter runs for run D: it holds the waiter lock for as long as it serves."""
     return lock_held(os.path.join(d, ".dispatch-waiter"))
@@ -1992,10 +2003,16 @@ def readiness(members, posts):
         for name in rejected(post, members):
             refused[name] = post["seq"]
     # Evaluate the latest reports in board order so prerequisites must still be current.
+    # A question the coordinator put to a worker after its READY (`post --ask`) sends it back to work: the READY
+    # counts again once the worker answers by number (`re`) or reports READY anew. Seen live: checks were queued on a
+    # READY the coordinator had just asked the worker to rework, failed on the worker's own build, and woke the
+    # coordinator for nothing.
+    asked = {recipient for _, asker, recipient in unanswered(members, posts) if asker == COORDINATOR}
     for name, post in sorted(latest_reports(posts).items(), key=lambda entry: entry[1]["seq"]):
         member = members.get(name, {})
         # A NOT PASSED withdraws the report it answers: the fix is on the record only once the worker reports again.
         if (post["kind"] == "ready" and member.get("role") == "worker" and not member.get("killed")
+                and name not in asked
                 and refused.get(name, 0) < post["seq"]
                 and not unmet(member, members, ready, post["seq"])):
             ready[name] = post
@@ -2703,7 +2720,12 @@ def unanswered(members, posts):
         for key, seqs in pending.items():
             for seq in (cited + named if key[1] == responder else cited if sender in (key[0], COORDINATOR) else []):
                 seqs.pop(seq.lstrip("0"), None)
-        for recipient in post["to"]:
+        # A worker's READY is its answer to what the coordinator asked of it before: the rework it was sent back for is
+        # in the report, and `readiness` held the old READY back until now. Read off the post's kind and its sender,
+        # never its words. A member's own question to a peer still closes only by its number.
+        if post.get("kind") == "ready":
+            pending.pop((COORDINATOR, responder), None)
+        for recipient in post.get("to") or ():  # `readiness` reads a READY about to be posted, addressed to nobody yet
             target = successor(recipient, members)
             if asking and target in members and not members[target].get("killed"):
                 pending.setdefault((sender, target), {})[str(post["seq"])] = post["seq"]
@@ -3401,7 +3423,9 @@ def attention(state, posts, d=None):
                     for m in members.values())
     if (closed or state.get("paused") or rta is not None or has_claim or bool(gates)
             or (d is not None and (waiter_running(d) or checks_running(d)
-                                   or any(gate_waiter_running(d, n) for n in members if n != COORDINATOR)))):
+                                   or any(gate_waiter_running(d, n) for n in members if n != COORDINATOR)
+                                   # Last: it asks Git for the checkout's folder, and only when all else is quiet.
+                                   or verification_running(d)))):
         quiet = None
     else:
         last_seq = posts[-1]["seq"] if posts else 0
@@ -6688,6 +6712,10 @@ def main(argv):
                       "such as {\"%s\": \"resolved\"}" % (", ".join(new), new[0]))
             if stuck:
                 print("paused: %s. The coordinator asks the user how to go on" % stuck)
+            if cmd == "post" and post.get("re") and sender != COORDINATOR:
+                # An answer by number may settle the coordinator's question that held this member's READY back
+                # (`readiness`): the team may be complete again, with no new READY to say so.
+                run_plan(sender)
 
         elif cmd in {"ready", "revise"}:
             ask, replies, args = question_flags(cmd, args, posts)  # the flags go anywhere among the arguments

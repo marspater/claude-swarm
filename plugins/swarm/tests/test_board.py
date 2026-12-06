@@ -7882,10 +7882,44 @@ class M2BoardTests(unittest.TestCase):
             json.dump(roster, f)
         assert json.loads(run(d, "attention", "--json"))["quiet"] is None
 
+    def test_a_ready_answers_the_coordinators_question_and_an_open_one_holds_the_ready_back(self):
+        d, project, _ = self._git_project()
+        run(d, "member", "w")
+        run(d, "member", "peer")
+        run(d, "ready", "w", stdin="done")
+
+        def now():
+            report = json.loads(run(d, "attention", "--json"))
+            return report["members"]["w"]["ready"], [item["kind"] for item in report["items"] if item["kind"] == "question"]
+        assert now() == (True, [])
+        # Sent back to work: the READY before the question is no report of what was asked for.
+        run(d, "post", "coordinator", "--ask", "@w the fixture is wrong: rework it")
+        assert now() == (False, ["question"])
+        # The new READY is the answer, with no number cited.
+        run(d, "ready", "w", stdin="reworked")
+        assert now() == (True, [])
+        # A question answered by its number leaves the READY standing.
+        run(d, "post", "coordinator", "--ask", "@w which file holds it?")
+        assert now() == (False, ["question"])
+        run(d, "post", "w", "--re=%d" % board_posts(d)[-1]["seq"], stdin="src/a.py")
+        assert now() == (True, [])
+        # A peer's question is its own: a READY neither answers it nor is held back by it.
+        run(d, "post", "peer", "--ask", "@w what does the call return?")
+        assert now() == (True, ["question"])
+        run(d, "ready", "w", stdin="again")
+        assert now() == (True, ["question"])
+
     def test_owes_prepare_notice_quiet_and_approve(self):
         d, project, _ = self._git_project("accept=user close=user")
         run(d, "member", "w")
         # quiet is null while .checks-waiter is held, .dispatch-waiter is held, or wake_claim is valid.
+        assert json.loads(run(d, "attention", "--json"))["quiet"] is not None
+        # ...and while a verification action holds the checkout's lock: the coordinator's own commit, whose hooks run
+        # on after its turn ended, is no idle run.
+        git_dir = subprocess.check_output(["git", "-C", str(project), "rev-parse", "--absolute-git-dir"], text=True).strip()
+        with open(os.path.join(git_dir, ".verification.lock"), "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            assert json.loads(run(d, "attention", "--json"))["quiet"] is None
         assert json.loads(run(d, "attention", "--json"))["quiet"] is not None
         with open(os.path.join(d, ".checks-waiter"), "a") as f:
             fcntl.flock(f, fcntl.LOCK_EX)

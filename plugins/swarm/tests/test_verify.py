@@ -5780,7 +5780,7 @@ class M4VerifyTests(unittest.TestCase):
         cand_path = Path(prep["path"])
         assert (cand_path / "node_modules").is_symlink()
         # The plan that asks for this candidate is the same plan: one read as new is prepared and checked again.
-        import verify
+        verify = GateChecks._verify()
         candidate = json.loads((Path(d) / "verification.json").read_text())
         plan = ["isolated", "--check=./node_modules/.bin/lint", "--symlink=node_modules"]
         assert verify.same_plan(plan, candidate)
@@ -5796,6 +5796,32 @@ class M4VerifyTests(unittest.TestCase):
         # The link is Swarm's own and goes with the checkout: left in, it kept every accepted checkout behind.
         assert "retained" not in out and not cand_path.exists(), out
         assert tool.exists()
+
+    def test_a_candidate_does_not_wait_for_a_worker_whose_report_cannot_change_it(self):
+        verify = GateChecks._verify()
+        proj, d, git = self._git_project("detached_checks=off")
+        b = lambda *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
+        b("member", "w1")
+        b("member", "audit", "profile=investigator", "writes=0")
+        b("ready", "w1", text="done")
+        # The investigator still reads: nobody waits for it and it owes no finding, so the fix is checked now.
+        assert list(verify.inputs(Path(d), "shared")) == ["w1"]
+        # Its finding, once on the board, is the coordinator's to confirm before anything is prepared.
+        b("ready", "audit", text="one more defect")
+        with self.assertRaisesRegex(ValueError, "waiting for READY from @audit"):
+            verify.inputs(Path(d), "shared")
+        b("confirm", "audit", str(json.loads((Path(d) / "board.jsonl").read_text().splitlines()[-1])["seq"]))
+        assert list(verify.inputs(Path(d), "shared")) == ["w1"]
+
+    def test_a_run_of_observers_alone_waits_for_their_reports(self):
+        verify = GateChecks._verify()
+        proj, d, git = self._git_project("detached_checks=off")
+        b = lambda *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
+        b("member", "a1", "profile=investigator", "writes=0")
+        b("member", "a2", "profile=investigator", "writes=0")
+        b("ready", "a1", text="found one")
+        with self.assertRaisesRegex(ValueError, "waiting for READY from @a"):
+            verify.inputs(Path(d), "shared")
 
     def test_prune_removes_a_linked_checkout_and_its_dry_run_says_so(self):
         proj_str, d, git = self._git_project("detached_checks=off")
