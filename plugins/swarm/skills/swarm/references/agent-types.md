@@ -63,7 +63,7 @@ Other installed plugins add types named `<plugin>:<agent>`. Use only the ones th
 5. **Do not swap a member's model in place.** Replace the member (`team-management.md`).
 6. **The user's choice wins.** If the user named a model, an effort or an agent type for a piece, use it and record it on the roster. A limit such as `opus=none` makes the board refuse an investigator on its default model: ask the user which model it may use, register it with that `model=`, and pass the same model on its Agent call.
 7. **Limits cover helpers too.** The board and the plugin enforce limits only on `swarm:` members. A one-shot helper, or `general-purpose` standing in for a member, is yours to keep inside them: when a model is reserved or forbidden, pass an allowed `model` on that Agent call. `Plan` runs at this conversation's model, so do not use it under a limit that forbids that model.
-8. **Each member type brings its own craft.** Each `swarm:` type's agent definition holds the rules it cannot work without, and its preloaded role skill holds the detailed method, so a brief states the piece and its limits and does not need to teach either. Native teammates start without the role skill: the definition carries the essentials and tells a designer or verifier which file to Read.
+8. **Each member type brings its own craft.** Each `swarm:` type's agent definition holds the rules it cannot work without, and its preloaded role skill holds the detailed method, so a brief states the piece and its limits and does not need to teach either.
 
 ## Quick picks
 

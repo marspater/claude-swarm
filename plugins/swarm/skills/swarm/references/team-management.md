@@ -63,9 +63,8 @@ Do not mix: if one writer is isolated, all writers are. Never push, and never la
 Members run under this session's permission settings. A background member cannot answer a permission prompt the way you can, so a member that stops on one looks stuck.
 
 - If a member stalls at its first board command, the board command is not pre-approved. Tell the user which rule is missing, for example `Bash(python3 */skills/swarm/scripts/board.py *)`, and `Bash(python3 */skills/swarm/scripts/verify.py *)` for a verifier. Do not edit the user's settings yourself.
-- A designer reads its rules from the plugin folder, outside the project: its Apple rules for a macOS, iOS or iPadOS target, and its role skill in native mode. A verifier of design work reads there too. If one stalls on a read, the missing rule is a `Read` of the plugin's `skills/design-craft/` folder, and of `skills/verifying/` for the verifier.
+- A designer reads its rules from the plugin folder, outside the project: its Apple rules for a macOS, iOS or iPadOS target. A verifier of design work reads there too. If one stalls on a read, the missing rule is a `Read` of the plugin's `skills/design-craft/` folder, and of `skills/verifying/` for the verifier.
 - Never ask a member to do something this session was refused, and never do for a member what it was refused.
-- A split-pane native teammate (a worker, designer or verifier) may need the board command approved in its own pane. Specialists use the board tool, which exists only in the coordinator's process, so they need in-process display.
 
 ## Changing the team
 
@@ -78,14 +77,14 @@ Members run under this session's permission settings. A background member cannot
 3. Read that post. Keep or deliberately discard unlanded work: for an isolated writer, decide about its branch now.
 4. `BOARD member <name> killed=1`. This is permanent.
 
-If it does not answer after it has been woken, stop its agent, then mark it. In native mode use Claude's graceful teammate shutdown after the board handoff.
+If it does not answer after it has been woken, stop its agent, then mark it.
 
 **Replace a member** that cannot be woken, keeps failing, or needs another model:
 
 1. If it is only unreachable, try `BOARD retry <name>` once and wait for the next delivery.
 2. Check it has no live session, so two agents never hold one piece. If a retired member's agent is still alive (`running`, `pending`, or `waiting`), the Swarm pane's Attention tab (and a hook context notice after `replace` / `killed=1`) flags `retired-running`, and the spawn hook refuses spawning the replacement while any predecessor (or a killed member with overlapping `paths=`) is still active.
 3. `BOARD replace parser parser-2`, with `model=<m>` and `effort=<e>` when they should change. Escalating an investigator to Fable needs both: `model=fable effort=medium`. A worker that keeps failing verification goes one model up only when its `rework` item in `BOARD attention` offers it, with the command to run; the successor carries the piece's failure count. `BOARD replace` refuses an already-replaced member. Otherwise it marks parser `killed=1`, registers parser-2 with the same type, ownership, group and dependencies, moves every member that waited for parser onto parser-2, and posts parser-2 a brief: any shared brief that addressed parser and others (above the rest, whatever order they were posted in), parser's brief, plus the numbers of parser's posts and the instruction to read them first. When `handover=on` (the default for new runs), `replace` writes `<run>/handovers/parser-<n>.json` and builds parser-2's inherited block from that record (revision, remaining scope, open findings, next check, dead ends, and closing words); `init … handover=off` turns records off and keeps the legacy brief. To snapshot a member's state on request before replacing or ending work, run `BOARD handover <name>` (tool `action: "handover"` with `name`, or a member with `dead_ends`), which writes `<run>/handovers/<name>-<n>.json`.
-4. Spawn parser-2 as the type the command prints, and record its id (in native mode, also reassign `TaskUpdate.owner` to `parser-2`).
+4. Spawn parser-2 as the type the command prints, and record its id.
 
 A living member's model cannot be changed. Replacement is the only way.
 
@@ -103,14 +102,12 @@ After this conversation is compacted or Claude Code restarts, the board is the m
 1. `BOARD status` for the roster, ids and unread counts. `BOARD show` for the history; `BOARD show <name>` for one member.
 2. Run `BOARD read coordinator` in its own Bash call so the plugin binds this conversation to the run again.
 3. Background agents may not have survived a restart. For each member with unfinished work, try one wake. If it cannot be reached, replace it.
-4. In native mode, if teammates did not come back, replace only the missing ones.
 
 ## Closing a run
 
 1. Code changes: `VERIFY accept` has succeeded. Read-only work: the reports are in and cross-checked.
 2. Isolated runs: the integration worktree is removed by acceptance or by you; worker worktrees with unlanded work are either landed or reported to the user, never silently dropped.
-3. Native mode: request shutdown of each teammate and confirm it.
-4. `BOARD read coordinator`, then `BOARD close`. The board refuses to close while posts addressed to you are unread. Delivery and monitoring stop. Close notes a pass that was never accepted, or that a later change voided; `BOARD export` shows such a pass as stale.
-5. Leave the run folder in place. It is the record, and `.swarm` ignores itself in git.
+3. `BOARD read coordinator`, then `BOARD close`. The board refuses to close while posts addressed to you are unread. Delivery and monitoring stop. Close notes a pass that was never accepted, or that a later change voided; `BOARD export` shows such a pass as stale.
+4. Leave the run folder in place. It is the record, and `.swarm` ignores itself in git.
 
 Waiting members cost nothing, so there is no need to remove them before closing unless the user asks.

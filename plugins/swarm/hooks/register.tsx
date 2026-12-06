@@ -4,7 +4,7 @@ import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolC
 
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, boardCalls, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, runsHeldInit, shellQuote } from './command'
-import { APPROVE_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, blocksRelativeBoardLimit, capAllows, coordinatorEdit, hasHiddenBoardLimit, hasHiddenBoardMilestone, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap } from './guard'
+import { APPROVE_DENIAL, VERIFY_CHECKS_DENIAL, actsAsAnother, blocksRelativeBoardLimit, capAllows, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator } from './roster'
@@ -635,7 +635,15 @@ const MENTION_GRACE_MS = 10_000
 // one, or until the last member stops, or this long. Questions, findings and verdicts are never held.
 const ROUTINE_GRACE_MS = 600_000
 // The coordinator's conversation at this size makes every further wake dear: the person is told once per run.
+// The swarm skill itself, with or without the plugin's prefix. Matches "swarm", "swarm:swarm"; rejects "swarm:plan", "plan".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Aswarm%3A%29%3Fswarm%24&flags=gm&testString=swarm%0Aswarm%3Aswarm%0Aswarm%3Aplan%0Aplan
+const SWARM_SKILL = /^(?:swarm:)?swarm$/
+// The removed flag as its own word. Matches "--native-teams", "x --native-teams y"; rejects "--native-teamsx".
+// https://regex101.com/?flavor=javascript&regex=--native-teams%5Cb&flags=gm&testString=--native-teams%0Ax%20--native-teams%20y%0A--native-teamsx
+const NATIVE_TEAMS_FLAG = /--native-teams\b/
 const HEAVY_CONVERSATION = 180_000
+// The share of the model's window a conversation may fill before it is compacted, when that is under HEAVY_CONVERSATION.
+const WINDOW_SHARE = 0.75
 let owed = NONE
 const KILL_DROP = 'Swarm: a member retired by /swarm-kill reported back; it was not passed on.'
 // A task of this many characters is saved to a file, and this much of its start stays in the conversation.
@@ -807,7 +815,7 @@ function resetMonitoring(): void {
   appliedRev = 0
   syncedRev = 0
   stepped.unbind()
-  seen = seenBoard = seenAsked = seenRoster = activity = idleTold = spawnTold = compactedRun = bgWarnedRun = compactionDecision = ''
+  seen = seenBoard = seenAsked = seenRoster = activity = idleTold = spawnTold = bgWarnedRun = compactionDecision = ''
   if (engineCloseTold !== closedRun) engineCloseTold = ''
   boundaryAsked = boundaryFailed = boundaryWoken = ''
   boundaryNextFailed = undefined
@@ -2306,7 +2314,6 @@ const runCompact = (dir: string, title: string, root: string) =>
   'you read, tool output, and whatever the board holds (briefs, reports, the roster, usage). End with: the board is ' +
   `the memory of this run; on every wake read it first (the board tool's read action), and Read ${root}/skills/swarm/SKILL.md ` +
   'again before the next step whose rules are no longer in view.'
-let compactedRun = ''
 let compactedAt = -1
 // The run's compaction in its debug log, by stage: not-owed (with the reason), owed, done, skipped, failed.
 const COMPACTION = 'compaction'
@@ -2570,7 +2577,7 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
   const late = blocked()
   const window = usage?.context.window
   const least = typeof window === 'number' && Number.isFinite(window) && window > 0
-    ? Math.min(HEAVY_CONVERSATION, Math.floor(window * 0.75))
+    ? Math.min(HEAVY_CONVERSATION, Math.floor(window * WINDOW_SHARE))
     : HEAVY_CONVERSATION
   if (late) {
     decided({ stage: Stage.notOwed, why: late })
@@ -2724,13 +2731,12 @@ function compactOwed($: EngineInterface): void {
   )
 }
 /**
- * A run's compaction that ended for good (it stood, was vetoed, or stopped) marks its idle stretch and its run: none
- * again in that stretch, and the next only once the conversation is HEAVY. One that failed in a way that may pass marks
- * neither, so its retry after the cooldown is owed on the same stretch and threshold.
+ * A run's compaction that ended for good (it stood, was vetoed, or stopped) marks its idle stretch: none again in that
+ * stretch. One that failed in a way that may pass marks nothing, so its retry after the cooldown is owed on the same
+ * stretch.
  */
 function settledCompaction(owed: OwedCompaction): void {
   if (owed.run === undefined || owed.turns === undefined) return
-  compactedRun = owed.run
   compactedAt = owed.turns
 }
 /** The key the run's roster is bound to; none when the roster cannot be read, and the board's lock then decides. */
@@ -4282,14 +4288,9 @@ export const register: Register = on => {
             const realCheckout = checkout ? await resolveRealPath($, normalizePath(checkout)) : ''
             const rawTarget = e.tool === 'NotebookEdit' ? String(e.notebook_path ?? '') : String(e.file_path ?? '')
             const realCwd = rawTarget && !rawTarget.startsWith('/') && cwd ? await resolveRealPath($, normalizePath(cwd)) : ''
-            const absTarget = !rawTarget
-              ? ''
-              : rawTarget.startsWith('/')
-                ? rawTarget
-                : realCwd
-                  ? `${realCwd}/${rawTarget}`
-                  : ''
-            const realTarget = absTarget && absTarget.startsWith('/') && !/[$`~*?[{]/.test(absTarget)
+            const relTarget = rawTarget && realCwd ? `${realCwd}/${rawTarget}` : ''
+            const absTarget = rawTarget.startsWith('/') ? rawTarget : relTarget
+            const realTarget = absTarget && absTarget.startsWith('/') && !UNRESOLVED_PATH.test(absTarget)
               ? await resolveRealPath($, absTarget)
               : absTarget
             const denied = coordinatorEdit(realTarget, realCheckout)
@@ -5461,7 +5462,7 @@ export const register: Register = on => {
   // A run that was killed gives the swarm skill's text back only to a new /swarm:swarm.
   on('skill.prompt', ($, e, next) => {
     if (e.pluginName !== $.plugin.name || !/^(?:swarm:)?(?:swarm|plan)$/.test(e.skill)) return next(e)
-    if (/^(?:swarm:)?swarm$/.test(e.skill) && (/--native-teams\b/.test(e.text) || /--native-teams\b/.test(commandArgs))) {
+    if (SWARM_SKILL.test(e.skill) && (NATIVE_TEAMS_FLAG.test(e.text) || NATIVE_TEAMS_FLAG.test(commandArgs))) {
       commandArgs = ''
       return { text: 'Swarm removed --native-teams in 0.5.5; run /swarm:swarm without it.' }
     }

@@ -1160,14 +1160,20 @@ export function capAllows(command: string, name: string, authorizedDir?: string,
   }
 }
 
+// A path the shell or the host would still expand, so where it lands cannot be read from its text.
+// Matches "~/notes.md", "src/*.ts", "$HOME/a"; rejects "/project/src/a.ts".
+// https://regex101.com/?flavor=javascript&regex=%5B%24%60~%2A%3F%5B%7B%5D&flags=gm&testString=~%2Fnotes.md%0Asrc%2F%2A.ts%0A%24HOME%2Fa%0A%2Fproject%2Fsrc%2Fa.ts
+export const UNRESOLVED_PATH = /[$`~*?[{]/
+
 /**
- * Refusal when the coordinator tries to edit a path inside CHECKOUT while its run is open, or when TARGET cannot be
- * resolved; undefined when TARGET is outside CHECKOUT.
+ * Refusal when the coordinator tries to edit a path inside CHECKOUT while its run is open, or when it cannot be told
+ * where the edit lands (no TARGET, no absolute CHECKOUT, or a TARGET still to be expanded); undefined when TARGET is
+ * outside CHECKOUT.
  */
 export function coordinatorEdit(target: string, checkout: string): string | undefined {
   const rawTarget = target.trim()
   const rawCheckout = checkout.trim()
-  if (!rawTarget || !rawCheckout || !rawCheckout.startsWith('/') || /[$`~*?[{]/.test(rawTarget)) {
+  if (!rawTarget || !rawCheckout || !rawCheckout.startsWith('/') || UNRESOLVED_PATH.test(rawTarget)) {
     return 'Swarm: could not resolve the file path while a run is open. Register a worker for the change, or end the run first.'
   }
   const normCheckout = normalizePath(rawCheckout)

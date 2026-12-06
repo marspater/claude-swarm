@@ -5286,7 +5286,7 @@ def main(argv):
             try:
                 hits = verify.failure_lines(verify.Path(log_path))
             except (OSError, ValueError):
-                return ""
+                return " (log unreadable)"  # said, so a missing pointer is not read as a log with no failing line
             return " (lines %s)" % ", ".join(str(n) for n, _ in hits) if hits else ""
 
         def route_post(table, mark):

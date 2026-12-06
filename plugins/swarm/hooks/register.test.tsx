@@ -2474,6 +2474,32 @@ test('a step whose write failed is charged at its turn\'s end under its own repo
   expect(run.seen.prompts.map(text => text.split('\n')[0])).toEqual(['Swarm: Run paused at token budget'])
 })
 
+test('a step\'s charge names the tools called before it, with their calls and result sizes', async ($, on) => {
+  const roster = JSON.stringify({ title: 'Demo swarm', members: { coordinator: { role: 'coordinator', last_read_seq: 0 } } })
+  const { seen, answer, board } = owning(on, { board: () => '', roster: () => roster })
+  on('process.run', (_, e) => {
+    const stdout = board(e) // records the command
+    return answer(e.argv[3] === 'account' ? JSON.stringify({ title: 'Demo swarm', total: 0, budget: 0, paused: false }) : stdout)
+  })
+  on('agent.list', () => ({ value: [] }))
+  on('tool.call', (_, e) => ({ result: { stdout: e.tool === 'Bash' && String(e.command).includes(' init ') ? `${OWNED}\n` : 'ok' } as never }))
+  mock.clock(on)
+  const spent = { model: 'm', input_tokens: 250, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const, usage: spent }
+  })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  for await (const _ of $.turn.step({ turnId: 'work', index: 0, model: 'm', messageCount: 1 })) { /* no chunks */ }
+  await toolCall($, { tool: 'Bash', command: 'python3 /p/board.py /project/.swarm/demo init "Demo swarm"' })
+  await toolCall($, { tool: 'Bash', command: 'ls /tmp' })
+  for await (const _ of $.turn.step({ turnId: 'work', index: 1, model: 'm', messageCount: 2 })) { /* no chunks */ }
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId: 'work', usage: spent })
+  const tools = seen.commands.filter(command => command.startsWith('account')).flatMap(command => command.split(' ').filter(word => word.startsWith('tools=')))
+  // Two Bash calls came before the second step: its charge carries them, name, calls and bytes, and nothing of what they ran.
+  expect(tools.map(word => word.split(':').slice(0, 2).join(':'))).toEqual(['tools=Bash:2'])
+  expect(Number(tools[0]?.split(':')[2]) > 0).toBe(true)
+})
+
 test('the run is bound from its first planning command, and only a real read of its board answers its mentions', async ($, on) => {
   const roster = JSON.stringify({ title: 'Demo swarm', members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 } } })
   const { seen, answer, board } = owning(on, { board: () => posts({ agent: 'parser', to: ['coordinator'], text: '@coordinator which file?' }), roster: () => roster })

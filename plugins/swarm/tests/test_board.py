@@ -4247,7 +4247,7 @@ class BoardRegressions(unittest.TestCase):
         # A kind of vector added to the file and checked here by nobody would let drift through unseen.
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
-                                "relayed_actions", "brief", "policy", "wakes"}, sorted(vectors)
+                                "relayed_actions", "brief", "policy", "wakes", "tools"}, sorted(vectors)
         for case in vectors["context_stop"]:
             assert board.context_stop(case["kind"], case["cap"]) == case["stop"], case
         for case in vectors["accept_policy"]:
@@ -4261,6 +4261,10 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors["policy"]["new"]) == set(vectors["policy"]["legacy"]) == set(board.POLICY) - {"detached_checks", "gate"}
         for case in vectors["wakes"]:
             assert board.wakes_coordinator(case["occasion"]) == case["expect"], case
+        # the hooks write a step's tool counts, the board parses them: one format on both sides
+        for case in vectors["tools"]:
+            expect = None if case["counts"] is None else {name: {"calls": calls, "bytes": size} for name, calls, size in case["counts"]}
+            assert board.parse_tools_detail(case["detail"]) == expect, case
         assert board.CAUSES == tuple(vectors["causes"]), vectors["causes"]  # the closed set a new finding's cause is one of
         # the board actions the hooks sort a coordinator turn by are this board's own commands
         for listed in (vectors["decided_actions"]["board"], vectors["relayed_actions"]["board"]):
@@ -9052,13 +9056,15 @@ class M4BoardTests(unittest.TestCase):
 
     def test_owner_post_names_failure_lines_and_keeps_plain_when_none(self):
         _, git = self._git_init()
-        for expect_lines, content in [(True, "collecting...\nok\nFAILED a.py:12 - AssertionError\n" + "noise\n" * 100),
-                                      (False, "a.py just failed\n")]:
-            d = run(os.path.join(self.swarm, f"b2-{int(expect_lines)}"), "init", "B2").strip()
+        # The third log is gone when the post is built: the post says so, where a silent omission would read as a log
+        # that names no failing line.
+        for case, (expect_lines, content) in enumerate([(True, "collecting...\nok\nFAILED a.py:12 - AssertionError\n" + "noise\n" * 100),
+                                                        (False, "a.py just failed\n"), (False, None)]):
+            d = run(os.path.join(self.swarm, f"b2-{case}"), "init", "B2").strip()
             run(d, "member", "w", "paths=a.py")
-            git("checkout", "-b", f"w-branch-{expect_lines}")
+            git("checkout", "-b", f"w-branch-{case}")
             with open(os.path.join(self.project, "a.py"), "w") as f:
-                f.write("one\n" + ("x\n" if not expect_lines else ""))
+                f.write("one\n" + "x\n" * case)
             git("add", "a.py")
             git("commit", "-q", "-m", "w edit")
             rev = git("rev-parse", "HEAD")
@@ -9069,8 +9075,9 @@ class M4BoardTests(unittest.TestCase):
                 [sys.executable, verify_py, d, self.project, "prepare", "isolated", "--check", "pytest"], text=True,
             )
             log_path = os.path.join(d, "check.log")
-            with open(log_path, "w") as f:
-                f.write(content)
+            if content is not None:
+                with open(log_path, "w") as f:
+                    f.write(content)
             with open(os.path.join(d, "verification.json")) as f:
                 table = json.load(f)
             table["check"] = {
@@ -9086,6 +9093,9 @@ class M4BoardTests(unittest.TestCase):
             run(d, "checks", "--owed")
             with open(os.path.join(d, "board.jsonl")) as f:
                 board_posts = [json.loads(line) for line in f]
+            if content is None:  # no log names the owner's file: the coordinator gets it, and is told the log is gone
+                assert board_posts[-1].get("route") == "no-owner" and "(log unreadable)" in board_posts[-1]["text"], board_posts
+                continue
             fails = [p for p in board_posts if p.get("outcome") == "fail"]
             assert fails, board_posts
             ev = fails[-1]["raised"][0]["evidence"]
