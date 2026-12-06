@@ -1547,12 +1547,17 @@ def validate_symlinks(project: Path, raw_symlinks: "list[str] | tuple[str, ...] 
     """Validate --symlink values: ignored top-level folder names in PROJECT, no '..', never .git or .swarm (in any
     case: a volume that ignores case reads .SWARM as the run data)."""
     seen = []
+    # Looked up among the folders PROJECT holds, never opened by a name that was given.
+    folders = set()
+    if raw_symlinks:
+        with os.scandir(project) as listing:
+            folders = {entry.name for entry in listing if entry.is_dir()}
     for raw in raw_symlinks or ():
         given = raw.strip().rstrip("/")
         name = os.path.basename(given)  # one name, never a path: what is looked at below lies in PROJECT itself
         if not name or name != given or ".." in name or name.lower() in {".", ".git", ".swarm"}:
             raise ValueError(f"--symlink {raw!r} must be a top-level folder name, not .git or .swarm")
-        if not (project / name).is_dir():
+        if name not in folders:
             raise ValueError(f"--symlink {name!r} does not exist as a directory in {project}")
         if git(project, "check-ignore", "-q", name, optional=True) is None:
             raise ValueError(f"--symlink {name!r} must be Git-ignored")
