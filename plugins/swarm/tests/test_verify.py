@@ -5158,7 +5158,7 @@ class GateChecks(unittest.TestCase):
             work.mkdir()
             os.symlink(str(project / "deps"), str(work / "deps"))
             err = io.StringIO()
-            with mock.patch.object(Path, "unlink", side_effect=PermissionError(13, "Permission denied")), \
+            with mock.patch.object(verify.os, "unlink", side_effect=PermissionError(13, "Permission denied")), \
                     contextlib.redirect_stderr(err):
                 verify.remove_symlinks(work, ["deps"], project)  # still returns: the kept checkout is the consequence
             self.assertIn("could not be removed (Permission denied)", err.getvalue())
@@ -5951,6 +5951,46 @@ class M4VerifyTests(unittest.TestCase):
         # Kept for note.txt, and the replacement link with it: only Swarm's own link was taken out.
         assert (work / "note.txt").exists() and os.readlink(work / "vendor") == str(proj / "other")
         assert not os.path.lexists(work / "node_modules")
+
+    def test_a_link_replaced_or_gone_is_the_checkouts_own_content_in_its_digest(self):
+        verify = GateChecks._verify()
+        proj, d, _, prep = self._linked_candidate()
+        work = Path(prep["path"])
+        candidate = json.loads((Path(d) / "verification.json").read_text())
+        names = candidate["symlinks"]
+
+        def digests():
+            return (verify.source_digest(work, pointers=True, skip_untracked=names, link_from=candidate["project"]),
+                    verify.source_digest(work, skip_untracked=names, link_from=candidate["project"]))
+
+        # The links as made, under a rule Git lists them as untracked (`node_modules/`) and one it ignores (`vendor`).
+        assert digests() == (candidate["digest"], candidate["exact"])
+        made = {name: os.readlink(work / name) for name in names}
+        for name in names:
+            link = work / name
+            link.unlink()
+            link.write_text("mine\n")  # a file in the link's place
+            assert not any(a == b for a, b in zip(digests(), (candidate["digest"], candidate["exact"]))), name
+            link.unlink()
+            assert not any(a == b for a, b in zip(digests(), (candidate["digest"], candidate["exact"]))), name  # gone
+            link.mkdir()  # a real folder
+            assert not any(a == b for a, b in zip(digests(), (candidate["digest"], candidate["exact"]))), name
+            link.rmdir()
+            os.symlink(str(proj / "other"), str(link))  # a link to another folder
+            assert not any(a == b for a, b in zip(digests(), (candidate["digest"], candidate["exact"]))), name
+            link.unlink()
+            os.symlink(made[name], str(link))
+            assert digests() == (candidate["digest"], candidate["exact"]), name
+        # The engine refuses what it would have tested, and accepts it again once Swarm's own link is back.
+        run(sys.executable, SCRIPTS / "board.py", d, "member", "v", "role=verifier")
+        (work / "node_modules").unlink()
+        (work / "node_modules").write_text("mine\n")
+        with self.assertRaisesRegex(ValueError, "source files changed"):
+            verify.check_inputs(Path(d), candidate)
+        (work / "node_modules").unlink()
+        os.symlink(made["node_modules"], str(work / "node_modules"))
+        verify.check_inputs(Path(d), candidate)
+        assert "VERIFIED" in run(sys.executable, SCRIPTS / "verify.py", d, proj, "test", prep["candidate"], "v")
 
     def test_prepare_symlink_keep_standing_and_baseline_diff(self):
         proj_str, d, git = self._git_project("detached_checks=off")

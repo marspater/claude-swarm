@@ -162,16 +162,20 @@ def _hash_dir(update, root_dir):
         _hash_entry(update, root_dir / rel, (root_dir / rel).lstat().st_mode)
 
 
-def source_digest(project, nested=False, seen_roots=None, pointers=False, entries=None, head=None, skip_untracked=()):
+def source_digest(project, nested=False, seen_roots=None, pointers=False, entries=None, head=None, skip_untracked=(),
+                  link_from=None):
     """Fingerprint the sources. The project's own .swarm folder holds run data and is left out; a folder of that
     name anywhere else, a nested repository's included, is the user's and counts as source.
     With POINTERS, as for an isolated candidate, a clean checked-out submodule stands for its commit, as an empty one
     does: the integration checkout never has it checked out, and the commit that lands records only the pointer.
     Without, the checks read the submodule's files in place, so a checked-out one is fingerprinted by its contents,
     which staging its pointer does not change, and one deinitialised after a pass no longer matches it.
-    ENTRIES, when supplied, collects each source entry's fingerprint for comparing candidates."""
+    ENTRIES, when supplied, collects each source entry's fingerprint for comparing candidates.
+    SKIP_UNTRACKED names the --symlink links of a candidate's checkout, made from LINK_FROM: one is left out only while
+    it is still that link. One gone or replaced counts, as a file of the checkout's own and as a mark that none is left."""
     if seen_roots is None:
         seen_roots = set()
+    gone = []
     resolved_project = project.resolve()
     if resolved_project in seen_roots:
         raise ValueError(f"cyclic repository at {project}")
@@ -202,14 +206,14 @@ def source_digest(project, nested=False, seen_roots=None, pointers=False, entrie
         gitlinks = {name: meta[1] for name, meta in tracked.items() if meta[0] == b"160000"}
         # Run data is never source, whatever the project's .swarm/.gitignore says; a nested repository's is the user's.
         skip = not_source(found)[1:] if nested else not_source(found)
+        ignored_links = set()
         if skip_untracked and not nested:
             rel_prefix = resolved_project.relative_to(root.resolve())
-            ignored_links = {
-                os.fsencode(name if rel_prefix == Path(".") else f"{rel_prefix.as_posix()}/{name}")
-                for name in skip_untracked
-            }
-        else:
-            ignored_links = set()
+            for name in skip_untracked:
+                if swarm_link(project, name, link_from):
+                    ignored_links.add(os.fsencode(name if rel_prefix == Path(".") else f"{rel_prefix.as_posix()}/{name}"))
+                else:
+                    gone.append(os.fsencode(name))
         untracked = (
             file for file in git(root, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0")
             if file and file not in ignored_links
@@ -219,6 +223,9 @@ def source_digest(project, nested=False, seen_roots=None, pointers=False, entrie
         # HEAD, when given, stands for the checkout's own: the files as they are, fingerprinted as of another commit.
         head = head or git(root, "rev-parse", "HEAD", optional=True) or b"unborn"
     digest = hashlib.sha256(head + b"\0")
+    for name in gone:
+        # The digest of a checkout whose link was there has no such mark, whatever Git lists or ignores in its place.
+        digest.update(b"link-gone\0" + name + b"\0")
     for name in sorted(set(files)):
         path = root / os.fsdecode(name)
         try:
@@ -525,7 +532,7 @@ def check_inputs(run, candidate):
     if candidate["mode"] == "isolated" and git(work, "rev-parse", "HEAD").decode().strip() != candidate["commit"]:
         raise ValueError("the integration checkout changed commit")
     if source_digest(work, pointers=candidate["mode"] == "isolated",
-                     skip_untracked=candidate.get("symlinks") or ()) != candidate["digest"]:
+                     skip_untracked=candidate.get("symlinks") or (), link_from=candidate.get("project")) != candidate["digest"]:
         raise ValueError("source files changed; prepare and test a new candidate")
 
 
@@ -1168,8 +1175,8 @@ def check_current(run, candidate, *, allow_closed=False):
         raise ValueError("worker readiness changed after acceptance")
     if candidate["mode"] == "isolated" and git(project, "rev-parse", "HEAD").decode().strip() != candidate["commit"]:
         raise ValueError("the project moved off the accepted commit")
-    if source_digest(project, pointers=candidate["mode"] == "isolated",
-                     skip_untracked=candidate.get("symlinks") or ()) != candidate["digest"]:
+    # No link is left to skip: the project holds what was tested, and no checkout of it still has them.
+    if source_digest(project, pointers=candidate["mode"] == "isolated") != candidate["digest"]:
         raise ValueError("source files changed after acceptance")
 
 
@@ -1343,10 +1350,10 @@ def candidate_record(run, identifier, project, work, mode, placed, checks, class
         "worktree": str(integration) if integration else None,
         "inputs": recorded,
         "digest": source_digest(work, pointers=mode == "isolated",
-                                entries=entries if mode == "shared" else None, skip_untracked=symlinks),
+                                entries=entries if mode == "shared" else None, skip_untracked=symlinks, link_from=project),
         # Every file as prepared: the digest reads a clean submodule of an isolated checkout as its commit, so one
         # filled in afterwards, with files the landed commit will not bring, would go unseen.
-        "exact": source_digest(work, entries=entries, skip_untracked=symlinks) if mode == "isolated" else None,
+        "exact": source_digest(work, entries=entries, skip_untracked=symlinks, link_from=project) if mode == "isolated" else None,
         "partial": subset is not None, "members": sorted(recorded), "baseline": baseline,
         # The policy it was prepared under: a later `limit detached_checks=` takes effect at the next candidate.
         "detached": detached(load_state(run)),
@@ -1387,10 +1394,12 @@ def unchanged_since(project, mode, previous, candidate, commit, recorded):
         previous_symlinks = previous.get("symlinks") or () if isinstance(previous, dict) else ()
         return (isinstance(previous, dict) and (tree(previous.get("commit")) or None) == tree(commit)
                 and Path(str(previous.get("path"))).is_dir()
-                and source_digest(Path(previous["path"]), pointers=True, skip_untracked=previous_symlinks) == previous.get("digest")
+                and source_digest(Path(previous["path"]), pointers=True, skip_untracked=previous_symlinks,
+                                 link_from=previous.get("project")) == previous.get("digest")
                 # Every file, as `test` reads it: a checkout it refuses is no candidate to keep.
                 and (previous.get("exact") is None
-                     or source_digest(Path(previous["path"]), skip_untracked=previous_symlinks) == previous["exact"])
+                     or source_digest(Path(previous["path"]), skip_untracked=previous_symlinks,
+                                    link_from=previous.get("project")) == previous["exact"])
                 # Every writer's commit, one registered since included: equal trees hold no empty commit.
                 and all(git(project, "merge-base", "--is-ancestor", revision, previous["commit"], optional=True)
                         is not None for _, revision in recorded.values() if revision))
@@ -1479,13 +1488,26 @@ def drop_stale(run, project, previous):
                   "which removing it would lose", file=sys.stderr)
 
 
+def link_at(folder: "str | Path", name: object) -> "str | None":
+    """Where the --symlink link NAME lies in FOLDER, or None unless NAME is one plain file name there, as
+    `validate_symlinks` let it in. The names are read back from a run's records: whatever one holds, nothing outside
+    FOLDER is ever looked at or removed for it."""
+    if not isinstance(name, str) or name in ("", ".", ".."):
+        return None
+    base = os.path.basename(name)
+    root = os.path.realpath(folder)
+    path = os.path.join(root, base)
+    return path if base == name and path.startswith(root + os.sep) else None
+
+
 def swarm_link(folder: "str | Path", name: object, project: "str | Path | None") -> bool:
     """Whether FOLDER/NAME is still the link `apply_symlinks` made from PROJECT: a link the user replaced, or a file or
     folder put in its place, is the checkout's own content."""
-    if not isinstance(name, str) or name in ("", ".", "..") or "/" in name or os.sep in name or not project:
-        return False  # a top-level name, as `validate_symlinks` let it in: nothing else is ever looked for
+    path = link_at(folder, name)
+    if path is None or not project:
+        return False
     try:
-        return os.readlink(Path(folder) / name) == str(Path(project) / name)
+        return os.readlink(path) == str(Path(project) / name)
     except OSError:
         return False
 
@@ -1495,14 +1517,15 @@ def remove_symlinks(folder: "str | Path", symlinks: "list[str] | tuple[str, ...]
     it. Only ever a link Swarm made from PROJECT, never what it points to; one that cannot be removed stays, and the
     checkout is then kept as one holding a file of its own."""
     for name in symlinks or ():
-        if not swarm_link(folder, name, project):
+        path = link_at(folder, name)
+        if path is None or not swarm_link(folder, name, project):
             continue
         try:
-            (Path(folder) / name).unlink()
+            os.unlink(path)
         except OSError as error:
             # Not fatal, and not silent: the checkout is kept for the file it then holds, and this says which and why.
-            print(f"The --symlink link {Path(folder) / name} could not be removed ({error.strerror or error}): "
-                  "its checkout is kept", file=sys.stderr)
+            print(f"The --symlink link {path} could not be removed ({error.strerror or error}): its checkout is kept",
+                  file=sys.stderr)
 
 
 def unlink_candidate(candidate: dict) -> None:
@@ -1510,25 +1533,24 @@ def unlink_candidate(candidate: dict) -> None:
     worktree, folder = candidate.get("worktree"), candidate.get("path")
     if not (candidate.get("symlinks") and worktree and folder):
         return
-    try:
-        Path(folder).resolve().relative_to(Path(worktree).resolve())
-    except (ValueError, OSError):
-        return
-    remove_symlinks(folder, candidate["symlinks"], candidate.get("project"))
+    root, inside = os.path.realpath(worktree), os.path.realpath(folder)
+    if inside == root or inside.startswith(root + os.sep):
+        remove_symlinks(inside, candidate["symlinks"], candidate.get("project"))
 
 
-def plan_symlinks(plan: "list[str] | None") -> list[str]:
+def plan_symlinks(plan: "list[str] | None") -> "list[str]":
     """The --symlink names of a recorded plan, as `prepare --when-ready` validated them."""
     return [value for key, _, value in (argument.partition("=") for argument in (plan or [])[1:]) if key == "--symlink"]
 
 
-def validate_symlinks(project: Path, raw_symlinks: "list[str] | tuple[str, ...] | None") -> tuple[str, ...]:
+def validate_symlinks(project: Path, raw_symlinks: "list[str] | tuple[str, ...] | None") -> "tuple[str, ...]":
     """Validate --symlink values: ignored top-level folder names in PROJECT, no '..', never .git or .swarm (in any
     case: a volume that ignores case reads .SWARM as the run data)."""
     seen = []
     for raw in raw_symlinks or ():
-        name = raw.strip().rstrip("/")
-        if not name or name.startswith("/") or "/" in name or ".." in name or name.lower() in {".", ".git", ".swarm"}:
+        given = raw.strip().rstrip("/")
+        name = os.path.basename(given)  # one name, never a path: what is looked at below lies in PROJECT itself
+        if not name or name != given or ".." in name or name.lower() in {".", ".git", ".swarm"}:
             raise ValueError(f"--symlink {raw!r} must be a top-level folder name, not .git or .swarm")
         if not (project / name).is_dir():
             raise ValueError(f"--symlink {name!r} does not exist as a directory in {project}")
@@ -2442,9 +2464,10 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
         # Every file as it is while the checks run: the candidate's own digest reads a clean submodule of an isolated
         # checkout as its commit, so checks that filled one in, with files the landed commit will not bring, went unseen.
         symlinks = candidate.get("symlinks") or ()
-        exact = candidate.get("exact") or (source_digest(Path(candidate["path"]), skip_untracked=symlinks)
+        exact = candidate.get("exact") or (source_digest(Path(candidate["path"]), skip_untracked=symlinks, link_from=candidate.get("project"))
                                            if candidate["mode"] == "isolated" else None)
-        if exact is not None and source_digest(Path(candidate["path"]), skip_untracked=symlinks) != exact:
+        if exact is not None and source_digest(Path(candidate["path"]), skip_untracked=symlinks,
+                                               link_from=candidate.get("project")) != exact:
             raise ValueError("the candidate's checkout changed since it was prepared (a submodule filled in or emptied?); "
                              "prepare and test a new candidate")
         candidate.pop("verified_by", None)
@@ -2511,7 +2534,8 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
                                  "Remove the generated files. Prepare a candidate with checks that write to "
                                  "$SWARM_VERIFY_OUTPUT_DIR or clean up before exit, or add a targeted ignore rule.")
         check_inputs(run, candidate)
-        if exact is not None and source_digest(Path(candidate["path"]), skip_untracked=symlinks) != exact:
+        if exact is not None and source_digest(Path(candidate["path"]), skip_untracked=symlinks,
+                                               link_from=candidate.get("project")) != exact:
             raise ValueError("the checks changed files in the candidate's checkout (a submodule they filled in or emptied?), "
                              "so what they read is not what the commit holds; prepare and test a new candidate")
         candidate["verified_by"] = verifier
@@ -2638,9 +2662,11 @@ def dirty(candidate, untracked_before):
     if isolated and git(work, "rev-parse", "HEAD").decode().strip() != candidate["commit"]:
         return True
     symlinks = candidate.get("symlinks") or ()
-    if source_digest(work, pointers=isolated, skip_untracked=symlinks) != candidate["digest"]:
+    if source_digest(work, pointers=isolated, skip_untracked=symlinks,
+                     link_from=candidate.get("project")) != candidate["digest"]:
         return True
-    return candidate.get("exact") is not None and source_digest(work, skip_untracked=symlinks) != candidate["exact"]
+    return candidate.get("exact") is not None and source_digest(work, skip_untracked=symlinks,
+                                                                link_from=candidate.get("project")) != candidate["exact"]
 
 
 def superseded(run, candidate):
@@ -3487,7 +3513,8 @@ def accept(run, project, identifier):
         active_verifier(run, candidate["verified_by"])
         check_inputs(run, candidate)
         exact = candidate.get("exact")  # every file, as `test` read it; a record from before it was kept has none
-        if exact is not None and source_digest(Path(candidate["path"]), skip_untracked=candidate.get("symlinks") or ()) != exact:
+        if exact is not None and source_digest(Path(candidate["path"]), skip_untracked=candidate.get("symlinks") or (),
+                                               link_from=candidate.get("project")) != exact:
             raise ValueError("the candidate's checkout changed since it was prepared (a submodule filled in or emptied?); "
                              "prepare and test a new candidate")
         state, posts = load(run)
