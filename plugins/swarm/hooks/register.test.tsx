@@ -4752,6 +4752,46 @@ test('a member that spends its own token budget is stopped at once, the coordina
   await ui.unmount()
 })
 
+// The board's answer names the milestone it paused: the members stop from their next tool call, before any poll. An
+// answer the user's raise and resume already overtook sets nothing again.
+test('a milestone that spends its budget stops the members at once, and a pause already lifted is not set again', async ($, on) => {
+  const state: { title: string; paused?: string; paused_by?: string; members: Record<string, Record<string, unknown>> } = {
+    title: 'Team',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 0 },
+      alice: { role: 'worker', id: 'alice-1', last_read_seq: 0 },
+    },
+  }
+  let isLifted = false
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => {
+    const stdout = board(e)
+    if (e.argv[3] === 'account') {
+      if (!isLifted) Object.assign(state, { paused: 'milestone a budget of 1,000 spent', paused_by: 'milestone-budget' })
+      return answer(JSON.stringify({ title: 'Team', total: 600, budget: 0, paused: false, milestone_paused: 'a' }))
+    }
+    return answer(e.argv[3] === 'attention' ? JSON.stringify({ items: [], members: {} }) : stdout)
+  })
+  on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'coordinator-turn', reason: 'answer' })
+  await clock.advance(2000)
+  const usage = { model: 'm', input_tokens: 600, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'alice-turn', reason: 'answer', agentId: 'alice-1', usage })
+  expect((await toolCall($, { tool: 'Bash', command: 'ls', agentId: 'alice-1' })).deny).toContain('milestone a budget of 1,000 spent')
+  // raised and resumed: the poll lifts it, and a late answer naming the milestone does not set it again
+  delete state.paused
+  delete state.paused_by
+  isLifted = true
+  await clock.advance(2000)
+  expect((await toolCall($, { tool: 'Bash', command: 'ls', agentId: 'alice-1' })).deny).toBeUndefined()
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'alice-turn-2', reason: 'answer', agentId: 'alice-1', usage })
+  expect((await toolCall($, { tool: 'Bash', command: 'ls', agentId: 'alice-1' })).deny).toBeUndefined()
+})
+
 test('a shared-checkout writer is told when HEAD moved during its command, and the coordinator hears with its next call', async ($, on) => {
   const state = {
     title: 'Team',
@@ -12151,7 +12191,7 @@ test('M4: a budget on a new or planned milestone, or a first one on a started mi
 
 // A run waiting at milestone a's boundary with milestone_compact on. NEXT answers `milestone --next`; HEADLESS refuses
 // the session's own compaction call, so the /compact command (which raises no event) is asked.
-function boundaryRun(on: On, options: { next?: { exitCode: number; stderr: string }; headless?: boolean; refuseCommand?: boolean; compact?: 'on' | 'off'; read?: number; compacting?: { wait: () => Promise<void> }; files?: (path: string) => string | undefined }) {
+function boundaryRun(on: On, options: { next?: { exitCode: number; stderr: string }; session?: () => string; headless?: boolean; refuseCommand?: boolean; compact?: 'on' | 'off'; read?: number; compacting?: { wait: () => Promise<void> }; files?: (path: string) => string | undefined }) {
   const policy = { wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '', accept: 'coordinator', close: 'coordinator', milestone_compact: options.compact ?? 'on' }
   const boundary = { accepted: 'a', next: 'b', record: 'handovers/coordinator-1.json', landed: '1234567890abcdef' }
   const state: Record<string, unknown> & { binding?: string; members: { coordinator: { role: string; last_read_seq: number } } } = {
@@ -12161,7 +12201,7 @@ function boundaryRun(on: On, options: { next?: { exitCode: number; stderr: strin
   }
   const list = [{ agent: 'coordinator', to: ['coordinator'], text: 'MILESTONE a accepted', milestone: { name: 'a', stage: 'accepted', ...boundary } }]
   const { seen, answer, board } = owning(on, {
-    board: () => posts(...list), roster: () => JSON.stringify(state),
+    board: () => posts(...list), roster: () => JSON.stringify(state), session: options.session,
     read: p => p.endsWith(boundary.record) ? '{"version":1,"member":"coordinator","n":1,"reason":"milestone","milestone":"a"}' : options.files?.(p),
   })
   on('tool.call', () => ({ result: {} }))
@@ -12284,6 +12324,43 @@ test('M4: a milestone compaction that ends right after another conversation boun
   state.binding = 'another-conversation'
   compacting.open()
   for (let i = 0; i < 3; i++) await clock.advance(2000)
+  expect(seen.commands.some(c => c.startsWith('milestone --next'))).toBe(false)
+})
+
+// A key that cannot be read leaves the board no owner to compare: no --next goes without one, and the run waits, told why.
+test('M4: a milestone compaction that ends with the conversation key unreadable runs no milestone --next without --binding', async ($, on) => {
+  const compacting = gate()
+  let isKeyGone = false
+  const { seen, state } = boundaryRun(on, { compacting, session: () => {
+    if (isKeyGone) throw new Error('the session is going away')
+    return 'fixture-conversation'
+  } })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  await compacting.held
+  // bound to this conversation, so every poll asks for the key too
+  state.binding = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('fixture-conversation')))].map(b => b.toString(16).padStart(2, '0')).join('')
+  isKeyGone = true
+  compacting.open()
+  for (let i = 0; i < 6; i++) await clock.advance(2000)
+  expect(seen.commands.some(c => c.startsWith('milestone --next'))).toBe(false)
+  expect(seen.toasts.some(t => t.includes("milestone --next failed (this conversation's key could not be read)"))).toBe(true)
+})
+
+// Bound by another conversation while this one's turn runs: the boundary's compaction it owed is not asked at that turn's end.
+test('M4: a boundary compaction owed during a busy turn is dropped when another conversation binds the run', async ($, on) => {
+  const { seen, state, compacts } = boundaryRun(on, {})
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  // the coordinator's turn still runs as the poll owes the compaction
+  await clock.advance(2000)
+  expect(compacts()).toBe(0)
+  state.binding = 'another-conversation'
+  await clock.advance(2000)
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+  for (let i = 0; i < 3; i++) await clock.advance(2000)
+  expect(compacts()).toBe(0)
   expect(seen.commands.some(c => c.startsWith('milestone --next'))).toBe(false)
 })
 

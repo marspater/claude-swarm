@@ -5127,6 +5127,80 @@ class GateChecks(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(self._gate_state(board, "w1")["results"][0]["reason"], "failing-before")
 
+    def test_gate_judges_against_the_start_its_commit_holds_when_the_checkout_moved(self):
+        proj, board = self._project()
+        base = [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj)]
+        out = run(*base, "prepare", "isolated", "--when-ready", "--check", "true", "--gate", "false")
+        self.assertIn("START CHECK FAILS: `false`", out)
+        git = ["git", "-C", str(proj)]
+        subprocess.run([*git, "checkout", "-q", "-b", "work"], check=True, capture_output=True)
+        commit = self._commit(proj, "a.py", "x = 1\n")  # the worker's, built on the measured start
+        subprocess.run([*git, "checkout", "-q", "main"], check=True, capture_output=True)
+        self._commit(proj, "b.py", "y = 1\n")  # the user's checkout moves on meanwhile
+        token = self._queue_gate(board, "w1", commit)
+        res = subprocess.run([*base, "gate", "w1", "--token=" + token], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._gate_state(board, "w1")["results"][0]["reason"], "failing-before")
+        # A commit that does not hold the measured start is judged on its own.
+        subprocess.run([*git, "checkout", "-q", "--orphan", "other"], check=True, capture_output=True)
+        orphan = self._commit(proj, "c.py", "z = 1\n")
+        token = self._queue_gate(board, "w2", orphan)
+        res = subprocess.run([*base, "gate", "w2", "--token=" + token], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._gate_state(board, "w2")["results"][0]["reason"], "exit")
+
+    def test_gate_judges_against_the_start_when_the_base_ref_moved(self):
+        proj, board = self._project()
+        base = [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj)]
+        run(*base, "prepare", "isolated", "--when-ready", "--base", "main", "--check", "true", "--gate", "false")
+        git = ["git", "-C", str(proj)]
+        subprocess.run([*git, "checkout", "-q", "-b", "work"], check=True, capture_output=True)
+        commit = self._commit(proj, "a.py", "x = 1\n")
+        subprocess.run([*git, "checkout", "-q", "main"], check=True, capture_output=True)
+        self._commit(proj, "b.py", "y = 1\n")  # `main`, the plan's --base, now names another commit
+        token = self._queue_gate(board, "w1", commit)
+        subprocess.run([*base, "gate", "w1", "--token=" + token], check=True, capture_output=True)
+        self.assertEqual(self._gate_state(board, "w1")["results"][0]["reason"], "failing-before")
+
+    def test_start_probe_runs_gate_commands_apart_from_the_users_checkout(self):
+        proj, board = self._project()
+        self._commit(proj, "tracked.txt", "kept\n")
+        base = [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj)]
+        out = run(*base, "prepare", "isolated", "--when-ready", "--check", "true",
+                  "--gate", "echo regenerated >> tracked.txt && false")
+        self.assertIn("START CHECK FAILS", out)
+        self.assertEqual((proj / "tracked.txt").read_text(), "kept\n")
+        status = subprocess.check_output(["git", "-C", str(proj), "status", "--porcelain"], text=True)
+        self.assertNotIn("tracked.txt", status)
+        worktrees = subprocess.check_output(["git", "-C", str(proj), "worktree", "list", "--porcelain"], text=True)
+        self.assertEqual(worktrees.count("worktree "), 1, worktrees)
+        self.assertFalse((board / ".baselines.json").exists())  # nothing left for prune
+        self.assertEqual([p.name for p in board.iterdir() if p.name.startswith("baseline-")], [])
+        # A quick check still runs in the project folder itself.
+        run(*base, "prepare", "isolated", "--when-ready", "--quick-check", "echo here > quick.txt", "--check", "true")
+        self.assertTrue((proj / "quick.txt").exists())
+
+    def test_failing_before_needs_the_same_exit_and_output_as_the_start(self):
+        proj, board = self._project()
+        start = self._commit(proj, "check.sh", "pwd; echo old.py is broken; exit 1\n")
+        base = [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj)]
+        run(*base, "prepare", "isolated", "--when-ready", "--base", start, "--check", "true", "--gate", "sh check.sh")
+        # The same failure, printed from another checkout, is the start's.
+        same = self._commit(proj, "a.py", "x = 1\n")
+        token = self._queue_gate(board, "w1", same)
+        subprocess.run([*base, "gate", "w1", "--token=" + token], check=True, capture_output=True)
+        self.assertEqual(self._gate_state(board, "w1")["results"][0]["reason"], "failing-before")
+        # The old failure fixed and a new one made: the same exit code, other output, the worker's.
+        other = self._commit(proj, "check.sh", "pwd; echo new.py is broken; exit 1\n")
+        token = self._queue_gate(board, "w2", other)
+        subprocess.run([*base, "gate", "w2", "--token=" + token], check=True, capture_output=True)
+        self.assertEqual(self._gate_state(board, "w2")["results"][0]["reason"], "exit")
+        # The same output and another exit code: the worker's too.
+        exits = self._commit(proj, "check.sh", "pwd; echo old.py is broken; exit 2\n")
+        token = self._queue_gate(board, "w1", exits)
+        subprocess.run([*base, "gate", "w1", "--token=" + token], check=True, capture_output=True)
+        self.assertEqual(self._gate_state(board, "w1")["results"][0]["reason"], "exit")
+
     def test_lock_free_while_running_and_waited_recorded(self):
         verify = self._verify()
         proj, board = self._project("sleep 2")
@@ -5295,10 +5369,61 @@ class GateChecks(unittest.TestCase):
         old = self._commit(proj, "a.py", "a = 1\n")
         left = board / "gate-w1"
         subprocess.run(["git", "-C", str(proj), "worktree", "add", "--detach", str(left), old], check=True, capture_output=True)
+        (board / ".gate-checkout-w1").write_text(old)  # what the killed gate recorded before it added the checkout
         subprocess.run(["git", "-C", str(proj), "commit", "-q", "--amend", "-m", "amended"], check=True, capture_output=True)
         new = subprocess.check_output(["git", "-C", str(proj), "rev-parse", "HEAD"], text=True).strip()
         self.assertNotEqual(new, old)
         token = self._queue_gate(board, "w1", new)
+        self.assertEqual(self._run_gate(board, proj, token), ("green", None))
+        self.assertFalse((board / "gate-w1").exists())
+        self.assertFalse((board / ".gate-checkout-w1").exists())
+
+    def test_gate_keeps_a_recorded_checkout_whose_head_moved_with_a_one_entry_reflog(self):
+        # Reflog expiry can leave one entry after HEAD moved: only the recorded commit says the gate left it there.
+        proj, board = self._project("true")
+        c1 = self._commit(proj, "a.py", "a = 1\n")
+        kept = board / "gate-w1"
+        subprocess.run(["git", "-C", str(proj), "worktree", "add", "--detach", str(kept), c1], check=True, capture_output=True)
+        (board / ".gate-checkout-w1").write_text(c1)
+        subprocess.run(["git", "-C", str(kept), "commit", "-q", "--allow-empty", "-m", "made in the checkout"], check=True,
+                       capture_output=True)
+        made = subprocess.check_output(["git", "-C", str(kept), "rev-parse", "HEAD"], text=True).strip()
+        reflog = Path(subprocess.check_output(["git", "-C", str(kept), "rev-parse", "--git-path", "logs/HEAD"],
+                                              text=True).strip())
+        reflog = reflog if reflog.is_absolute() else kept / reflog
+        reflog.write_text(reflog.read_text().splitlines(True)[-1])
+        token = self._queue_gate(board, "w1", self._commit(proj, "b.py", "b = 1\n"))
+        self.assertEqual(self._run_gate(board, proj, token), ("infrastructure", "checkout"))
+        self.assertEqual(subprocess.check_output(["git", "-C", str(kept), "rev-parse", "HEAD"], text=True).strip(), made)
+
+    def test_gate_replaced_while_it_waited_for_the_lock_runs_nothing(self):
+        verify = self._verify()
+        marker = self.root / "ran"
+        proj, board = self._project("touch " + shlex.quote(str(marker)))
+        commit = self._commit(proj, "a.py", "a = 1\n")
+        token = self._queue_gate(board, "w1", commit)
+        with verify.verification_lock(verify.lock_directory(proj, board), 0):
+            proc = subprocess.Popen([sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj),
+                                     "gate", "w1", "--token=" + token],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            deadline = time.monotonic() + 15
+            while self._gate_state(board, "w1")["state"] != "running" and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self._queue_gate(board, "w1", commit, token="newer-token")
+        _, err = proc.communicate(timeout=20)
+        self.assertEqual(proc.returncode, 3, err)
+        self.assertFalse(marker.exists())
+        self.assertFalse((board / "gate-w1").exists())
+
+    def test_gate_whose_command_rewrites_a_source_is_not_green(self):
+        proj, board = self._project("echo changed >> a.py", "true")
+        token = self._queue_gate(board, "w1", self._commit(proj, "a.py", "a = 1\n"))
+        self.assertEqual(self._run_gate(board, proj, token), ("infrastructure", "dirty"))
+
+    def test_gate_whose_command_writes_ignored_output_stays_green(self):
+        proj, board = self._project("mkdir -p build && touch build/out.o")
+        self._commit(proj, ".gitignore", "build/\n")
+        token = self._queue_gate(board, "w1", self._commit(proj, "a.py", "a = 1\n"))
         self.assertEqual(self._run_gate(board, proj, token), ("green", None))
 
 

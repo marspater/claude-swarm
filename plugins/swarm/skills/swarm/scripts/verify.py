@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prepare, test and accept one candidate covering every worker in a Swarm run, or test a partial one early."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import errno
 import fcntl
 import filecmp
@@ -2000,9 +2000,22 @@ def start_commit(project, onto=None):
     return head, ""
 
 
-def start_check(project, command, log, output_dir):
-    """How COMMAND ended in PROJECT as its commit holds it: {"exit": code, "log": LOG}, or {"skipped": why} when the
-    folder is already edited or the check is no quick one; "changed" names files it left changed."""
+def failure_digest(log, roots):
+    """sha256 of what LOG holds once `normalized_failure` takes ROOTS and run noise out, or None when it cannot be
+    read or is too long to compare: a failure no digest names is matched by none."""
+    try:
+        if log is None or Path(log).stat().st_size > COMPARED_BYTES:
+            return None
+        printed = normalized_failure(Path(log).read_bytes().decode(errors="replace"), roots)
+    except OSError:
+        return None
+    return hashlib.sha256(printed.encode()).hexdigest()
+
+
+def start_check(project, command, log, output_dir, root):
+    """How COMMAND ended in PROJECT as its commit holds it: {"exit": code, "log": LOG, "digest": its failure's, as
+    `failure_digest` gives it with ROOT, PROJECT's checkout, taken out}, or {"skipped": why} when the folder is already
+    edited or the check is no quick one; "changed" names files it left changed."""
     # Only the commit's own files are the start: a folder already edited would be measured as the run's work is.
     edited = pending_changes(project)
     if edited:
@@ -2015,16 +2028,52 @@ def start_check(project, command, log, output_dir):
             entry = {"skipped": "it did not end within %d seconds, so it is no quick check" % QUICK_TIMEOUT, "log": str(log)}
         except CheckOutputLimit as error:
             entry = {"skipped": str(error), "log": str(log)}
+    if entry.get("exit"):
+        entry["digest"] = failure_digest(log, [str(root), str(Path(root).resolve()), str(output_dir)])
     left = pending_changes(project)
     if left:  # said, never undone: the files are the user's
         entry["changed"] = [shown(os.fsdecode(name)) for name in left[:8]]
     return entry
 
 
-def start_checks(run, project, commands, onto=None):
+def start_apart(run, project, head, commands, measure):
+    """MEASURE(command, folder, root) for each of COMMANDS in a checkout of HEAD made for them and removed after, so
+    nothing they write reaches the user's folder: {command: entry}, each {"skipped": why} when no checkout could be
+    made. Named `baseline-…` and recorded so: `prune` treats one a killed prepare left as it treats a baseline's."""
+    entries = {}
+    if not commands:
+        return entries
+    with tempfile.TemporaryDirectory(dir=run, prefix="baseline-start-") as temp:
+        work = Path(temp)
+        record_baseline(run, work.name, add=True)
+        try:
+            git(project, "worktree", "add", "--detach", str(work), head)
+            found = repository(project)
+            if found is None:
+                raise ValueError("Git names no repository for the project")
+            folder = work / project.resolve().relative_to(found[0])
+            if not folder.is_dir():
+                raise ValueError("the project folder is not in commit %s" % head[:12])
+            for command in commands:
+                entries[command] = measure(command, folder, work)
+                entries[command].pop("changed", None)  # in a checkout thrown away: nothing of the user's
+        except (OSError, ValueError) as error:
+            for command in commands:
+                entries.setdefault(command, {"skipped": "no checkout of the start could be made: %s" % error})
+        finally:
+            if work.exists():
+                git(project, "worktree", "remove", "--force", str(work), optional=True)
+            if not (work / ".git").exists():
+                record_baseline(run, work.name, add=False)
+    return entries
+
+
+def start_checks(run, project, commands, onto=None, apart=()):
     """Each quick check, run once in PROJECT on the commit the run starts from, before any member's work: {command:
-    {"exit": code, "log": path} or {"skipped": why}} under that commit's id. A failure found here is the repository's,
-    not the run's, and is known before a worker spends a cycle on it. Seen live: a format check already failing on
+    {"exit": code, "log": path, "digest": d} or {"skipped": why}} under that commit's id. The commands in APART (the
+    gate's) run in a checkout of that commit of their own, as the gate runs them, never in the user's folder, and so
+    whatever that folder holds. A failure found here is the repository's, not the run's, and is known before a worker
+    spends a cycle on it. Seen live: a format check already failing on
     main cost a whole verification cycle, and a worker was given a file outside its piece to get past it.
     One run per commit and command: a plan recorded again on the same commit reads the record."""
     head, why = start_commit(project, onto)
@@ -2042,10 +2091,17 @@ def start_checks(run, project, commands, onto=None):
     # One output folder for the sequence, as `test` gives a candidate's checks one: what a check leaves there for the
     # next is there on both sides.
     with tempfile.TemporaryDirectory(dir=run, prefix="start-output-") as output_dir:
-        for command in commands:
-            if command not in record["checks"]:
-                log = logs / ("start-%s-check%02d.log" % (head[:12], len(record["checks"]) + 1))
-                record["checks"][command] = start_check(project, command, log, output_dir)
+        def measure(command, folder, root):
+            log = logs / ("start-%s-check%02d.log" % (head[:12], len(record["checks"]) + 1))
+            record["checks"][command] = start_check(folder, command, log, output_dir, root)
+            return record["checks"][command]
+
+        todo = [command for command in commands if command not in record["checks"]]
+        root = (repository(project) or (project,))[0]
+        for command in todo:
+            if command not in apart:
+                measure(command, project, root)
+        record["checks"].update(start_apart(run, project, head, [c for c in todo if c in apart], measure))
     atomic_write(path, json.dumps(record, indent=2))
     return record
 
@@ -2547,21 +2603,41 @@ def gate_in(run, name, token, expected_state):
     return state, entry, gate_rec
 
 
-def gate_checkout_moved(work):
-    """Whether HEAD of the gate checkout at WORK moved after it was added: its reflog then holds more than the add.
-    One a killed gate left where it was added holds nothing of its own, whatever became of the worker's commit
-    (an amend leaves that on no ref), and the next gate replaces it. True when Git cannot say."""
-    log = git(work, "reflog", "show", "--format=%H", "HEAD", optional=True)
-    return log is None or len(log.split()) != 1
+def gate_record_path(work):
+    """The file in which the gate records the commit it adds its checkout WORK (`<run>/gate-<name>`) at."""
+    return work.with_name(".gate-checkout-" + work.name[len("gate-"):])
+
+
+def gate_checkout_ours(work):
+    """Whether the checkout at WORK is one a gate added and left where it added it: its HEAD is still the commit the
+    gate recorded. A reflog proves nothing (expiry can leave one entry after HEAD moved). False when the record or
+    Git cannot say."""
+    try:
+        made = gate_record_path(work).read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    head = git(work, "rev-parse", "--verify", "-q", "HEAD", optional=True) if (work / ".git").exists() else None
+    return bool(made) and head is not None and head.decode().strip() == made
+
+
+def remove_gate_checkout(project, work):
+    """Force-remove the gate checkout WORK, and its record once it is gone. Whether it is gone."""
+    git(project, "worktree", "remove", "--force", str(work), optional=True)
+    if work.exists():
+        return False
+    with suppress(OSError):
+        gate_record_path(work).unlink()
+    return True
 
 
 def gate_worktree_add(project, work, commit):
     """Create a detached worktree at WORK for COMMIT under the verification lock, checked as `integrate` checks its
     own: (error reason or None, the project folder in it, or None when nothing was created)."""
     if work.exists():
-        if (work / ".git").exists() and holds_commits(work, commit) and gate_checkout_moved(work):
-            return GATE_CHECKOUT, None  # retained for its commits, as the gate's cleanup and `prune` retain it
-        git(project, "worktree", "remove", "--force", str(work), optional=True)
+        if (work / ".git").exists() and not gate_checkout_ours(work):
+            return GATE_CHECKOUT, None  # no gate's own, or moved since: kept, as `prune` keeps it
+        remove_gate_checkout(project, work)
+    atomic_write(gate_record_path(work), commit)  # before the add: a kill between the two leaves no unrecorded checkout
     try:
         git(project, "worktree", "add", "--detach", str(work), commit)
     except (ValueError, OSError):
@@ -2573,6 +2649,17 @@ def gate_worktree_add(project, work, commit):
     except (ValueError, OSError):
         return GATE_CHECKOUT, folder
     return (None if folder.is_dir() else GATE_CHECKOUT), folder
+
+
+def gate_checkout_changed(project, work, commit):
+    """Whether the gate's commands changed what they read in WORK: another HEAD than COMMIT, or a tracked file, mode
+    or new unignored file the commit does not hold. Ignored build output changes nothing. True when Git cannot say."""
+    try:
+        head = git(work, "rev-parse", "HEAD").decode().strip()
+        check_integration_checkout(work, repository(project)[1])
+    except (ValueError, OSError):
+        return True
+    return head != commit
 
 
 def gate_plan(run, project):
@@ -2590,6 +2677,52 @@ def gate_without_commands(cmds):
     """(state, reason) of a gate with no command to run: green for a plan that has none, infrastructure for one that
     cannot be read."""
     return ("green", None) if cmds == [] else ("infrastructure", "plan")
+
+
+def gate_started_failing(run, project, commit, results, roots):
+    """{command: start log} of the RESULTS that failed as they did on the recorded start, when the gated COMMIT holds
+    that start: judged by the worker's own history, never by where the user's folder or the plan's --base ref has
+    moved since. A failure is the start's only with the same exit code and the same output once ROOTS are taken out
+    (`failure_digest`); any difference, an entry with no digest, or Git unable to say, is the worker's."""
+    try:
+        record = json.loads((run / START_FILE).read_text(encoding="utf-8"))
+        head, checks = record.get("head"), record["checks"]
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return {}
+    if not isinstance(head, str) or not head or git(
+            project, "merge-base", "--is-ancestor", head, commit, optional=True) is None:
+        return {}
+    before = {}
+    for result in results:
+        entry = checks.get(result["command"]) if isinstance(checks, dict) else None
+        if (isinstance(entry, dict) and entry.get("exit") and entry.get("exit") == result.get("exit")
+                and entry.get("digest") and entry["digest"] == failure_digest(result.get("log"), roots)):
+            before[result["command"]] = entry.get("log")
+    return before
+
+
+def run_gate_commands(run, project, gate, cmds, base, folder):
+    """(results, cause) of the gate GATE (name, token, commit) running CMDS in FOLDER: cause `dirty` when they changed
+    what they read, as detached checks judge it, else None."""
+    name, token, commit = gate
+    timeout, attempt_timeout = check_timeouts()
+    deadline = time.monotonic() + attempt_timeout
+    synthetic = {"candidate": f"gate-{name}", "path": str(folder),
+                 "checks": [c for _, c in cmds], "classes": [cls for cls, _ in cmds],
+                 "mode": "isolated", "baseline": False}
+    if base:
+        synthetic["base"] = base
+    logs, number, output_dir = attempt_logs(run, synthetic)
+
+    def on_start(process):
+        mark_gate_running(run, name, token, process)
+
+    results, _ = run_checks(synthetic, logs, number, output_dir, timeout, deadline, on_start, detached=True)
+    work = run / f"gate-{name}"
+    settle(results, {}, gate_started_failing(run, project, commit, results,
+                                             [str(work), str(work.resolve()), str(output_dir)]))
+    # A command that rewrote a source would let a later one pass on files the commit does not hold.
+    return results, ("dirty" if gate_checkout_changed(project, run / f"gate-{name}", commit) else None)
 
 
 def gate_action(run, project, name, token):
@@ -2618,10 +2751,12 @@ def gate_action(run, project, name, token):
             gate_event(run, name, gate_rec)
 
         t0 = time.monotonic()
-        cause, results = None, []
+        results = []
         try:
             with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT):
                 waited = round(time.monotonic() - t0, 3)
+                with board_lock(run):  # a newer READY may have replaced this gate while it waited: run nothing then
+                    gate_in(run, name, token, "running")
                 cause, folder = gate_worktree_add(project, work, commit)
                 created = folder is not None
         except LockBusy:
@@ -2629,21 +2764,7 @@ def gate_action(run, project, name, token):
             cause = "lock-wait"
 
         if cause is None:
-            timeout, attempt_timeout = check_timeouts()
-            deadline = time.monotonic() + attempt_timeout
-            synthetic = {"candidate": f"gate-{name}", "path": str(folder),
-                         "checks": [c for _, c in cmds], "classes": [cls for cls, _ in cmds],
-                         "mode": "isolated", "baseline": False}
-            if base:
-                synthetic["base"] = base
-            logs, number, output_dir = attempt_logs(run, synthetic)
-
-            def on_start(process):
-                mark_gate_running(run, name, token, process)
-
-            results, _ = run_checks(synthetic, logs, number, output_dir, timeout, deadline, on_start, detached=True)
-            settle(results, {}, started_failing(run, synthetic, project))
-
+            results, cause = run_gate_commands(run, project, (name, token, commit), cmds, base, folder)
         term_state, term_reason = outcome(results, cause)
         seconds = round(sum(r.get("seconds") or 0 for r in results), 3)
         with board_lock(run):
@@ -2661,8 +2782,8 @@ def gate_action(run, project, name, token):
         if created:
             try:
                 with verification_lock(lock_directory(project, run), DEFAULT_ATTEMPT_TIMEOUT):
-                    if work.exists() and not holds_commits(work, commit):
-                        git(project, "worktree", "remove", "--force", str(work), optional=True)
+                    if work.exists() and (gate_checkout_ours(work) or not holds_commits(work, commit)):
+                        remove_gate_checkout(project, work)
             except (OSError, ValueError):
                 pass
         unmark_gate_running(run, name, token)
@@ -2981,24 +3102,39 @@ def recover_index(run, project, identifier):
         # The commit that stopped before this landed the candidate: noted as it would have.
         note_landing(run, candidate, revision)
     print(f"RECOVERED INDEX {revision}")
-    close_by_policy(run)
+    close_landed(run)
+
+
+def close_landed(run):
+    """close_by_policy after a commit landed: Git already holds it, so a failure to close is a note, never an error exit
+    (a retried `commit` is refused once the sources moved past the acceptance)."""
+    try:
+        close_by_policy(run)
+    except (OSError, ValueError) as error:
+        print(f"note: the commit landed, but the run could not be closed by its policy ({error}); close it with: "
+              f"{shlex.join([sys.executable, str(Path(__file__).with_name('board.py')), str(run), 'close'])}", file=sys.stderr)
 
 
 def note_landing(run, candidate, revision):
     """Record REVISION as the commit accepted CANDIDATE landed as, and settle its milestone. Under the board lock."""
     # The commit this candidate landed as: HEAD moving to it is no change to what was accepted (see `stands`).
     candidate["landed"] = revision
+    # The commit is published and its recovery record gone: failing here would hide a landing that happened. The two
+    # writes stand apart: a shared candidate without `landed` gives the board's fallback nothing to settle from.
     try:
         save_candidate(run, candidate)
+    except (OSError, ValueError) as error:
+        # Without the note, the next dispatch prepares a candidate anew, which is the only cost.
+        print(f"note: the commit landed, but its id could not be noted on the candidate ({error})", file=sys.stderr)
+    try:
         # The run's start too, as `accept` keeps it: the next `prepare` replaces verification.json, READY or not.
         state, posts = load(run)
         state["start"] = revision
         save(run, state)
         land_milestone(run, state, posts, candidate, revision)
     except (OSError, ValueError) as error:
-        # The commit is published and its recovery record gone: failing here would hide a landing that happened.
-        # Without the note, the next dispatch prepares a candidate anew, which is the only cost.
-        print(f"note: the commit landed, but its id could not be noted on the candidate ({error})", file=sys.stderr)
+        print(f"note: the commit landed, but the run could not record it ({error}); the next board command settles "
+              "its milestone when the candidate holds it", file=sys.stderr)
 
 
 def commit(run, project, identifier, message):
@@ -3117,7 +3253,7 @@ def commit(run, project, identifier, message):
                 note_landing(run, candidate, parent)
                 nothing_to_commit = True
         if nothing_to_commit:
-            close_by_policy(run)
+            close_landed(run)
             return
         # Release the board lock for hooks and signing, which can block on a build or user input.
         msg = pending_commit_hooks(root, private, scratch, message)
@@ -3145,7 +3281,7 @@ def commit(run, project, identifier, message):
             commit_hook(root, "post-commit")
         except (OSError, ValueError) as error:
             print(f"Post-commit hook failed: {error}", file=sys.stderr)
-        close_by_policy(run)
+        close_landed(run)
 
 
 def accept(run, project, identifier):
@@ -3402,7 +3538,8 @@ def main():
                 atomic_write(run / PLAN_FILE, json.dumps(plan))
                 planned = True
                 start_cmds = quick + [cmd for _, cmd in gates if cmd not in quick]
-                record = start_checks(run, project, start_cmds, args.base) if start_cmds else {"checks": {}}
+                apart = [cmd for _, cmd in gates if cmd not in quick]
+                record = start_checks(run, project, start_cmds, args.base, apart) if start_cmds else {"checks": {}}
                 for command in start_cmds:
                     entry = record["checks"][command]
                     if "skipped" in entry:
