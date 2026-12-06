@@ -1446,7 +1446,7 @@ async function deliver(
       results.pending = true
       try {
         const text = `New board mentions through #${seq}. Run: python3 ${shellQuote(script)} ${shellQuote(dir)} read ${name}`
-        const { isDelivered } = await $.session.send({ to: { agentId: id }, text })
+        const { isDelivered } = await $.session.send({ to: id.includes('@') ? teammateName(id) : { agentId: id }, text })
         if (isDelivered) {
           // A failure the board routed to this member is that wake's cause, by the post's `route` field.
           const hit = posts.find(post => post.seq === seq)

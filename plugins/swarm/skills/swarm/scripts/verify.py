@@ -1779,7 +1779,21 @@ def failure_lines(log, most=3):
     """Return up to MOST (lineno, text) pairs from LOG for lines matching names_failure."""
     hits = []
     with log.open("rb") as f:
-        for lineno, raw in enumerate(f, 1):
+        lineno = 0
+        while True:
+            raw = f.readline(4096)
+            if not raw:
+                break
+            lineno += 1
+            if not raw.endswith(b"\n"):
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk or b"\n" in chunk:
+                        # Seek back to right after the newline if there's more in chunk
+                        if b"\n" in chunk:
+                            nl = chunk.index(b"\n")
+                            f.seek(-(len(chunk) - nl - 1), os.SEEK_CUR)
+                        break
             text = raw.decode(errors="replace").rstrip("\r\n")
             if names_failure(text):
                 hits.append((lineno, text[:300]))

@@ -5909,11 +5909,6 @@ def main(argv):
                 nxt = next((m for m in milestones if isinstance(m, dict) and m.get("name") == nxt_name), None)
                 if nxt is None:
                     sys.exit("next milestone %s not found" % nxt_name)
-                if ctx_val is None:
-                    for ev in reversed(events_of(d)):
-                        if ev.get("kind") == "step" and ev.get("actor") == COORDINATOR and type(ev.get("held")) is int:
-                            ctx_val = ev["held"]
-                            break
                 nxt["stage"] = "started"
                 nxt["base"] = boundary.get("landed") or state.get("start")
                 nxt["spent_at_start"] = total
