@@ -131,6 +131,9 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
     await ui.press({ key: 'tab-members' })
     expect(await ui.find({ type: 'Text', text: /working · 1 post$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /1 unread/ })).toBeDefined()
+    // A live run's coordinator card carries a status of its own, as every member's does.
+    expect(await ui.find({ type: 'Text', text: /^owns the run · \d+ members?$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^(?:coordinating|run paused|\d+ items? to look at)$/ })).toBeDefined()
     // Who it is and how it is doing share the art row. Details and actions start below that row.
     const cards = (await ui.findAll({ type: 'Box' })).filter(box => box.props.borderStyle === 'round' && box.key !== 'tab-bar' && !String(box.key ?? '').startsWith('off-'))
     expect(cards.length).toBeGreaterThan(2)
@@ -12624,6 +12627,37 @@ test('member Bash write guard: a cache folder passes neither .swarm/ nor a claim
   expect(await bash('p1', 'echo x > src/free.ts')).toBeUndefined()
   expect(await bash('v1', 'rm -f src/*.orig')).toContain('cannot name')
   expect(await bash('w1', 'cd src/owned && echo x > a.ts')).toBeUndefined()
+  // A mode that starts with "-" is still a write to the file after it; `${TMPDIR/…}` is no temporary folder.
+  expect(await bash('w1', 'chmod -x src/other.ts')).toContain('--ask --needs=src/other.ts')
+  expect(await bash('w1', 'chmod -x src/owned/a.sh')).toBeUndefined()
+  expect(await bash('w1', 'echo x > "${TMPDIR/#*//project}/src/other.ts"')).toContain('cannot name')
+  expect(await bash('w1', 'echo x > "$TMPDIR/out.log"')).toBeUndefined()
+})
+
+test('member Bash write guard: a write through a folder reaches the files claimed inside it', async ($, on) => {
+  const state = {
+    title: 'T',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      o: { role: 'worker', id: 'o1', paths: 'src/dest/a', last_read_seq: 1 },
+      p: { role: 'worker', id: 'p1', last_read_seq: 1 },
+    },
+  }
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: ['o', 'p'].map(name => ({ id: `${name}1`, description: `@${name}`, type: 'swarm:worker', status: 'running' })) as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'p1', command })).deny
+  for (const command of ['cp -t src/dest a b', 'cp a b src/dest', 'cp a b src/dest/', 'mv a src/dest/', 'install a src/dest', 'ln -sf a src/dest', 'rm -rf src/dest', 'rm -rf src', 'chmod -R 755 src', 'find src -delete']) {
+    expect([command, await bash(command)]).toEqual([command, expect.stringContaining('claimed by @o (paths=src/dest/a)')])
+  }
+  expect(await bash('cp a src/free/a')).toBeUndefined()
+  expect(await bash('cp -r a src/free')).toBeUndefined()
+  expect(await bash('mkdir -p src/dest')).toBeUndefined()
+  expect(await bash('rm -rf src/free')).toBeUndefined()
+  expect(await bash('cp a src/dest/b')).toBeUndefined()
 })
 
 test('isolated member relative Bash writes resolve against its worktree and symlinked /tmp writes into repo are denied', async ($, on) => {
@@ -12734,14 +12768,14 @@ test('pane visual consistency: uniform member card structure across coordinator 
     expect(btn?.props.plain).toBeUndefined()
   }
   expect(await ui.find({ type: 'Button', key: 'run-next' })).toBeUndefined()
-  // A step that is off is the outline of its pill, empty; a label that does nothing has no outline; an action is filled.
-  expect((await ui.find({ type: 'Box', key: 'off-run-next' }))?.props).toMatchObject({ borderStyle: 'round', borderDimColor: true })
+  // A step that is off is the same pill as the others, dimmed: the host's own button, so no taller than its neighbours.
+  expect((await ui.find({ type: 'Button', key: 'off-run-next' }))?.props).toMatchObject({ variant: 'secondary', dimColor: true })
   expect((await ui.find({ type: 'Text', text: /^Next run ›$/ }))?.props.dimColor).toBe(true)
-  // The tabs sit in one bordered bar of their own, apart from the actions.
-  expect((await ui.find({ type: 'Box', key: 'tab-bar' }))?.props).toMatchObject({ borderStyle: 'round', borderDimColor: true })
-  // Close only puts the pane away: its label is toned down beside the run's actions.
-  expect((await ui.find({ type: 'Text', text: /^Close$/ }))?.props.dimColor).toBe(true)
-  expect((await ui.find({ type: 'Text', text: /^Export MD$/ }))?.props.dimColor).toBe(false)
+  // An action is never dimmed: a dim Close read as one that was off.
+  for (const key of ['run-prev', 'run-export', 'pane-close']) expect((await ui.find({ type: 'Button', key }))?.props.dimColor).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^Close$/ }))?.props.dimColor).toBeUndefined()
+  // The tabs sit in one bordered bar of their own, centred.
+  expect((await ui.find({ type: 'Box', key: 'tab-bar' }))?.props).toMatchObject({ borderStyle: 'round', borderDimColor: true, justifyContent: 'center' })
 
   // Graph replay transport buttons all share uniform secondary pill chrome alongside Play.
   await ui.press({ key: 'tab-graph' })
@@ -12788,14 +12822,17 @@ test('pane visual consistency: uniform member card structure across coordinator 
   }
   expect(await ui.find({ type: 'Text', text: /^Last report: READY \(#2\)$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^Its conversation is not available here\.$/ })).toBeDefined()
+  // The coordinator's card says what it owns and what the run needs of it, where a worker's has its paths and report.
+  expect(await ui.find({ type: 'Text', text: /^owns the run · 2 members$/ })).toBeDefined()
+  // This run is closed: it needs nothing of the coordinator, and the card says no more.
+  expect(await ui.find({ type: 'Text', text: /^(?:coordinating|run paused|\d+ items? to look at)$/ })).toBeUndefined()
   await ui.unmount()
 
   // Terminal renders each worker's detail once (no duplicate footer detail) while keeping coordinator's unavailable caption.
   const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  // A border costs a terminal two rows: there the tabs have no bar and a step that is off is struck through.
+  // A border costs a terminal two rows: there the tabs have no bar. A step that is off is the dimmed button there too.
   expect((await term.find({ type: 'Box', key: 'tab-bar' }))?.props.borderStyle).toBeUndefined()
-  expect(await term.find({ type: 'Box', key: 'off-run-next' })).toBeUndefined()
-  expect((await term.find({ type: 'Text', text: /^Next run ›$/ }))?.props).toMatchObject({ dimColor: true, strikethrough: true })
+  expect((await term.find({ type: 'Button', key: 'off-run-next' }))?.props.dimColor).toBe(true)
   await term.press({ key: 'tab-members' })
   expect(await term.findAll({ type: 'Text', text: /^Last report: READY \(#2\)$/ })).toHaveLength(1)
   expect(await term.findAll({ type: 'Text', text: /^Last report: READY \(#3\)$/ })).toHaveLength(1)

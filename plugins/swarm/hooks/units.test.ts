@@ -1378,6 +1378,14 @@ test('visual polish: animated emblems, progress bars, semantic icons, status dot
 
   // Progress bar clamps ratios safely, uses explicit viewBox, and animates shimmer only when requested and wide enough
   expect(progressBar(0, 'accent', true)).not.toContain('shimmer')
+  // The breathing glow lies on the used part alone: clipped to the fill, absent from an empty bar and unless asked for.
+  const breathing = progressBar(0.4, 'accent', false, 0, 200, true)
+  expect(breathing).toContain('<g clip-path="url(#bf)"><rect class="breath" x="0" y="0" width="80" height="6"')
+  expect(breathing).toContain('@keyframes sw-breath{0%,100%{opacity:0}50%{opacity:.38}}')
+  expect(breathing).toContain('@media(prefers-reduced-motion:reduce){.breath{animation:none;opacity:0}}')
+  expect(breathing).not.toContain('shimmer')
+  expect(progressBar(0, 'accent', false, 0, 200, true)).not.toContain('breath')
+  expect(progressBar(0.4, 'accent', true, 0, 200)).not.toContain('breath')
   expect(progressBar(-5, 'accent')).toContain('viewBox="0 0 200 6" width="200" height="6"')
   expect(progressBar(NaN, 'warning')).not.toContain('NaN')
   expect(progressBar(0.65, 'success', true, 120)).toContain('class="shimmer"')
@@ -2720,12 +2728,14 @@ test('bashWriteTargets extracts repository writes and ignores caches, /tmp, $TMP
   expect(bashWriteTargets('python3 /p/board.py /project/.swarm/r post w --no-ask', '/project')).toEqual({ targets: [], unreadable: false })
   expect(bashWriteTargets('echo x > src/other.ts', '/project')).toEqual({ targets: ['/project/src/other.ts'], unreadable: false })
   expect(bashWriteTargets('cd src && tee -a other.ts < /dev/null', '/project')).toEqual({ targets: ['/project/src/other.ts'], unreadable: false })
-  expect(bashWriteTargets('cp /tmp/a.txt src/b.ts', '/project')).toEqual({ targets: ['/project/src/b.ts'], unreadable: false })
+  expect(bashWriteTargets('cp /tmp/a.txt src/b.ts', '/project')).toEqual({ targets: ['/project/src/b.ts', '/project/src/b.ts/a.txt'], unreadable: false })
   expect(bashWriteTargets('sed -i "" "s/a/b/" src/c.ts', '/project')).toEqual({ targets: ['/project/src/c.ts'], unreadable: false })
   expect(bashWriteTargets('echo x > $UNKNOWN/file.ts', '/project')).toEqual({ targets: [], unreadable: true })
   expect(bashWriteTargets('echo x>src/other.ts', '/project')).toEqual({ targets: ['/project/src/other.ts'], unreadable: false })
   expect(bashWriteTargets("echo x > .s'warm'/r/members.json", '/project')).toEqual({ targets: ['/project/.swarm/r/members.json'], unreadable: false })
-  expect(bashWriteTargets('mv src/bob/b.ts src/alice/b.ts', '/project')).toEqual({ targets: ['/project/src/bob/b.ts', '/project/src/alice/b.ts'], unreadable: false })
+  expect(bashWriteTargets('mv src/bob/b.ts src/alice/b.ts', '/project')).toEqual({
+    targets: ['/project/src/bob/b.ts', '/project/src/alice/b.ts', '/project/src/alice/b.ts/b.ts'], unreadable: false, trees: ['/project/src/bob/b.ts', '/project/src/alice/b.ts/b.ts'],
+  })
   expect(bashWriteTargets('chmod 755 src/owned.ts', '/project')).toEqual({ targets: ['/project/src/owned.ts'], unreadable: false })
   expect(bashWriteTargets('cd /tmp/missing || echo x > src/other.ts', '/project')).toEqual({ targets: ['/project/src/other.ts', '/tmp/missing/src/other.ts'], unreadable: false })
   expect(bashWriteTargets('echo x > allowed/link/../file.ts', '/project')).toEqual({ targets: ['/project/allowed/link/../file.ts'], unreadable: false })
@@ -2746,22 +2756,47 @@ test('bashWriteTargets reads every redirection form and the commands that write'
   expect(read('echo "a > b" \\> c')).toEqual({ targets: [], unreadable: false })
   expect(read('sed -n 1p src/o.ts && grep -rn x src')).toEqual({ targets: [], unreadable: false })
   expect(read('install -d src/a src/b')).toEqual({ targets: ['/project/src/a', '/project/src/b'], unreadable: false })
-  expect(read('mv -t src/dest src/a.ts')).toEqual({ targets: ['/project/src/a.ts', '/project/src/dest'], unreadable: false })
-  expect(read('find src/gen -name "*.ts" -delete')).toEqual({ targets: ['/project/src/gen'], unreadable: false })
+  expect(read('mv -t src/dest src/a.ts')).toEqual({
+    targets: ['/project/src/a.ts', '/project/src/dest', '/project/src/dest/a.ts'], unreadable: false, trees: ['/project/src/a.ts', '/project/src/dest/a.ts'],
+  })
+  expect(read('find src/gen -name "*.ts" -delete')).toEqual({ targets: ['/project/src/gen'], unreadable: false, trees: ['/project/src/gen'] })
   expect(read('find src -name x -exec rm {} +').targets).toContain('/project/src')
   expect(read('find src -name x -exec grep y {} +')).toEqual({ targets: [], unreadable: false })
-  expect(read('git checkout HEAD -- src/a.ts src/b.ts')).toEqual({ targets: ['/project/src/a.ts', '/project/src/b.ts'], unreadable: false })
-  expect(read('git restore --staged src/a.ts && git rm -q src/b.ts')).toEqual({ targets: ['/project/src/a.ts', '/project/src/b.ts'], unreadable: false })
-  expect(read('git -c core.pager=cat mv src/a.ts src/b.ts')).toEqual({ targets: ['/project/src/a.ts', '/project/src/b.ts'], unreadable: false })
+  const files = ['/project/src/a.ts', '/project/src/b.ts']
+  expect(read('git checkout HEAD -- src/a.ts src/b.ts')).toEqual({ targets: files, unreadable: false, trees: files })
+  expect(read('git restore --staged src/a.ts && git rm -q src/b.ts')).toEqual({ targets: files, unreadable: false, trees: files })
+  expect(read('git -c core.pager=cat mv src/a.ts src/b.ts')).toEqual({ targets: files, unreadable: false, trees: files })
   expect(read('git checkout -b topic && git status && git log -- src/a.ts')).toEqual({ targets: [], unreadable: false })
   expect(read('git -C /elsewhere checkout -- src/a.ts')).toEqual({ targets: [], unreadable: true })
   expect(read('echo x > "$TMPDIR/a" && mkdir -p ${TMPDIR}/b')).toEqual({ targets: [], unreadable: false })
   expect(read('echo x > $TMPDIR/../a').unreadable).toBe(true)
+  // Only `$TMPDIR` and `${TMPDIR}` stand for the temporary folder: `${TMPDIR/pat/repl}` and the like expand to anything.
+  expect(read('echo x > "$TMPDIR/out.log" && echo y > ${TMPDIR}/x')).toEqual({ targets: [], unreadable: false })
+  for (const command of ['echo x > "${TMPDIR/#*//project}/src/other.ts"', 'echo x > ${TMPDIR/#*//project}/src/other.ts', 'echo x > "${TMPDIR:-x}/a"', 'echo x > $TMPDIRX/a', 'echo x > "$TMPDIRX/a"']) {
+    expect([command, read(command).unreadable]).toEqual([command, true])
+  }
   expect(read('echo x > src/$TMPDIR/a').unreadable).toBe(true)
   expect(read(`perl -pi -e 's/a/b/' src/o.ts`)).toEqual({ targets: ['/project/src/o.ts'], unreadable: false })
   expect(read('sed -i.bak s/a/b/ src/o.ts')).toEqual({ targets: ['/project/src/o.ts'], unreadable: false })
-  expect(read('chown -R me:staff src/o.ts')).toEqual({ targets: ['/project/src/o.ts'], unreadable: false })
-  expect(read('cp -t src/dest a b')).toEqual({ targets: ['/project/src/dest'], unreadable: false })
+  expect(read('chown -R me:staff src/o.ts')).toEqual({ targets: ['/project/src/o.ts'], unreadable: false, trees: ['/project/src/o.ts'] })
+  // A mode that starts with "-" is the mode, not an option: the file after it is still written.
+  expect(read('chmod -x f')).toEqual({ targets: ['/project/f'], unreadable: false })
+  expect(read('chmod -R 755 d')).toEqual({ targets: ['/project/d'], unreadable: false, trees: ['/project/d'] })
+  expect(read('chmod -R -x dir')).toEqual({ targets: ['/project/dir'], unreadable: false, trees: ['/project/dir'] })
+  expect(read('chmod -rwx f g')).toEqual({ targets: ['/project/f', '/project/g'], unreadable: false })
+  expect(read('chmod --reference=a b')).toEqual({ targets: ['/project/b'], unreadable: false })
+  expect(read('chmod -- -x f')).toEqual({ targets: ['/project/f'], unreadable: false })
+  expect(read('cp -t src/dest a b')).toEqual({ targets: ['/project/src/dest', '/project/src/dest/a', '/project/src/dest/b'], unreadable: false })
+  // A destination may be a folder: each source is named where it lands there, and a folder tree where the command takes trees.
+  expect(read('cp a b src/dest/')).toEqual({ targets: ['/project/src/dest/', '/project/src/dest/a', '/project/src/dest/b'], unreadable: false })
+  expect(read('cp -r a src/dest')).toEqual({ targets: ['/project/src/dest', '/project/src/dest/a'], unreadable: false, trees: ['/project/src/dest/a'] })
+  expect(read('rm -rf src/dest')).toEqual({ targets: ['/project/src/dest'], unreadable: false, trees: ['/project/src/dest'] })
+  expect(read('rm src/dest')).toEqual({ targets: ['/project/src/dest'], unreadable: false })
+  expect(read('install a src/dest').targets).toEqual(['/project/src/dest', '/project/src/dest/a'])
+  expect(read('ln -s x src/dest').targets).toEqual(['/project/src/dest', '/project/src/dest/x'])
+  expect(read('mkdir -p src/dest')).toEqual({ targets: ['/project/src/dest'], unreadable: false })
+  expect(read('cp src/*.ts src/dest').unreadable).toBe(true)
+  expect(read('cp $F src/dest').unreadable).toBe(true)
   for (const command of ['ls | xargs rm', 'rm -f src/*.orig', 'touch ~/x', 'export TMPDIR=/project/src; echo x > $TMPDIR/a']) {
     expect([command, read(command).unreadable]).toEqual([command, true])
   }

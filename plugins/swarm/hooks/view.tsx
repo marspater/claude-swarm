@@ -64,18 +64,17 @@ export type RichRenderEvent = Extract<AnyRenderEvent, { surface: 'desktop' | 'vs
 export type AnyRenderEvent = ResolveInput
 
 /**
- * The pane's controls come in four looks, so that what a thing does shows before it is pressed:
- * - an action is a filled pill (`pillButton`), primary when it is the step to take or a toggle that is on;
- * - a step that cannot be taken now is the same pill's outline, empty (`disabledControl`);
- * - a tab is a pill inside the one bordered bar that holds the tabs (`TAB_BAR`);
- * - a label that does nothing has no outline and no fill.
+ * The pane's controls share one pill, so every one has the same height and chrome:
+ * - an action is the pill (`pillButton`), primary when it is the step to take or a toggle that is on;
+ * - a step that cannot be taken now is the same pill, dimmed (`disabledControl`);
+ * - a tab is a pill inside the one bordered bar that holds the tabs, centred (`TAB_BAR`);
+ * - a label that does nothing has no pill at all.
  */
-export const TAB_BAR = { borderStyle: 'round', borderColor: 'subtle', borderDimColor: true, paddingX: 'xs', paddingY: 'xs' } as const
+export const TAB_BAR = { borderStyle: 'round', borderColor: 'subtle', borderDimColor: true, paddingX: 'xs', paddingY: 'xs', justifyContent: 'center' } as const
 
 /**
- * Compact pill button for toolbars and card actions, so every action shares one height and chrome. TONE marks the two
- * that are not like the others beside them: `caution` stops something that runs (Pause run), `quiet` only puts the
- * pane away (Close).
+ * Compact pill button for toolbars and card actions. TONE `caution` marks the one that stops something that runs
+ * (Pause run).
  */
 export function pillButton(
   $: EngineInterface,
@@ -85,37 +84,28 @@ export function pillButton(
     label: string
     onPress: () => void | Promise<unknown>
     variant?: 'primary' | 'secondary'
-    tone?: 'caution' | 'quiet'
+    tone?: 'caution'
   },
 ) {
   const { Button, Text } = $.ui.resolve(e)
   return (
     <Button key={props.key} variant={props.variant ?? 'secondary'} label={props.label} onPress={props.onPress}>
-      {props.tone === 'caution'
-        ? <Text size="caption" weight="medium" color="warning">{props.label}</Text>
-        : <Text size="caption" weight="medium" dimColor={props.tone === 'quiet'}>{props.label}</Text>}
+      <Text size="caption" weight="medium" color={props.tone === 'caution' ? 'warning' : undefined}>{props.label}</Text>
     </Button>
   )
 }
 
 /**
- * A step that cannot be taken now: the outline of the pill it becomes, empty, its label dimmed. A label that does
- * nothing has no outline and an available step is filled, so the three never read alike. In a terminal a border costs
- * two rows, so the label is struck through there instead.
+ * A step that cannot be taken now: the pill it is when it can, dimmed, and pressing it does nothing. It is the host's
+ * own button, so it is exactly as tall as the pills beside it: an outline drawn around the label came out taller.
+ * Its key is `off-<key>`, so nothing looking for the step itself finds a button to press.
  */
 export function disabledControl($: EngineInterface, e: AnyRenderEvent, key: string, label: string) {
-  const { Box, Text } = $.ui.resolve(e)
-  if (e.surface === 'terminal') {
-    return (
-      <Box paddingX="xs" alignItems="center">
-        <Text key={key} size="caption" dimColor strikethrough>{label}</Text>
-      </Box>
-    )
-  }
+  const { Button, Text } = $.ui.resolve(e)
   return (
-    <Box key={`off-${key}`} paddingX="sm" alignItems="center" borderStyle="round" borderColor="subtle" borderDimColor>
-      <Text key={key} size="caption" dimColor>{label}</Text>
-    </Box>
+    <Button key={`off-${key}`} variant="secondary" dimColor label={label} onPress={() => undefined}>
+      <Text key={key} size="caption" weight="medium" dimColor>{label}</Text>
+    </Button>
   )
 }
 

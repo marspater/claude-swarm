@@ -1208,6 +1208,13 @@ const VALUED_OPTIONS: Record<string, readonly string[]> = {
 const DIR_COMMANDS = new Set(['cd', 'pushd', 'popd'])
 // Stands for `$TMPDIR` at the start of a decoded word: the temporary folder, wherever it is, which no checkout lies in.
 const TEMP_DIR = '\u0003'
+// Leads a word its command writes as a whole tree (`rm -r dir`, `mv dir x`), where another member's claim inside it is written too.
+const TREE = '\u0004'
+const tree = (words: readonly string[]): string[] => words.map(w => TREE + w)
+const optional = <T>(words: T[] | undefined, f: (w: T[]) => string[]): string[] | undefined => words && f(words)
+// The length of the `$TMPDIR` or `${TMPDIR}` that opens WORD at AT and ends at "/" or the end of the word; 0 for any other `$` form.
+// Matches "$TMPDIR/a", "${TMPDIR}"; rejects "${TMPDIR/#*//p}", "${TMPDIR:-x}", "$TMPDIRX".
+const tmpDirLength = (word: string, at: number): number => /^(?:\$TMPDIR|\$\{TMPDIR\})(?=\/|$)/.exec(word.slice(at))?.[0].length ?? 0
 // A word that changes the shell's folder, wherever a command may start: "cd x", "{ cd x", "f(){ cd x", "a && pushd b";
 // not "abcd", "src/cd/x" or "cd.ts". Over-reads "echo cd": the command is then refused, never let through.
 // https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5B%5Cs%3B%26%7C%28%7B%21%5D%29%28%3F%3Acd%7Cpushd%7Cpopd%29%28%3F%3D%5B%5Cs%3B%26%7C%29%5D%7C%24%29&flags=gm&testString=cd%20x%0A%7B%20cd%20x%0Af%28%29%7B%20cd%20x%0Aa%20%26%26%20pushd%20b%0Aabcd%0Asrc%2Fcd%2Fx%0Acd.ts
@@ -1234,10 +1241,10 @@ function decodeShellWord(word: string): { value: string; unreadable: boolean } {
           out += word[i + 1]!
           i += 2
         } else if (c === '$' || c === '`') {
-          if (c === '$' && /^\$\{?TMPDIR\}?(?:\/|$)/.test(word.slice(i))) {
-            const m = /^\$\{?TMPDIR\}?/.exec(word.slice(i))!
+          const n = tmpDirLength(word, i)
+          if (n > 0) {
             out += TEMP_DIR
-            i += m[0].length
+            i += n
           } else {
             unreadable = true
             i++
@@ -1253,10 +1260,9 @@ function decodeShellWord(word: string): { value: string; unreadable: boolean } {
       if (i + 1 >= word.length) return { value: '', unreadable: true }
       out += word[i + 1]!
       i += 2
-    } else if (ch === '$' && /^\$\{?TMPDIR\}?(?:\/|$)/.test(word.slice(i))) {
-      const m = /^\$\{?TMPDIR\}?/.exec(word.slice(i))!
+    } else if (tmpDirLength(word, i) > 0) {
       out += TEMP_DIR
-      i += m[0].length
+      i += tmpDirLength(word, i)
     } else if (/[$`~*?[{]/.test(ch)) {
       unreadable = true
       i++
@@ -1360,18 +1366,46 @@ function splitOptions(rest: readonly string[], valued: readonly string[] = []): 
   return { operands, values }
 }
 
-/** What `mv`, `cp`, `ln` and `install` write: the destination, and for `mv` its sources too, which it removes. */
+// An option that makes a command take whole trees: "-r", "-Rf", "-a", "--recursive". Over-reads a file named "-r" after `--`.
+const RECURSIVE = /^(?:-[A-Za-z]*[rRa][A-Za-z]*|--recursive|--archive)$/
+
+/**
+ * What `mv`, `cp`, `ln` and `install` write: the destination, and the file each source lands on there (the guard cannot
+ * tell a folder from a file, so both are named); for `mv` its sources too, which it removes.
+ */
 function destinations(cmd: string, rest: readonly string[]): string[] {
   const { operands, values } = splitOptions(rest, ['-t', '--target-directory'])
   const into = values.get('-t') ?? values.get('--target-directory')
-  if (cmd === 'mv') {
-    if (into !== undefined) return [...operands, into]
-    return operands.length >= 2 ? operands : []
-  }
-  if (into !== undefined) return [into]
   // `install -d` makes every folder it names.
-  if (cmd === 'install' && rest.some(w => /^-[A-Za-z]*d/.test(w) || w === '--directory')) return operands
-  return operands.length >= 2 ? [operands.at(-1)!] : []
+  if (into === undefined && cmd === 'install' && rest.some(w => /^-[A-Za-z]*d/.test(w) || w === '--directory')) return operands
+  const sources = into === undefined ? operands.slice(0, -1) : operands
+  const dest = into ?? operands.at(-1)
+  if (dest === undefined || (into === undefined && operands.length < 2)) return []
+  // A glob or variable in a source's name stays in the word, so the target is read as unreadable.
+  const landed = sources.map(src => `${dest.replace(/\/+$/, '')}/${baseName(src.replace(/\/+$/, ''))}`)
+  const trees = cmd === 'mv' || (cmd === 'cp' && rest.some(w => RECURSIVE.test(w)))
+  return [...(cmd === 'mv' ? tree(sources) : []), dest, ...(trees ? tree(landed) : landed)]
+}
+
+/** The files `chmod` or `chown` changes: its words without the flags and the mode or owner (which `--reference` replaces). */
+function modeOperands(rest: readonly string[]): string[] {
+  const files: string[] = []
+  let needsMode = true
+  for (let j = 0; j < rest.length; j++) {
+    const word = rest[j]!
+    if (word === '--') {
+      files.push(...rest.slice(j + (needsMode ? 2 : 1)))
+      break
+    }
+    if (word === '--reference' || word.startsWith('--reference=')) {
+      needsMode = false
+      if (word === '--reference') j++
+    // Only the known flags are skipped: "-x" or "-rwx" is the mode.
+    } else if (/^-[RHLPfhvc]+$/.test(word) || /^--[a-z-]+(?:=.*)?$/.test(word)) continue
+    else if (needsMode) needsMode = false
+    else files.push(word)
+  }
+  return rest.some(w => /^(?:-[RHLPfhvc]*R[RHLPfhvc]*|--recursive)$/.test(w)) ? tree(files) : files
 }
 
 /** The files `sed -i` or `perl -i` rewrites, or undefined when it edits none in place. */
@@ -1418,14 +1452,16 @@ function findRoots(rest: readonly string[]): string[] | undefined {
 
 /** The operands CMD writes among REST, or undefined when CMD is no command read here. */
 function writeOperands(cmd: string, rest: readonly string[]): string[] | undefined {
-  if (SINGLE_TARGET_CMDS.has(cmd)) return splitOptions(rest, VALUED_OPTIONS[cmd]).operands
-  // The first operand is the mode or the owner.
-  if (MODE_TARGET_CMDS.has(cmd)) return splitOptions(rest).operands.slice(1)
+  if (SINGLE_TARGET_CMDS.has(cmd)) {
+    const operands = splitOptions(rest, VALUED_OPTIONS[cmd]).operands
+    return cmd === 'rm' && rest.some(w => RECURSIVE.test(w)) ? tree(operands) : operands
+  }
+  if (MODE_TARGET_CMDS.has(cmd)) return modeOperands(rest)
   if (cmd === 'mv' || DEST_TARGET_CMDS.has(cmd)) return destinations(cmd, rest)
   if (cmd === 'dd') return rest.filter(w => w.startsWith('of=')).map(w => w.slice(3))
   if (cmd === 'sed' || cmd === 'perl') return editedInPlace(rest)
-  if (cmd === 'git') return gitFiles(rest)
-  if (cmd === 'find') return findRoots(rest)
+  if (cmd === 'git') return optional(gitFiles(rest), tree)
+  if (cmd === 'find') return optional(findRoots(rest), tree)
   return undefined
 }
 
@@ -1454,17 +1490,21 @@ function changesDir(stmt: Statement): boolean {
  * `unreadable`: a target is no literal path, or is relative to a folder this cannot follow. Only `cd <literal>`
  * statements that lead the command are followed, each to the folder it names and, where it may have failed, to the
  * one before it; any other change of folder leaves every relative target unreadable. A target under `$TMPDIR` is no checkout's and is left out.
+ * `trees`, when any: the targets written as a whole folder (`rm -r`, `mv`, `chmod -R`, `find -delete`, `git rm`), whose claimed files inside are written too.
  */
-export function bashWriteTargets(command: string, cwd: string): { targets: string[]; unreadable: boolean } {
+export function bashWriteTargets(command: string, cwd: string): { targets: string[]; unreadable: boolean; trees?: string[] } {
   type Dirs = ReadonlySet<string | undefined>
   const targets: string[] = []
+  const trees: string[] = []
   const scripts = scriptsRun(command)
   // A command that sets TMPDIR writes wherever it says.
   let unreadable = scripts.includes(UNREAD) || /\bTMPDIR=/.test(command)
-  const add = (raw: string, dirs: Dirs) => {
-    const res = resolveBashTarget(raw, dirs)
+  const add = (word: string, dirs: Dirs) => {
+    const whole = word.startsWith(TREE)
+    const res = resolveBashTarget(whole ? word.slice(1) : word, dirs)
     if (res.unreadable) unreadable = true
     targets.push(...res.paths)
+    if (whole) trees.push(...res.paths)
   }
   const collect = (stmt: Statement, dirs: Dirs) => {
     if (stmt.unread) { unreadable = true; return }
@@ -1501,5 +1541,5 @@ export function bashWriteTargets(command: string, cwd: string): { targets: strin
     if (stmt.next !== '&&' && stmt.next !== '|') dirs = new Set([...dirs, ...failed])
   }
   for (const stmt of nested) collect(stmt, isLost ? nowhere : everywhere)
-  return { targets: [...new Set(targets)], unreadable }
+  return { targets: [...new Set(targets)], unreadable, ...(trees.length > 0 ? { trees: [...new Set(trees)] } : {}) }
 }

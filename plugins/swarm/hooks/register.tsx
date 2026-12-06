@@ -1109,7 +1109,8 @@ type MemberCall = { agentId: string; tool: string; target: string; command: stri
 /**
  * What the roster says of one file a member writes: a refusal, or nothing. RAW_TARGET is an Edit, Write or NotebookEdit
  * path, or with VIA_BASH one target `bashWriteTargets` read off a Bash command: that one may lie in a cache or
- * build-output folder outside the member's paths=, and a refusal names how to ask for the file.
+ * build-output folder outside the member's paths=, and a refusal names how to ask for the file. IS_TREE: the command
+ * writes the whole folder, so a claim inside it is refused too.
  */
 async function checkMemberWritePath(
   $: EngineInterface,
@@ -1122,6 +1123,7 @@ async function checkMemberWritePath(
   cwd: string,
   rawTarget: string,
   viaBash = false,
+  isTree = false,
 ): Promise<{ deny?: string }> {
   if (!rawTarget || !cwd) return {}
   const normCwd = normalizePath(cwd)
@@ -1211,7 +1213,8 @@ async function checkMemberWritePath(
       // Exactly the members the board's claimed_twice ignores.
       if (other.role !== 'worker' || other.killed || other.writes === '0' || other.consult === '1' ||
           ['explorer', 'investigator', 'architect'].includes(other.profile ?? '')) continue
-      const claimed = isOutside ? undefined : parsePaths(other.paths).find(p => pathCovers(p, rel))
+      // A tree (`rm -r src`) also writes every claimed file inside it.
+      const claimed = isOutside ? undefined : parsePaths(other.paths).find(p => pathCovers(p, rel) || (isTree && (rel === '' || pathCovers(rel, p))))
       if (claimed) {
         return { deny: `Path "${rel}" is claimed by @${otherName} (paths=${claimed}), so @${memberName} cannot edit it.${askHint}` }
       }
@@ -1260,13 +1263,13 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
       // coordinator's folder when that is a worktree too ("/app/.claude/worktrees/c" → "/app").
       const main = /^(.+?)\/\.claude\/worktrees\/[^/]+/.exec(cwd)?.[1] ?? cwd
       const shellCwd = isIsolated ? `${main}/.claude/worktrees/agent-${member.id ?? call.agentId}` : cwd
-      const { targets, unreadable } = bashWriteTargets(command, shellCwd)
+      const { targets, unreadable, trees = [] } = bashWriteTargets(command, shellCwd)
       // Refused for every member: an unread target may be `.swarm/`, another member's claim or another worktree.
       if (unreadable) {
         return { deny: `@${memberName} ran a Bash command that writes a file the guard cannot name: a path with a variable, a glob, \`~\` or a substitution, or one relative to a folder it cannot follow (a \`cd\` after the first command or inside a group, \`pushd\`, a nested script). Write to a literal path, absolute or after a leading \`cd <folder> &&\`${member.role === 'verifier' || member.writes === '0' ? '' : `; ask for a file outside your paths= with \`BOARD post ${memberName} --ask --needs=<file>\``}.` }
       }
       for (const target of targets) {
-        const checked = await checkMemberWritePath($, call, memberName, member, members, isIsolated, isShared, cwd, target, true)
+        const checked = await checkMemberWritePath($, call, memberName, member, members, isIsolated, isShared, cwd, target, true, trees.includes(target))
         if (checked.deny !== undefined) return checked
       }
     }
@@ -6735,6 +6738,14 @@ export const register: Register = on => {
           member.owns === '' ? '' : `owns ${member.owns}`,
           member.depends.length === 0 ? '' : `after ${member.depends.map(name => `@${name}`).join(', ')}`,
         ].filter(part => part !== '').join(' · ')
+        // The coordinator owns no files and reports to nobody, so its card says what it has instead: the run, and
+        // what the run needs of it now. Without them its card had one line and no status where every other has both.
+        const isCoordinator = member.role === 'coordinator'
+        const planLine = isCoordinator ? `owns the run · ${counted(shown.members.filter(other => other.role !== 'coordinator').length, 'member')}` : plan
+        const detail = member.detail !== '' || !isCoordinator || shown.isClosed ? member.detail
+          : shown.isPaused ? 'run paused'
+            : shown.attention.length > 0 ? `${counted(shown.attention.length, 'item')} to look at`
+              : 'coordinating'
 
         // The coordinator's conversation is this session's main one, and only for a run it drives or drove.
         const canOpenTalk = member.role === 'coordinator' ? hasMainTalk : member.id !== undefined && member.status !== 'killed'
@@ -6750,8 +6761,10 @@ export const register: Register = on => {
               : member.detail.includes('PARTIAL PASS') || member.detail.includes('Partial pass') || member.detail.includes('REVISE') || member.detail.includes('SHUTDOWN') ? 'warning'
                 : undefined)
           : isBroken || member.status === 'killed' ? 'error'
-            : member.detail === 'reported ready' ? 'success'
+            : detail === 'reported ready' || detail === 'coordinating' ? 'success'
               : 'warning'
+        const detailIcon = !isCoordinator || detail === member.detail ? detailIconOf(detail, member.status, isBroken)
+          : detail === 'coordinating' ? 'ready' : shown.isPaused ? 'paused' : 'warn'
         const identity = (
           <Text wrap="truncate-end">
             <Text weight="semibold" color={hue} strikethrough={member.status === 'killed'}>@{member.name}</Text>
@@ -6782,14 +6795,14 @@ export const register: Register = on => {
         // Rich surfaces render an exact 2-line context block (padded with non-breaking space when fewer)
         // and place detail/verdict aligned opposite the action pills in the footer so every card border shares
         // the exact same compact height as @coordinator across all window widths.
-        const detailInBody = member.detail !== '' && showCoordinatorUnavailable
-        const showFooterDetail = HeaderArt !== undefined && member.detail !== '' && !detailInBody
+        const detailInBody = detail !== '' && showCoordinatorUnavailable
+        const showFooterDetail = HeaderArt !== undefined && detail !== '' && !detailInBody
         const handoverFile = typeof member.handover === 'number' && member.handover > 0
           ? `${shown.dir}/handovers/${member.name}-${member.handover}.json`
           : undefined
         const contextRows: { key: string; text: string; color?: typeof detailColor; dim?: boolean; tabular?: boolean }[] = []
-        if (detailInBody) contextRows.push({ key: 'detail', text: member.detail, color: detailColor, dim: member.status === 'closed' && detailColor === undefined })
-        if (member.status !== 'killed' && plan !== '') contextRows.push({ key: 'plan', text: plan, dim: true })
+        if (detailInBody) contextRows.push({ key: 'detail', text: detail, color: detailColor, dim: member.status === 'closed' && detailColor === undefined })
+        if (member.status !== 'killed' && planLine !== '') contextRows.push({ key: 'plan', text: planLine, dim: true })
         if (last !== undefined) contextRows.push({ key: 'last', text: `#${last.seq}${summaryLines ? `  ${summaryLines}` : ''}`, dim: true, tabular: true })
         const bodyLimit = handoverFile ? 1 : 2
         const visibleRows = HeaderArt ? contextRows.slice(0, bodyLimit) : contextRows
@@ -6798,10 +6811,10 @@ export const register: Register = on => {
         const footerStatus = showFooterDetail ? (
           <Box key={`detail-${member.name}`} flexDirection="row" alignItems="center" columnGap="xs" flexShrink={1} minWidth={0}>
             <Box flexShrink={0}>
-              <HeaderArt source={semanticIcon(detailIconOf(member.detail, member.status, isBroken))} alt={member.detail} width={12} height={12} />
+              <HeaderArt source={semanticIcon(detailIcon)} alt={detail} width={12} height={12} />
             </Box>
             <Text size="caption" weight="semibold" color={detailColor} dimColor={member.status === 'closed' && detailColor === undefined} wrap="truncate-end">
-              {member.detail}
+              {detail}
             </Text>
           </Box>
         ) : showCoordinatorUnavailable ? (
@@ -6841,8 +6854,8 @@ export const register: Register = on => {
               </Box>
             ) : identity}
             {!HeaderArt && status}
-            {!HeaderArt && member.detail !== '' && (
-              <Text color={detailColor} dimColor={member.status === 'closed' && detailColor === undefined} wrap="truncate-end">{member.detail}</Text>
+            {!HeaderArt && detail !== '' && (
+              <Text color={detailColor} dimColor={member.status === 'closed' && detailColor === undefined} wrap="truncate-end">{detail}</Text>
             )}
             {HeaderArt && (
               <Box key={`body-${member.name}`} flexDirection="column" gap="xs" minWidth={0}>
@@ -6862,7 +6875,7 @@ export const register: Register = on => {
                 ))}
               </Box>
             )}
-            {!HeaderArt && member.status !== 'killed' && plan !== '' && <Text size="caption" dimColor wrap="truncate-end">{plan}</Text>}
+            {!HeaderArt && member.status !== 'killed' && planLine !== '' && <Text size="caption" dimColor wrap="truncate-end">{planLine}</Text>}
             {!HeaderArt && last !== undefined && (
               <Text size="caption" dimColor tabular wrap="truncate-end">
                 {`#${last.seq}${summaryLines ? `  ${summaryLines}` : ''}`}
@@ -7179,7 +7192,7 @@ export const register: Register = on => {
               <Box flexDirection="row" alignItems="center" columnGap="xs">
                 <Box flexShrink={0}>
                   <HeaderArt
-                    source={progressBar(budgetRatio, budgetTone, isHeaderLive && total > 0, budgetOffset, budgetBarWidth)}
+                    source={progressBar(budgetRatio, budgetTone, isHeaderLive && total > 0, budgetOffset, budgetBarWidth, total > 0 && !shown.isClosed)}
                     alt={`Token budget ${Math.round(budgetRatio * 100)}%`}
                     width={budgetBarWidth}
                     height={6}
@@ -7224,7 +7237,7 @@ export const register: Register = on => {
               onPress: async () => { await browse($, 0); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) },
             })}
           </Box>
-          {pillButton($, e, { key: 'pane-close', label: 'Close', tone: 'quiet', onPress: () => void $.ui.close({ id: PANE }).catch(() => undefined) })}
+          {pillButton($, e, { key: 'pane-close', label: 'Close', onPress: () => void $.ui.close({ id: PANE }).catch(() => undefined) })}
         </Box>
         {HeaderArt && (
           <Box marginTop="xs" alignItems="center">
