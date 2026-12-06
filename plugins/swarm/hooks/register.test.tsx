@@ -12769,13 +12769,15 @@ test('pane visual consistency: uniform member card structure across coordinator 
   }
   expect(await ui.find({ type: 'Button', key: 'run-next' })).toBeUndefined()
   // A step that is off is the same pill as the others, dimmed: the host's own button, so no taller than its neighbours.
-  expect((await ui.find({ type: 'Button', key: 'off-run-next' }))?.props).toMatchObject({ variant: 'secondary', dimColor: true })
+  // The outline is as tall as a pill only without the vertical padding the app gives a bordered box.
+  expect((await ui.find({ type: 'Box', key: 'off-run-next' }))?.props).toMatchObject({ borderStyle: 'single', paddingY: 0, minHeight: 1.4 })
+  expect(await ui.find({ type: 'Button', key: 'off-run-next' })).toBeUndefined()
   expect((await ui.find({ type: 'Text', text: /^Next run ›$/ }))?.props.dimColor).toBe(true)
   // An action is never dimmed: a dim Close read as one that was off.
   for (const key of ['run-prev', 'run-export', 'pane-close']) expect((await ui.find({ type: 'Button', key }))?.props.dimColor).toBeUndefined()
   expect((await ui.find({ type: 'Text', text: /^Close$/ }))?.props.dimColor).toBeUndefined()
   // The tabs sit in one bordered bar of their own, centred.
-  expect((await ui.find({ type: 'Box', key: 'tab-bar' }))?.props).toMatchObject({ borderStyle: 'round', borderDimColor: true, justifyContent: 'center' })
+  expect((await ui.find({ type: 'Box', key: 'tab-bar' }))?.props).toMatchObject({ borderStyle: 'round', borderDimColor: true, alignSelf: 'center', paddingX: 0.5, paddingY: 0.35 })
 
   // Graph replay transport buttons all share uniform secondary pill chrome alongside Play.
   await ui.press({ key: 'tab-graph' })

@@ -70,7 +70,10 @@ export type AnyRenderEvent = ResolveInput
  * - a tab is a pill inside the one bordered bar that holds the tabs, centred (`TAB_BAR`);
  * - a label that does nothing has no pill at all.
  */
-export const TAB_BAR = { borderStyle: 'round', borderColor: 'subtle', borderDimColor: true, paddingX: 'xs', paddingY: 'xs', justifyContent: 'center' } as const
+// Half a character and a third of a row unit are both about 3px: the border sits just outside the first and last tab,
+// and `alignSelf` keeps the box as wide as its tabs instead of the pane.
+export const TAB_BAR = { borderStyle: 'round', borderColor: 'subtle', borderDimColor: true, paddingX: 0.5, paddingY: 0.35, alignSelf: 'center', justifyContent: 'center' } as const
+export const DISABLED_PILL = { borderStyle: 'single', borderColor: 'subtle', paddingX: 'md', paddingY: 0, minHeight: 1.4, flexShrink: 0, alignSelf: 'center', alignItems: 'center', justifyContent: 'center' } as const
 
 /**
  * Compact pill button for toolbars and card actions. TONE `caution` marks the one that stops something that runs
@@ -96,16 +99,20 @@ export function pillButton(
 }
 
 /**
- * A step that cannot be taken now: the pill it is when it can, dimmed, and pressing it does nothing. It is the host's
- * own button, so it is exactly as tall as the pills beside it: an outline drawn around the label came out taller.
- * Its key is `off-<key>`, so nothing looking for the step itself finds a button to press.
+ * A step that cannot be taken now: an empty outline the size of the pill it is when it can. In the app a bordered box
+ * pads itself 12px above and below unless told otherwise, and a pill is 1.75rem tall beside a 1.25rem line: so no
+ * vertical padding, 1.4 lines high, the pill's own side padding and corner (`single`; `round` is rounder than a pill).
+ * A terminal draws no such outline, so there it is the host's button, dimmed. The key is `off-<key>`, so nothing
+ * looking for the step itself finds a button to press.
  */
 export function disabledControl($: EngineInterface, e: AnyRenderEvent, key: string, label: string) {
-  const { Button, Text } = $.ui.resolve(e)
+  const { Box, Button, Text } = $.ui.resolve(e)
+  const text = <Text key={key} size="caption" weight="medium" dimColor>{label}</Text>
+  if (e.surface === 'terminal') {
+    return <Button key={`off-${key}`} variant="secondary" dimColor label={label} onPress={() => undefined}>{text}</Button>
+  }
   return (
-    <Button key={`off-${key}`} variant="secondary" dimColor label={label} onPress={() => undefined}>
-      <Text key={key} size="caption" weight="medium" dimColor>{label}</Text>
-    </Button>
+    <Box key={`off-${key}`} {...DISABLED_PILL}>{text}</Box>
   )
 }
 
