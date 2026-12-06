@@ -73,7 +73,10 @@ export type AnyRenderEvent = ResolveInput
 // Half a character and a third of a row unit are both about 3px: the border sits just outside the first and last tab,
 // and `alignSelf` keeps the box as wide as its tabs instead of the pane.
 export const TAB_BAR = { borderStyle: 'round', borderColor: 'subtle', borderDimColor: true, paddingX: 0.5, paddingY: 0.35, alignSelf: 'center', justifyContent: 'center' } as const
-export const DISABLED_PILL = { borderStyle: 'single', borderColor: 'subtle', paddingX: 'md', paddingY: 0, minHeight: 1.4, flexShrink: 0, alignSelf: 'center', alignItems: 'center', justifyContent: 'center' } as const
+// A row that holds steps: `stretch` makes an outlined step as tall as the pills, whose own height is fixed. A label
+// in such a row goes through `rowLabel`, or it would sit at the top.
+export const STEP_ROW = { flexDirection: 'row', columnGap: 'xs', rowGap: 'xs', alignItems: 'stretch', flexWrap: 'wrap', minWidth: 0 } as const
+export const DISABLED_PILL = { borderStyle: 'single', borderColor: 'subtle', paddingX: 'md', paddingY: 0, minHeight: 1.25, flexShrink: 0, alignItems: 'center', justifyContent: 'center' } as const
 
 /**
  * Compact pill button for toolbars and card actions. TONE `caution` marks the one that stops something that runs
@@ -98,10 +101,17 @@ export function pillButton(
   )
 }
 
+export function rowLabel($: EngineInterface, e: AnyRenderEvent, label: string) {
+  const { Box, Text } = $.ui.resolve(e)
+  return <Box key={`label-${label}`} alignItems="center"><Text size="caption" weight="semibold" dimColor>{label}</Text></Box>
+}
+
 /**
  * A step that cannot be taken now: an empty outline the size of the pill it is when it can. In the app a bordered box
- * pads itself 12px above and below unless told otherwise, and a pill is 1.75rem tall beside a 1.25rem line: so no
- * vertical padding, 1.4 lines high, the pill's own side padding and corner (`single`; `round` is rounder than a pill).
+ * pads itself 12px above and below unless told otherwise, so it has no vertical padding and its row stretches it
+ * (`STEP_ROW`; the host has no `alignSelf: 'stretch'`) to the height the pills beside it set, whatever the app's density. `minHeight` is only the floor for
+ * a row that holds no pill, under a pill's height at every line height the app has. `single` is a pill's own corner
+ * (`round` is rounder).
  * A terminal draws no such outline, so there it is the host's button, dimmed. The key is `off-<key>`, so nothing
  * looking for the step itself finds a button to press.
  */
@@ -416,15 +426,15 @@ export function GraphControls(
             })}
           </Box>
         )}
-        <Box flexDirection="row" columnGap="xs" rowGap="xs" alignItems="center" flexWrap="wrap" minWidth={0}>
+        <Box {...STEP_ROW}>
           {hasBroadcast
             ? pillButton($, e, { key: 'expand-all', label: isExpanded ? 'Collapse @all' : 'Expand @all', variant: isExpanded ? 'primary' : 'secondary', onPress: onToggleExpand })
             : disabledControl($, e, 'expand-all', 'Expand @all')}
           {inactiveControl}
         </Box>
       </Box>
-      <Box flexDirection="row" columnGap="xs" rowGap="xs" alignItems="center" flexWrap="wrap" minWidth={0}>
-        <Text size="caption" weight="semibold" dimColor>Replay</Text>
+      <Box {...STEP_ROW}>
+        {rowLabel($, e, 'Replay')}
         {step('replay-first', 'First', index > 0 ? shown.posts[0]!.seq : undefined)}
         {step('replay-back', '‹ Prev', index > 0 ? shown.posts[index - 1]!.seq : undefined)}
         {last > 0

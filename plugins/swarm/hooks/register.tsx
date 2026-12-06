@@ -13,7 +13,7 @@ import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, secti
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
-import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, TAB_BAR } from './view'
+import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR } from './view'
 import { boardAnswer, boardCommand, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt } from './runs'
 import { turnActions, turnOutcome } from './turns'
 import { type Delivery, senderOf, HANDBACK_MIN, HANDBACK, unframed, HANDBACK_POST, type TurnEnd, keepClosingNow, type Mirrored, type HandBack, partsOf } from './handback'
@@ -7122,7 +7122,7 @@ export const register: Register = on => {
       const feedMembers = shown.members.filter(member => !hiddenSet.has(member.name) && member.posts > 0)
       body = (
         <Box flexDirection="column" marginTop="sm" gap="sm" minWidth={0}>
-          <Box flexDirection="row" columnGap="xs" rowGap="xs" alignItems="center" flexWrap="wrap" minWidth={0}>
+          <Box {...STEP_ROW}>
             {hasBroadcast
               ? pillButton($, e, { key: 'expand-all', label: isExpanded ? 'Collapse @all' : 'Expand @all', variant: isExpanded ? 'primary' : 'secondary', onPress: () => update($, expandAll, isOn => !isOn) })
               : disabledControl($, e, 'expand-all', 'Expand @all')}
@@ -7212,8 +7212,8 @@ export const register: Register = on => {
           </Box>
         )}
         <Box flexDirection="row" justifyContent="space-between" columnGap="sm" rowGap="xs" flexWrap="wrap" alignItems="center" marginTop="xs" minWidth={0}>
-          <Box flexDirection="row" columnGap="xs" rowGap="xs" flexWrap="wrap" alignItems="center" flexShrink={1} minWidth={0}>
-            <Text size="caption" weight="semibold" dimColor>Run</Text>
+          <Box {...STEP_ROW} flexShrink={1}>
+            {rowLabel($, e, 'Run')}
             {/* At an end of the history the list showed, the step is text, as a replay step that leads nowhere is. */}
             {runEdge.dir === shown.dir && runEdge.older === false
               ? disabledControl($, e, 'run-prev', '‹ Prev run')

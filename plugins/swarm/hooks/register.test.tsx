@@ -12770,7 +12770,7 @@ test('pane visual consistency: uniform member card structure across coordinator 
   expect(await ui.find({ type: 'Button', key: 'run-next' })).toBeUndefined()
   // A step that is off is the same pill as the others, dimmed: the host's own button, so no taller than its neighbours.
   // The outline is as tall as a pill only without the vertical padding the app gives a bordered box.
-  expect((await ui.find({ type: 'Box', key: 'off-run-next' }))?.props).toMatchObject({ borderStyle: 'single', paddingY: 0, minHeight: 1.4 })
+  expect((await ui.find({ type: 'Box', key: 'off-run-next' }))?.props).toMatchObject({ borderStyle: 'single', paddingY: 0 })
   expect(await ui.find({ type: 'Button', key: 'off-run-next' })).toBeUndefined()
   expect((await ui.find({ type: 'Text', text: /^Next run ›$/ }))?.props.dimColor).toBe(true)
   // An action is never dimmed: a dim Close read as one that was off.
