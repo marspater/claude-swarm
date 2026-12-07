@@ -3338,3 +3338,37 @@ test('CodeRabbit #1 & #2: flock -c/--command inspection and runsLauncher with wr
   expect(runsVerifyChecks('timeout 10 flock /tmp/swarm.lock parallel python3 /p/verify.py /run /project ::: checks')).toBe(true)
   expect(runsVerifyChecks('python3 verify.py input.json')).toBe(false)
 })
+
+test('CodeRabbit round 2: flock post-lock -c/--command after -- and BSD sed -Ei backups', async () => {
+  const $ = mockGuardEngine()
+
+  // Finding 1: flock -- <lockfile> -c / --command still runs via shell; direct command is preserved
+  expect(scriptsRun("flock -- /tmp/l -c 'git commit -m x'")).toContain('git commit -m x')
+  expect(scriptsRun("flock -- /tmp/l --command 'git commit -m x'")).toContain('git commit -m x')
+  expect(scriptsRun("flock -- /tmp/l --command='git commit -m x'")).toContain('git commit -m x')
+  expect(scriptsRun('flock -- /tmp/l git status')).toHaveLength(1)
+
+  for (const commitCmd of [
+    "flock -- /tmp/l -c 'git commit -m x'",
+    "flock -- /tmp/l --command 'git commit -m x'",
+    "flock -- /tmp/l --command='git commit -m x'",
+  ]) {
+    expect(await commitsInSharedCheckout($, commitCmd, '/project'), commitCmd).toBe(true)
+  }
+  expect(await commitsInSharedCheckout($, 'flock -- /tmp/l git status', '/project')).toBe(false)
+
+  expect(bashWriteTargets("flock -- /tmp/l -c 'rm -rf /project/src/a.ts'", '/project').targets).toContain('/project/src/a.ts')
+  expect(bashWriteTargets("flock -- /tmp/l -c 'cd /other && rm src/a.ts'", '/project').unreadable).toBe(true)
+  expect(bashWriteTargets('flock -- /tmp/l rm /project/src/b.ts', '/project').targets).toContain('/project/src/b.ts')
+
+  // Finding 2: BSD sed -Ei treats E as a flag, not value-taking, so the next word is the backup suffix
+  const sedTargets = bashWriteTargets("sed -Ei '.bak/../../peer/file' p src/owned/a", '/project').targets
+  expect(sedTargets).toContain('/project/src/owned/a')
+  expect(sedTargets).toContain('/project/src/owned/a.bak/../../peer/file')
+
+  // Perl -E still takes a value, so -E'...' does not treat -i or a following suffix as in-place backup
+  expect(bashWriteTargets("perl -pi -E's/a/b/' /project/src/owned/a", '/project')).toEqual({
+    targets: ['/project/src/owned/a'],
+    unreadable: false,
+  })
+})

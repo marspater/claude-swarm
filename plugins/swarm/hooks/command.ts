@@ -1121,7 +1121,7 @@ function flockCommand(args: readonly string[]): string | undefined {
     const step = parseFlockCommandFlag(args, i)
     if (step.script !== undefined) return step.script
     i = step.next
-    if (args[i - 1] === '--') return undefined
+    if (args[i - 1] === '--') break
   }
   // Skip the lockfile/fd operand, then check if `-c` / `--command` follows it.
   if (i >= args.length) return undefined

@@ -291,11 +291,10 @@ async function inspectBash($: EngineInterface, command: string, cwd: string, che
         if (wrapper.fromStdin) fromStdin = true
         const start = at
         let exec = false
-        let sawDoubleDash = false
         let flockScript: string | undefined
         for (at++; words[at]?.startsWith('-') && (words[at] !== '-' || prefix === 'env');) {
           const flag = words[at++]!
-          if (flag === '--') { sawDoubleDash = true; break }
+          if (flag === '--') break
           const [, longName = '', attached] = /^--([^=]+)(?:=([\s\S]*))?$/.exec(flag) ?? []
           const index = flag.startsWith('--') ? -1 : [...flag.slice(1)].findIndex(ch => valued.includes(ch))
           // A strict wrapper's option it does not list: the command is left unread, and judged as an unknown one.
@@ -330,7 +329,7 @@ async function inspectBash($: EngineInterface, command: string, cwd: string, che
         }
         at += operands
         if (prefix === 'flock') {
-          if (flockScript === undefined && !sawDoubleDash) flockScript = flockInlineScript(words, at)?.script
+          if (flockScript === undefined) flockScript = flockInlineScript(words, at)?.script
           if (flockScript !== undefined) {
             const from = chdirs.length === 0 ? here : UNKNOWN
             return (await run(flockScript, from, depth + 1)).hit ? HIT : { hit: false, ok: here, failed: here }
@@ -783,11 +782,10 @@ function skipWrapperFlags(
 ): { at: number; changesDir: boolean } {
   let at = start + 1
   let changesDir = false
-  let sawDoubleDash = false
   let sawFlockCommand = false
   while (words[at]?.startsWith('-')) {
     const flag = words[at++]!
-    if (flag === '--') { sawDoubleDash = true; break }
+    if (flag === '--') break
     if (name === 'flock' && flockInlineScript([flag], 0)) sawFlockCommand = true
     const parsed = flag.startsWith('--')
       ? scanLongPrefixFlag(flag, name, wrapper)
@@ -796,7 +794,7 @@ function skipWrapperFlags(
     if (parsed.skipValue) at++
   }
   at += wrapper.operands ?? 0
-  if (name === 'flock' && !sawDoubleDash) {
+  if (name === 'flock') {
     if (sawFlockCommand || flockInlineScript(words, at)) at = words.length
   }
   return { at, changesDir }
@@ -1797,7 +1795,7 @@ function editedInPlace(rest: readonly string[], isSed = false): string[] | undef
  * (`-i.bak`) or BSD's empty one (`-i ''`) reads one way.
  */
 function bsdBackups(words: readonly string[], operands: readonly string[], hasScriptOption: boolean): string[] {
-  const at = words.findIndex(w => IN_PLACE.test(w) && w.endsWith(IN_PLACE_LETTER) && inPlaceSuffix(`${w}x`) !== undefined)
+  const at = words.findIndex(w => IN_PLACE.test(w) && w.endsWith(IN_PLACE_LETTER) && inPlaceSuffix(`${w}x`, true) !== undefined)
   const suffix = at < 0 ? undefined : words[at + 1]
   if (!suffix) return []
   const others = operands.filter((_, j) => j !== operands.indexOf(suffix))
