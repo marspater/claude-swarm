@@ -748,18 +748,26 @@ const prefixAssignment = (words: readonly string[], i: number): boolean => assig
  * Whether the words around board.py, at SCRIPT_AT, may hand it ACTION unseen: GNU parallel appends its `:::` arguments,
  * and a run-folder word holding a substitution, a word left unread or a value with the action splits into the action slot.
  */
-/** Whether GNU parallel launches the statement: in its command word or behind a wrapper (`nice -n 5 parallel`), never as an argument. */
-function runsParallel(words: readonly string[], expand: (word: string) => string[]): boolean {
+/** Whether a launcher (e.g. `parallel`, `xargs`) runs the statement: in its command word or behind a wrapper, never as an argument. */
+function runsLauncher(words: readonly string[], expand: (word: string) => string[], name: string): boolean {
   // Strips a path's directory, as "/usr/bin/parallel" becomes "parallel".
   // https://regex101.com/?flavor=javascript&regex=%5E.%2A%5C%2F&flags=g&testString=%2Fusr%2Fbin%2Fparallel%0Aparallel
-  return words.some((word, k) => isCommandAt(words, k) && expand(word).some(value => value.replace(/^.*\//, '') === 'parallel'))
+  return words.some((word, k) => isCommandAt(words, k) && expand(word).some(value => value.replace(/^.*\//, '') === name))
+}
+
+function runsParallel(words: readonly string[], expand: (word: string) => string[]): boolean {
+  return runsLauncher(words, expand, 'parallel')
+}
+
+function hasXargs(words: readonly string[], expand: (word: string) => string[]): boolean {
+  return runsLauncher(words, expand, 'xargs')
 }
 
 function boardActionHidden(words: readonly string[], scriptAt: number, action: string, expand: (word: string) => string[]): boolean {
   const dir = words[scriptAt + 1] ?? ''
   // Matches "$(echo r approve)" and "`echo r`"; rejects "$RUN" and "/p/.swarm/r".
   // https://regex101.com/?flavor=javascript&regex=%5C%24%5C%28%7C%60&flags=gm&testString=%24%28echo%20r%20approve%29%0A%60echo%20r%60%0A%24RUN%0A%2Fp%2F.swarm%2Fr
-  return runsParallel(words, expand) || dir.includes(UNREAD) || /\$\(|`/.test(dir) ||
+  return runsParallel(words, expand) || hasXargs(words, expand) || dir.includes(UNREAD) || /\$\(|`/.test(dir) ||
     // Splits a run-folder word on whitespace: "r approve" gives "r", "approve".
     // https://regex101.com/?flavor=javascript&regex=%5Cs%2B&flags=g&testString=r%20approve%0Ar
     expand(dir).some(value => value.split(/\s+/).includes(action))
@@ -777,7 +785,7 @@ export function hasHiddenBoardLimit(command: string): boolean {
     const scriptAt = words.findIndex((word, i) => word !== '[' && word !== '[[' && !prefixAssignment(words, i) && expand(word).some(value => BOARD_PY.test(value) || globNames(value, file)))
     if (scriptAt >= 0) {
       const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
-      if ((expand(action).includes('limit') || SPELLED.test(action) || action.includes(UNREAD) || (!action && words.includes('xargs')) ||
+      if ((expand(action).includes('limit') || SPELLED.test(action) || action.includes(UNREAD) ||
           boardActionHidden(words, scriptAt, 'limit', expand)) &&
           launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
     } else if ((words.some(word => expand(word).includes('limit')) || /\blimit\b/.test(text)) && launches(words, file, script)) {
@@ -811,7 +819,7 @@ export function hasHiddenBoardMilestone(command: string): boolean {
     const scriptAt = words.findIndex((word, i) => word !== '[' && word !== '[[' && !prefixAssignment(words, i) && expand(word).some(value => BOARD_PY.test(value) || globNames(value, file)))
     if (scriptAt >= 0) {
       const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
-      if ((expand(action).includes('milestone') || SPELLED.test(action) || action.includes(UNREAD) || (!action && words.includes('xargs')) ||
+      if ((expand(action).includes('milestone') || SPELLED.test(action) || action.includes(UNREAD) ||
           boardActionHidden(words, scriptAt, 'milestone', expand)) &&
           launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
     } else if ((words.some(word => expand(word).includes('milestone')) || MILESTONE_WORD.test(text)) && launches(words, file, script)) {
@@ -835,7 +843,7 @@ export function runsBoardApprove(command: string): boolean {
     const scriptAt = words.findIndex((word, i) => word !== '[' && word !== '[[' && !prefixAssignment(words, i) && expand(word).some(value => BOARD_PY.test(value) || globNames(value, file)))
     if (scriptAt >= 0) {
       const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
-      if ((expand(action).includes('approve') || SPELLED.test(action) || action.includes(UNREAD) || (!action && words.includes('xargs')) ||
+      if ((expand(action).includes('approve') || SPELLED.test(action) || action.includes(UNREAD) ||
           boardActionHidden(words, scriptAt, 'approve', expand)) &&
           launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
     } else if ((words.some(word => expand(word).includes('approve')) || APPROVE_WORD.test(text)) && launches(words, file, script)) {
@@ -891,16 +899,16 @@ export function runsVerifyChecks(command: string): boolean {
     // Not a word of its own: `checks` or `gate` in a script that also names verify.py may reach it (`echo … | xargs python3`).
     if (scriptAt < 0) return (NAMES_VERIFY.test(script) || runsVerifyModule(script)) && CHECKS_OR_GATE.test(script) && launches(words, VERIFY_SCRIPT, script) !== undefined
     if (launches(words.map((word, i) => i === scriptAt ? VERIFY_SCRIPT : word), VERIFY_SCRIPT) === undefined) return false
-    // GNU parallel appends its `:::` arguments, so the action may be any of them.
-    if (runsParallel(words, expand)) return true
+    // GNU parallel and xargs may supply or substitute the action (`parallel ... ::: checks`, `xargs -I A ... A`).
+    if (runsParallel(words, expand) || hasXargs(words, expand)) return true
     const after = words.slice(scriptAt + 1)
     const positionals = after.filter(word => !word.startsWith('-')).slice(0, VERIFY_ACTION_POSITIONALS)
     // A word a variable, a substitution or a glob may spell or split may supply the action (`verify.py $A`); a plain word
     // is one argument, so only the action's own is read (a project folder named `gate` is none).
     const mayBeChecks = positionals.some((word, i) => word.includes(UNREAD) || SPELLED.test(word) ||
       (i === VERIFY_ACTION_POSITIONALS - 1 && (word === 'checks' || word === 'gate')))
-    // A missing action is one xargs may append; any other short line is not the engine's (`verify.py input.json`).
-    if (positionals.length < VERIFY_ACTION_POSITIONALS) return mayBeChecks || words.includes('xargs')
+    // Any short line without a variable/substitution/glob is not the engine's (`verify.py input.json`).
+    if (positionals.length < VERIFY_ACTION_POSITIONALS) return mayBeChecks
     // argparse reads past a `--`, so the action may stand anywhere after it; a literal unknown action is refused by it.
     return mayBeChecks || after.includes('--')
   })

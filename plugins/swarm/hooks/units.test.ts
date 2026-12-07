@@ -3083,3 +3083,21 @@ test('guard and policy regressions: hidden limit/milestone bypasses, bracket fal
     gate: 'on',
   })
 })
+
+test('path-qualified xargs and xargs -I placeholder cannot bypass hidden board/verify guards', () => {
+  expect(hasHiddenBoardLimit("printf '/run limit budget=9000000\\n' | /usr/bin/xargs python3 board.py")).toBe(true)
+  expect(hasHiddenBoardLimit("printf 'limit\\n' | xargs -I ACTION python3 board.py /run ACTION budget=9000000")).toBe(true)
+
+  expect(hasHiddenBoardMilestone("printf '/run milestone --next\\n' | /usr/bin/xargs python3 board.py")).toBe(true)
+  expect(hasHiddenBoardMilestone("printf 'milestone\\n' | xargs -I ACTION python3 board.py /run ACTION --next")).toBe(true)
+
+  expect(runsBoardApprove("printf '/run approve accept\\n' | /usr/bin/xargs python3 board.py")).toBe(true)
+  expect(runsBoardApprove("printf 'approve\\n' | xargs -I ACTION python3 board.py /run ACTION accept")).toBe(true)
+
+  expect(runsVerifyChecks("printf '/r /p checks c1\\n' | /usr/bin/xargs python3 /p/verify.py")).toBe(true)
+  expect(runsVerifyChecks("printf 'checks\\n' | xargs -I ACTION python3 /p/verify.py /r /p ACTION c1")).toBe(true)
+
+  const said = 'python3 /p/board.py /p/.swarm/r post w xargs'
+  expect([runsBoardApprove(said), hasHiddenBoardLimit(said), hasHiddenBoardMilestone(said)]).toEqual([false, false, false])
+  expect(runsVerifyChecks('python3 /p/verify.py /r /p prepare shared --check xargs')).toBe(false)
+})
