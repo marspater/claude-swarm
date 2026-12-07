@@ -4335,6 +4335,9 @@ class BoardRegressions(unittest.TestCase):
         # Every key the hooks mirror (hooks/roster.ts LEGACY_POLICY, compared whole): a new one with no vector passed here
         # unseen. detached_checks and gate are the board's alone.
         assert set(vectors["policy"]["new"]) == set(vectors["policy"]["legacy"]) == set(board.POLICY) - {"detached_checks", "gate"}
+        for case in vectors["policy"]["cases"]:
+            actual = {k: v for k, v in board.policy_of({"policy": case["raw"]}).items() if k in vectors["policy"]["legacy"]}
+            assert actual == case["expect"], case
         for case in vectors["wakes"]:
             assert board.wakes_coordinator(case["occasion"]) == case["expect"], case
         # the hooks write a step's tool counts, the board parses them: one format on both sides
