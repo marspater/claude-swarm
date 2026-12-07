@@ -184,6 +184,36 @@ def _walked_files(root, nested):
 DEP_SKIP_DIRS = {".cache", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 
 
+def _read_link_target(path):
+    """Return encoded symlink target for PATH, or empty bytes on OSError."""
+    try:
+        return os.fsencode(os.readlink(path))
+    except OSError:
+        return b""
+
+
+def _hash_dep_entry(update, entry, rel_prefix, subdirs):
+    """Hash one directory entry for _hash_dep_dir and queue subdirs for traversal."""
+    name_bytes = os.fsencode(entry.name)
+    rel = name_bytes if not rel_prefix else rel_prefix + b"/" + name_bytes
+    try:
+        st = entry.stat(follow_symlinks=False)
+    except OSError:
+        update(b"err\0" + rel + b"\0")
+        return
+    mode = st.st_mode
+    if stat.S_ISLNK(mode):
+        update(b"l\0" + rel + b"\0" + mode.to_bytes(4, "big") + _read_link_target(entry.path) + b"\0")
+        return
+    if stat.S_ISDIR(mode):
+        if entry.name not in DEP_SKIP_DIRS:
+            update(b"d\0" + rel + b"\0" + mode.to_bytes(4, "big"))
+            subdirs.append((entry.path, rel))
+        return
+    update(b"f\0" + rel + b"\0" + mode.to_bytes(4, "big") + st.st_size.to_bytes(8, "big")
+           + st.st_mtime_ns.to_bytes(8, "big", signed=True))
+
+
 def _hash_dep_dir(update, root_dir):
     """Fast metadata fingerprint of a --symlink dependency directory, skipping ephemeral cache subdirs."""
     try:
@@ -206,30 +236,8 @@ def _hash_dep_dir(update, root_dir):
             continue
         subdirs = []
         for entry in items:
-            name_bytes = os.fsencode(entry.name)
-            rel = name_bytes if not rel_prefix else rel_prefix + b"/" + name_bytes
-            try:
-                st = entry.stat(follow_symlinks=False)
-            except OSError:
-                update(b"err\0" + rel + b"\0")
-                continue
-            mode = st.st_mode
-            if stat.S_ISLNK(mode):
-                try:
-                    link_target = os.fsencode(os.readlink(entry.path))
-                except OSError:
-                    link_target = b""
-                update(b"l\0" + rel + b"\0" + mode.to_bytes(4, "big") + link_target + b"\0")
-            elif stat.S_ISDIR(mode):
-                if entry.name in DEP_SKIP_DIRS:
-                    continue
-                update(b"d\0" + rel + b"\0" + mode.to_bytes(4, "big"))
-                subdirs.append((entry.path, rel))
-            else:
-                update(b"f\0" + rel + b"\0" + mode.to_bytes(4, "big") + st.st_size.to_bytes(8, "big")
-                       + st.st_mtime_ns.to_bytes(8, "big", signed=True))
-        for subdir in reversed(subdirs):
-            stack.append(subdir)
+            _hash_dep_entry(update, entry, rel_prefix, subdirs)
+        stack.extend(reversed(subdirs))
 
 
 def symlink_digest(symlinks, link_from):

@@ -954,7 +954,6 @@ def land_milestone(d, state, posts, candidate, landed):
     if cur is None:
         return False
     milestones = state["milestones"]
-    members = state.get("members") or {}
     _budget, total = budget_usage(state)
     cur["stage"] = "accepted"
     cur["candidate"] = candidate.get("candidate")
@@ -1346,9 +1345,15 @@ def recorded_group(pgid, written):
     again (as after a restart); False when it cannot tell (no leader, no record time). Only True is ever signalled."""
     if not foreign_group(pgid) or written is None:
         return False
+    try:
+        pid_int = int(pgid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
     now = time.time()  # before ps: a slow ps must not make the leader look younger
     try:
-        elapsed = subprocess.run(["ps", "-o", "etime=", "-p", str(pgid)], capture_output=True, text=True,
+        elapsed = subprocess.run(["ps", "-o", "etime=", "-p", str(pid_int)], capture_output=True, text=True,
                                  stdin=subprocess.DEVNULL).stdout.strip()
         days, _, clock = elapsed.rpartition("-")
         seconds = int(days or 0) * 86400 + sum(int(part) * 60 ** i for i, part in enumerate(reversed(clock.split(":"))))
@@ -1550,7 +1555,7 @@ def stop_gate(d, state, name, reason):
 
 def stop_gates(d, state, reason):
     """Under the board lock: end every live gate's processes first, then its state."""
-    for name in list(state.get("members") or {}):
+    for name in state.get("members") or {}:
         stop_gate(d, state, name, reason)
 
 
