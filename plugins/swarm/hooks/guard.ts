@@ -2,7 +2,7 @@
 // as the shell runs it. Needs the engine only for the file system and git.
 import type { EngineInterface } from 'claude-code'
 
-import { ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMITTING, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, isCommandAt, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, quoteEnd, RUNNERS, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
+import { ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMITTING, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, quoteEnd, RUNNERS, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
 import { pathCovers, type Roster } from './roster'
 
 export function normalizePath(p: string): string {
@@ -730,31 +730,55 @@ function possibleCommands(command: string) {
   } }
 }
 
+function scanLongPrefixFlag(flag: string, name: string, wrapper: Wrapper): { skipValue: boolean; changesDir: boolean } {
+  const longName = flag.slice(2).split('=')[0]!
+  const changesDir = (longName === 'chdir' && Boolean(wrapper.chdir)) || (name === 'sudo' && longName === 'login')
+  const skipValue = !flag.includes('=') && wrapper.long?.[longName] === true
+  return { skipValue, changesDir }
+}
+
+function scanShortPrefixFlag(flag: string, wrapper: Wrapper): { skipValue: boolean; changesDir: boolean } {
+  const valueAt = [...flag.slice(1)].findIndex(ch => wrapper.valued.includes(ch))
+  const cluster = valueAt < 0 ? flag.slice(1) : flag.slice(1, valueAt + 2)
+  const changesDir =
+    (Boolean(wrapper.chdir) && [...cluster].some(ch => wrapper.chdir!.includes(ch))) ||
+    (Boolean(wrapper.away) && [...cluster].some(ch => wrapper.away!.includes(ch)))
+  const skipValue = valueAt >= 0 && valueAt + 2 === flag.length
+  return { skipValue, changesDir }
+}
+
+function skipWrapperFlags(
+  words: readonly string[],
+  start: number,
+  name: string,
+  wrapper: Wrapper,
+): { at: number; changesDir: boolean } {
+  let at = start + 1
+  let changesDir = false
+  while (words[at]?.startsWith('-')) {
+    const flag = words[at++]!
+    if (flag === '--') break
+    const parsed = flag.startsWith('--')
+      ? scanLongPrefixFlag(flag, name, wrapper)
+      : scanShortPrefixFlag(flag, wrapper)
+    if (parsed.changesDir) changesDir = true
+    if (parsed.skipValue) at++
+  }
+  return { at: at + (wrapper.operands ?? 0), changesDir }
+}
+
 function scanPrefixes(words: readonly string[]): { at: number; changesDir: boolean } {
   let at = 0
   let changesDir = false
   while (at < words.length) {
-    const name = words[at]!.replace(/^.*\//, '')
-    if (assignment.test(words[at]!)) { at++; continue }
+    const word = words[at]!
+    if (assignment.test(word)) { at++; continue }
+    const name = word.replace(/^.*\//, '')
     const wrapper = PREFIXES.get(name)
     if (!wrapper || wrapper.joins) break
-    for (at++; words[at]?.startsWith('-');) {
-      const flag = words[at++]!
-      if (flag === '--') break
-      if (flag.startsWith('--')) {
-        const longName = flag.slice(2).split('=')[0]!
-        if (longName === 'chdir' && wrapper.chdir) changesDir = true
-        if (name === 'sudo' && longName === 'login') changesDir = true
-        if (!flag.includes('=') && wrapper.long?.[longName] === true) at++
-        continue
-      }
-      const valueAt = [...flag.slice(1)].findIndex(ch => wrapper.valued.includes(ch))
-      const cluster = valueAt < 0 ? flag.slice(1) : flag.slice(1, valueAt + 2)
-      if (wrapper.chdir && [...cluster].some(ch => wrapper.chdir!.includes(ch))) changesDir = true
-      if (wrapper.away && [...cluster].some(ch => wrapper.away!.includes(ch))) changesDir = true
-      if (valueAt >= 0 && valueAt + 2 === flag.length) at++
-    }
-    at += wrapper.operands ?? 0
+    const next = skipWrapperFlags(words, at, name, wrapper)
+    at = next.at
+    if (next.changesDir) changesDir = true
   }
   return { at, changesDir }
 }
@@ -820,27 +844,44 @@ function findScriptAt(
   return { at: matches[0]!, ambiguous: false }
 }
 
-/** A Bash budget change has to be a top-level board call whose arguments can be checked before it runs. */
-export function hasHiddenBoardLimit(command: string): boolean {
-  if (!/['"\\$`*?\[{]/.test(command) && !command.includes('limit') && !command.includes('board')) return false
+// A quote, backslash, dollar, backtick, glob character or brace in the command: matches "echo $RUN" and "ls *.py"; rejects "echo run".
+// https://regex101.com/?flavor=javascript&regex=%5B%27%22%5C%5C%24%60%2A%3F%5B%7B%5D&flags=g&testString=echo%20%24RUN%0Als%20%2A.py%0Aecho%20run
+const SHELL_META = /['"\\$`*?[{]/
+const LIMIT_WORD = /\blimit\b/
+
+function statementHidesBoardAction(
+  statement: { text: string; words: readonly string[]; script: string },
+  actionName: string,
+  actionWord: RegExp,
+  expand: (word: string) => string[],
+): boolean {
   const file = 'board.py'
+  const { text, words, script } = statement
+  const { at: scriptAt, ambiguous } = findScriptAt(words, file, BOARD_PY, expand)
+  if (scriptAt >= 0) {
+    const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
+    const hidden = expand(action).includes(actionName) || SPELLED.test(action) || action.includes(UNREAD) ||
+      boardActionHidden(words, scriptAt, actionName, expand)
+    return hidden && Boolean(launches(words.map((word, i) => i === scriptAt ? file : word), file))
+  }
+  if ((ambiguous || runsModule(words, 'board', expand)) && launches(words, file, script) !== undefined) return true
+  return (words.some(word => expand(word).includes(actionName)) || actionWord.test(text)) && Boolean(launches(words, file, script))
+}
+
+function hasHiddenBoardAction(command: string, actionName: string, actionWord: RegExp): boolean {
+  if (!SHELL_META.test(command) && !command.includes(actionName) && !command.includes('board')) return false
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return true
-  for (const { text, words, script } of statements) {
-    const parsed = boardCalls(text)[0]
-    if (script === command && parsed?.action === 'limit' && launches(words, file) === 'script') continue
-    const { at: scriptAt, ambiguous } = findScriptAt(words, file, BOARD_PY, expand)
-    if (scriptAt >= 0) {
-      const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
-      if ((expand(action).includes('limit') || SPELLED.test(action) || action.includes(UNREAD) ||
-          boardActionHidden(words, scriptAt, 'limit', expand)) &&
-          launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
-    } else if (((ambiguous || runsModule(words, 'board', expand)) && launches(words, file, script) !== undefined) ||
-        ((words.some(word => expand(word).includes('limit')) || /\blimit\b/.test(text)) && launches(words, file, script))) {
-      return true
-    }
-  }
-  return false
+  return statements.some(st => {
+    const parsed = boardCalls(st.text)[0]
+    if (st.script === command && parsed?.action === actionName && launches(st.words, 'board.py') === 'script') return false
+    return statementHidesBoardAction(st, actionName, actionWord, expand)
+  })
+}
+
+/** A Bash budget change has to be a top-level board call whose arguments can be checked before it runs. */
+export function hasHiddenBoardLimit(command: string): boolean {
+  return hasHiddenBoardAction(command, 'limit', LIMIT_WORD)
 }
 
 // board.py as a word of its own or a path's last part. Matches "board.py", "/p/scripts/board.py"; rejects "xboard.py", "board.pyc".
@@ -855,27 +896,7 @@ const APPROVE_WORD = /\bapprove\b/
 // board.py's action: the run folder is the word between the script and it.
 const BOARD_ACTION_OFFSET = 2
 export function hasHiddenBoardMilestone(command: string): boolean {
-  // A quote, backslash, dollar, backtick, glob character or brace in the command: matches "echo $RUN" and "ls *.py"; rejects "echo run".
-  // https://regex101.com/?flavor=javascript&regex=%5B%27%22%5C%5C%24%60%2A%3F%5B%7B%5D&flags=g&testString=echo%20%24RUN%0Als%20%2A.py%0Aecho%20run
-  if (!/['"\\$`*?[{]/.test(command) && !command.includes('milestone') && !command.includes('board')) return false
-  const file = 'board.py'
-  const { statements, isCut, expand } = possibleCommands(command)
-  if (isCut) return true
-  for (const { text, words, script } of statements) {
-    const parsed = boardCalls(text)[0]
-    if (script === command && parsed?.action === 'milestone' && launches(words, file) === 'script') continue
-    const { at: scriptAt, ambiguous } = findScriptAt(words, file, BOARD_PY, expand)
-    if (scriptAt >= 0) {
-      const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
-      if ((expand(action).includes('milestone') || SPELLED.test(action) || action.includes(UNREAD) ||
-          boardActionHidden(words, scriptAt, 'milestone', expand)) &&
-          launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
-    } else if (((ambiguous || runsModule(words, 'board', expand)) && launches(words, file, script) !== undefined) ||
-        ((words.some(word => expand(word).includes('milestone')) || MILESTONE_WORD.test(text)) && launches(words, file, script))) {
-      return true
-    }
-  }
-  return false
+  return hasHiddenBoardAction(command, 'milestone', MILESTONE_WORD)
 }
 
 // Why `board.py … approve` is refused to every agent: only the user's `/swarm-approve` command runs it.
@@ -1509,6 +1530,10 @@ function decodeShellWord(word: string): { value: string; unreadable: boolean } {
   return { value, unreadable }
 }
 
+function endPlusOne(end: number): number {
+  return end < 0 ? -1 : end + 1
+}
+
 /** Where the quoted or escaped text that starts at I ends, -1 when unclosed, or I itself when nothing there is quoted. */
 function afterQuoted(text: string, i: number): number {
   const ch = text[i]!
@@ -1517,17 +1542,10 @@ function afterQuoted(text: string, i: number): number {
     return nl < 0 ? text.length : nl + 1
   }
   if (ch === '\\') return i + 1 < text.length ? i + 2 : -1
-  if (ch === '"') {
-    const end = quoteEnd(text, i)
-    return end < 0 ? -1 : end + 1
-  }
-  if (ch === '$' && text[i + 1] === "'") {
-    const end = ansiQuoteEnd(text, i + 1)
-    return end < 0 ? -1 : end + 1
-  }
-  if (ch !== "'") return i
-  const end = text.indexOf("'", i + 1)
-  return end < 0 ? -1 : end + 1
+  if (ch === '"') return endPlusOne(quoteEnd(text, i))
+  if (ch === '$' && text[i + 1] === "'") return endPlusOne(ansiQuoteEnd(text, i + 1))
+  if (ch === "'") return endPlusOne(text.indexOf("'", i + 1))
+  return i
 }
 
 /** The redirection that writes a file at the head of REST: all of it, and the word it writes. `>&2` and `>&-` write none. */
@@ -1651,6 +1669,16 @@ const HERE_OR_ABOVE = /(?:^|\/)\.{1,2}\/*$/
 // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5BA-SU-Za-z%5D%2AT%5BA-Za-z%5D%2A%7C--no-target-directory%29%24&flags=gm&testString=-T%0A-rT%0A--no-target-directory%0A-t%0A-r
 const NO_TARGET_DIRECTORY = /^(?:-[A-SU-Za-z]*T[A-Za-z]*|--no-target-directory)$/
 
+function linkedTargets(cmd: string, sources: readonly string[], dest: string): string[] {
+  if (cmd !== 'ln') return []
+  return sources.flatMap(src => (src.startsWith('/') ? [src] : [src, `${dest}/${src}`, `${dest}/../${src}`]))
+}
+
+function destEntry(dest: string, isWhole: boolean, fillsDest: boolean): string {
+  const prefix = isWhole ? TREE : fillsDest ? '' : FOLDER
+  return prefix + dest
+}
+
 /**
  * What `mv`, `cp`, `ln` and `install` write: the destination, and the file each source lands on there (the guard cannot
  * tell a folder from a file, so both are named); for `mv` its sources too, which it removes.
@@ -1675,10 +1703,8 @@ function destinations(cmd: string, rest: readonly string[]): string[] {
   // A link is a way to write what it points to, from a folder no claim covers (`ln -s .swarm/r "$TMPDIR/l"`): what it
   // points to is checked as written, whole. A symbolic link's relative target is read from the link's folder, or the
   // destination's when that is a folder: both are named, and from the shell's folder as `ln` without `-s` reads it.
-  const linked = cmd === 'ln' ? sources.flatMap(src => (src.startsWith('/') ? [src] : [src, `${dest}/${src}`, `${dest}/../${src}`])) : []
-  // A destination that is filled itself (`-T`, `cp -R a/ dest`) is no folder the sources only land in.
-  const asFolder = fillsDest ? '' : FOLDER
-  return [...(cmd === 'mv' ? moved(sources) : []), ...tree(linked), (isWhole ? TREE : asFolder) + dest, ...(trees ? tree(landed) : landed)]
+  const linked = linkedTargets(cmd, sources, dest)
+  return [...(cmd === 'mv' ? moved(sources) : []), ...tree(linked), destEntry(dest, isWhole, fillsDest), ...(trees ? tree(landed) : landed)]
 }
 
 /** What `install` writes: its destinations, and BSD's `-M` metalog beside them. */

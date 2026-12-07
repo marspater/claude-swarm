@@ -93,6 +93,26 @@ async function reserveClosingPath($: EngineInterface, lockDir: string, lockPath:
   throw new Error(res.stderr.trim() || `handback lock failed with exit code ${res.exitCode}`)
 }
 
+async function tryKeepClosingCopy(
+  $: EngineInterface,
+  path: string,
+  lockDir: string,
+  lockPath: string,
+  words: string,
+  taken: Map<string, string | undefined>,
+): Promise<boolean> {
+  if (taken.has(path)) return taken.get(path) === words
+  if (await $.fs.exists(path)) return (await $.fs.read(path)) === words
+  // Taken in the same synchronous step as the check above: another attempt that also found the name free skips it,
+  // and the exclusive lock file reserves it on disk across plugin reloads.
+  if (taken.has(path)) return false
+  taken.set(path, undefined)
+  if (!(await reserveClosingPath($, lockDir, lockPath))) return false
+  await $.fs.write(path, words)
+  taken.set(path, words)
+  return true
+}
+
 export async function keepClosingNow(
   $: EngineInterface,
   end: TurnEnd,
@@ -105,23 +125,8 @@ export async function keepClosingNow(
   for (let copy = 1; copy <= HANDBACK_COPIES; copy++) {
     const copySuffix = copy > 1 ? `-${copy}` : ''
     const path = `${handbacksDir}/${end.name}-${seq}${copySuffix}.md`
-    if (taken.has(path)) {
-      if (taken.get(path) === words) return path
-      continue
-    }
-    if (await $.fs.exists(path)) {
-      if (await $.fs.read(path) === words) return path
-      continue
-    }
-    // Taken in the same synchronous step as the check above: another attempt that also found the name free skips it,
-    // and the exclusive lock file reserves it on disk across plugin reloads.
-    if (taken.has(path)) continue
-    taken.set(path, undefined)
     const lockPath = `${lockDir}/${end.name}-${seq}${copySuffix}.lock`
-    if (!(await reserveClosingPath($, lockDir, lockPath))) continue
-    await $.fs.write(path, words)
-    taken.set(path, words)
-    return path
+    if (await tryKeepClosingCopy($, path, lockDir, lockPath, words, taken)) return path
   }
   return undefined
 }

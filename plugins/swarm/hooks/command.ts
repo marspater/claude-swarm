@@ -628,8 +628,8 @@ const prefixOptions = (valued: string, long = '') =>
   `(?:\\s+(?:-[^\\s\\-${valued}]*[${valued}](?=\\s)\\s+${SHELL_WORD}|${long && `--(?:${long})(?=\\s)\\s+${SHELL_WORD}|`}-\\S+))*`
 const WRAPPER = new RegExp(`^(?:[({!]|(?:if|elif|while|until|then|do|else|command|nohup)(?=\\s|$)(?:\\s+-\\S+)*|` +
   `exec(?=\\s|$)${prefixOptions('a')}|time(?=\\s|$)${prefixOptions('of')}|env(?=\\s|$)${prefixOptions('uCSP', 'chdir|split-string|unset')}|case\\s+(?:"[^"]*"|'[^']*'|\\S+)\\s+in(?=\\s|$)|${CASE_ARMS}(?!\\s*\\d*[<>]))\\s*`)
-const SYNTAX_WRAPPER = new RegExp(`^(?:[({!]|(?:if|elif|while|until|then|do|else)(?=\\s|$)(?:\\s+-\\S+)*|` +
-  `case\\s+(?:"[^"]*"|'[^']*'|\\S+)\\s+in(?=\\s|$)|${CASE_ARMS}(?!\\s*\\d*[<>]))\\s*`)
+const SYNTAX_WRAPPER = new RegExp(String.raw`^(?:[({!]|(?:if|elif|while|until|then|do|else)(?=\s|$)(?:\s+-\S+)*|` +
+  String.raw`case\s+(?:"[^"]*"|'[^']*'|\S+)\s+in(?=\s|$)|${CASE_ARMS}(?!\s*\d*[<>]))\s*`)
 
 /** A statement without the wrappers before its command, and whether an odd number of `!` negates it. */
 export function unwrap(statement: string, keepRunners = false): { text: string; negated: boolean } {
@@ -1086,7 +1086,7 @@ function watchCommand(args: readonly string[]): string {
       if ((flag === '--interval' || flag === '--equexit') && i < args.length) i++
       continue
     }
-    const valueAt = [...flag.slice(1)].findIndex(ch => ch === 'n' || ch === 'q')
+    const valueAt = flag.slice(1).search(/[nq]/)
     if (valueAt >= 0 && valueAt + 2 === flag.length && i < args.length) i++
   }
   return args.slice(i).join(' ')

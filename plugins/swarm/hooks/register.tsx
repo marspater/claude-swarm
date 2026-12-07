@@ -3436,6 +3436,57 @@ function uncheckedMemberCall(agentId: string, e: { readonly agentId?: string; re
   }
   return undefined
 }
+
+const COORDINATOR_EDIT_UNCHECKED = 'Swarm could not check this edit against the open run, so it was refused. Register a worker for the change, or end the run first.'
+
+function safeGuardCheck(check: (command: string) => boolean, command: string): boolean {
+  try {
+    return check(command)
+  } catch {
+    return true
+  }
+}
+
+function toolCallFallbackDeny(
+  e: { readonly agentId?: string; readonly tool: string; readonly command?: unknown },
+): { deny: string } | undefined {
+  if (e.tool === 'Bash') {
+    const command = String(e.command)
+    if (e.agentId === undefined && mayLimit(command)) return { deny: BUDGET_NEEDS_PLAIN_ARGS }
+    if (safeGuardCheck(runsVerifyChecks, command)) return { deny: VERIFY_CHECKS_DENIAL }
+    if (safeGuardCheck(runsBoardApprove, command)) return { deny: APPROVE_DENIAL }
+  }
+  const isEditTool = e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit'
+  if (e.agentId === undefined && isEditTool && ownedPath && !(ownedRoster?.dir === ownedPath && ownedRoster.closed)) {
+    return { deny: COORDINATOR_EDIT_UNCHECKED }
+  }
+  if (e.agentId === undefined) return undefined
+  const denied = uncheckedMemberCall(e.agentId, e)
+  return denied ? { deny: denied } : undefined
+}
+
+async function toolCallFallback<E extends { readonly agentId?: string; readonly tool: string; readonly command?: unknown; readonly tool_use_id?: unknown }>(
+  $: EngineInterface,
+  e: E,
+  next: { (e: E): Promise<ToolCallResult>; called: boolean },
+  pendingIncrements: Map<string, number[]>,
+): Promise<ToolCallResult> {
+  let answer: ToolCallResult
+  if (next.called) {
+    answer = await next(e)
+  } else {
+    const taken = typeof e.tool_use_id === 'string' ? pendingIncrements.get(e.tool_use_id) : undefined
+    if (taken) {
+      pendingIncrements.delete(e.tool_use_id as string)
+      giveIncrements(taken)
+    }
+    answer = toolCallFallbackDeny(e) ?? await next(e)
+  }
+  // The check failed, so whether the call read the board alone is unknown: any call but the final report is work.
+  if (e.agentId !== undefined && (e.tool as string) !== 'SubagentHandback') boardReadsOnly.delete(e.agentId)
+  logRefusal($, e.agentId, e.tool, answer)
+  return answer
+}
 /** True when a command, outside its quotes, opens a file to write: any `>` but a descriptor copy such as `2>&1`, or `<>`. */
 const writesFile = (command: string) =>
   /<>|>(?!&(?:\d+|-)(?:\s|$))/.test(command.replace(/\$'(?:\\[\s\S]|[^\\'])*'?|'[^']*'?|"(?:\\[\s\S]|[^\\"])*"?|\\[\s\S]/g, '_'))
@@ -4456,7 +4507,6 @@ export const register: Register = on => {
     return answer
   })
 
-  const COORDINATOR_EDIT_UNCHECKED = 'Swarm could not check this edit against the open run, so it was refused. Register a worker for the change, or end the run first.'
   const pendingIncrements = new Map<string, number[]>()
   // Every refusal of this hook and of its fallback is in the run's debug log.
   on('tool.call', async ($, e, next) => {
@@ -4761,37 +4811,7 @@ export const register: Register = on => {
     if (answer.deny === undefined) recordToolCall(e.agentId ?? 'coordinator', e.tool, toolResultBytes(answer))
     logRefusal($, e.agentId, e.tool, answer)
     return answer
-  }).catch(async ($, e, next) => {
-    const answer = await (async () => {
-      if (next.called) return next(e)
-      const taken = typeof e.tool_use_id === 'string' ? pendingIncrements.get(e.tool_use_id) : undefined
-      if (taken) {
-        pendingIncrements.delete(e.tool_use_id as string)
-        giveIncrements(taken)
-      }
-      // The coordinator's budget is the user's: a command that could set it is not run unchecked.
-      if (e.agentId === undefined && e.tool === 'Bash' && mayLimit(String(e.command))) return { deny: BUDGET_NEEDS_PLAIN_ARGS }
-      if (e.tool === 'Bash') {
-        let checks = true
-        try { checks = runsVerifyChecks(String(e.command)) } catch { /* unread: refused */ }
-        if (checks) return { deny: VERIFY_CHECKS_DENIAL }
-        let approves = true
-        try { approves = runsBoardApprove(String(e.command)) } catch { /* unread: refused */ }
-        if (approves) return { deny: APPROVE_DENIAL }
-      }
-      if (e.agentId === undefined && (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit') &&
-          ownedPath && !(ownedRoster?.dir === ownedPath && ownedRoster.closed)) {
-        return { deny: COORDINATOR_EDIT_UNCHECKED }
-      }
-      const denied = e.agentId === undefined ? undefined : uncheckedMemberCall(e.agentId, e)
-      if (denied) return { deny: denied }
-      return next(e)
-    })()
-    // The check failed, so whether the call read the board alone is unknown: any call but the final report is work.
-    if (e.agentId !== undefined && (e.tool as string) !== 'SubagentHandback') boardReadsOnly.delete(e.agentId)
-    logRefusal($, e.agentId, e.tool, answer)
-    return answer
-  })
+  }).catch(($, e, next) => toolCallFallback($, e, next, pendingIncrements))
 
   on('session.send', async ($, e, next) => {
     const seq = wakeSequence(e.text)
