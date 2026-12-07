@@ -858,8 +858,9 @@ def store_handover(d, state, record, swallow_error, out):
           reason=record["reason"], successor=record["successor"], held=record["held"], cap=cap(state), written=written)
 
 
-def retire_milestone_members(members, posts, milestone):
+def retire_milestone_members(d, state, posts, milestone):
     """Retire every live member of MILESTONE, keeping its standing READY revision as stood; return their names."""
+    members = state.get("members") or {}
     ready_map = readiness(members, posts)
     retired = []
     for name, member in members.items():
@@ -872,6 +873,7 @@ def retire_milestone_members(members, posts, milestone):
         member["retired_at"] = len(posts)
         for pop_k in ("wake_claim", "told", "last_nudged_seq", "paused"):
             member.pop(pop_k, None)
+        stop_gate(d, state, name, "killed")
         retired.append(name)
     return retired
 
@@ -906,6 +908,8 @@ def open_boundary(d, state, posts, cur, planned_list, landed):
 
 def landing_milestone(state, candidate, landed):
     """The started milestone CANDIDATE settles by landing new commit LANDED with one of its members, or None."""
+    if state.get("closed"):
+        return None
     milestones = state.get("milestones") if isinstance(state.get("milestones"), list) else None
     if not milestones or not isinstance(candidate, dict):
         return None
@@ -957,7 +961,7 @@ def land_milestone(d, state, posts, candidate, landed):
     cur["landed"] = landed
     cur["spent"] = total - (cur.get("spent_at_start") or 0)
 
-    retired = retire_milestone_members(members, posts, cur["name"])
+    retired = retire_milestone_members(d, state, posts, cur["name"])
 
     planned_list = [m for m in milestones if isinstance(m, dict) and m.get("stage") == "planned"]
     nxt = planned_list[0] if planned_list else None
@@ -1527,22 +1531,27 @@ def stop_checks(d, reason):
         print("stopped the checks of candidate %s" % (table or {}).get("candidate"))
 
 
+def stop_gate(d, state, name, reason):
+    """Under the board lock: end NAME's live gate processes first, then its state."""
+    entry = (state.get("members") or {}).get(name)
+    if name == COORDINATOR or not isinstance(entry, dict):
+        return
+    gate_rec = entry.get("gate")
+    if not isinstance(gate_rec, dict) or gate_rec.get("state") not in LIVE_CHECK:
+        return
+    # Any token: a newer READY queues over a gate still running, and that run's waiter must stop too.
+    if gate_waiter_running(d, name):
+        end_group(d, gate_running_record(d, name), GATE_WAITER_PREFIX + name)
+    if gate_rec.get("state") in LIVE_CHECK:
+        end_gate(d, state, name, reason)
+    with contextlib.suppress(OSError):
+        os.remove(os.path.join(d, GATE_RUNNING_PREFIX + name + JSON_EXT))
+
+
 def stop_gates(d, state, reason):
     """Under the board lock: end every live gate's processes first, then its state."""
-    members = state.get("members") or {}
-    for name, entry in members.items():
-        if name == COORDINATOR:
-            continue
-        gate_rec = entry.get("gate")
-        if not isinstance(gate_rec, dict) or gate_rec.get("state") not in LIVE_CHECK:
-            continue
-        # Any token: a newer READY queues over a gate still running, and that run's waiter must stop too.
-        if gate_waiter_running(d, name):
-            end_group(d, gate_running_record(d, name), GATE_WAITER_PREFIX + name)
-        if gate_rec.get("state") in LIVE_CHECK:
-            end_gate(d, state, name, reason)
-        with contextlib.suppress(OSError):
-            os.remove(os.path.join(d, GATE_RUNNING_PREFIX + name + JSON_EXT))
+    for name in list(state.get("members") or {}):
+        stop_gate(d, state, name, reason)
 
 
 def superseded_checks(d, table):
@@ -3512,7 +3521,8 @@ def attention(state, posts, d=None):
                     for m in members.values())
     if (closed or state.get("paused") or rta is not None or has_claim or bool(gates)
             or (d is not None and (waiter_running(d) or checks_running(d)
-                                   or any(gate_waiter_running(d, n) for n in members if n != COORDINATOR)
+                                   or any(gate_waiter_running(d, n) for n, m in members.items()
+                                          if n != COORDINATOR and isinstance(m, dict) and not m.get("killed"))
                                    # Last: it asks Git for the checkout's folder, and only when all else is quiet.
                                    or verification_running(d)))):
         quiet = None
@@ -5045,6 +5055,10 @@ def main(argv):
             state, posts = relocked()
             members = state["members"]
             if state.get("closed"):  # killed or closed while the lock was let go
+                if done.returncode == 0 and state.get("closed_by") == "engine":
+                    table = table_of(d) or {}
+                    event(d, "transition", what="accepted", candidate=cand, by=by, mode=table.get("mode") or "isolated")
+                    return True
                 return False
             if done.returncode != 0:
                 lines = [ln.strip() for ln in done.stderr.strip().splitlines() if ln.strip()]
@@ -5813,6 +5827,7 @@ def main(argv):
                 return post_message(COORDINATOR, f"@{name} Your assignment changed. {what}",
                                     recipients, kind="revise", subject=name, save_roster=True)
             if "killed" in changes and not previous.get("killed"):
+                stop_gate(d, state, name, "killed")
                 # Whoever only came after the retired member, and waits for nobody else, starts now: no READY will say so.
                 through = readiness(members, posts)
                 freed = [n for n, entry in team_of(members).items()
@@ -6343,6 +6358,7 @@ def main(argv):
             errors = added_limit_errors(state, before_counts, before_family)
             if errors:
                 sys.exit("over the run's limits, nothing was changed: " + "; ".join(errors))
+            stop_gate(d, state, old, "killed")
             if model_of(entry).lower() == "inherit" and any(f in state.get("limits", {}) for f in FAMILIES):
                 print(f"note: @{new} has model=inherit, which cannot be checked against family limits here", file=sys.stderr)
             briefs = [p for p in posts if p["agent"] == COORDINATOR and old in p["to"] and briefed(p)]
@@ -7245,8 +7261,9 @@ def main(argv):
             if unmet(member, members, through, latest["seq"]) or any(through[dep]["seq"] > latest["seq"] for dep in dependencies(member) if dep in through):
                 sys.exit("the finding's prerequisites changed; ask for an updated finding")
             recipients = [dep for dep, entry in team_of(members).items() if name in dependencies(entry) or entry.get("role") == "verifier"]
-            post_message(COORDINATOR, "READY %s\nConfirmed %s's finding #%d. Read it with show --post=%d (or the board tool's show action with seq: %d)."
-                         % (name, name, latest["seq"], latest["seq"], latest["seq"]), recipients, kind="ready", subject=name, revision=None)
+            posted = post_message(COORDINATOR, "READY %s\nConfirmed %s's finding #%d. Read it with show --post=%d (or the board tool's show action with seq: %d)."
+                                  % (name, name, latest["seq"], latest["seq"], latest["seq"]), recipients, kind="ready", subject=name, revision=None)
+            posts.append(posted)
             run_plan(COORDINATOR)  # a confirmed finding may be the report that completes the team
 
         elif cmd == "read":

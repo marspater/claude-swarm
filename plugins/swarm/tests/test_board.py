@@ -5448,6 +5448,36 @@ class SoftDependencies(unittest.TestCase):
             run(d, "confirm", "inv", str(review["seq"]))
             assert json.loads(run(d, "attention", "--json"))["members"]["next"]["blocked_on"] == []
 
+    def test_confirm_after_accepted_candidate_sees_new_ready_in_run_plan(self):
+        with tempfile.TemporaryDirectory() as t:
+            project = os.path.realpath(t)
+            subprocess.run(["git", "-C", project, "init", "-q"], check=True)
+            subprocess.run(["git", "-C", project, "config", "user.email", "t@t"], check=True)
+            subprocess.run(["git", "-C", project, "config", "user.name", "t"], check=True)
+            with open(os.path.join(project, "a.txt"), "w") as f:
+                f.write("base\n")
+            subprocess.run(["git", "-C", project, "add", "a.txt"], check=True)
+            subprocess.run(["git", "-C", project, "commit", "-q", "-m", "base"], check=True)
+            d = run(os.path.join(project, ".swarm", "r"), "init", "Confirm run_plan detached_checks=off").strip()
+            with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+                json.dump(["shared", "--check=true"], f)
+            run(d, "member", "inv", "profile=investigator")
+            run(d, "member", "v", "role=verifier")
+            run(d, "ready", "inv", stdin="First finding")
+            seq1 = max(p["seq"] for p in board_posts(d) if p.get("kind") == "finding")
+            run(d, "confirm", "inv", str(seq1))
+            with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
+                cand1 = json.load(f)["candidate"]
+            subprocess.run([sys.executable, VERIFY, d, project, "test", cand1, "v"], check=True, capture_output=True)
+            run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand1, "rejects": [], "findings": [], "rulings": {}}))
+            subprocess.run([sys.executable, VERIFY, d, project, "accept", cand1], check=True, capture_output=True)
+            run(d, "ready", "inv", stdin="Second finding after accept")
+            seq2 = max(p["seq"] for p in board_posts(d) if p.get("kind") == "finding")
+            run(d, "confirm", "inv", str(seq2))
+            with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
+                cand2 = json.load(f)["candidate"]
+            assert cand2 != cand1, "confirm must append its READY post so run_plan prepares a new candidate"
+
     def test_a_retired_members_rejected_commit_rides_in_on_nobodys(self):
         with tempfile.TemporaryDirectory() as t:
             project = os.path.realpath(t)
@@ -7555,6 +7585,62 @@ class GateBoardTests(unittest.TestCase):
         run(d, "kill")
         until(lambda: not board_module().gate_waiter_running(d, "w"), 10)
         until(lambda: gone(running["check_pgid"]), 5)
+
+    def test_retire_and_replace_stop_live_gate_and_skip_killed_in_quiet(self):
+        d, project, git = self._git_project()
+        run(d, "member", "w1")
+        c1 = self._commit(git, project, "a.py", "r1")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--gate=compile:sleep 30"], f)
+        run(d, "ready", "w1", c1, stdin="one")
+        path1 = os.path.join(d, ".gate-running-w1.json")
+        def read_json(p):
+            with open(p, encoding="utf-8") as f:
+                return json.load(f)
+        until(lambda: os.path.exists(path1) and read_json(path1).get("check_pgid"), 15)
+        running1 = read_json(path1)
+
+        def cleanup1():
+            for pgid in (running1.get("check_pgid"), running1.get("pgid")):
+                with contextlib.suppress(OSError):
+                    os.killpg(pgid, 9)
+            self._wait_gate_lock(d, "w1")
+        self.addCleanup(cleanup1)
+
+        run(d, "member", "w1", "killed=1")
+        until(lambda: not board_module().gate_waiter_running(d, "w1"), 10)
+        until(lambda: gone(running1["check_pgid"]), 5)
+        st1 = saved(d)
+        assert st1["members"]["w1"]["gate"]["state"] == "infrastructure"
+        assert st1["members"]["w1"]["gate"]["reason"] == "killed"
+
+        # Even if a killed member's waiter lock were held, attention.quiet does not wait on killed members
+        with open(os.path.join(d, ".gate-waiter-w1"), "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            att = json.loads(run(d, "attention", "--json"))
+            assert att["quiet"] is not None, att
+
+        # Replace also stops the predecessor's live gate
+        run(d, "member", "w2")
+        c2 = self._commit(git, project, "b.py", "r2")
+        run(d, "ready", "w2", c2, stdin="two")
+        path2 = os.path.join(d, ".gate-running-w2.json")
+        until(lambda: os.path.exists(path2) and read_json(path2).get("check_pgid"), 15)
+        running2 = read_json(path2)
+
+        def cleanup2():
+            for pgid in (running2.get("check_pgid"), running2.get("pgid")):
+                with contextlib.suppress(OSError):
+                    os.killpg(pgid, 9)
+            self._wait_gate_lock(d, "w2")
+        self.addCleanup(cleanup2)
+
+        run(d, "replace", "w2", "w3")
+        until(lambda: not board_module().gate_waiter_running(d, "w2"), 10)
+        until(lambda: gone(running2["check_pgid"]), 5)
+        st2 = saved(d)
+        assert st2["members"]["w2"]["gate"]["state"] == "infrastructure"
+        assert st2["members"]["w2"]["gate"]["reason"] == "killed"
         assert not os.path.exists(os.path.join(d, ".gate-running-w.json"))
         g = saved(d)["members"]["w"]["gate"]
         assert (g["state"], g["reason"]) == ("infrastructure", "killed"), g
@@ -7709,6 +7795,62 @@ class GateBoardTests(unittest.TestCase):
         run(d, "kill")
         until(lambda: not board_module().gate_waiter_running(d, "w"), 10)
         until(lambda: gone(running["check_pgid"]), 5)
+
+    def test_retire_and_replace_stop_live_gate_and_skip_killed_in_quiet(self):
+        d, project, git = self._git_project()
+        run(d, "member", "w1")
+        c1 = self._commit(git, project, "a.py", "r1")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--gate=compile:sleep 30"], f)
+        run(d, "ready", "w1", c1, stdin="one")
+        path1 = os.path.join(d, ".gate-running-w1.json")
+        def read_json(p):
+            with open(p, encoding="utf-8") as f:
+                return json.load(f)
+        until(lambda: os.path.exists(path1) and read_json(path1).get("check_pgid"), 15)
+        running1 = read_json(path1)
+
+        def cleanup1():
+            for pgid in (running1.get("check_pgid"), running1.get("pgid")):
+                with contextlib.suppress(OSError):
+                    os.killpg(pgid, 9)
+            self._wait_gate_lock(d, "w1")
+        self.addCleanup(cleanup1)
+
+        run(d, "member", "w1", "killed=1")
+        until(lambda: not board_module().gate_waiter_running(d, "w1"), 10)
+        until(lambda: gone(running1["check_pgid"]), 5)
+        st1 = saved(d)
+        assert st1["members"]["w1"]["gate"]["state"] == "infrastructure"
+        assert st1["members"]["w1"]["gate"]["reason"] == "killed"
+
+        # Even if a killed member's waiter lock were held, attention.quiet does not wait on killed members
+        with open(os.path.join(d, ".gate-waiter-w1"), "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            att = json.loads(run(d, "attention", "--json"))
+            assert att["quiet"] is not None, att
+
+        # Replace also stops the predecessor's live gate
+        run(d, "member", "w2")
+        c2 = self._commit(git, project, "b.py", "r2")
+        run(d, "ready", "w2", c2, stdin="two")
+        path2 = os.path.join(d, ".gate-running-w2.json")
+        until(lambda: os.path.exists(path2) and read_json(path2).get("check_pgid"), 15)
+        running2 = read_json(path2)
+
+        def cleanup2():
+            for pgid in (running2.get("check_pgid"), running2.get("pgid")):
+                with contextlib.suppress(OSError):
+                    os.killpg(pgid, 9)
+            self._wait_gate_lock(d, "w2")
+        self.addCleanup(cleanup2)
+
+        run(d, "replace", "w2", "w3")
+        until(lambda: not board_module().gate_waiter_running(d, "w2"), 10)
+        until(lambda: gone(running2["check_pgid"]), 5)
+        st2 = saved(d)
+        assert st2["members"]["w2"]["gate"]["state"] == "infrastructure"
+        assert st2["members"]["w2"]["gate"]["reason"] == "killed"
 
     def _queued_gate(self, d, project, git):
         run(d, "member", "w")

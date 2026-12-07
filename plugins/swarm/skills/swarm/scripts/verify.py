@@ -2936,6 +2936,8 @@ def gate_in(run, name, token, expected_state):
     if state.get("closed"):
         raise Stale(RUN_CLOSED)
     entry = (state.get("members") or {}).get(name)
+    if isinstance(entry, dict) and entry.get("killed"):
+        raise Stale(f"@{name} was retired")
     gate_rec = entry.get("gate") if isinstance(entry, dict) else None
     if not isinstance(gate_rec, dict) or gate_rec.get("token") != token:
         raise Stale(f"the gate of @{name} is no longer token {token}")
@@ -3763,6 +3765,8 @@ def accept(run, project, identifier):
         unlink_candidate(candidate)
     if candidate["mode"] == "isolated" and not remove_checkout(project, Path(integration), candidate["commit"]):
         print(f"Integration checkout retained at {integration}")
+    if candidate["mode"] == "isolated":
+        close_landed(run)
 
 
 def typed_after(argv, action):

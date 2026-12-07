@@ -5640,6 +5640,62 @@ class M2AcceptClosePolicy(unittest.TestCase):
         posts = [json.loads(line) for line in (board3 / "board.jsonl").read_text().splitlines() if line.strip()]
         self.assertTrue(any(p.get("approval") == {"what": "close"} for p in posts))
 
+    def test_isolated_accept_closes_by_policy_and_emits_accepted(self):
+        b = lambda d, *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
+        def init_repo(p):
+            p.mkdir()
+            subprocess.run(["git", "-C", str(p), "init", "-q", "-b", "main"], check=True)
+            subprocess.run(["git", "-C", str(p), "config", "user.email", "t@t"], check=True)
+            subprocess.run(["git", "-C", str(p), "config", "user.name", "t"], check=True)
+            (p / "f.txt").write_text("base\n")
+            subprocess.run(["git", "-C", str(p), "add", "f.txt"], check=True)
+            subprocess.run(["git", "-C", str(p), "commit", "-q", "-m", "base"], check=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. verify.py accept closes an isolated run under close=preapproved
+            proj = Path(tmp) / "iso1"
+            init_repo(proj)
+            board = Path(b(str(proj / ".swarm" / "r1"), "init", "Iso close detached_checks=off accept=coordinator close=preapproved").strip())
+            b(str(board), "member", "w")
+            b(str(board), "member", "v", "role=verifier")
+            subprocess.run(["git", "-C", str(proj), "checkout", "-q", "-b", "w-branch"], check=True)
+            (proj / "f.txt").write_text("w1\n")
+            subprocess.run(["git", "-C", str(proj), "commit", "-q", "-am", "w1"], check=True)
+            rev = subprocess.check_output(["git", "-C", str(proj), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(proj), "checkout", "-q", "main"], check=True)
+            b(str(board), "ready", "w", rev, text="done")
+            cand = json.loads(run(sys.executable, SCRIPTS / "verify.py", str(board), str(proj), "prepare", "isolated", "--check", "true"))["candidate"]
+            run(sys.executable, SCRIPTS / "verify.py", str(board), str(proj), "test", cand, "v")
+            verdict = json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}})
+            subprocess.run([sys.executable, SCRIPTS / "board.py", str(board), "verdict", "v"], input=verdict, text=True, check=True, capture_output=True)
+            out = run(sys.executable, SCRIPTS / "verify.py", str(board), str(proj), "accept", cand)
+            self.assertIn("closed: by the run's policy", out)
+            after = json.loads((board / "members.json").read_text())
+            self.assertTrue(after.get("closed"))
+            self.assertEqual(after.get("closed_by"), "engine")
+
+            # 2. board.py land() (via accept=preapproved) still emits accepted transition when verify.py accept closes the run
+            proj2 = Path(tmp) / "iso2"
+            init_repo(proj2)
+            board2 = Path(b(str(proj2 / ".swarm" / "r2"), "init", "Iso land detached_checks=off accept=preapproved close=preapproved").strip())
+            b(str(board2), "member", "w")
+            b(str(board2), "member", "v", "role=verifier")
+            subprocess.run(["git", "-C", str(proj2), "checkout", "-q", "-b", "w-branch"], check=True)
+            (proj2 / "f.txt").write_text("w2\n")
+            subprocess.run(["git", "-C", str(proj2), "commit", "-q", "-am", "w2"], check=True)
+            rev2 = subprocess.check_output(["git", "-C", str(proj2), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(proj2), "checkout", "-q", "main"], check=True)
+            b(str(board2), "ready", "w", rev2, text="done")
+            cand2 = json.loads(run(sys.executable, SCRIPTS / "verify.py", str(board2), str(proj2), "prepare", "isolated", "--check", "true"))["candidate"]
+            run(sys.executable, SCRIPTS / "verify.py", str(board2), str(proj2), "test", cand2, "v")
+            subprocess.run([sys.executable, SCRIPTS / "board.py", str(board2), "verdict", "v"],
+                           input=json.dumps({"outcome": "pass", "candidate": cand2, "rejects": [], "findings": [], "rulings": {}}),
+                           text=True, check=True, capture_output=True)
+            after2 = json.loads((board2 / "members.json").read_text())
+            self.assertTrue(after2.get("closed"))
+            self.assertEqual(after2.get("closed_by"), "engine")
+            events2 = [json.loads(line) for line in (board2 / "events.jsonl").read_text().splitlines() if line.strip()]
+            self.assertTrue(any(ev.get("kind") == "transition" and ev.get("what") == "accepted" and ev.get("candidate") == cand2 for ev in events2))
+
 
 class M4VerifyTests(unittest.TestCase):
     def setUp(self):
@@ -5801,6 +5857,49 @@ class M4VerifyTests(unittest.TestCase):
         assert "note: the commit landed" in err.getvalue(), err.getvalue()
         assert "disk full" in err.getvalue(), err.getvalue()
         assert git("log", "-1", "--format=%s") == "land a"
+
+    def test_commit_on_closed_run_does_not_land_milestone(self):
+        b = lambda d, *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
+        proj, d, git = self._git_project("detached_checks=off")
+        b(d, "milestone", "a", "scope=phase a")
+        b(d, "milestone", "b", "scope=phase b")
+        b(d, "member", "wa", "milestone=a")
+        b(d, "member", "wb", "milestone=b")
+        b(d, "member", "v", "role=verifier")
+        with open(os.path.join(proj, "src", "a.py"), "w") as f:
+            f.write("one\n")
+        b(d, "ready", "wa", text="done a")
+        cand = json.loads(subprocess.check_output([
+            sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "shared", "--check", "true"], text=True))["candidate"]
+        subprocess.run([sys.executable, SCRIPTS / "verify.py", d, proj, "test", cand, "v"], check=True, capture_output=True)
+        verdict = json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}})
+        subprocess.run([sys.executable, SCRIPTS / "board.py", d, "verdict", "v"], input=verdict, text=True, check=True, capture_output=True)
+        subprocess.run([sys.executable, SCRIPTS / "verify.py", d, proj, "accept", cand], check=True, capture_output=True)
+        b(d, "read", "coordinator")
+        b(d, "close")
+        posts_before = (Path(d) / "board.jsonl").read_text().splitlines()
+        run(sys.executable, SCRIPTS / "verify.py", d, proj, "commit", cand, "-m", "land a after close")
+        state = json.loads((Path(d) / "members.json").read_text())
+        self.assertTrue(state.get("closed"))
+        self.assertIsNone(state.get("milestone_boundary"))
+        self.assertIsNone(state.get("paused_by"))
+        posts_after = (Path(d) / "board.jsonl").read_text().splitlines()
+        self.assertEqual(len(posts_after), len(posts_before))
+
+    def test_gate_in_rejects_retired_member(self):
+        b = lambda d, *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
+        proj, d, _ = self._git_project("detached_checks=off")
+        b(d, "member", "w1")
+        state = json.loads((Path(d) / "members.json").read_text())
+        state["members"]["w1"]["gate"] = {"token": "tok-1", "state": "queued"}
+        (Path(d) / "members.json").write_text(json.dumps(state))
+        b(d, "member", "w1", "killed=1")
+        proc = subprocess.run(
+            [sys.executable, SCRIPTS / "verify.py", d, proj, "gate", "w1", "--token=tok-1"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("retired", proc.stderr)
 
     def test_stale_gate_action_does_not_remove_unowned_worktree(self):
         b = lambda d, *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
