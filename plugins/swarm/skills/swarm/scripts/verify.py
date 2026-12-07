@@ -211,7 +211,7 @@ def _queue_subdir(path, name, rel, st, subdirs, visited):
 
 
 def _hash_dep_entry(update, entry, rel_prefix, subdirs, visited):
-    """Hash one directory entry for _hash_dep_dir and queue subdirs for traversal."""
+    """Hash one directory entry's metadata (relative path, mode, size, mtime — not content or ctime) and queue subdirs."""
     name_bytes = os.fsencode(entry.name)
     rel = name_bytes if not rel_prefix else rel_prefix + b"/" + name_bytes
     try:
@@ -263,7 +263,8 @@ def _hash_dep_dir(update, root_dir):
 
 
 def symlink_digest(symlinks, link_from):
-    """Fast metadata fingerprint of --symlink dependency directories under LINK_FROM."""
+    """Fast metadata-based fingerprint (path, mode, size, mtime — not content or ctime) of --symlink dependency
+    directories under LINK_FROM; not a cryptographic integrity check."""
     if not symlinks or not link_from:
         return None
     digest = hashlib.sha256()
@@ -272,6 +273,15 @@ def symlink_digest(symlinks, link_from):
         digest.update(b"symlink-dep\0" + os.fsencode(name) + b"\0")
         _hash_dep_dir(digest.update, base / name)
     return digest.hexdigest()
+
+
+def symlink_digest_changed(candidate):
+    """Whether CANDIDATE's --symlink dependency fingerprint changed since preparation."""
+    symlinks = candidate.get("symlinks") or ()
+    recorded = candidate.get("symlink_digest")
+    if not symlinks or recorded is None:
+        return False
+    return symlink_digest(symlinks, candidate.get("project")) != recorded
 
 
 def _links_left(project, rel_prefix, names, link_from):
@@ -672,6 +682,8 @@ def check_inputs(run, candidate):
     if source_digest(work, pointers=candidate["mode"] == "isolated",
                      skip_untracked=candidate.get("symlinks") or (), link_from=candidate.get("project")) != candidate["digest"]:
         raise ValueError("source files changed; prepare and test a new candidate")
+    if symlink_digest_changed(candidate):
+        raise ValueError("symlinked dependencies changed; prepare and test a new candidate")
 
 
 def is_run_data(name, run_data):
@@ -1316,6 +1328,8 @@ def check_current(run, candidate, *, allow_closed=False):
     # No link is left to skip: the project holds what was tested, and no checkout of it still has them.
     if source_digest(project, pointers=candidate["mode"] == "isolated") != candidate["digest"]:
         raise ValueError("source files changed after acceptance")
+    if symlink_digest_changed(candidate):
+        raise ValueError("symlinked dependencies changed after acceptance")
 
 
 def same_plan(plan, candidate):
@@ -1539,8 +1553,7 @@ def unchanged_since(project, mode, previous, candidate, commit, recorded):
                 and (previous.get("exact") is None
                      or source_digest(Path(previous["path"]), skip_untracked=previous_symlinks,
                                     link_from=previous.get("project")) == previous["exact"])
-                and (previous.get("symlink_digest") is None
-                     or symlink_digest(previous_symlinks, previous.get("project")) == previous["symlink_digest"])
+                and not symlink_digest_changed(previous)
                 # Every writer's commit, one registered since included: equal trees hold no empty commit.
                 and all(git(project, "merge-base", "--is-ancestor", revision, previous["commit"], optional=True)
                         is not None for _, revision in recorded.values() if revision))
@@ -2889,7 +2902,7 @@ def dirty(candidate, untracked_before):
     if source_digest(work, pointers=isolated, skip_untracked=symlinks,
                      link_from=candidate.get("project")) != candidate["digest"]:
         return True
-    if candidate.get("symlink_digest") is not None and symlink_digest(symlinks, candidate.get("project")) != candidate["symlink_digest"]:
+    if symlink_digest_changed(candidate):
         return True
     return candidate.get("exact") is not None and source_digest(work, skip_untracked=symlinks,
                                                                 link_from=candidate.get("project")) != candidate["exact"]

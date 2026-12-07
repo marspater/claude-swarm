@@ -6430,7 +6430,7 @@ class M4VerifyTests(unittest.TestCase):
         self.assertEqual(check3["results"], [], check3)
 
         # 4. Mutating a file inside a symlinked package dir under --symlink node_modules is caught as dirty (and cycles don't loop)
-        ext_pkg = self.root / "ext-linked-pkg"
+        ext_pkg = Path(self.root) / "ext-linked-pkg"
         ext_pkg.mkdir()
         (ext_pkg / "index.js").write_text("v1\n")
         proj4, board4, cand4, tok4 = setup_linked("linked-pkg", "true")
@@ -6455,6 +6455,80 @@ class M4VerifyTests(unittest.TestCase):
         check4 = DetachedChecks._check(board4)
         self.assertEqual(check4["state"], "infrastructure", check4)
         self.assertEqual(check4["reason"], "dirty", check4)
+
+    def test_normal_validation_detects_symlink_dependency_mutation(self):
+        if str(SCRIPTS) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS))
+        import verify
+
+        def setup_linked(name, check_cmd):
+            proj_str, d, git = self._git_project("detached_checks=off")
+            proj = Path(proj_str)
+            (proj / ".gitignore").write_text(".swarm\nnode_modules/\n")
+            (proj / "node_modules" / "pkg").mkdir(parents=True)
+            (proj / "node_modules" / "pkg" / "index.js").write_text("v1\n")
+            git("add", ".gitignore")
+            git("commit", "-q", "-m", "ignore node_modules")
+            run(sys.executable, SCRIPTS / "board.py", d, "member", "w1")
+            run(sys.executable, SCRIPTS / "board.py", d, "member", "v", "role=verifier")
+            git("checkout", "-q", "-b", "w1-br")
+            (proj / "a.py").write_text(f"name = {name!r}\n")
+            git("add", "a.py")
+            git("commit", "-q", "-m", "w1 change")
+            rev = git("rev-parse", "HEAD")
+            git("checkout", "-q", "-")
+            run(sys.executable, SCRIPTS / "board.py", d, "ready", "w1", rev, text="done")
+            prep = json.loads(run(
+                sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+                "--symlink", "node_modules", "--check", check_cmd,
+            ))
+            return proj, Path(d), prep["candidate"]
+
+        # a. Mutating linked dependency after prepare but before synchronous test_candidate
+        proj_a, board_a, cand_a = setup_linked("before-test", "true")
+        (proj_a / "node_modules" / "pkg" / "index.js").write_text("v2\n")
+        res_a = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board_a), str(proj_a),
+                                "test", cand_a, "v"], capture_output=True, text=True)
+        self.assertNotEqual(res_a.returncode, 0)
+        self.assertIn("symlinked dependencies changed", res_a.stderr)
+
+        # b. Mutating linked dependency during synchronous test_candidate
+        proj_b, board_b, cand_b = setup_linked("during-test", "echo v2 > node_modules/pkg/index.js")
+        res_b = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board_b), str(proj_b),
+                                "test", cand_b, "v"], capture_output=True, text=True)
+        self.assertNotEqual(res_b.returncode, 0)
+        self.assertIn("symlinked dependencies changed", res_b.stderr)
+        cand_b_data = verify.candidate_for(board_b, proj_b.resolve(), cand_b)
+        self.assertIsNone(cand_b_data.get("verified_by"))
+
+        # c. Mutating linked dependency after verification passes but before accept
+        proj_c, board_c, cand_c = setup_linked("before-accept", "true")
+        run(sys.executable, SCRIPTS / "verify.py", board_c, proj_c, "test", cand_c, "v")
+        verdict = json.dumps({"outcome": "pass", "candidate": cand_c, "rejects": [], "findings": [], "rulings": {}})
+        subprocess.run([sys.executable, str(SCRIPTS / "board.py"), str(board_c), "verdict", "v"],
+                       input=verdict, text=True, check=True, capture_output=True)
+        (proj_c / "node_modules" / "pkg" / "index.js").write_text("v2\n")
+        res_c = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board_c), str(proj_c),
+                                "accept", cand_c], capture_output=True, text=True)
+        self.assertNotEqual(res_c.returncode, 0)
+        self.assertIn("symlinked dependencies changed", res_c.stderr)
+
+        # d. Mutating linked dependency after accept fails check_current
+        proj_d, board_d, cand_d = setup_linked("after-accept", "true")
+        run(sys.executable, SCRIPTS / "verify.py", board_d, proj_d, "test", cand_d, "v")
+        verdict_d = json.dumps({"outcome": "pass", "candidate": cand_d, "rejects": [], "findings": [], "rulings": {}})
+        subprocess.run([sys.executable, str(SCRIPTS / "board.py"), str(board_d), "verdict", "v"],
+                       input=verdict_d, text=True, check=True, capture_output=True)
+        run(sys.executable, SCRIPTS / "verify.py", board_d, proj_d, "accept", cand_d)
+        accepted_cand = verify.candidate_for(board_d, proj_d.resolve(), cand_d)
+        verify.check_current(board_d, accepted_cand)  # passes before mutation
+        (proj_d / "node_modules" / "pkg" / "index.js").write_text("v2\n")
+        with self.assertRaisesRegex(ValueError, "symlinked dependencies changed after acceptance"):
+            verify.check_current(board_d, accepted_cand)
+
+        # e. Backward compatibility: missing symlink_digest or empty symlinks does not fail
+        self.assertFalse(verify.symlink_digest_changed({"project": str(proj_d), "symlinks": ["node_modules"]}))
+        self.assertFalse(verify.symlink_digest_changed({"project": str(proj_d), "symlinks": [], "symlink_digest": "abc"}))
 
 
 if __name__ == "__main__":
