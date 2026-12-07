@@ -5187,6 +5187,21 @@ class GateChecks(unittest.TestCase):
         self.assertEqual(self._gate_state(board, "w1")["state"], "green", self._gate_state(board, "w1"))
         self.assertTrue((proj / "node_modules" / "ok").exists())
 
+    def test_start_checkout_reads_a_link_a_command_replaced_as_an_edit(self):
+        verify = self._verify()
+        proj, board = self._project()
+        head = self._commit(proj, ".gitignore", ".swarm\nnode_modules/\n")  # the link is untracked under this rule
+        (proj / "node_modules").mkdir()
+        logs = self.root / "logs"
+        logs.mkdir()
+
+        def measure(command, folder, root, links):
+            return verify.start_check(folder, command, logs / ("%d.log" % len(list(logs.iterdir()))), str(logs), root, links)
+        entries = verify.start_apart(board, proj, head, ["rm node_modules && echo mine > node_modules", "true"], measure,
+                                     ("node_modules",))
+        # The second command no longer runs on the start's content: the file the first left is an edit, no link.
+        self.assertIn("already differs", entries["true"].get("skipped", ""), entries)
+
     def test_gate_judges_against_the_start_when_the_base_ref_moved(self):
         proj, board = self._project()
         base = [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj)]
@@ -5885,6 +5900,34 @@ class M4VerifyTests(unittest.TestCase):
         assert not work.exists()
         assert (proj / "node_modules" / "kept").exists()
         assert (proj / "vendor" / "kept").exists()
+
+    def test_prune_reads_a_link_whose_name_git_would_quote(self):
+        proj_str, d, git = self._git_project("detached_checks=off")
+        proj = Path(proj_str)
+        (proj / ".gitignore").write_text(".swarm\ndeps cache/\n")  # untracked under the rule: `?? "deps cache"` unless -z
+        (proj / "deps cache").mkdir()
+        (proj / "deps cache" / "kept").write_text("x\n")
+        git("add", ".gitignore")
+        git("commit", "-q", "-m", "ignore")
+        run(sys.executable, SCRIPTS / "board.py", d, "member", "w1")
+        git("checkout", "-q", "-b", "w1-br")
+        (proj / "a.py").write_text("x = 1\n")
+        git("add", "a.py")
+        git("commit", "-q", "-m", "w1 change")
+        rev = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-")
+        run(sys.executable, SCRIPTS / "board.py", d, "ready", "w1", rev, text="done")
+        prep = json.loads(run(sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+                              "--symlink", "deps cache", "--check", "true"))
+        work = Path(prep["path"])
+        state_path = Path(d) / "members.json"
+        state = json.loads(state_path.read_text())
+        state["closed"] = True
+        state_path.write_text(json.dumps(state))
+        out = run(sys.executable, SCRIPTS / "board.py", Path(d).parent, "prune")
+        self.assertNotIn("kept", out)
+        self.assertFalse(work.exists())
+        self.assertTrue((proj / "deps cache" / "kept").exists())
 
     def _linked_candidate(self, *extra):
         """A run with a ready worker and an isolated candidate linking node_modules and vendor: (proj, d, git, prep)."""

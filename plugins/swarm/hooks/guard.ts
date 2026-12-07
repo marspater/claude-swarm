@@ -1204,7 +1204,24 @@ const DEST_TARGET_CMDS = new Set(['cp', 'install', 'ln'])
 // Options of the commands above whose value is the next word, and no file to write.
 const VALUED_OPTIONS: Record<string, readonly string[]> = {
   truncate: ['-s', '--size'], mkdir: ['-m', '--mode'], touch: ['-t', '-d', '-r', '--date', '--reference'],
+  // Valued in both GNU and BSD install, or in one alone; GNU's `-S`, `-D`, `-T` are BSD flags or the reverse, so they stay operands.
+  // BSD's `-M metalog` is a file it writes: `destinations` names it.
+  install: ['-g', '-m', '-o', '-B', '-f', '-h', '-l', '-M', '-N', '--group', '--mode', '--owner', '--suffix', '--strip-program'],
 }
+// What `install -M` writes beside its files: the metalog.
+const INSTALL_METALOG = '-M'
+// Options of the git subcommands that name files whose value is the next word, and no file: `restore --source HEAD`.
+const GIT_VALUED: Readonly<Record<string, readonly string[]>> = { restore: ['-s', '--source'] }
+// Git pathspec magic (":(top)a", ":/a", ":!a"): the path it means is not the word.
+const PATHSPEC_MAGIC = ':'
+// Git reads its paths from this file instead of its words.
+const PATHSPEC_FROM_FILE = '--pathspec-from-file'
+// GNU sed's long in-place option, with its backup suffix after "=".
+const IN_PLACE_LONG = '--in-place'
+// Stands for the edited file's name in an in-place backup suffix ("-i'bak/*'").
+const BACKUP_NAME = '*'
+// sed's and perl's letters that take the rest of their cluster as a value: an `i` after one is part of it (`-fscript.sed`, `-Mstrict`).
+const VALUE_LETTERS = 'efIMm'
 const DIR_COMMANDS = new Set(['cd', 'pushd', 'popd'])
 // Ends a command's options: every word after it is an operand.
 const END_OF_OPTIONS = '--'
@@ -1220,10 +1237,18 @@ const TEMP_DIR = '\u0003'
 // Leads a word its command writes as a whole tree (`rm -r dir`, `mv dir x`), where another member's claim inside it is written too.
 const TREE = '\u0004'
 const tree = (words: readonly string[]): string[] => words.map(w => TREE + w)
+// Marks a destination that is only the folder a copy lands in when it is one: the file landing there is named beside it.
+const FOLDER = '\u0005'
+// Marks a target whose own name is removed, never its content: `rm link` takes the link away, not what it points to.
+const NAME = '\u0006'
+const MARKS: readonly string[] = [TREE, FOLDER, NAME]
+/** The mark that leads WORD ('' for none), and the word without it. */
+const marked = (word: string): { mark: string; word: string } => (MARKS.includes(word[0] ?? '') ? { mark: word[0]!, word: word.slice(1) } : { mark: '', word })
 const optional = <T>(words: T[] | undefined, f: (w: T[]) => string[]): string[] | undefined => words && f(words)
-// `$TMPDIR` or `${TMPDIR}` whole, up to "/" or the end. Matches "$TMPDIR/a", "${TMPDIR}"; rejects "${TMPDIR/#*//p}", "${TMPDIR:-x}", "$TMPDIRX".
-// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5C%24TMPDIR%7C%5C%24%5C%7BTMPDIR%5C%7D%29%28%3F%3D%5C%2F%7C%24%29&flags=gm&testString=%24TMPDIR%2Fa%0A%24%7BTMPDIR%7D%0A%24%7BTMPDIR%2F%23%2A%2F%2Fp%7D%0A%24%7BTMPDIR%3A-x%7D%0A%24TMPDIRX
-const TMPDIR_HEAD = /^(?:\$TMPDIR|\$\{TMPDIR\})(?=\/|$)/
+// `$TMPDIR` or `${TMPDIR}` whole, up to "/", a quote or the end. Matches "$TMPDIR/a", "${TMPDIR}", `$TMPDIR"/a`;
+// rejects "${TMPDIR/#*//p}", "${TMPDIR:-x}", "$TMPDIRX".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5C%24TMPDIR%7C%5C%24%5C%7BTMPDIR%5C%7D%29%28%3F%3D%5B%2F%22%27%5D%7C%24%29&flags=gm&testString=%24TMPDIR%2Fa%0A%24%7BTMPDIR%7D%0A%24TMPDIR%22%2Fa%0A%24%7BTMPDIR%2F%23%2A%2F%2Fp%7D%0A%24%7BTMPDIR%3A-x%7D%0A%24TMPDIRX
+const TMPDIR_HEAD = /^(?:\$TMPDIR|\$\{TMPDIR\})(?=[/"']|$)/
 // Everything up to the last "/": "/usr/bin/rm" → "rm", "a/b/" → ""; "rm" is unchanged.
 // https://regex101.com/?flavor=javascript&regex=%5E.%2A%5C%2F&flags=gm&testString=%2Fusr%2Fbin%2Frm%0Aa%2Fb%2F%0Arm
 const LEADING_FOLDERS = /^.*\//
@@ -1354,10 +1379,15 @@ function expansionAt(word: string, i: number): Fragment {
   return n ? { text: TEMP_DIR, next: i + n } : { text: '', next: i + 1, unreadable: true }
 }
 
+// What a backslash escapes inside double quotes; before any other character Bash keeps the backslash ("a\b" is `a\b`).
+const DOUBLE_QUOTE_ESCAPES = '$`"\\'
+
 /** One character inside double quotes, or the two of an escape, or an expansion. */
 function insideDoubleQuotes(word: string, i: number): Fragment {
   const c = word[i]!
-  if (c === '\\' && i + 1 < word.length) return { text: word[i + 1]!, next: i + 2 }
+  const after = word[i + 1]
+  if (c === '\\' && after === '\n') return { text: '', next: i + 2 }
+  if (c === '\\' && after !== undefined && DOUBLE_QUOTE_ESCAPES.includes(after)) return { text: after, next: i + 2 }
   return c === '$' || c === '`' ? expansionAt(word, i) : { text: c, next: i + 1 }
 }
 
@@ -1537,7 +1567,7 @@ const NO_TARGET_DIRECTORY = /^(?:-[A-SU-Za-z]*T[A-Za-z]*|--no-target-directory)$
  * tell a folder from a file, so both are named); for `mv` its sources too, which it removes.
  */
 function destinations(cmd: string, rest: readonly string[]): string[] {
-  const { operands, values } = splitOptions(rest, ['-t', '--target-directory'])
+  const { operands, values } = splitOptions(rest, ['-t', '--target-directory', ...(VALUED_OPTIONS[cmd] ?? [])])
   const into = values.get('-t') ?? values.get('--target-directory')
   // `install -d` makes every folder it names.
   if (into === undefined && cmd === 'install' && rest.some(w => INSTALL_DIRECTORIES.test(w) || w === '--directory')) return operands
@@ -1556,7 +1586,15 @@ function destinations(cmd: string, rest: readonly string[]): string[] {
   // points to is checked as written, whole. A symbolic link's relative target is read from the link's folder, or the
   // destination's when that is a folder: both are named, and from the shell's folder as `ln` without `-s` reads it.
   const linked = cmd === 'ln' ? sources.flatMap(src => (src.startsWith('/') ? [src] : [src, `${dest}/${src}`, `${dest}/../${src}`])) : []
-  return [...(cmd === 'mv' ? tree(sources) : []), ...tree(linked), isWhole ? TREE + dest : dest, ...(trees ? tree(landed) : landed)]
+  // A destination that is filled itself (`-T`, `cp -R a/ dest`) is no folder the sources only land in.
+  const asFolder = fillsDest ? '' : FOLDER
+  return [...(cmd === 'mv' ? tree(sources) : []), ...tree(linked), (isWhole ? TREE : asFolder) + dest, ...(trees ? tree(landed) : landed)]
+}
+
+/** What `install` writes: its destinations, and BSD's `-M` metalog beside them. */
+function installWrites(cmd: string, rest: readonly string[]): string[] {
+  const metalog = splitOptions(rest, VALUED_OPTIONS[cmd]).values.get(INSTALL_METALOG)
+  return metalog === undefined ? destinations(cmd, rest) : [...destinations(cmd, rest), metalog]
 }
 
 /** The files `chmod` or `chown` changes: its words without the flags and the mode or owner (which `--reference` replaces). */
@@ -1587,7 +1625,35 @@ function editedInPlace(rest: readonly string[]): string[] | undefined {
   if (!words.some(w => IN_PLACE.test(w) || w.startsWith('--in-place'))) return undefined
   const { operands, values } = splitOptions(words, ['-e', '-f', '--expression', '--file'], IN_PLACE_LETTER)
   // Without an option that gives the script, the first operand is the script.
-  return values.size ? operands : operands.slice(1)
+  const files = values.size ? operands : operands.slice(1)
+  const suffixes = words.map(inPlaceSuffix).filter(s => s !== undefined)
+  return [...files, ...suffixes.flatMap(suffix => files.flatMap(file => backupsOf(file, suffix)))]
+}
+
+/** The backup suffix an in-place option word gives (`-i.bak`, `--in-place=.orig`), or undefined when it gives none. */
+function inPlaceSuffix(word: string): string | undefined {
+  const equals = word.indexOf('=')
+  if (word.startsWith(IN_PLACE_LONG)) return equals < 0 ? undefined : word.slice(equals + 1) || undefined
+  if (!IN_PLACE.test(word)) return undefined
+  const at = word.indexOf(IN_PLACE_LETTER)
+  if ([...word.slice(1, at)].some(letter => VALUE_LETTERS.includes(letter))) return undefined
+  return word.slice(at + 1) || undefined
+}
+
+/**
+ * Where the backup of FILE goes for SUFFIX: the name with SUFFIX after it, or, when SUFFIX holds `*`, SUFFIX with each
+ * `*` replaced by the file's name. sed puts its base name there, perl the name as given; both read in either folder.
+ */
+function backupsOf(file: string, suffix: string): string[] {
+  if (!suffix.includes(BACKUP_NAME)) return [file + suffix]
+  const base = baseName(file)
+  const named = suffix.split(BACKUP_NAME).join(base)
+  return [named, file.slice(0, file.length - base.length) + named, suffix.split(BACKUP_NAME).join(file)]
+}
+
+/** Whether FILES are not the paths git writes: another repository or work tree, a pathspec file, or pathspec magic. */
+function gitPathsUnread(isElsewhere: boolean, args: readonly string[], files: readonly string[]): boolean {
+  return isElsewhere || args.some(w => w.startsWith(PATHSPEC_FROM_FILE)) || files.some(f => f.startsWith(PATHSPEC_MAGIC))
 }
 
 /**
@@ -1605,10 +1671,11 @@ function gitFiles(rest: readonly string[]): string[] | undefined {
   const args = rest.slice(at + 1)
   const dashes = args.indexOf(END_OF_OPTIONS)
   let files: string[] | undefined
-  if (sub !== undefined && GIT_NAMES_FILES.has(sub)) files = dashes >= 0 ? args.slice(dashes + 1) : args.filter(w => !w.startsWith('-'))
+  if (sub !== undefined && GIT_NAMES_FILES.has(sub)) files = dashes >= 0 ? args.slice(dashes + 1) : splitOptions(args, GIT_VALUED[sub]).operands
   else if (sub === 'checkout' && dashes >= 0) files = args.slice(dashes + 1)
-  // In another repository or work tree the paths are not this folder's: `$` stands for a word no one can read.
-  return files && isElsewhere ? ['$'] : files
+  // In another repository or work tree, or named by a pathspec file or magic, the paths are not these words:
+  // `$` stands for a word no one can read.
+  return files && gitPathsUnread(isElsewhere, args, files) ? ['$'] : files
 }
 
 /** The folders `find` starts from when `-delete`, or `-exec` of a command that writes, changes what lies under them. */
@@ -1626,20 +1693,22 @@ function findRoots(rest: readonly string[]): string[] | undefined {
   const first = rest.findIndex(w => FIND_EXPRESSION.test(w))
   const roots = rest.slice(0, first < 0 ? rest.length : first)
   // A found file (`{}`) lies under a root; any other operand is a place of its own: `-exec cp {} src/peer/ ;`.
-  const named = runs.flat().map(w => (w.startsWith(TREE) ? w.slice(TREE.length) : w)).filter(w => !w.includes(FOUND))
+  const named = runs.flat().map(w => marked(w).word).filter(w => !w.includes(FOUND))
   return [...(roots.length ? roots : ['.']), ...named]
 }
 
 type Writes = (cmd: string, rest: readonly string[]) => string[] | undefined
 const singleTargets: Writes = (cmd, rest) => {
   const { operands } = splitOptions(rest, VALUED_OPTIONS[cmd])
-  return cmd === 'rm' && rest.some(w => RECURSIVE.test(w)) ? tree(operands) : operands
+  if (cmd !== 'rm') return operands
+  return rest.some(w => RECURSIVE.test(w)) ? tree(operands) : operands.map(w => NAME + w)
 }
 // Every command whose written files are read off its words; a function declaration is hoisted, so `findRoots` may ask it back.
 const WRITERS: ReadonlyMap<string, Writes> = new Map<string, Writes>([
   ...[...SINGLE_TARGET_CMDS].map((cmd): [string, Writes] => [cmd, singleTargets]),
   ...[...MODE_TARGET_CMDS].map((cmd): [string, Writes] => [cmd, (_cmd, rest) => modeOperands(rest)]),
   ...['mv', ...DEST_TARGET_CMDS].map((cmd): [string, Writes] => [cmd, destinations]),
+  ['install', installWrites],
   ['dd', (_cmd, rest) => rest.filter(w => w.startsWith(DD_OUTPUT)).map(w => w.slice(DD_OUTPUT.length))],
   ['sed', (_cmd, rest) => editedInPlace(rest)],
   ['perl', (_cmd, rest) => editedInPlace(rest)],
@@ -1699,8 +1768,11 @@ function changesDir(stmt: Statement): boolean {
  * one before it; any other change of folder leaves every relative target unreadable. `$TMPDIR` at the head of a word
  * is TMP_DIR (the hooks' own TMPDIR, which every Bash child inherits; '' when unset, as Bash expands it).
  * `trees`, when any: the targets written as a whole folder (`rm -r`, `mv`, `chmod -R`, `find -delete`, `git rm`), whose claimed files inside are written too.
+ * `folders`, when any: the targets that are only where a copy lands (`cp a dest`): one that is a folder is not written, the file in it is.
+ * `names`, when any: the targets whose own name is removed (`rm link`), so a link there is not followed.
+ * Neither holds a target the command also writes in any other way.
  */
-export function bashWriteTargets(command: string, cwd: string, tmpDir = ''): { targets: string[]; unreadable: boolean; trees?: string[] } {
+export function bashWriteTargets(command: string, cwd: string, tmpDir = ''): { targets: string[]; unreadable: boolean; trees?: string[]; folders?: string[]; names?: string[] } {
   const scripts = scriptsRun(command)
   const top = scanShell(command)
   const led = leadingFolders(top, cwd, tmpDir)
@@ -1719,29 +1791,47 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''): { t
   const trees = [...new Set(found.flatMap(f => f.trees))]
   // A command that sets TMPDIR writes wherever it says.
   const unreadable = scripts.includes(UNREAD) || SETS_TMPDIR.test(command) || found.some(f => f.unreadable)
-  return { targets, unreadable, ...(trees.length ? { trees } : {}) }
+  const firm = new Set(found.flatMap(f => f.firm))
+  const only = (paths: readonly string[]): string[] => [...new Set(paths)].filter(path => !firm.has(path))
+  const folders = only(found.flatMap(f => f.folders))
+  const names = only(found.flatMap(f => f.names))
+  return { targets, unreadable, ...(trees.length ? { trees } : {}), ...(folders.length ? { folders } : {}), ...(names.length ? { names } : {}) }
 }
 
 type Folders = ReadonlySet<string | undefined>
-/** What one piece of a command writes: its targets, those of them written as whole folders, and whether one could not be read. */
-interface Written { readonly targets: readonly string[]; readonly trees: readonly string[]; readonly unreadable: boolean }
+/**
+ * What one piece of a command writes: its targets, those of them written as whole folders, those that are only a
+ * copy's destination folder or a removed name, those written in any other way (FIRM), and whether one could not be read.
+ */
+interface Written {
+  readonly targets: readonly string[]
+  readonly trees: readonly string[]
+  readonly folders: readonly string[]
+  readonly names: readonly string[]
+  readonly firm: readonly string[]
+  readonly unreadable: boolean
+}
 // The one unknown folder: every relative target read from it is unreadable.
 const NOWHERE: Folders = new Set([undefined])
 
 /** The targets WORDS name from DIRS, each as `resolveBashTarget` reads it. */
 function wordsWrite(words: readonly string[], dirs: Folders, tmpDir: string, decoded?: { quotedTmpDir: boolean }): Written {
-  const read = words.map(word => {
-    const isWhole = word.startsWith(TREE)
-    return { isWhole, ...resolveBashTarget(isWhole ? word.slice(1) : word, dirs, tmpDir, decoded) }
+  const read = words.map(given => {
+    const { mark, word } = marked(given)
+    return { mark, ...resolveBashTarget(word, dirs, tmpDir, decoded) }
   })
+  const pathsOf = (isWanted: (mark: string) => boolean): string[] => read.filter(r => isWanted(r.mark)).flatMap(r => r.paths)
   return {
-    targets: read.flatMap(r => r.paths),
-    trees: read.filter(r => r.isWhole).flatMap(r => r.paths),
+    targets: pathsOf(() => true),
+    trees: pathsOf(mark => mark === TREE),
+    folders: pathsOf(mark => mark === FOLDER),
+    names: pathsOf(mark => mark === NAME),
+    firm: pathsOf(mark => mark !== FOLDER && mark !== NAME),
     unreadable: read.some(r => r.unreadable),
   }
 }
 
-const NOTHING_READ: Written = { targets: [], trees: [], unreadable: true }
+const NOTHING_READ: Written = { targets: [], trees: [], folders: [], names: [], firm: [], unreadable: true }
 
 /** What one statement writes from DIRS: its redirections, then the operands of its command. */
 function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Written {
@@ -1753,6 +1843,9 @@ function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Writte
   return {
     targets: [...redirected.targets, ...operands.targets],
     trees: [...redirected.trees, ...operands.trees],
+    folders: [...redirected.folders, ...operands.folders],
+    names: [...redirected.names, ...operands.names],
+    firm: [...redirected.firm, ...operands.firm],
     unreadable: redirected.unreadable || operands.unreadable || found.unreadable,
   }
 }

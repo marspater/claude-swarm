@@ -2037,6 +2037,7 @@ MEMBER_FIELDS = {*INHERITED, "id", "killed", "isolated", "budget", "why", "apart
 INTEGRATION = "integration-%s"
 APART_DAYS = 30
 APART_MOST = 20
+APART_SCAN = 200  # branch tips work_apart reads at most, the results aside
 # The budget a run gets from its planned team, in charged tokens, until the user names one. A piece costs what its
 # type usually spends, times the size the coordinator read from the task and the effort it runs at.
 # Measured: a worker's piece 0.4-1.1M, a verifier 0.3-1.3M, the coordinator about 0.3M in a fresh conversation, an
@@ -2244,7 +2245,8 @@ def commit_before(project: str, ref: str, tip: str, before: int) -> str:
     import verify  # late: verify.py imports this module
     if ref.endswith("/HEAD"):
         return ""
-    held = verify.git(project, "rev-list", "-1", f"--before={before}", tip, optional=True)
+    # Strictly before: a commit made in the second the run began may be the run's own, and this guards nothing.
+    held = verify.git(project, "rev-list", "-1", f"--before={before - 1}", tip, optional=True)
     return held.decode().strip() if held else ""
 
 
@@ -2273,10 +2275,14 @@ def work_apart(project: str, start: str, before: "int | None" = None) -> "list[d
     run it cannot read. Seen live: a run started beside a draft branch that already held two of its fixes, and two
     workers and a verifier were paid to write them again."""
     import verify  # late: verify.py imports this module
-    listed = verify.git(project, "for-each-ref", "--sort=-committerdate",
+    if not start:
+        return []
+    # Git leaves out the branches START already holds, and reads at most APART_SCAN: each costs Git commands below,
+    # under the board lock, on every paths= update. A START Git cannot read fails the listing, and so finds nothing.
+    listed = verify.git(project, "for-each-ref", "--sort=-committerdate", f"--no-merged={start}", f"--count={APART_SCAN}",
                         "--format=%(refname)%00%(objectname)%00%(committerdate:unix)", "refs/heads", "refs/remotes", optional=True)
     prefix = verify.git(project, "rev-parse", "--show-prefix", optional=True)
-    if listed is None or prefix is None or not start:
+    if listed is None or prefix is None:
         return []
     before = int(time.time()) if before is None else before
     prefix, oldest = prefix.decode().strip(), before - APART_DAYS * 86400
@@ -4445,8 +4451,8 @@ def prune(root, args):
                         if os.path.realpath(path) not in known:
                             print("kept %s: Git does not know it as a worktree" % path)
                         elif not ours and (
-                                (wt_status := verify.git(path, "status", "--porcelain", "--untracked-files=all", "--ignored", optional=True)) is None
-                                or [line for line in wt_status.splitlines() if line.strip() and line not in links]):
+                                (wt_status := verify.git(path, "status", "--porcelain", "-z", "--untracked-files=all", "--ignored", optional=True)) is None
+                                or [line for line in wt_status.split(b"\0") if line and line not in links]):  # -z: no quoting
                             # Ignored files count: `git worktree remove` refuses untracked ones but deletes those.
                             print("kept %s: worktree has uncommitted changes, or untracked or ignored files" % path)
                         elif not ours and verify.holds_commits(path, made.get(name)):
@@ -6783,8 +6789,8 @@ def main(argv):
                             question["granted"] = True
             post = post_message(sender, text, recipients, save_roster=bool(stuck) or done or should_void or bool(grant_added),
                                 void_rejects=verdict.get("rejects", ()) if should_void else None, **verdict, **question)
+            posts.append(post)  # on disk already: the plan below reads gates and readiness from posts
             if grant_added:
-                posts.append(post)
                 post_message(COORDINATOR, "@%s granted paths=%s; your paths= are now %s"
                              % (sender, ",".join(grant_added), members[sender]["paths"]),
                              [sender], told=False, kind="grant", re=[post["seq"]])
@@ -6799,7 +6805,7 @@ def main(argv):
                 if eff_accept == "preapproved" and not passed.get("partial"):
                     land(passed["candidate"], by="engine")
             # An answer that cites nothing closes nothing: said now, it is corrected in the same step.
-            still = [(seq, asker) for seq, asker, asked in unanswered(members, [*posts, post])
+            still = [(seq, asker) for seq, asker, asked in unanswered(members, posts)
                      if not word and asked == sender and asker in post["to"]]
             if still:
                 print("OPEN: %s still open to you; only --re=N closes it, and a post naming nobody wakes nobody: "
@@ -7097,6 +7103,7 @@ def main(argv):
                 sys.exit("%s --ask reaches nobody: mention who it asks, such as @coordinator. Nothing was posted" % cmd)
             posted = post_message(sender, text, recipients, kind=cmd, revision=revision, **fields, **question, **({"conflicts": conflicts} if conflicts else {}),
                                   **({"base": base} if base else {}), **({"except": exclude} if exclude else {}))
+            posts.append(posted)  # on disk already: the plan below reads this READY's gate from posts
             if start:
                 save(d, state)
             for peer, clash in conflicts.items():

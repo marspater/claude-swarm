@@ -162,6 +162,10 @@ def _hash_dir(update, root_dir):
         _hash_entry(update, root_dir / rel, (root_dir / rel).lstat().st_mode)
 
 
+# Git status told to read every submodule, whatever the repository's own setting leaves out.
+ALL_SUBMODULES = "--ignore-submodules=none"
+
+
 def _walked_files(root, nested):
     """Every file and linked folder under ROOT, a folder Git does not hold, each named from it."""
     files = []
@@ -177,10 +181,9 @@ def _walked_files(root, nested):
     return files
 
 
-def _links_left(project, root, names, link_from):
-    """Of the --symlink NAMES of a candidate's checkout: those still the link Swarm made, as Git names them from ROOT,
-    and those gone or replaced."""
-    rel_prefix = project.resolve().relative_to(root.resolve())
+def _links_left(project, rel_prefix, names, link_from):
+    """Of the --symlink NAMES of a candidate's checkout: those still the link Swarm made, as Git names them from its
+    root, under which PROJECT lies at REL_PREFIX, and those gone or replaced."""
     kept, gone = set(), []
     for name in names:
         if swarm_link(project, name, link_from):
@@ -190,7 +193,7 @@ def _links_left(project, root, names, link_from):
     return kept, gone
 
 
-def _listed_files(project, found, nested, skip_untracked, link_from):
+def _listed_files(project, rel_prefix, found, nested, skip_untracked, link_from):
     """The source files Git lists in the repository FOUND, with every tracked name's "mode object stage", the
     submodules' recorded commits, and the --symlink names that are no longer Swarm's link."""
     root = found[0]
@@ -200,7 +203,7 @@ def _listed_files(project, found, nested, skip_untracked, link_from):
     gitlinks = {name: meta[1] for name, meta in tracked.items() if meta[0] == b"160000"}
     # Run data is never source, whatever the project's .swarm/.gitignore says; a nested repository's is the user's.
     skip = not_source(found)[1:] if nested else not_source(found)
-    ignored_links, gone = _links_left(project, root, skip_untracked, link_from) if skip_untracked and not nested else (set(), [])
+    ignored_links, gone = _links_left(project, rel_prefix, skip_untracked, link_from) if skip_untracked and not nested else (set(), [])
     untracked = [
         file for file in git(root, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0")
         if file and file not in ignored_links
@@ -236,7 +239,7 @@ def _hash_submodule(update, path, recorded, pointers, seen_roots):
             update(b"gitlink\0" + recorded)
         return
     sub_head = git(path, "rev-parse", "HEAD", optional=True) if pointers else None
-    if sub_head and not git(path, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"):
+    if sub_head and not git(path, "status", "--porcelain", "--untracked-files=normal", ALL_SUBMODULES):
         # A clean submodule stands for its commit, the one staging records: the recorded one, or a new one
         # whose pointer is staged or not yet, alike.
         update(b"gitlink\0" + sub_head.strip())
@@ -301,7 +304,8 @@ def source_digest(project, nested=False, seen_roots=None, pointers=False, entrie
         files, tracked, gitlinks, gone = _walked_files(root, nested), {}, {}, []
     else:
         root = found[0]
-        files, tracked, gitlinks, gone = _listed_files(project, found, nested, skip_untracked, link_from)
+        rel_prefix = resolved_project.relative_to(root.resolve())
+        files, tracked, gitlinks, gone = _listed_files(project, rel_prefix, found, nested, skip_untracked, link_from)
         # HEAD, when given, stands for the checkout's own: the files as they are, fingerprinted as of another commit.
         head = head or git(root, "rev-parse", "HEAD", optional=True) or b"unborn"
     digest = hashlib.sha256(head + b"\0")
@@ -590,7 +594,7 @@ def pending_changes(project, run_data=None, codes=False, *, git_index=None):
         raise ValueError("not a git repository")
     skip = not_source(found, run_data)
     entries = git(project, "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all",
-                  "--ignore-submodules=none", index=git_index).split(b"\0")
+                  ALL_SUBMODULES, index=git_index).split(b"\0")
     pending, index = [], 0
     while index < len(entries):
         entry = entries[index]
@@ -1345,7 +1349,7 @@ def check_withdrawn(run, integration, commit, base, recorded):
 
 def check_candidate_diff(integration, base, commit, recorded, run_data):
     """Refuse a candidate whose changes from BASE touch Swarm's run data or update a submodule."""
-    diff = git(integration, "diff", "--no-renames", "--ignore-submodules=none", "--raw", "-z", base, commit).split(b"\0")
+    diff = git(integration, "diff", "--no-renames", ALL_SUBMODULES, "--raw", "-z", base, commit).split(b"\0")
     for meta, name in zip(diff[::2], diff[1::2]):
         # The fingerprint leaves the project's .swarm folder out, so a commit that writes there would be
         # merged into the board's own folder at acceptance without ever having been tested.
@@ -1679,7 +1683,7 @@ def remove_checkout(project, path, commit=None):
     """Remove the integration checkout at PATH unless that would lose something: a change, a file of its own,
     ignored ones included, which `git worktree remove` deletes unasked, or a commit made there since COMMIT, the
     candidate's own. True once it is gone."""
-    held = git(path, "status", "--porcelain", "--ignored", "--untracked-files=all", "--ignore-submodules=none",
+    held = git(path, "status", "--porcelain", "--ignored", "--untracked-files=all", ALL_SUBMODULES,
                optional=True)
     return (held == b"" and not holds_commits(path, commit)
             and git(project, "worktree", "remove", str(path), optional=True) is not None)
@@ -2272,8 +2276,9 @@ def start_apart(run, project, head, commands, measure, symlinks=()):
             if not folder.is_dir():
                 raise ValueError("the project folder is not in commit %s" % head[:12])
             apply_symlinks(project, folder, symlinks)  # as the gate's own checkout has them; removed with the checkout
-            links = {os.fsencode(os.path.relpath(folder / name, work)) for name in symlinks}
             for command in commands:
+                # Read again for each: a command before may have put a file of its own where a link was.
+                links = {os.fsencode(os.path.relpath(folder / name, work)) for name in symlinks if swarm_link(folder, name, project)}
                 entries[command] = measure(command, folder, work, links)
                 entries[command].pop("changed", None)  # in a checkout thrown away: nothing of the user's
         except (OSError, ValueError) as error:
@@ -3085,7 +3090,7 @@ def landing_guards(found):
             and git(found[0], "check-ignore", "-q", "--", ".gitmodules", optional=True) is not None):
         registered = set()
     loose = [name for name in submodules if os.fsencode(name) not in registered and git(
-        found[0], "status", "--porcelain", "--ignore-submodules=none", "--", ":(top,literal)" + name)]
+        found[0], "status", "--porcelain", ALL_SUBMODULES, "--", ":(top,literal)" + name)]
     # The registration alone removed: the pointer stays as it was, and the commit would take its .gitmodules entry away.
     # Read against HEAD's: a pointer that had no entry there loses none, whatever else in .gitmodules changes.
     head = ("--blob", "HEAD:.gitmodules")
@@ -3103,7 +3108,7 @@ def landing_guards(found):
                          "unstage it (`git reset -q -- <path>`, or `git rm --cached <path>` once it is committed) and "
                          "ignore it or move it out, then prepare and test a new candidate" % ", ".join(map(shown, loose)))
     dirty = [name for name in submodules if checked_out(found[0] / name) and git(
-        found[0] / name, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")]
+        found[0] / name, "status", "--porcelain", "--untracked-files=normal", ALL_SUBMODULES)]
     if dirty:
         raise ValueError("the submodule %s holds changes of its own, which `git add` in this repository cannot "
                          "stage, so the commit after `accept` would leave them out. Commit them inside the "

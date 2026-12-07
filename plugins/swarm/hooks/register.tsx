@@ -1167,8 +1167,8 @@ interface Writer {
   readonly isShared: boolean
   readonly cwd: string
 }
-/** One file a member writes: RAW as the call names it, VIA_BASH for a target read off a Bash command, IS_TREE for a whole folder. */
-interface WriteTarget { readonly raw: string; readonly viaBash?: boolean; readonly isTree?: boolean }
+/** One file a member writes: RAW as the call names it, VIA_BASH for a target read off a Bash command, IS_TREE for a whole folder, IS_NAME for a name that is removed. */
+interface WriteTarget { readonly raw: string; readonly viaBash?: boolean; readonly isTree?: boolean; readonly isName?: boolean }
 /** The session's folder as given and resolved, and the target resolved. */
 interface Place { readonly normCwd: string; readonly realCwd: string; readonly realTarget: string }
 /** A target inside the repository: REL from the checkout (from the repository's root when IS_OUTSIDE the project, which lies at IN_PROJECT). */
@@ -1249,10 +1249,10 @@ function worktreeScope(who: Writer, found: Located): Scope {
 }
 
 // The profiles whose members claim no path, as the board's claimed_twice has it.
-const CLAIMLESS_PROFILES: readonly string[] = ['explorer', 'investigator', 'architect']
+const CLAIMLESS_PROFILES: ReadonlySet<string> = new Set(['explorer', 'investigator', 'architect'])
 /** Whether OTHER's paths= are a claim: exactly the members the board's claimed_twice does not ignore. */
 function holdsClaim(other: Roster[string]): boolean {
-  return other.role === 'worker' && !other.killed && other.writes !== '0' && other.consult !== '1' && !CLAIMLESS_PROFILES.includes(other.profile ?? '')
+  return other.role === 'worker' && !other.killed && other.writes !== '0' && other.consult !== '1' && !CLAIMLESS_PROFILES.has(other.profile ?? '')
 }
 
 /** The other member whose claim covers REL, and the claim; a tree (`rm -r src`) also writes every claimed file inside it. */
@@ -1271,15 +1271,43 @@ function readOnlyAs(member: Roster[string]): string | undefined {
   return member.writes === '0' ? 'writes=0' : undefined
 }
 
+// A member's worktree at the head of a path, the checkout Git tracks its files in:
+// "/app/.claude/worktrees/c/src/x" → "/app/.claude/worktrees/c"; rejects "/app/src/x".
+// https://regex101.com/?flavor=javascript&regex=%5E%28.%2B%3F%5C%2F%5C.claude%5C%2Fworktrees%5C%2F%5B%5E%2F%5D%2B%29%28%3F%3A%5C%2F%7C%24%29&flags=gm&testString=%2Fapp%2F.claude%2Fworktrees%2Fc%2Fsrc%2Fx%0A%2Fapp%2Fsrc%2Fx
+const WORKTREE_ROOT = /^(.+?\/\.claude\/worktrees\/[^/]+)(?:\/|$)/
+// `git ls-files --error-unmatch` names a path Git tracks no file at (or under) by this exit code alone.
+const UNTRACKED_EXIT = 1
+const GIT_TIMEOUT_MS = 5000
+// The path as written (no glob) in any letter case: a case-insensitive disk writes `INDEX.ts` into a tracked `index.ts`.
+const LITERAL_ANY_CASE = ':(literal,icase)'
+
+/** Whether Git tracks no file at REAL_TARGET or under it; false whenever Git cannot say. */
+async function isUntracked($: EngineInterface, realCwd: string, realTarget: string): Promise<boolean> {
+  // A project Git does not hold tracks nothing: no `.git` at or above the session's folder.
+  if (await resolveGitRoot($, realCwd) === undefined) return true
+  const repo = WORKTREE_ROOT.exec(realTarget)?.[1] ?? realCwd
+  const argv = ['git', '-C', repo, 'ls-files', '--error-unmatch', '--', `${LITERAL_ANY_CASE}${realTarget}`]
+  const listed = await $.process.run(argv, { timeoutMs: GIT_TIMEOUT_MS }).catch(() => undefined)
+  return listed?.exitCode === UNTRACKED_EXIT
+}
+
+/**
+ * Whether a Bash TARGET at SCOPE is a command's cache or build output (`.pytest_cache`, `build/`): a path in a folder
+ * of that name that Git tracks no file at (or, for a folder, under). A tracked `src/dist/index.ts` is source, whatever
+ * its folder is called; a new file beside it is not.
+ */
+async function isCacheWrite($: EngineInterface, scope: Scope, target: WriteTarget, place: Place): Promise<boolean> {
+  return Boolean(target.viaBash) && isCachePath(scope.rel) && await isUntracked($, place.realCwd, place.realTarget)
+}
+
 /** What the roster refuses of a write at SCOPE, a path inside the repository, or undefined. */
-function repositoryRefusal(who: Writer, scope: Scope, target: WriteTarget): string | undefined {
+function repositoryRefusal(who: Writer, scope: Scope, target: WriteTarget, isCache: boolean): string | undefined {
   const { rel, isOutside, foreign } = scope
   const { name, member } = who
   const viaBash = Boolean(target.viaBash)
   if (pathWithin(SWARM_DIR, rel) !== undefined || (isOutside && SWARM_SEGMENT.test(rel))) return swarmDenial(member)
-  // A command's cache and build output (`.pytest_cache`, `build/`) is no source edit: a read-only member's checks
-  // write it, and it needs no claim of the member's own. It is still refused above, and below where another has it.
-  const isCache = viaBash && isCachePath(rel)
+  // A command's cache and build output is no source edit: a read-only member's checks write it, and it needs no
+  // claim of the member's own. It is still refused above, and below where another has it.
   const readOnly = isCache ? undefined : readOnlyAs(member)
   if (readOnly) return `@${name} is read-only (${readOnly}), so it cannot edit files in the repository.`
   if (foreign) return foreign
@@ -1293,6 +1321,33 @@ function repositoryRefusal(who: Writer, scope: Scope, target: WriteTarget): stri
 }
 
 /**
+ * Where a write to ABS lands. A name that is removed (`rm link`) is the entry itself in its folder: a link there is
+ * taken away, not followed. `.`, `..` and a name that ends in `/` are followed like any path.
+ */
+async function resolveWritten($: EngineInterface, abs: string, isName: boolean): Promise<string> {
+  const cut = abs.lastIndexOf('/')
+  const name = abs.slice(cut + 1)
+  if (!isName || !name || name === '.' || name === '..') return resolveRealPath($, abs)
+  const folder = await resolveRealPath($, abs.slice(0, cut) || '/')
+  return folder === '/' ? `/${name}` : `${folder}/${name}`
+}
+
+const FOLDER_KIND = 'dir'
+/** What the roster refuses of the targets a Bash command WRITES, or nothing. */
+async function refusedTarget($: EngineInterface, who: Writer, writes: ReturnType<typeof bashWriteTargets>): Promise<{ deny?: string }> {
+  const { targets, trees = [], folders = [], names = [] } = writes
+  for (const raw of targets) {
+    // A copy's destination that is a folder is not written itself: the file that lands in it is a target of its own.
+    // A missing one, a file, or an answer that fails is checked as written.
+    const kind = folders.includes(raw) ? (await $.fs.stat(raw).catch(() => undefined))?.kind : undefined
+    if (kind === FOLDER_KIND) continue
+    const checked = await checkMemberWritePath($, who, { raw, viaBash: true, isTree: trees.includes(raw), isName: names.includes(raw) })
+    if (checked.deny) return checked
+  }
+  return {}
+}
+
+/**
  * What the roster says of one file a member writes: a refusal, or nothing. TARGET is an Edit, Write or NotebookEdit
  * path, or with `viaBash` one target `bashWriteTargets` read off a Bash command: that one may lie in a cache or
  * build-output folder outside the member's paths=, and a refusal names how to ask for the file. `isTree`: the command
@@ -1303,16 +1358,32 @@ async function checkMemberWritePath($: EngineInterface, who: Writer, target: Wri
   const isTree = Boolean(target.isTree)
   const normCwd = normalizePath(who.cwd)
   const realCwd = await resolveRealPath($, normCwd)
-  const realTarget = await resolveRealPath($, target.raw.startsWith('/') ? target.raw : `${realCwd}/${target.raw}`)
+  const realTarget = await resolveWritten($, target.raw.startsWith('/') ? target.raw : `${realCwd}/${target.raw}`, Boolean(target.isName))
   // A tree that holds the shell's folder holds the run folder too: `rm -rf .`, `rm -rf ..`, `rm -rf /`.
   if (isTree && (realTarget === '/' || pathWithin(realTarget, realCwd) !== undefined)) return { deny: swarmDenial(who.member) }
-  const found = await locateTarget($, { normCwd, realCwd, realTarget }, who.isIsolated)
+  const place = { normCwd, realCwd, realTarget }
+  const found = await locateTarget($, place, who.isIsolated)
   if (!found) return {}
   if (isTree && pathCovers(found.rel, WORKTREES_DIR)) {
     return { deny: `@${who.name} cannot write over ${found.rel}: it holds every member's worktree (${WORKTREES_DIR}/).` }
   }
-  const deny = repositoryRefusal(who, worktreeScope(who, found), target)
+  const scope = worktreeScope(who, found)
+  const deny = repositoryRefusal(who, scope, target, await isCacheWrite($, scope, target, place))
   return deny ? { deny } : {}
+}
+
+/**
+ * Where an isolated member's shell starts: its own worktree, which Git puts under the main checkout (beside the
+ * coordinator's folder when that is a worktree too: "/app/.claude/worktrees/c" → "/app"), at the folder the session's
+ * lies at in its repository (a monorepo's "services/a" stays "services/a" in the worktree).
+ */
+async function isolatedShellCwd($: EngineInterface, cwd: string, agent: string): Promise<string> {
+  const realCwd = await resolveRealPath($, normalizePath(cwd))
+  const root = await resolveGitRoot($, realCwd) ?? realCwd
+  const inRepository = pathWithin(root, realCwd) ?? ''
+  const main = UNDER_WORKTREE.exec(root)?.[1] ?? root
+  const worktree = `${main}/${WORKTREES_DIR}/agent-${agent}`
+  return inRepository ? `${worktree}/${inRepository}` : worktree
 }
 
 /**
@@ -1347,10 +1418,7 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
     }
     const cwd = (await $.session.cwd().catch(() => '')) || checkout
     if (cwd) {
-      // An isolated member's shell starts in its own worktree, which Git puts under the main checkout: beside the
-      // coordinator's folder when that is a worktree too ("/app/.claude/worktrees/c" → "/app").
-      const main = UNDER_WORKTREE.exec(cwd)?.[1] ?? cwd
-      const shellCwd = isIsolated ? `${main}/.claude/worktrees/agent-${member.id ?? call.agentId}` : cwd
+      const shellCwd = isIsolated ? await isolatedShellCwd($, cwd, member.id ?? call.agentId) : cwd
       // `$TMPDIR` is resolved like any path: a link under it may lead into the checkout. Bash children inherit this TMPDIR.
       let tmpDir: string | undefined = ''
       if (command.includes(TMPDIR_NAME)) {
@@ -1360,16 +1428,14 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
           return { deny: `@${memberName} ran a Bash command that writes under $TMPDIR, and the guard could not read where that is. Write to a literal path.` }
         }
       }
-      const { targets, unreadable, trees = [] } = bashWriteTargets(command, shellCwd, tmpDir ?? '')
+      const writes = bashWriteTargets(command, shellCwd, tmpDir ?? '')
       // Refused for every member: an unread target may be `.swarm/`, another member's claim or another worktree.
-      if (unreadable) {
+      if (writes.unreadable) {
         const askOutside = readOnlyAs(member) ? '' : `; ask for a file outside your paths= with \`BOARD post ${memberName} --ask --needs=<file>\``
         return { deny: `@${memberName} ran a Bash command that writes a file the guard cannot name: a path with a variable, a glob, \`~\` or a substitution, or one relative to a folder it cannot follow (a \`cd\` after the first command or inside a group, \`pushd\`, a nested script). Write to a literal path, absolute or after a leading \`cd <folder> &&\`${askOutside}.` }
       }
-      for (const target of targets) {
-        const checked = await checkMemberWritePath($, { call, name: memberName, member, members, isIsolated, isShared, cwd }, { raw: target, viaBash: true, isTree: trees.includes(target) })
-        if (checked.deny) return checked
-      }
+      const refused = await refusedTarget($, { call, name: memberName, member, members, isIsolated, isShared, cwd }, writes)
+      if (refused.deny) return refused
     }
     // A commit the guard cannot read (a script, a tool that commits) still moves HEAD. A background
     // command ends after this call does, so there is no after to read.

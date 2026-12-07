@@ -1675,6 +1675,17 @@ function owning(on: On, files: { board: () => string; roster: () => string; sess
   }
   return { seen, answer, board }
 }
+// `git ls-files --error-unmatch` as Git answers it: exit 0 for a path in TRACKED (`<checkout>:<path>`, in any letter
+// case under `:(icase)` magic), 128 for one in BROKEN, else 1 (untracked); undefined for any other command.
+function lsFiles(argv: readonly string[], tracked: readonly string[] = [], broken: readonly string[] = []) {
+  if (!argv.includes('ls-files')) return undefined
+  const spec = argv.at(-1) ?? ''
+  const isAnyCase = spec.startsWith(':(literal,icase)')
+  const key = `${argv[argv.indexOf('-C') + 1]}:${spec.replace(':(literal,icase)', '')}`
+  const fold = (path: string) => isAnyCase ? path.toLowerCase() : path
+  const exitCode = broken.includes(key) ? 128 : Number(!tracked.some(path => fold(path) === fold(key)))
+  return { value: { exitCode, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+}
 const posts = (...list: { agent: string; to: string[]; text: string }[]) =>
   list.map((post, index) => JSON.stringify({ ...post, seq: index + 1, time: '2026-11-16T14:03:22+0100' })).join('\n') + '\n'
 
@@ -4835,7 +4846,8 @@ test('a shared-checkout writer is told when HEAD moved during its command, and t
   reads.length = 0
   await toolCall($, { tool: 'Bash', command: 'make', agentId: 'alice-1', run_in_background: true })
   await toolCall($, { tool: 'Bash', command: 'make', agentId: 'bob-1' })
-  expect(reads).toEqual([])
+  // The isolated writer's shell folder is read from its repository's root, never its HEAD.
+  expect(reads.filter(read => !read.endsWith('--show-toplevel'))).toEqual([])
   expect((await toolCall($, { tool: 'Bash', command: 'ls' })).context ?? []).toEqual([])
 })
 
@@ -9943,6 +9955,47 @@ test('F04: a project below its repository root keeps paths= relative to the proj
   expect((await edit(`${mine}/services/service-a/pkg/x.ts`, 'alice-1'))[2]).toContain('worktree')
 })
 
+test('F04b: an isolated member of a project below its repository root runs Bash in that project folder of its own worktree', async ($, on) => {
+  const SVC_A = '/repo/services/service-a'
+  const MONO_RUN = `${SVC_A}/.swarm/mono-20261126-100000`
+  const state = {
+    title: 'Monorepo',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      alice: { role: 'worker', id: 'alice-1', paths: 'lib/', last_read_seq: 1 },
+      erin: { role: 'worker', id: 'erin-1', isolated: '1', last_read_seq: 1 },
+    },
+  }
+  const { answer, board } = owning(on, {
+    board: () => posts({ agent: 'coordinator', to: ['alice', 'erin'], text: '@alice @erin BRIEF' }),
+    roster: () => JSON.stringify(state),
+    cwd: () => SVC_A,
+    read: path => path === `${SVC_A}/.swarm/current` ? 'mono-20261126-100000\n' : undefined,
+    exists: path => path === `${SVC_A}/.swarm/current`,
+  })
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'git' && e.argv[2] === SVC_A && e.argv[3] === 'rev-parse') {
+      return { value: { exitCode: 0, stdout: '/repo\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    return answer(board(e))
+  })
+  on('agent.list', () => ({ value: [
+    { id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' },
+    { id: 'erin-1', description: '@erin', type: 'swarm:worker', status: 'running' },
+  ] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: SVC_A, surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${MONO_RUN}" read coordinator` })
+  await clock.advance(2000)
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'erin-1', command })).deny
+  // The shell is at services/service-a inside /repo/.claude/worktrees/agent-erin-1: its siblings are the member's own.
+  expect(await bash('echo x > ../service-b/x.ts')).toBeUndefined()
+  expect(await bash('echo x > src/x.ts')).toBeUndefined()
+  expect(await bash('echo x > lib/x.ts')).toContain('claimed by @alice')
+  expect(await bash('echo x > .swarm/mono-20261126-100000/board.jsonl')).toContain('.swarm/')
+})
+
 test('the Members tab renders a coordinator and 12 visible working members within host limits, crowning only the coordinator', async ($, on) => {
   const workers = Array.from({ length: 12 }, (_, i) => `worker-${i + 1}`)
   const members: Record<string, Record<string, unknown>> = {
@@ -12575,7 +12628,7 @@ test('member Bash writes outside paths= are refused with --ask --needs hint whil
     },
   }
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  on('process.run', (_, e) => lsFiles(e.argv) ?? answer(board(e)))
   on('agent.list', () => ({ value: [{ id: 'w1', description: '@w', type: 'swarm:worker', status: 'running' }] as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
@@ -12601,7 +12654,7 @@ test('member Bash write guard: a cache folder passes neither .swarm/ nor a claim
     },
   }
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  on('process.run', (_, e) => lsFiles(e.argv) ?? answer(board(e)))
   on('agent.list', () => ({ value: ['w', 'o', 'p', 'v'].map(name => ({ id: `${name}1`, description: `@${name}`, type: name === 'v' ? 'swarm:verifier' : 'swarm:worker', status: 'running' })) as never }))
   on('tool.call', () => ({ result: {} }))
   mock.env(on, { TMPDIR: '/tmp/T' })
@@ -12633,6 +12686,53 @@ test('member Bash write guard: a cache folder passes neither .swarm/ nor a claim
   expect(await bash('w1', 'chmod -x src/owned/a.sh')).toBeUndefined()
   expect(await bash('w1', 'echo x > "${TMPDIR/#*//project}/src/other.ts"')).toContain('cannot name')
   expect(await bash('w1', 'echo x > "$TMPDIR/out.log"')).toBeUndefined()
+})
+
+test('member Bash write guard: a cache-named folder waives nothing for a file Git tracks, or when Git cannot say', async ($, on) => {
+  const state = {
+    title: 'T',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      w: { role: 'worker', id: 'w1', paths: 'src/owned', last_read_seq: 1 },
+      i: { role: 'worker', id: 'i1', paths: 'pkg', isolated: '1', last_read_seq: 1 },
+      v: { role: 'verifier', id: 'v1', last_read_seq: 1 },
+    },
+  }
+  const tracked = ['/project:/project/src/dist/index.ts', '/project/.claude/worktrees/agent-i1:/project/.claude/worktrees/agent-i1/lib/build/x.ts']
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state), exists: path => path === '/project/.git' })
+  on('process.run', (_, e) => lsFiles(e.argv, tracked, ['/project:/project/broken/build/x']) ?? answer(board(e)))
+  on('agent.list', () => ({ value: ['w', 'i', 'v'].map(name => ({ id: `${name}1`, description: `@${name}`, type: name === 'v' ? 'swarm:verifier' : 'swarm:worker', status: 'running' })) as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const bash = async (agentId: string, command: string) => (await toolCall($, { tool: 'Bash', agentId, command })).deny
+  // Tracked source under a folder named like build output is source.
+  expect(await bash('v1', 'echo x > src/dist/index.ts')).toContain('read-only')
+  expect(await bash('w1', 'echo x > src/dist/index.ts')).toContain('claimed paths')
+  // A case-insensitive disk writes the tracked file under any case of its name.
+  expect(await bash('v1', 'echo x > src/dist/INDEX.ts')).toContain('read-only')
+  // Read in the member's own worktree, which Git tracks apart from the checkout.
+  expect(await bash('i1', 'echo x > lib/build/x.ts')).toContain('claimed paths')
+  expect(await bash('i1', 'echo x > lib/build/y.js')).toBeUndefined()
+  // An answer Git could not give waives nothing.
+  expect(await bash('v1', 'echo x > broken/build/x')).toContain('read-only')
+  // Untracked output, nested or not, still needs no claim.
+  expect(await bash('v1', 'echo x > tests/__pycache__/m.pyc')).toBeUndefined()
+  expect(await bash('w1', 'mkdir -p .pytest_cache/v')).toBeUndefined()
+})
+
+test('member Bash write guard: a project Git does not hold has no tracked file, so its cache folders need no claim', async ($, on) => {
+  const state = { title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, v: { role: 'verifier', id: 'v1', last_read_seq: 1 } } }
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  // Git answers every question about this folder with "not a repository".
+  on('process.run', (_, e) => e.argv[0] === 'git' ? { value: { exitCode: 128, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } : answer(board(e)))
+  on('agent.list', () => ({ value: [{ id: 'v1', description: '@v', type: 'swarm:verifier', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'v1', command })).deny
+  expect(await bash('echo x > tests/__pycache__/m.pyc')).toBeUndefined()
+  expect(await bash('echo x > src/a.ts')).toContain('read-only')
 })
 
 test('member Bash write guard: a write through a folder reaches the files claimed inside it', async ($, on) => {
@@ -12695,6 +12795,40 @@ test('member Bash write guard: a $TMPDIR target is resolved, so a link under it 
   const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'p1', command })).deny
   expect(await bash('echo x > "$TMPDIR/link/.swarm/r/members.json"')).toContain('.swarm/')
   expect(await bash('echo x > "$TMPDIR/out.log" && cp a ${TMPDIR}/b')).toBeUndefined()
+})
+
+test('member Bash write guard: a copy into a folder that exists writes the file in it, and removing a link takes the link away', async ($, on) => {
+  const state = { title: 'T', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    p: { role: 'worker', id: 'p1', last_read_seq: 1, paths: 'src/a.ts,src/mine' },
+    q: { role: 'worker', id: 'q1', last_read_seq: 1, paths: 'src/peer' },
+  } }
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [{ id: 'p1', description: '@p', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  let srcKind: string | undefined = 'dir'
+  on('fs.stat', (_, e) => {
+    if (e.path === '/project/src/mine/link') return { value: { kind: 'dir', realPath: '/project/src/peer' } as never }
+    if (e.path === '/project/src' && srcKind) return { value: { kind: srcKind, realPath: '/project/src' } as never }
+    return { deny: 'unavailable' }
+  })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'p1', command })).deny
+  // `src` is a folder: only `src/a.ts` is written, which @p claims. One that is a file, or cannot be read, is written itself.
+  expect(await bash('cp /tmp/a.ts src')).toBeUndefined()
+  expect(await bash('cp /tmp/b.ts src')).toContain('may only edit its claimed paths')
+  expect(await bash('cp /tmp/a.ts src && chmod 755 src')).toContain('may only edit its claimed paths')
+  srcKind = 'file'
+  expect(await bash('cp /tmp/a.ts src')).toContain('may only edit its claimed paths')
+  srcKind = undefined
+  expect(await bash('cp /tmp/a.ts src')).toContain('may only edit its claimed paths')
+  // The link is @p's own, what it points to is @q's: removing the link is @p's to do, writing through it is not.
+  expect(await bash('rm src/mine/link')).toBeUndefined()
+  expect(await bash('echo x > src/mine/link')).toContain('claimed by @q')
+  expect(await bash('rm src/mine/link/f.ts')).toContain('claimed by @q')
+  expect(await bash('rm -r src/mine/link')).toContain('claimed by @q')
 })
 
 test('member Bash write guard: a tree that holds the run folder is refused like a write into it', async ($, on) => {
