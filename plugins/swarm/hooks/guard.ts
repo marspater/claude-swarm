@@ -752,7 +752,12 @@ const prefixAssignment = (words: readonly string[], i: number): boolean => assig
 function runsLauncher(words: readonly string[], expand: (word: string) => string[], name: string): boolean {
   // Strips a path's directory, as "/usr/bin/parallel" becomes "parallel".
   // https://regex101.com/?flavor=javascript&regex=%5E.%2A%5C%2F&flags=g&testString=%2Fusr%2Fbin%2Fparallel%0Aparallel
-  return words.some((word, k) => isCommandAt(words, k) && expand(word).some(value => value.replace(/^.*\//, '') === name))
+  for (let k = 0; k < words.length; k++) {
+    const word = words[k]!
+    if (expand(word).some(value => value.replace(/^.*\//, '') === name)) return true
+    if (!/^[A-Za-z_]\w*=/.test(word) && !RUNNERS.has(word.replace(/^.*\//, '')) && !/^[-+\d]/.test(word) && !words[k - 1]?.startsWith('-')) break
+  }
+  return false
 }
 
 function runsParallel(words: readonly string[], expand: (word: string) => string[]): boolean {
@@ -773,6 +778,11 @@ function boardActionHidden(words: readonly string[], scriptAt: number, action: s
     expand(dir).some(value => value.split(/\s+/).includes(action))
 }
 
+function launchesHiddenBoardModule(words: readonly string[], script: string, expand: (word: string) => string[]): boolean {
+  return (runsParallel(words, expand) || hasXargs(words, expand)) &&
+    (runsModule(words, 'board', expand) || launches(words, 'board.py', script) !== undefined)
+}
+
 /** A Bash budget change has to be a top-level board call whose arguments can be checked before it runs. */
 export function hasHiddenBoardLimit(command: string): boolean {
   if (!/['"\\$`*?\[{]/.test(command) && !command.includes('limit') && !command.includes('board')) return false
@@ -788,7 +798,8 @@ export function hasHiddenBoardLimit(command: string): boolean {
       if ((expand(action).includes('limit') || SPELLED.test(action) || action.includes(UNREAD) ||
           boardActionHidden(words, scriptAt, 'limit', expand)) &&
           launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
-    } else if ((words.some(word => expand(word).includes('limit')) || /\blimit\b/.test(text)) && launches(words, file, script)) {
+    } else if (launchesHiddenBoardModule(words, script, expand) ||
+        ((words.some(word => expand(word).includes('limit')) || /\blimit\b/.test(text)) && launches(words, file, script))) {
       return true
     }
   }
@@ -822,7 +833,8 @@ export function hasHiddenBoardMilestone(command: string): boolean {
       if ((expand(action).includes('milestone') || SPELLED.test(action) || action.includes(UNREAD) ||
           boardActionHidden(words, scriptAt, 'milestone', expand)) &&
           launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
-    } else if ((words.some(word => expand(word).includes('milestone')) || MILESTONE_WORD.test(text)) && launches(words, file, script)) {
+    } else if (launchesHiddenBoardModule(words, script, expand) ||
+        ((words.some(word => expand(word).includes('milestone')) || MILESTONE_WORD.test(text)) && launches(words, file, script))) {
       return true
     }
   }
@@ -846,7 +858,8 @@ export function runsBoardApprove(command: string): boolean {
       if ((expand(action).includes('approve') || SPELLED.test(action) || action.includes(UNREAD) ||
           boardActionHidden(words, scriptAt, 'approve', expand)) &&
           launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
-    } else if ((words.some(word => expand(word).includes('approve')) || APPROVE_WORD.test(text)) && launches(words, file, script)) {
+    } else if (launchesHiddenBoardModule(words, script, expand) ||
+        ((words.some(word => expand(word).includes('approve')) || APPROVE_WORD.test(text)) && launches(words, file, script))) {
       return true
     }
   }
@@ -865,17 +878,16 @@ const VERIFY_PY = /(?:^|\/)verify\.py$/
 const CHECKS_OR_GATE = /\b(?:checks|gate)\b/
 const NAMES_VERIFY = /(?:^|[\s/'"=])verify\.py\b/
 // python's -m at the start of a word, alone or at the end of a short-option cluster. Matches "-m", "-Bm", "-mverify";
-// rejects "--module", "m". runsVerifyModule reads the module from the rest of that word or the next one and compares its last dotted part with verify.
+// rejects "--module", "m". runsModule reads the module from the rest of that word or the next one and compares its last dotted part with name.
 // https://regex101.com/?flavor=javascript&regex=%5E-%5BA-Za-z%5D%2Am&flags=gm&testString=-m%0A-Bm%0A-mverify%0A--module%0Am
 const RUNS_M_FLAG = /^-[A-Za-z]*m/
-const runsVerifyModule = (script: string): boolean => {
-  // Shell words join quoted pieces, as "-m v'erify'" gives "-m", "verify".
-  const tokens = shellWords(script)
-  return tokens.some((token, i) => {
+const runsModule = (tokens: readonly string[], name: string, expand: (word: string) => string[] = word => [word]): boolean =>
+  tokens.some((token, i) => {
     const flag = RUNS_M_FLAG.exec(token)
-    return flag !== null && (token.slice(flag[0].length) || tokens[i + 1] || '').split('.').pop() === 'verify'
+    if (flag === null) return false
+    const mod = token.slice(flag[0].length) || tokens[i + 1] || ''
+    return expand(mod).some(value => value.split('.').pop() === name)
   })
-}
 // verify.py's positional words up to its action: the run folder, the project folder, the action.
 const VERIFY_ACTION_POSITIONALS = 3
 // A word a variable, a substitution or a glob may spell or split. Matches "$A", "`x`", "r*", "{a,b}"; rejects "checks".
@@ -896,11 +908,16 @@ export function runsVerifyChecks(command: string): boolean {
   if (isCut) return true
   return statements.some(({ words, script }) => {
     const scriptAt = words.findIndex((word, i) => word !== '[' && word !== '[[' && !prefixAssignment(words, i) && expand(word).some(value => VERIFY_PY.test(value) || globNames(value, VERIFY_SCRIPT)))
-    // Not a word of its own: `checks` or `gate` in a script that also names verify.py may reach it (`echo … | xargs python3`).
-    if (scriptAt < 0) return (NAMES_VERIFY.test(script) || runsVerifyModule(script)) && CHECKS_OR_GATE.test(script) && launches(words, VERIFY_SCRIPT, script) !== undefined
+    const launcher = runsParallel(words, expand) || hasXargs(words, expand)
+    // Not a word of its own: `checks` or `gate` in a script that also names verify.py may reach it (`echo … | xargs python3`),
+    // and xargs/parallel launching `-m verify` may supply `checks` or `gate` externally.
+    if (scriptAt < 0) {
+      if (launcher && (runsModule(words, 'verify', expand) || launches(words, VERIFY_SCRIPT, script) !== undefined)) return true
+      return (NAMES_VERIFY.test(script) || runsModule(shellWords(script), 'verify')) && CHECKS_OR_GATE.test(script) && launches(words, VERIFY_SCRIPT, script) !== undefined
+    }
     if (launches(words.map((word, i) => i === scriptAt ? VERIFY_SCRIPT : word), VERIFY_SCRIPT) === undefined) return false
     // GNU parallel and xargs may supply or substitute the action (`parallel ... ::: checks`, `xargs -I A ... A`).
-    if (runsParallel(words, expand) || hasXargs(words, expand)) return true
+    if (launcher) return true
     const after = words.slice(scriptAt + 1)
     const positionals = after.filter(word => !word.startsWith('-')).slice(0, VERIFY_ACTION_POSITIONALS)
     // A word a variable, a substitution or a glob may spell or split may supply the action (`verify.py $A`); a plain word

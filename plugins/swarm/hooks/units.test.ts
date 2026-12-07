@@ -3101,3 +3101,30 @@ test('path-qualified xargs and xargs -I placeholder cannot bypass hidden board/v
   expect([runsBoardApprove(said), hasHiddenBoardLimit(said), hasHiddenBoardMilestone(said)]).toEqual([false, false, false])
   expect(runsVerifyChecks('python3 /p/verify.py /r /p prepare shared --check xargs')).toBe(false)
 })
+
+test('xargs and parallel launching -m board or -m verify fail closed without visible actions', () => {
+  for (const cmd of [
+    'xargs python3 board.py',
+    'xargs python3 -m board',
+    'xargs python3 -mboard',
+    '/usr/bin/xargs python3 -m board',
+    'xargs -I ACTION python3 -m board /project/.swarm/run ACTION',
+    'cat /tmp/board-args.txt | xargs env PYTHONPATH=/path/to/swarm/scripts python3 -m board /project/.swarm/run',
+    'parallel python3 -m board',
+    '/usr/bin/parallel python3 -m board',
+  ]) {
+    expect(hasHiddenBoardLimit(cmd)).toBe(true)
+    expect(hasHiddenBoardMilestone(cmd)).toBe(true)
+    expect(runsBoardApprove(cmd)).toBe(true)
+  }
+
+  expect(runsVerifyChecks('xargs python3 -m verify')).toBe(true)
+  expect(runsVerifyChecks('xargs python3 -mverify')).toBe(true)
+  expect(runsVerifyChecks('/usr/bin/xargs python3 -m verify')).toBe(true)
+  expect(runsVerifyChecks('parallel python3 -m verify')).toBe(true)
+
+  expect(hasHiddenBoardLimit('xargs python3 -m unittest tests.test_board')).toBe(false)
+  expect(hasHiddenBoardMilestone('xargs python3 -m unittest tests.test_board')).toBe(false)
+  expect(runsBoardApprove('xargs python3 -m unittest tests.test_board')).toBe(false)
+  expect(runsVerifyChecks('xargs python3 -m unittest tests.test_verify')).toBe(false)
+})
