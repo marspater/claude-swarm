@@ -192,7 +192,25 @@ def _read_link_target(path):
         return b""
 
 
-def _hash_dep_entry(update, entry, rel_prefix, subdirs):
+def _stat_follow(path):
+    """Return os.stat(PATH) following symlinks, or None on OSError."""
+    try:
+        return os.stat(path)
+    except OSError:
+        return None
+
+
+def _queue_subdir(path, name, rel, st, subdirs, visited):
+    """Queue directory PATH for traversal if not skipped or already visited."""
+    if name in DEP_SKIP_DIRS:
+        return
+    key = (st.st_dev, st.st_ino)
+    if key not in visited:
+        visited.add(key)
+        subdirs.append((path, rel))
+
+
+def _hash_dep_entry(update, entry, rel_prefix, subdirs, visited):
     """Hash one directory entry for _hash_dep_dir and queue subdirs for traversal."""
     name_bytes = os.fsencode(entry.name)
     rel = name_bytes if not rel_prefix else rel_prefix + b"/" + name_bytes
@@ -204,11 +222,14 @@ def _hash_dep_entry(update, entry, rel_prefix, subdirs):
     mode = st.st_mode
     if stat.S_ISLNK(mode):
         update(b"l\0" + rel + b"\0" + mode.to_bytes(4, "big") + _read_link_target(entry.path) + b"\0")
+        target_st = _stat_follow(entry.path)
+        if target_st is not None and stat.S_ISDIR(target_st.st_mode):
+            _queue_subdir(entry.path, entry.name, rel, target_st, subdirs, visited)
         return
     if stat.S_ISDIR(mode):
         if entry.name not in DEP_SKIP_DIRS:
             update(b"d\0" + rel + b"\0" + mode.to_bytes(4, "big"))
-            subdirs.append((entry.path, rel))
+            _queue_subdir(entry.path, entry.name, rel, st, subdirs, visited)
         return
     update(b"f\0" + rel + b"\0" + mode.to_bytes(4, "big") + st.st_size.to_bytes(8, "big")
            + st.st_mtime_ns.to_bytes(8, "big", signed=True))
@@ -225,6 +246,7 @@ def _hash_dep_dir(update, root_dir):
         update(b"notdir\0" + root_stat.st_mode.to_bytes(4, "big") + root_stat.st_size.to_bytes(8, "big")
                + root_stat.st_mtime_ns.to_bytes(8, "big", signed=True))
         return
+    visited = {(root_stat.st_dev, root_stat.st_ino)}
     stack = [(os.fspath(root_dir), b"")]
     while stack:
         dirpath, rel_prefix = stack.pop()
@@ -236,7 +258,7 @@ def _hash_dep_dir(update, root_dir):
             continue
         subdirs = []
         for entry in items:
-            _hash_dep_entry(update, entry, rel_prefix, subdirs)
+            _hash_dep_entry(update, entry, rel_prefix, subdirs, visited)
         stack.extend(reversed(subdirs))
 
 
@@ -1888,12 +1910,45 @@ def descendant_groups(pid):
 MAX_CLEANUP_RESCANS = 3
 
 
+def pid_start_times(pids):
+    """Best-effort {pid: lstart} for PIDS from one `ps` call."""
+    if not pids:
+        return {}
+    try:
+        listed = subprocess.run(
+            ["ps", "-p", ",".join(str(p) for p in sorted(pids)), "-o", "pid=,lstart="],
+            capture_output=True, text=True,
+        )
+    except OSError:
+        return {}
+    if listed.returncode != 0:
+        return {}
+    starts = {}
+    for line in listed.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[0].isdigit():
+            starts[int(fields[0])] = " ".join(fields[1:])
+    return starts
+
+
+def _matching_pids(known):
+    """Return subset of KNOWN {pid: start} whose PID still has the same start time."""
+    if not known:
+        return {}
+    current = pid_start_times(known)
+    return {pid: start for pid, start in known.items() if start and current.get(pid) == start}
+
+
 def cleanup(process):
     """Best-effort termination of PROCESS's process group and reachable descendants.
 
     Snapshots descendants before signaling, sends SIGTERM then SIGKILL to both
     process groups and individual PIDs, and performs a short bounded re-scan
     loop in each phase to catch children spawned right around the snapshot.
+    Discovered (pid, start_time) identities are retained across SIGTERM -> SIGKILL
+    (excluding PIDs that already exited during SIGTERM, and validated against PID
+    reuse) so descendants that escape via setsid() and parent exit are still
+    terminated and reported.
 
     OS-level limitation: processes that have already daemonized (created a new
     session/process group) and been reparented to init/PID 1 before the snapshot
@@ -1905,6 +1960,7 @@ def cleanup(process):
         signal.signal(number, signal.SIG_IGN)
     _, groups = descendant_snapshot(process.pid)
     groups.add(process.pid)
+    known = {}
 
     def pid_alive(pid):
         if pid == process.pid and process.poll() is not None:
@@ -1944,12 +2000,21 @@ def cleanup(process):
         while (not all(group_gone(g) for g in groups) or any(pid_alive(p) for p in target_pids)) and time.monotonic() < deadline:
             time.sleep(0.02)
 
-    def terminate_phase(sig):
-        # Each signal goes to the descendants a snapshot taken at that moment lists, never to a number read earlier:
-        # its process may have exited since and the number been given to another, which the signal would end.
+    def seed_phase_pids(sig):
         phase_pids, more = descendant_snapshot(process.pid)
         phase_pids.add(process.pid)
         groups.update(more)
+        if sig == signal.SIGTERM:
+            known.update(pid_start_times(phase_pids))
+        else:
+            retained = _matching_pids(known)
+            known.clear()
+            known.update(retained)
+            phase_pids.update(retained)
+        return phase_pids
+
+    def terminate_phase(sig):
+        phase_pids = seed_phase_pids(sig)
         signal_all(phase_pids, groups, sig)
         for _ in range(MAX_CLEANUP_RESCANS):
             fresh_pids, fresh_groups = descendant_snapshot(process.pid)
@@ -1957,14 +2022,19 @@ def cleanup(process):
             extra_groups = fresh_groups - groups
             if not extra_pids and not extra_groups:
                 break
+            if sig == signal.SIGTERM and extra_pids:
+                known.update(pid_start_times(extra_pids))
             phase_pids.update(extra_pids)
             groups.update(extra_groups)
             signal_all(extra_pids, extra_groups, sig)
         wait_gone(time.monotonic() + 0.5, phase_pids)
+        if sig == signal.SIGTERM:
+            for pid in [p for p in known if not pid_alive(p)]:
+                known.pop(pid, None)
 
     for number in (signal.SIGTERM, signal.SIGKILL):
         terminate_phase(number)
-    pids = descendant_snapshot(process.pid)[0] | {process.pid}
+    pids = descendant_snapshot(process.pid)[0] | {process.pid} | set(_matching_pids(known))
 
     survivors = sorted(p for p in pids if pid_alive(p))
     if survivors:

@@ -4787,6 +4787,78 @@ class LandingDataLoss(unittest.TestCase):
         finally:
             sys.path.remove(str(SCRIPTS))
 
+    def test_cleanup_retains_escaped_descendant_and_skips_reused_pid(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        import io
+        sys.path.insert(0, str(SCRIPTS))
+        try:
+            import verify
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                self.addCleanup(signal.signal, number, signal.getsignal(number))
+
+            # 1. Escaped descendant (12) leaves PPID tree during SIGTERM while (11) exits; 12 is still SIGKILLed & reported.
+            snapshots = iter([({10, 11, 12}, {10, 11}), ({10, 11, 12}, {10, 11})])
+            start_calls = iter([
+                {10: "t10", 11: "t11", 12: "t12"},  # SIGTERM seed
+                {12: "t12"},                         # SIGKILL validation
+                {12: "t12"},                         # final survivor validation
+            ])
+            proc = SimpleNamespace(pid=10, poll=lambda: 0, wait=lambda **_k: 0)
+            killed_pids = []
+
+            def fake_kill(pid, sig):
+                killed_pids.append((pid, sig))
+                if sig == 0 and pid == 12:
+                    return  # 12 survives SIGTERM and SIGKILL
+                if sig == 0:
+                    raise ProcessLookupError
+
+            clock = [0.0]
+            err = io.StringIO()
+            with contextlib.ExitStack() as patches:
+                for patch in (
+                    mock.patch.object(verify, "descendant_snapshot", side_effect=lambda _pid: next(snapshots, (set(), set()))),
+                    mock.patch.object(verify, "pid_start_times", side_effect=lambda _pids: next(start_calls, {})),
+                    mock.patch.object(verify.os, "kill", side_effect=fake_kill),
+                    mock.patch.object(verify.os, "killpg", side_effect=ProcessLookupError),
+                    mock.patch.object(verify.time, "monotonic", side_effect=lambda: clock[0]),
+                    mock.patch.object(verify.time, "sleep", side_effect=lambda dt: clock.__setitem__(0, clock[0] + dt)),
+                    mock.patch.object(verify.sys, "stderr", err),
+                ):
+                    patches.enter_context(patch)
+                verify.cleanup(proc)
+            assert (12, signal.SIGKILL) in killed_pids, killed_pids
+            assert (11, signal.SIGKILL) not in killed_pids, killed_pids
+            assert "12" in err.getvalue(), err.getvalue()
+
+            # 2. PID reuse between SIGTERM and SIGKILL (different start_time) is NOT SIGKILLed or reported.
+            snapshots2 = iter([({10, 12}, {10}), ({10, 12}, {10})])
+            start_calls2 = iter([
+                {10: "t10", 12: "t12"},
+                {12: "t12-reused"},
+                {12: "t12-reused"},
+            ])
+            killed_pids2 = []
+            clock2 = [0.0]
+            err2 = io.StringIO()
+            with contextlib.ExitStack() as patches:
+                for patch in (
+                    mock.patch.object(verify, "descendant_snapshot", side_effect=lambda _pid: next(snapshots2, (set(), set()))),
+                    mock.patch.object(verify, "pid_start_times", side_effect=lambda _pids: next(start_calls2, {})),
+                    mock.patch.object(verify.os, "kill", side_effect=lambda p, s: killed_pids2.append((p, s))),
+                    mock.patch.object(verify.os, "killpg", side_effect=ProcessLookupError),
+                    mock.patch.object(verify.time, "monotonic", side_effect=lambda: clock2[0]),
+                    mock.patch.object(verify.time, "sleep", side_effect=lambda dt: clock2.__setitem__(0, clock2[0] + dt)),
+                    mock.patch.object(verify.sys, "stderr", err2),
+                ):
+                    patches.enter_context(patch)
+                verify.cleanup(proc)
+            assert (12, signal.SIGKILL) not in killed_pids2, killed_pids2
+            assert err2.getvalue() == "", err2.getvalue()
+        finally:
+            sys.path.remove(str(SCRIPTS))
+
 
 class DetachedChecks(unittest.TestCase):
     """`verify.py … checks`: a candidate's checks run by the board's waiter with no verifier, the outcome recorded as
@@ -6356,6 +6428,33 @@ class M4VerifyTests(unittest.TestCase):
         self.assertEqual(check3["state"], "infrastructure", check3)
         self.assertEqual(check3["reason"], "dirty", check3)
         self.assertEqual(check3["results"], [], check3)
+
+        # 4. Mutating a file inside a symlinked package dir under --symlink node_modules is caught as dirty (and cycles don't loop)
+        ext_pkg = self.root / "ext-linked-pkg"
+        ext_pkg.mkdir()
+        (ext_pkg / "index.js").write_text("v1\n")
+        proj4, board4, cand4, tok4 = setup_linked("linked-pkg", "true")
+        (ext_pkg / "back").symlink_to(proj4 / "node_modules")
+        (proj4 / "node_modules" / "linked-pkg").symlink_to(ext_pkg)
+        # Re-prepare so the initial digest includes linked-pkg at v1.
+        prep4 = json.loads(run(
+            sys.executable, SCRIPTS / "verify.py", str(board4), str(proj4), "prepare", "isolated",
+            "--symlink", "node_modules", "--check", "true",
+        ))
+        tok4 = DetachedChecks._queue(board4)
+        res4_clean = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board4), str(proj4),
+                                     "checks", prep4["candidate"], "--token=" + tok4], capture_output=True, text=True)
+        self.assertEqual(res4_clean.returncode, 0, res4_clean.stderr)
+        self.assertEqual(DetachedChecks._check(board4)["state"], "green")
+
+        (ext_pkg / "index.js").write_text("v2\n")
+        tok4b = DetachedChecks._queue(board4)
+        res4_dirty = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board4), str(proj4),
+                                     "checks", prep4["candidate"], "--token=" + tok4b], capture_output=True, text=True)
+        self.assertEqual(res4_dirty.returncode, 0, res4_dirty.stderr)
+        check4 = DetachedChecks._check(board4)
+        self.assertEqual(check4["state"], "infrastructure", check4)
+        self.assertEqual(check4["reason"], "dirty", check4)
 
 
 if __name__ == "__main__":

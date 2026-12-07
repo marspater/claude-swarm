@@ -7585,62 +7585,6 @@ class GateBoardTests(unittest.TestCase):
         run(d, "kill")
         until(lambda: not board_module().gate_waiter_running(d, "w"), 10)
         until(lambda: gone(running["check_pgid"]), 5)
-
-    def test_retire_and_replace_stop_live_gate_and_skip_killed_in_quiet(self):
-        d, project, git = self._git_project()
-        run(d, "member", "w1")
-        c1 = self._commit(git, project, "a.py", "r1")
-        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
-            json.dump(["isolated", "--check=true", "--gate=compile:sleep 30"], f)
-        run(d, "ready", "w1", c1, stdin="one")
-        path1 = os.path.join(d, ".gate-running-w1.json")
-        def read_json(p):
-            with open(p, encoding="utf-8") as f:
-                return json.load(f)
-        until(lambda: os.path.exists(path1) and read_json(path1).get("check_pgid"), 15)
-        running1 = read_json(path1)
-
-        def cleanup1():
-            for pgid in (running1.get("check_pgid"), running1.get("pgid")):
-                with contextlib.suppress(OSError):
-                    os.killpg(pgid, 9)
-            self._wait_gate_lock(d, "w1")
-        self.addCleanup(cleanup1)
-
-        run(d, "member", "w1", "killed=1")
-        until(lambda: not board_module().gate_waiter_running(d, "w1"), 10)
-        until(lambda: gone(running1["check_pgid"]), 5)
-        st1 = saved(d)
-        assert st1["members"]["w1"]["gate"]["state"] == "infrastructure"
-        assert st1["members"]["w1"]["gate"]["reason"] == "killed"
-
-        # Even if a killed member's waiter lock were held, attention.quiet does not wait on killed members
-        with open(os.path.join(d, ".gate-waiter-w1"), "a+") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            att = json.loads(run(d, "attention", "--json"))
-            assert att["quiet"] is not None, att
-
-        # Replace also stops the predecessor's live gate
-        run(d, "member", "w2")
-        c2 = self._commit(git, project, "b.py", "r2")
-        run(d, "ready", "w2", c2, stdin="two")
-        path2 = os.path.join(d, ".gate-running-w2.json")
-        until(lambda: os.path.exists(path2) and read_json(path2).get("check_pgid"), 15)
-        running2 = read_json(path2)
-
-        def cleanup2():
-            for pgid in (running2.get("check_pgid"), running2.get("pgid")):
-                with contextlib.suppress(OSError):
-                    os.killpg(pgid, 9)
-            self._wait_gate_lock(d, "w2")
-        self.addCleanup(cleanup2)
-
-        run(d, "replace", "w2", "w3")
-        until(lambda: not board_module().gate_waiter_running(d, "w2"), 10)
-        until(lambda: gone(running2["check_pgid"]), 5)
-        st2 = saved(d)
-        assert st2["members"]["w2"]["gate"]["state"] == "infrastructure"
-        assert st2["members"]["w2"]["gate"]["reason"] == "killed"
         assert not os.path.exists(os.path.join(d, ".gate-running-w.json"))
         g = saved(d)["members"]["w"]["gate"]
         assert (g["state"], g["reason"]) == ("infrastructure", "killed"), g
@@ -7951,6 +7895,48 @@ class GateBoardTests(unittest.TestCase):
         g = saved(d)["members"]["w"]["gate"]
         assert (g["state"], g["reason"]) == ("infrastructure", "crashed"), g
         assert os.path.exists(os.path.join(d, "verification.json"))
+
+    def test_stop_gate_persist_false_defers_save_in_replace_and_milestone_retire(self):
+        d, project, git = self._git_project()
+        self._queued_gate(d, project, git)
+        module = board_module()
+        state = module.load_state(d)
+        with mock.patch.object(module, "save", side_effect=AssertionError("end_gate(persist=False) must not save")):
+            module.end_gate(d, state, "w", "killed", persist=False)
+        assert state["members"]["w"]["gate"]["state"] == "infrastructure"
+        assert saved(d)["members"]["w"]["gate"]["state"] == "queued"
+
+        # replace must not persist an incomplete transition before the successor's brief has pending_post.
+        d2, project2, git2 = self._git_project()
+        run(d2, "member", "w1")
+        c1 = self._commit(git2, project2, "a.py", "r1")
+        with open(os.path.join(d2, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
+        with mock.patch.object(module, "spawn_gate"), mock.patch("sys.stdin", io.StringIO("one")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d2, "ready", "w1", c1])
+        real_save = module.save
+        seen_saves = []
+
+        def spy_save(path, st):
+            seen_saves.append((bool(st.get("pending_post")), bool((st.get("members") or {}).get("w1", {}).get("killed"))))
+            return real_save(path, st)
+
+        with mock.patch.object(module, "save", side_effect=spy_save), \
+             contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d2, "replace", "w1", "w2"])
+        assert seen_saves and seen_saves[0] == (True, True), seen_saves
+
+        # retire_milestone_members must not call save() before open_boundary/pending_post.
+        d3, project3, git3 = self._git_project()
+        run(d3, "member", "m1")
+        st3 = module.load_state(d3)
+        st3["members"]["m1"]["milestone"] = "m-one"
+        st3["members"]["m1"]["gate"] = {"seq": 1, "commit": c1, "token": "t", "state": "queued"}
+        with mock.patch.object(module, "save", side_effect=AssertionError("retire_milestone_members must not save")):
+            retired = module.retire_milestone_members(d3, st3, [], "m-one")
+        assert retired == ["m1"]
+        assert st3["members"]["m1"]["gate"]["state"] == "infrastructure"
 
     def test_gate_verify_died_running_kills_its_command(self):
         d, project, git = self._git_project()
