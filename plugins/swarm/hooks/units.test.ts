@@ -3302,3 +3302,39 @@ test('forensic guard fixes #3, #4, #21: python -X spoofing, -m board/verify with
   expect(await commitsInSharedCheckout($, 'env - git ship', '/project')).toBe(true)
   expect(await commitsInSharedCheckout($, 'env - git st', '/project')).toBe(false)
 })
+
+test('CodeRabbit #1 & #2: flock -c/--command inspection and runsLauncher with wrapper operands', async () => {
+  const $ = mockGuardEngine()
+  // #1: flock -c / --command shell strings are inspected in scriptsRun, inspectBash, and bashWriteTargets
+  expect(scriptsRun("flock /tmp/swarm.lock -c 'git commit -am x'")).toContain('git commit -am x')
+  expect(scriptsRun("flock /tmp/swarm.lock --command 'git commit -am x'")).toContain('git commit -am x')
+  expect(scriptsRun("flock /tmp/swarm.lock --command='git commit -am x'")).toContain('git commit -am x')
+  expect(scriptsRun("flock /tmp/swarm.lock echo -c 'not a script'")).not.toContain('not a script')
+
+  for (const commitCmd of [
+    "flock /tmp/swarm.lock -c 'git commit -am x'",
+    "flock /tmp/swarm.lock --command 'git commit -am x'",
+    "flock /tmp/swarm.lock --command='git commit -am x'",
+    "flock -c 'git commit -am x' /tmp/swarm.lock",
+    'flock /tmp/swarm.lock git commit -am x',
+  ]) {
+    expect(await commitsInSharedCheckout($, commitCmd, '/project'), commitCmd).toBe(true)
+  }
+  for (const safeCmd of [
+    "flock /tmp/swarm.lock -c 'git status'",
+    'flock /tmp/swarm.lock git status',
+  ]) {
+    expect(await commitsInSharedCheckout($, safeCmd, '/project'), safeCmd).toBe(false)
+  }
+
+  expect(bashWriteTargets("flock /tmp/swarm.lock -c 'rm -rf /project/src/a.ts'", '/project').targets).toContain('/project/src/a.ts')
+  expect(bashWriteTargets("flock /tmp/swarm.lock --command 'echo hi > /project/src/b.ts'", '/project').targets).toContain('/project/src/b.ts')
+  expect(bashWriteTargets("flock /tmp/swarm.lock -c 'echo hi'", '/project')).toEqual({ targets: [], unreadable: false })
+  expect(bashWriteTargets('flock /tmp/swarm.lock rm /project/src/c.ts', '/project').targets).toContain('/project/src/c.ts')
+
+  // #2: runsLauncher skips wrapper operands (like flock <lockfile>) when locating xargs/parallel
+  expect(runsVerifyChecks("printf 'checks c1' | flock /tmp/swarm.lock xargs python3 /p/verify.py /run /project")).toBe(true)
+  expect(runsVerifyChecks('flock -x -w 5 /tmp/swarm.lock xargs python3 /p/verify.py /run /project')).toBe(true)
+  expect(runsVerifyChecks('timeout 10 flock /tmp/swarm.lock parallel python3 /p/verify.py /run /project ::: checks')).toBe(true)
+  expect(runsVerifyChecks('python3 verify.py input.json')).toBe(false)
+})

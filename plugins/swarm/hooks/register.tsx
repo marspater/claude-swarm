@@ -3465,11 +3465,13 @@ function toolCallFallbackDeny(
   return denied ? { deny: denied } : undefined
 }
 
+type PendingIncrement = { readonly amounts: number[]; readonly epoch: number; settled: boolean }
+
 async function toolCallFallback<E extends { readonly agentId?: string; readonly tool: string; readonly command?: unknown; readonly tool_use_id?: unknown }>(
   $: EngineInterface,
   e: E,
   next: { (e: E): Promise<ToolCallResult>; called: boolean },
-  pendingIncrements: Map<string, number[]>,
+  pendingIncrements: Map<string, PendingIncrement>,
 ): Promise<ToolCallResult> {
   let answer: ToolCallResult
   if (next.called) {
@@ -3477,8 +3479,9 @@ async function toolCallFallback<E extends { readonly agentId?: string; readonly 
   } else {
     const taken = typeof e.tool_use_id === 'string' ? pendingIncrements.get(e.tool_use_id) : undefined
     if (taken) {
+      taken.settled = true
       pendingIncrements.delete(e.tool_use_id as string)
-      giveIncrements(taken)
+      if (sessionEpoch === taken.epoch) giveIncrements(taken.amounts)
     }
     answer = toolCallFallbackDeny(e) ?? await next(e)
   }
@@ -4507,12 +4510,14 @@ export const register: Register = on => {
     return answer
   })
 
-  const pendingIncrements = new Map<string, number[]>()
+  const pendingIncrements = new Map<string, PendingIncrement>()
   // Every refusal of this hook and of its fallback is in the run's debug log.
   on('tool.call', async ($, e, next) => {
     // The user's word for each increment a coordinator's command adds, taken as it runs (see `takeIncrements`), and the
     // run's budget before it.
     let increments: number[] = []
+    let incrementEpoch = sessionEpoch
+    let pendingIncrement: PendingIncrement | undefined
     let budgetBefore = 0
     let nextCalled = false
     let answer: Awaited<ReturnType<typeof next>>
@@ -4565,8 +4570,12 @@ export const register: Register = on => {
         const asked = calls.filter(c => c.action === 'limit').flatMap(c => incrementsAsked(limitOptions(c)))
         if (!takeIncrements(asked)) return { deny: BUDGET_IS_USERS }
         increments = asked
-        if (increments.length && typeof e.tool_use_id === 'string') pendingIncrements.set(e.tool_use_id, increments)
-        if (increments.length) budgetBefore = await standingBudget($, read($, run))
+        incrementEpoch = sessionEpoch
+        if (increments.length) {
+          pendingIncrement = { amounts: increments, epoch: incrementEpoch, settled: false }
+          if (typeof e.tool_use_id === 'string') pendingIncrements.set(e.tool_use_id, pendingIncrement)
+          budgetBefore = await standingBudget($, read($, run))
+        }
       }
       const isCoordinatorEdit = e.agentId === undefined && (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit')
       const isCoordinatorBg = e.agentId === undefined && (e.tool === 'Monitor' || (e.tool === 'Bash' && e.run_in_background === true))
@@ -4703,7 +4712,12 @@ export const register: Register = on => {
         return await $.fs.exists(path) ? (await $.fs.read(path)).trim() : ''
       }).catch(() => undefined) : undefined
       const headBefore = headWatch ? await headOf($, headWatch.checkout) : ''
-      const raw = await pauseAware($, calls, e.agentId, () => { nextCalled = true; return next(e) }).finally(() => {
+      if (pendingIncrement?.settled) return { deny: BUDGET_IS_USERS }
+      const raw = await pauseAware($, calls, e.agentId, () => {
+        if (pendingIncrement?.settled) return Promise.resolve({ deny: BUDGET_IS_USERS })
+        nextCalled = true
+        return next(e)
+      }).finally(() => {
         if (agentCall) {
           spawnEfforts.delete(agentCall)
           spawnIsolations.delete(agentCall)
@@ -4796,7 +4810,7 @@ export const register: Register = on => {
     })()
     } catch (error) {
       if (typeof e.tool_use_id === 'string') pendingIncrements.delete(e.tool_use_id)
-      if (increments.length && !nextCalled) giveIncrements(increments)
+      if (increments.length && !nextCalled && !pendingIncrement?.settled && sessionEpoch === incrementEpoch) giveIncrements(increments)
       throw error
     }
     if (typeof e.tool_use_id === 'string') pendingIncrements.delete(e.tool_use_id)
@@ -4807,7 +4821,12 @@ export const register: Register = on => {
     // budget as it was. The exit status is the whole command's, so a failure after a raise that applied keeps nothing.
     // shortcut: the run read is the one this conversation drives; a raise of another run in the same failed command
     // gives the word back. Upgrade if a coordinator is seen raising a run it does not drive.
-    if (increments.length && (answer.deny !== undefined || (answer.isError && await standingBudget($, read($, run)) === budgetBefore))) giveIncrements(increments)
+    if (
+      increments.length &&
+      !pendingIncrement?.settled &&
+      sessionEpoch === incrementEpoch &&
+      (answer.deny !== undefined || (answer.isError && (await standingBudget($, read($, run))) === budgetBefore && sessionEpoch === incrementEpoch))
+    ) giveIncrements(increments)
     if (answer.deny === undefined) recordToolCall(e.agentId ?? 'coordinator', e.tool, toolResultBytes(answer))
     logRefusal($, e.agentId, e.tool, answer)
     return answer

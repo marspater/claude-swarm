@@ -79,9 +79,9 @@ const PREFIXES = new Map<string, Wrapper>([
     interval: true, equexit: true, differences: false, 'no-title': false, beep: false, errexit: false, chgexit: false, color: false,
     'no-color': false, exec: false, precise: false, 'no-wrap': false, 'no-rerun': false } }],
   ['doas', { valued: 'aCu', flags: 'Lns' }],
-  ['flock', { valued: 'wE', flags: 'sxunoeFVh', long: {
-    shared: false, exclusive: false, unlock: false, nb: false, nonblock: false, wait: true, 'conflict-exit-code': true,
-    close: false, 'no-fork': false, version: false, help: false }, operands: 1 }],
+  ['flock', { valued: 'wEc', flags: 'sxunoeFVh', long: {
+    shared: false, exclusive: false, unlock: false, nb: false, nonblock: false, wait: true, timeout: true, 'conflict-exit-code': true,
+    command: true, close: false, 'no-fork': false, version: false, help: false }, operands: 1 }],
   ['ionice', { valued: 'cnpPu', flags: 'thV', long: {
     class: true, classdata: true, pid: true, pgid: true, uid: true, ignore: false, help: false, version: false } }],
   ['taskset', { valued: '', flags: 'apchV', long: {
@@ -291,9 +291,11 @@ async function inspectBash($: EngineInterface, command: string, cwd: string, che
         if (wrapper.fromStdin) fromStdin = true
         const start = at
         let exec = false
+        let sawDoubleDash = false
+        let flockScript: string | undefined
         for (at++; words[at]?.startsWith('-') && (words[at] !== '-' || prefix === 'env');) {
           const flag = words[at++]!
-          if (flag === '--') break
+          if (flag === '--') { sawDoubleDash = true; break }
           const [, longName = '', attached] = /^--([^=]+)(?:=([\s\S]*))?$/.exec(flag) ?? []
           const index = flag.startsWith('--') ? -1 : [...flag.slice(1)].findIndex(ch => valued.includes(ch))
           // A strict wrapper's option it does not list: the command is left unread, and judged as an unknown one.
@@ -314,6 +316,7 @@ async function inspectBash($: EngineInterface, command: string, cwd: string, che
               if (value === undefined) break
               if (longName === 'chdir') chdirs.push(value)
               if (longName === 'split-string') words.splice(at, 0, ...shellWords(value))
+              if (prefix === 'flock' && longName === 'command') flockScript = value
             }
             continue
           }
@@ -323,8 +326,16 @@ async function inspectBash($: EngineInterface, command: string, cwd: string, che
           if (value === undefined) break
           if (wrapper.chdir?.includes(option)) chdirs.push(value)
           if (wrapper.split?.includes(option)) words.splice(at, 0, ...shellWords(value))
+          if (prefix === 'flock' && option === 'c') flockScript = value
         }
         at += operands
+        if (prefix === 'flock') {
+          if (flockScript === undefined && !sawDoubleDash) flockScript = flockInlineScript(words, at)?.script
+          if (flockScript !== undefined) {
+            const from = chdirs.length === 0 ? here : UNKNOWN
+            return (await run(flockScript, from, depth + 1)).hit ? HIT : { hit: false, ok: here, failed: here }
+          }
+        }
         if (wrapper.joins && !exec) {
           // watch runs its words joined, as a script for `sh -c`.
           const from = chdirs.length === 0 ? here : UNKNOWN
@@ -747,6 +758,23 @@ function scanShortPrefixFlag(flag: string, wrapper: Wrapper): { skipValue: boole
   return { skipValue, changesDir }
 }
 
+function flockInlineScript(words: readonly string[], at: number): { script: string; next: number } | undefined {
+  const flag = words[at]
+  if (!flag?.startsWith('-') || flag === '-' || flag === '--') return undefined
+  if (flag.startsWith('--')) {
+    if (flag === '--command') return { script: words[at + 1] ?? '', next: at + 2 }
+    if (flag.startsWith('--command=')) return { script: flag.slice('--command='.length), next: at + 1 }
+    return undefined
+  }
+  const letters = flag.slice(1)
+  const cAt = letters.indexOf('c')
+  if (cAt < 0) return undefined
+  const valAt = [...letters].findIndex(ch => ch === 'w' || ch === 'E')
+  if (valAt >= 0 && valAt < cAt) return undefined
+  const attached = letters.slice(cAt + 1)
+  return attached ? { script: attached, next: at + 1 } : { script: words[at + 1] ?? '', next: at + 2 }
+}
+
 function skipWrapperFlags(
   words: readonly string[],
   start: number,
@@ -755,16 +783,23 @@ function skipWrapperFlags(
 ): { at: number; changesDir: boolean } {
   let at = start + 1
   let changesDir = false
+  let sawDoubleDash = false
+  let sawFlockCommand = false
   while (words[at]?.startsWith('-')) {
     const flag = words[at++]!
-    if (flag === '--') break
+    if (flag === '--') { sawDoubleDash = true; break }
+    if (name === 'flock' && flockInlineScript([flag], 0)) sawFlockCommand = true
     const parsed = flag.startsWith('--')
       ? scanLongPrefixFlag(flag, name, wrapper)
       : scanShortPrefixFlag(flag, wrapper)
     if (parsed.changesDir) changesDir = true
     if (parsed.skipValue) at++
   }
-  return { at: at + (wrapper.operands ?? 0), changesDir }
+  at += wrapper.operands ?? 0
+  if (name === 'flock' && !sawDoubleDash) {
+    if (sawFlockCommand || flockInlineScript(words, at)) at = words.length
+  }
+  return { at, changesDir }
 }
 
 function scanPrefixes(words: readonly string[]): { at: number; changesDir: boolean } {
@@ -796,12 +831,19 @@ const prefixAssignment = (words: readonly string[], i: number): boolean => assig
  */
 /** Whether a launcher (e.g. `parallel`, `xargs`) runs the statement: in its command word or behind a wrapper, never as an argument. */
 function runsLauncher(words: readonly string[], expand: (word: string) => string[], name: string): boolean {
-  // Strips a path's directory, as "/usr/bin/parallel" becomes "parallel".
-  // https://regex101.com/?flavor=javascript&regex=%5E.%2A%5C%2F&flags=g&testString=%2Fusr%2Fbin%2Fparallel%0Aparallel
-  for (let k = 0; k < words.length; k++) {
+  let k = 0
+  while (k < words.length) {
     const word = words[k]!
     if (expand(word).some(value => value.replace(/^.*\//, '') === name)) return true
-    if (!/^[A-Za-z_]\w*=/.test(word) && !RUNNERS.has(word.replace(/^.*\//, '')) && !/^[-+\d]/.test(word) && !words[k - 1]?.startsWith('-')) break
+    if (assignment.test(word)) { k++; continue }
+    const cmd = word.replace(/^.*\//, '')
+    const wrapper = PREFIXES.get(cmd)
+    if (wrapper && !wrapper.joins) {
+      k = skipWrapperFlags(words, k, cmd, wrapper).at
+      continue
+    }
+    if (!RUNNERS.has(cmd) && !/^[-+\d]/.test(word) && !words[k - 1]?.startsWith('-')) break
+    k++
   }
   return false
 }

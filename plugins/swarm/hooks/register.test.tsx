@@ -13320,3 +13320,78 @@ test('forensic #18: account budget-pause prompt.submit ignores stale sessionEpoc
   await Promise.resolve()
   expect(seen.toasts.some(t => t.includes('could not be told'))).toBe(false)
 })
+
+test('CodeRabbit #3 & #4: session-scoped increment restoration and timeout fallback settled guard', async ($, on) => {
+  const state = {
+    title: 'BudgetEpoch',
+    limits: { budget: '1000000' },
+    members: { coordinator: { role: 'coordinator', last_read_seq: 1 } },
+  }
+  let pendingRosterGate: ReturnType<typeof gate> | undefined
+  let skipRosterReads = 0
+  let failStateGet = false
+  const { answer, board } = owning(on, {
+    board: () => '',
+    roster: () => JSON.stringify(state),
+    hold: path => {
+      if (path === `${OWNED}/members.json` && pendingRosterGate) {
+        if (skipRosterReads > 0) { skipRosterReads--; return undefined }
+        const g = pendingRosterGate
+        pendingRosterGate = undefined
+        return g.wait()
+      }
+      return undefined
+    },
+  })
+  on('state.get', (_, e, next) => failStateGet ? { deny: 'state timeout' } : next(e))
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [] }))
+  on('tool.call', () => ({ result: { stdout: '' } }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+
+  // #3: increment reserved in session 1 must NOT be restored into session 2 after /clear
+  await $.prompt.submit({ text: 'raise it by 500k', origin: { kind: 'composer' }, wait: false })
+  const rosterGate = gate()
+  // Skip the first members.json read (inside bashLimitDenial) and hold the second (after takeIncrements)
+  skipRosterReads = 1
+  pendingRosterGate = rosterGate
+  const session1Raise = toolCall($, {
+    tool: 'Bash',
+    tool_use_id: 'tu-clear-1',
+    command: `python3 /p/board.py "${OWNED}" limit --raise budget=+500000`,
+  })
+  await rosterGate.held
+  // Clear session (bumps sessionEpoch and clears userIncrements), then start a fresh session
+  await $.session.end({ sessionId: 's1', reason: 'clear' } as never)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  rosterGate.open()
+  await session1Raise
+  // New session must NOT have inherited session 1's +500000 increment
+  const session2Deny = await toolCall($, {
+    tool: 'mcp__swarm__board',
+    action: 'limit',
+    options: ['--raise', 'budget=+500000'],
+  } as never)
+  expect(session2Deny.deny).toContain('the budget is the user\'s to set')
+
+  // #4: when tool.call fails into toolCallFallback after takeIncrements, fallback restores increments for retry
+  await $.prompt.submit({ text: 'raise it by 500k', origin: { kind: 'composer' }, wait: false })
+  failStateGet = true
+  const fallbackResult = await toolCall($, {
+    tool: 'Bash',
+    tool_use_id: 'tu-fallback-1',
+    run_in_background: true,
+    command: `python3 /p/board.py "${OWNED}" limit --raise budget=+500000`,
+  } as never)
+  failStateGet = false
+  expect(fallbackResult.deny).toContain('set run limits')
+  // Because fallback restored the increment in the same session, a fresh retry succeeds
+  const retryResult = await toolCall($, {
+    tool: 'mcp__swarm__board',
+    action: 'limit',
+    options: ['--raise', 'budget=+500000'],
+  } as never)
+  expect(retryResult.deny).toBeUndefined()
+})
