@@ -503,6 +503,12 @@ export type Report = {
   closed_by?: string | null
 }
 
+// Outside these a member that waits for nothing it can name says its last report instead: a verifier's verdict is
+// no READY, and its card had no status where every other had one.
+/** Opens a member's detail when it is its last report: the pane colours such a detail by its verdict. */
+export const LAST_REPORT = 'Last report:'
+const SAYS_NOTHING = new Set(['killed', 'coordinating', 'failed', 'working'])
+
 // What a member that is not working is waiting for, in words.
 export function detailOf(status: string, hint: Report['members'][string] | undefined, _isPaused = false, isMemberPaused = false): string {
   if (status === 'killed' || status === 'coordinating' || status === 'failed') return ''
@@ -725,7 +731,7 @@ export function parse(
     const kind = reportOf(post)
     if (!kind) return
     const covered = kind.covered?.length ? ` of ${kind.covered.map(one => `@${one}`).join(', ')}` : ''
-    reported.set(name, `Last report: ${kind.label}${covered} (#${post.seq})`)
+    reported.set(name, `${LAST_REPORT} ${kind.label}${covered} (#${post.seq})`)
   }
   // Read off the board's tail alone, a report before it is the board's to name. Seen in a test: a 4.2 MB journal left
   // an early READY "No outcome recorded".
@@ -784,6 +790,12 @@ export function parse(
 
     const isMemberPaused = !isClosed && !member.killed && (Boolean(member.paused) || hint?.paused === true)
     const isHeavy = !isClosed && !member.killed && hint?.heavy === true
+    const isCoordinator = member.role === 'coordinator'
+    const lastReport = reported.get(name)
+    // A closed run names each member's outcome; an open one its state, and its last report when the state says nothing.
+    const closedDetail = status !== 'closed' || isCoordinator ? '' : lastReport ?? 'No outcome recorded'
+    const openDetail = isZombie ? `still ${zombie.status} (${zombie.id})`
+      : detailOf(status, hint, Boolean(state.paused), isMemberPaused) || (!SAYS_NOTHING.has(status) && !isCoordinator && lastReport) || ''
     return {
       name,
       id: member.id,
@@ -795,7 +807,7 @@ export function parse(
       depends: hint?.depends ?? [],
       owns: clean(typeof hint?.owns === 'string' ? hint.owns : ''),
       status,
-      detail: isClosed ? (status !== 'closed' || member.role === 'coordinator' ? '' : reported.get(name) ?? 'No outcome recorded') : isZombie ? `still ${zombie.status} (${zombie.id})` : detailOf(status, hint, Boolean(state.paused), isMemberPaused),
+      detail: isClosed ? closedDetail : openDetail,
       ...(isMemberPaused ? { isPaused: true as const } : {}),
       ...(isHeavy ? { isHeavy: true as const } : {}),
       ...(typeof member.handover === 'number' && Number.isInteger(member.handover) && member.handover > 0 ? { handover: member.handover } : {}),

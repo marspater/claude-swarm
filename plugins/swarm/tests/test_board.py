@@ -1576,6 +1576,82 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "inv2", "effort=high", ok=False)
         run(d, "member", "inv2", "id=id-inv2b", "effort=high", ok=False)
 
+    def test_a_claim_another_branch_already_changed_is_refused_until_named_apart(self):
+        with tempfile.TemporaryDirectory() as t:
+            def git(*args, when=None):
+                env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+                if when:
+                    env["GIT_COMMITTER_DATE"] = env["GIT_AUTHOR_DATE"] = when
+                subprocess.run(["git", "-C", t, *args], check=True, capture_output=True, env=env)
+
+            def commit(path, text, when=None):
+                os.makedirs(os.path.dirname(os.path.join(t, path)), exist_ok=True)
+                with open(os.path.join(t, path), "w") as out:
+                    out.write(text)
+                git("add", "-A")
+                git("commit", "-qm", path, when=when)
+            git("init", "-q", "-b", "main")
+            commit("src/a.py", "1\n")
+            commit("docs/a.md", "1\n")
+            git("checkout", "-qb", "draft")
+            earlier = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 60))
+            commit("src/a.py", "2\n", when=earlier)  # the fix the run is about to be asked for, made before it began
+            git("checkout", "-qb", "stale", "main")
+            commit("docs/a.md", "2\n", when="2020-01-01T00:00:00")  # too old to be work in flight
+            git("checkout", "-q", "main")
+            started = subprocess.run([sys.executable, BOARD, os.path.join(t, ".swarm", "apart"), "init", "Apart"], capture_output=True, text=True)
+            d = started.stdout.strip()
+            assert "draft (+1" in started.stderr, started.stderr
+            assert "stale" not in started.stderr, started.stderr
+
+            def refused(*args):
+                r = subprocess.run([sys.executable, BOARD, d, *args], capture_output=True, text=True)
+                assert r.returncode != 0, (args, r.stdout)
+                return r.stderr
+            said = refused("member", "fixer", "paths=src")
+            assert "@fixer claims src/a.py, which draft has changed in 1 commit" in said, said
+            assert "apart=draft" in said, said
+            assert "fixer" not in saved(d)["members"]
+            run(d, "member", "writer", "paths=docs")  # the old branch is no work in flight, and nothing recent touched docs
+            run(d, "member", "reader", "paths=src", "writes=0")  # a member that writes nothing repeats nothing
+            run(d, "member", "fixer", "paths=src", "apart=draft")
+            assert saved(d)["members"]["fixer"]["apart"] == "draft"
+            # What a member commits on its own branch after the run began is the run's work, not work done elsewhere.
+            # A change that landed squashed leaves its branch behind with the same content: nothing to repeat.
+            git("checkout", "-qb", "landed", "main")
+            commit("lib/c.py", "1\n")
+            git("checkout", "-q", "main")
+            commit("lib/c.py", "1\n")
+            started = subprocess.run([sys.executable, BOARD, os.path.join(t, ".swarm", "later"), "init", "Later"], capture_output=True, text=True)
+            assert "landed" not in started.stderr, started.stderr
+            assert "draft (+1" in started.stderr, started.stderr
+            run(started.stdout.strip(), "member", "third", "paths=lib/c.py")
+            git("checkout", "-qb", "swarm/writer", "main")
+            commit("lib/b.py", "1\n", when="2099-01-01T00:00:00")
+            git("checkout", "-q", "main")
+            run(d, "member", "second", "paths=lib/b.py")
+
+    def test_work_apart_reads_no_branch_its_start_already_holds(self):
+        with tempfile.TemporaryDirectory() as t:
+            earlier = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 60))
+            env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+                   "GIT_COMMITTER_DATE": earlier, "GIT_AUTHOR_DATE": earlier}
+            git = lambda *args: subprocess.run(["git", "-C", t, *args], check=True, capture_output=True, text=True, env=env).stdout.strip()
+            git("init", "-q", "-b", "main")
+            git("commit", "-q", "--allow-empty", "-m", "start")
+            git("checkout", "-qb", "draft")
+            git("commit", "-q", "--allow-empty", "-m", "draft work")
+            git("checkout", "-q", "main")
+            for n in range(5):  # merged tips: each would cost Git commands under the board lock
+                git("branch", "merged-%d" % n)
+            start = git("rev-parse", "HEAD")
+            sys.path.insert(0, os.path.dirname(BOARD))
+            import board  # noqa: E402
+            with mock.patch.object(board, "commit_before", wraps=board.commit_before) as read:
+                board.work_apart(t, start)
+            self.assertEqual([c.args[1] for c in read.call_args_list], ["refs/heads/draft"])
+            self.assertEqual(board.work_apart(t, "0" * 40), [])  # a start Git cannot read finds nothing
+
     def test_paths_refuse_a_second_writer_and_pass_to_a_successor(self):
         with tempfile.TemporaryDirectory() as t:
             d = run(os.path.join(t, ".swarm", "claims"), "init", "Claims").strip()
@@ -7335,6 +7411,28 @@ class GateBoardTests(unittest.TestCase):
         until(lambda: (table(d) or {}).get("check", {}).get("state") not in LIVE and not module.checks_running(d), 20)
         assert os.path.exists(os.path.join(d, "verification.json"))
 
+    def test_an_answer_that_completes_the_team_still_waits_for_its_gate(self):
+        d, project, git = self._git_project()
+        run(d, "member", "w1")
+        run(d, "member", "v", "role=verifier")
+        c1 = self._commit(git, project, "a.py", "w1")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
+        module, said, out = board_module(), io.StringIO(), io.StringIO()
+        with mock.patch.object(module, "spawn_gate"), mock.patch("sys.stdin", io.StringIO("done")), \
+             contextlib.redirect_stdout(said):
+            module.main([BOARD, d, "ready", "w1", c1, "--no-ask"])
+        # The READY that completes the team opened the gate: the plan reads it, never preparing past it.
+        self.assertIn("waits for the gate of @w1", said.getvalue())
+        with mock.patch.object(module, "spawn_gate"), contextlib.redirect_stdout(io.StringIO()):  # the gate stays queued
+            module.main([BOARD, d, "post", "coordinator", "--ask", "@w1 which file holds it?"])  # holds w1's READY back
+        asked = board_posts(d)[-1]["seq"]
+        # The answer, by number, completes the team again: the plan still sees the gate w1's READY opened.
+        with mock.patch.object(module, "spawn_gate"), contextlib.redirect_stdout(out):
+            module.main([BOARD, d, "post", "w1", "--no-ask", "--re=%d" % asked, "@coordinator a.py"])
+        self.assertIn("waits for the gate of @w1", out.getvalue())
+        self.assertFalse(os.path.exists(os.path.join(d, "verification.json")))
+
     def test_attention_gates_lists_the_open_gate_and_empties_when_terminal_or_off(self):
         d, project, git = self._git_project()
         run(d, "member", "w1")
@@ -7882,10 +7980,75 @@ class M2BoardTests(unittest.TestCase):
             json.dump(roster, f)
         assert json.loads(run(d, "attention", "--json"))["quiet"] is None
 
+    def test_a_ready_answers_the_coordinators_question_and_an_open_one_holds_the_ready_back(self):
+        d, project, _ = self._git_project()
+        run(d, "member", "w")
+        run(d, "member", "peer")
+        run(d, "ready", "w", stdin="done")
+
+        def now():
+            report = json.loads(run(d, "attention", "--json"))
+            return report["members"]["w"]["ready"], [item["kind"] for item in report["items"] if item["kind"] == "question"]
+        assert now() == (True, [])
+        # Sent back to work: the READY before the question is no report of what was asked for.
+        run(d, "post", "coordinator", "--ask", "@w the fixture is wrong: rework it")
+        assert now() == (False, ["question"])
+        # The new READY is the answer, with no number cited.
+        run(d, "ready", "w", stdin="reworked")
+        assert now() == (True, [])
+        # A question answered by its number leaves the READY standing.
+        run(d, "post", "coordinator", "--ask", "@w which file holds it?")
+        assert now() == (False, ["question"])
+        run(d, "post", "w", "--re=%d" % board_posts(d)[-1]["seq"], stdin="src/a.py")
+        assert now() == (True, [])
+        # A peer's question is its own: a READY neither answers it nor is held back by it.
+        run(d, "post", "peer", "--ask", "@w what does the call return?")
+        assert now() == (True, ["question"])
+        run(d, "ready", "w", stdin="again")
+        assert now() == (True, ["question"])
+
+    def test_a_confirmed_finding_answers_the_coordinators_question_to_the_investigator(self):
+        d, _, _ = self._git_project()
+        run(d, "member", "inv", "profile=investigator", "writes=0")
+        run(d, "post", "coordinator", "--ask", "@inv where does the leak start?")
+        run(d, "ready", "inv", stdin="Found: the cache never evicts.")
+        run(d, "confirm", "inv", str(board_posts(d)[-1]["seq"]))
+        # The confirmed READY is the coordinator's, about the investigator: it settles the question it was put.
+        report = json.loads(run(d, "attention", "--json"))
+        assert [item for item in report["items"] if item["kind"] == "question"] == [], report["items"]
+        assert report["members"]["inv"]["ready"] is True, report["members"]["inv"]
+
+    def test_the_coordinator_withdrawing_its_question_dispatches_the_plan(self):
+        d, project, git = self._git_project("detached_checks=off")
+        run(d, "member", "w")
+        git("switch", "-q", "-c", "w")
+        with open(os.path.join(project, "w.py"), "w") as f:
+            f.write("two\n")
+        git("add", "w.py")
+        git("commit", "-q", "-m", "w")
+        commit = git("rev-parse", "HEAD")
+        git("switch", "-q", "main")
+        run(d, "ready", "w", commit, stdin="done")
+        run(d, "post", "coordinator", "--ask", "@w is the fixture right?")
+        question = board_posts(d)[-1]["seq"]
+        subprocess.run([sys.executable, VERIFY, d, project, "prepare", "isolated", "--when-ready", "--check", "true"],
+                       check=True, capture_output=True, text=True)
+        verification = os.path.join(d, "verification.json")
+        assert not os.path.exists(verification)  # the open question holds the READY back
+        run(d, "post", "coordinator", "--re=%d" % question, stdin="never mind")
+        assert os.path.exists(verification)
+
     def test_owes_prepare_notice_quiet_and_approve(self):
         d, project, _ = self._git_project("accept=user close=user")
         run(d, "member", "w")
         # quiet is null while .checks-waiter is held, .dispatch-waiter is held, or wake_claim is valid.
+        assert json.loads(run(d, "attention", "--json"))["quiet"] is not None
+        # ...and while a verification action holds the checkout's lock: the coordinator's own commit, whose hooks run
+        # on after its turn ended, is no idle run.
+        git_dir = subprocess.check_output(["git", "-C", str(project), "rev-parse", "--absolute-git-dir"], text=True).strip()
+        with open(os.path.join(git_dir, ".verification.lock"), "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            assert json.loads(run(d, "attention", "--json"))["quiet"] is None
         assert json.loads(run(d, "attention", "--json"))["quiet"] is not None
         with open(os.path.join(d, ".checks-waiter"), "a") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
@@ -9061,7 +9224,8 @@ class M4BoardTests(unittest.TestCase):
         for case, (expect_lines, content) in enumerate([(True, "collecting...\nok\nFAILED a.py:12 - AssertionError\n" + "noise\n" * 100),
                                                         (False, "a.py just failed\n"), (False, None)]):
             d = run(os.path.join(self.swarm, f"b2-{case}"), "init", "B2").strip()
-            run(d, "member", "w", "paths=a.py")
+            # Each case leaves a branch that changed a.py: the next run's writer says its work stands apart from them.
+            run(d, "member", "w", "paths=a.py", *([f"apart={','.join(f'w-branch-{n}' for n in range(case))}"] if case else []))
             git("checkout", "-b", f"w-branch-{case}")
             with open(os.path.join(self.project, "a.py"), "w") as f:
                 f.write("one\n" + "x\n" * case)

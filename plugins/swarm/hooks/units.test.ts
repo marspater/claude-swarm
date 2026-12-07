@@ -3,7 +3,7 @@ import type { Milestone, MilestoneBoundary, Policy, Post } from '../types'
 import { filterAdvisor } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
-import { actsAsAnother, capAllows, commitsInSharedCheckout, coordinatorEdit, hasHiddenBoardLimit, hasHiddenBoardMilestone, resolveRealPath, runsBoardApprove, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, bashWriteTargets, capAllows, commitsInSharedCheckout, coordinatorEdit, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, resolveRealPath, runsBoardApprove, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
@@ -162,6 +162,12 @@ test('multi-segment board calls, wakeSequence bounds, and roster status/closed-r
     ['coordinator', 'closed', ''], ['constructor', 'closed', 'Last report: READY (#3)'],
     ['checker', 'closed', 'Last report: PARTIAL PASS of @constructor, @x (#2)'], ['old', 'killed', ''],
   ])
+  // On an open run a verifier's verdict is no READY: its card says its last report, where it had no status at all.
+  const open = parse('/project/.swarm/demo-20261116-101010', reports, JSON.stringify({
+    title: 'Open',
+    members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, checker: { role: 'verifier', id: 'a1', last_read_seq: 2 } },
+  }), [], 300)
+  expect(open.members.map(m => [m.name, m.detail])).toEqual([['coordinator', ''], ['checker', 'Last report: PARTIAL PASS of @constructor, @x (#2)']])
   // only a full commit id goes on to git's command line
   expect(ended.posts.map(post => (post as { base?: string }).base)).toEqual(['b'.repeat(40), undefined, undefined])
   expect(verdictOf(ended.posts[1]!)).toEqual({ label: 'PARTIAL PASS', color: 'warning', covered: ['constructor', 'x'] })
@@ -1378,6 +1384,14 @@ test('visual polish: animated emblems, progress bars, semantic icons, status dot
 
   // Progress bar clamps ratios safely, uses explicit viewBox, and animates shimmer only when requested and wide enough
   expect(progressBar(0, 'accent', true)).not.toContain('shimmer')
+  // The breathing glow lies on the used part alone: clipped to the fill, absent from an empty bar and unless asked for.
+  const breathing = progressBar(0.4, 'accent', false, 0, 200, true)
+  expect(breathing).toContain('<g clip-path="url(#bf)"><rect class="breath" x="0" y="0" width="80" height="6"')
+  expect(breathing).toContain('@keyframes sw-breath{0%,100%{opacity:0}50%{opacity:.38}}')
+  expect(breathing).toContain('@media(prefers-reduced-motion:reduce){.breath{animation:none;opacity:0}}')
+  expect(breathing).not.toContain('shimmer')
+  expect(progressBar(0, 'accent', false, 0, 200, true)).not.toContain('breath')
+  expect(progressBar(0.4, 'accent', true, 0, 200)).not.toContain('breath')
   expect(progressBar(-5, 'accent')).toContain('viewBox="0 0 200 6" width="200" height="6"')
   expect(progressBar(NaN, 'warning')).not.toContain('NaN')
   expect(progressBar(0.65, 'success', true, 120)).toContain('class="shimmer"')
@@ -2712,6 +2726,272 @@ test('formatToolCounts sorts largest bytes first and caps at 12 entries', () => 
   expect(parts.length).toBe(12)
   expect(parts[0]).toBe('Tool15:15:1500')
   expect(parts[11]).toBe('Tool4:4:400')
+})
+
+test('bashWriteTargets extracts repository writes and ignores caches, /tmp, $TMPDIR, and board calls', () => {
+  expect(writesOf('pytest -q && npm test', '/project')).toEqual({ targets: [], unreadable: false })
+  expect(writesOf('echo hi > /tmp/out.txt; echo x > $TMPDIR/a.log; mkdir -p .pytest_cache/x', '/project', '/tmp/T')).toEqual({ targets: ['/tmp/out.txt', '/tmp/T/a.log', '/project/.pytest_cache/x'], unreadable: false })
+  expect(writesOf('python3 /p/board.py /project/.swarm/r post w --no-ask', '/project')).toEqual({ targets: [], unreadable: false })
+  expect(writesOf('echo x > src/other.ts', '/project')).toEqual({ targets: ['/project/src/other.ts'], unreadable: false })
+  expect(writesOf('cd src && tee -a other.ts < /dev/null', '/project')).toEqual({ targets: ['/project/src/other.ts'], unreadable: false })
+  expect(writesOf('cp /tmp/a.txt src/b.ts', '/project')).toEqual({ targets: ['/project/src/b.ts', '/project/src/b.ts/a.txt'], unreadable: false })
+  expect(writesOf('sed -i "" "s/a/b/" src/c.ts', '/project')).toEqual({ targets: ['/project/src/c.ts'], unreadable: false })
+  expect(writesOf('echo x > $UNKNOWN/file.ts', '/project')).toEqual({ targets: [], unreadable: true })
+  expect(writesOf('echo x>src/other.ts', '/project')).toEqual({ targets: ['/project/src/other.ts'], unreadable: false })
+  expect(writesOf("echo x > .s'warm'/r/members.json", '/project')).toEqual({ targets: ['/project/.swarm/r/members.json'], unreadable: false })
+  expect(writesOf('mv src/bob/b.ts src/alice/b.ts', '/project')).toEqual({
+    targets: ['/project/src/bob/b.ts', '/project/src/alice/b.ts', '/project/src/alice/b.ts/b.ts'], unreadable: false,
+    trees: ['/project/src/bob/b.ts', '/project/src/alice/b.ts', '/project/src/alice/b.ts/b.ts'],
+  })
+  expect(writesOf('chmod 755 src/owned.ts', '/project')).toEqual({ targets: ['/project/src/owned.ts'], unreadable: false })
+  expect(writesOf('cd /tmp/missing || echo x > src/other.ts', '/project')).toEqual({ targets: ['/project/src/other.ts', '/tmp/missing/src/other.ts'], unreadable: false })
+  expect(writesOf('echo x > allowed/link/../file.ts', '/project')).toEqual({ targets: ['/project/allowed/link/../file.ts'], unreadable: false })
+  expect(isCachePath('.pytest_cache/v/cache')).toBe(true)
+  expect(isCachePath('src/a.ts')).toBe(false)
+})
+
+/** `bashWriteTargets` without `folders` and `names`, the marks its caller alone reads: they have a test of their own. */
+function writesOf(...args: Parameters<typeof bashWriteTargets>): Pick<ReturnType<typeof bashWriteTargets>, 'targets' | 'unreadable' | 'trees'> {
+  const { folders: _folders, names: _names, ...rest } = bashWriteTargets(...args)
+  return rest
+}
+
+test('bashWriteTargets marks a copy\'s destination folder and a removed name, unless the command writes them otherwise too', () => {
+  const read = (command: string) => bashWriteTargets(command, '/p')
+  expect(read('cp /tmp/a.ts src')).toEqual({ targets: ['/p/src', '/p/src/a.ts'], unreadable: false, folders: ['/p/src'] })
+  expect(read('rm src/link')).toEqual({ targets: ['/p/src/link'], unreadable: false, names: ['/p/src/link'] })
+  // Written in another way as well: neither mark is left.
+  expect(read('cp /tmp/a.ts src && chmod 755 src').folders).toBeUndefined()
+  expect(read('rm src/link; echo x > src/link').names).toBeUndefined()
+  // A destination that is filled itself, a whole tree and a recursive removal are no folder and no name.
+  expect(read('cp -T /tmp/a.ts src').folders).toBeUndefined()
+  expect(read('cp -r /tmp/a src')).toEqual({ targets: ['/p/src', '/p/src/a'], unreadable: false, trees: ['/p/src', '/p/src/a'] })
+  // A whole folder taken away under its own name is a tree and a name: a link there is the link alone.
+  expect(read('rm -r src/link')).toEqual({ targets: ['/p/src/link'], unreadable: false, trees: ['/p/src/link'], names: ['/p/src/link'] })
+  expect(read('mv src/link src/kept').names).toEqual(['/p/src/link'])
+  expect(read('mv src/link src/kept; echo x > src/link').names).toBeUndefined()
+  // An escaped quote stays in a double-quoted redirection word.
+  expect(read('printf x > "src/a\\"b.ts"')).toEqual({ targets: ['/p/src/a"b.ts'], unreadable: false })
+  // BSD sed takes the word after a bare `-i` as the backup suffix, GNU as the script: both are named.
+  expect(read('sed -i .bak p src/o.ts').targets).toEqual(['/p/p', '/p/src/o.ts', '/p/src/o.ts.bak'])
+  expect(read('sed -i .bak -e p src/o.ts').targets).toEqual(['/p/.bak', '/p/src/o.ts', '/p/src/o.ts.bak'])
+  expect(read("sed -i '.bak/../peer.ts' p src/o.ts").targets).toContain('/p/src/o.ts.bak/../peer.ts')
+  // GNU's script over two files is BSD's suffix over one: the path that reading names is checked too. One file reads one way.
+  expect(read('sed -i s/a/b/ src/o.ts src/p.ts').targets).toEqual(['/p/src/o.ts', '/p/src/p.ts', '/p/src/p.tss/a/b/'])
+  expect(read('sed -i s/a/b/ src/o.ts').targets).toEqual(['/p/src/o.ts'])
+  // An option after a bare `-i` is BSD's suffix as well: `-e` leaves `o.ts-e`, and one with a `/` leaves the folder.
+  expect(read('sed -i -e s/a/b/ src/o.ts src/p.ts').targets).toEqual(['/p/src/o.ts', '/p/src/p.ts', '/p/src/o.ts-e', '/p/src/p.ts-e'])
+  expect(read('sed -i -x/../peer.ts p src/o.ts').targets).toContain('/p/src/o.ts-x/../peer.ts')
+  // BSD's empty suffix and an attached one read one way only.
+  expect(read("sed -i '' -e s/a/b/ src/o.ts").targets).toEqual(['/p/src/o.ts'])
+  expect(read('sed -i.bak -e s/a/b/ src/o.ts').targets).toEqual(['/p/src/o.ts', '/p/src/o.ts.bak'])
+  // So does GNU's long option, which BSD sed does not have: the form that writes the file alone.
+  expect(read('sed --in-place -e s/a/b/ src/o.ts').targets).toEqual(['/p/src/o.ts'])
+  // `checkout` without `--` cannot tell a branch from a file: every word is read as a file it rewrites.
+  expect(read('git checkout src/peer.ts')).toEqual({ targets: ['/p/src/peer.ts'], unreadable: false, trees: ['/p/src/peer.ts'] })
+  expect(read('git checkout -q HEAD^ src').targets).toEqual(['/p/HEAD^', '/p/src'])
+  // A word with `~` is no path the guard can name.
+  expect(read('git checkout HEAD~1 src').unreadable).toBe(true)
+  expect(read('git checkout main').targets).toEqual(['/p/main'])
+  // A git command that takes the whole work tree names no file: unreadable. A dry run, a listing and a reset of the index write none.
+  for (const command of ['git clean -fdx', 'git reset --hard', 'git reset --hard HEAD~1', 'git reset --keep HEAD', 'git stash', 'git stash pop', 'git stash push -u', 'git -c x=y stash',
+    'git checkout .', 'git checkout -f', 'git checkout --force main', 'git switch -f main', 'git switch --discard-changes main'])
+    expect([command, read(command).unreadable]).toEqual([command, true])
+  for (const command of ['git clean -n', 'git clean --dry-run -d', 'git stash list', 'git stash show -p', 'git reset HEAD~1', 'git reset --soft HEAD~1', 'git status', 'git checkout -b topic main', 'git checkout --detach HEAD~1', 'git switch main'])
+    expect([command, read(command)]).toEqual([command, { targets: [], unreadable: false }])
+  expect(read('perl -i .bak -pe x src/o.ts').targets).not.toContain('/p/src/o.ts.bak')
+  expect(read('find . -name x -exec rm {} src/old ;').names).toBeUndefined()
+})
+
+test('bashWriteTargets reads every redirection form and the commands that write', () => {
+  const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  for (const command of ['echo x >& src/o.ts', 'echo x >&src/o.ts', 'echo x &> src/o.ts', 'echo x >> src/o.ts', 'echo x 2> src/o.ts',
+    'echo x >| src/o.ts', '(echo x > src/o.ts)', '{ rm src/o.ts; }', 'if true; then rm src/o.ts; fi', '/bin/rm -f src/o.ts',
+    "sed -i '' --expression=s/a/b/ src/o.ts", 'truncate -s 0 src/o.ts', 'touch -r /etc/hosts src/o.ts', 'dd if=/dev/zero of=src/o.ts',
+    `bash -c "echo x > src/o.ts"`, `bash -c 'rm src/o.ts'`, `eval "echo x > src/o.ts"`, 'echo "$(echo x > src/o.ts)"',
+    'env FOO=1 nice rm src/o.ts']) {
+    expect([command, read(command)]).toEqual([command, { targets: ['/project/src/o.ts'], unreadable: false }])
+  }
+  expect(read('echo x 2>&1 >&2 | cat')).toEqual({ targets: [], unreadable: false })
+  expect(read('echo "a > b" \\> c')).toEqual({ targets: [], unreadable: false })
+  expect(read('sed -n 1p src/o.ts && grep -rn x src')).toEqual({ targets: [], unreadable: false })
+  expect(read('install -d src/a src/b')).toEqual({ targets: ['/project/src/a', '/project/src/b'], unreadable: false })
+  expect(read('mv -t src/dest src/a.ts')).toEqual({
+    targets: ['/project/src/a.ts', '/project/src/dest', '/project/src/dest/a.ts'], unreadable: false, trees: ['/project/src/a.ts', '/project/src/dest/a.ts'],
+  })
+  expect(read('find src/gen -name "*.ts" -delete')).toEqual({ targets: ['/project/src/gen'], unreadable: false, trees: ['/project/src/gen'] })
+  expect(read('find src -name x -exec rm {} +').targets).toContain('/project/src')
+  expect(read('find src -name x -exec grep y {} +')).toEqual({ targets: [], unreadable: false })
+  const files = ['/project/src/a.ts', '/project/src/b.ts']
+  expect(read('git checkout HEAD -- src/a.ts src/b.ts')).toEqual({ targets: files, unreadable: false, trees: files })
+  expect(read('git restore --staged src/a.ts && git rm -q src/b.ts')).toEqual({ targets: files, unreadable: false, trees: files })
+  expect(read('git -c core.pager=cat mv src/a.ts src/b.ts')).toEqual({ targets: files, unreadable: false, trees: files })
+  expect(read('git checkout -b topic && git status && git log -- src/a.ts')).toEqual({ targets: [], unreadable: false })
+  expect(read('git -C /elsewhere checkout -- src/a.ts')).toEqual({ targets: [], unreadable: true })
+  expect(read('echo x > "$TMPDIR/a" && mkdir -p ${TMPDIR}/b')).toEqual({ targets: ['/tmp/T/a', '/tmp/T/b'], unreadable: false })
+  expect(read('echo x > $TMPDIR/../a').unreadable).toBe(true)
+  // Only `$TMPDIR` and `${TMPDIR}` stand for the temporary folder: `${TMPDIR/pat/repl}` and the like expand to anything.
+  expect(read('echo x > "$TMPDIR/out.log" && echo y > ${TMPDIR}/x')).toEqual({ targets: ['/tmp/T/out.log', '/tmp/T/x'], unreadable: false })
+  for (const command of ['echo x > "${TMPDIR/#*//project}/src/other.ts"', 'echo x > ${TMPDIR/#*//project}/src/other.ts', 'echo x > "${TMPDIR:-x}/a"', 'echo x > $TMPDIRX/a', 'echo x > "$TMPDIRX/a"']) {
+    expect([command, read(command).unreadable]).toEqual([command, true])
+  }
+  expect(read('echo x > src/$TMPDIR/a').unreadable).toBe(true)
+  expect(read(`perl -pi -e 's/a/b/' src/o.ts`)).toEqual({ targets: ['/project/src/o.ts'], unreadable: false })
+  // An in-place suffix writes a backup beside the file; a `*` in it stands for the file's name.
+  expect(read('sed -i.bak s/a/b/ src/o.ts')).toEqual({ targets: ['/project/src/o.ts', '/project/src/o.ts.bak'], unreadable: false })
+  expect(read('sed --in-place=.orig s/a/b/ src/o.ts').targets).toEqual(['/project/src/o.ts', '/project/src/o.ts.orig'])
+  expect(read(`perl -i'old/*' -pe s/a/b/ src/o.ts`).targets).toEqual(['/project/src/o.ts', '/project/old/o.ts', '/project/src/old/o.ts', '/project/old/src/o.ts'])
+  // An `i` inside another option's value names no backup.
+  expect(read('perl -Mstrict -pi -e x src/o.ts').targets).toEqual(['/project/src/o.ts'])
+  expect(read("sed -i '' -fscript.sed src/o.ts").targets).toEqual(['/project/src/o.ts'])
+  // Inside double quotes a backslash escapes only `$`, a backquote, `"`, `\` and a newline; before anything else it stays.
+  expect(read('echo x > "src/a\\b.ts"').targets).toEqual(['/project/src/a\\b.ts'])
+  expect(read('echo x > "src/a\\\\b.ts"').targets).toEqual(['/project/src/a\\b.ts'])
+  expect(read('echo x > "src/a\\\nb.ts"').targets).toEqual(['/project/src/ab.ts'])
+  // `$TMPDIR` is read across the quote that closes it.
+  expect(read('echo x > "$TMPDIR"/out.log')).toEqual({ targets: ['/tmp/T/out.log'], unreadable: false })
+  expect(read('echo x > "$TMPDIRX"/a').unreadable).toBe(true)
+  // install's option values are no files; BSD's `-M` metalog is one it writes.
+  expect(read('install -d -m 755 src/dir')).toEqual({ targets: ['/project/src/dir'], unreadable: false })
+  expect(read('install -o me -g staff --mode=644 a src/dest').targets).toEqual(['/project/src/dest', '/project/src/dest/a'])
+  expect(read('install -M src/log a src/dest').targets).toEqual(['/project/src/dest', '/project/src/dest/a', '/project/src/log'])
+  // `git restore --source` names the tree it reads from, never a file it writes.
+  expect(read('git restore --source HEAD src/a.ts && git restore -s HEAD~1 src/b.ts')).toEqual({ targets: files, unreadable: false, trees: files })
+  // Pathspec magic or a pathspec file names paths the words do not.
+  for (const command of ["git rm ':(top)src/a.ts'", 'git restore :/src/a.ts', "git checkout -- ':!src/a.ts'", 'git rm --pathspec-from-file=list']) {
+    expect([command, read(command).unreadable]).toEqual([command, true])
+  }
+  expect(read('chown -R me:staff src/o.ts')).toEqual({ targets: ['/project/src/o.ts'], unreadable: false, trees: ['/project/src/o.ts'] })
+  // A mode that starts with "-" is the mode, not an option: the file after it is still written.
+  expect(read('chmod -x f')).toEqual({ targets: ['/project/f'], unreadable: false })
+  expect(read('chmod -R 755 d')).toEqual({ targets: ['/project/d'], unreadable: false, trees: ['/project/d'] })
+  expect(read('chmod -R -x dir')).toEqual({ targets: ['/project/dir'], unreadable: false, trees: ['/project/dir'] })
+  expect(read('chmod -rwx f g')).toEqual({ targets: ['/project/f', '/project/g'], unreadable: false })
+  expect(read('chmod --reference=a b')).toEqual({ targets: ['/project/b'], unreadable: false })
+  expect(read('chmod -- -x f')).toEqual({ targets: ['/project/f'], unreadable: false })
+  expect(read('cp -t src/dest a b')).toEqual({ targets: ['/project/src/dest', '/project/src/dest/a', '/project/src/dest/b'], unreadable: false })
+  // A destination may be a folder: each source is named where it lands there, and a folder tree where the command takes trees.
+  expect(read('cp a b src/dest/')).toEqual({ targets: ['/project/src/dest/', '/project/src/dest/a', '/project/src/dest/b'], unreadable: false })
+  // One folder copied may become the destination itself (`-T`, or no destination yet): the destination is a tree too.
+  expect(read('cp -r a src/dest')).toEqual({ targets: ['/project/src/dest', '/project/src/dest/a'], unreadable: false, trees: ['/project/src/dest', '/project/src/dest/a'] })
+  expect(read('rm -rf src/dest')).toEqual({ targets: ['/project/src/dest'], unreadable: false, trees: ['/project/src/dest'] })
+  expect(read('rm src/dest')).toEqual({ targets: ['/project/src/dest'], unreadable: false })
+  expect(read('install a src/dest').targets).toEqual(['/project/src/dest', '/project/src/dest/a'])
+  // A link is a way to write what it points to: its target is named, from the shell's folder and from the link's.
+  expect(read('ln -s x src/dest')).toEqual({ targets: ['/project/x', '/project/src/dest/x', '/project/src/dest/../x', '/project/src/dest'], unreadable: false, trees: ['/project/x', '/project/src/dest/x', '/project/src/dest/../x'] })
+  expect(read('ln -s /project/.swarm/r /tmp/l').trees).toEqual(['/project/.swarm/r'])
+  // What `find -exec` runs names places of its own beside the files found.
+  expect(read('find /tmp/x -name "*.ts" -exec cp {} src/peer/ ;').trees).toEqual(['/tmp/x', '/project/src/peer/'])
+  expect(read('find src -exec grep -l x {} +')).toEqual({ targets: [], unreadable: false })
+  expect(read('mkdir -p src/dest')).toEqual({ targets: ['/project/src/dest'], unreadable: false })
+  expect(read('cp src/*.ts src/dest').unreadable).toBe(true)
+  expect(read('cp $F src/dest').unreadable).toBe(true)
+  for (const command of ['ls | xargs rm', 'rm -f src/*.orig', 'touch ~/x', 'export TMPDIR=/project/src; echo x > $TMPDIR/a']) {
+    expect([command, read(command).unreadable]).toEqual([command, true])
+  }
+})
+
+test('bashWriteTargets: a recursive copy or move of one folder writes the destination as a tree', () => {
+  const read = (command: string) => writesOf(command, '/project')
+  const dest = '/project/src/dest'
+  for (const { command, written } of [{ command: 'cp -rT payload src/dest', written: dest }, { command: 'cp -r payload src/dest', written: dest },
+    { command: 'cp -a payload src/dest/', written: `${dest}/` }, { command: 'mv payload src/dest', written: dest }, { command: 'cp -R a/ b/ src/dest', written: dest }]) {
+    expect([command, read(command).trees]).toEqual([command, expect.arrayContaining([written])])
+  }
+  // With `-t` the destination is a folder that already exists, as it is for `mv` of several; a file copy fills no folder.
+  expect(read('cp -r -t src/dest a').trees).toEqual(['/project/src/dest/a'])
+  expect(read('mv a b src/dest').trees).toEqual(['/project/a', '/project/b', '/project/src/dest/a', '/project/src/dest/b'])
+  expect(read('cp a src/dest')).toEqual({ targets: ['/project/src/dest', '/project/src/dest/a'], unreadable: false })
+  // `.` and `..` exist: what is moved or copied there lands under its own name, unless its contents are asked for.
+  expect(read('mv ../x.ts .').trees).toEqual(['/project/../x.ts', '/project/./x.ts'])
+  expect(read('cp -r lib ..').trees).toEqual(['/project/../lib'])
+  expect(read('cp -R a/ .').trees).toContain('/project/.')
+  expect(read('cp -rT a .').trees).toContain('/project/.')
+})
+
+test('bashWriteTargets: find -exec of a command that writes by its arguments writes under its roots', () => {
+  const read = (command: string) => writesOf(command, '/project')
+  for (const command of ['find src -exec sed -i s/a/b/ {} +', 'find src -name x -exec env sed -i s/a/b/ {} \\;', 'find src -exec perl -pi -e s/a/b/ {} +', 'find src -exec git rm {} +']) {
+    expect([command, read(command)]).toEqual([command, { targets: ['/project/src'], unreadable: false, trees: ['/project/src'] }])
+  }
+  for (const command of ['find src -exec sed -n p {} +', 'find src -exec grep -l x {} \\;', 'find src -exec cat {} +', 'find src -exec git status {} +']) {
+    expect([command, read(command)]).toEqual([command, { targets: [], unreadable: false }])
+  }
+})
+
+test('bashWriteTargets: a leading cd takes `..` off the folder as written, before any link', () => {
+  const read = (command: string) => writesOf(command, '/project')
+  expect(read('cd /project/link/.. && touch src/x')).toEqual({ targets: ['/project/src/x'], unreadable: false })
+  expect(read('cd src/link/../gen/. && rm a.ts')).toEqual({ targets: ['/project/src/gen/a.ts'], unreadable: false })
+  expect(read('cd /.. && touch x')).toEqual({ targets: [], unreadable: true })
+  // A direct operand keeps its `..`: the caller resolves it on the real files.
+  expect(read('touch link/../x')).toEqual({ targets: ['/project/link/../x'], unreadable: false })
+})
+
+test('bashWriteTargets: a valued short option attached to its value, or last in a cluster, is read', () => {
+  const read = (command: string) => writesOf(command, '/project')
+  // The file alone is what GNU sed writes; the word after the bare `-i` is BSD's backup suffix too.
+  for (const suffix of ['-es/x/y/', '-nes/x/y/p', '-e s/x/y/', '-- s/x/y/']) {
+    const command = `sed -i ${suffix} src/o.ts`
+    expect([command, read(command)]).toEqual([command, { targets: ['/project/src/o.ts', `/project/src/o.ts${suffix.split(' ')[0]}`], unreadable: false }])
+  }
+  // The rest of the in-place cluster is the backup suffix: `-nie` keeps `o.tse`.
+  expect(read('sed -nie s/x/y/ src/o.ts').targets).toEqual(['/project/src/o.ts', '/project/src/o.tse'])
+  expect(read('sed -i.bak -e s/x/y/ src/o.ts').targets).toEqual(['/project/src/o.ts', '/project/src/o.ts.bak'])
+  expect(read('cp -tsrc/dest a')).toEqual({ targets: ['/project/src/dest', '/project/src/dest/a'], unreadable: false })
+  expect(read('mkdir -pm755 src/d')).toEqual({ targets: ['/project/src/d'], unreadable: false })
+})
+
+test('bashWriteTargets: an operand the shell already unquoted is not decoded again', () => {
+  const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  expect(read(`touch "src/'owned'/x.ts"`)).toEqual({ targets: ["/project/src/'owned'/x.ts"], unreadable: false })
+  expect(read(`touch 'src/a\\b.ts'`)).toEqual({ targets: ['/project/src/a\\b.ts'], unreadable: false })
+  expect(read(`cd "src/'x'" && touch a`)).toEqual({ targets: ["/project/src/'x'/a"], unreadable: false })
+  // A redirection's word is still decoded once.
+  expect(read(`echo x > "src/'owned'/x.ts"`)).toEqual({ targets: ["/project/src/'owned'/x.ts"], unreadable: false })
+  expect(read('touch "$TMPDIR/x" && cp a ${TMPDIR}/y')).toEqual({ targets: ['/tmp/T/x', '/tmp/T/y', '/tmp/T/y/a'], unreadable: false })
+  // A `$TMPDIR` the shell does not expand is a folder of that name, which this cannot tell once the quotes are off.
+  for (const command of [`touch '$TMPDIR/x'`, 'touch \\$TMPDIR/x', 'touch "$"TMPDIR/x', `touch $'\\x24TMPDIR/x'`, 'touch $\\TMPDIR/x']) {
+    expect([command, read(command).unreadable]).toEqual([command, true])
+  }
+})
+
+test('bashWriteTargets: a $TMPDIR target is named, so the caller resolves the links under it', () => {
+  expect(writesOf('echo x > "$TMPDIR/link/.swarm/r/members.json"', '/project', '/tmp/T')).toEqual({ targets: ['/tmp/T/link/.swarm/r/members.json'], unreadable: false })
+  // Unset, Bash expands it to nothing.
+  expect(writesOf('echo x > $TMPDIR/a', '/project')).toEqual({ targets: ['/a'], unreadable: false })
+})
+
+test('bashWriteTargets: past a few folders a leading cd sequence leaves the folder unknown', () => {
+  const read = (command: string) => writesOf(command, '/project')
+  expect(read(`${'cd a; '.repeat(12)}touch x`)).toEqual({ targets: [], unreadable: true })
+  expect(read('cd a; cd b; touch x').targets).toEqual(['/project/x', '/project/a/x', '/project/b/x', '/project/a/b/x'])
+  expect(read(`${'cd a && '.repeat(12)}touch x`)).toEqual({ targets: [`/project${'/a'.repeat(12)}/x`], unreadable: false })
+})
+
+test('bashWriteTargets: a chain skipped after a failed cd leaves the shell where that cd failed', () => {
+  const read = (command: string) => writesOf(command, '/project')
+  expect(read('cd /tmp/missing && cd /tmp; touch src/other.ts').targets).toContain('/project/src/other.ts')
+  // A `cd` after `||` is skipped when the one before it worked.
+  expect(read('cd src || cd x && touch peer/a.ts').targets).toContain('/project/src/peer/a.ts')
+  expect(read('cd src && touch a.ts')).toEqual({ targets: ['/project/src/a.ts'], unreadable: false })
+})
+
+test('bashWriteTargets follows only leading literal cd statements and reads any other change of folder as unreadable', () => {
+  const read = (command: string) => writesOf(command, '/project')
+  // A `cd` that may have failed leaves the shell where it was: both folders are checked.
+  expect(read('cd /tmp/nope; echo x > src/o.ts')).toEqual({ targets: ['/project/src/o.ts', '/tmp/nope/src/o.ts'], unreadable: false })
+  expect(read('cd src && echo x > a.ts; echo y > b.ts')).toEqual({ targets: ['/project/src/a.ts', '/project/src/b.ts', '/project/b.ts'], unreadable: false })
+  expect(read('cd src && cd gen > /dev/null && rm a.ts')).toEqual({ targets: ['/project/src/gen/a.ts'], unreadable: false })
+  expect(read('cd src && bash -c "rm a.ts"')).toEqual({ targets: ['/project/a.ts', '/project/src/a.ts'], unreadable: false })
+  for (const command of ['cd src/alice && cd -P .. && echo x > b.ts', '{ cd src/alice; echo x > ../bob/x.ts; }', '(cd /tmp); echo x > src/o.ts',
+    '( true; cd /tmp && true ); echo x > src/o.ts', 'true; cd /tmp && echo x > src/o.ts', 'pushd /tmp && echo x > src/o.ts',
+    'command cd /tmp && rm src/o.ts', 'cd - && rm o.ts', 'cd "$D" && rm o.ts', 'cd && rm o.ts', 'f(){ cd /tmp; }; f; rm src/o.ts',
+    `eval "cd /tmp"; rm src/o.ts`, `bash -c 'cd /tmp && rm o.ts'`, 'env -C /tmp rm o.ts', 'cd /tmp | cat; rm src/o.ts']) {
+    expect([command, read(command)]).toEqual([command, { targets: [], unreadable: true }])
+  }
+  // An absolute target needs no folder.
+  expect(read('(cd sub && make) > /tmp/log; rm /project/src/o.ts')).toEqual({ targets: ['/tmp/log', '/project/src/o.ts'], unreadable: false })
 })
 
 test('unified visual polish: 51x34 member bees, detailIconOf mapping, smooth bee/hive easing, and layered graph trails', () => {

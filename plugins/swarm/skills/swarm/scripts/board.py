@@ -536,6 +536,17 @@ def lock_held(path):
         return False
 
 
+def verification_running(d: str) -> bool:
+    """Whether a verification action holds the lock of run D's checkout: the coordinator's own `commit` among them,
+    which runs the repository's commit hooks, for minutes, after the turn that started it has ended."""
+    import verify  # late
+    try:
+        folder = verify.lock_directory(verify.Path(os.path.dirname(os.path.dirname(os.path.abspath(d)))), d)
+        return lock_held(str(folder / ".verification.lock"))
+    except (OSError, ValueError):
+        return False
+
+
 def waiter_running(d):
     """Whether an owed dispatch's waiter runs for run D: it holds the waiter lock for as long as it serves."""
     return lock_held(os.path.join(d, ".dispatch-waiter"))
@@ -1992,10 +2003,16 @@ def readiness(members, posts):
         for name in rejected(post, members):
             refused[name] = post["seq"]
     # Evaluate the latest reports in board order so prerequisites must still be current.
+    # A question the coordinator put to a worker after its READY (`post --ask`) sends it back to work: the READY
+    # counts again once the worker answers by number (`re`) or reports READY anew. Seen live: checks were queued on a
+    # READY the coordinator had just asked the worker to rework, failed on the worker's own build, and woke the
+    # coordinator for nothing.
+    asked = {recipient for _, asker, recipient in unanswered(members, posts) if asker == COORDINATOR}
     for name, post in sorted(latest_reports(posts).items(), key=lambda entry: entry[1]["seq"]):
         member = members.get(name, {})
         # A NOT PASSED withdraws the report it answers: the fix is on the record only once the worker reports again.
         if (post["kind"] == "ready" and member.get("role") == "worker" and not member.get("killed")
+                and name not in asked
                 and refused.get(name, 0) < post["seq"]
                 and not unmet(member, members, ready, post["seq"])):
             ready[name] = post
@@ -2014,7 +2031,13 @@ FAMILIES = ("haiku", "sonnet", "opus", "fable")
 LIMITS = {"max_effort", "advisor", "max_workers", "max_members", "budget", "member_budget", *FAMILIES}
 INHERITED = ("role", "group", "profile", "writes", "depends", "after", "owns", "paths", "model", "effort", "consult", "size", "reviews",
              "after_checks", "milestone")
-MEMBER_FIELDS = {*INHERITED, "id", "killed", "isolated", "budget", "why"}  # why: the reason it was retired
+MEMBER_FIELDS = {*INHERITED, "id", "killed", "isolated", "budget", "why", "apart"}  # why: the reason it was retired
+# A branch counts as work the run may repeat while its newest commit is this recent, and only the newest few are read.
+# The folder of a candidate's integration checkout, in its run folder.
+INTEGRATION = "integration-%s"
+APART_DAYS = 30
+APART_MOST = 20
+APART_SCAN = 200  # branch tips work_apart reads at most, the results aside
 # The budget a run gets from its planned team, in charged tokens, until the user names one. A piece costs what its
 # type usually spends, times the size the coordinator read from the task and the effort it runs at.
 # Measured: a worker's piece 0.4-1.1M, a verifier 0.3-1.3M, the coordinator about 0.3M in a fresh conversation, an
@@ -2215,6 +2238,88 @@ def validate_member(name, member, changes, members):
     if clash:
         raise ValueError("@%s and @%s both claim %s. No path has two writers: give it to one of them and have the other "
                          "depend on that member or post what it needs changed there" % (name, clash[0], clash[1]))
+
+
+def commit_before(project: str, ref: str, tip: str, before: int) -> str:
+    """The commit the branch REF, now at TIP, held at BEFORE; "" for none, and for a remote's HEAD, which names another branch."""
+    import verify  # late: verify.py imports this module
+    if ref.endswith("/HEAD"):
+        return ""
+    # Strictly before: a commit made in the second the run began may be the run's own, and this guards nothing.
+    held = verify.git(project, "rev-list", "-1", f"--before={before - 1}", tip, optional=True)
+    return held.decode().strip() if held else ""
+
+
+def held_apart(project: str, start: str, tip: str, prefix: str) -> "dict | None":
+    """What the commit TIP holds that START does not: {"commits", "files"}, FILES named from the project folder PREFIX
+    (None for one outside it). None when it holds nothing more, or Git cannot say."""
+    import verify  # late: verify.py imports this module
+    count = verify.git(project, "rev-list", "--count", f"{start}..{tip}", optional=True)
+    names = verify.git(project, "diff", "--name-only", "-z", f"{start}...{tip}", optional=True)
+    # What the branch changed and START holds otherwise: a change that landed squashed leaves its branch behind
+    # with the same content, and that is no work the run could repeat.
+    differs = verify.git(project, "diff", "--name-only", "-z", start, tip, optional=True)
+    if not count or not int(count.strip() or 0) or names is None or differs is None:
+        return None  # merged already, or unreadable
+    still = set(differs.decode(errors="replace").split("\0"))
+    files = [name[len(prefix):] if name.startswith(prefix) else None
+             for name in names.decode(errors="replace").split("\0") if name and name in still]
+    return {"commits": int(count.strip()), "files": files} if files else None
+
+
+def work_apart(project: str, start: str, before: "int | None" = None) -> "list[dict]":
+    """The branches, local and the remotes', that hold commits START does not, newest first: [{"ref", "commits",
+    "newest", "files"}], FILES from the project folder (None for one outside it). Only those committed to within
+    APART_DAYS, at most APART_MOST, and of each only what was committed by BEFORE, the moment the run began: what a
+    member of the run commits on its own branch is the run's work, not work done elsewhere. [] when Git cannot say: this saves tokens, it guards nothing, so it never stops a
+    run it cannot read. Seen live: a run started beside a draft branch that already held two of its fixes, and two
+    workers and a verifier were paid to write them again."""
+    import verify  # late: verify.py imports this module
+    if not start:
+        return []
+    # Git leaves out the branches START already holds, and reads at most APART_SCAN: each costs Git commands below,
+    # under the board lock, on every paths= update. A START Git cannot read fails the listing, and so finds nothing.
+    listed = verify.git(project, "for-each-ref", "--sort=-committerdate", f"--no-merged={start}", f"--count={APART_SCAN}",
+                        "--format=%(refname)%00%(objectname)%00%(committerdate:unix)", "refs/heads", "refs/remotes", optional=True)
+    prefix = verify.git(project, "rev-parse", "--show-prefix", optional=True)
+    if listed is None or prefix is None:
+        return []
+    before = int(time.time()) if before is None else before
+    prefix, oldest = prefix.decode().strip(), before - APART_DAYS * 86400
+    found, seen = [], set()
+    for line in listed.decode(errors="replace").splitlines():
+        ref, _, rest = line.partition("\0")
+        tip, _, when = rest.partition("\0")
+        if len(found) >= APART_MOST or not when.isdigit() or int(when) < oldest:
+            break  # newest first: everything after is older still
+        tip = commit_before(project, ref, tip, before)
+        if not tip or tip in seen:
+            continue
+        seen.add(tip)
+        apart = held_apart(project, start, tip, prefix)
+        if apart:
+            found.append({"ref": ref.split("/", 2)[2], "commits": apart["commits"], "newest": int(when), "files": apart["files"]})
+    return found
+
+
+def repeats_work(d: str, state: dict, name: str, member: dict) -> "str | None":
+    """The refusal of a writer's paths= that a branch outside the run's start has already changed, or None. `apart=`
+    names the branches the member's work knowingly stands apart from."""
+    if not writes(member) or member.get("killed") or not claims(member) or not state.get("start") or not state.get("started_at"):
+        return None
+    known = {ref.strip() for ref in member.get("apart", "").split(",") if ref.strip()}
+    project = os.path.dirname(os.path.dirname(os.path.abspath(d)))
+    for branch in work_apart(project, state["start"], state.get("started_at")):
+        if branch["ref"] in known:
+            continue
+        hit = next((path for path in branch["files"] if path is not None and any(path_covers(c, path) for c in claims(member))), None)
+        if hit:
+            return ("@%s claims %s, which %s has changed in %s this run's start does not hold (newest %s): the work may be done there "
+                    "already. Start the run from that branch or merge it first; or, if this work stands apart from it, register "
+                    "with apart=%s. Nothing was changed"
+                    % (name, hit, branch["ref"], "%d commit%s" % (branch["commits"], "" if branch["commits"] == 1 else "s"),
+                       time.strftime("%Y-%m-%d", time.localtime(branch["newest"])), ",".join(sorted(known | {branch["ref"]}))))
+    return None
 
 
 def usable_name(name, members):
@@ -2703,7 +2808,13 @@ def unanswered(members, posts):
         for key, seqs in pending.items():
             for seq in (cited + named if key[1] == responder else cited if sender in (key[0], COORDINATOR) else []):
                 seqs.pop(seq.lstrip("0"), None)
-        for recipient in post["to"]:
+        # A worker's READY is its answer to what the coordinator asked of it before: the rework it was sent back for is
+        # in the report, and `readiness` held the old READY back until now. Read off the post's kind and its sender,
+        # never its words. A member's own question to a peer still closes only by its number.
+        # A confirmed finding is a READY in the coordinator's name: it answers for its subject, the investigator.
+        if post.get("kind") == "ready":
+            pending.pop((COORDINATOR, successor(post.get("subject", sender), members)), None)
+        for recipient in post.get("to") or ():  # `readiness` reads a READY about to be posted, addressed to nobody yet
             target = successor(recipient, members)
             if asking and target in members and not members[target].get("killed"):
                 pending.setdefault((sender, target), {})[str(post["seq"])] = post["seq"]
@@ -3401,7 +3512,9 @@ def attention(state, posts, d=None):
                     for m in members.values())
     if (closed or state.get("paused") or rta is not None or has_claim or bool(gates)
             or (d is not None and (waiter_running(d) or checks_running(d)
-                                   or any(gate_waiter_running(d, n) for n in members if n != COORDINATOR)))):
+                                   or any(gate_waiter_running(d, n) for n in members if n != COORDINATOR)
+                                   # Last: it asks Git for the checkout's folder, and only when all else is quiet.
+                                   or verification_running(d)))):
         quiet = None
     else:
         last_seq = posts[-1]["seq"] if posts else 0
@@ -4296,11 +4409,14 @@ def prune(root, args):
                         candidate = {}
                     if not isinstance(candidate, dict):
                         candidate = {}
-                    kept = None if state.get("closed") or candidate.get("accepted") else "integration-%s" % candidate.get("candidate")
+                    kept = None if state.get("closed") or candidate.get("accepted") else INTEGRATION % candidate.get("candidate")
                     # The commit Swarm made for each candidate's checkout: one on any other commit no ref holds is kept.
-                    made = {"integration-%s" % c.get("candidate"): c.get("commit")
+                    made = {INTEGRATION % c.get("candidate"): c.get("commit")
                             for c in [candidate, *(candidate.get("superseded") if isinstance(candidate.get("superseded"), list) else [])]
                             if isinstance(c, dict) and isinstance(c.get("commit"), str)}
+                    linked = {INTEGRATION % c.get("candidate"): c
+                              for c in [candidate, *(candidate.get("superseded") if isinstance(candidate.get("superseded"), list) else [])]
+                              if isinstance(c, dict) and isinstance(c.get("symlinks"), list)}
                     baselines_path = os.path.join(root, run, verify.BASELINES_FILE)
                     try:
                         with open(baselines_path, encoding="utf-8") as f:
@@ -4324,17 +4440,26 @@ def prune(root, args):
                         # Forced only where a gate recorded adding it and it still stands there; any other is checked as ours are.
                         ours = is_gate and verify.gate_checkout_ours(verify.Path(path))
                         # Asked before anything is removed, so a dry run reports exactly what a prune would do.
+                        # A candidate's --symlink links are Swarm's own, not a file the checkout holds: Git lists one
+                        # as untracked, or as ignored when a rule names it without a slash. They go only with the checkout.
+                        # Only while still the link Swarm made: a file or other link put in its place is the user's.
+                        links = {mark + os.fsencode(os.path.relpath(
+                            os.path.join(os.path.realpath(str(linked[name].get("path"))), link), os.path.realpath(path)))
+                                 for link in (linked[name]["symlinks"] if is_integration and name in linked else ())
+                                 if verify.swarm_link(str(linked[name].get("path")), link, linked[name].get("project"))
+                                 for mark in (b"?? ", b"!! ")}
                         if os.path.realpath(path) not in known:
                             print("kept %s: Git does not know it as a worktree" % path)
                         elif not ours and (
-                                (wt_status := verify.git(path, "status", "--porcelain", "--untracked-files=all", "--ignored", optional=True)) is None
-                                or wt_status.strip()):
+                                (wt_status := verify.git(path, "status", "--porcelain", "-z", "--untracked-files=all", "--ignored", optional=True)) is None
+                                or [line for line in wt_status.split(b"\0") if line and line not in links]):  # -z: no quoting
                             # Ignored files count: `git worktree remove` refuses untracked ones but deletes those.
                             print("kept %s: worktree has uncommitted changes, or untracked or ignored files" % path)
                         elif not ours and verify.holds_commits(path, made.get(name)):
                             print("kept %s: it holds commits no branch has. Put a branch on them, or reset it, to remove it" % path)
-                        elif would or (verify.remove_gate_checkout(project, verify.Path(path)) if ours else verify.git(
-                                project, "worktree", "remove", path, optional=True) is not None):
+                        elif would or (verify.remove_gate_checkout(project, verify.Path(path)) if ours else (
+                                verify.unlink_candidate(linked.get(name) or {}),
+                                verify.git(project, "worktree", "remove", path, optional=True))[1] is not None):
                             print("%sremove worktree %s" % (would, path))
                             gone.add(os.path.realpath(path))
                             remaining_baselines.discard(name)
@@ -4507,11 +4632,28 @@ def ignore_swarm(parent):
                       % os.path.join(parent, ".gitignore"), file=sys.stderr)
 
 
+def new_policy(policy: "dict | str | None") -> dict:
+    """A new run's policy: POLICY itself, the defaults, or those with detached_checks set to the word POLICY is."""
+    if isinstance(policy, dict):
+        return policy
+    made = {key: new_val for key, (_allowed, new_val, _legacy) in POLICY.items()}
+    if isinstance(policy, str):
+        made["detached_checks"] = policy
+    return made
+
+
+def note_apart(apart: "list[dict]") -> None:
+    """Tell the coordinator of the branches that hold commits its run does not start from, when there are any."""
+    if not apart:
+        return
+    count = "1 branch holds" if len(apart) == 1 else "%d branches hold" % len(apart)
+    named = "; ".join("%s (+%d, %s)" % (a["ref"], a["commits"], time.strftime("%Y-%m-%d", time.localtime(a["newest"]))) for a in apart[:5])
+    print("note: %s commits this checkout does not, so the run cannot see that work: %s%s. Check them before "
+          "planning what may be done there already" % (count, named, "; …" if len(apart) > 5 else ""), file=sys.stderr)
+
+
 def init(d, title, policy=None):
-    if policy is None:
-        policy = {key: new_val for key, (_allowed, new_val, _legacy) in POLICY.items()}
-    elif isinstance(policy, str):
-        policy = {key: (policy if key == "detached_checks" else new_val) for key, (_allowed, new_val, _legacy) in POLICY.items()}
+    policy = new_policy(policy)
     parent, name = os.path.split(os.path.abspath(d))
     if os.path.basename(parent) != SWARM_DIR:  # never write a "*" .gitignore anywhere else
         sys.exit("DIR must be <project>/.swarm/<swarm-name>")
@@ -4541,9 +4683,11 @@ def init(d, title, policy=None):
         head = verify.git(os.path.dirname(parent), "rev-parse", "--verify", "-q", "HEAD^{commit}", optional=True)
         if head:
             state["start"] = head.decode().strip()
+            state["started_at"] = int(time.time())  # `work_apart` reads no commit made after it
         save(d, state)
         atomic_write(os.path.join(parent, "current"), run + "\n")
     print(d)
+    note_apart(work_apart(os.path.dirname(parent), state.get("start", ""), state.get("started_at")))
     print("note: the run pauses at %s tokens until the team is registered; `plan` then shows the budget allocated from it. "
           "The user names another with limit budget=<tokens>, or budget= for none" % f"{DEFAULT_BUDGET:,}", file=sys.stderr)
 
@@ -5600,6 +5744,11 @@ def main(argv):
                 if standing and "killed" not in previous:
                     member["stood"] = standing  # the commit that counted when it left: work built on it stays good
             validate_member(name, member, changes, members)
+            if {"paths", "apart"} & changes.keys():
+                # Not named `repeated`: that is a function this command reads elsewhere, and a local would hide it.
+                done_apart = repeats_work(d, state, name, member)
+                if done_apart:
+                    raise ValueError(done_apart)
             hold_milestones(state)
             if changes.get("id") and member.get("milestone_held") == "1":
                 sys.exit(held_refusal(state, name, member))
@@ -6640,8 +6789,8 @@ def main(argv):
                             question["granted"] = True
             post = post_message(sender, text, recipients, save_roster=bool(stuck) or done or should_void or bool(grant_added),
                                 void_rejects=verdict.get("rejects", ()) if should_void else None, **verdict, **question)
+            posts.append(post)  # on disk already: the plan below reads gates and readiness from posts
             if grant_added:
-                posts.append(post)
                 post_message(COORDINATOR, "@%s granted paths=%s; your paths= are now %s"
                              % (sender, ",".join(grant_added), members[sender]["paths"]),
                              [sender], told=False, kind="grant", re=[post["seq"]])
@@ -6656,7 +6805,7 @@ def main(argv):
                 if eff_accept == "preapproved" and not passed.get("partial"):
                     land(passed["candidate"], by="engine")
             # An answer that cites nothing closes nothing: said now, it is corrected in the same step.
-            still = [(seq, asker) for seq, asker, asked in unanswered(members, [*posts, post])
+            still = [(seq, asker) for seq, asker, asked in unanswered(members, posts)
                      if not word and asked == sender and asker in post["to"]]
             if still:
                 print("OPEN: %s still open to you; only --re=N closes it, and a post naming nobody wakes nobody: "
@@ -6678,6 +6827,11 @@ def main(argv):
                       "such as {\"%s\": \"resolved\"}" % (", ".join(new), new[0]))
             if stuck:
                 print("paused: %s. The coordinator asks the user how to go on" % stuck)
+            if cmd == "post" and post.get("re"):
+                # An answer by number may settle the coordinator's question that held this member's READY back
+                # (`readiness`), and so may the coordinator withdrawing it: the team may be complete again, with no
+                # new READY to say so.
+                run_plan(sender)
 
         elif cmd in {"ready", "revise"}:
             ask, replies, args = question_flags(cmd, args, posts)  # the flags go anywhere among the arguments
@@ -6949,6 +7103,7 @@ def main(argv):
                 sys.exit("%s --ask reaches nobody: mention who it asks, such as @coordinator. Nothing was posted" % cmd)
             posted = post_message(sender, text, recipients, kind=cmd, revision=revision, **fields, **question, **({"conflicts": conflicts} if conflicts else {}),
                                   **({"base": base} if base else {}), **({"except": exclude} if exclude else {}))
+            posts.append(posted)  # on disk already: the plan below reads this READY's gate from posts
             if start:
                 save(d, state)
             for peer, clash in conflicts.items():

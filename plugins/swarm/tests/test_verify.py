@@ -5149,6 +5149,64 @@ class GateChecks(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(self._gate_state(board, "w2")["results"][0]["reason"], "exit")
 
+    def test_a_link_that_cannot_be_removed_is_named_not_swallowed(self):
+        from unittest import mock
+        verify = self._verify()
+        with tempfile.TemporaryDirectory() as tmp:
+            project, work = Path(tmp) / "p", Path(tmp) / "w"
+            (project / "deps").mkdir(parents=True)
+            work.mkdir()
+            os.symlink(str(project / "deps"), str(work / "deps"))
+            err = io.StringIO()
+            with mock.patch.object(verify.os, "unlink", side_effect=PermissionError(13, "Permission denied")), \
+                    contextlib.redirect_stderr(err):
+                verify.remove_symlinks(work, ["deps"], project)  # still returns: the kept checkout is the consequence
+            self.assertIn("could not be removed (Permission denied)", err.getvalue())
+            self.assertTrue(os.path.islink(work / "deps"))
+
+    def test_gate_and_start_checkouts_get_the_plans_symlinks(self):
+        proj, board = self._project()
+        self._commit(proj, ".gitignore", ".swarm\nnode_modules/\n")
+        (proj / "node_modules").mkdir()
+        (proj / "node_modules" / "ok").write_text("x\n")
+        base = [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj)]
+        out = run(*base, "prepare", "isolated", "--when-ready", "--check", "true", "--gate", "test -e node_modules/ok",
+                  "--symlink", "node_modules")
+        self.assertNotIn("START CHECK FAILS", out)  # measured apart, in a checkout that has the folder too
+        # Measured, not skipped: under `node_modules/` Git lists the link as untracked, and that read as an edit.
+        measured = json.loads((board / "start-checks.json").read_text())["checks"]["test -e node_modules/ok"]
+        self.assertEqual(measured.get("exit"), 0, measured)
+        git = ["git", "-C", str(proj)]
+        subprocess.run([*git, "checkout", "-q", "-b", "work"], check=True, capture_output=True)
+        commit = self._commit(proj, "a.py", "x = 1\n")
+        subprocess.run([*git, "checkout", "-q", "main"], check=True, capture_output=True)
+        token = self._queue_gate(board, "w1", commit)
+        res = subprocess.run([*base, "gate", "w1", "--token=" + token], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # Green: the command found the folder, and the link is no file the commands left in the checkout.
+        self.assertEqual(self._gate_state(board, "w1")["state"], "green", self._gate_state(board, "w1"))
+        self.assertTrue((proj / "node_modules" / "ok").exists())
+
+    def test_start_checkout_reads_a_link_a_command_replaced_as_an_edit(self):
+        verify = self._verify()
+        proj, board = self._project()
+        head = self._commit(proj, ".gitignore", ".swarm\nnode_modules/\n")  # the link is untracked under this rule
+        (proj / "node_modules").mkdir()
+        logs = self.root / "logs"
+        logs.mkdir()
+
+        def measure(command, folder, root, links):
+            return verify.start_check(folder, command, logs / ("%d.log" % len(list(logs.iterdir()))), str(logs), root, links)
+        entries = verify.start_apart(board, proj, head, ["rm node_modules && echo mine > node_modules", "true"], measure,
+                                     ("node_modules",))
+        # The second command no longer runs on the start's content: the file the first left is an edit, no link.
+        self.assertIn("already differs", entries["true"].get("skipped", ""), entries)
+        # A link removed, or replaced by a folder the ignore rule hides, is listed by Git as no change at all.
+        for first in ("rm node_modules", "rm node_modules && mkdir node_modules"):
+            entries = verify.start_apart(board, proj, head, [first, "true"], measure, ("node_modules",))
+            self.assertIn("node_modules is no longer the link", entries["true"].get("skipped", ""), (first, entries))
+            self.assertNotIn("skipped", entries[first], entries)
+
     def test_gate_judges_against_the_start_when_the_base_ref_moved(self):
         proj, board = self._project()
         base = [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj)]
@@ -5717,6 +5775,360 @@ class M4VerifyTests(unittest.TestCase):
             bad_log = Path(tmp) / "nonutf8.log"
             bad_log.write_bytes(b"\xffsetup\nok\n\xffFAILED src/app.py:42 - bad\n")
             assert verify.failure_lines(bad_log) == [(3, "\ufffdFAILED src/app.py:42 - bad")]
+
+    def test_prepare_symlink_links_ignored_top_level_folder_and_validates(self):
+        proj_str, d, git = self._git_project("detached_checks=off")
+        proj = Path(proj_str)
+        (proj / ".gitignore").write_text(".swarm\nnode_modules/\n")
+        (proj / "node_modules" / ".bin").mkdir(parents=True)
+        tool = proj / "node_modules" / ".bin" / "lint"
+        tool.write_text("#!/bin/sh\necho lint ok\n")
+        tool.chmod(0o755)
+        git("add", ".gitignore")
+        git("commit", "-q", "-m", "ignore node_modules")
+        run(sys.executable, SCRIPTS / "board.py", d, "member", "w1")
+        git("checkout", "-q", "-b", "w1-br")
+        (proj / "a.py").write_text("x = 1\n")
+        git("add", "a.py")
+        git("commit", "-q", "-m", "w1 change")
+        rev = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-")
+        run(sys.executable, SCRIPTS / "board.py", d, "ready", "w1", rev, text="done")
+
+        # Invalid --symlink values are refused
+        (proj / "unignored").mkdir()
+        for bad, why in ((".git", "top-level folder name"), (".swarm", "top-level folder name"), (".SWARM", "top-level folder name"),
+                         (".Git", "top-level folder name"), ("..", "top-level folder name"), ("../x", "top-level folder name"),
+                         ("a/b", "top-level folder name"), ("missing", "does not exist"), ("unignored", "must be Git-ignored")):
+            proc = subprocess.run(
+                [sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+                 "--symlink", bad, "--check", "./node_modules/.bin/lint"],
+                capture_output=True, text=True,
+            )
+            assert proc.returncode != 0, (bad, proc.stdout, proc.stderr)
+            assert why in proc.stderr, (bad, proc.stdout, proc.stderr)
+        proc = subprocess.run([sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "shared", "--symlink", "node_modules",
+                               "--check", "true"], capture_output=True, text=True)
+        assert proc.returncode != 0, (proc.stdout, proc.stderr)
+        assert "isolated candidate" in proc.stderr, (proc.stdout, proc.stderr)
+
+        # Valid --symlink links node_modules into the isolated checkout so ./node_modules/.bin/lint passes
+        prep = json.loads(run(
+            sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+            "--symlink", "node_modules", "--check", "./node_modules/.bin/lint",
+        ))
+        cand_path = Path(prep["path"])
+        assert (cand_path / "node_modules").is_symlink()
+        # The plan that asks for this candidate is the same plan: one read as new is prepared and checked again.
+        verify = GateChecks._verify()
+        candidate = json.loads((Path(d) / "verification.json").read_text())
+        plan = ["isolated", "--check=./node_modules/.bin/lint", "--symlink=node_modules"]
+        assert verify.same_plan(plan, candidate)
+        assert not verify.same_plan(plan[:2], candidate)
+        run(sys.executable, SCRIPTS / "board.py", d, "member", "v", "role=verifier")
+        out = run(sys.executable, SCRIPTS / "verify.py", d, proj, "test", prep["candidate"], "v")
+        assert "VERIFIED" in out, out
+        # Accept succeeds: the injected node_modules symlink is excluded from source_digest consistently
+        run(sys.executable, SCRIPTS / "board.py", d, "verdict", "v", "--re=1",
+            text=json.dumps({"outcome": "pass", "candidate": prep["candidate"]}))
+        out = run(sys.executable, SCRIPTS / "verify.py", d, proj, "accept", prep["candidate"])
+        assert (proj / "a.py").read_text() == "x = 1\n"
+        # The link is Swarm's own and goes with the checkout: left in, it kept every accepted checkout behind.
+        assert "retained" not in out, out
+        assert not cand_path.exists(), out
+        assert tool.exists()
+
+    def test_a_candidate_does_not_wait_for_a_worker_whose_report_cannot_change_it(self):
+        verify = GateChecks._verify()
+        proj, d, git = self._git_project("detached_checks=off")
+        b = lambda *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
+        b("member", "w1")
+        b("member", "audit", "profile=investigator", "writes=0")
+        b("ready", "w1", text="done")
+        # The investigator still reads: nobody waits for it and it owes no finding, so the fix is checked now.
+        assert list(verify.inputs(Path(d), "shared")) == ["w1"]
+        # Its finding, once on the board, is the coordinator's to confirm before anything is prepared.
+        b("ready", "audit", text="one more defect")
+        with self.assertRaisesRegex(ValueError, "waiting for READY from @audit"):
+            verify.inputs(Path(d), "shared")
+        b("confirm", "audit", str(json.loads((Path(d) / "board.jsonl").read_text().splitlines()[-1])["seq"]))
+        assert list(verify.inputs(Path(d), "shared")) == ["w1"]
+
+    def test_a_run_of_observers_alone_waits_for_their_reports(self):
+        verify = GateChecks._verify()
+        proj, d, git = self._git_project("detached_checks=off")
+        b = lambda *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
+        b("member", "a1", "profile=investigator", "writes=0")
+        b("member", "a2", "profile=investigator", "writes=0")
+        b("ready", "a1", text="found one")
+        with self.assertRaisesRegex(ValueError, "waiting for READY from @a"):
+            verify.inputs(Path(d), "shared")
+
+    def test_prune_removes_a_linked_checkout_and_its_dry_run_says_so(self):
+        proj_str, d, git = self._git_project("detached_checks=off")
+        proj = Path(proj_str)
+        # One rule Git reads the link as untracked under, one as ignored: both are the candidate's own.
+        (proj / ".gitignore").write_text(".swarm\nnode_modules/\nvendor\n")
+        for name in ("node_modules", "vendor"):
+            (proj / name).mkdir()
+            (proj / name / "kept").write_text("x\n")
+        git("add", ".gitignore")
+        git("commit", "-q", "-m", "ignore")
+        run(sys.executable, SCRIPTS / "board.py", d, "member", "w1")
+        git("checkout", "-q", "-b", "w1-br")
+        (proj / "a.py").write_text("x = 1\n")
+        git("add", "a.py")
+        git("commit", "-q", "-m", "w1 change")
+        rev = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-")
+        run(sys.executable, SCRIPTS / "board.py", d, "ready", "w1", rev, text="done")
+        prep = json.loads(run(sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+                              "--symlink", "node_modules", "--symlink", "vendor", "--check", "true"))
+        work = Path(prep["path"])
+        state_path = Path(d) / "members.json"
+        state = json.loads(state_path.read_text())
+        state["closed"] = True  # a closed run's candidate is no longer the one on the table
+        state_path.write_text(json.dumps(state))
+        swarm = Path(d).parent
+        dry = run(sys.executable, SCRIPTS / "board.py", swarm, "prune", "--dry-run")
+        assert "remove worktree" in dry, dry
+        assert "kept" not in dry, dry
+        assert (work / "node_modules").is_symlink()  # a dry run removes nothing
+        assert (work / "vendor").is_symlink()
+        # A file of its own keeps the checkout, links and all.
+        (work / "note.txt").write_text("mine\n")
+        kept = run(sys.executable, SCRIPTS / "board.py", swarm, "prune")
+        assert "kept" in kept, kept
+        assert (work / "node_modules").is_symlink(), kept
+        (work / "note.txt").unlink()
+        run(sys.executable, SCRIPTS / "board.py", swarm, "prune")
+        assert not work.exists()
+        assert (proj / "node_modules" / "kept").exists()
+        assert (proj / "vendor" / "kept").exists()
+
+    def test_prune_reads_a_link_whose_name_git_would_quote(self):
+        proj_str, d, git = self._git_project("detached_checks=off")
+        proj = Path(proj_str)
+        (proj / ".gitignore").write_text(".swarm\ndeps cache/\n")  # untracked under the rule: `?? "deps cache"` unless -z
+        (proj / "deps cache").mkdir()
+        (proj / "deps cache" / "kept").write_text("x\n")
+        git("add", ".gitignore")
+        git("commit", "-q", "-m", "ignore")
+        run(sys.executable, SCRIPTS / "board.py", d, "member", "w1")
+        git("checkout", "-q", "-b", "w1-br")
+        (proj / "a.py").write_text("x = 1\n")
+        git("add", "a.py")
+        git("commit", "-q", "-m", "w1 change")
+        rev = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-")
+        run(sys.executable, SCRIPTS / "board.py", d, "ready", "w1", rev, text="done")
+        prep = json.loads(run(sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+                              "--symlink", "deps cache", "--check", "true"))
+        work = Path(prep["path"])
+        state_path = Path(d) / "members.json"
+        state = json.loads(state_path.read_text())
+        state["closed"] = True
+        state_path.write_text(json.dumps(state))
+        out = run(sys.executable, SCRIPTS / "board.py", Path(d).parent, "prune")
+        self.assertNotIn("kept", out)
+        self.assertFalse(work.exists())
+        self.assertTrue((proj / "deps cache" / "kept").exists())
+
+    def _linked_candidate(self, *extra):
+        """A run with a ready worker and an isolated candidate linking node_modules and vendor: (proj, d, git, prep)."""
+        proj_str, d, git = self._git_project("detached_checks=off")
+        proj = Path(proj_str)
+        (proj / ".gitignore").write_text(".swarm\nnode_modules/\nvendor\n")
+        for name in ("node_modules", "vendor", "other"):
+            (proj / name).mkdir()
+            (proj / name / "kept").write_text("x\n")
+        git("add", ".gitignore")
+        git("commit", "-q", "-m", "ignore")
+        run(sys.executable, SCRIPTS / "board.py", d, "member", "w1")
+        git("checkout", "-q", "-b", "w1-br")
+        (proj / "a.py").write_text("x = 1\n")
+        git("add", "a.py")
+        git("commit", "-q", "-m", "w1 change")
+        rev = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-")
+        run(sys.executable, SCRIPTS / "board.py", d, "ready", "w1", rev, text="done")
+        prep = json.loads(run(sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+                              "--symlink", "node_modules", "--symlink", "vendor", "--check", "true"))
+        return proj, d, git, prep
+
+    def test_prune_keeps_what_replaced_a_candidates_link(self):
+        proj, d, _, prep = self._linked_candidate()
+        work = Path(prep["path"])
+        state_path = Path(d) / "members.json"
+        state = json.loads(state_path.read_text())
+        state["closed"] = True
+        state_path.write_text(json.dumps(state))
+        swarm = Path(d).parent
+        prune = lambda *a: run(sys.executable, SCRIPTS / "board.py", swarm, "prune", *a)
+        made = {name: os.readlink(work / name) for name in ("node_modules", "vendor")}
+        # A file of the user's where the link was is no link of Swarm's: it is not read past, nor removed.
+        (work / "node_modules").unlink()
+        (work / "node_modules").write_text("mine\n")
+        for args in (("--dry-run",), ()):
+            out = prune(*args)
+            assert "kept" in out, out
+            assert "remove worktree" not in out, out
+            assert (work / "node_modules").read_text() == "mine\n"
+        # Nor is a link to another folder, put where Swarm's was.
+        (work / "node_modules").unlink()
+        os.symlink(made["node_modules"], str(work / "node_modules"))
+        (work / "vendor").unlink()
+        os.symlink(str(proj / "other"), str(work / "vendor"))
+        out = prune()
+        assert "kept" in out, out
+        assert os.readlink(work / "vendor") == str(proj / "other"), out
+        # Swarm's own links again: the checkout goes, and nothing they point to.
+        (work / "vendor").unlink()
+        os.symlink(made["vendor"], str(work / "vendor"))
+        prune()
+        assert not work.exists()
+        assert all((proj / name / "kept").exists() for name in ("node_modules", "vendor", "other"))
+
+    def test_a_superseded_checkout_keeps_a_link_that_replaced_its_own(self):
+        proj, d, git, prep = self._linked_candidate()
+        work = Path(prep["path"])
+        (work / "vendor").unlink()
+        os.symlink(str(proj / "other"), str(work / "vendor"))
+        (work / "note.txt").write_text("mine\n")
+        git("checkout", "-q", "w1-br")
+        (proj / "b.py").write_text("y = 1\n")
+        git("add", "b.py")
+        git("commit", "-q", "-m", "w1 again")
+        rev = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-")
+        run(sys.executable, SCRIPTS / "board.py", d, "ready", "w1", rev, text="again")
+        again = json.loads(run(sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+                               "--symlink", "node_modules", "--symlink", "vendor", "--check", "true"))
+        assert again["candidate"] != prep["candidate"]
+        # Kept for note.txt, and the replacement link with it: only Swarm's own link was taken out.
+        assert (work / "note.txt").exists()
+        assert os.readlink(work / "vendor") == str(proj / "other")
+        assert not os.path.lexists(work / "node_modules")
+
+    def test_prune_removes_a_superseded_checkout_whose_links_were_left(self):
+        proj, d, git, prep = self._linked_candidate()
+        work = Path(prep["path"])
+        made = {name: os.readlink(work / name) for name in ("node_modules", "vendor")}
+        (work / "note.txt").write_text("mine\n")  # keeps the checkout through the supersede
+        git("checkout", "-q", "w1-br")
+        (proj / "b.py").write_text("y = 1\n")
+        git("add", "b.py")
+        git("commit", "-q", "-m", "w1 again")
+        rev = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-")
+        run(sys.executable, SCRIPTS / "board.py", d, "ready", "w1", rev, text="again")
+        again = json.loads(run(sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+                               "--symlink", "node_modules", "--symlink", "vendor", "--check", "true"))
+        assert again["candidate"] != prep["candidate"]
+        # As a supersede stopped before its cleanup leaves it: the links still there, nothing else of its own.
+        (work / "note.txt").unlink()
+        os.symlink(made["node_modules"], str(work / "node_modules"))
+        os.symlink(str(proj / "other"), str(work / "vendor"))
+        prune = lambda: run(sys.executable, SCRIPTS / "board.py", Path(d).parent, "prune")
+        # A link put where Swarm's was is the checkout's own content.
+        assert "kept %s" % work.parent in prune() or work.exists()
+        assert os.readlink(work / "vendor") == str(proj / "other")
+        (work / "vendor").unlink()
+        os.symlink(made["vendor"], str(work / "vendor"))
+        prune()
+        assert not work.exists()
+        assert Path(again["path"]).exists()  # the candidate on the table stays
+        assert all((proj / name / "kept").exists() for name in ("node_modules", "vendor", "other"))
+
+    def test_a_link_replaced_or_gone_is_the_checkouts_own_content_in_its_digest(self):
+        verify = GateChecks._verify()
+        proj, d, _, prep = self._linked_candidate()
+        work = Path(prep["path"])
+        candidate = json.loads((Path(d) / "verification.json").read_text())
+        names = candidate["symlinks"]
+
+        def digests():
+            return (verify.source_digest(work, pointers=True, skip_untracked=names, link_from=candidate["project"]),
+                    verify.source_digest(work, skip_untracked=names, link_from=candidate["project"]))
+
+        # The links as made, under a rule Git lists them as untracked (`node_modules/`) and one it ignores (`vendor`).
+        assert digests() == (candidate["digest"], candidate["exact"])
+        made = {name: os.readlink(work / name) for name in names}
+        for name in names:
+            link = work / name
+            link.unlink()
+            link.write_text("mine\n")  # a file in the link's place
+            assert not any(a == b for a, b in zip(digests(), (candidate["digest"], candidate["exact"]))), name
+            link.unlink()
+            assert not any(a == b for a, b in zip(digests(), (candidate["digest"], candidate["exact"]))), name  # gone
+            link.mkdir()  # a real folder
+            assert not any(a == b for a, b in zip(digests(), (candidate["digest"], candidate["exact"]))), name
+            link.rmdir()
+            os.symlink(str(proj / "other"), str(link))  # a link to another folder
+            assert not any(a == b for a, b in zip(digests(), (candidate["digest"], candidate["exact"]))), name
+            link.unlink()
+            os.symlink(made[name], str(link))
+            assert digests() == (candidate["digest"], candidate["exact"]), name
+        # The engine refuses what it would have tested, and accepts it again once Swarm's own link is back.
+        run(sys.executable, SCRIPTS / "board.py", d, "member", "v", "role=verifier")
+        (work / "node_modules").unlink()
+        (work / "node_modules").write_text("mine\n")
+        with self.assertRaisesRegex(ValueError, "source files changed"):
+            verify.check_inputs(Path(d), candidate)
+        (work / "node_modules").unlink()
+        os.symlink(made["node_modules"], str(work / "node_modules"))
+        verify.check_inputs(Path(d), candidate)
+        assert "VERIFIED" in run(sys.executable, SCRIPTS / "verify.py", d, proj, "test", prep["candidate"], "v")
+
+    def test_prepare_symlink_keep_standing_and_baseline_diff(self):
+        proj_str, d, git = self._git_project("detached_checks=off")
+        proj = Path(proj_str)
+        (proj / ".gitignore").write_text(".swarm\nnode_modules/\n")
+        (proj / "node_modules" / ".bin").mkdir(parents=True)
+        tool = proj / "node_modules" / ".bin" / "lint"
+        tool.write_text("#!/bin/sh\necho 'error: existing.py:1: base lint fail' >&2\nexit 1\n")
+        tool.chmod(0o755)
+        git("add", ".gitignore")
+        git("commit", "-q", "-m", "ignore node_modules")
+        run(sys.executable, SCRIPTS / "board.py", d, "member", "w1")
+        git("checkout", "-q", "-b", "w1-br")
+        (proj / "a.py").write_text("x = 1\n")
+        git("add", "a.py")
+        git("commit", "-q", "-m", "w1 change")
+        rev = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-")
+        run(sys.executable, SCRIPTS / "board.py", d, "ready", "w1", rev, text="done")
+
+        # 1. Candidate without --symlink, then --keep-standing WITH --symlink must NOT reuse the unlinked standing candidate
+        prep_plain = json.loads(run(
+            sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+            "--check", "true",
+        ))
+        assert prep_plain.get("standing") is not True
+        prep_linked = json.loads(run(
+            sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+            "--keep-standing", "--symlink", "node_modules", "--check", "true",
+        ))
+        assert prep_linked.get("standing") is not True
+        assert (Path(prep_linked["path"]) / "node_modules").is_symlink()
+        # Repeating with identical --symlink reuses standing candidate
+        prep_same = json.loads(run(
+            sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+            "--keep-standing", "--symlink", "node_modules", "--check", "true",
+        ))
+        assert prep_same.get("standing") is True
+        assert prep_same["candidate"] == prep_linked["candidate"]
+
+        # 2. --symlink + --baseline-diff injects the link into baseline checkout so identical lint failure is waived
+        prep_base = json.loads(run(
+            sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+            "--symlink", "node_modules", "--baseline-diff", "--check", "./node_modules/.bin/lint",
+        ))
+        # The linked candidate this one replaces leaves no checkout behind.
+        assert not Path(prep_linked["path"]).exists()
+        run(sys.executable, SCRIPTS / "board.py", d, "member", "v", "role=verifier")
+        out = run(sys.executable, SCRIPTS / "verify.py", d, proj, "test", prep_base["candidate"], "v")
+        assert "VERIFIED" in out, out
 
 
 if __name__ == "__main__":

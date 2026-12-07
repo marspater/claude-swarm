@@ -456,19 +456,26 @@ export const progressUnits = (ratio: number): number =>
 
 const MAX_NOTCHES = 200
 const MAX_BAR_WIDTH = 100_000
-/** Rounded beeswax progress bar with explicit outer viewBox, comb notches, 3:1+ track border, and smooth reduced-motion opt-out shimmer. */
+// One breath of a bar's used part, in and out.
+const BREATH_MS = 4200
+/**
+ * Rounded beeswax progress bar with explicit outer viewBox, comb notches, 3:1+ track border, and smooth reduced-motion
+ * opt-out shimmer. BREATHE lays a slow glow over the used part alone, clipped to it, which rises and fades.
+ */
 export function progressBar(
   ratio: number,
   tone: BarTone = 'accent',
   animate = false,
   elapsed = 0,
   width = 200,
+  breathe = false,
 ): string {
   // Bounded, so `clamped * w * 10` stays finite and the drawing a size a surface can hold.
   const w = Number.isFinite(width) && width > 0 ? Math.min(MAX_BAR_WIDTH, Math.max(24, Math.round(width))) : 200
   const clamped = Number.isFinite(ratio) ? Math.max(0, Math.min(1, ratio)) : 0
   const fillW = Math.round(clamped * w * 10) / 10
   const glowing = animate && fillW > 12
+  const breathing = breathe && fillW > 0
   const shineW = Math.round(Math.max(18, Math.min(54, fillW * 0.45)))
 
   const fillToken: Record<BarTone, PaletteToken> = {
@@ -488,6 +495,11 @@ export function progressBar(
       ? `.shimmer{opacity:0;animation:sw-shim 3.1s ${easeInOut} ${loopDelay(elapsed, 3100)} infinite}` +
         `@keyframes sw-shim{0%{transform:translateX(-${shineW}px);opacity:0}18%{opacity:.62}54%{opacity:.46}70%,100%{transform:translateX(${fillW}px);opacity:0}}` +
         '@media(prefers-reduced-motion:reduce){.shimmer{animation:none;opacity:0}}'
+      : '') +
+    (breathing
+      ? `.breath{opacity:0;animation:sw-breath ${BREATH_MS}ms ${easeInOut} ${loopDelay(elapsed, BREATH_MS)} infinite}` +
+        '@keyframes sw-breath{0%,100%{opacity:0}50%{opacity:.38}}' +
+        '@media(prefers-reduced-motion:reduce){.breath{animation:none;opacity:0}}'
       : '')
 
   const defs =
@@ -516,7 +528,9 @@ export function progressBar(
     ? `<rect class="shimmer" x="0" y="0" width="${shineW}" height="6" fill="url(#sg)"/>`
     : ''
 
-  const fillOverlay = `${sheen}${notches}${shimmer}`
+  // Under the notches and the sheen, so the comb stays crisp while the honey beneath it glows.
+  const breath = breathing ? `<rect class="breath" x="0" y="0" width="${fillW}" height="6" fill="#fff"/>` : ''
+  const fillOverlay = `${breath}${sheen}${notches}${shimmer}`
   const clippedOverlay = fillOverlay ? `<g clip-path="url(#bf)">${fillOverlay}</g>` : ''
   const fillGroup = fillW > 0 ? `<rect x="0" y="0" width="${fillW}" height="6" rx="3" fill="var(--fill)"/>${clippedOverlay}` : ''
 
