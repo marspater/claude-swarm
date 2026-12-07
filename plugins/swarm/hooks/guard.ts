@@ -1238,10 +1238,12 @@ const GIT_WHOLE_TREE: Readonly<Record<string, (args: readonly string[]) => boole
   clean: args => !args.some(w => w === '-n' || w === '--dry-run'),
   stash: args => args[0] !== 'list' && args[0] !== 'show',
   reset: args => args.some(w => w === '--hard' || w === '--merge' || w === '--keep'),
-  // Without `--` (read by name above): every file, or a forced switch. A lone branch or file name is not told apart, and not read.
+  // Without `--` (read by name above): every file, or a forced switch.
   checkout: args => args.some(w => w === '.' || w === '-f' || w === '--force'),
   switch: args => args.some(w => w === '-f' || w === '--force' || w === '--discard-changes'),
 }
+// `git checkout` options that make or detach a branch: no word after them is a file.
+const CHECKOUT_MAKES_BRANCH = new Set(['-b', '-B', '--orphan', '--detach', '-d'])
 // Stands for `$TMPDIR` at the start of a decoded word until the hooks' TMPDIR replaces it; a link under it may lead into a checkout.
 const TEMP_DIR = '\u0003'
 // Leads a word its command writes as a whole tree (`rm -r dir`, `mv dir x`), where another member's claim inside it is written too.
@@ -1695,7 +1697,7 @@ function gitPathsUnread(isElsewhere: boolean, args: readonly string[], files: re
 }
 
 /**
- * The files a git command rewrites or removes by name: `checkout -- <paths>`, `restore`, `rm`, `mv`. One that takes
+ * The files a git command rewrites or removes by name: `checkout <paths>` with or without `--`, `restore`, `rm`, `mv`. One that takes
  * the whole work tree (`reset --hard`, `stash`, `clean`, `checkout .`) writes files no word names: unreadable, so refused.
  */
 function gitFiles(rest: readonly string[]): string[] | undefined {
@@ -1712,6 +1714,9 @@ function gitFiles(rest: readonly string[]): string[] | undefined {
   if (sub !== undefined && GIT_NAMES_FILES.has(sub)) files = dashes >= 0 ? args.slice(dashes + 1) : splitOptions(args, GIT_VALUED[sub]).operands
   else if (sub === 'checkout' && dashes >= 0) files = args.slice(dashes + 1)
   else if (sub !== undefined && GIT_WHOLE_TREE[sub]?.(args)) files = ['$']
+  // Without `--` a word may be a branch or a file, and Git decides by what exists: each is read as a file it rewrites.
+  // A branch is switched to with `git switch`, or made with an option that takes no file.
+  else if (sub === 'checkout' && !args.some(w => CHECKOUT_MAKES_BRANCH.has(w))) files = args.filter(w => !w.startsWith('-'))
   // In another repository or work tree, or named by a pathspec file or magic, the paths are not these words:
   // `$` stands for a word no one can read.
   return files && gitPathsUnread(isElsewhere, args, files) ? ['$'] : files

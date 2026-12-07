@@ -2787,11 +2787,17 @@ test('bashWriteTargets marks a copy\'s destination folder and a removed name, un
   expect(read('sed -i.bak -e s/a/b/ src/o.ts').targets).toEqual(['/p/src/o.ts', '/p/src/o.ts.bak'])
   // So does GNU's long option, which BSD sed does not have: the form that writes the file alone.
   expect(read('sed --in-place -e s/a/b/ src/o.ts').targets).toEqual(['/p/src/o.ts'])
+  // `checkout` without `--` cannot tell a branch from a file: every word is read as a file it rewrites.
+  expect(read('git checkout src/peer.ts')).toEqual({ targets: ['/p/src/peer.ts'], unreadable: false, trees: ['/p/src/peer.ts'] })
+  expect(read('git checkout -q HEAD^ src').targets).toEqual(['/p/HEAD^', '/p/src'])
+  // A word with `~` is no path the guard can name.
+  expect(read('git checkout HEAD~1 src').unreadable).toBe(true)
+  expect(read('git checkout main').targets).toEqual(['/p/main'])
   // A git command that takes the whole work tree names no file: unreadable. A dry run, a listing and a reset of the index write none.
   for (const command of ['git clean -fdx', 'git reset --hard', 'git reset --hard HEAD~1', 'git reset --keep HEAD', 'git stash', 'git stash pop', 'git stash push -u', 'git -c x=y stash',
     'git checkout .', 'git checkout -f', 'git checkout --force main', 'git switch -f main', 'git switch --discard-changes main'])
     expect([command, read(command).unreadable]).toEqual([command, true])
-  for (const command of ['git clean -n', 'git clean --dry-run -d', 'git stash list', 'git stash show -p', 'git reset HEAD~1', 'git reset --soft HEAD~1', 'git status', 'git checkout main', 'git checkout -b topic', 'git switch main'])
+  for (const command of ['git clean -n', 'git clean --dry-run -d', 'git stash list', 'git stash show -p', 'git reset HEAD~1', 'git reset --soft HEAD~1', 'git status', 'git checkout -b topic main', 'git checkout --detach HEAD~1', 'git switch main'])
     expect([command, read(command)]).toEqual([command, { targets: [], unreadable: false }])
   expect(read('perl -i .bak -pe x src/o.ts').targets).not.toContain('/p/src/o.ts.bak')
   expect(read('find . -name x -exec rm {} src/old ;').names).toBeUndefined()
