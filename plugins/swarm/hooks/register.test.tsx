@@ -1132,7 +1132,7 @@ test('a budget cut is judged against the saved budget, not an older pane snapsho
   const clock = mock.clock(on)
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
   // With no run driven here, a variable or glob that might hide a board call refuses nothing; with one, it does.
-  const guesses = ['for d in a b; do [ -e "$d" ] && echo $d; done', '[[ -n $X ]] && echo set']
+  const guesses = ['S=/p/board.py; python3 $S /run limit', 'python3 /p/board.py "$RUN" l"i"mit']
   for (const plain of guesses) expect([plain, (await toolCall($, { tool: 'Bash', command: plain })).deny]).toEqual([plain, undefined])
   // Not a raise, though: the board asks no one for that, so a hidden one is refused whoever's run it names.
   expect((await toolCall($, { tool: 'Bash', command: `S=/p/board.py; uv run $S ${OWNED} limit --raise budget=9000000` })).deny).toContain('Nothing ran: set run limits')
@@ -13116,4 +13116,51 @@ test('pane visual consistency: uniform member card structure across coordinator 
   expect(await term.findAll({ type: 'Text', text: /^Last report: READY \(#3\)$/ })).toHaveLength(1)
   expect(await term.findAll({ type: 'Text', text: /^Its conversation is not available here\.$/ })).toHaveLength(1)
   await term.unmount()
+})
+
+test('contextCeiling treats writes=0 non-specialist workers as read-only without capLanding instructions', async ($, on) => {
+  const state = {
+    title: 'RO-Worker',
+    policy: {
+      wake_on_ready: 'off',
+      wake_on_turn_end: 'off',
+      wake_on_note: 'off',
+      auto_grant: 'off',
+      protected: '',
+      accept: 'coordinator',
+      close: 'coordinator',
+      handover: 'on',
+      context_cap: '120000',
+    },
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      rw: { role: 'worker', writes: '0', id: 'rw1', held: 130_000, last_read_seq: 1 },
+    },
+  }
+  const { answer, board } = owning(on, {
+    board: () => posts({ agent: 'coordinator', to: ['rw'], text: '@rw BRIEF' }),
+    roster: () => JSON.stringify(state),
+  })
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({
+    value: [
+      { id: 'rw1', description: '@rw', type: 'swarm:worker', status: 'running' },
+    ] as never,
+  }))
+  on('process.run', (_, e) => answer(
+    e.argv[3] === 'attention'
+      ? JSON.stringify({ items: [], members: {}, policy: state.policy, quiet: null })
+      : board(e),
+  ))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+  await clock.advance(2000)
+
+  const deny = (await toolCall($, { tool: 'Bash', command: 'git status', agentId: 'rw1' })).deny ?? ''
+  expect(deny).toContain('past the ceiling of 120k')
+  expect(deny).not.toContain('git rev-parse HEAD')
+  expect(deny).not.toContain('Commit only what is consistent')
+  expect(deny).not.toContain('You work in the shared checkout: do not commit')
 })

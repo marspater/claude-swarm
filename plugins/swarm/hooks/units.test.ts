@@ -3032,3 +3032,54 @@ test('unified visual polish: 51x34 member bees, detailIconOf mapping, smooth bee
   expect(liveGraph).toContain('@keyframes coord-breath')
   expect(liveGraph).toContain('.coord-hex-outer{animation:none}')
 })
+
+test('guard and policy regressions: hidden limit/milestone bypasses, bracket false positive, and normalizePolicy validation', () => {
+  // 1. $'\u006cimit' / $'\U0000006cimit' cannot bypass hasHiddenBoardLimit
+  expect(hasHiddenBoardLimit("python3 board.py /run $'\\u006cimit' budget=9")).toBe(true)
+  expect(hasHiddenBoardLimit("python3 board.py /run $'\\U0000006cimit' budget=9")).toBe(true)
+
+  // 2. xargs cannot bypass hasHiddenBoardLimit or hasHiddenBoardMilestone
+  expect(hasHiddenBoardLimit('echo /run limit | xargs python3 board.py')).toBe(true)
+  expect(hasHiddenBoardMilestone('echo /run milestone | xargs python3 board.py')).toBe(true)
+
+  // 3. [ / [[ test expressions do not trigger false-positive denial in hasHiddenBoardLimit
+  expect(hasHiddenBoardLimit('[ -f $board ]')).toBe(false)
+  expect(hasHiddenBoardLimit('[[ -f $board ]]')).toBe(false)
+
+  // 4. normalizePolicy validates every key against its allowed set and falls back to LEGACY_POLICY
+  expect(normalizePolicy(undefined)).toEqual(LEGACY_POLICY)
+  expect(normalizePolicy({
+    wake_on_ready: 'bogus' as never,
+    wake_on_turn_end: 'bogus' as never,
+    wake_on_note: 'bogus' as never,
+    auto_grant: 'bogus' as never,
+    protected: 123 as never,
+    accept: 'bogus' as never,
+    close: 'bogus' as never,
+    handover: 'bogus' as never,
+    context_cap: '50000',
+    milestone_compact: 'bogus' as never,
+    detached_checks: 'bogus' as never,
+    gate: 'bogus' as never,
+  })).toEqual({
+    ...LEGACY_POLICY,
+    detached_checks: 'off',
+    gate: 'off',
+  })
+  expect(normalizePolicy({
+    accept: 'user',
+    close: 'preapproved',
+    handover: 'on',
+    context_cap: '100000',
+    detached_checks: 'on',
+    gate: 'on',
+  })).toEqual({
+    ...LEGACY_POLICY,
+    accept: 'user',
+    close: 'preapproved',
+    handover: 'on',
+    context_cap: '100000',
+    detached_checks: 'on',
+    gate: 'on',
+  })
+})

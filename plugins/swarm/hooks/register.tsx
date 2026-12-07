@@ -408,7 +408,7 @@ function contextCeiling(agentId: string, tool: string, command?: string): string
   // The hooks' own measure, or after a restart the board's: a resumed member is stopped at its first call, not its second.
   const held = Math.max(heldBy.get(agentId) ?? 0, Number(found[1].held) || 0)
   if (held < stop) return undefined
-  const isReadOnly = SPECIALISTS.includes(found[1].profile ?? '')
+  const isReadOnly = SPECIALISTS.includes(found[1].profile ?? '') || found[1].writes === '0'
   if (!isReadOnly && tool === 'Bash' && command !== undefined && capAllows(command, found[0], ownedRoster?.dir, segment => isSafeMemberBoardBash(segment, found[0], found[1]), capCwd(found[1], agentId))) {
     return undefined
   }

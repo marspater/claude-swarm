@@ -774,10 +774,11 @@ export function hasHiddenBoardLimit(command: string): boolean {
   for (const { text, words, script } of statements) {
     const parsed = boardCalls(text)[0]
     if (script === command && parsed?.action === 'limit' && launches(words, file) === 'script') continue
-    const scriptAt = words.findIndex((word, i) => !prefixAssignment(words, i) && expand(word).some(value => BOARD_PY.test(value) || globNames(value, file)))
+    const scriptAt = words.findIndex((word, i) => word !== '[' && word !== '[[' && !prefixAssignment(words, i) && expand(word).some(value => BOARD_PY.test(value) || globNames(value, file)))
     if (scriptAt >= 0) {
       const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
-      if ((expand(action).includes('limit') || SPELLED.test(action) || boardActionHidden(words, scriptAt, 'limit', expand)) &&
+      if ((expand(action).includes('limit') || SPELLED.test(action) || action.includes(UNREAD) || (!action && words.includes('xargs')) ||
+          boardActionHidden(words, scriptAt, 'limit', expand)) &&
           launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
     } else if ((words.some(word => expand(word).includes('limit')) || /\blimit\b/.test(text)) && launches(words, file, script)) {
       return true
@@ -810,7 +811,8 @@ export function hasHiddenBoardMilestone(command: string): boolean {
     const scriptAt = words.findIndex((word, i) => word !== '[' && word !== '[[' && !prefixAssignment(words, i) && expand(word).some(value => BOARD_PY.test(value) || globNames(value, file)))
     if (scriptAt >= 0) {
       const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
-      if ((expand(action).includes('milestone') || SPELLED.test(action) || action.includes(UNREAD) || boardActionHidden(words, scriptAt, 'milestone', expand)) &&
+      if ((expand(action).includes('milestone') || SPELLED.test(action) || action.includes(UNREAD) || (!action && words.includes('xargs')) ||
+          boardActionHidden(words, scriptAt, 'milestone', expand)) &&
           launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
     } else if ((words.some(word => expand(word).includes('milestone')) || MILESTONE_WORD.test(text)) && launches(words, file, script)) {
       return true
