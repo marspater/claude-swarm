@@ -2,7 +2,7 @@
 // as the shell runs it. Needs the engine only for the file system and git.
 import type { EngineInterface } from 'claude-code'
 
-import { boardCalls, CASE_PATTERN, closesAfter, COMMITTING, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, isCommandAt, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, RUNNERS, scanShell, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
+import { ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMITTING, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, isCommandAt, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, quoteEnd, RUNNERS, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
 import { pathCovers, type Roster } from './roster'
 
 export function normalizePath(p: string): string {
@@ -78,6 +78,17 @@ const PREFIXES = new Map<string, Wrapper>([
   ['watch', { valued: 'nq', flags: 'dtbegcxpwr', joins: true, exec: 'x', long: {
     interval: true, equexit: true, differences: false, 'no-title': false, beep: false, errexit: false, chgexit: false, color: false,
     'no-color': false, exec: false, precise: false, 'no-wrap': false, 'no-rerun': false } }],
+  ['doas', { valued: 'aCu', flags: 'Lns' }],
+  ['flock', { valued: 'wE', flags: 'sxunoeFVh', long: {
+    shared: false, exclusive: false, unlock: false, nb: false, nonblock: false, wait: true, 'conflict-exit-code': true,
+    close: false, 'no-fork': false, version: false, help: false }, operands: 1 }],
+  ['ionice', { valued: 'cnpPu', flags: 'thV', long: {
+    class: true, classdata: true, pid: true, pgid: true, uid: true, ignore: false, help: false, version: false } }],
+  ['taskset', { valued: '', flags: 'apchV', long: {
+    'all-tasks': false, pid: false, 'cpu-list': false, help: false, version: false }, operands: 1 }],
+  ['setsid', { valued: '', flags: 'cfwVh', long: { ctty: false, fork: false, wait: false, version: false, help: false } }],
+  ['chronic', { valued: '', flags: 'ev', long: { stderr: false, verbose: false } }],
+  ['unbuffer', { valued: '', flags: 'p' }],
 ])
 // Commands that print or read their words, or set the shell's own state, and run none of them.
 const INERT = new Set(['echo', 'printf', 'cat', 'grep', 'egrep', 'fgrep', 'rg', 'ls', 'test', '[', '[[', 'true', 'false', ':', 'type', 'which',
@@ -280,7 +291,7 @@ async function inspectBash($: EngineInterface, command: string, cwd: string, che
         if (wrapper.fromStdin) fromStdin = true
         const start = at
         let exec = false
-        for (at++; words[at]?.startsWith('-') && words[at] !== '-';) {
+        for (at++; words[at]?.startsWith('-') && (words[at] !== '-' || prefix === 'env');) {
           const flag = words[at++]!
           if (flag === '--') break
           const [, longName = '', attached] = /^--([^=]+)(?:=([\s\S]*))?$/.exec(flag) ?? []
@@ -719,8 +730,9 @@ function possibleCommands(command: string) {
   } }
 }
 
-function executableIndex(words: readonly string[]): number {
+function scanPrefixes(words: readonly string[]): { at: number; changesDir: boolean } {
   let at = 0
+  let changesDir = false
   while (at < words.length) {
     const name = words[at]!.replace(/^.*\//, '')
     if (assignment.test(words[at]!)) { at++; continue }
@@ -730,15 +742,25 @@ function executableIndex(words: readonly string[]): number {
       const flag = words[at++]!
       if (flag === '--') break
       if (flag.startsWith('--')) {
-        if (wrapper.long?.[flag.slice(2)] === true) at++
+        const longName = flag.slice(2).split('=')[0]!
+        if (longName === 'chdir' && wrapper.chdir) changesDir = true
+        if (name === 'sudo' && longName === 'login') changesDir = true
+        if (!flag.includes('=') && wrapper.long?.[longName] === true) at++
         continue
       }
       const valueAt = [...flag.slice(1)].findIndex(ch => wrapper.valued.includes(ch))
+      const cluster = valueAt < 0 ? flag.slice(1) : flag.slice(1, valueAt + 2)
+      if (wrapper.chdir && [...cluster].some(ch => wrapper.chdir!.includes(ch))) changesDir = true
+      if (wrapper.away && [...cluster].some(ch => wrapper.away!.includes(ch))) changesDir = true
       if (valueAt >= 0 && valueAt + 2 === flag.length) at++
     }
     at += wrapper.operands ?? 0
   }
-  return at
+  return { at, changesDir }
+}
+
+function executableIndex(words: readonly string[]): number {
+  return scanPrefixes(words).at
 }
 
 /** Whether word I is an assignment before the command (`B=/p/board.py python3 …`): it names the script but never runs it. */
@@ -778,9 +800,24 @@ function boardActionHidden(words: readonly string[], scriptAt: number, action: s
     expand(dir).some(value => value.split(/\s+/).includes(action))
 }
 
-function launchesHiddenBoardModule(words: readonly string[], script: string, expand: (word: string) => string[]): boolean {
-  return (runsParallel(words, expand) || hasXargs(words, expand)) &&
-    (runsModule(words, 'board', expand) || launches(words, 'board.py', script) !== undefined)
+function findScriptAt(
+  words: readonly string[],
+  file: string,
+  pattern: RegExp,
+  expand: (word: string) => string[],
+): { at: number; ambiguous: boolean } {
+  const matches: number[] = []
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i]!
+    if (word !== '[' && word !== '[[' && !prefixAssignment(words, i) && expand(word).some(value => pattern.test(value) || globNames(value, file))) {
+      matches.push(i)
+    }
+  }
+  if (matches.length === 0) return { at: -1, ambiguous: false }
+  const exact = scriptIndex(words, file)
+  if (exact >= 0) return { at: exact, ambiguous: false }
+  if (matches.length > 1) return { at: -1, ambiguous: true }
+  return { at: matches[0]!, ambiguous: false }
 }
 
 /** A Bash budget change has to be a top-level board call whose arguments can be checked before it runs. */
@@ -792,13 +829,13 @@ export function hasHiddenBoardLimit(command: string): boolean {
   for (const { text, words, script } of statements) {
     const parsed = boardCalls(text)[0]
     if (script === command && parsed?.action === 'limit' && launches(words, file) === 'script') continue
-    const scriptAt = words.findIndex((word, i) => word !== '[' && word !== '[[' && !prefixAssignment(words, i) && expand(word).some(value => BOARD_PY.test(value) || globNames(value, file)))
+    const { at: scriptAt, ambiguous } = findScriptAt(words, file, BOARD_PY, expand)
     if (scriptAt >= 0) {
       const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
       if ((expand(action).includes('limit') || SPELLED.test(action) || action.includes(UNREAD) ||
           boardActionHidden(words, scriptAt, 'limit', expand)) &&
           launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
-    } else if (launchesHiddenBoardModule(words, script, expand) ||
+    } else if (((ambiguous || runsModule(words, 'board', expand)) && launches(words, file, script) !== undefined) ||
         ((words.some(word => expand(word).includes('limit')) || /\blimit\b/.test(text)) && launches(words, file, script))) {
       return true
     }
@@ -827,13 +864,13 @@ export function hasHiddenBoardMilestone(command: string): boolean {
   for (const { text, words, script } of statements) {
     const parsed = boardCalls(text)[0]
     if (script === command && parsed?.action === 'milestone' && launches(words, file) === 'script') continue
-    const scriptAt = words.findIndex((word, i) => word !== '[' && word !== '[[' && !prefixAssignment(words, i) && expand(word).some(value => BOARD_PY.test(value) || globNames(value, file)))
+    const { at: scriptAt, ambiguous } = findScriptAt(words, file, BOARD_PY, expand)
     if (scriptAt >= 0) {
       const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
       if ((expand(action).includes('milestone') || SPELLED.test(action) || action.includes(UNREAD) ||
           boardActionHidden(words, scriptAt, 'milestone', expand)) &&
           launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
-    } else if (launchesHiddenBoardModule(words, script, expand) ||
+    } else if (((ambiguous || runsModule(words, 'board', expand)) && launches(words, file, script) !== undefined) ||
         ((words.some(word => expand(word).includes('milestone')) || MILESTONE_WORD.test(text)) && launches(words, file, script))) {
       return true
     }
@@ -852,13 +889,13 @@ export function runsBoardApprove(command: string): boolean {
   if (isCut) return true
   for (const { text, words, script } of statements) {
     if (boardCalls(text).some(call => call.action === 'approve')) return true
-    const scriptAt = words.findIndex((word, i) => word !== '[' && word !== '[[' && !prefixAssignment(words, i) && expand(word).some(value => BOARD_PY.test(value) || globNames(value, file)))
+    const { at: scriptAt, ambiguous } = findScriptAt(words, file, BOARD_PY, expand)
     if (scriptAt >= 0) {
       const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
       if ((expand(action).includes('approve') || SPELLED.test(action) || action.includes(UNREAD) ||
           boardActionHidden(words, scriptAt, 'approve', expand)) &&
           launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
-    } else if (launchesHiddenBoardModule(words, script, expand) ||
+    } else if (((ambiguous || runsModule(words, 'board', expand)) && launches(words, file, script) !== undefined) ||
         ((words.some(word => expand(word).includes('approve')) || APPROVE_WORD.test(text)) && launches(words, file, script))) {
       return true
     }
@@ -907,13 +944,14 @@ export function runsVerifyChecks(command: string): boolean {
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return true
   return statements.some(({ words, script }) => {
-    const scriptAt = words.findIndex((word, i) => word !== '[' && word !== '[[' && !prefixAssignment(words, i) && expand(word).some(value => VERIFY_PY.test(value) || globNames(value, VERIFY_SCRIPT)))
+    const { at: scriptAt, ambiguous } = findScriptAt(words, VERIFY_SCRIPT, VERIFY_PY, expand)
     const launcher = runsParallel(words, expand) || hasXargs(words, expand)
     // Not a word of its own: `checks` or `gate` in a script that also names verify.py may reach it (`echo … | xargs python3`),
-    // and xargs/parallel launching `-m verify` may supply `checks` or `gate` externally.
+    // and `-m verify` is refused outright.
     if (scriptAt < 0) {
-      if (launcher && (runsModule(words, 'verify', expand) || launches(words, VERIFY_SCRIPT, script) !== undefined)) return true
-      return (NAMES_VERIFY.test(script) || runsModule(shellWords(script), 'verify')) && CHECKS_OR_GATE.test(script) && launches(words, VERIFY_SCRIPT, script) !== undefined
+      if ((ambiguous || runsModule(words, 'verify', expand) || (launcher && launches(words, VERIFY_SCRIPT, script) !== undefined)) &&
+          launches(words, VERIFY_SCRIPT, script) !== undefined) return true
+      return NAMES_VERIFY.test(script) && CHECKS_OR_GATE.test(script) && launches(words, VERIFY_SCRIPT, script) !== undefined
     }
     if (launches(words.map((word, i) => i === scriptAt ? VERIFY_SCRIPT : word), VERIFY_SCRIPT) === undefined) return false
     // GNU parallel and xargs may supply or substitute the action (`parallel ... ::: checks`, `xargs -I A ... A`).
@@ -1247,8 +1285,9 @@ const PATHSPEC_FROM_FILE = '--pathspec-from-file'
 const IN_PLACE_LONG = '--in-place'
 // Stands for the edited file's name in an in-place backup suffix ("-i'bak/*'").
 const BACKUP_NAME = '*'
-// sed's and perl's letters that take the rest of their cluster as a value: an `i` after one is part of it (`-fscript.sed`, `-Mstrict`).
-const VALUE_LETTERS = 'efIMm'
+// sed's and perl's letters that take the rest of their cluster as a value: an `i` after one is part of it (`-fscript.sed`, `-Mstrict`, `-E'...'`).
+const SED_VALUE_LETTERS = 'efIMm'
+const PERL_VALUE_LETTERS = 'eEfIMm'
 const DIR_COMMANDS = new Set(['cd', 'pushd', 'popd'])
 // Ends a command's options: every word after it is an operand.
 const END_OF_OPTIONS = '--'
@@ -1349,10 +1388,6 @@ const FIND_RUNS = /^-(?:exec|execdir|ok|okdir)$/
 // Where find's expression starts, after its folders. Matches "-name", "(", "!"; rejects "src" and "./a".
 // https://regex101.com/?flavor=javascript&regex=%5E%5B-%28%21%5D&flags=gm&testString=-name%0A%28%0A%21%0Asrc%0A.%2Fa
 const FIND_EXPRESSION = /^[-(!]/
-// `env` or `sudo` told to run in another folder. Matches "env -C /x rm a", "sudo -D /x rm a", "/usr/bin/env --chdir=/x ls";
-// rejects "env A=1 rm a" and "sudo rm a".
-// https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5B%5Cs%2F%5D%29%28%3F%3Aenv%7Csudo%29%5Cs%28%3F%3A%5B%5E%3B%26%7C%5D%2A%5Cs%29%3F%28%3F%3A-%5BA-Za-z%5D%2A%5BCD%5D%7C--chdir%29&flags=gm&testString=env%20-C%20%2Fx%20rm%20a%0Asudo%20-D%20%2Fx%20rm%20a%0A%2Fusr%2Fbin%2Fenv%20--chdir%3D%2Fx%20ls%0Aenv%20A%3D1%20rm%20a%0Asudo%20rm%20a
-const WRAPPER_CHDIR = /(?:^|[\s/])(?:env|sudo)\s(?:[^;&|]*\s)?(?:-[A-Za-z]*[CD]|--chdir)/
 // A command that sets TMPDIR, so `$TMPDIR` is wherever it says. Matches "TMPDIR=/x rm a", "export TMPDIR=."; rejects "$TMPDIR/a".
 // https://regex101.com/?flavor=javascript&regex=%5CbTMPDIR%3D&flags=gm&testString=TMPDIR%3D%2Fx%20rm%20a%0Aexport%20TMPDIR%3D.%0A%24TMPDIR%2Fa
 const SETS_TMPDIR = /\bTMPDIR=/
@@ -1474,23 +1509,25 @@ function decodeShellWord(word: string): { value: string; unreadable: boolean } {
   return { value, unreadable }
 }
 
-/** Where the double-quoted text that opens at START ends, or the end of TEXT when it never closes. */
-function afterDoubleQuoted(text: string, start: number): number {
-  for (let j = start + 1; j < text.length; j++) {
-    if (text[j] === '\\') j++
-    else if (text[j] === '"') return j + 1
-  }
-  return text.length
-}
-
-/** Where the quoted or escaped text that starts at I ends; I itself when nothing there is quoted. */
+/** Where the quoted or escaped text that starts at I ends, -1 when unclosed, or I itself when nothing there is quoted. */
 function afterQuoted(text: string, i: number): number {
   const ch = text[i]!
-  if (ch === '\\') return i + 1 < text.length ? i + 2 : i
-  if (ch === '"') return afterDoubleQuoted(text, i)
+  if (ch === '#' && (i === 0 || /[\s;&|()]/.test(text[i - 1]!))) {
+    const nl = text.indexOf('\n', i + 1)
+    return nl < 0 ? text.length : nl + 1
+  }
+  if (ch === '\\') return i + 1 < text.length ? i + 2 : -1
+  if (ch === '"') {
+    const end = quoteEnd(text, i)
+    return end < 0 ? -1 : end + 1
+  }
+  if (ch === '$' && text[i + 1] === "'") {
+    const end = ansiQuoteEnd(text, i + 1)
+    return end < 0 ? -1 : end + 1
+  }
   if (ch !== "'") return i
   const end = text.indexOf("'", i + 1)
-  return end < 0 ? text.length : end + 1
+  return end < 0 ? -1 : end + 1
 }
 
 /** The redirection that writes a file at the head of REST: all of it, and the word it writes. `>&2` and `>&-` write none. */
@@ -1503,12 +1540,13 @@ function redirectionAt(rest: string): { text: string; word: string } | undefined
   return word === undefined ? undefined : { text: operator + word, word }
 }
 
-/** Extract redirection targets outside quotes, handling both spaced and adjacent redirections (e.g. `x>file`). */
-function scanRedirectTargets(text: string): string[] {
+/** Extract redirection targets outside quotes, handling both spaced and adjacent redirections (e.g. `x>file`), failing closed on unclosed quotes. */
+function scanRedirectTargets(text: string): { targets: string[]; unreadable: boolean } {
   const targets: string[] = []
   let i = 0
   while (i < text.length) {
     const next = afterQuoted(text, i)
+    if (next < 0) return { targets, unreadable: true }
     const found = next > i ? undefined : redirectionAt(text.slice(i))
     // A digit before `>` belongs to the redirection ("2>log") unless the match took it itself: "x2>log" writes "log" from "2>".
     if (found && (i === 0 || !DIGIT.test(text[i - 1]!) || LEADING_DIGIT.test(found.text))) {
@@ -1516,7 +1554,7 @@ function scanRedirectTargets(text: string): string[] {
       i += found.text.length
     } else i = Math.max(next, i + 1)
   }
-  return targets
+  return { targets, unreadable: false }
 }
 
 /**
@@ -1561,7 +1599,9 @@ function resolveBashTarget(word: string, dirs: ReadonlySet<string | undefined>, 
  */
 function commandWriteOperands(words: readonly string[]): { operands: string[]; unreadable: boolean } {
   const at = executableIndex(words)
-  const found = words[at] === undefined ? undefined : writeOperands(baseName(words[at]), words.slice(at + 1))
+  const cmd = words[at] === undefined ? undefined : baseName(words[at])
+  if (cmd !== undefined && RUNNERS.has(cmd) && !PREFIXES.has(cmd)) return { operands: [], unreadable: true }
+  const found = cmd === undefined ? undefined : writeOperands(cmd, words.slice(at + 1))
   const fromStdin = words.slice(0, at).some(w => PREFIXES.get(baseName(w))?.fromStdin)
   return { operands: found ?? [], unreadable: fromStdin && found !== undefined }
 }
@@ -1620,9 +1660,10 @@ function destinations(cmd: string, rest: readonly string[]): string[] {
   const into = values.get('-t') ?? values.get('--target-directory')
   // `install -d` makes every folder it names.
   if (into === undefined && cmd === 'install' && rest.some(w => INSTALL_DIRECTORIES.test(w) || w === '--directory')) return operands
-  const sources = into === undefined ? operands.slice(0, -1) : operands
-  const dest = into ?? operands.at(-1)
-  if (dest === undefined || (into === undefined && operands.length < 2)) return []
+  const singleLn = cmd === 'ln' && into === undefined && operands.length === 1
+  const sources = singleLn || into !== undefined ? operands : operands.slice(0, -1)
+  const dest = singleLn ? '.' : (into ?? operands.at(-1))
+  if (dest === undefined || (!singleLn && into === undefined && operands.length < 2)) return []
   // A glob or variable in a source's name stays in the word, so the target is read as unreadable.
   const landed = sources.map(src => `${dest.replace(TRAILING_SLASHES, '')}/${baseName(src.replace(TRAILING_SLASHES, ''))}`)
   const trees = cmd === 'mv' || (cmd === 'cp' && rest.some(w => RECURSIVE.test(w)))
@@ -1672,10 +1713,10 @@ function editedInPlace(rest: readonly string[], isSed = false): string[] | undef
   // BSD sed's `-i ''`: the empty word is the backup suffix, not the script.
   const words = rest.filter((w, j) => !(w === '' && rest[j - 1] === '-i'))
   if (!words.some(w => IN_PLACE.test(w) || w.startsWith('--in-place'))) return undefined
-  const { operands, values } = splitOptions(words, ['-e', '-f', '--expression', '--file'], IN_PLACE_LETTER)
+  const { operands, values } = splitOptions(words, isSed ? ['-e', '-f', '--expression', '--file'] : ['-e', '-E', '-f', '--expression', '--file'], IN_PLACE_LETTER)
   // Without an option that gives the script, the first operand is the script.
   const files = values.size ? operands : operands.slice(1)
-  const suffixes = words.map(inPlaceSuffix).filter(s => s !== undefined)
+  const suffixes = words.map(w => inPlaceSuffix(w, isSed)).filter(s => s !== undefined)
   const attached = suffixes.flatMap(suffix => files.flatMap(file => backupsOf(file, suffix)))
   return [...files, ...attached, ...(isSed ? bsdBackups(rest, operands, values.size > 0) : [])]
 }
@@ -1698,12 +1739,13 @@ function bsdBackups(words: readonly string[], operands: readonly string[], hasSc
 }
 
 /** The backup suffix an in-place option word gives (`-i.bak`, `--in-place=.orig`), or undefined when it gives none. */
-function inPlaceSuffix(word: string): string | undefined {
+function inPlaceSuffix(word: string, isSed = false): string | undefined {
   const equals = word.indexOf('=')
   if (word.startsWith(IN_PLACE_LONG)) return equals < 0 ? undefined : word.slice(equals + 1) || undefined
   if (!IN_PLACE.test(word)) return undefined
   const at = word.indexOf(IN_PLACE_LETTER)
-  if (word.slice(1, at).split('').some(letter => VALUE_LETTERS.includes(letter))) return undefined
+  const valueLetters = isSed ? SED_VALUE_LETTERS : PERL_VALUE_LETTERS
+  if (word.slice(1, at).split('').some(letter => valueLetters.includes(letter))) return undefined
   return word.slice(at + 1) || undefined
 }
 
@@ -1723,6 +1765,10 @@ function gitPathsUnread(isElsewhere: boolean, args: readonly string[], files: re
   return isElsewhere || args.some(w => w.startsWith(PATHSPEC_FROM_FILE)) || files.some(f => f.startsWith(PATHSPEC_MAGIC))
 }
 
+const GIT_GLOBAL_VALUED = new Set([
+  '-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--exec-path', '--super-prefix', '--attr-source', '--list-cmds',
+])
+
 /**
  * The files a git command rewrites or removes by name: `checkout <paths>` with or without `--`, `restore`, `rm`, `mv`. One that takes
  * the whole work tree (`reset --hard`, `stash`, `clean`, `checkout .`) writes files no word names: unreadable, so refused.
@@ -1731,8 +1777,9 @@ function gitFiles(rest: readonly string[]): string[] | undefined {
   let at = 0
   let isElsewhere = false
   for (; at < rest.length && rest[at]!.startsWith('-'); at++) {
-    if (GIT_ELSEWHERE.test(rest[at]!)) isElsewhere = true
-    if (rest[at] === '-C' || rest[at] === '-c') at++
+    const tok = rest[at]!
+    if (GIT_ELSEWHERE.test(tok)) isElsewhere = true
+    if (GIT_GLOBAL_VALUED.has(tok)) at++
   }
   const sub = rest[at]
   const args = rest.slice(at + 1)
@@ -1822,12 +1869,12 @@ function cdFolder(from: string | undefined, to: string): string | undefined {
   return `/${parts.join('/')}`
 }
 
-/** Whether a statement may change the folder its shell is in: `cd`, `pushd`, `popd` anywhere in it, `env -C`, `sudo -D`. */
+/** Whether a statement may change the folder its shell is in: `cd`, `pushd`, `popd` anywhere in it, `env -C`, `sudo -D`/`-i`/`--login`. */
 function changesDir(stmt: Statement): boolean {
-  // `unwrap` takes `env -C dir` off with its option, so the wrapper is looked for in the text itself.
-  if (DIR_CHANGE.test(stmt.text) || WRAPPER_CHDIR.test(stmt.text)) return true
-  const words = shellWords(unwrap(stmt.text).text)
-  return DIR_COMMANDS.has(baseName(words[executableIndex(words)]))
+  if (DIR_CHANGE.test(stmt.text)) return true
+  const words = withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text)).words
+  const { at, changesDir: wrapperChdir } = scanPrefixes(words)
+  return wrapperChdir || DIR_COMMANDS.has(baseName(words[at]))
 }
 
 /**
@@ -1907,9 +1954,11 @@ const NOTHING_READ: Written = { targets: [], trees: [], folders: [], names: [], 
 /** What one statement writes from DIRS: its redirections, then the operands of its command. */
 function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Written {
   if (stmt.unread) return NOTHING_READ
-  const redirected = wordsWrite(scanRedirectTargets(stmt.text), dirs, tmpDir)
+  const redir = scanRedirectTargets(stmt.text)
+  if (redir.unreadable) return NOTHING_READ
+  const redirected = wordsWrite(redir.targets, dirs, tmpDir)
   if (boardCalls(stmt.text).length && !hasOutputRedirect(stmt.text)) return redirected
-  const found = commandWriteOperands(withoutRedirects(shellWords(closesAfter(unwrap(stmt.text).text).text)).words)
+  const found = commandWriteOperands(withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text)).words)
   const operands = wordsWrite(found.operands, dirs, tmpDir, { quotedTmpDir: quotesTmpDir(stmt.text) })
   return {
     targets: [...redirected.targets, ...operands.targets],
@@ -1937,7 +1986,9 @@ function leadingFolders(top: readonly Statement[], cwd: string, tmpDir: string):
     const stmt = top[lead]!
     const to = plainCd(stmt, tmpDir)
     if (to === undefined) break
-    found.push(wordsWrite(scanRedirectTargets(stmt.text), dirs, tmpDir))
+    const redir = scanRedirectTargets(stmt.text)
+    const redirWords = wordsWrite(redir.targets, dirs, tmpDir)
+    found.push(redir.unreadable ? { ...redirWords, unreadable: true } : redirWords)
     // A `cd` after `||` is skipped when the one before it worked: the shell may still be where it was.
     const moved = new Set([...[...dirs].map(d => cdFolder(d, to)), ...(top[lead - 1]?.next === '||' ? dirs : [])])
     if (stmt.next === '&&') {

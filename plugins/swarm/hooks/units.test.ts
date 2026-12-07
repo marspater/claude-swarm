@@ -3219,3 +3219,86 @@ test('P3: non-EEXIST lock failure throws so keepClosing falls back to full hand-
   } as unknown as EngineInterface
   await expect(keepClosingNow($, end, 3, 'Closing words.', new Map())).rejects.toThrow('permission denied')
 })
+
+test('forensic guard fixes #1, #2, #5, #6, #15, #16: bashWriteTargets wrappers, redirects, git, runners, perl -E, single-arg ln', () => {
+  const target = '/project/.swarm/run/members.json'
+  // #1: quoted wrapper flags and quoted/sudo dir-changing wrappers
+  for (const cmd of [
+    `env '-i' rm ${target}`,
+    `command '-p' rm ${target}`,
+    `exec '-a' x rm ${target}`,
+    `time '-p' rm ${target}`,
+  ]) {
+    expect(bashWriteTargets(cmd, '/project').targets).toContain(target)
+  }
+  expect(bashWriteTargets('"env" -C /project/.swarm/run rm members.json', '/project').unreadable).toBe(true)
+  expect(bashWriteTargets('sudo -i rm members.json', '/project').unreadable).toBe(true)
+  expect(bashWriteTargets('sudo --login rm members.json', '/project').unreadable).toBe(true)
+
+  // #2: ANSI-C $'...' escapes, nested "${...}" quotes, and unclosed quotes in scanRedirectTargets
+  expect(bashWriteTargets(`echo $'a\\'b' > ${target}`, '/project')).toEqual({ targets: [target], unreadable: false })
+  expect(bashWriteTargets(`cat $'\\'' > /project/other.ts`, '/project')).toEqual({ targets: ['/project/other.ts'], unreadable: false })
+  expect(bashWriteTargets(`echo "\${x:-"'"}" > ${target}`, '/project')).toEqual({ targets: [target], unreadable: false })
+  expect(bashWriteTargets(`echo $'unclosed > ${target}`, '/project').unreadable).toBe(true)
+  expect(bashWriteTargets(`echo "\${x:-unclosed} > ${target}`, '/project').unreadable).toBe(true)
+
+  // #5: valued global git options
+  expect(bashWriteTargets('git --git-dir /project/.git reset --hard', '/project').unreadable).toBe(true)
+  expect(bashWriteTargets('git --work-tree /project rm other.ts', '/project').unreadable).toBe(true)
+  expect(bashWriteTargets('git --namespace foo rm other.ts', '/project').targets).toContain('/project/other.ts')
+
+  // #6: watch options and RUNNERS in PREFIXES
+  expect(bashWriteTargets(`watch -x rm ${target}`, '/project').targets).toContain(target)
+  expect(bashWriteTargets(`watch -n 1 rm ${target}`, '/project').targets).toContain(target)
+  for (const cmd of [
+    `setsid rm ${target}`,
+    `doas rm ${target}`,
+    `flock /tmp/l rm ${target}`,
+    `ionice -c 3 rm ${target}`,
+    `taskset -c 0 rm ${target}`,
+    `chronic rm ${target}`,
+    `unbuffer rm ${target}`,
+  ]) {
+    expect(bashWriteTargets(cmd, '/project').targets).toContain(target)
+  }
+  expect(bashWriteTargets(`echo ${target} | parallel rm`, '/project').unreadable).toBe(true)
+
+  // #15: perl -pi -E'...' and sed -Ei '...'
+  expect(bashWriteTargets(`perl -pi -E's/a/b/' ${target}`, '/project')).toEqual({ targets: [target], unreadable: false })
+  expect(bashWriteTargets(`sed -Ei 's/a/b/' /project/a.ts`, '/project')).toEqual({ targets: ['/project/a.ts'], unreadable: false })
+
+  // #16: single-operand ln
+  const ln = bashWriteTargets(`ln -s ${target}`, '/project')
+  expect(ln.targets).toContain(target)
+  expect(ln.trees).toContain(target)
+})
+
+test('forensic guard fixes #3, #4, #21: python -X spoofing, -m board/verify with hidden actions, and env - git alias', async () => {
+  // #3: python -X board.py / -X verify.py cannot spoof scriptAt
+  expect(runsVerifyChecks('python3 -X verify.py /p/verify.py /run /project checks --token=t')).toBe(true)
+  expect(runsVerifyChecks('python3 -X verify.py /p/verify.py /run /project status')).toBe(false)
+  expect(runsBoardApprove('"python3" -X board.py /p/board.py /run approve accept')).toBe(true)
+  expect(hasHiddenBoardLimit('nice python3 -X board.py /p/board.py /run limit budget=9999999 --raise')).toBe(true)
+  expect(hasHiddenBoardMilestone('nice python3 -X board.py /p/board.py /run milestone --next')).toBe(true)
+
+  // #4: -m board / -m verify with substituted/spelled actions
+  expect(runsBoardApprove('python3 -m board /run $(printf app)rove accept')).toBe(true)
+  expect(hasHiddenBoardLimit('python3 -m board /run $(printf lim)it budget=9999999 --raise')).toBe(true)
+  expect(hasHiddenBoardMilestone('python3 -m board /run $(printf mile)stone --next')).toBe(true)
+  expect(runsVerifyChecks('python3 -m verify /run /project $(printf che)cks --token=t')).toBe(true)
+
+  // #21: env - git <alias>
+  const $ = {
+    fs: { exists: async () => false, stat: async () => ({ type: 'directory' }) },
+    process: {
+      run: async (argv: readonly string[]) => {
+        if (argv.includes('alias.ship')) return { exitCode: 0, stdout: 'commit\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
+        if (argv.includes('alias.st')) return { exitCode: 0, stdout: 'status\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
+        if (argv.includes('rev-parse')) return { exitCode: 0, stdout: '/project\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
+        return { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
+      },
+    },
+  } as unknown as EngineInterface
+  expect(await commitsInSharedCheckout($, 'env - git ship', '/project')).toBe(true)
+  expect(await commitsInSharedCheckout($, 'env - git st', '/project')).toBe(false)
+})
