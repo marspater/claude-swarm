@@ -4522,12 +4522,12 @@ class LandingDataLoss(unittest.TestCase):
             with journal.open("ab") as f:
                 f.write(b'{"seq":')  # a record its writer is still appending
             cut = journal.read_bytes()
-            os.chmod(board / ".lock", 0o444)
+            os.chmod(board / ".lock", 0o400)
             try:
                 # A real process: the lock it falls back to is the shared one, which other readers hold with it.
                 subprocess.run([*post, "attention", "--json"], capture_output=True, text=True)
             finally:
-                os.chmod(board / ".lock", 0o644)
+                os.chmod(board / ".lock", 0o600)
             assert journal.read_bytes() == cut
 
     def test_a_pointer_that_never_had_a_registration_survives_another_change_to_gitmodules(self):

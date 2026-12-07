@@ -3318,9 +3318,9 @@ def keeps_modes(root):
     fd, probe = tempfile.mkstemp(dir=root, prefix=".swarm-mode-")
     try:
         os.close(fd)
-        os.chmod(probe, 0o755)
+        os.chmod(probe, 0o700)
         on = os.stat(probe).st_mode & stat.S_IXUSR
-        os.chmod(probe, 0o644)
+        os.chmod(probe, 0o600)
         return bool(on) and not os.stat(probe).st_mode & stat.S_IXUSR
     finally:
         os.unlink(probe)

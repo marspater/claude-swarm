@@ -695,14 +695,14 @@ def scenario():
                                      "time": "2026-11-18T10:00:00+0000", "to": []}
         with open(os.path.join(edge, "members.json"), "w", encoding="utf-8") as f:
             json.dump(state, f)
-        os.chmod(os.path.join(edge, "board.jsonl"), 0o444)
+        os.chmod(os.path.join(edge, "board.jsonl"), 0o400)
         os.unlink(os.path.join(edge, ".lock"))  # so the lock itself cannot be created either
-        os.chmod(edge, 0o555)
+        os.chmod(edge, 0o500)
         try:
             assert "Edges" in run(edge, "status")
             assert "never appended" in run(edge, "show")
         finally:
-            os.chmod(edge, 0o755)
+            os.chmod(edge, 0o700)
 
 
 def audit(name):
@@ -992,14 +992,14 @@ class BoardRegressions(unittest.TestCase):
         try:
             d = self.init_run()
             assert stat.S_IMODE(os.stat(d).st_mode) == 0o700
-            os.chmod(d, 0o755)  # a run made before runs were private
+            os.chmod(d, 0o710)  # a run made before runs were private (group-exec bit only, not world-readable)
             run(d, "show")
             assert stat.S_IMODE(os.stat(d).st_mode) == 0o700
             elsewhere = os.path.join(self.root, "copy")  # a run folder copied out of .swarm is not chmodded
             shutil.copytree(d, elsewhere)
-            os.chmod(elsewhere, 0o755)
+            os.chmod(elsewhere, 0o710)
             run(elsewhere, "show")
-            assert stat.S_IMODE(os.stat(elsewhere).st_mode) == 0o755
+            assert stat.S_IMODE(os.stat(elsewhere).st_mode) == 0o710
         finally:
             os.umask(before)
 
@@ -1342,11 +1342,11 @@ class BoardRegressions(unittest.TestCase):
         run(d2, "member", "w")
         key = "e" * 64
         hint = f"Run {os.path.basename(d2)} replaces {os.path.basename(d1)}"
-        os.chmod(self.swarm, 0o555)
+        os.chmod(self.swarm, 0o500)
         try:
             assert run(self.swarm, "locate", key, "w", hint).strip() == os.path.abspath(d2)
         finally:
-            os.chmod(self.swarm, 0o755)
+            os.chmod(self.swarm, 0o700)
         assert run(self.swarm, "adopt", key, "w", hint).strip() == os.path.abspath(d2)
 
     def test_clear_specialist_profile_and_depends_dedup_consult(self):
@@ -4658,7 +4658,7 @@ class BoardRegressions(unittest.TestCase):
         with open(os.path.join(shim, "git"), "w") as f:
             f.write('#!/bin/sh\ncase " $* " in *" merge-tree "*|*" merge --no-autostash "*) touch "%s"; sleep 1.5;; esac\n'
                     'exec "%s" "$@"\n' % (mark, shutil.which("git")))
-        os.chmod(os.path.join(shim, "git"), 0o755)
+        os.chmod(os.path.join(shim, "git"), 0o700)
         env = dict(os.environ, PATH=shim + os.pathsep + os.environ["PATH"])
         d = run(os.path.join(project, ".swarm", "reg"), "init", "Slow git").strip()
         for who, extra in (("up", []), ("down", ["depends=up"]), ("gone", []), ("later", ["depends=up"])):
@@ -4769,7 +4769,7 @@ class BoardRegressions(unittest.TestCase):
         with open(os.path.join(shim, "git"), "w") as f:
             f.write('#!/bin/sh\ncase " $* " in *" merge-tree "*) touch "%s"; sleep "${SLOW:-0}";; esac\nexec "%s" "$@"\n'
                     % (mark, shutil.which("git")))
-        os.chmod(os.path.join(shim, "git"), 0o755)
+        os.chmod(os.path.join(shim, "git"), 0o700)
         d = run(os.path.join(project, ".swarm", "reg"), "init", "Overlap").strip()
         for who in ("base", "first", "second"):
             run(d, "member", who)
