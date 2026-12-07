@@ -1344,8 +1344,10 @@ def recorded_group(pgid, written):
         return False
     now = time.time()  # before ps: a slow ps must not make the leader look younger
     try:
-        elapsed = subprocess.run(["ps", "-o", "etime=", "-p", str(pgid)], capture_output=True, text=True,
-                                 stdin=subprocess.DEVNULL).stdout.strip()
+        # Every process, looked up here: PGID was read from a file, so it is never an argument.
+        listed = subprocess.run(["ps", "-A", "-o", "pid=,etime="], capture_output=True, text=True,
+                                stdin=subprocess.DEVNULL).stdout
+        elapsed = dict(line.split() for line in listed.splitlines() if len(line.split()) == 2).get(str(pgid), "")
         days, _, clock = elapsed.rpartition("-")
         seconds = int(days or 0) * 86400 + sum(int(part) * 60 ** i for i, part in enumerate(reversed(clock.split(":"))))
     except (OSError, ValueError):  # no such process, or ps could not say
