@@ -181,6 +181,69 @@ def _walked_files(root, nested):
     return files
 
 
+DEP_SKIP_DIRS = {".cache", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+
+
+def _hash_dep_dir(update, root_dir):
+    """Fast metadata fingerprint of a --symlink dependency directory, skipping ephemeral cache subdirs."""
+    try:
+        root_stat = os.stat(root_dir)
+    except OSError:
+        update(b"missing\0")
+        return
+    if not stat.S_ISDIR(root_stat.st_mode):
+        update(b"notdir\0" + root_stat.st_mode.to_bytes(4, "big") + root_stat.st_size.to_bytes(8, "big")
+               + root_stat.st_mtime_ns.to_bytes(8, "big", signed=True))
+        return
+    stack = [(os.fspath(root_dir), b"")]
+    while stack:
+        dirpath, rel_prefix = stack.pop()
+        try:
+            with os.scandir(dirpath) as it:
+                items = sorted(it, key=lambda e: e.name)
+        except OSError:
+            update(b"unreadable\0" + rel_prefix + b"\0")
+            continue
+        subdirs = []
+        for entry in items:
+            name_bytes = os.fsencode(entry.name)
+            rel = name_bytes if not rel_prefix else rel_prefix + b"/" + name_bytes
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                update(b"err\0" + rel + b"\0")
+                continue
+            mode = st.st_mode
+            if stat.S_ISLNK(mode):
+                try:
+                    link_target = os.fsencode(os.readlink(entry.path))
+                except OSError:
+                    link_target = b""
+                update(b"l\0" + rel + b"\0" + mode.to_bytes(4, "big") + link_target + b"\0")
+            elif stat.S_ISDIR(mode):
+                if entry.name in DEP_SKIP_DIRS:
+                    continue
+                update(b"d\0" + rel + b"\0" + mode.to_bytes(4, "big"))
+                subdirs.append((entry.path, rel))
+            else:
+                update(b"f\0" + rel + b"\0" + mode.to_bytes(4, "big") + st.st_size.to_bytes(8, "big")
+                       + st.st_mtime_ns.to_bytes(8, "big", signed=True))
+        for subdir in reversed(subdirs):
+            stack.append(subdir)
+
+
+def symlink_digest(symlinks, link_from):
+    """Fast metadata fingerprint of --symlink dependency directories under LINK_FROM."""
+    if not symlinks or not link_from:
+        return None
+    digest = hashlib.sha256()
+    base = Path(link_from)
+    for name in sorted(symlinks):
+        digest.update(b"symlink-dep\0" + os.fsencode(name) + b"\0")
+        _hash_dep_dir(digest.update, base / name)
+    return digest.hexdigest()
+
+
 def _links_left(project, rel_prefix, names, link_from):
     """Of the --symlink NAMES of a candidate's checkout: those still the link Swarm made, as Git names them from its
     root, under which PROJECT lies at REL_PREFIX, and those gone or replaced."""
@@ -1403,7 +1466,7 @@ def candidate_record(run, identifier, project, work, mode, placed, checks, class
         "partial": subset is not None, "members": sorted(recorded), "baseline": baseline,
         # The policy it was prepared under: a later `limit detached_checks=` takes effect at the next candidate.
         "detached": detached(load_state(run)),
-        **({"symlinks": list(symlinks)} if symlinks else {}),
+        **({"symlinks": list(symlinks), "symlink_digest": symlink_digest(symlinks, project)} if symlinks else {}),
     }
     if allowed:  # the record of what the coordinator let through, for the verifier's report and the export
         candidate["allowed"] = list(allowed)
@@ -1446,6 +1509,8 @@ def unchanged_since(project, mode, previous, candidate, commit, recorded):
                 and (previous.get("exact") is None
                      or source_digest(Path(previous["path"]), skip_untracked=previous_symlinks,
                                     link_from=previous.get("project")) == previous["exact"])
+                and (previous.get("symlink_digest") is None
+                     or symlink_digest(previous_symlinks, previous.get("project")) == previous["symlink_digest"])
                 # Every writer's commit, one registered since included: equal trees hold no empty commit.
                 and all(git(project, "merge-base", "--is-ancestor", revision, previous["commit"], optional=True)
                         is not None for _, revision in recorded.values() if revision))
@@ -1812,15 +1877,25 @@ def descendant_groups(pid):
     return descendant_snapshot(pid)[1]
 
 
+MAX_CLEANUP_RESCANS = 3
+
+
 def cleanup(process):
-    # ponytail: descendants that left the group are found by a snapshot taken now; one already orphaned
-    # to init, or started after the snapshot, is not reached.
+    """Best-effort termination of PROCESS's process group and reachable descendants.
+
+    Snapshots descendants before signaling, sends SIGTERM then SIGKILL to both
+    process groups and individual PIDs, and performs a short bounded re-scan
+    loop in each phase to catch children spawned right around the snapshot.
+
+    OS-level limitation: processes that have already daemonized (created a new
+    session/process group) and been reparented to init/PID 1 before the snapshot
+    cannot be discovered via PPID traversal and may outlive cleanup.
+    """
     # A second signal must not cut the cleanup short, the snapshot below included: they are ignored until the
     # groups are gone. The caller's finally restores the previous handlers.
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, signal.SIG_IGN)
-    pids, groups = descendant_snapshot(process.pid)
-    pids.add(process.pid)
+    _, groups = descendant_snapshot(process.pid)
     groups.add(process.pid)
 
     def pid_alive(pid):
@@ -1857,18 +1932,30 @@ def cleanup(process):
                 except (ProcessLookupError, PermissionError):
                     pass
 
-    def wait_gone(deadline):
-        while (not all(group_gone(g) for g in groups) or any(pid_alive(p) for p in pids)) and time.monotonic() < deadline:
+    def wait_gone(deadline, target_pids):
+        while (not all(group_gone(g) for g in groups) or any(pid_alive(p) for p in target_pids)) and time.monotonic() < deadline:
             time.sleep(0.02)
 
-    # Each signal goes to the descendants a snapshot taken at that moment lists, never to a number read earlier: its
-    # process may have exited since and the number been given to another, which the signal would end.
+    def terminate_phase(sig):
+        # Each signal goes to the descendants a snapshot taken at that moment lists, never to a number read earlier:
+        # its process may have exited since and the number been given to another, which the signal would end.
+        phase_pids, more = descendant_snapshot(process.pid)
+        phase_pids.add(process.pid)
+        groups.update(more)
+        signal_all(phase_pids, groups, sig)
+        for _ in range(MAX_CLEANUP_RESCANS):
+            fresh_pids, fresh_groups = descendant_snapshot(process.pid)
+            extra_pids = fresh_pids - phase_pids
+            extra_groups = fresh_groups - groups
+            if not extra_pids and not extra_groups:
+                break
+            phase_pids.update(extra_pids)
+            groups.update(extra_groups)
+            signal_all(extra_pids, extra_groups, sig)
+        wait_gone(time.monotonic() + 0.5, phase_pids)
+
     for number in (signal.SIGTERM, signal.SIGKILL):
-        pids, more = descendant_snapshot(process.pid)
-        pids.add(process.pid)
-        groups |= more
-        signal_all(pids, groups, number)
-        wait_gone(time.monotonic() + 0.5)
+        terminate_phase(number)
     pids = descendant_snapshot(process.pid)[0] | {process.pid}
 
     survivors = sorted(p for p in pids if pid_alive(p))
@@ -2723,6 +2810,8 @@ def dirty(candidate, untracked_before):
     symlinks = candidate.get("symlinks") or ()
     if source_digest(work, pointers=isolated, skip_untracked=symlinks,
                      link_from=candidate.get("project")) != candidate["digest"]:
+        return True
+    if candidate.get("symlink_digest") is not None and symlink_digest(symlinks, candidate.get("project")) != candidate["symlink_digest"]:
         return True
     return candidate.get("exact") is not None and source_digest(work, skip_untracked=symlinks,
                                                                 link_from=candidate.get("project")) != candidate["exact"]

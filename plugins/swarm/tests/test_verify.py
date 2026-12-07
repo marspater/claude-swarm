@@ -4727,6 +4727,66 @@ class LandingDataLoss(unittest.TestCase):
         finally:
             sys.path.remove(str(SCRIPTS))
 
+    def test_cleanup_rescans_and_signals_descendant_spawned_around_snapshot(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        import io
+        sys.path.insert(0, str(SCRIPTS))
+        try:
+            import verify
+            # Call 1: initial group seed; Call 2: SIGTERM initial snapshot; Call 3: SIGTERM rescan sees pid 12!
+            snapshots = iter([
+                ({10}, {10}),
+                ({10, 11}, {10, 11}),
+                ({10, 11, 12}, {10, 11, 12}),
+                ({10, 11, 12}, {10, 11, 12}),
+                ({10, 11, 12}, {10, 11, 12}),
+                ({10, 11, 12}, {10, 11, 12}),
+                ({10, 11, 12}, {10, 11, 12}),
+            ])
+            proc = SimpleNamespace(pid=10, poll=lambda: 0, wait=lambda **_k: 0)
+            killed_pids, killed_pgs = [], []
+            dead_pids, dead_pgs = set(), set()
+
+            def fake_kill(pid, sig):
+                killed_pids.append((pid, sig))
+                if sig == 0:
+                    if pid in dead_pids:
+                        raise ProcessLookupError
+                    return
+                dead_pids.add(pid)
+
+            def fake_killpg(pg, sig):
+                killed_pgs.append((pg, sig))
+                if sig == 0:
+                    if pg in dead_pgs:
+                        raise ProcessLookupError
+                    return
+                dead_pgs.add(pg)
+
+            clock = [0.0]
+
+            def fake_sleep(dt):
+                clock[0] += dt
+
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                self.addCleanup(signal.signal, number, signal.getsignal(number))
+            err = io.StringIO()
+            with contextlib.ExitStack() as patches:
+                for patch in (mock.patch.object(verify, "descendant_snapshot", side_effect=lambda _pid: next(snapshots, ({10, 11, 12}, {10, 11, 12}))),
+                              mock.patch.object(verify.os, "kill", side_effect=fake_kill),
+                              mock.patch.object(verify.os, "killpg", side_effect=fake_killpg),
+                              mock.patch.object(verify.time, "monotonic", side_effect=lambda: clock[0]),
+                              mock.patch.object(verify.time, "sleep", side_effect=fake_sleep),
+                              mock.patch.object(verify.sys, "stderr", err)):
+                    patches.enter_context(patch)
+                verify.cleanup(proc)
+            assert (12, signal.SIGTERM) in killed_pids, killed_pids
+            assert (12, signal.SIGTERM) in killed_pgs, killed_pgs
+            assert err.getvalue() == "", err.getvalue()
+        finally:
+            sys.path.remove(str(SCRIPTS))
+
 
 class DetachedChecks(unittest.TestCase):
     """`verify.py … checks`: a candidate's checks run by the board's waiter with no verifier, the outcome recorded as
@@ -6143,6 +6203,60 @@ class M4VerifyTests(unittest.TestCase):
         run(sys.executable, SCRIPTS / "board.py", d, "member", "v", "role=verifier")
         out = run(sys.executable, SCRIPTS / "verify.py", d, proj, "test", prep_base["candidate"], "v")
         assert "VERIFIED" in out, out
+
+    def test_detached_checks_detect_symlink_dependency_mutation_as_dirty(self):
+        def setup_linked(name, check_cmd):
+            proj_str, d, git = self._git_project("detached_checks=off")
+            proj = Path(proj_str)
+            (proj / ".gitignore").write_text(".swarm\nnode_modules/\n")
+            (proj / "node_modules" / "pkg").mkdir(parents=True)
+            (proj / "node_modules" / ".cache").mkdir(parents=True)
+            (proj / "node_modules" / "pkg" / "index.js").write_text("v1\n")
+            (proj / "node_modules" / ".cache" / "tmp").write_text("c1\n")
+            git("add", ".gitignore")
+            git("commit", "-q", "-m", "ignore node_modules")
+            run(sys.executable, SCRIPTS / "board.py", d, "member", "w1")
+            git("checkout", "-q", "-b", "w1-br")
+            (proj / "a.py").write_text(f"name = {name!r}\n")
+            git("add", "a.py")
+            git("commit", "-q", "-m", "w1 change")
+            rev = git("rev-parse", "HEAD")
+            git("checkout", "-q", "-")
+            run(sys.executable, SCRIPTS / "board.py", d, "ready", "w1", rev, text="done")
+            prep = json.loads(run(
+                sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+                "--symlink", "node_modules", "--check", check_cmd,
+            ))
+            token = DetachedChecks._queue(Path(d))
+            return proj, Path(d), prep["candidate"], token
+
+        # 1. Unchanged dependency dir (and ephemeral .cache writes) passes cleanly as green
+        proj1, board1, cand1, tok1 = setup_linked("clean", "echo c2 > node_modules/.cache/tmp")
+        res1 = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board1), str(proj1),
+                               "checks", cand1, "--token=" + tok1], capture_output=True, text=True)
+        self.assertEqual(res1.returncode, 0, res1.stderr)
+        check1 = DetachedChecks._check(board1)
+        self.assertEqual(check1["state"], "green", check1)
+
+        # 2. Mutating a file inside the --symlink dependency dir during checks is caught as dirty
+        proj2, board2, cand2, tok2 = setup_linked("mutated", "echo v2 > node_modules/pkg/index.js")
+        res2 = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board2), str(proj2),
+                               "checks", cand2, "--token=" + tok2], capture_output=True, text=True)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        check2 = DetachedChecks._check(board2)
+        self.assertEqual(check2["state"], "infrastructure", check2)
+        self.assertEqual(check2["reason"], "dirty", check2)
+
+        # 3. Mutating a file inside the --symlink dependency dir before checks start is also caught as dirty
+        proj3, board3, cand3, tok3 = setup_linked("pre-mutated", "true")
+        (proj3 / "node_modules" / "pkg" / "index.js").write_text("v2\n")
+        res3 = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board3), str(proj3),
+                               "checks", cand3, "--token=" + tok3], capture_output=True, text=True)
+        self.assertEqual(res3.returncode, 0, res3.stderr)
+        check3 = DetachedChecks._check(board3)
+        self.assertEqual(check3["state"], "infrastructure", check3)
+        self.assertEqual(check3["reason"], "dirty", check3)
+        self.assertEqual(check3["results"], [], check3)
 
 
 if __name__ == "__main__":
