@@ -1469,8 +1469,10 @@ def supersede(run, project, mode, previous, candidate, entries):
     """Record on CANDIDATE the PREVIOUS one it replaces: (the comparison of their source entries, {} when unknown)."""
     earlier = previous.get("superseded") if isinstance(previous.get("superseded"), list) else []
     # With its commit: `prune` removes a checkout left behind only while it is still on the commit made for it.
+    # And where its links are: one whose removal here was interrupted is left to `prune`, which reads them from this.
+    kept = {key: previous[key] for key in ("worktree", "path", "project", "symlinks") if previous.get(key)}
     candidate["superseded"] = [*earlier, {"candidate": previous["candidate"], "inputs": previous.get("inputs"),
-                                          "commit": previous.get("commit")}]
+                                          "commit": previous.get("commit"), **kept}]
     old_entries = sources_of(run, previous)
     if (isinstance(old_entries, dict) and previous.get("mode") == mode
             and previous.get("project") == str(project)):

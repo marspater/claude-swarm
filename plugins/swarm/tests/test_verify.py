@@ -6010,6 +6010,36 @@ class M4VerifyTests(unittest.TestCase):
         assert os.readlink(work / "vendor") == str(proj / "other")
         assert not os.path.lexists(work / "node_modules")
 
+    def test_prune_removes_a_superseded_checkout_whose_links_were_left(self):
+        proj, d, git, prep = self._linked_candidate()
+        work = Path(prep["path"])
+        made = {name: os.readlink(work / name) for name in ("node_modules", "vendor")}
+        (work / "note.txt").write_text("mine\n")  # keeps the checkout through the supersede
+        git("checkout", "-q", "w1-br")
+        (proj / "b.py").write_text("y = 1\n")
+        git("add", "b.py")
+        git("commit", "-q", "-m", "w1 again")
+        rev = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-")
+        run(sys.executable, SCRIPTS / "board.py", d, "ready", "w1", rev, text="again")
+        again = json.loads(run(sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+                               "--symlink", "node_modules", "--symlink", "vendor", "--check", "true"))
+        assert again["candidate"] != prep["candidate"]
+        # As a supersede stopped before its cleanup leaves it: the links still there, nothing else of its own.
+        (work / "note.txt").unlink()
+        os.symlink(made["node_modules"], str(work / "node_modules"))
+        os.symlink(str(proj / "other"), str(work / "vendor"))
+        prune = lambda: run(sys.executable, SCRIPTS / "board.py", Path(d).parent, "prune")
+        # A link put where Swarm's was is the checkout's own content.
+        assert "kept %s" % work.parent in prune() or work.exists()
+        assert os.readlink(work / "vendor") == str(proj / "other")
+        (work / "vendor").unlink()
+        os.symlink(made["vendor"], str(work / "vendor"))
+        prune()
+        assert not work.exists()
+        assert Path(again["path"]).exists()  # the candidate on the table stays
+        assert all((proj / name / "kept").exists() for name in ("node_modules", "vendor", "other"))
+
     def test_a_link_replaced_or_gone_is_the_checkouts_own_content_in_its_digest(self):
         verify = GateChecks._verify()
         proj, d, _, prep = self._linked_candidate()

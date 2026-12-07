@@ -4,7 +4,7 @@ import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolC
 
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, boardCalls, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, runsHeldInit, shellQuote } from './command'
-import { APPROVE_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, blocksRelativeBoardLimit, capAllows, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap } from './guard'
+import { APPROVE_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, capAllows, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator } from './roster'
@@ -1094,7 +1094,8 @@ function resolveGitRoot($: EngineInterface, realCwd: string): Promise<string | u
       if (slash <= 0) break
       dir = dir.slice(0, slash)
     }
-    return undefined
+    // `/` itself may be the repository.
+    return await $.fs.exists(ROOT_GIT).catch(() => false) ? '/' : undefined
   })()
   gitRoots.set(realCwd, pending)
   // A lookup that found no repository is asked again: a failure of the moment must not leave the siblings unguarded.
@@ -1126,7 +1127,9 @@ const SWARM_DIR = '.swarm'
 /** TARGET as a path from ROOT: '' for ROOT itself, undefined when it lies outside. */
 function pathWithin(root: string, target: string): string | undefined {
   if (target === root) return ''
-  return target.startsWith(`${root}/`) ? target.slice(root.length + 1) : undefined
+  // Under `/` every absolute path lies.
+  const base = root === '/' ? '' : root
+  return target.startsWith(`${base}/`) ? target.slice(base.length + 1) : undefined
 }
 const COORDINATING = 'coordinating'
 /** The refusal of a write into the run folder; a specialist has the board tool alone, the others the board command as well. */
@@ -1282,6 +1285,7 @@ const GIT_TIMEOUT_MS = 5000
 const LITERAL_ANY_CASE = ':(literal,icase)'
 
 const GIT_FOLDER = '.git'
+const ROOT_GIT = '/.git'
 /**
  * Whether REAL_CWD is surely in no repository, which then tracks nothing: Git ran and said so, and no `.git` is at or
  * above the folder. False whenever either answer fails: a lookup that failed is no proof.
@@ -1299,7 +1303,7 @@ async function isNoRepository($: EngineInterface, realCwd: string): Promise<bool
   return true
 }
 
-/** Whether Git tracks no file at REAL_TARGET or under it; false whenever Git cannot say. */
+/** Whether Git tracks no file at REAL_TARGET (a file or a folder) or under it; false whenever Git cannot say. */
 async function isUntracked($: EngineInterface, realCwd: string, realTarget: string): Promise<boolean> {
   if (await isNoRepository($, realCwd)) return true
   const repo = WORKTREE_ROOT.exec(realTarget)?.[1] ?? realCwd
@@ -1310,11 +1314,15 @@ async function isUntracked($: EngineInterface, realCwd: string, realTarget: stri
 
 /**
  * Whether a Bash TARGET at SCOPE is a command's cache or build output (`.pytest_cache`, `build/`): a path in a folder
- * of that name that Git tracks no file at (or, for a folder, under). A tracked `src/dist/index.ts` is source, whatever
- * its folder is called; a new file beside it is not.
+ * of that name in which Git tracks no file at all. A folder that holds a tracked `src/dist/index.ts` is source, whatever
+ * it is called, and so is a new file beside that one.
  */
 async function isCacheWrite($: EngineInterface, scope: Scope, target: WriteTarget, place: Place): Promise<boolean> {
-  return Boolean(target.viaBash) && isCachePath(scope.rel) && await isUntracked($, place.realCwd, place.realTarget)
+  if (!target.viaBash || !isCachePath(scope.rel)) return false
+  // The outermost folder of such a name, which the target's last segments lie below.
+  const segments = place.realTarget.split('/')
+  const folder = segments.slice(0, segments.length - belowCacheFolder(scope.rel)).join('/')
+  return isUntracked($, place.realCwd, folder)
 }
 
 /** What the roster refuses of a write at SCOPE, a path inside the repository, or undefined. */
@@ -1449,7 +1457,7 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
       // Refused for every member: an unread target may be `.swarm/`, another member's claim or another worktree.
       if (writes.unreadable) {
         const askOutside = readOnlyAs(member) ? '' : `; ask for a file outside your paths= with \`BOARD post ${memberName} --ask --needs=<file>\``
-        return { deny: `@${memberName} ran a Bash command that writes a file the guard cannot name: a path with a variable, a glob, \`~\` or a substitution, or one relative to a folder it cannot follow (a \`cd\` after the first command or inside a group, \`pushd\`, a nested script). Write to a literal path, absolute or after a leading \`cd <folder> &&\`${askOutside}.` }
+        return { deny: `@${memberName} ran a Bash command that writes a file the guard cannot name: a path with a variable, a glob, \`~\` or a substitution, one relative to a folder it cannot follow (a \`cd\` after the first command or inside a group, \`pushd\`, a nested script), or a git command that takes the whole work tree (\`reset --hard\`, \`stash\`, \`clean\`, \`checkout .\`; name the files: \`git checkout -- <file>\`). Write to a literal path, absolute or after a leading \`cd <folder> &&\`${askOutside}.` }
       }
       const refused = await refusedTarget($, { call, name: memberName, member, members, isIsolated, isShared, cwd }, writes)
       if (refused.deny) return refused

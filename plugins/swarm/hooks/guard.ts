@@ -1232,6 +1232,16 @@ const DD_OUTPUT = 'of='
 const FOUND = '{}'
 // The git subcommands whose operands are the files they rewrite or remove.
 const GIT_NAMES_FILES = new Set(['rm', 'mv', 'restore'])
+// The git subcommands that rewrite the whole work tree, each with the arguments under which it does: any file in the
+// checkout, another member's among them, may be discarded, removed or stashed away. A dry run or a listing writes none.
+const GIT_WHOLE_TREE: Readonly<Record<string, (args: readonly string[]) => boolean>> = {
+  clean: args => !args.some(w => w === '-n' || w === '--dry-run'),
+  stash: args => args[0] !== 'list' && args[0] !== 'show',
+  reset: args => args.some(w => w === '--hard' || w === '--merge' || w === '--keep'),
+  // Without `--` (read by name above): every file, or a forced switch. A lone branch or file name is not told apart, and not read.
+  checkout: args => args.some(w => w === '.' || w === '-f' || w === '--force'),
+  switch: args => args.some(w => w === '-f' || w === '--force' || w === '--discard-changes'),
+}
 // Stands for `$TMPDIR` at the start of a decoded word until the hooks' TMPDIR replaces it; a link under it may lead into a checkout.
 const TEMP_DIR = '\u0003'
 // Leads a word its command writes as a whole tree (`rm -r dir`, `mv dir x`), where another member's claim inside it is written too.
@@ -1488,6 +1498,12 @@ export function isCachePath(rel: string): boolean {
   return rel.split('/').some(seg => WRITE_CACHE_DIRS.has(seg))
 }
 
+/** How many segments of REL lie below its outermost cache or build-output folder: 2 for `src/dist/a/x.js`, 0 for `build`. */
+export function belowCacheFolder(rel: string): number {
+  const segments = rel.split('/')
+  return segments.length - 1 - segments.findIndex(seg => WRITE_CACHE_DIRS.has(seg))
+}
+
 /**
  * A target word as Bash writes it: DECODED is one `shellWords` gave (quotes already off), else a raw redirection target,
  * decoded here once. `$TMPDIR` at its head becomes TMP_DIR, so the caller still resolves it: a link under it may lead anywhere.
@@ -1632,19 +1648,20 @@ function editedInPlace(rest: readonly string[], isSed = false): string[] | undef
   const files = values.size ? operands : operands.slice(1)
   const suffixes = words.map(inPlaceSuffix).filter(s => s !== undefined)
   const attached = suffixes.flatMap(suffix => files.flatMap(file => backupsOf(file, suffix)))
-  return [...files, ...attached, ...(isSed ? bsdBackups(words, operands, values.size > 0) : [])]
+  return [...files, ...attached, ...(isSed ? bsdBackups(rest, operands, values.size > 0) : [])]
 }
 
 /**
  * The backups BSD sed writes where GNU's reads none: after a bare `-i` BSD takes the next word as the suffix
- * (`sed -i .bak p f` writes `f.bak`, `sed -i .bak/../x p f` writes `x`), GNU as the script. Both readings are named,
- * since the guard cannot tell which sed runs: GNU's `sed -i s/a/b/ f1 f2` then names a path that is none beside `f2`,
- * and is refused where a claim does not cover it. `sed -i -e s/a/b/ f1 f2` reads one way only.
+ * (`sed -i .bak p f` writes `f.bak`, `sed -i .bak/../x p f` writes `x`, `sed -i -e p f` writes `f-e`), GNU as the script
+ * or an option. Both readings are named, since the guard cannot tell which sed runs: GNU's `sed -i s/a/b/ f1 f2` then
+ * names a path that is none beside `f2`, and is refused where a claim does not cover it. Only a suffix attached
+ * (`-i.bak`) or BSD's empty one (`-i ''`) reads one way.
  */
 function bsdBackups(words: readonly string[], operands: readonly string[], hasScriptOption: boolean): string[] {
   const at = words.findIndex(w => IN_PLACE.test(w) && w.endsWith(IN_PLACE_LETTER) && inPlaceSuffix(`${w}x`) !== undefined)
   const suffix = at < 0 ? undefined : words[at + 1]
-  if (!suffix || suffix.startsWith('-')) return []
+  if (!suffix) return []
   const others = operands.filter((_, j) => j !== operands.indexOf(suffix))
   // Without an option that gives the script, BSD's next operand is the script.
   const files = hasScriptOption ? others : others.slice(1)
@@ -1679,7 +1696,7 @@ function gitPathsUnread(isElsewhere: boolean, args: readonly string[], files: re
 
 /**
  * The files a git command rewrites or removes by name: `checkout -- <paths>`, `restore`, `rm`, `mv`. One that takes
- * the whole tree (`reset --hard`, `stash`, `clean`) names none and is not read.
+ * the whole work tree (`reset --hard`, `stash`, `clean`, `checkout .`) writes files no word names: unreadable, so refused.
  */
 function gitFiles(rest: readonly string[]): string[] | undefined {
   let at = 0
@@ -1694,6 +1711,7 @@ function gitFiles(rest: readonly string[]): string[] | undefined {
   let files: string[] | undefined
   if (sub !== undefined && GIT_NAMES_FILES.has(sub)) files = dashes >= 0 ? args.slice(dashes + 1) : splitOptions(args, GIT_VALUED[sub]).operands
   else if (sub === 'checkout' && dashes >= 0) files = args.slice(dashes + 1)
+  else if (sub !== undefined && GIT_WHOLE_TREE[sub]?.(args)) files = ['$']
   // In another repository or work tree, or named by a pathspec file or magic, the paths are not these words:
   // `$` stands for a word no one can read.
   return files && gitPathsUnread(isElsewhere, args, files) ? ['$'] : files

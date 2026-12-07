@@ -2776,10 +2776,23 @@ test('bashWriteTargets marks a copy\'s destination folder and a removed name, un
   expect(read('sed -i .bak p src/o.ts').targets).toEqual(['/p/p', '/p/src/o.ts', '/p/src/o.ts.bak'])
   expect(read('sed -i .bak -e p src/o.ts').targets).toEqual(['/p/.bak', '/p/src/o.ts', '/p/src/o.ts.bak'])
   expect(read("sed -i '.bak/../peer.ts' p src/o.ts").targets).toContain('/p/src/o.ts.bak/../peer.ts')
-  // GNU's script over two files is BSD's suffix over one: the path that reading names is checked too. One file, or `-e`, reads one way.
+  // GNU's script over two files is BSD's suffix over one: the path that reading names is checked too. One file reads one way.
   expect(read('sed -i s/a/b/ src/o.ts src/p.ts').targets).toEqual(['/p/src/o.ts', '/p/src/p.ts', '/p/src/p.tss/a/b/'])
   expect(read('sed -i s/a/b/ src/o.ts').targets).toEqual(['/p/src/o.ts'])
-  expect(read('sed -i -e s/a/b/ src/o.ts src/p.ts').targets).toEqual(['/p/src/o.ts', '/p/src/p.ts'])
+  // An option after a bare `-i` is BSD's suffix as well: `-e` leaves `o.ts-e`, and one with a `/` leaves the folder.
+  expect(read('sed -i -e s/a/b/ src/o.ts src/p.ts').targets).toEqual(['/p/src/o.ts', '/p/src/p.ts', '/p/src/o.ts-e', '/p/src/p.ts-e'])
+  expect(read('sed -i -x/../peer.ts p src/o.ts').targets).toContain('/p/src/o.ts-x/../peer.ts')
+  // BSD's empty suffix and an attached one read one way only.
+  expect(read("sed -i '' -e s/a/b/ src/o.ts").targets).toEqual(['/p/src/o.ts'])
+  expect(read('sed -i.bak -e s/a/b/ src/o.ts').targets).toEqual(['/p/src/o.ts', '/p/src/o.ts.bak'])
+  // So does GNU's long option, which BSD sed does not have: the form that writes the file alone.
+  expect(read('sed --in-place -e s/a/b/ src/o.ts').targets).toEqual(['/p/src/o.ts'])
+  // A git command that takes the whole work tree names no file: unreadable. A dry run, a listing and a reset of the index write none.
+  for (const command of ['git clean -fdx', 'git reset --hard', 'git reset --hard HEAD~1', 'git reset --keep HEAD', 'git stash', 'git stash pop', 'git stash push -u', 'git -c x=y stash',
+    'git checkout .', 'git checkout -f', 'git checkout --force main', 'git switch -f main', 'git switch --discard-changes main'])
+    expect([command, read(command).unreadable]).toEqual([command, true])
+  for (const command of ['git clean -n', 'git clean --dry-run -d', 'git stash list', 'git stash show -p', 'git reset HEAD~1', 'git reset --soft HEAD~1', 'git status', 'git checkout main', 'git checkout -b topic', 'git switch main'])
+    expect([command, read(command)]).toEqual([command, { targets: [], unreadable: false }])
   expect(read('perl -i .bak -pe x src/o.ts').targets).not.toContain('/p/src/o.ts.bak')
   expect(read('find . -name x -exec rm {} src/old ;').names).toBeUndefined()
 })
@@ -2788,7 +2801,7 @@ test('bashWriteTargets reads every redirection form and the commands that write'
   const read = (command: string) => writesOf(command, '/project', '/tmp/T')
   for (const command of ['echo x >& src/o.ts', 'echo x >&src/o.ts', 'echo x &> src/o.ts', 'echo x >> src/o.ts', 'echo x 2> src/o.ts',
     'echo x >| src/o.ts', '(echo x > src/o.ts)', '{ rm src/o.ts; }', 'if true; then rm src/o.ts; fi', '/bin/rm -f src/o.ts',
-    'sed -i --expression=s/a/b/ src/o.ts', 'truncate -s 0 src/o.ts', 'touch -r /etc/hosts src/o.ts', 'dd if=/dev/zero of=src/o.ts',
+    "sed -i '' --expression=s/a/b/ src/o.ts", 'truncate -s 0 src/o.ts', 'touch -r /etc/hosts src/o.ts', 'dd if=/dev/zero of=src/o.ts',
     `bash -c "echo x > src/o.ts"`, `bash -c 'rm src/o.ts'`, `eval "echo x > src/o.ts"`, 'echo "$(echo x > src/o.ts)"',
     'env FOO=1 nice rm src/o.ts']) {
     expect([command, read(command)]).toEqual([command, { targets: ['/project/src/o.ts'], unreadable: false }])
@@ -2824,7 +2837,7 @@ test('bashWriteTargets reads every redirection form and the commands that write'
   expect(read(`perl -i'old/*' -pe s/a/b/ src/o.ts`).targets).toEqual(['/project/src/o.ts', '/project/old/o.ts', '/project/src/old/o.ts', '/project/old/src/o.ts'])
   // An `i` inside another option's value names no backup.
   expect(read('perl -Mstrict -pi -e x src/o.ts').targets).toEqual(['/project/src/o.ts'])
-  expect(read('sed -i -fscript.sed src/o.ts').targets).toEqual(['/project/src/o.ts'])
+  expect(read("sed -i '' -fscript.sed src/o.ts").targets).toEqual(['/project/src/o.ts'])
   // Inside double quotes a backslash escapes only `$`, a backquote, `"`, `\` and a newline; before anything else it stays.
   expect(read('echo x > "src/a\\b.ts"').targets).toEqual(['/project/src/a\\b.ts'])
   expect(read('echo x > "src/a\\\\b.ts"').targets).toEqual(['/project/src/a\\b.ts'])
@@ -2911,8 +2924,10 @@ test('bashWriteTargets: a leading cd takes `..` off the folder as written, befor
 
 test('bashWriteTargets: a valued short option attached to its value, or last in a cluster, is read', () => {
   const read = (command: string) => writesOf(command, '/project')
-  for (const command of ['sed -i -es/x/y/ src/o.ts', 'sed -i -nes/x/y/p src/o.ts', 'sed -i -e s/x/y/ src/o.ts', 'sed -i -- s/x/y/ src/o.ts']) {
-    expect([command, read(command)]).toEqual([command, { targets: ['/project/src/o.ts'], unreadable: false }])
+  // The file alone is what GNU sed writes; the word after the bare `-i` is BSD's backup suffix too.
+  for (const suffix of ['-es/x/y/', '-nes/x/y/p', '-e s/x/y/', '-- s/x/y/']) {
+    const command = `sed -i ${suffix} src/o.ts`
+    expect([command, read(command)]).toEqual([command, { targets: ['/project/src/o.ts', `/project/src/o.ts${suffix.split(' ')[0]}`], unreadable: false }])
   }
   // The rest of the in-place cluster is the backup suffix: `-nie` keeps `o.tse`.
   expect(read('sed -nie s/x/y/ src/o.ts').targets).toEqual(['/project/src/o.ts', '/project/src/o.tse'])

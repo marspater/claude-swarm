@@ -1675,15 +1675,16 @@ function owning(on: On, files: { board: () => string; roster: () => string; sess
   }
   return { seen, answer, board }
 }
-// `git ls-files --error-unmatch` as Git answers it: exit 0 for a path in TRACKED (`<checkout>:<path>`, in any letter
-// case under `:(icase)` magic), 128 for one in BROKEN, else 1 (untracked); undefined for any other command.
+// `git ls-files --error-unmatch` as Git answers it: exit 0 for a path in TRACKED or a folder that holds one
+// (`<checkout>:<path>`, in any letter case under `:(icase)` magic), 128 for one in BROKEN, else 1 (untracked);
+// undefined for any other command.
 function lsFiles(argv: readonly string[], tracked: readonly string[] = [], broken: readonly string[] = []) {
   if (!argv.includes('ls-files')) return undefined
   const spec = argv.at(-1) ?? ''
   const isAnyCase = spec.startsWith(':(literal,icase)')
   const key = `${argv[argv.indexOf('-C') + 1]}:${spec.replace(':(literal,icase)', '')}`
   const fold = (path: string) => isAnyCase ? path.toLowerCase() : path
-  const exitCode = broken.includes(key) ? 128 : Number(!tracked.some(path => fold(path) === fold(key)))
+  const exitCode = broken.includes(key) ? 128 : Number(!tracked.some(path => fold(path) === fold(key) || fold(path).startsWith(`${fold(key)}/`)))
   return { value: { exitCode, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
 }
 const posts = (...list: { agent: string; to: string[]; text: string }[]) =>
@@ -6024,7 +6025,7 @@ test('guard: every common wrapper is read through, or refused for sure when it c
     ["sh <<< 'git commit -m x'", 'flock /tmp/l git status'],
     ['git commit -F - <<< "msg"', 'git status && git diff'],
     ['diff <(git commit -m x) /dev/null', 'git log | grep commit'],
-    ['git status && git commit -m x', 'git stash && git stash pop'],
+    ['git status && git commit -m x', 'git stash list && git stash show'],
   ] as const) {
     expect(await deny(refused), refused).toContain(REFUSED)
     expect(await deny(allowed), allowed).toBeUndefined()
@@ -6060,7 +6061,7 @@ test('guard: every git command that makes a commit is refused, and aliases are f
   ]) expect(await deny(command), command).toContain(REFUSED)
   for (const command of [
     'git merge --abort', 'git merge --no-commit --no-ff feature', 'git cherry-pick -n abc', 'git revert --no-commit HEAD', 'git rebase --abort',
-    'git am --abort', 'git stash', 'git stash pop', 'git -c alias.p=cherry-pick status', 'git lg', 'git update-ref refs/x HEAD',
+    'git am --abort', 'git stash list', 'git -c alias.p=cherry-pick status', 'git lg', 'git update-ref refs/x HEAD',
   ]) expect(await deny(command), command).toBeUndefined()
 })
 
@@ -12709,6 +12710,10 @@ test('member Bash write guard: a cache folder passes neither .swarm/ nor a claim
   expect(await bash('p1', 'echo x > .swarm/r/dist/members.json')).toContain('.swarm/')
   expect(await bash('w1', 'echo x > src/dist/y.ts')).toContain('claimed by @o')
   expect(await bash('v1', 'echo x > src/dist/y.ts')).toContain('claimed by @o')
+  // BSD sed's backup goes where the suffix leads, an option-like one too: into @o's claim.
+  expect(await bash('w1', "sed -i '.bak/../../dist/peer.ts' src/owned/p src/owned/o.ts")).toContain('claimed by @o')
+  expect(await bash('w1', 'sed -i -x/../../dist/peer.ts p src/owned/o.ts')).toContain('claimed by @o')
+  expect(await bash('w1', 'sed --in-place -e p src/owned/o.ts')).toBeUndefined()
   // Build output no one claims needs no claim, from a read-only member too; source does.
   expect(await bash('w1', 'echo x > build/log.txt')).toBeUndefined()
   expect(await bash('v1', 'pytest -q > coverage/out.txt')).toBeUndefined()
@@ -12743,7 +12748,7 @@ test('member Bash write guard: a cache-named folder waives nothing for a file Gi
   }
   const tracked = ['/project:/project/src/dist/index.ts', '/project/.claude/worktrees/agent-i1:/project/.claude/worktrees/agent-i1/lib/build/x.ts']
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state), exists: path => path === '/project/.git' })
-  on('process.run', (_, e) => lsFiles(e.argv, tracked, ['/project:/project/broken/build/x']) ?? answer(board(e)))
+  on('process.run', (_, e) => lsFiles(e.argv, tracked, ['/project:/project/broken/build']) ?? answer(board(e)))
   on('agent.list', () => ({ value: ['w', 'i', 'v'].map(name => ({ id: `${name}1`, description: `@${name}`, type: name === 'v' ? 'swarm:verifier' : 'swarm:worker', status: 'running' })) as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
@@ -12756,9 +12761,20 @@ test('member Bash write guard: a cache-named folder waives nothing for a file Gi
   expect(await bash('v1', 'echo x > src/dist/INDEX.ts')).toContain('read-only')
   // Read in the member's own worktree, which Git tracks apart from the checkout.
   expect(await bash('i1', 'echo x > lib/build/x.ts')).toContain('claimed paths')
-  expect(await bash('i1', 'echo x > lib/build/y.js')).toBeUndefined()
+  // A new file beside tracked source is source too: the folder is no build output, whatever it is called.
+  expect(await bash('v1', 'echo x > src/dist/new.ts')).toContain('read-only')
+  expect(await bash('w1', 'echo x > src/dist/deep/new.ts')).toContain('claimed paths')
+  expect(await bash('i1', 'echo x > lib/build/y.js')).toContain('claimed paths')
+  // A folder of that name Git tracks nothing in is output.
+  expect(await bash('v1', 'echo x > src/build/new.js')).toBeUndefined()
+  expect(await bash('i1', 'echo x > lib/dist/y.js')).toBeUndefined()
   // An answer Git could not give waives nothing.
   expect(await bash('v1', 'echo x > broken/build/x')).toContain('read-only')
+  // A git command that takes the whole work tree writes files no word names, another member's among them.
+  for (const agent of ['w1', 'i1', 'v1']) {
+    for (const command of ['git clean -fdx', 'git reset --hard', 'git stash', 'git stash pop']) expect([agent, command, await bash(agent, command)]).toEqual([agent, command, expect.stringContaining('whole work tree')])
+    for (const command of ['git clean -n', 'git stash list']) expect([agent, command, await bash(agent, command)]).toEqual([agent, command, undefined])
+  }
   // Untracked output, nested or not, still needs no claim.
   expect(await bash('v1', 'echo x > tests/__pycache__/m.pyc')).toBeUndefined()
   expect(await bash('w1', 'mkdir -p .pytest_cache/v')).toBeUndefined()
@@ -12788,6 +12804,20 @@ test('member Bash write guard: a project Git does not hold has no tracked file, 
   // A lookup that failed is no proof that there is no repository: nothing is waived.
   isGitBroken = true
   expect(await bash('echo x > tests/__pycache__/m.pyc')).toContain('read-only')
+})
+
+test('member Bash write guard: a repository at / that Git failed to read still holds every file', async ($, on) => {
+  const state = { title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, v: { role: 'verifier', id: 'v1', last_read_seq: 1 } } }
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state), exists: path => path === '/.git' })
+  on('process.run', (_, e) => e.argv[0] === 'git' ? { value: { exitCode: 128, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } : answer(board(e)))
+  on('agent.list', () => ({ value: [{ id: 'v1', description: '@v', type: 'swarm:verifier', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'v1', command })).deny
+  // Outside the session's folder, and found only by the `.git` at the root.
+  expect(await bash('echo x > /elsewhere/a.ts')).toContain('read-only')
+  expect(await bash('echo x > src/a.ts')).toContain('read-only')
 })
 
 test('member Bash write guard: a write through a folder reaches the files claimed inside it', async ($, on) => {
