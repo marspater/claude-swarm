@@ -243,7 +243,7 @@ export function verdictOf(post: Post):
 
 // Removes a leading kind token when the caller already renders it as a header chip.
 export function stripKind(text: string): string {
-  return text.replace(/^(?:@[\w-]+[ \t,:]*)*(BRIEF|NOT PASSED|NOT VERIFIED|VERIFIED|READY|REVISE|FINDING|SHUTDOWN)\b[ \t:,-]*(?:\n+|$)?/, '')
+  return text.replace(/^(?:@[\w-]+[ \t,:]*)*(BRIEF|NOT PASSED|NOT VERIFIED|VERIFIED|READY|REVISE|FINDING|SHUTDOWN)\b[ \t:,-]*\n*/, '')
 }
 
 // A post's body under a header that shows its kind as a chip. The word goes only when the chip really shows it:

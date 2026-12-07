@@ -1236,9 +1236,11 @@ class VerifyRegressions(unittest.TestCase):
         try:
             import verify
             table = "PID PPID PGID\nnot a row here\n 10 1 0\n 11 10 11\n 12 11 1\n 13 12 13\n"
-            with mock.patch.object(verify.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=table, returncode=0)):
+            with mock.patch.object(verify.sys, "platform", "darwin"), \
+                 mock.patch.object(verify.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=table, returncode=0)):
                 assert verify.descendant_groups(10) == {11, 13}  # never group 0 (the caller's own) or 1 (init's)
-            with mock.patch.object(verify.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=table, returncode=1)):
+            with mock.patch.object(verify.sys, "platform", "darwin"), \
+                 mock.patch.object(verify.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=table, returncode=1)):
                 assert verify.descendant_groups(10) == set()
         finally:
             sys.path.remove(str(SCRIPTS))
@@ -4522,12 +4524,12 @@ class LandingDataLoss(unittest.TestCase):
             with journal.open("ab") as f:
                 f.write(b'{"seq":')  # a record its writer is still appending
             cut = journal.read_bytes()
-            os.chmod(board / ".lock", 0o444)
+            os.chmod(board / ".lock", 0o400)
             try:
                 # A real process: the lock it falls back to is the shared one, which other readers hold with it.
                 subprocess.run([*post, "attention", "--json"], capture_output=True, text=True)
             finally:
-                os.chmod(board / ".lock", 0o644)
+                os.chmod(board / ".lock", 0o600)
             assert journal.read_bytes() == cut
 
     def test_a_pointer_that_never_had_a_registration_survives_another_change_to_gitmodules(self):
@@ -4680,7 +4682,8 @@ class LandingDataLoss(unittest.TestCase):
         try:
             import verify
             table = "PID PPID PGID\n 10 1 10\n 11 10 11\n 12 11 1\n"
-            with mock.patch.object(verify.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=table, returncode=0)):
+            with mock.patch.object(verify.sys, "platform", "darwin"), \
+                 mock.patch.object(verify.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=table, returncode=0)):
                 pids, groups = verify.descendant_snapshot(10)
             assert {10, 11, 12} <= pids and groups == {10, 11} - {os.getpgrp()}, (pids, groups)
 
@@ -4713,7 +4716,8 @@ class LandingDataLoss(unittest.TestCase):
             err = io.StringIO()
             # ExitStack, not a parenthesized `with`: CI still runs Python 3.8, which reads that as a tuple.
             with contextlib.ExitStack() as patches:
-                for patch in (mock.patch.object(verify, "descendant_snapshot", return_value=({10, 11, 12}, {10, 11})),
+                for patch in (mock.patch.object(verify, "_descendant_snapshot_with_identities",
+                                                return_value=({10, 11, 12}, {10, 11}, {10: "t10", 11: "t11", 12: "t12"})),
                               mock.patch.object(verify.os, "kill", side_effect=fake_kill),
                               mock.patch.object(verify.os, "killpg", side_effect=fake_killpg),
                               mock.patch.object(verify.time, "monotonic", side_effect=lambda: clock[0]),
@@ -4724,6 +4728,190 @@ class LandingDataLoss(unittest.TestCase):
             assert (12, signal.SIGTERM) in killed_pids and (12, signal.SIGKILL) in killed_pids, killed_pids
             assert (11, signal.SIGTERM) in killed_pgs, killed_pgs
             assert "12" in err.getvalue(), err.getvalue()
+        finally:
+            sys.path.remove(str(SCRIPTS))
+
+    def test_cleanup_rescans_and_signals_descendant_spawned_around_snapshot(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        import io
+        sys.path.insert(0, str(SCRIPTS))
+        try:
+            import verify
+            # Call 1: initial group seed; Call 2: SIGTERM initial snapshot; Call 3: SIGTERM rescan sees pid 12!
+            snapshots = iter([
+                ({10}, {10}, {10: "t10"}),
+                ({10, 11}, {10, 11}, {10: "t10", 11: "t11"}),
+                ({10, 11, 12}, {10, 11, 12}, {10: "t10", 11: "t11", 12: "t12"}),
+                ({10, 11, 12}, {10, 11, 12}, {10: "t10", 11: "t11", 12: "t12"}),
+                ({10, 11, 12}, {10, 11, 12}, {10: "t10", 11: "t11", 12: "t12"}),
+                ({10, 11, 12}, {10, 11, 12}, {10: "t10", 11: "t11", 12: "t12"}),
+                ({10, 11, 12}, {10, 11, 12}, {10: "t10", 11: "t11", 12: "t12"}),
+            ])
+            proc = SimpleNamespace(pid=10, poll=lambda: 0, wait=lambda **_k: 0)
+            killed_pids, killed_pgs = [], []
+            dead_pids, dead_pgs = set(), set()
+
+            def fake_kill(pid, sig):
+                killed_pids.append((pid, sig))
+                if sig == 0:
+                    if pid in dead_pids:
+                        raise ProcessLookupError
+                    return
+                dead_pids.add(pid)
+
+            def fake_killpg(pg, sig):
+                killed_pgs.append((pg, sig))
+                if sig == 0:
+                    if pg in dead_pgs:
+                        raise ProcessLookupError
+                    return
+                dead_pgs.add(pg)
+
+            clock = [0.0]
+
+            def fake_sleep(dt):
+                clock[0] += dt
+
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                self.addCleanup(signal.signal, number, signal.getsignal(number))
+            err = io.StringIO()
+            with contextlib.ExitStack() as patches:
+                for patch in (mock.patch.object(verify, "_descendant_snapshot_with_identities",
+                                                side_effect=lambda _pid: next(snapshots, ({10, 11, 12}, {10, 11, 12}, {10: "t10", 11: "t11", 12: "t12"}))),
+                              mock.patch.object(verify.os, "kill", side_effect=fake_kill),
+                              mock.patch.object(verify.os, "killpg", side_effect=fake_killpg),
+                              mock.patch.object(verify.time, "monotonic", side_effect=lambda: clock[0]),
+                              mock.patch.object(verify.time, "sleep", side_effect=fake_sleep),
+                              mock.patch.object(verify.sys, "stderr", err)):
+                    patches.enter_context(patch)
+                verify.cleanup(proc)
+            assert (12, signal.SIGTERM) in killed_pids, killed_pids
+            assert (12, signal.SIGTERM) in killed_pgs, killed_pgs
+            assert err.getvalue() == "", err.getvalue()
+        finally:
+            sys.path.remove(str(SCRIPTS))
+
+    def test_cleanup_retains_escaped_descendant_and_skips_reused_pid(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        import io
+        sys.path.insert(0, str(SCRIPTS))
+        try:
+            import verify
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                self.addCleanup(signal.signal, number, signal.getsignal(number))
+
+            # 1. Escaped descendant (12) leaves PPID tree during SIGTERM while (11) exits; 12 is still SIGKILLed & reported.
+            snapshots = iter([
+                ({10, 11, 12}, {10, 11}, {10: "t10", 11: "t11", 12: "t12"}),  # initial snapshot
+                ({10, 11, 12}, {10, 11}, {10: "t10", 11: "t11", 12: "t12"}),  # SIGTERM seed
+                ({10, 11, 12}, {10, 11}, {10: "t10", 11: "t11", 12: "t12"}),  # SIGTERM rescan
+                ({10}, {10}, {10: "t10", 12: "t12"}),                         # SIGKILL validation (12 escaped PPID tree)
+                ({10}, {10}, {10: "t10", 12: "t12"}),                         # SIGKILL rescan
+                ({10}, {10}, {10: "t10", 12: "t12"}),                         # final survivor validation
+            ])
+            proc = SimpleNamespace(pid=10, poll=lambda: 0, wait=lambda **_k: 0)
+            killed_pids = []
+
+            def fake_kill(pid, sig):
+                killed_pids.append((pid, sig))
+                if sig == 0 and pid == 12:
+                    return  # 12 survives SIGTERM and SIGKILL
+                if sig == 0:
+                    raise ProcessLookupError
+
+            clock = [0.0]
+            err = io.StringIO()
+            with contextlib.ExitStack() as patches:
+                for patch in (
+                    mock.patch.object(verify, "_descendant_snapshot_with_identities",
+                                      side_effect=lambda _pid: next(snapshots, (set(), set(), {}))),
+                    mock.patch.object(verify.os, "kill", side_effect=fake_kill),
+                    mock.patch.object(verify.os, "killpg", side_effect=ProcessLookupError),
+                    mock.patch.object(verify.time, "monotonic", side_effect=lambda: clock[0]),
+                    mock.patch.object(verify.time, "sleep", side_effect=lambda dt: clock.__setitem__(0, clock[0] + dt)),
+                    mock.patch.object(verify.sys, "stderr", err),
+                ):
+                    patches.enter_context(patch)
+                verify.cleanup(proc)
+            assert (12, signal.SIGKILL) in killed_pids, killed_pids
+            assert (11, signal.SIGKILL) not in killed_pids, killed_pids
+            assert "12" in err.getvalue(), err.getvalue()
+
+            # 2. PID reuse between SIGTERM and SIGKILL (different start_time) is NOT SIGKILLed or reported.
+            snapshots2 = iter([
+                ({10, 12}, {10}, {10: "t10", 12: "t12"}),
+                ({10, 12}, {10}, {10: "t10", 12: "t12"}),
+                ({10, 12}, {10}, {10: "t10", 12: "t12"}),
+                ({10, 12}, {10}, {10: "t10", 12: "t12-reused"}),
+                ({10, 12}, {10}, {10: "t10", 12: "t12-reused"}),
+                ({10, 12}, {10}, {10: "t10", 12: "t12-reused"}),
+            ])
+            killed_pids2 = []
+            clock2 = [0.0]
+            err2 = io.StringIO()
+            with contextlib.ExitStack() as patches:
+                for patch in (
+                    mock.patch.object(verify, "_descendant_snapshot_with_identities",
+                                      side_effect=lambda _pid: next(snapshots2, (set(), set(), {}))),
+                    mock.patch.object(verify.os, "kill", side_effect=lambda p, s: killed_pids2.append((p, s))),
+                    mock.patch.object(verify.os, "killpg", side_effect=ProcessLookupError),
+                    mock.patch.object(verify.time, "monotonic", side_effect=lambda: clock2[0]),
+                    mock.patch.object(verify.time, "sleep", side_effect=lambda dt: clock2.__setitem__(0, clock2[0] + dt)),
+                    mock.patch.object(verify.sys, "stderr", err2),
+                ):
+                    patches.enter_context(patch)
+                verify.cleanup(proc)
+            assert (12, signal.SIGKILL) not in killed_pids2, killed_pids2
+            assert err2.getvalue() == "", err2.getvalue()
+
+            # 3. First snapshot retains identity even if descendant reparents before SIGTERM; unestablished identity is not SIGKILLed.
+            snapshots3 = iter([
+                ({10, 12, 13}, {10}, {10: "t10", 12: "t12"}),  # 12 has identity, 13 has none
+                ({10, 13}, {10}, {10: "t10", 12: "t12"}),      # 12 reparented before SIGTERM seed, still same ident
+                ({10, 13}, {10}, {10: "t10", 12: "t12"}),
+                ({10, 13}, {10}, {10: "t10", 12: "t12"}),
+                ({10, 13}, {10}, {10: "t10", 12: "t12"}),
+                ({10, 13}, {10}, {10: "t10", 12: "t12"}),
+            ])
+            killed_pids3 = []
+            clock3 = [0.0]
+            err3 = io.StringIO()
+            with contextlib.ExitStack() as patches:
+                for patch in (
+                    mock.patch.object(verify, "_descendant_snapshot_with_identities",
+                                      side_effect=lambda _pid: next(snapshots3, (set(), set(), {}))),
+                    mock.patch.object(verify.os, "kill", side_effect=lambda p, s: killed_pids3.append((p, s))),
+                    mock.patch.object(verify.os, "killpg", side_effect=ProcessLookupError),
+                    mock.patch.object(verify.time, "monotonic", side_effect=lambda: clock3[0]),
+                    mock.patch.object(verify.time, "sleep", side_effect=lambda dt: clock3.__setitem__(0, clock3[0] + dt)),
+                    mock.patch.object(verify.sys, "stderr", err3),
+                ):
+                    patches.enter_context(patch)
+                verify.cleanup(proc)
+            assert (12, signal.SIGTERM) in killed_pids3 and (12, signal.SIGKILL) in killed_pids3, killed_pids3
+            assert (13, signal.SIGTERM) in killed_pids3 and (13, signal.SIGKILL) not in killed_pids3, killed_pids3
+        finally:
+            sys.path.remove(str(SCRIPTS))
+
+    def test_proc_stat_rows_parses_linux_proc(self):
+        from unittest import mock
+        sys.path.insert(0, str(SCRIPTS))
+        try:
+            import verify
+            with tempfile.TemporaryDirectory() as tmp:
+                proc_dir = Path(tmp)
+                (proc_dir / "10").mkdir()
+                # comm with spaces and parens: "(my (app))"
+                fields = ["S", "1", "10", "10", "0", "-1", "0"] + ["0"] * 12 + ["123456", "0"]
+                (proc_dir / "10" / "stat").write_text("10 (my (app)) " + " ".join(fields))
+                (proc_dir / "notapid").mkdir()
+                real_open = open
+                with mock.patch.object(verify.os, "listdir", return_value=["10", "notapid"]), \
+                     mock.patch("builtins.open", side_effect=lambda p, *a, **kw: real_open(str(proc_dir / "10" / "stat"), *a, **kw) if p == "/proc/10/stat" else real_open(p, *a, **kw)):
+                    rows = verify._proc_stat_rows()
+                self.assertEqual(rows, [(10, 1, 10, "123456")])
         finally:
             sys.path.remove(str(SCRIPTS))
 
@@ -5002,6 +5190,20 @@ class DetachedChecks(unittest.TestCase):
         check = self._check(board)
         self.assertEqual((check["state"], check["reason"], check["results"]), ("infrastructure", "dirty", []))
         self.assertFalse((proj / "should_not_run.txt").exists())
+
+    def test_detached_checks_record_dirty_when_post_run_dirty_check_raises(self):
+        from unittest import mock
+        verify = self._verify()
+        for label, exc in (("oserror", OSError("gone")), ("valueerror", ValueError("missing"))):
+            with self.subTest(label=label):
+                board, cand = self._run("true", name=f"proj-{label}")
+                token = self._queue(board)
+                with mock.patch.object(verify, "dirty", side_effect=[False, exc]):
+                    rc = verify.detached_checks(board, self.proj, cand, token)
+                self.assertEqual(rc, 0)
+                check = self._check(board)
+                self.assertEqual(check["state"], "infrastructure")
+                self.assertEqual(check["reason"], "dirty")
 
     def test_detached_checks_track_check_pgid_during_baseline_replay(self):
         verify = self._verify()
@@ -5566,6 +5768,91 @@ class M2AcceptClosePolicy(unittest.TestCase):
         posts = [json.loads(line) for line in (board3 / "board.jsonl").read_text().splitlines() if line.strip()]
         self.assertTrue(any(p.get("approval") == {"what": "close"} for p in posts))
 
+    def test_isolated_accept_closes_by_policy_and_emits_accepted(self):
+        b = lambda d, *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
+        def init_repo(p):
+            p.mkdir()
+            subprocess.run(["git", "-C", str(p), "init", "-q", "-b", "main"], check=True)
+            subprocess.run(["git", "-C", str(p), "config", "user.email", "t@t"], check=True)
+            subprocess.run(["git", "-C", str(p), "config", "user.name", "t"], check=True)
+            subprocess.run(["git", "-C", str(p), "config", "commit.gpgsign", "false"], check=True)
+            (p / "f.txt").write_text("base\n")
+            subprocess.run(["git", "-C", str(p), "add", "f.txt"], check=True)
+            subprocess.run(["git", "-C", str(p), "commit", "-q", "-m", "base"], check=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. verify.py accept closes an isolated run under close=preapproved
+            proj = Path(tmp) / "iso1"
+            init_repo(proj)
+            board = Path(b(str(proj / ".swarm" / "r1"), "init", "Iso close detached_checks=off accept=coordinator close=preapproved").strip())
+            b(str(board), "member", "w")
+            b(str(board), "member", "v", "role=verifier")
+            subprocess.run(["git", "-C", str(proj), "checkout", "-q", "-b", "w-branch"], check=True)
+            (proj / "f.txt").write_text("w1\n")
+            subprocess.run(["git", "-C", str(proj), "commit", "-q", "-am", "w1"], check=True)
+            rev = subprocess.check_output(["git", "-C", str(proj), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(proj), "checkout", "-q", "main"], check=True)
+            b(str(board), "ready", "w", rev, text="done")
+            cand = json.loads(run(sys.executable, SCRIPTS / "verify.py", str(board), str(proj), "prepare", "isolated", "--check", "true"))["candidate"]
+            run(sys.executable, SCRIPTS / "verify.py", str(board), str(proj), "test", cand, "v")
+            verdict = json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}})
+            subprocess.run([sys.executable, SCRIPTS / "board.py", str(board), "verdict", "v"], input=verdict, text=True, check=True, capture_output=True)
+            out = run(sys.executable, SCRIPTS / "verify.py", str(board), str(proj), "accept", cand)
+            self.assertIn("closed: by the run's policy", out)
+            after = json.loads((board / "members.json").read_text())
+            self.assertTrue(after.get("closed"))
+            self.assertEqual(after.get("closed_by"), "engine")
+
+            # 2. board.py land() (via accept=preapproved) still emits accepted transition when verify.py accept closes the run
+            proj2 = Path(tmp) / "iso2"
+            init_repo(proj2)
+            board2 = Path(b(str(proj2 / ".swarm" / "r2"), "init", "Iso land detached_checks=off accept=preapproved close=preapproved").strip())
+            b(str(board2), "member", "w")
+            b(str(board2), "member", "v", "role=verifier")
+            subprocess.run(["git", "-C", str(proj2), "checkout", "-q", "-b", "w-branch"], check=True)
+            (proj2 / "f.txt").write_text("w2\n")
+            subprocess.run(["git", "-C", str(proj2), "commit", "-q", "-am", "w2"], check=True)
+            rev2 = subprocess.check_output(["git", "-C", str(proj2), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(proj2), "checkout", "-q", "main"], check=True)
+            b(str(board2), "ready", "w", rev2, text="done")
+            cand2 = json.loads(run(sys.executable, SCRIPTS / "verify.py", str(board2), str(proj2), "prepare", "isolated", "--check", "true"))["candidate"]
+            run(sys.executable, SCRIPTS / "verify.py", str(board2), str(proj2), "test", cand2, "v")
+            subprocess.run([sys.executable, SCRIPTS / "board.py", str(board2), "verdict", "v"],
+                           input=json.dumps({"outcome": "pass", "candidate": cand2, "rejects": [], "findings": [], "rulings": {}}),
+                           text=True, check=True, capture_output=True)
+            after2 = json.loads((board2 / "members.json").read_text())
+            self.assertTrue(after2.get("closed"))
+            self.assertEqual(after2.get("closed_by"), "engine")
+            events2 = [json.loads(line) for line in (board2 / "events.jsonl").read_text().splitlines() if line.strip()]
+            self.assertTrue(any(ev.get("kind") == "transition" and ev.get("what") == "accepted" and ev.get("candidate") == cand2 for ev in events2))
+
+            # 3. Isolated accept retry ("Already accepted") still calls close_landed outside the lock.
+            proj3 = Path(tmp) / "iso3"
+            init_repo(proj3)
+            board3 = Path(b(str(proj3 / ".swarm" / "r3"), "init", "Iso retry detached_checks=off accept=coordinator close=preapproved").strip())
+            b(str(board3), "member", "w")
+            b(str(board3), "member", "v", "role=verifier")
+            subprocess.run(["git", "-C", str(proj3), "checkout", "-q", "-b", "w-branch"], check=True)
+            (proj3 / "f.txt").write_text("w3\n")
+            subprocess.run(["git", "-C", str(proj3), "commit", "-q", "-am", "w3"], check=True)
+            rev3 = subprocess.check_output(["git", "-C", str(proj3), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(proj3), "checkout", "-q", "main"], check=True)
+            b(str(board3), "ready", "w", rev3, text="done")
+            cand3 = json.loads(run(sys.executable, SCRIPTS / "verify.py", str(board3), str(proj3), "prepare", "isolated", "--check", "true"))["candidate"]
+            run(sys.executable, SCRIPTS / "verify.py", str(board3), str(proj3), "test", cand3, "v")
+            subprocess.run([sys.executable, SCRIPTS / "board.py", str(board3), "verdict", "v"],
+                           input=json.dumps({"outcome": "pass", "candidate": cand3, "rejects": [], "findings": [], "rulings": {}}),
+                           text=True, check=True, capture_output=True)
+            run(sys.executable, SCRIPTS / "verify.py", str(board3), str(proj3), "accept", cand3)
+            # Simulate a prior accept that exited after saving accepted=True but before close_landed completed.
+            st3 = json.loads((board3 / "members.json").read_text())
+            st3["closed"] = False
+            st3.pop("closed_by", None)
+            (board3 / "members.json").write_text(json.dumps(st3))
+            retry_out = run(sys.executable, SCRIPTS / "verify.py", str(board3), str(proj3), "accept", cand3)
+            self.assertIn(f"Already accepted {cand3}", retry_out)
+            self.assertIn("closed: by the run's policy", retry_out)
+            self.assertTrue(json.loads((board3 / "members.json").read_text()).get("closed"))
+
 
 class M4VerifyTests(unittest.TestCase):
     def setUp(self):
@@ -5727,6 +6014,49 @@ class M4VerifyTests(unittest.TestCase):
         assert "note: the commit landed" in err.getvalue(), err.getvalue()
         assert "disk full" in err.getvalue(), err.getvalue()
         assert git("log", "-1", "--format=%s") == "land a"
+
+    def test_commit_on_closed_run_does_not_land_milestone(self):
+        b = lambda d, *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
+        proj, d, git = self._git_project("detached_checks=off")
+        b(d, "milestone", "a", "scope=phase a")
+        b(d, "milestone", "b", "scope=phase b")
+        b(d, "member", "wa", "milestone=a")
+        b(d, "member", "wb", "milestone=b")
+        b(d, "member", "v", "role=verifier")
+        with open(os.path.join(proj, "src", "a.py"), "w") as f:
+            f.write("one\n")
+        b(d, "ready", "wa", text="done a")
+        cand = json.loads(subprocess.check_output([
+            sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "shared", "--check", "true"], text=True))["candidate"]
+        subprocess.run([sys.executable, SCRIPTS / "verify.py", d, proj, "test", cand, "v"], check=True, capture_output=True)
+        verdict = json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}})
+        subprocess.run([sys.executable, SCRIPTS / "board.py", d, "verdict", "v"], input=verdict, text=True, check=True, capture_output=True)
+        subprocess.run([sys.executable, SCRIPTS / "verify.py", d, proj, "accept", cand], check=True, capture_output=True)
+        b(d, "read", "coordinator")
+        b(d, "close")
+        posts_before = (Path(d) / "board.jsonl").read_text().splitlines()
+        run(sys.executable, SCRIPTS / "verify.py", d, proj, "commit", cand, "-m", "land a after close")
+        state = json.loads((Path(d) / "members.json").read_text())
+        self.assertTrue(state.get("closed"))
+        self.assertIsNone(state.get("milestone_boundary"))
+        self.assertIsNone(state.get("paused_by"))
+        posts_after = (Path(d) / "board.jsonl").read_text().splitlines()
+        self.assertEqual(len(posts_after), len(posts_before))
+
+    def test_gate_in_rejects_retired_member(self):
+        b = lambda d, *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
+        proj, d, _ = self._git_project("detached_checks=off")
+        b(d, "member", "w1")
+        state = json.loads((Path(d) / "members.json").read_text())
+        state["members"]["w1"]["gate"] = {"token": "tok-1", "state": "queued"}
+        (Path(d) / "members.json").write_text(json.dumps(state))
+        b(d, "member", "w1", "killed=1")
+        proc = subprocess.run(
+            [sys.executable, SCRIPTS / "verify.py", d, proj, "gate", "w1", "--token=tok-1"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("retired", proc.stderr)
 
     def test_stale_gate_action_does_not_remove_unowned_worktree(self):
         b = lambda d, *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
@@ -6129,6 +6459,193 @@ class M4VerifyTests(unittest.TestCase):
         run(sys.executable, SCRIPTS / "board.py", d, "member", "v", "role=verifier")
         out = run(sys.executable, SCRIPTS / "verify.py", d, proj, "test", prep_base["candidate"], "v")
         assert "VERIFIED" in out, out
+
+    def test_detached_checks_detect_symlink_dependency_mutation_as_dirty(self):
+        def setup_linked(name, check_cmd):
+            proj_str, d, git = self._git_project("detached_checks=off")
+            proj = Path(proj_str)
+            (proj / ".gitignore").write_text(".swarm\nnode_modules/\n")
+            (proj / "node_modules" / "pkg").mkdir(parents=True)
+            (proj / "node_modules" / ".cache").mkdir(parents=True)
+            (proj / "node_modules" / "pkg" / "index.js").write_text("v1\n")
+            (proj / "node_modules" / ".cache" / "tmp").write_text("c1\n")
+            git("add", ".gitignore")
+            git("commit", "-q", "-m", "ignore node_modules")
+            run(sys.executable, SCRIPTS / "board.py", d, "member", "w1")
+            git("checkout", "-q", "-b", "w1-br")
+            (proj / "a.py").write_text(f"name = {name!r}\n")
+            git("add", "a.py")
+            git("commit", "-q", "-m", "w1 change")
+            rev = git("rev-parse", "HEAD")
+            git("checkout", "-q", "-")
+            run(sys.executable, SCRIPTS / "board.py", d, "ready", "w1", rev, text="done")
+            prep = json.loads(run(
+                sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+                "--symlink", "node_modules", "--check", check_cmd,
+            ))
+            token = DetachedChecks._queue(Path(d))
+            return proj, Path(d), prep["candidate"], token
+
+        # 1. Unchanged dependency dir (and ephemeral .cache writes) passes cleanly as green
+        proj1, board1, cand1, tok1 = setup_linked("clean", "echo c2 > node_modules/.cache/tmp")
+        res1 = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board1), str(proj1),
+                               "checks", cand1, "--token=" + tok1], capture_output=True, text=True)
+        self.assertEqual(res1.returncode, 0, res1.stderr)
+        check1 = DetachedChecks._check(board1)
+        self.assertEqual(check1["state"], "green", check1)
+
+        # 2. Mutating a file inside the --symlink dependency dir during checks is caught as dirty
+        proj2, board2, cand2, tok2 = setup_linked("mutated", "echo v2 > node_modules/pkg/index.js")
+        res2 = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board2), str(proj2),
+                               "checks", cand2, "--token=" + tok2], capture_output=True, text=True)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        check2 = DetachedChecks._check(board2)
+        self.assertEqual(check2["state"], "infrastructure", check2)
+        self.assertEqual(check2["reason"], "dirty", check2)
+
+        # 3. Mutating a file inside the --symlink dependency dir before checks start is also caught as dirty
+        proj3, board3, cand3, tok3 = setup_linked("pre-mutated", "true")
+        (proj3 / "node_modules" / "pkg" / "index.js").write_text("v2\n")
+        res3 = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board3), str(proj3),
+                               "checks", cand3, "--token=" + tok3], capture_output=True, text=True)
+        self.assertEqual(res3.returncode, 0, res3.stderr)
+        check3 = DetachedChecks._check(board3)
+        self.assertEqual(check3["state"], "infrastructure", check3)
+        self.assertEqual(check3["reason"], "dirty", check3)
+        self.assertEqual(check3["results"], [], check3)
+
+        # 4. Mutating a file inside a symlinked package dir under --symlink node_modules is caught as dirty (and cycles don't loop)
+        ext_pkg = Path(self.root) / "ext-linked-pkg"
+        ext_pkg.mkdir()
+        (ext_pkg / "index.js").write_text("v1\n")
+        proj4, board4, cand4, tok4 = setup_linked("linked-pkg", "true")
+        (ext_pkg / "back").symlink_to(proj4 / "node_modules")
+        (proj4 / "node_modules" / "linked-pkg").symlink_to(ext_pkg)
+        # Re-prepare so the initial digest includes linked-pkg at v1.
+        prep4 = json.loads(run(
+            sys.executable, SCRIPTS / "verify.py", str(board4), str(proj4), "prepare", "isolated",
+            "--symlink", "node_modules", "--check", "true",
+        ))
+        tok4 = DetachedChecks._queue(board4)
+        res4_clean = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board4), str(proj4),
+                                     "checks", prep4["candidate"], "--token=" + tok4], capture_output=True, text=True)
+        self.assertEqual(res4_clean.returncode, 0, res4_clean.stderr)
+        self.assertEqual(DetachedChecks._check(board4)["state"], "green")
+
+        (ext_pkg / "index.js").write_text("v2\n")
+        tok4b = DetachedChecks._queue(board4)
+        res4_dirty = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board4), str(proj4),
+                                     "checks", prep4["candidate"], "--token=" + tok4b], capture_output=True, text=True)
+        self.assertEqual(res4_dirty.returncode, 0, res4_dirty.stderr)
+        check4 = DetachedChecks._check(board4)
+        self.assertEqual(check4["state"], "infrastructure", check4)
+        self.assertEqual(check4["reason"], "dirty", check4)
+
+    def test_normal_validation_detects_symlink_dependency_mutation(self):
+        if str(SCRIPTS) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS))
+        import verify
+
+        def setup_linked(name, check_cmd):
+            proj_str, d, git = self._git_project("detached_checks=off")
+            proj = Path(proj_str)
+            (proj / ".gitignore").write_text(".swarm\nnode_modules/\n")
+            (proj / "node_modules" / "pkg").mkdir(parents=True)
+            (proj / "node_modules" / "pkg" / "index.js").write_text("v1\n")
+            git("add", ".gitignore")
+            git("commit", "-q", "-m", "ignore node_modules")
+            run(sys.executable, SCRIPTS / "board.py", d, "member", "w1")
+            run(sys.executable, SCRIPTS / "board.py", d, "member", "v", "role=verifier")
+            git("checkout", "-q", "-b", "w1-br")
+            (proj / "a.py").write_text(f"name = {name!r}\n")
+            git("add", "a.py")
+            git("commit", "-q", "-m", "w1 change")
+            rev = git("rev-parse", "HEAD")
+            git("checkout", "-q", "-")
+            run(sys.executable, SCRIPTS / "board.py", d, "ready", "w1", rev, text="done")
+            prep = json.loads(run(
+                sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "isolated",
+                "--symlink", "node_modules", "--check", check_cmd,
+            ))
+            return proj, Path(d), prep["candidate"]
+
+        # a. Mutating linked dependency after prepare but before synchronous test_candidate
+        proj_a, board_a, cand_a = setup_linked("before-test", "true")
+        (proj_a / "node_modules" / "pkg" / "index.js").write_text("v2\n")
+        res_a = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board_a), str(proj_a),
+                                "test", cand_a, "v"], capture_output=True, text=True)
+        self.assertNotEqual(res_a.returncode, 0)
+        self.assertIn("symlinked dependencies changed", res_a.stderr)
+
+        # b. Mutating linked dependency during synchronous test_candidate
+        proj_b, board_b, cand_b = setup_linked("during-test", "echo v2 > node_modules/pkg/index.js")
+        res_b = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board_b), str(proj_b),
+                                "test", cand_b, "v"], capture_output=True, text=True)
+        self.assertNotEqual(res_b.returncode, 0)
+        self.assertIn("symlinked dependencies changed", res_b.stderr)
+        cand_b_data = verify.candidate_for(board_b, proj_b.resolve(), cand_b)
+        self.assertIsNone(cand_b_data.get("verified_by"))
+
+        # c. Mutating linked dependency after verification passes but before accept
+        proj_c, board_c, cand_c = setup_linked("before-accept", "true")
+        run(sys.executable, SCRIPTS / "verify.py", board_c, proj_c, "test", cand_c, "v")
+        verdict = json.dumps({"outcome": "pass", "candidate": cand_c, "rejects": [], "findings": [], "rulings": {}})
+        subprocess.run([sys.executable, str(SCRIPTS / "board.py"), str(board_c), "verdict", "v"],
+                       input=verdict, text=True, check=True, capture_output=True)
+        (proj_c / "node_modules" / "pkg" / "index.js").write_text("v2\n")
+        res_c = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board_c), str(proj_c),
+                                "accept", cand_c], capture_output=True, text=True)
+        self.assertNotEqual(res_c.returncode, 0)
+        self.assertIn("symlinked dependencies changed", res_c.stderr)
+
+        # d. Mutating linked dependency after accept fails check_current
+        proj_d, board_d, cand_d = setup_linked("after-accept", "true")
+        run(sys.executable, SCRIPTS / "verify.py", board_d, proj_d, "test", cand_d, "v")
+        verdict_d = json.dumps({"outcome": "pass", "candidate": cand_d, "rejects": [], "findings": [], "rulings": {}})
+        subprocess.run([sys.executable, str(SCRIPTS / "board.py"), str(board_d), "verdict", "v"],
+                       input=verdict_d, text=True, check=True, capture_output=True)
+        run(sys.executable, SCRIPTS / "verify.py", board_d, proj_d, "accept", cand_d)
+        accepted_cand = verify.candidate_for(board_d, proj_d.resolve(), cand_d)
+        verify.check_current(board_d, accepted_cand)  # passes before mutation
+        (proj_d / "node_modules" / "pkg" / "index.js").write_text("v2\n")
+        with self.assertRaisesRegex(ValueError, "symlinked dependencies changed after acceptance"):
+            verify.check_current(board_d, accepted_cand)
+
+        # e. Backward compatibility: missing symlink_digest or empty symlinks does not fail
+        self.assertFalse(verify.symlink_digest_changed({"project": str(proj_d), "symlinks": ["node_modules"]}))
+        self.assertFalse(verify.symlink_digest_changed({"project": str(proj_d), "symlinks": [], "symlink_digest": "abc"}))
+
+        # f. Local package symlink to project_root skips .swarm/, regular-file symlink targets are fingerprinted,
+        #    and unchanged_since() refuses to reuse legacy candidates missing symlink_digest.
+        with tempfile.TemporaryDirectory() as tmp_s:
+            proj_s = Path(tmp_s) / "proj"
+            ext_s = Path(tmp_s) / "ext"
+            (proj_s / ".swarm" / "r1").mkdir(parents=True)
+            (proj_s / "node_modules" / ".bin").mkdir(parents=True)
+            ext_s.mkdir()
+            ext_lint = ext_s / "lint"
+            ext_lint.write_text("#!/bin/sh\necho v1\n")
+            os.symlink(proj_s, proj_s / "node_modules" / "local-app")
+            os.symlink(ext_lint, proj_s / "node_modules" / ".bin" / "lint")
+
+            d1 = verify.symlink_digest(["node_modules"], proj_s)
+            (proj_s / ".swarm" / "r1" / "verification.json").write_text('{"candidate":"c1"}')
+            self.assertEqual(verify.symlink_digest(["node_modules"], proj_s), d1)
+
+            ext_lint.write_text("#!/bin/sh\necho v2-longer\n")
+            d2 = verify.symlink_digest(["node_modules"], proj_s)
+            self.assertNotEqual(d2, d1)
+
+            ext_lint.unlink()
+            d3 = verify.symlink_digest(["node_modules"], proj_s)
+            self.assertNotEqual(d3, d2)
+
+            # unchanged_since() refuses legacy isolated candidate with symlinks but no symlink_digest
+            proj_l, board_l, cand_l = setup_linked("legacy-keep", "true")
+            vjson = board_l / "verification.json"
+            prev_rec = json.loads(vjson.read_text())
+            prev_rec.pop("symlink_digest", None)
+            self.assertFalse(verify.unchanged_since(proj_l, "isolated", prev_rec, prev_rec, prev_rec["commit"], {}))
 
 
 if __name__ == "__main__":

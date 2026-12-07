@@ -695,14 +695,14 @@ def scenario():
                                      "time": "2026-11-18T10:00:00+0000", "to": []}
         with open(os.path.join(edge, "members.json"), "w", encoding="utf-8") as f:
             json.dump(state, f)
-        os.chmod(os.path.join(edge, "board.jsonl"), 0o444)
+        os.chmod(os.path.join(edge, "board.jsonl"), 0o400)
         os.unlink(os.path.join(edge, ".lock"))  # so the lock itself cannot be created either
-        os.chmod(edge, 0o555)
+        os.chmod(edge, 0o500)
         try:
             assert "Edges" in run(edge, "status")
             assert "never appended" in run(edge, "show")
         finally:
-            os.chmod(edge, 0o755)
+            os.chmod(edge, 0o700)
 
 
 def audit(name):
@@ -992,14 +992,14 @@ class BoardRegressions(unittest.TestCase):
         try:
             d = self.init_run()
             assert stat.S_IMODE(os.stat(d).st_mode) == 0o700
-            os.chmod(d, 0o755)  # a run made before runs were private
+            os.chmod(d, 0o710)  # a run made before runs were private (group-exec bit only, not world-readable)
             run(d, "show")
             assert stat.S_IMODE(os.stat(d).st_mode) == 0o700
             elsewhere = os.path.join(self.root, "copy")  # a run folder copied out of .swarm is not chmodded
             shutil.copytree(d, elsewhere)
-            os.chmod(elsewhere, 0o755)
+            os.chmod(elsewhere, 0o710)
             run(elsewhere, "show")
-            assert stat.S_IMODE(os.stat(elsewhere).st_mode) == 0o755
+            assert stat.S_IMODE(os.stat(elsewhere).st_mode) == 0o710
         finally:
             os.umask(before)
 
@@ -1342,11 +1342,11 @@ class BoardRegressions(unittest.TestCase):
         run(d2, "member", "w")
         key = "e" * 64
         hint = f"Run {os.path.basename(d2)} replaces {os.path.basename(d1)}"
-        os.chmod(self.swarm, 0o555)
+        os.chmod(self.swarm, 0o500)
         try:
             assert run(self.swarm, "locate", key, "w", hint).strip() == os.path.abspath(d2)
         finally:
-            os.chmod(self.swarm, 0o755)
+            os.chmod(self.swarm, 0o700)
         assert run(self.swarm, "adopt", key, "w", hint).strip() == os.path.abspath(d2)
 
     def test_clear_specialist_profile_and_depends_dedup_consult(self):
@@ -4335,6 +4335,9 @@ class BoardRegressions(unittest.TestCase):
         # Every key the hooks mirror (hooks/roster.ts LEGACY_POLICY, compared whole): a new one with no vector passed here
         # unseen. detached_checks and gate are the board's alone.
         assert set(vectors["policy"]["new"]) == set(vectors["policy"]["legacy"]) == set(board.POLICY) - {"detached_checks", "gate"}
+        for case in vectors["policy"]["cases"]:
+            actual = {k: v for k, v in board.policy_of({"policy": case["raw"]}).items() if k in vectors["policy"]["legacy"]}
+            assert actual == case["expect"], case
         for case in vectors["wakes"]:
             assert board.wakes_coordinator(case["occasion"]) == case["expect"], case
         # the hooks write a step's tool counts, the board parses them: one format on both sides
@@ -4658,7 +4661,7 @@ class BoardRegressions(unittest.TestCase):
         with open(os.path.join(shim, "git"), "w") as f:
             f.write('#!/bin/sh\ncase " $* " in *" merge-tree "*|*" merge --no-autostash "*) touch "%s"; sleep 1.5;; esac\n'
                     'exec "%s" "$@"\n' % (mark, shutil.which("git")))
-        os.chmod(os.path.join(shim, "git"), 0o755)
+        os.chmod(os.path.join(shim, "git"), 0o700)
         env = dict(os.environ, PATH=shim + os.pathsep + os.environ["PATH"])
         d = run(os.path.join(project, ".swarm", "reg"), "init", "Slow git").strip()
         for who, extra in (("up", []), ("down", ["depends=up"]), ("gone", []), ("later", ["depends=up"])):
@@ -4769,7 +4772,7 @@ class BoardRegressions(unittest.TestCase):
         with open(os.path.join(shim, "git"), "w") as f:
             f.write('#!/bin/sh\ncase " $* " in *" merge-tree "*) touch "%s"; sleep "${SLOW:-0}";; esac\nexec "%s" "$@"\n'
                     % (mark, shutil.which("git")))
-        os.chmod(os.path.join(shim, "git"), 0o755)
+        os.chmod(os.path.join(shim, "git"), 0o700)
         d = run(os.path.join(project, ".swarm", "reg"), "init", "Overlap").strip()
         for who in ("base", "first", "second"):
             run(d, "member", who)
@@ -5447,6 +5450,37 @@ class SoftDependencies(unittest.TestCase):
             assert finding["to"] == ["coordinator"] and "@coordinator" not in finding["text"], finding
             run(d, "confirm", "inv", str(review["seq"]))
             assert json.loads(run(d, "attention", "--json"))["members"]["next"]["blocked_on"] == []
+
+    def test_confirm_after_accepted_candidate_sees_new_ready_in_run_plan(self):
+        with tempfile.TemporaryDirectory() as t:
+            project = os.path.realpath(t)
+            subprocess.run(["git", "-C", project, "init", "-q"], check=True)
+            subprocess.run(["git", "-C", project, "config", "user.email", "t@t"], check=True)
+            subprocess.run(["git", "-C", project, "config", "user.name", "t"], check=True)
+            subprocess.run(["git", "-C", project, "config", "commit.gpgsign", "false"], check=True)
+            with open(os.path.join(project, "a.txt"), "w") as f:
+                f.write("base\n")
+            subprocess.run(["git", "-C", project, "add", "a.txt"], check=True)
+            subprocess.run(["git", "-C", project, "commit", "-q", "-m", "base"], check=True)
+            d = run(os.path.join(project, ".swarm", "r"), "init", "Confirm run_plan detached_checks=off").strip()
+            with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+                json.dump(["shared", "--check=true"], f)
+            run(d, "member", "inv", "profile=investigator")
+            run(d, "member", "v", "role=verifier")
+            run(d, "ready", "inv", stdin="First finding")
+            seq1 = max(p["seq"] for p in board_posts(d) if p.get("kind") == "finding")
+            run(d, "confirm", "inv", str(seq1))
+            with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
+                cand1 = json.load(f)["candidate"]
+            subprocess.run([sys.executable, VERIFY, d, project, "test", cand1, "v"], check=True, capture_output=True)
+            run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand1, "rejects": [], "findings": [], "rulings": {}}))
+            subprocess.run([sys.executable, VERIFY, d, project, "accept", cand1], check=True, capture_output=True)
+            run(d, "ready", "inv", stdin="Second finding after accept")
+            seq2 = max(p["seq"] for p in board_posts(d) if p.get("kind") == "finding")
+            run(d, "confirm", "inv", str(seq2))
+            with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
+                cand2 = json.load(f)["candidate"]
+            assert cand2 != cand1, "confirm must append its READY post so run_plan prepares a new candidate"
 
     def test_a_retired_members_rejected_commit_rides_in_on_nobodys(self):
         with tempfile.TemporaryDirectory() as t:
@@ -7710,6 +7744,62 @@ class GateBoardTests(unittest.TestCase):
         until(lambda: not board_module().gate_waiter_running(d, "w"), 10)
         until(lambda: gone(running["check_pgid"]), 5)
 
+    def test_retire_and_replace_stop_live_gate_and_skip_killed_in_quiet(self):
+        d, project, git = self._git_project()
+        run(d, "member", "w1")
+        c1 = self._commit(git, project, "a.py", "r1")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--gate=compile:sleep 30"], f)
+        run(d, "ready", "w1", c1, stdin="one")
+        path1 = os.path.join(d, ".gate-running-w1.json")
+        def read_json(p):
+            with open(p, encoding="utf-8") as f:
+                return json.load(f)
+        until(lambda: os.path.exists(path1) and read_json(path1).get("check_pgid"), 15)
+        running1 = read_json(path1)
+
+        def cleanup1():
+            for pgid in (running1.get("check_pgid"), running1.get("pgid")):
+                with contextlib.suppress(OSError):
+                    os.killpg(pgid, 9)
+            self._wait_gate_lock(d, "w1")
+        self.addCleanup(cleanup1)
+
+        run(d, "member", "w1", "killed=1")
+        until(lambda: not board_module().gate_waiter_running(d, "w1"), 10)
+        until(lambda: gone(running1["check_pgid"]), 5)
+        st1 = saved(d)
+        assert st1["members"]["w1"]["gate"]["state"] == "infrastructure"
+        assert st1["members"]["w1"]["gate"]["reason"] == "killed"
+
+        # Even if a killed member's waiter lock were held, attention.quiet does not wait on killed members
+        with open(os.path.join(d, ".gate-waiter-w1"), "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            att = json.loads(run(d, "attention", "--json"))
+            assert att["quiet"] is not None, att
+
+        # Replace also stops the predecessor's live gate
+        run(d, "member", "w2")
+        c2 = self._commit(git, project, "b.py", "r2")
+        run(d, "ready", "w2", c2, stdin="two")
+        path2 = os.path.join(d, ".gate-running-w2.json")
+        until(lambda: os.path.exists(path2) and read_json(path2).get("check_pgid"), 15)
+        running2 = read_json(path2)
+
+        def cleanup2():
+            for pgid in (running2.get("check_pgid"), running2.get("pgid")):
+                with contextlib.suppress(OSError):
+                    os.killpg(pgid, 9)
+            self._wait_gate_lock(d, "w2")
+        self.addCleanup(cleanup2)
+
+        run(d, "replace", "w2", "w3")
+        until(lambda: not board_module().gate_waiter_running(d, "w2"), 10)
+        until(lambda: gone(running2["check_pgid"]), 5)
+        st2 = saved(d)
+        assert st2["members"]["w2"]["gate"]["state"] == "infrastructure"
+        assert st2["members"]["w2"]["gate"]["reason"] == "killed"
+
     def _queued_gate(self, d, project, git):
         run(d, "member", "w")
         run(d, "member", "v", "role=verifier")
@@ -7810,6 +7900,48 @@ class GateBoardTests(unittest.TestCase):
         assert (g["state"], g["reason"]) == ("infrastructure", "crashed"), g
         assert os.path.exists(os.path.join(d, "verification.json"))
 
+    def test_stop_gate_persist_false_defers_save_in_replace_and_milestone_retire(self):
+        d, project, git = self._git_project()
+        self._queued_gate(d, project, git)
+        module = board_module()
+        state = module.load_state(d)
+        with mock.patch.object(module, "save", side_effect=AssertionError("end_gate(persist=False) must not save")):
+            module.end_gate(d, state, "w", "killed", persist=False)
+        assert state["members"]["w"]["gate"]["state"] == "infrastructure"
+        assert saved(d)["members"]["w"]["gate"]["state"] == "queued"
+
+        # replace must not persist an incomplete transition before the successor's brief has pending_post.
+        d2, project2, git2 = self._git_project()
+        run(d2, "member", "w1")
+        c1 = self._commit(git2, project2, "a.py", "r1")
+        with open(os.path.join(d2, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
+        with mock.patch.object(module, "spawn_gate"), mock.patch("sys.stdin", io.StringIO("one")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d2, "ready", "w1", c1])
+        real_save = module.save
+        seen_saves = []
+
+        def spy_save(path, st):
+            seen_saves.append((bool(st.get("pending_post")), bool((st.get("members") or {}).get("w1", {}).get("killed"))))
+            return real_save(path, st)
+
+        with mock.patch.object(module, "save", side_effect=spy_save), \
+             contextlib.redirect_stdout(io.StringIO()):
+            module.main([BOARD, d2, "replace", "w1", "w2"])
+        assert seen_saves and seen_saves[0] == (True, True), seen_saves
+
+        # retire_milestone_members must not call save() before open_boundary/pending_post.
+        d3, project3, git3 = self._git_project()
+        run(d3, "member", "m1")
+        st3 = module.load_state(d3)
+        st3["members"]["m1"]["milestone"] = "m-one"
+        st3["members"]["m1"]["gate"] = {"seq": 1, "commit": c1, "token": "t", "state": "queued"}
+        with mock.patch.object(module, "save", side_effect=AssertionError("retire_milestone_members must not save")):
+            retired = module.retire_milestone_members(d3, st3, [], "m-one")
+        assert retired == ["m1"]
+        assert st3["members"]["m1"]["gate"]["state"] == "infrastructure"
+
     def test_gate_verify_died_running_kills_its_command(self):
         d, project, git = self._git_project()
         self._queued_gate(d, project, git)
@@ -7864,6 +7996,51 @@ class GateBoardTests(unittest.TestCase):
         assert (g["state"], g["reason"]) == ("infrastructure", "crashed"), g
         assert saved(d)["owed_dispatch"]["author"] == "w", saved(d).get("owed_dispatch")
         assert [argv[-2:] for argv in started] == [["dispatch", "--owed"]], started
+
+    def test_stop_gate_recovers_when_end_group_returns_false(self):
+        d, _project, _git = self._git_project()
+        run(d, "member", "w")
+        state = saved(d)
+        state["members"]["w"]["gate"] = {
+            "seq": 1, "commit": "abc", "token": "tok", "state": "running",
+            "queued": time.time(), "started": time.time(), "finished": None,
+            "waited": None, "seconds": None, "reason": None, "results": [],
+        }
+        running_path = os.path.join(d, ".gate-running-w.json")
+        with open(running_path, "w", encoding="utf-8") as f:
+            json.dump({"token": "tok", "member": "w", "pid": 999998, "pgid": 999998, "check_pgid": 999997}, f)
+        module = board_module()
+        recovered = []
+
+        def fake_recover(running, written):
+            recovered.append((running, written, os.path.exists(running_path)))
+            return True
+
+        with mock.patch.object(module, "gate_waiter_running", return_value=True), \
+             mock.patch.object(module, "end_group", return_value=False), \
+             mock.patch.object(module, "stop_recovered_group", side_effect=fake_recover), \
+             contextlib.redirect_stdout(io.StringIO()):
+            module.stop_gate(d, state, "w", "killed", persist=False)
+        assert len(recovered) == 1, recovered
+        assert recovered[0][0]["check_pgid"] == 999997
+        assert recovered[0][1] is not None
+        assert recovered[0][2] is True, "running record must be retained until stop_recovered_group finishes"
+        assert not os.path.exists(running_path)
+        assert state["members"]["w"]["gate"]["state"] == "infrastructure"
+        assert state["members"]["w"]["gate"]["reason"] == "killed"
+
+        # Normal live-process shutdown (end_group returns True) does not invoke stop_recovered_group.
+        state["members"]["w"]["gate"]["state"] = "running"
+        with open(running_path, "w", encoding="utf-8") as f:
+            json.dump({"token": "tok2", "member": "w", "pid": 999998, "pgid": 999998, "check_pgid": 999997}, f)
+        recovered.clear()
+        with mock.patch.object(module, "gate_waiter_running", return_value=True), \
+             mock.patch.object(module, "end_group", return_value=True), \
+             mock.patch.object(module, "stop_recovered_group", side_effect=fake_recover), \
+             contextlib.redirect_stdout(io.StringIO()):
+            module.stop_gate(d, state, "w", "killed", persist=False)
+        assert recovered == [], recovered
+        assert not os.path.exists(running_path)
 
 
 class M2BoardTests(unittest.TestCase):

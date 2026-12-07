@@ -1891,7 +1891,12 @@
  ],
  "policy": {
   "new": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "on", "context_cap": "", "milestone_compact": "off"},
-  "legacy": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "off", "context_cap": "", "milestone_compact": "off"}
+  "legacy": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "off", "context_cap": "", "milestone_compact": "off"},
+  "cases": [
+   {"name": "invalid_values_fall_back_to_legacy", "raw": {"wake_on_ready": "bogus", "accept": "invalid", "handover": "maybe", "milestone_compact": "yes", "protected": 42}, "expect": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "off", "context_cap": "", "milestone_compact": "off"}},
+   {"name": "context_cap_dropped_when_handover_off", "raw": {"handover": "off", "context_cap": "120000"}, "expect": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "off", "context_cap": "", "milestone_compact": "off"}},
+   {"name": "context_cap_kept_when_handover_on", "raw": {"handover": "on", "context_cap": "120000"}, "expect": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "on", "context_cap": "120000", "milestone_compact": "off"}}
+  ]
  },
  "wakes": [
   {"name": "1_ask_new", "occasion": {"on": "post", "post": {"agent": "w", "to": ["coordinator"], "ask": true}, "consult": false, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": "unread"},

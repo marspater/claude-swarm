@@ -78,7 +78,7 @@ const tickEnd = (command: string, i: number) => {
 }
 
 /** Index of the `'` closing `$'…'` at `i`, or -1. */
-const ansiQuoteEnd = (command: string, i: number): number => {
+export const ansiQuoteEnd = (command: string, i: number): number => {
   for (let j = i + 1; j < command.length; j++) {
     if (command[j] === '\\') j++
     else if (command[j] === "'") return j
@@ -101,7 +101,7 @@ const expansionEnd = (command: string, i: number, inDouble = false): number | un
 }
 
 /** Index of the quote closing the double quote at `i`, or -1: escapes, `${…}`, substitutions and arithmetic inside it are stepped over. */
-const quoteEnd = (command: string, i: number): number => {
+export const quoteEnd = (command: string, i: number): number => {
   for (let j = i + 1; j < command.length; j++) {
     const ch = command[j]
     if (ch === '\\') j++
@@ -628,15 +628,18 @@ const prefixOptions = (valued: string, long = '') =>
   `(?:\\s+(?:-[^\\s\\-${valued}]*[${valued}](?=\\s)\\s+${SHELL_WORD}|${long && `--(?:${long})(?=\\s)\\s+${SHELL_WORD}|`}-\\S+))*`
 const WRAPPER = new RegExp(`^(?:[({!]|(?:if|elif|while|until|then|do|else|command|nohup)(?=\\s|$)(?:\\s+-\\S+)*|` +
   `exec(?=\\s|$)${prefixOptions('a')}|time(?=\\s|$)${prefixOptions('of')}|env(?=\\s|$)${prefixOptions('uCSP', 'chdir|split-string|unset')}|case\\s+(?:"[^"]*"|'[^']*'|\\S+)\\s+in(?=\\s|$)|${CASE_ARMS}(?!\\s*\\d*[<>]))\\s*`)
+const SYNTAX_WRAPPER = new RegExp(String.raw`^(?:[({!]|(?:if|elif|while|until|then|do|else)(?=\s|$)(?:\s+-\S+)*|` +
+  String.raw`case\s+(?:"[^"]*"|'[^']*'|\S+)\s+in(?=\s|$)|${CASE_ARMS}(?!\s*\d*[<>]))\s*`)
 
 /** A statement without the wrappers before its command, and whether an odd number of `!` negates it. */
-export function unwrap(statement: string): { text: string; negated: boolean } {
+export function unwrap(statement: string, keepRunners = false): { text: string; negated: boolean } {
   let text = fold(statement).trim()
   let negated = false
+  const pattern = keepRunners ? SYNTAX_WRAPPER : WRAPPER
   for (let prev = ''; prev !== text;) {
     prev = text
     if (text.startsWith('!')) negated = !negated
-    text = text.replace(WRAPPER, '')
+    text = text.replace(pattern, '')
   }
   return { text, negated }
 }
@@ -1040,7 +1043,7 @@ export function scriptsRun(command: string): string[] {
         if (budget < 0) return
         const name = word.replace(/^.*\//, '')
         const isShell = SHELLS.test(name)
-        if (!isShell && name !== 'eval' && name !== 'watch') return
+        if (!isShell && name !== 'eval' && name !== 'watch' && name !== 'flock') return
         // The words after a launcher, copied only for a launcher and charged to the budget: copied for every word,
         // thirty thousand inert words made hundreds of millions of entries the budget never saw.
         budget -= words.length - k
@@ -1051,7 +1054,12 @@ export function scriptsRun(command: string): string[] {
           // The program, and the operands after it, which it may run as `$1`.
           if (shell.code !== undefined) for (const code of [shell.code, ...shell.operands]) walk(code, depth + 1)
           else if (shell.stdin && shell.fed !== undefined) walk(shell.fed, depth + 1)
-        } else if (name === 'eval' || name === 'watch') walk(after.join(' '), depth + 1)
+        } else if (name === 'eval') walk(after.join(' '), depth + 1)
+        else if (name === 'watch') walk(watchCommand(after), depth + 1)
+        else if (name === 'flock') {
+          const script = flockCommand(after)
+          if (script !== undefined) walk(script, depth + 1)
+        }
       })
       // env -S splits its value into the command it runs: read off the words before the wrappers come off.
       const raw = shellWords(statement.text)
@@ -1072,6 +1080,56 @@ export function scriptsRun(command: string): string[] {
   }
   walk(command, 0)
   return budget < 0 ? [...found, UNREAD] : found
+}
+function watchCommand(args: readonly string[]): string {
+  let i = 0
+  while (i < args.length && args[i]!.startsWith('-')) {
+    const flag = args[i++]!
+    if (flag === '--') break
+    if (flag.startsWith('--')) {
+      if ((flag === '--interval' || flag === '--equexit') && i < args.length) i++
+      continue
+    }
+    const valueAt = flag.slice(1).search(/[nq]/)
+    if (valueAt >= 0 && valueAt + 2 === flag.length && i < args.length) i++
+  }
+  return args.slice(i).join(' ')
+}
+function parseFlockCommandFlag(args: readonly string[], i: number): { script?: string; next: number } {
+  const flag = args[i]!
+  if (flag === '--') return { next: i + 1 }
+  if (flag.startsWith('--')) {
+    if (flag === '--command') return { script: args[i + 1] ?? '', next: i + 2 }
+    if (flag.startsWith('--command=')) return { script: flag.slice('--command='.length), next: i + 1 }
+    const longName = flag.slice(2).split('=')[0]!
+    const takesValue = !flag.includes('=') && (longName === 'wait' || longName === 'timeout' || longName === 'conflict-exit-code')
+    return { next: i + (takesValue ? 2 : 1) }
+  }
+  const letters = flag.slice(1)
+  const cAt = letters.indexOf('c')
+  const valAt = [...letters].findIndex(ch => ch === 'w' || ch === 'E')
+  if (cAt >= 0 && (valAt < 0 || cAt < valAt)) {
+    const attached = letters.slice(cAt + 1)
+    return attached ? { script: attached, next: i + 1 } : { script: args[i + 1] ?? '', next: i + 2 }
+  }
+  const takesValue = valAt >= 0 && valAt + 1 === letters.length
+  return { next: i + (takesValue ? 2 : 1) }
+}
+function flockCommand(args: readonly string[]): string | undefined {
+  let i = 0
+  while (i < args.length && args[i]!.startsWith('-') && args[i] !== '-') {
+    const step = parseFlockCommandFlag(args, i)
+    if (step.script !== undefined) return step.script
+    i = step.next
+    if (args[i - 1] === '--') break
+  }
+  // Skip the lockfile/fd operand, then check if `-c` / `--command` follows it.
+  if (i >= args.length) return undefined
+  i++
+  if (i < args.length && args[i]!.startsWith('-') && args[i] !== '-') {
+    return parseFlockCommandFlag(args, i).script
+  }
+  return undefined
 }
 // Commands that run the rest of their words as a command: a script named after one of these is run.
 export const RUNNERS = new Set(['env', 'nohup', 'time', 'command', 'builtin', 'exec', 'sudo', 'doas', 'timeout', 'nice', 'xargs', 'watch', 'stdbuf',
@@ -1181,7 +1239,7 @@ export function launches(statementWords: readonly string[], file: string, input 
  * `launches` finds the statement runs it as its script; -1 otherwise. An assignment that names it (`S=/p/verify.py`)
  * is not it.
  */
-function scriptIndex(statementWords: readonly string[], file: string, input = ''): number {
+export function scriptIndex(statementWords: readonly string[], file: string, input = ''): number {
   const { how, at } = launch(statementWords, file, input)
   return how === 'script' ? at : -1
 }

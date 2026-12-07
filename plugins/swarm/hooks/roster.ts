@@ -61,15 +61,35 @@ export const LEGACY_POLICY: Policy = {
   milestone_compact: 'off',
 }
 
-/** Fill missing policy keys with legacy defaults and clear context_cap unless handover is on and valid. */
+const onOff = (val: unknown, fallback: 'on' | 'off'): 'on' | 'off' =>
+  val === 'on' || val === 'off' ? val : fallback
+
+const approvalMode = (val: unknown, fallback: Policy['accept']): Policy['accept'] =>
+  val === 'user' || val === 'coordinator' || val === 'preapproved' ? val : fallback
+
+/** Fill missing or invalid policy keys with legacy defaults and clear context_cap unless handover is on and valid. */
 export function normalizePolicy(raw?: Partial<Policy>): Policy {
-  const merged = raw ? { ...LEGACY_POLICY, ...raw } : { ...LEGACY_POLICY }
+  const handover = onOff(raw?.handover, LEGACY_POLICY.handover ?? 'off')
   // A context cap of five to seven digits without a leading zero: matches "180000"; rejects "0180000" and "1234".
   // https://regex101.com/?flavor=javascript&regex=%5E%5B1-9%5D%5Cd%7B4%2C6%7D%24&flags=gm&testString=180000%0A0180000%0A1234
-  const cap = typeof merged.context_cap === 'string' && merged.handover === 'on' && /^[1-9]\d{4,6}$/.test(merged.context_cap)
-    ? merged.context_cap
-    : ''
-  return { ...merged, context_cap: cap }
+  const cap = typeof raw?.context_cap === 'string' && handover === 'on' && /^[1-9]\d{4,6}$/.test(raw.context_cap)
+    ? raw.context_cap
+    : LEGACY_POLICY.context_cap ?? ''
+  const result: Policy = {
+    wake_on_ready: onOff(raw?.wake_on_ready, LEGACY_POLICY.wake_on_ready),
+    wake_on_turn_end: onOff(raw?.wake_on_turn_end, LEGACY_POLICY.wake_on_turn_end),
+    wake_on_note: onOff(raw?.wake_on_note, LEGACY_POLICY.wake_on_note),
+    auto_grant: onOff(raw?.auto_grant, LEGACY_POLICY.auto_grant),
+    protected: typeof raw?.protected === 'string' ? raw.protected : LEGACY_POLICY.protected,
+    accept: approvalMode(raw?.accept, LEGACY_POLICY.accept),
+    close: approvalMode(raw?.close, LEGACY_POLICY.close),
+    handover,
+    context_cap: cap,
+    milestone_compact: onOff(raw?.milestone_compact, LEGACY_POLICY.milestone_compact ?? 'off'),
+  }
+  if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'off')
+  if (raw?.gate !== undefined) result.gate = onOff(raw.gate, 'off')
+  return result
 }
 
 const ACCEPT_ORDER: Readonly<Record<Policy['accept'], number>> = { user: 0, coordinator: 1, preapproved: 2 }

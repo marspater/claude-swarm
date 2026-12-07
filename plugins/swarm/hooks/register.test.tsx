@@ -1132,7 +1132,7 @@ test('a budget cut is judged against the saved budget, not an older pane snapsho
   const clock = mock.clock(on)
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
   // With no run driven here, a variable or glob that might hide a board call refuses nothing; with one, it does.
-  const guesses = ['for d in a b; do [ -e "$d" ] && echo $d; done', '[[ -n $X ]] && echo set']
+  const guesses = ['S=/p/board.py; python3 $S /run limit', 'python3 /p/board.py "$RUN" l"i"mit']
   for (const plain of guesses) expect([plain, (await toolCall($, { tool: 'Bash', command: plain })).deny]).toEqual([plain, undefined])
   // Not a raise, though: the board asks no one for that, so a hidden one is refused whoever's run it names.
   expect((await toolCall($, { tool: 'Bash', command: `S=/p/board.py; uv run $S ${OWNED} limit --raise budget=9000000` })).deny).toContain('Nothing ran: set run limits')
@@ -3093,7 +3093,7 @@ test('agent.spawn handles model=inherit, exact older IDs, spawnEfforts, parallel
   expect(boundDir).toBe(run2)
 
   // Pruned closedRun does not brick subsequent spawns
-  await $.session.end({ reason: 'clear' } as never)
+  await $.session.end({ sessionId: 's1', reason: 'clear' } as never)
   run1Deleted = true
   expect((await $.agent.spawn({ ...base, description: '@w1: after prune' })).agentId).toBeDefined()
 })
@@ -13116,4 +13116,282 @@ test('pane visual consistency: uniform member card structure across coordinator 
   expect(await term.findAll({ type: 'Text', text: /^Last report: READY \(#3\)$/ })).toHaveLength(1)
   expect(await term.findAll({ type: 'Text', text: /^Its conversation is not available here\.$/ })).toHaveLength(1)
   await term.unmount()
+})
+
+test('contextCeiling treats writes=0 non-specialist workers as read-only without capLanding instructions', async ($, on) => {
+  const state = {
+    title: 'RO-Worker',
+    policy: {
+      wake_on_ready: 'off',
+      wake_on_turn_end: 'off',
+      wake_on_note: 'off',
+      auto_grant: 'off',
+      protected: '',
+      accept: 'coordinator',
+      close: 'coordinator',
+      handover: 'on',
+      context_cap: '120000',
+    },
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      rw: { role: 'worker', writes: '0', id: 'rw1', held: 130_000, last_read_seq: 1 },
+    },
+  }
+  const { answer, board } = owning(on, {
+    board: () => posts({ agent: 'coordinator', to: ['rw'], text: '@rw BRIEF' }),
+    roster: () => JSON.stringify(state),
+  })
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({
+    value: [
+      { id: 'rw1', description: '@rw', type: 'swarm:worker', status: 'running' },
+    ] as never,
+  }))
+  on('process.run', (_, e) => answer(
+    e.argv[3] === 'attention'
+      ? JSON.stringify({ items: [], members: {}, policy: state.policy, quiet: null })
+      : board(e),
+  ))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+  await clock.advance(2000)
+
+  const deny = (await toolCall($, { tool: 'Bash', command: 'git status', agentId: 'rw1' })).deny ?? ''
+  expect(deny).toContain('past the ceiling of 120k')
+  expect(deny).not.toContain('git rev-parse HEAD')
+  expect(deny).not.toContain('Commit only what is consistent')
+  expect(deny).not.toContain('You work in the shared checkout: do not commit')
+})
+
+test('forensic #7: idle wake fires when attention quiet transitions from null to quiet without file edits', async ($, on) => {
+  const policy = { wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '', accept: 'coordinator', close: 'coordinator' }
+  const state = {
+    title: 'Lock idle',
+    policy,
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      parser: { role: 'worker', id: 'a1', last_read_seq: 1 },
+    },
+  }
+  let quiet: { key: string; waiting_on: string[] } | null = null
+  const { seen, answer, board } = owning(on, {
+    board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }),
+    roster: () => JSON.stringify(state),
+  })
+  on('process.run', (_, e) => answer(
+    e.argv[3] === 'attention'
+      ? JSON.stringify({ items: [], members: {}, policy, quiet })
+      : board(e),
+  ))
+  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'idle' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+  // Poll 1: .verification.lock held -> quiet is null
+  await clock.advance(2000)
+  expect(seen.commands.filter(c => c.startsWith('event wake ') && c.includes('"trigger":"idle"')).length).toBe(0)
+  // Lock releases with no file edit -> Poll 2 & 3 see quiet and fire idle wake
+  quiet = { key: '1::', waiting_on: ['all'] }
+  await clock.advance(2000)
+  await clock.advance(2000)
+  expect(seen.commands.filter(c => c.startsWith('event wake ') && c.includes('"trigger":"idle"')).length).toBe(1)
+})
+
+test('forensic #13: boardCallsRan immediately syncs ownedRoster on milestone and grant without waiting for poll', async ($, on) => {
+  const state = {
+    title: 'Milestone Grant',
+    paused: 'milestone boundary' as string | undefined,
+    paused_by: 'milestone-boundary' as string | undefined,
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      wb: { role: 'worker', id: 'wb1', paths: 'src/a.ts', last_read_seq: 1 },
+    },
+  }
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [{ id: 'wb1', description: '@wb', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', (_, e) => {
+    const cmd = e.tool === 'Bash' ? String(e.command ?? '') : ''
+    if (cmd.includes('milestone --next')) {
+      state.paused = undefined
+      state.paused_by = undefined
+    }
+    if (cmd.includes('grant wb')) {
+      state.members.wb.paths = 'src/a.ts,src/b.ts'
+    }
+    return { result: {} }
+  })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" milestone --next` })
+  expect((await toolCall($, { tool: 'Edit', agentId: 'wb1', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny).toBeUndefined()
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" grant wb paths=src/a.ts,src/b.ts` })
+  expect((await toolCall($, { tool: 'Edit', agentId: 'wb1', file_path: '/project/src/b.ts', old_string: 'a', new_string: 'b' })).deny).toBeUndefined()
+})
+
+test('forensic #14 & #17: isOwedRoutine wakes promptly on ceiling/uncovered READY posts and deliver skips milestone_held specialists', async ($, on) => {
+  const policy = {
+    wake_on_ready: 'off',
+    wake_on_turn_end: 'off',
+    wake_on_note: 'off',
+    auto_grant: 'off',
+    protected: '',
+    accept: 'coordinator',
+    close: 'coordinator',
+    handover: 'on',
+    context_cap: '120000',
+  }
+  const state = {
+    title: 'Routine & Held',
+    policy,
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      w1: { role: 'worker', id: 'a1', ceiling: '1', last_read_seq: 1 },
+      w2: { role: 'worker', id: 'a2', last_read_seq: 1 },
+      designer: { role: 'specialist', profile: 'designer', milestone: 'b', milestone_held: '1', last_read_seq: 0 },
+    },
+  }
+  const { seen, answer, board } = owning(on, {
+    board: () => [
+      { seq: 1, time: '2026-11-16T14:03:22+0100', agent: 'coordinator', to: ['designer'], text: '@designer BRIEF' },
+      { seq: 2, time: '2026-11-16T14:03:22+0100', agent: 'w1', to: ['coordinator'], kind: 'ready', text: 'READY: part A done', ask: false, uncovered: ['part B'] },
+    ].map(post => JSON.stringify(post)).join('\n'),
+    roster: () => JSON.stringify(state),
+  })
+  on('process.run', (_, e) => answer(
+    e.argv[3] === 'attention'
+      ? JSON.stringify({ items: [], members: { designer: { blocked_on: [] } }, policy, quiet: null })
+      : board(e),
+  ))
+  on('agent.list', () => ({
+    value: [
+      { id: 'a1', description: '@w1', type: 'swarm:worker', status: 'idle' },
+      { id: 'a2', description: '@w2', type: 'swarm:worker', status: 'running' },
+    ] as never,
+  }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+  for (let i = 0; i < 6; i++) await clock.advance(2000)
+  expect(seen.prompts.length).toBe(1)
+  expect(seen.prompts.some(text => text.includes('@designer'))).toBe(false)
+})
+
+test('forensic #18: account budget-pause prompt.submit ignores stale sessionEpoch or generation', async ($, on) => {
+  const state = {
+    title: 'Epoch',
+    paused: undefined as string | undefined,
+    limits: { budget: '100' },
+    members: { coordinator: { role: 'coordinator', last_read_seq: 1 } },
+  }
+  const submitGate = gate()
+  const { seen, answer, board } = owning(on, {
+    board: () => '',
+    roster: () => JSON.stringify(state),
+    submit: () => submitGate.wait(),
+  })
+  seen.isDeaf = true
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'account') {
+      state.paused = 'token budget of 100 spent'
+      return answer(JSON.stringify({ title: state.title, total: 100, budget: 100, paused: true }))
+    }
+    return answer(board(e))
+  })
+  on('tool.call', () => ({ result: {} }))
+  const usage = { model: 'sonnet', input_tokens: 100, output_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const, usage }
+  })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  for await (const _ of $.turn.step({ turnId: 'c1', index: 0, model: 'sonnet', messageCount: 1 })) { /* no chunks */ }
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c1', reason: 'answer', usage } as never)
+  await submitGate.held
+  await $.session.end({ sessionId: 's1', reason: 'clear' } as never)
+  submitGate.open()
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(seen.toasts.some(t => t.includes('could not be told'))).toBe(false)
+})
+
+test('CodeRabbit #3 & #4: session-scoped increment restoration and timeout fallback settled guard', async ($, on) => {
+  const state = {
+    title: 'BudgetEpoch',
+    limits: { budget: '1000000' },
+    members: { coordinator: { role: 'coordinator', last_read_seq: 1 } },
+  }
+  let pendingRosterGate: ReturnType<typeof gate> | undefined
+  let skipRosterReads = 0
+  let failStateGet = false
+  const { answer, board } = owning(on, {
+    board: () => '',
+    roster: () => JSON.stringify(state),
+    hold: path => {
+      if (path === `${OWNED}/members.json` && pendingRosterGate) {
+        if (skipRosterReads > 0) { skipRosterReads--; return undefined }
+        const g = pendingRosterGate
+        pendingRosterGate = undefined
+        return g.wait()
+      }
+      return undefined
+    },
+  })
+  on('state.get', (_, e, next) => failStateGet ? { deny: 'state timeout' } : next(e))
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [] }))
+  on('tool.call', () => ({ result: { stdout: '' } }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+
+  // #3: increment reserved in session 1 must NOT be restored into session 2 after /clear
+  await $.prompt.submit({ text: 'raise it by 500k', origin: { kind: 'composer' }, wait: false })
+  const rosterGate = gate()
+  // Skip the first members.json read (inside bashLimitDenial) and hold the second (after takeIncrements)
+  skipRosterReads = 1
+  pendingRosterGate = rosterGate
+  const session1Raise = toolCall($, {
+    tool: 'Bash',
+    tool_use_id: 'tu-clear-1',
+    command: `python3 /p/board.py "${OWNED}" limit --raise budget=+500000`,
+  })
+  await rosterGate.held
+  // Clear session (bumps sessionEpoch and clears userIncrements), then start a fresh session
+  await $.session.end({ sessionId: 's1', reason: 'clear' } as never)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  rosterGate.open()
+  await session1Raise
+  // New session must NOT have inherited session 1's +500000 increment
+  const session2Deny = await toolCall($, {
+    tool: 'mcp__swarm__board',
+    action: 'limit',
+    options: ['--raise', 'budget=+500000'],
+  } as never)
+  expect(session2Deny.deny).toContain('the budget is the user\'s to set')
+
+  // #4: when tool.call fails into toolCallFallback after takeIncrements, fallback restores increments for retry
+  await $.prompt.submit({ text: 'raise it by 500k', origin: { kind: 'composer' }, wait: false })
+  failStateGet = true
+  const fallbackResult = await toolCall($, {
+    tool: 'Bash',
+    tool_use_id: 'tu-fallback-1',
+    run_in_background: true,
+    command: `python3 /p/board.py "${OWNED}" limit --raise budget=+500000`,
+  } as never)
+  failStateGet = false
+  expect(fallbackResult.deny).toContain('set run limits')
+  // Because fallback restored the increment in the same session, a fresh retry succeeds
+  const retryResult = await toolCall($, {
+    tool: 'mcp__swarm__board',
+    action: 'limit',
+    options: ['--raise', 'budget=+500000'],
+  } as never)
+  expect(retryResult.deny).toBeUndefined()
 })

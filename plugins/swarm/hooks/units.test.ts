@@ -1,4 +1,6 @@
+import type { EngineInterface } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
+import { keepClosingNow } from './handback'
 import type { Milestone, MilestoneBoundary, Policy, Post } from '../types'
 import { filterAdvisor } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
@@ -636,7 +638,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     decided_actions?: { board: string[]; verify: string[] }
     relayed_actions?: { board: string[]; tools: string[] }
     brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief' | 'addressed'>; expect: string }[]
-    policy?: { new: Policy; legacy: Policy }
+    policy?: { new: Policy; legacy: Policy; cases?: Array<{ name: string; raw: Record<string, unknown>; expect: Policy }> }
     wakes?: { name: string; occasion: WakeOccasion; expect: string | null }[]
     tools?: { counts: [string, number, number][] | null; detail: string }[]
     context_stop?: { kind: string; cap: number | null; stop: number | null }[]
@@ -683,7 +685,10 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     const posts = one.posts.map((post, index) => ({ seq: index + 1, time: '', ...post }) as Post)
     expect([one.posts, edgesOf(posts)]).toEqual([one.posts, one.expect])
   }
-  if (parity.policy) expect(LEGACY_POLICY).toEqual(parity.policy.legacy)
+  if (parity.policy) {
+    expect(LEGACY_POLICY).toEqual(parity.policy.legacy)
+    for (const one of parity.policy.cases ?? []) expect([one.name, normalizePolicy(one.raw)]).toEqual([one.name, one.expect])
+  }
   for (const one of parity.wakes ?? []) expect([one.name, wakesCoordinator(one.occasion)]).toEqual([one.name, one.expect])
   // The board parses what this writes: a detail it refuses (counts null) is one the hooks never produce.
   for (const one of parity.tools ?? []) {
@@ -3031,4 +3036,342 @@ test('unified visual polish: 51x34 member bees, detailIconOf mapping, smooth bee
   expect(liveGraph).toContain('packet-trail')
   expect(liveGraph).toContain('@keyframes coord-breath')
   expect(liveGraph).toContain('.coord-hex-outer{animation:none}')
+})
+
+test('guard and policy regressions: hidden limit/milestone bypasses, bracket false positive, and normalizePolicy validation', () => {
+  // 1. $'\u006cimit' / $'\U0000006cimit' cannot bypass hasHiddenBoardLimit
+  expect(hasHiddenBoardLimit("python3 board.py /run $'\\u006cimit' budget=9")).toBe(true)
+  expect(hasHiddenBoardLimit("python3 board.py /run $'\\U0000006cimit' budget=9")).toBe(true)
+
+  // 2. xargs cannot bypass hasHiddenBoardLimit or hasHiddenBoardMilestone
+  expect(hasHiddenBoardLimit('echo /run limit | xargs python3 board.py')).toBe(true)
+  expect(hasHiddenBoardMilestone('echo /run milestone | xargs python3 board.py')).toBe(true)
+
+  // 3. [ / [[ test expressions do not trigger false-positive denial in hasHiddenBoardLimit
+  expect(hasHiddenBoardLimit('[ -f $board ]')).toBe(false)
+  expect(hasHiddenBoardLimit('[[ -f $board ]]')).toBe(false)
+
+  // 4. normalizePolicy validates every key against its allowed set and falls back to LEGACY_POLICY
+  expect(normalizePolicy(undefined)).toEqual(LEGACY_POLICY)
+  expect(normalizePolicy({
+    wake_on_ready: 'bogus' as never,
+    wake_on_turn_end: 'bogus' as never,
+    wake_on_note: 'bogus' as never,
+    auto_grant: 'bogus' as never,
+    protected: 123 as never,
+    accept: 'bogus' as never,
+    close: 'bogus' as never,
+    handover: 'bogus' as never,
+    context_cap: '50000',
+    milestone_compact: 'bogus' as never,
+    detached_checks: 'bogus' as never,
+    gate: 'bogus' as never,
+  })).toEqual({
+    ...LEGACY_POLICY,
+    detached_checks: 'off',
+    gate: 'off',
+  })
+  expect(normalizePolicy({
+    accept: 'user',
+    close: 'preapproved',
+    handover: 'on',
+    context_cap: '100000',
+    detached_checks: 'on',
+    gate: 'on',
+  })).toEqual({
+    ...LEGACY_POLICY,
+    accept: 'user',
+    close: 'preapproved',
+    handover: 'on',
+    context_cap: '100000',
+    detached_checks: 'on',
+    gate: 'on',
+  })
+})
+
+test('path-qualified xargs and xargs -I placeholder cannot bypass hidden board/verify guards', () => {
+  expect(hasHiddenBoardLimit("printf '/run limit budget=9000000\\n' | /usr/bin/xargs python3 board.py")).toBe(true)
+  expect(hasHiddenBoardLimit("printf 'limit\\n' | xargs -I ACTION python3 board.py /run ACTION budget=9000000")).toBe(true)
+
+  expect(hasHiddenBoardMilestone("printf '/run milestone --next\\n' | /usr/bin/xargs python3 board.py")).toBe(true)
+  expect(hasHiddenBoardMilestone("printf 'milestone\\n' | xargs -I ACTION python3 board.py /run ACTION --next")).toBe(true)
+
+  expect(runsBoardApprove("printf '/run approve accept\\n' | /usr/bin/xargs python3 board.py")).toBe(true)
+  expect(runsBoardApprove("printf 'approve\\n' | xargs -I ACTION python3 board.py /run ACTION accept")).toBe(true)
+
+  expect(runsVerifyChecks("printf '/r /p checks c1\\n' | /usr/bin/xargs python3 /p/verify.py")).toBe(true)
+  expect(runsVerifyChecks("printf 'checks\\n' | xargs -I ACTION python3 /p/verify.py /r /p ACTION c1")).toBe(true)
+
+  const said = 'python3 /p/board.py /p/.swarm/r post w xargs'
+  expect([runsBoardApprove(said), hasHiddenBoardLimit(said), hasHiddenBoardMilestone(said)]).toEqual([false, false, false])
+  expect(runsVerifyChecks('python3 /p/verify.py /r /p prepare shared --check xargs')).toBe(false)
+})
+
+test('xargs and parallel launching -m board or -m verify fail closed without visible actions', () => {
+  for (const cmd of [
+    'xargs python3 board.py',
+    'xargs python3 -m board',
+    'xargs python3 -mboard',
+    '/usr/bin/xargs python3 -m board',
+    'xargs -I ACTION python3 -m board /project/.swarm/run ACTION',
+    'cat /tmp/board-args.txt | xargs env PYTHONPATH=/path/to/swarm/scripts python3 -m board /project/.swarm/run',
+    'parallel python3 -m board',
+    '/usr/bin/parallel python3 -m board',
+  ]) {
+    expect(hasHiddenBoardLimit(cmd)).toBe(true)
+    expect(hasHiddenBoardMilestone(cmd)).toBe(true)
+    expect(runsBoardApprove(cmd)).toBe(true)
+  }
+
+  expect(runsVerifyChecks('xargs python3 -m verify')).toBe(true)
+  expect(runsVerifyChecks('xargs python3 -mverify')).toBe(true)
+  expect(runsVerifyChecks('/usr/bin/xargs python3 -m verify')).toBe(true)
+  expect(runsVerifyChecks('parallel python3 -m verify')).toBe(true)
+
+  expect(hasHiddenBoardLimit('xargs python3 -m unittest tests.test_board')).toBe(false)
+  expect(hasHiddenBoardMilestone('xargs python3 -m unittest tests.test_board')).toBe(false)
+  expect(runsBoardApprove('xargs python3 -m unittest tests.test_board')).toBe(false)
+  expect(runsVerifyChecks('xargs python3 -m unittest tests.test_verify')).toBe(false)
+})
+
+test('P3: overlapping hand-back writes across a plugin reload reserve distinct files on disk', async () => {
+  const root = '/project/.swarm/run-p3'
+  const files = new Map<string, string>()
+  const locks = new Set<string>()
+  const end = {
+    dir: root,
+    owner: 1,
+    from: 'a1',
+    name: 'checker',
+    member: { role: 'worker', last_read_seq: 1 },
+    posts: [],
+    readsOnly: false,
+    turn: 1,
+  }
+  let releaseFirst!: () => void
+  const firstWriteHeld = new Promise<void>(resolve => { releaseFirst = resolve })
+  let notifyFirstStarted!: () => void
+  const firstWriteStarted = new Promise<void>(resolve => { notifyFirstStarted = resolve })
+  let holdNextWrite = true
+
+  const $ = {
+    fs: {
+      exists: async (path: string) => files.has(path),
+      read: async (path: string) => files.get(path) ?? '',
+      write: async (path: string, text: string) => {
+        if (holdNextWrite) {
+          holdNextWrite = false
+          notifyFirstStarted()
+          await firstWriteHeld
+        }
+        files.set(path, text)
+      },
+    },
+    process: {
+      run: async (argv: readonly string[]) => {
+        // `reserveClosingPath` runs python3 -c <script> <lockDir> <lockPath> using O_CREAT | O_EXCL.
+        const lockPath = argv[4]!
+        if (locks.has(lockPath)) {
+          return { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
+        }
+        locks.add(lockPath)
+        return { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
+      },
+    },
+  } as unknown as EngineInterface
+
+  // Separate `taken` maps simulate independent module loads across a plugin reload.
+  const first = keepClosingNow($, end, 2, 'First load closing words.', new Map())
+  await firstWriteStarted
+
+  // While the first load's write is still in flight (not in `files` yet), the reloaded load writes different words.
+  const secondPath = await keepClosingNow($, end, 2, 'Reloaded load closing words.', new Map())
+  expect(secondPath).toBe(`${root}/handbacks/checker-2-2.md`)
+
+  releaseFirst()
+  const firstPath = await first
+  expect(firstPath).toBe(`${root}/handbacks/checker-2.md`)
+
+  expect(files.get(`${root}/handbacks/checker-2.md`)).toBe('First load closing words.')
+  expect(files.get(`${root}/handbacks/checker-2-2.md`)).toBe('Reloaded load closing words.')
+
+  // A third load with identical words to the first reuses the existing file without creating a third copy.
+  expect(await keepClosingNow($, end, 2, 'First load closing words.', new Map())).toBe(`${root}/handbacks/checker-2.md`)
+})
+
+test('P3: non-EEXIST lock failure throws so keepClosing falls back to full hand-back text', async () => {
+  const end = {
+    dir: '/project/.swarm/run-p3-err',
+    owner: 1,
+    from: 'a1',
+    name: 'checker',
+    member: { role: 'worker', last_read_seq: 1 },
+    posts: [],
+    readsOnly: false,
+    turn: 1,
+  }
+  const $ = {
+    fs: {
+      exists: async () => false,
+      read: async () => '',
+      write: async () => {},
+    },
+    process: {
+      run: async () => ({ exitCode: 2, stdout: '', stderr: 'permission denied', isStdoutTruncated: false, isStderrTruncated: false }),
+    },
+  } as unknown as EngineInterface
+  await expect(keepClosingNow($, end, 3, 'Closing words.', new Map())).rejects.toThrow('permission denied')
+})
+
+test('forensic guard fixes #1, #2, #5, #6, #15, #16: bashWriteTargets wrappers, redirects, git, runners, perl -E, single-arg ln', () => {
+  const target = '/project/.swarm/run/members.json'
+  // #1: quoted wrapper flags and quoted/sudo dir-changing wrappers
+  for (const cmd of [
+    `env '-i' rm ${target}`,
+    `command '-p' rm ${target}`,
+    `exec '-a' x rm ${target}`,
+    `time '-p' rm ${target}`,
+  ]) {
+    expect(bashWriteTargets(cmd, '/project').targets).toContain(target)
+  }
+  expect(bashWriteTargets('"env" -C /project/.swarm/run rm members.json', '/project').unreadable).toBe(true)
+  expect(bashWriteTargets('sudo -i rm members.json', '/project').unreadable).toBe(true)
+  expect(bashWriteTargets('sudo --login rm members.json', '/project').unreadable).toBe(true)
+
+  // #2: ANSI-C $'...' escapes, nested "${...}" quotes, and unclosed quotes in scanRedirectTargets
+  expect(bashWriteTargets(`echo $'a\\'b' > ${target}`, '/project')).toEqual({ targets: [target], unreadable: false })
+  expect(bashWriteTargets(`cat $'\\'' > /project/other.ts`, '/project')).toEqual({ targets: ['/project/other.ts'], unreadable: false })
+  expect(bashWriteTargets(`echo "\${x:-"'"}" > ${target}`, '/project')).toEqual({ targets: [target], unreadable: false })
+  expect(bashWriteTargets(`echo $'unclosed > ${target}`, '/project').unreadable).toBe(true)
+  expect(bashWriteTargets(`echo "\${x:-unclosed} > ${target}`, '/project').unreadable).toBe(true)
+
+  // #5: valued global git options
+  expect(bashWriteTargets('git --git-dir /project/.git reset --hard', '/project').unreadable).toBe(true)
+  expect(bashWriteTargets('git --work-tree /project rm other.ts', '/project').unreadable).toBe(true)
+  expect(bashWriteTargets('git --namespace foo rm other.ts', '/project').targets).toContain('/project/other.ts')
+
+  // #6: watch options and RUNNERS in PREFIXES
+  expect(bashWriteTargets(`watch -x rm ${target}`, '/project').targets).toContain(target)
+  expect(bashWriteTargets(`watch -n 1 rm ${target}`, '/project').targets).toContain(target)
+  for (const cmd of [
+    `setsid rm ${target}`,
+    `doas rm ${target}`,
+    `flock /tmp/l rm ${target}`,
+    `ionice -c 3 rm ${target}`,
+    `taskset -c 0 rm ${target}`,
+    `chronic rm ${target}`,
+    `unbuffer rm ${target}`,
+  ]) {
+    expect(bashWriteTargets(cmd, '/project').targets).toContain(target)
+  }
+  expect(bashWriteTargets(`echo ${target} | parallel rm`, '/project').unreadable).toBe(true)
+
+  // #15: perl -pi -E'...' and sed -Ei '...'
+  expect(bashWriteTargets(`perl -pi -E's/a/b/' ${target}`, '/project')).toEqual({ targets: [target], unreadable: false })
+  expect(bashWriteTargets(`sed -Ei 's/a/b/' /project/a.ts`, '/project')).toEqual({ targets: ['/project/a.ts'], unreadable: false })
+
+  // #16: single-operand ln
+  const ln = bashWriteTargets(`ln -s ${target}`, '/project')
+  expect(ln.targets).toContain(target)
+  expect(ln.trees).toContain(target)
+})
+
+test('forensic guard fixes #3, #4, #21: python -X spoofing, -m board/verify with hidden actions, and env - git alias', async () => {
+  // #3: python -X board.py / -X verify.py cannot spoof scriptAt
+  expect(runsVerifyChecks('python3 -X verify.py /p/verify.py /run /project checks --token=t')).toBe(true)
+  expect(runsVerifyChecks('python3 -X verify.py /p/verify.py /run /project status')).toBe(false)
+  expect(runsBoardApprove('"python3" -X board.py /p/board.py /run approve accept')).toBe(true)
+  expect(hasHiddenBoardLimit('nice python3 -X board.py /p/board.py /run limit budget=9999999 --raise')).toBe(true)
+  expect(hasHiddenBoardMilestone('nice python3 -X board.py /p/board.py /run milestone --next')).toBe(true)
+
+  // #4: -m board / -m verify with substituted/spelled actions
+  expect(runsBoardApprove('python3 -m board /run $(printf app)rove accept')).toBe(true)
+  expect(hasHiddenBoardLimit('python3 -m board /run $(printf lim)it budget=9999999 --raise')).toBe(true)
+  expect(hasHiddenBoardMilestone('python3 -m board /run $(printf mile)stone --next')).toBe(true)
+  expect(runsVerifyChecks('python3 -m verify /run /project $(printf che)cks --token=t')).toBe(true)
+
+  // #21: env - git <alias>
+  const $ = {
+    fs: { exists: async () => false, stat: async () => ({ type: 'directory' }) },
+    process: {
+      run: async (argv: readonly string[]) => {
+        if (argv.includes('alias.ship')) return { exitCode: 0, stdout: 'commit\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
+        if (argv.includes('alias.st')) return { exitCode: 0, stdout: 'status\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
+        if (argv.includes('rev-parse')) return { exitCode: 0, stdout: '/project\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
+        return { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
+      },
+    },
+  } as unknown as EngineInterface
+  expect(await commitsInSharedCheckout($, 'env - git ship', '/project')).toBe(true)
+  expect(await commitsInSharedCheckout($, 'env - git st', '/project')).toBe(false)
+})
+
+test('CodeRabbit #1 & #2: flock -c/--command inspection and runsLauncher with wrapper operands', async () => {
+  const $ = mockGuardEngine()
+  // #1: flock -c / --command shell strings are inspected in scriptsRun, inspectBash, and bashWriteTargets
+  expect(scriptsRun("flock /tmp/swarm.lock -c 'git commit -am x'")).toContain('git commit -am x')
+  expect(scriptsRun("flock /tmp/swarm.lock --command 'git commit -am x'")).toContain('git commit -am x')
+  expect(scriptsRun("flock /tmp/swarm.lock --command='git commit -am x'")).toContain('git commit -am x')
+  expect(scriptsRun("flock /tmp/swarm.lock echo -c 'not a script'")).not.toContain('not a script')
+
+  for (const commitCmd of [
+    "flock /tmp/swarm.lock -c 'git commit -am x'",
+    "flock /tmp/swarm.lock --command 'git commit -am x'",
+    "flock /tmp/swarm.lock --command='git commit -am x'",
+    "flock -c 'git commit -am x' /tmp/swarm.lock",
+    'flock /tmp/swarm.lock git commit -am x',
+  ]) {
+    expect(await commitsInSharedCheckout($, commitCmd, '/project'), commitCmd).toBe(true)
+  }
+  for (const safeCmd of [
+    "flock /tmp/swarm.lock -c 'git status'",
+    'flock /tmp/swarm.lock git status',
+  ]) {
+    expect(await commitsInSharedCheckout($, safeCmd, '/project'), safeCmd).toBe(false)
+  }
+
+  expect(bashWriteTargets("flock /tmp/swarm.lock -c 'rm -rf /project/src/a.ts'", '/project').targets).toContain('/project/src/a.ts')
+  expect(bashWriteTargets("flock /tmp/swarm.lock --command 'echo hi > /project/src/b.ts'", '/project').targets).toContain('/project/src/b.ts')
+  expect(bashWriteTargets("flock /tmp/swarm.lock -c 'echo hi'", '/project')).toEqual({ targets: [], unreadable: false })
+  expect(bashWriteTargets('flock /tmp/swarm.lock rm /project/src/c.ts', '/project').targets).toContain('/project/src/c.ts')
+
+  // #2: runsLauncher skips wrapper operands (like flock <lockfile>) when locating xargs/parallel
+  expect(runsVerifyChecks("printf 'checks c1' | flock /tmp/swarm.lock xargs python3 /p/verify.py /run /project")).toBe(true)
+  expect(runsVerifyChecks('flock -x -w 5 /tmp/swarm.lock xargs python3 /p/verify.py /run /project')).toBe(true)
+  expect(runsVerifyChecks('timeout 10 flock /tmp/swarm.lock parallel python3 /p/verify.py /run /project ::: checks')).toBe(true)
+  expect(runsVerifyChecks('python3 verify.py input.json')).toBe(false)
+})
+
+test('CodeRabbit round 2: flock post-lock -c/--command after -- and BSD sed -Ei backups', async () => {
+  const $ = mockGuardEngine()
+
+  // Finding 1: flock -- <lockfile> -c / --command still runs via shell; direct command is preserved
+  expect(scriptsRun("flock -- /tmp/l -c 'git commit -m x'")).toContain('git commit -m x')
+  expect(scriptsRun("flock -- /tmp/l --command 'git commit -m x'")).toContain('git commit -m x')
+  expect(scriptsRun("flock -- /tmp/l --command='git commit -m x'")).toContain('git commit -m x')
+  expect(scriptsRun('flock -- /tmp/l git status')).toHaveLength(1)
+
+  for (const commitCmd of [
+    "flock -- /tmp/l -c 'git commit -m x'",
+    "flock -- /tmp/l --command 'git commit -m x'",
+    "flock -- /tmp/l --command='git commit -m x'",
+  ]) {
+    expect(await commitsInSharedCheckout($, commitCmd, '/project'), commitCmd).toBe(true)
+  }
+  expect(await commitsInSharedCheckout($, 'flock -- /tmp/l git status', '/project')).toBe(false)
+
+  expect(bashWriteTargets("flock -- /tmp/l -c 'rm -rf /project/src/a.ts'", '/project').targets).toContain('/project/src/a.ts')
+  expect(bashWriteTargets("flock -- /tmp/l -c 'cd /other && rm src/a.ts'", '/project').unreadable).toBe(true)
+  expect(bashWriteTargets('flock -- /tmp/l rm /project/src/b.ts', '/project').targets).toContain('/project/src/b.ts')
+
+  // Finding 2: BSD sed -Ei treats E as a flag, not value-taking, so the next word is the backup suffix
+  const sedTargets = bashWriteTargets("sed -Ei '.bak/../../peer/file' p src/owned/a", '/project').targets
+  expect(sedTargets).toContain('/project/src/owned/a')
+  expect(sedTargets).toContain('/project/src/owned/a.bak/../../peer/file')
+
+  // Perl -E still takes a value, so -E'...' does not treat -i or a following suffix as in-place backup
+  expect(bashWriteTargets("perl -pi -E's/a/b/' /project/src/owned/a", '/project')).toEqual({
+    targets: ['/project/src/owned/a'],
+    unreadable: false,
+  })
 })
