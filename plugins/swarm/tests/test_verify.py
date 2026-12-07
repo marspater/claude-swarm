@@ -5785,10 +5785,12 @@ class M4VerifyTests(unittest.TestCase):
                  "--symlink", bad, "--check", "./node_modules/.bin/lint"],
                 capture_output=True, text=True,
             )
-            assert proc.returncode != 0 and why in proc.stderr, (bad, proc.stdout, proc.stderr)
+            assert proc.returncode != 0, (bad, proc.stdout, proc.stderr)
+            assert why in proc.stderr, (bad, proc.stdout, proc.stderr)
         proc = subprocess.run([sys.executable, SCRIPTS / "verify.py", d, proj, "prepare", "shared", "--symlink", "node_modules",
                                "--check", "true"], capture_output=True, text=True)
-        assert proc.returncode != 0 and "isolated candidate" in proc.stderr, (proc.stdout, proc.stderr)
+        assert proc.returncode != 0, (proc.stdout, proc.stderr)
+        assert "isolated candidate" in proc.stderr, (proc.stdout, proc.stderr)
 
         # Valid --symlink links node_modules into the isolated checkout so ./node_modules/.bin/lint passes
         prep = json.loads(run(
@@ -5812,7 +5814,8 @@ class M4VerifyTests(unittest.TestCase):
         out = run(sys.executable, SCRIPTS / "verify.py", d, proj, "accept", prep["candidate"])
         assert (proj / "a.py").read_text() == "x = 1\n"
         # The link is Swarm's own and goes with the checkout: left in, it kept every accepted checkout behind.
-        assert "retained" not in out and not cand_path.exists(), out
+        assert "retained" not in out, out
+        assert not cand_path.exists(), out
         assert tool.exists()
 
     def test_a_candidate_does_not_wait_for_a_worker_whose_report_cannot_change_it(self):
@@ -5868,16 +5871,20 @@ class M4VerifyTests(unittest.TestCase):
         state_path.write_text(json.dumps(state))
         swarm = Path(d).parent
         dry = run(sys.executable, SCRIPTS / "board.py", swarm, "prune", "--dry-run")
-        assert "remove worktree" in dry and "kept" not in dry, dry
-        assert (work / "node_modules").is_symlink() and (work / "vendor").is_symlink()  # a dry run removes nothing
+        assert "remove worktree" in dry, dry
+        assert "kept" not in dry, dry
+        assert (work / "node_modules").is_symlink()  # a dry run removes nothing
+        assert (work / "vendor").is_symlink()
         # A file of its own keeps the checkout, links and all.
         (work / "note.txt").write_text("mine\n")
         kept = run(sys.executable, SCRIPTS / "board.py", swarm, "prune")
-        assert "kept" in kept and (work / "node_modules").is_symlink(), kept
+        assert "kept" in kept, kept
+        assert (work / "node_modules").is_symlink(), kept
         (work / "note.txt").unlink()
         run(sys.executable, SCRIPTS / "board.py", swarm, "prune")
         assert not work.exists()
-        assert (proj / "node_modules" / "kept").exists() and (proj / "vendor" / "kept").exists()
+        assert (proj / "node_modules" / "kept").exists()
+        assert (proj / "vendor" / "kept").exists()
 
     def _linked_candidate(self, *extra):
         """A run with a ready worker and an isolated candidate linking node_modules and vendor: (proj, d, git, prep)."""
@@ -5916,7 +5923,8 @@ class M4VerifyTests(unittest.TestCase):
         (work / "node_modules").write_text("mine\n")
         for args in (("--dry-run",), ()):
             out = prune(*args)
-            assert "kept" in out and "remove worktree" not in out, out
+            assert "kept" in out, out
+            assert "remove worktree" not in out, out
             assert (work / "node_modules").read_text() == "mine\n"
         # Nor is a link to another folder, put where Swarm's was.
         (work / "node_modules").unlink()
@@ -5924,7 +5932,8 @@ class M4VerifyTests(unittest.TestCase):
         (work / "vendor").unlink()
         os.symlink(str(proj / "other"), str(work / "vendor"))
         out = prune()
-        assert "kept" in out and os.readlink(work / "vendor") == str(proj / "other"), out
+        assert "kept" in out, out
+        assert os.readlink(work / "vendor") == str(proj / "other"), out
         # Swarm's own links again: the checkout goes, and nothing they point to.
         (work / "vendor").unlink()
         os.symlink(made["vendor"], str(work / "vendor"))
@@ -5949,7 +5958,8 @@ class M4VerifyTests(unittest.TestCase):
                                "--symlink", "node_modules", "--symlink", "vendor", "--check", "true"))
         assert again["candidate"] != prep["candidate"]
         # Kept for note.txt, and the replacement link with it: only Swarm's own link was taken out.
-        assert (work / "note.txt").exists() and os.readlink(work / "vendor") == str(proj / "other")
+        assert (work / "note.txt").exists()
+        assert os.readlink(work / "vendor") == str(proj / "other")
         assert not os.path.lexists(work / "node_modules")
 
     def test_a_link_replaced_or_gone_is_the_checkouts_own_content_in_its_digest(self):

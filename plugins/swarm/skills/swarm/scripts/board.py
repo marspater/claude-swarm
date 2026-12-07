@@ -2033,6 +2033,8 @@ INHERITED = ("role", "group", "profile", "writes", "depends", "after", "owns", "
              "after_checks", "milestone")
 MEMBER_FIELDS = {*INHERITED, "id", "killed", "isolated", "budget", "why", "apart"}  # why: the reason it was retired
 # A branch counts as work the run may repeat while its newest commit is this recent, and only the newest few are read.
+# The folder of a candidate's integration checkout, in its run folder.
+INTEGRATION = "integration-%s"
 APART_DAYS = 30
 APART_MOST = 20
 # The budget a run gets from its planned team, in charged tokens, until the user names one. A piece costs what its
@@ -2237,6 +2239,32 @@ def validate_member(name, member, changes, members):
                          "depend on that member or post what it needs changed there" % (name, clash[0], clash[1]))
 
 
+def commit_before(project: str, ref: str, tip: str, before: int) -> str:
+    """The commit the branch REF, now at TIP, held at BEFORE; "" for none, and for a remote's HEAD, which names another branch."""
+    import verify  # late: verify.py imports this module
+    if ref.endswith("/HEAD"):
+        return ""
+    held = verify.git(project, "rev-list", "-1", f"--before={before}", tip, optional=True)
+    return held.decode().strip() if held else ""
+
+
+def held_apart(project: str, start: str, tip: str, prefix: str) -> "dict | None":
+    """What the commit TIP holds that START does not: {"commits", "files"}, FILES named from the project folder PREFIX
+    (None for one outside it). None when it holds nothing more, or Git cannot say."""
+    import verify  # late: verify.py imports this module
+    count = verify.git(project, "rev-list", "--count", f"{start}..{tip}", optional=True)
+    names = verify.git(project, "diff", "--name-only", "-z", f"{start}...{tip}", optional=True)
+    # What the branch changed and START holds otherwise: a change that landed squashed leaves its branch behind
+    # with the same content, and that is no work the run could repeat.
+    differs = verify.git(project, "diff", "--name-only", "-z", start, tip, optional=True)
+    if not count or not int(count.strip() or 0) or names is None or differs is None:
+        return None  # merged already, or unreadable
+    still = set(differs.decode(errors="replace").split("\0"))
+    files = [name[len(prefix):] if name.startswith(prefix) else None
+             for name in names.decode(errors="replace").split("\0") if name and name in still]
+    return {"commits": int(count.strip()), "files": files} if files else None
+
+
 def work_apart(project: str, start: str, before: "int | None" = None) -> "list[dict]":
     """The branches, local and the remotes', that hold commits START does not, newest first: [{"ref", "commits",
     "newest", "files"}], FILES from the project folder (None for one outside it). Only those committed to within
@@ -2258,26 +2286,13 @@ def work_apart(project: str, start: str, before: "int | None" = None) -> "list[d
         tip, _, when = rest.partition("\0")
         if len(found) >= APART_MOST or not when.isdigit() or int(when) < oldest:
             break  # newest first: everything after is older still
-        if ref.endswith("/HEAD"):
-            continue
-        held = verify.git(project, "rev-list", "-1", f"--before={before}", tip, optional=True)
-        tip = held.decode().strip() if held else ""
+        tip = commit_before(project, ref, tip, before)
         if not tip or tip in seen:
             continue
         seen.add(tip)
-        count = verify.git(project, "rev-list", "--count", f"{start}..{tip}", optional=True)
-        names = verify.git(project, "diff", "--name-only", "-z", f"{start}...{tip}", optional=True)
-        # What the branch changed and START holds otherwise: a change that landed squashed leaves its branch behind
-        # with the same content, and that is no work the run could repeat.
-        differs = verify.git(project, "diff", "--name-only", "-z", start, tip, optional=True)
-        if not count or not int(count.strip() or 0) or names is None or differs is None:
-            continue  # merged already, or unreadable
-        still = set(differs.decode(errors="replace").split("\0"))
-        files = [name[len(prefix):] if name.startswith(prefix) else None
-                 for name in names.decode(errors="replace").split("\0") if name and name in still]
-        if not files:
-            continue
-        found.append({"ref": ref.split("/", 2)[2], "commits": int(count.strip()), "newest": int(when), "files": files})
+        apart = held_apart(project, start, tip, prefix)
+        if apart:
+            found.append({"ref": ref.split("/", 2)[2], "commits": apart["commits"], "newest": int(when), "files": apart["files"]})
     return found
 
 
@@ -4388,12 +4403,12 @@ def prune(root, args):
                         candidate = {}
                     if not isinstance(candidate, dict):
                         candidate = {}
-                    kept = None if state.get("closed") or candidate.get("accepted") else "integration-%s" % candidate.get("candidate")
+                    kept = None if state.get("closed") or candidate.get("accepted") else INTEGRATION % candidate.get("candidate")
                     # The commit Swarm made for each candidate's checkout: one on any other commit no ref holds is kept.
-                    made = {"integration-%s" % c.get("candidate"): c.get("commit")
+                    made = {INTEGRATION % c.get("candidate"): c.get("commit")
                             for c in [candidate, *(candidate.get("superseded") if isinstance(candidate.get("superseded"), list) else [])]
                             if isinstance(c, dict) and isinstance(c.get("commit"), str)}
-                    linked = {"integration-%s" % c.get("candidate"): c
+                    linked = {INTEGRATION % c.get("candidate"): c
                               for c in [candidate, *(candidate.get("superseded") if isinstance(candidate.get("superseded"), list) else [])]
                               if isinstance(c, dict) and isinstance(c.get("symlinks"), list)}
                     baselines_path = os.path.join(root, run, verify.BASELINES_FILE)
@@ -4611,11 +4626,28 @@ def ignore_swarm(parent):
                       % os.path.join(parent, ".gitignore"), file=sys.stderr)
 
 
+def new_policy(policy: "dict | str | None") -> dict:
+    """A new run's policy: POLICY itself, the defaults, or those with detached_checks set to the word POLICY is."""
+    if isinstance(policy, dict):
+        return policy
+    made = {key: new_val for key, (_allowed, new_val, _legacy) in POLICY.items()}
+    if isinstance(policy, str):
+        made["detached_checks"] = policy
+    return made
+
+
+def note_apart(apart: "list[dict]") -> None:
+    """Tell the coordinator of the branches that hold commits its run does not start from, when there are any."""
+    if not apart:
+        return
+    count = "1 branch holds" if len(apart) == 1 else "%d branches hold" % len(apart)
+    named = "; ".join("%s (+%d, %s)" % (a["ref"], a["commits"], time.strftime("%Y-%m-%d", time.localtime(a["newest"]))) for a in apart[:5])
+    print("note: %s commits this checkout does not, so the run cannot see that work: %s%s. Check them before "
+          "planning what may be done there already" % (count, named, "; …" if len(apart) > 5 else ""), file=sys.stderr)
+
+
 def init(d, title, policy=None):
-    if policy is None:
-        policy = {key: new_val for key, (_allowed, new_val, _legacy) in POLICY.items()}
-    elif isinstance(policy, str):
-        policy = {key: (policy if key == "detached_checks" else new_val) for key, (_allowed, new_val, _legacy) in POLICY.items()}
+    policy = new_policy(policy)
     parent, name = os.path.split(os.path.abspath(d))
     if os.path.basename(parent) != SWARM_DIR:  # never write a "*" .gitignore anywhere else
         sys.exit("DIR must be <project>/.swarm/<swarm-name>")
@@ -4649,13 +4681,7 @@ def init(d, title, policy=None):
         save(d, state)
         atomic_write(os.path.join(parent, "current"), run + "\n")
     print(d)
-    apart = work_apart(os.path.dirname(parent), state.get("start", ""), state.get("started_at"))
-    if apart:
-        print("note: %s hold%s commits this checkout does not, so the run cannot see that work: %s. Check them before "
-              "planning what may be done there already" % (
-                  "1 branch" if len(apart) == 1 else "%d branches" % len(apart), "s" if len(apart) == 1 else "",
-                  "; ".join("%s (+%d, %s)" % (a["ref"], a["commits"], time.strftime("%Y-%m-%d", time.localtime(a["newest"]))) for a in apart[:5])
-                  + ("; …" if len(apart) > 5 else "")), file=sys.stderr)
+    note_apart(work_apart(os.path.dirname(parent), state.get("start", ""), state.get("started_at")))
     print("note: the run pauses at %s tokens until the team is registered; `plan` then shows the budget allocated from it. "
           "The user names another with limit budget=<tokens>, or budget= for none" % f"{DEFAULT_BUDGET:,}", file=sys.stderr)
 

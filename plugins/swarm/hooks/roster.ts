@@ -790,6 +790,12 @@ export function parse(
 
     const isMemberPaused = !isClosed && !member.killed && (Boolean(member.paused) || hint?.paused === true)
     const isHeavy = !isClosed && !member.killed && hint?.heavy === true
+    const isCoordinator = member.role === 'coordinator'
+    const lastReport = reported.get(name)
+    // A closed run names each member's outcome; an open one its state, and its last report when the state says nothing.
+    const closedDetail = status !== 'closed' || isCoordinator ? '' : lastReport ?? 'No outcome recorded'
+    const openDetail = isZombie ? `still ${zombie.status} (${zombie.id})`
+      : detailOf(status, hint, Boolean(state.paused), isMemberPaused) || (!SAYS_NOTHING.has(status) && !isCoordinator && lastReport) || ''
     return {
       name,
       id: member.id,
@@ -801,7 +807,7 @@ export function parse(
       depends: hint?.depends ?? [],
       owns: clean(typeof hint?.owns === 'string' ? hint.owns : ''),
       status,
-      detail: isClosed ? (status !== 'closed' || member.role === 'coordinator' ? '' : reported.get(name) ?? 'No outcome recorded') : isZombie ? `still ${zombie.status} (${zombie.id})` : detailOf(status, hint, Boolean(state.paused), isMemberPaused) || (!SAYS_NOTHING.has(status) && member.role !== 'coordinator' && reported.get(name)) || '',
+      detail: isClosed ? closedDetail : openDetail,
       ...(isMemberPaused ? { isPaused: true as const } : {}),
       ...(isHeavy ? { isHeavy: true as const } : {}),
       ...(typeof member.handover === 'number' && Number.isInteger(member.handover) && member.handover > 0 ? { handover: member.handover } : {}),

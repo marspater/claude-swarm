@@ -162,6 +162,123 @@ def _hash_dir(update, root_dir):
         _hash_entry(update, root_dir / rel, (root_dir / rel).lstat().st_mode)
 
 
+def _walked_files(root, nested):
+    """Every file and linked folder under ROOT, a folder Git does not hold, each named from it."""
+    files = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        here = Path(dirpath)
+        rel_dir = here.relative_to(root)
+        dirnames[:] = [
+            d for d in dirnames
+            if d != ".git" and (nested or rel_dir != Path(".") or d != ".swarm")
+        ]
+        files.extend(os.fsencode((here / d).relative_to(root)) for d in dirnames if (here / d).is_symlink())
+        files.extend(os.fsencode((here / fn).relative_to(root)) for fn in filenames)
+    return files
+
+
+def _links_left(project, root, names, link_from):
+    """Of the --symlink NAMES of a candidate's checkout: those still the link Swarm made, as Git names them from ROOT,
+    and those gone or replaced."""
+    rel_prefix = project.resolve().relative_to(root.resolve())
+    kept, gone = set(), []
+    for name in names:
+        if swarm_link(project, name, link_from):
+            kept.add(os.fsencode(name if rel_prefix == Path(".") else f"{rel_prefix.as_posix()}/{name}"))
+        else:
+            gone.append(os.fsencode(name))
+    return kept, gone
+
+
+def _listed_files(project, found, nested, skip_untracked, link_from):
+    """The source files Git lists in the repository FOUND, with every tracked name's "mode object stage", the
+    submodules' recorded commits, and the --symlink names that are no longer Swarm's link."""
+    root = found[0]
+    # Every tracked name with its "mode object stage"; a submodule's mode is 160000 and its object the recorded commit.
+    tracked = {name: meta.split() for meta, _, name in (
+        entry.partition(b"\t") for entry in git(root, "ls-files", "-z", "--stage").split(b"\0") if entry)}
+    gitlinks = {name: meta[1] for name, meta in tracked.items() if meta[0] == b"160000"}
+    # Run data is never source, whatever the project's .swarm/.gitignore says; a nested repository's is the user's.
+    skip = not_source(found)[1:] if nested else not_source(found)
+    ignored_links, gone = _links_left(project, root, skip_untracked, link_from) if skip_untracked and not nested else (set(), [])
+    untracked = [
+        file for file in git(root, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0")
+        if file and file not in ignored_links
+    ]
+    files = [file for file in [*tracked, *untracked] if file and not in_worktree(file, skip)]
+    return files, tracked, gitlinks, gone
+
+
+def _source_mode(path, name, tracked, gitlinks):
+    """The mode of the source entry at PATH, or None for one that is no entry of its own."""
+    try:
+        mode = path.lstat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        # A deleted file is absent whether or not the index still lists it: staging the deletion changes no source.
+        return None
+    if stat.S_ISDIR(mode) and name in tracked and name not in gitlinks and not (path / ".git").exists():
+        # A tracked file replaced by a folder: the files in it are listed on their own, as they are once staged.
+        return None
+    return mode
+
+
+def _hash_repository(update, path, pointers, seen_roots):
+    update(b"repo\0" + bytes.fromhex(source_digest(path, nested=True, seen_roots=seen_roots, pointers=pointers)))
+
+
+def _hash_submodule(update, path, recorded, pointers, seen_roots):
+    """Fingerprint the submodule at PATH, whose recorded commit is RECORDED."""
+    if not checked_out(path):
+        if any(path.iterdir()):
+            update(b"dir\0")
+            _hash_dir(update, path)
+        else:
+            update(b"gitlink\0" + recorded)
+        return
+    sub_head = git(path, "rev-parse", "HEAD", optional=True) if pointers else None
+    if sub_head and not git(path, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"):
+        # A clean submodule stands for its commit, the one staging records: the recorded one, or a new one
+        # whose pointer is staged or not yet, alike.
+        update(b"gitlink\0" + sub_head.strip())
+    else:
+        _hash_repository(update, path, pointers, seen_roots)
+
+
+def _hash_git_folder(update, path, is_tracked, pointers, seen_roots):
+    """Fingerprint a folder that holds a .git: a nested repository, or a folder with a .git that is none."""
+    sub_top = toplevel(path)
+    if sub_top is not None and Path(os.fsdecode(sub_top.rstrip(b"\n"))).resolve() == path.resolve() and path.resolve() not in seen_roots:
+        _hash_repository(update, path, pointers, seen_roots)
+        return
+    update(b"dir\0")
+    if not is_tracked:
+        _hash_dir(update, path)
+
+
+def _hash_source(update, path, mode, name, listed, pointers, seen_roots):
+    """Fingerprint one source entry; LISTED is the tracked names and the submodules' recorded commits."""
+    tracked, gitlinks = listed
+    if stat.S_ISLNK(mode) or stat.S_ISREG(mode):
+        _hash_entry(update, path, mode)
+    elif stat.S_ISDIR(mode) and name in gitlinks:
+        _hash_submodule(update, path, gitlinks[name], pointers, seen_roots)
+    elif stat.S_ISDIR(mode) and (path / ".git").exists():
+        _hash_git_folder(update, path, name in tracked, pointers, seen_roots)
+    else:
+        raise ValueError(f"cannot fingerprint {path}")
+
+
+def _into(digest, entry):
+    """What feeds DIGEST and, when there is one, the ENTRY's own fingerprint."""
+    if entry is None:
+        return digest.update
+
+    def update(data):
+        digest.update(data)
+        entry.update(data)
+    return update
+
+
 def source_digest(project, nested=False, seen_roots=None, pointers=False, entries=None, head=None, skip_untracked=(),
                   link_from=None):
     """Fingerprint the sources. The project's own .swarm folder holds run data and is left out; a folder of that
@@ -173,53 +290,18 @@ def source_digest(project, nested=False, seen_roots=None, pointers=False, entrie
     ENTRIES, when supplied, collects each source entry's fingerprint for comparing candidates.
     SKIP_UNTRACKED names the --symlink links of a candidate's checkout, made from LINK_FROM: one is left out only while
     it is still that link. One gone or replaced counts, as a file of the checkout's own and as a mark that none is left."""
-    if seen_roots is None:
-        seen_roots = set()
-    gone = []
     resolved_project = project.resolve()
+    seen_roots = seen_roots or set()
     if resolved_project in seen_roots:
         raise ValueError(f"cyclic repository at {project}")
     seen_roots = seen_roots | {resolved_project}
     found = repository(project)
     if found is None:
-        root = resolved_project
-        found_files = []
-        for dirpath, dirnames, filenames in os.walk(root):
-            rel_dir = Path(dirpath).relative_to(root)
-            dirnames[:] = [
-                d for d in dirnames
-                if d != ".git" and (nested or rel_dir != Path(".") or d != ".swarm")
-            ]
-            for d in dirnames:
-                p = Path(dirpath) / d
-                if p.is_symlink():
-                    found_files.append(os.fsencode(p.relative_to(root)))
-            for fn in filenames:
-                found_files.append(os.fsencode((Path(dirpath) / fn).relative_to(root)))
-        files = found_files
-        head = b"non-git"
+        root, head = resolved_project, b"non-git"
+        files, tracked, gitlinks, gone = _walked_files(root, nested), {}, {}, []
     else:
         root = found[0]
-        # Every tracked name with its "mode object stage"; a submodule's mode is 160000 and its object the recorded commit.
-        tracked = {name: meta.split() for meta, _, name in (
-            entry.partition(b"\t") for entry in git(root, "ls-files", "-z", "--stage").split(b"\0") if entry)}
-        gitlinks = {name: meta[1] for name, meta in tracked.items() if meta[0] == b"160000"}
-        # Run data is never source, whatever the project's .swarm/.gitignore says; a nested repository's is the user's.
-        skip = not_source(found)[1:] if nested else not_source(found)
-        ignored_links = set()
-        if skip_untracked and not nested:
-            rel_prefix = resolved_project.relative_to(root.resolve())
-            for name in skip_untracked:
-                if swarm_link(project, name, link_from):
-                    ignored_links.add(os.fsencode(name if rel_prefix == Path(".") else f"{rel_prefix.as_posix()}/{name}"))
-                else:
-                    gone.append(os.fsencode(name))
-        untracked = (
-            file for file in git(root, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0")
-            if file and file not in ignored_links
-        )
-        files = (file for file in [*tracked, *untracked]
-                 if file and not in_worktree(file, skip))
+        files, tracked, gitlinks, gone = _listed_files(project, found, nested, skip_untracked, link_from)
         # HEAD, when given, stands for the checkout's own: the files as they are, fingerprinted as of another commit.
         head = head or git(root, "rev-parse", "HEAD", optional=True) or b"unborn"
     digest = hashlib.sha256(head + b"\0")
@@ -228,54 +310,13 @@ def source_digest(project, nested=False, seen_roots=None, pointers=False, entrie
         digest.update(b"link-gone\0" + name + b"\0")
     for name in sorted(set(files)):
         path = root / os.fsdecode(name)
-        try:
-            mode = path.lstat().st_mode
-        except (FileNotFoundError, NotADirectoryError):
-            # A deleted file is absent whether or not the index still lists it: staging the deletion changes no source.
-            continue
-        if (stat.S_ISDIR(mode) and found is not None and name in tracked and name not in gitlinks
-                and not (path / ".git").exists()):
-            # A tracked file replaced by a folder: the files in it are listed on their own, as they are once staged.
+        mode = _source_mode(path, name, tracked, gitlinks)
+        if mode is None:
             continue
         digest.update(len(name).to_bytes(8, "big") + name)
-        update = digest.update
-        if entries is not None:
-            entry = hashlib.sha256()
-
-            def update(data):
-                digest.update(data)
-                entry.update(data)
-        if stat.S_ISLNK(mode) or stat.S_ISREG(mode):
-            _hash_entry(update, path, mode)
-        elif stat.S_ISDIR(mode) and found is not None and name in gitlinks:
-            if checked_out(path):
-                sub_head = git(path, "rev-parse", "HEAD", optional=True) if pointers else None
-                if sub_head and not git(
-                        path, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"):
-                    # A clean submodule stands for its commit, the one staging records: the recorded one, or a new one
-                    # whose pointer is staged or not yet, alike.
-                    update(b"gitlink\0" + sub_head.strip())
-                else:
-                    update(b"repo\0" + bytes.fromhex(
-                        source_digest(path, nested=True, seen_roots=seen_roots, pointers=pointers)))
-            elif not any(path.iterdir()):
-                update(b"gitlink\0" + gitlinks[name])
-            else:
-                update(b"dir\0")
-                _hash_dir(update, path)
-        elif stat.S_ISDIR(mode) and (path / ".git").exists():  # a nested repository, or a dir with a non-repo .git
-            sub_top = toplevel(path)
-            if sub_top is not None and Path(os.fsdecode(sub_top.rstrip(b"\n"))).resolve() == path.resolve() and path.resolve() not in seen_roots:
-                update(b"repo\0" + bytes.fromhex(
-                    source_digest(path, nested=True, seen_roots=seen_roots, pointers=pointers)))
-            elif found is not None and name in tracked:
-                update(b"dir\0")
-            else:
-                update(b"dir\0")
-                _hash_dir(update, path)
-        else:
-            raise ValueError(f"cannot fingerprint {path}")
-        if entries is not None:
+        entry = None if entries is None else hashlib.sha256()
+        _hash_source(_into(digest, entry), path, mode, name, (tracked, gitlinks), pointers, seen_roots)
+        if entry is not None:
             entries[os.fsdecode(name)] = entry.hexdigest()
     return digest.hexdigest()
 
@@ -1338,9 +1379,10 @@ def integrate(run, project, integration, base, root, recorded, allowed):
 
 
 def candidate_record(run, identifier, project, work, mode, placed, checks, classes, recorded, entries, subset, baseline,
-                     allowed, symlinks=()):
+                     allowed):
     """The record of a new candidate, its fingerprints taken now; ENTRIES fills with each source entry's. PLACED holds
-    its base, onto, commit, branch and integration checkout."""
+    its base, onto, commit, branch and integration checkout, and the --symlink names linked into it."""
+    symlinks = placed["symlinks"]
     base, onto, commit, branch, integration = (placed[key] for key in ("base", "onto", "commit", "branch", "integration"))
     candidate = {
         "candidate": identifier, "project": str(project), "path": str(work),
@@ -1597,9 +1639,10 @@ def prepare(run, project, mode, checks, onto=None, subset=None, baseline=False, 
             commit, work = integrate(run, project, integration, base, root, recorded, allowed)
             apply_symlinks(project, work, symlinks)
         entries = {}
-        placed = {"base": base, "onto": onto, "commit": commit, "branch": branch, "integration": integration}
+        placed = {"base": base, "onto": onto, "commit": commit, "branch": branch, "integration": integration,
+                  "symlinks": symlinks}
         candidate = candidate_record(run, identifier, project, work, mode, placed, checks, classes, recorded, entries,
-                                     subset, baseline, allowed, symlinks)
+                                     subset, baseline, allowed)
         if mode != "isolated":
             shared_hygiene(run, project, recorded, allowed)
         with board_lock(run):

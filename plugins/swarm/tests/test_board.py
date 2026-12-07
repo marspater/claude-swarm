@@ -1600,14 +1600,16 @@ class BoardRegressions(unittest.TestCase):
             git("checkout", "-q", "main")
             started = subprocess.run([sys.executable, BOARD, os.path.join(t, ".swarm", "apart"), "init", "Apart"], capture_output=True, text=True)
             d = started.stdout.strip()
-            assert "draft (+1" in started.stderr and "stale" not in started.stderr, started.stderr
+            assert "draft (+1" in started.stderr, started.stderr
+            assert "stale" not in started.stderr, started.stderr
 
             def refused(*args):
                 r = subprocess.run([sys.executable, BOARD, d, *args], capture_output=True, text=True)
                 assert r.returncode != 0, (args, r.stdout)
                 return r.stderr
             said = refused("member", "fixer", "paths=src")
-            assert "@fixer claims src/a.py, which draft has changed in 1 commit" in said and "apart=draft" in said, said
+            assert "@fixer claims src/a.py, which draft has changed in 1 commit" in said, said
+            assert "apart=draft" in said, said
             assert "fixer" not in saved(d)["members"]
             run(d, "member", "writer", "paths=docs")  # the old branch is no work in flight, and nothing recent touched docs
             run(d, "member", "reader", "paths=src", "writes=0")  # a member that writes nothing repeats nothing
@@ -1620,7 +1622,8 @@ class BoardRegressions(unittest.TestCase):
             git("checkout", "-q", "main")
             commit("lib/c.py", "1\n")
             started = subprocess.run([sys.executable, BOARD, os.path.join(t, ".swarm", "later"), "init", "Later"], capture_output=True, text=True)
-            assert "landed" not in started.stderr and "draft (+1" in started.stderr, started.stderr
+            assert "landed" not in started.stderr, started.stderr
+            assert "draft (+1" in started.stderr, started.stderr
             run(started.stdout.strip(), "member", "third", "paths=lib/c.py")
             git("checkout", "-qb", "swarm/writer", "main")
             commit("lib/b.py", "1\n", when="2099-01-01T00:00:00")
