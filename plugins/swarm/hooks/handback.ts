@@ -68,28 +68,59 @@ export interface TurnEnd {
 /**
  * Paths a closing-words write of this module took, each with the words once its write was answered. A path is taken
  * before the write starts and never handed to another attempt, so two writes never share a file, and a write past its
- * time limit can land only in its own. Module memory: after a reload the exists check below skips files already
- * written, but not one an older load's write still has in flight.
+ * time limit can land only in its own. On-disk exclusive lock files under `<run>/handbacks/.locks/` extend this
+ * reservation across plugin reloads when an older load's write is still in flight.
  */
 const closingPaths = new Map<string, string | undefined>()
 
-export async function keepClosingNow($: EngineInterface, end: TurnEnd, seq: number, words: string): Promise<string | undefined> {
+const RESERVE_SCRIPT = [
+  'import errno, os, sys',
+  'd, p = sys.argv[1], sys.argv[2]',
+  'os.makedirs(d, exist_ok=True)',
+  'try:',
+  '    os.close(os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))',
+  'except OSError as e:',
+  '    if e.errno == errno.EEXIST:',
+  '        sys.exit(1)',
+  '    sys.stderr.write(str(e))',
+  '    sys.exit(2)',
+].join('\n')
+
+async function reserveClosingPath($: EngineInterface, lockDir: string, lockPath: string): Promise<boolean> {
+  const res = await $.process.run(['python3', '-c', RESERVE_SCRIPT, lockDir, lockPath])
+  if (res.exitCode === 0) return true
+  if (res.exitCode === 1) return false
+  throw new Error(res.stderr.trim() || `handback lock failed with exit code ${res.exitCode}`)
+}
+
+export async function keepClosingNow(
+  $: EngineInterface,
+  end: TurnEnd,
+  seq: number,
+  words: string,
+  taken: Map<string, string | undefined> = closingPaths,
+): Promise<string | undefined> {
+  const handbacksDir = `${end.dir}/handbacks`
+  const lockDir = `${handbacksDir}/.locks`
   for (let copy = 1; copy <= HANDBACK_COPIES; copy++) {
     const copySuffix = copy > 1 ? `-${copy}` : ''
-    const path = `${end.dir}/handbacks/${end.name}-${seq}${copySuffix}.md`
-    if (closingPaths.has(path)) {
-      if (closingPaths.get(path) === words) return path
+    const path = `${handbacksDir}/${end.name}-${seq}${copySuffix}.md`
+    if (taken.has(path)) {
+      if (taken.get(path) === words) return path
       continue
     }
     if (await $.fs.exists(path)) {
       if (await $.fs.read(path) === words) return path
       continue
     }
-    // Taken in the same synchronous step as the check above: another attempt that also found the name free skips it.
-    if (closingPaths.has(path)) continue
-    closingPaths.set(path, undefined)
+    // Taken in the same synchronous step as the check above: another attempt that also found the name free skips it,
+    // and the exclusive lock file reserves it on disk across plugin reloads.
+    if (taken.has(path)) continue
+    taken.set(path, undefined)
+    const lockPath = `${lockDir}/${end.name}-${seq}${copySuffix}.lock`
+    if (!(await reserveClosingPath($, lockDir, lockPath))) continue
     await $.fs.write(path, words)
-    closingPaths.set(path, words)
+    taken.set(path, words)
     return path
   }
   return undefined

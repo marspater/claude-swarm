@@ -1,4 +1,6 @@
+import type { EngineInterface } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
+import { keepClosingNow } from './handback'
 import type { Milestone, MilestoneBoundary, Policy, Post } from '../types'
 import { filterAdvisor } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
@@ -3127,4 +3129,93 @@ test('xargs and parallel launching -m board or -m verify fail closed without vis
   expect(hasHiddenBoardMilestone('xargs python3 -m unittest tests.test_board')).toBe(false)
   expect(runsBoardApprove('xargs python3 -m unittest tests.test_board')).toBe(false)
   expect(runsVerifyChecks('xargs python3 -m unittest tests.test_verify')).toBe(false)
+})
+
+test('P3: overlapping hand-back writes across a plugin reload reserve distinct files on disk', async () => {
+  const root = '/project/.swarm/run-p3'
+  const files = new Map<string, string>()
+  const locks = new Set<string>()
+  const end = {
+    dir: root,
+    owner: 1,
+    from: 'a1',
+    name: 'checker',
+    member: { role: 'worker', last_read_seq: 1 },
+    posts: [],
+    readsOnly: false,
+    turn: 1,
+  }
+  let releaseFirst!: () => void
+  const firstWriteHeld = new Promise<void>(resolve => { releaseFirst = resolve })
+  let notifyFirstStarted!: () => void
+  const firstWriteStarted = new Promise<void>(resolve => { notifyFirstStarted = resolve })
+  let holdNextWrite = true
+
+  const $ = {
+    fs: {
+      exists: async (path: string) => files.has(path),
+      read: async (path: string) => files.get(path) ?? '',
+      write: async (path: string, text: string) => {
+        if (holdNextWrite) {
+          holdNextWrite = false
+          notifyFirstStarted()
+          await firstWriteHeld
+        }
+        files.set(path, text)
+      },
+    },
+    process: {
+      run: async (argv: readonly string[]) => {
+        // `reserveClosingPath` runs python3 -c <script> <lockDir> <lockPath> using O_CREAT | O_EXCL.
+        const lockPath = argv[4]!
+        if (locks.has(lockPath)) {
+          return { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
+        }
+        locks.add(lockPath)
+        return { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
+      },
+    },
+  } as unknown as EngineInterface
+
+  // Separate `taken` maps simulate independent module loads across a plugin reload.
+  const first = keepClosingNow($, end, 2, 'First load closing words.', new Map())
+  await firstWriteStarted
+
+  // While the first load's write is still in flight (not in `files` yet), the reloaded load writes different words.
+  const secondPath = await keepClosingNow($, end, 2, 'Reloaded load closing words.', new Map())
+  expect(secondPath).toBe(`${root}/handbacks/checker-2-2.md`)
+
+  releaseFirst()
+  const firstPath = await first
+  expect(firstPath).toBe(`${root}/handbacks/checker-2.md`)
+
+  expect(files.get(`${root}/handbacks/checker-2.md`)).toBe('First load closing words.')
+  expect(files.get(`${root}/handbacks/checker-2-2.md`)).toBe('Reloaded load closing words.')
+
+  // A third load with identical words to the first reuses the existing file without creating a third copy.
+  expect(await keepClosingNow($, end, 2, 'First load closing words.', new Map())).toBe(`${root}/handbacks/checker-2.md`)
+})
+
+test('P3: non-EEXIST lock failure throws so keepClosing falls back to full hand-back text', async () => {
+  const end = {
+    dir: '/project/.swarm/run-p3-err',
+    owner: 1,
+    from: 'a1',
+    name: 'checker',
+    member: { role: 'worker', last_read_seq: 1 },
+    posts: [],
+    readsOnly: false,
+    turn: 1,
+  }
+  const $ = {
+    fs: {
+      exists: async () => false,
+      read: async () => '',
+      write: async () => {},
+    },
+    process: {
+      run: async () => ({ exitCode: 2, stdout: '', stderr: 'permission denied', isStdoutTruncated: false, isStderrTruncated: false }),
+    },
+  } as unknown as EngineInterface
+  await expect(keepClosingNow($, end, 3, 'Closing words.', new Map())).rejects.toThrow('permission denied')
 })

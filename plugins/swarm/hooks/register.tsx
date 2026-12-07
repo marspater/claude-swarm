@@ -2360,9 +2360,8 @@ async function keepClosing($: EngineInterface, end: TurnEnd, seq: number, words:
   // every later hand-back behind it. One that fails or runs out of time keeps no file, so its words are said whole
   // (see `keepHandback`).
   // shortcut: a write past CLOSING_WRITE_MS keeps running and may still leave its own file for words already said
-  // whole; it overwrites nothing, its path being its own, unless the module reloads while it runs (the paths taken
-  // are module memory). The host's file API has no remove, no abort, and no exclusive create to undo, stop or fence
-  // it. Upgrade when `$.fs` gets one of them, or when a late file is seen.
+  // whole; it overwrites nothing, its path being its own (reserved both in module memory and via an on-disk lock
+  // file across reloads). The host's file API has no remove, no abort, and no exclusive create to undo or stop it.
   const timedOut = (async () => {
     await $.clock.sleep(CLOSING_WRITE_MS)
     return `the file took over ${CLOSING_WRITE_MS / 1000} s`
