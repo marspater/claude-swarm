@@ -1620,8 +1620,8 @@ async function deliver(
   for (const [name, member] of Object.entries(roster)) {
     if (epoch !== generation) break
     const id = member.id
-    // A member paused on its own budget is woken by nobody, as the board's own wake list has it: its turn would be refused.
-    if (member.killed || member.paused || member.role === 'coordinator') continue
+    // A member paused on its own budget or held for a future milestone is woken by nobody, as the board's own wake list has it: its turn would be refused.
+    if (member.killed || member.paused || member.milestone_held === '1' || member.role === 'coordinator') continue
     const from = Math.max(member.last_read_seq, member.last_nudged_seq ?? 0)
     // `older`: what the board itself says is owed, for a mention that lies before the tail read of a large board.
     const before = older.get(name) ?? 0
@@ -1863,8 +1863,11 @@ async function refresh($: EngineInterface): Promise<void> {
     const key = JSON.stringify([dir, rosterText, agentStates, verification, liveClaims])
     let full = snapshot
     // While detached checks work, every poll asks again though no file changed: `attention` restarts a dead waiter or
-    // says none runs them, and the pane redraws, so its `checks running <age>` keeps time.
-    if (!full || isChecking(full) || isGating(full) || key !== seen || board !== seenBoard || (attentionRetry > 0 && now >= attentionRetry)) {
+    // says none runs them, and the pane redraws, so its `checks running <age>` keeps time. Also re-ask when
+    // `.verification.lock` or `.dispatch-waiter` may have been acquired or released without any file edit.
+    const mayChangeLocks = owned && !state.closed && !state.paused && lastReport?.dir === dir &&
+      ((lastReport.report.quiet === null && !lastReport.report.ready_to_accept && liveClaims.length === 0) || idleSeen !== undefined)
+    if (!full || isChecking(full) || isGating(full) || key !== seen || board !== seenBoard || (attentionRetry > 0 && now >= attentionRetry) || mayChangeLocks) {
       if (rosterText !== seenRoster) {
         strangers.clear()
         seenRoster = rosterText
@@ -1994,9 +1997,11 @@ async function refresh($: EngineInterface): Promise<void> {
       // `handback` field says so (board.py's `is_handback`); only a post without `ask`, from before 0.4.12, by its heading.
       const isHandback = post.ask === undefined ? post.text.startsWith(HANDBACK_POST) : post.handback === true
       const isRoutineKind = isHandback || label === 'READY' || (label === 'FINDING' && !hasActiveDependent(post.agent))
+      const sender = state.members[post.agent]
       return isRoutineKind &&
         // The board's `ask` field decides. Only a post from before it was recorded, which has none, is read for a question.
-        state.members[post.agent]?.consult !== '1' && !(post.ask ?? hasQuestion(post.text)) && (isHandback || !mentions(post.text).has('coordinator')) &&
+        sender?.consult !== '1' && !sender?.ceiling && !(Array.isArray(post.uncovered) && post.uncovered.length > 0) && post.owes_prepare !== true &&
+        !(post.ask ?? hasQuestion(post.text)) && (isHandback || !mentions(post.text).has('coordinator')) &&
         !full.attention.some(item => item.kind === 'question' && item.seq === post.seq)
     }) &&
       // Detached checks still running are work, as a working member is: their outcome comes as a post of its own.
@@ -3366,15 +3371,22 @@ async function account(
   noticeHold = readAt + NOTICE_HOLD_MS
   wakeNext = 'pause'
   wakeSource = 'budget'
+  const ownerGen = generation
   void $.prompt.submit({
     text: `Swarm: Run paused at token budget\n${entry.title} spent ${compact(entry.total)} tokens and reached its budget of ${compact(entry.budget)}. Tell the user what is done and ask whether to raise the budget with limit and then resume, or close the run.`,
   }).then(result => {
+    if (expectedEpoch !== sessionEpoch || ownerGen !== generation) return
     // Logged once the prompt is taken: one dropped or refused woke nobody.
     if (!result.drop) return logEvent($, dir, 'wake', { member: 'coordinator', trigger: 'pause', source: 'budget' })
     noticeHold = 0
     wakeNext = wakeSource = ''
     unheard()
-  }).catch(() => { noticeHold = 0; wakeNext = wakeSource = ''; unheard() })
+  }).catch(() => {
+    if (expectedEpoch !== sessionEpoch || ownerGen !== generation) return
+    noticeHold = 0
+    wakeNext = wakeSource = ''
+    unheard()
+  })
   return accepted
 }
 
@@ -3409,13 +3421,13 @@ function uncheckedMemberCall(agentId: string, e: { readonly agentId?: string; re
   try { reporting = reportsOnly(e) } catch { /* refused below as any other call */ }
   const stopped = stoppedMember(agentId, reporting)
   if (stopped) return stopped
-  if (halted && agentRuns.get(agentId) === halted.dir && !reporting) {
+  const address = teammates.get(agentId)
+  const found = Object.entries(ownedRoster?.members ?? {}).find(([name, member]) => name !== 'coordinator' && member.id !== undefined && (member.id === agentId || member.id === address))
+  if (halted && (agentRuns.get(agentId) === halted.dir || (found !== undefined && ownedRoster?.dir === halted.dir)) && !reporting) {
     return `This Swarm run is ${halted.why}, so this tool call was not run. ${HAND_BACK} The coordinator decides what happens when the run resumes.`
   }
   // A check that failed or ran out of time lets no known member edit or run arbitrary Bash unchecked; only safe
   // own-member board commands pass so it can report.
-  const address = teammates.get(agentId)
-  const found = Object.entries(ownedRoster?.members ?? {}).find(([name, member]) => name !== 'coordinator' && member.id !== undefined && (member.id === agentId || member.id === address))
   const isMember = agentRuns.has(agentId) || found !== undefined
   const command = e.tool === 'Bash' ? String(e.command) : ''
   if (isMember && (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit' ||
@@ -3631,7 +3643,7 @@ async function boardCallsRan<R extends ToolCallResult>($: EngineInterface, agent
       if (agentId === undefined) strangers.clear()
       if (dir === owned || agentId === undefined) $.clock.after(0, () => void refresh($))
     }
-    if (agentId === undefined && calls.some(c => ['member', 'replace', 'pause', 'resume', 'limit', 'close', 'kill'].includes(c.action))) {
+    if (agentId === undefined && calls.some(c => ['member', 'replace', 'pause', 'resume', 'limit', 'close', 'kill', 'milestone', 'grant'].includes(c.action))) {
       // Only the run this conversation owns: another run's pause and roster are not this session's to enforce.
       const resolvedSyncDir = await read($, run)
       if (resolvedSyncDir) {
@@ -4444,13 +4456,18 @@ export const register: Register = on => {
     return answer
   })
 
+  const COORDINATOR_EDIT_UNCHECKED = 'Swarm could not check this edit against the open run, so it was refused. Register a worker for the change, or end the run first.'
+  const pendingIncrements = new Map<string, number[]>()
   // Every refusal of this hook and of its fallback is in the run's debug log.
   on('tool.call', async ($, e, next) => {
     // The user's word for each increment a coordinator's command adds, taken as it runs (see `takeIncrements`), and the
     // run's budget before it.
     let increments: number[] = []
     let budgetBefore = 0
-    const answer = await (async () => {
+    let nextCalled = false
+    let answer: Awaited<ReturnType<typeof next>>
+    try {
+      answer = await (async () => {
       // A plugin-issued stop is part of retiring a late spawn, including during the coordinator's kill turn.
       if (e.tool === 'TaskStop' && typeof e.task_id === 'string' && cancelledSpawns.has(e.task_id)) return next(e)
       // A tool call in the main conversation means the coordinator is mid-turn, even when this
@@ -4498,6 +4515,7 @@ export const register: Register = on => {
         const asked = calls.filter(c => c.action === 'limit').flatMap(c => incrementsAsked(limitOptions(c)))
         if (!takeIncrements(asked)) return { deny: BUDGET_IS_USERS }
         increments = asked
+        if (increments.length && typeof e.tool_use_id === 'string') pendingIncrements.set(e.tool_use_id, increments)
         if (increments.length) budgetBefore = await standingBudget($, read($, run))
       }
       const isCoordinatorEdit = e.agentId === undefined && (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit')
@@ -4616,7 +4634,7 @@ export const register: Register = on => {
         if (guarded === undefined && command && runsBoardApprove(command)) return { deny: APPROVE_DENIAL }
       } catch (error) {
         if (isCoordinatorEdit) {
-          return { deny: 'Swarm could not check this edit against the open run, so it was refused. Register a worker for the change, or end the run first.' }
+          return { deny: COORDINATOR_EDIT_UNCHECKED }
         }
         // Fail closed for a known member of the owned run; only safe own-member board commands pass so it can report.
         if (guarded === undefined) throw error
@@ -4635,7 +4653,7 @@ export const register: Register = on => {
         return await $.fs.exists(path) ? (await $.fs.read(path)).trim() : ''
       }).catch(() => undefined) : undefined
       const headBefore = headWatch ? await headOf($, headWatch.checkout) : ''
-      const raw = await pauseAware($, calls, e.agentId, () => next(e)).finally(() => {
+      const raw = await pauseAware($, calls, e.agentId, () => { nextCalled = true; return next(e) }).finally(() => {
         if (agentCall) {
           spawnEfforts.delete(agentCall)
           spawnIsolations.delete(agentCall)
@@ -4726,6 +4744,12 @@ export const register: Register = on => {
       if (e.agentId !== undefined) return result
       return coordinatorNotes($, calls, isWakeRelay(e), raw, result)
     })()
+    } catch (error) {
+      if (typeof e.tool_use_id === 'string') pendingIncrements.delete(e.tool_use_id)
+      if (increments.length && !nextCalled) giveIncrements(increments)
+      throw error
+    }
+    if (typeof e.tool_use_id === 'string') pendingIncrements.delete(e.tool_use_id)
     // A refused call is still work the turn tried: its closing words are no "nothing new" (see `mirrorHandback`).
     // The member's final report, let through above, is what such a turn ends on and changes nothing here.
     if (e.agentId !== undefined && answer.deny !== undefined) boardReadsOnly.delete(e.agentId)
@@ -4740,12 +4764,24 @@ export const register: Register = on => {
   }).catch(async ($, e, next) => {
     const answer = await (async () => {
       if (next.called) return next(e)
+      const taken = typeof e.tool_use_id === 'string' ? pendingIncrements.get(e.tool_use_id) : undefined
+      if (taken) {
+        pendingIncrements.delete(e.tool_use_id as string)
+        giveIncrements(taken)
+      }
       // The coordinator's budget is the user's: a command that could set it is not run unchecked.
       if (e.agentId === undefined && e.tool === 'Bash' && mayLimit(String(e.command))) return { deny: BUDGET_NEEDS_PLAIN_ARGS }
       if (e.tool === 'Bash') {
+        let checks = true
+        try { checks = runsVerifyChecks(String(e.command)) } catch { /* unread: refused */ }
+        if (checks) return { deny: VERIFY_CHECKS_DENIAL }
         let approves = true
         try { approves = runsBoardApprove(String(e.command)) } catch { /* unread: refused */ }
         if (approves) return { deny: APPROVE_DENIAL }
+      }
+      if (e.agentId === undefined && (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit') &&
+          ownedPath && !(ownedRoster?.dir === ownedPath && ownedRoster.closed)) {
+        return { deny: COORDINATOR_EDIT_UNCHECKED }
       }
       const denied = e.agentId === undefined ? undefined : uncheckedMemberCall(e.agentId, e)
       if (denied) return { deny: denied }
