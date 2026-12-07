@@ -5201,6 +5201,11 @@ class GateChecks(unittest.TestCase):
                                      ("node_modules",))
         # The second command no longer runs on the start's content: the file the first left is an edit, no link.
         self.assertIn("already differs", entries["true"].get("skipped", ""), entries)
+        # A link removed, or replaced by a folder the ignore rule hides, is listed by Git as no change at all.
+        for first in ("rm node_modules", "rm node_modules && mkdir node_modules"):
+            entries = verify.start_apart(board, proj, head, [first, "true"], measure, ("node_modules",))
+            self.assertIn("node_modules is no longer the link", entries["true"].get("skipped", ""), (first, entries))
+            self.assertNotIn("skipped", entries[first], entries)
 
     def test_gate_judges_against_the_start_when_the_base_ref_moved(self):
         proj, board = self._project()

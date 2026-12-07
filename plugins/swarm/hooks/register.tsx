@@ -1106,10 +1106,6 @@ function resolveGitRoot($: EngineInterface, realCwd: string): Promise<string | u
 
 /** A member's tool call as the guard reads it: plain values, read off the event once. */
 type MemberCall = { agentId: string; tool: string; target: string; command: string; isBackground: boolean }
-// A folder that is itself a worktree, and the main checkout it lies under: "/app/.claude/worktrees/c" → "/app";
-// rejects "/app/.claude/worktrees/c/src" and "/app".
-// https://regex101.com/?flavor=javascript&regex=%5E%28.%2B%29%5C%2F%5C.claude%5C%2Fworktrees%5C%2F%5B%5E%2F%5D%2B%24&flags=gm&testString=%2Fapp%2F.claude%2Fworktrees%2Fc%0A%2Fapp%2F.claude%2Fworktrees%2Fc%2Fsrc%0A%2Fapp
-const OWN_WORKTREE = /^(.+)\/\.claude\/worktrees\/[^/]+$/
 // A folder in or under a worktree, and the main checkout: "/app/.claude/worktrees/c" → "/app", "/app/.claude/worktrees/c/src" → "/app";
 // rejects "/app/src".
 // https://regex101.com/?flavor=javascript&regex=%5E%28.%2B%3F%29%5C%2F%5C.claude%5C%2Fworktrees%5C%2F%5B%5E%2F%5D%2B&flags=gm&testString=%2Fapp%2F.claude%2Fworktrees%2Fc%0A%2Fapp%2F.claude%2Fworktrees%2Fc%2Fsrc%0A%2Fapp%2Fsrc
@@ -1196,20 +1192,24 @@ async function besideWorktree($: EngineInterface, place: Place, isIsolated: bool
   const { normCwd, realCwd, realTarget } = place
   const from = (main: string | undefined): string | undefined =>
     main && (realTarget.startsWith(`${main}/${WORKTREES_DIR}/`) || isIsolated) ? pathWithin(main, realTarget) : undefined
-  return from(OWN_WORKTREE.exec(realCwd)?.[1]) ?? from(await linkedMain($, normCwd))
+  // The session's folder may be a project below its worktree's root: the main checkout is the one that worktree lies under.
+  return from(UNDER_WORKTREE.exec(realCwd)?.[1]) ?? from(await linkedMain($, normCwd))
 }
 
 /** Where the target lies in the repository, or undefined outside it (/tmp, /dev/null, the home folder): no one's claim. */
 async function locateTarget($: EngineInterface, place: Place, isIsolated: boolean): Promise<Located | undefined> {
   const { realCwd, realTarget } = place
-  const rel = pathWithin(realCwd, realTarget) ?? await besideWorktree($, place, isIsolated)
-  if (rel !== undefined) return { rel, isOutside: false, inProject: '' }
+  const inside = pathWithin(realCwd, realTarget)
+  if (inside !== undefined) return { rel: inside, isOutside: false, inProject: '' }
   // A project below its repository's root (a monorepo's service): the rest of the repository is guarded too.
   // paths= are read from the project folder, so no claim covers a path out there, and it is named from the root.
   const gitRoot = await resolveGitRoot($, realCwd)
+  const inProject = gitRoot ? pathWithin(gitRoot, realCwd) ?? '' : ''
+  // Such a project is the same folder in every member's worktree: `worktreeScope` names the target from it there.
+  const beside = await besideWorktree($, place, isIsolated)
+  if (beside !== undefined) return { rel: beside, isOutside: Boolean(inProject), inProject }
   const fromRoot = gitRoot ? pathWithin(gitRoot, realTarget) : undefined
-  if (!gitRoot || fromRoot === undefined) return undefined
-  return { rel: fromRoot, isOutside: true, inProject: pathWithin(gitRoot, realCwd) ?? '' }
+  return fromRoot === undefined ? undefined : { rel: fromRoot, isOutside: true, inProject }
 }
 
 /** The refusal of the worktree FOLDER for a member it is not the own worktree of, or undefined. */
@@ -1289,7 +1289,10 @@ const GIT_FOLDER = '.git'
 async function isNoRepository($: EngineInterface, realCwd: string): Promise<boolean> {
   const asked = await $.process.run(['git', '-C', realCwd, 'rev-parse', '--show-toplevel'], { timeoutMs: GIT_TIMEOUT_MS }).catch(() => undefined)
   if (!asked || asked.exitCode === 0) return false
-  for (let dir = realCwd; dir && dir !== '/'; dir = dir.slice(0, dir.lastIndexOf('/'))) {
+  // Every folder from the session's up to `/` itself, which may be a repository too.
+  const parts = realCwd.split('/').filter(Boolean)
+  const folders = parts.map((_, j) => `/${parts.slice(0, parts.length - j).join('/')}`)
+  for (const dir of [...folders, '']) {
     const isThere = await $.fs.exists(`${dir}/${GIT_FOLDER}`).catch(() => true)
     if (isThere) return false
   }

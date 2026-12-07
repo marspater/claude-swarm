@@ -9996,6 +9996,49 @@ test('F04b: an isolated member of a project below its repository root runs Bash 
   expect(await bash('echo x > .swarm/mono-20261126-100000/board.jsonl')).toContain('.swarm/')
 })
 
+test("F04c: a project below the root of the coordinator's own worktree is guarded in the members' worktrees beside it", async ($, on) => {
+  const SVC_A = '/repo/.claude/worktrees/coord/services/service-a'
+  const MONO_RUN = `${SVC_A}/.swarm/mono-20261126-100000`
+  const state = {
+    title: 'Monorepo',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      alice: { role: 'worker', id: 'alice-1', paths: 'lib/', last_read_seq: 1 },
+      erin: { role: 'worker', id: 'erin-1', isolated: '1', last_read_seq: 1 },
+    },
+  }
+  const { answer, board } = owning(on, {
+    board: () => posts({ agent: 'coordinator', to: ['alice', 'erin'], text: '@alice @erin BRIEF' }),
+    roster: () => JSON.stringify(state),
+    cwd: () => SVC_A,
+    read: path => path === `${SVC_A}/.swarm/current` ? 'mono-20261126-100000\n' : undefined,
+    exists: path => path === `${SVC_A}/.swarm/current`,
+  })
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'git' && e.argv[2] === SVC_A && e.argv[3] === 'rev-parse') {
+      return { value: { exitCode: 0, stdout: '/repo/.claude/worktrees/coord\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    return answer(board(e))
+  })
+  on('agent.list', () => ({ value: [
+    { id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' },
+    { id: 'erin-1', description: '@erin', type: 'swarm:worker', status: 'running' },
+  ] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: SVC_A, surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${MONO_RUN}" read coordinator` })
+  await clock.advance(2000)
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'erin-1', command })).deny
+  // The members' worktrees lie under /repo, beside the coordinator's: paths= are read from the project folder in each.
+  expect(await bash('echo x > src/x.ts')).toBeUndefined()
+  expect(await bash('echo x > lib/x.ts')).toContain('claimed by @alice')
+  expect(await bash('echo x > .swarm/mono-20261126-100000/board.jsonl')).toContain('.swarm/')
+  // A member of the shared checkout writes into no member's worktree, wherever the session's folder is.
+  const shared = (await toolCall($, { tool: 'Bash', agentId: 'alice-1', command: 'echo x > /repo/.claude/worktrees/agent-erin-1/services/service-a/lib/x.ts' })).deny
+  expect(shared).toContain("@erin's worktree")
+})
+
 test('the Members tab renders a coordinator and 12 visible working members within host limits, crowning only the coordinator', async ($, on) => {
   const workers = Array.from({ length: 12 }, (_, i) => `worker-${i + 1}`)
   const members: Record<string, Record<string, unknown>> = {
@@ -12723,7 +12766,8 @@ test('member Bash write guard: a cache-named folder waives nothing for a file Gi
 
 test('member Bash write guard: a project Git does not hold has no tracked file, so its cache folders need no claim', async ($, on) => {
   const state = { title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, v: { role: 'verifier', id: 'v1', last_read_seq: 1 } } }
-  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  let gitFolder = ''
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state), exists: path => path === gitFolder })
   // Git answers every question about this folder with "not a repository".
   let isGitBroken = false
   on('process.run', (_, e) => {
@@ -12737,6 +12781,10 @@ test('member Bash write guard: a project Git does not hold has no tracked file, 
   const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'v1', command })).deny
   expect(await bash('echo x > tests/__pycache__/m.pyc')).toBeUndefined()
   expect(await bash('echo x > src/a.ts')).toContain('read-only')
+  // A `.git` above the folder, at `/` too, is a repository Git failed to read: nothing is waived.
+  for (gitFolder of ['/project/.git', '/.git']) expect([gitFolder, await bash('echo x > tests/__pycache__/m.pyc')]).toEqual([gitFolder, expect.stringContaining('read-only')])
+  gitFolder = ''
+  expect(await bash('echo x > tests/__pycache__/m.pyc')).toBeUndefined()
   // A lookup that failed is no proof that there is no repository: nothing is waived.
   isGitBroken = true
   expect(await bash('echo x > tests/__pycache__/m.pyc')).toContain('read-only')

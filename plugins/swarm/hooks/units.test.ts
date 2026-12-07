@@ -2775,7 +2775,11 @@ test('bashWriteTargets marks a copy\'s destination folder and a removed name, un
   // BSD sed takes the word after a bare `-i` as the backup suffix, GNU as the script: both are named.
   expect(read('sed -i .bak p src/o.ts').targets).toEqual(['/p/p', '/p/src/o.ts', '/p/src/o.ts.bak'])
   expect(read('sed -i .bak -e p src/o.ts').targets).toEqual(['/p/.bak', '/p/src/o.ts', '/p/src/o.ts.bak'])
-  expect(read('sed -i s/a/b/ src/o.ts src/p.ts').targets).toEqual(['/p/src/o.ts', '/p/src/p.ts'])
+  expect(read("sed -i '.bak/../peer.ts' p src/o.ts").targets).toContain('/p/src/o.ts.bak/../peer.ts')
+  // GNU's script over two files is BSD's suffix over one: the path that reading names is checked too. One file, or `-e`, reads one way.
+  expect(read('sed -i s/a/b/ src/o.ts src/p.ts').targets).toEqual(['/p/src/o.ts', '/p/src/p.ts', '/p/src/p.tss/a/b/'])
+  expect(read('sed -i s/a/b/ src/o.ts').targets).toEqual(['/p/src/o.ts'])
+  expect(read('sed -i -e s/a/b/ src/o.ts src/p.ts').targets).toEqual(['/p/src/o.ts', '/p/src/p.ts'])
   expect(read('perl -i .bak -pe x src/o.ts').targets).not.toContain('/p/src/o.ts.bak')
   expect(read('find . -name x -exec rm {} src/old ;').names).toBeUndefined()
 })

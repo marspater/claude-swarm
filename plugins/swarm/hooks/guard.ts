@@ -1637,14 +1637,14 @@ function editedInPlace(rest: readonly string[], isSed = false): string[] | undef
 
 /**
  * The backups BSD sed writes where GNU's reads none: after a bare `-i` BSD takes the next word as the suffix
- * (`sed -i .bak p f` writes `f.bak`), GNU as the script. Both readings are named, since the guard cannot tell which sed runs.
- * shortcut: a next word that holds `/` is read as GNU's script alone (`s/a/b/`), or every substitution over two files
- * would name a path that is none; BSD's `-i dir/ script f` is then not named. Upgrade when the hooks know the platform's sed.
+ * (`sed -i .bak p f` writes `f.bak`, `sed -i .bak/../x p f` writes `x`), GNU as the script. Both readings are named,
+ * since the guard cannot tell which sed runs: GNU's `sed -i s/a/b/ f1 f2` then names a path that is none beside `f2`,
+ * and is refused where a claim does not cover it. `sed -i -e s/a/b/ f1 f2` reads one way only.
  */
 function bsdBackups(words: readonly string[], operands: readonly string[], hasScriptOption: boolean): string[] {
   const at = words.findIndex(w => IN_PLACE.test(w) && w.endsWith(IN_PLACE_LETTER) && inPlaceSuffix(`${w}x`) !== undefined)
   const suffix = at < 0 ? undefined : words[at + 1]
-  if (!suffix || suffix.startsWith('-') || suffix.includes('/')) return []
+  if (!suffix || suffix.startsWith('-')) return []
   const others = operands.filter((_, j) => j !== operands.indexOf(suffix))
   // Without an option that gives the script, BSD's next operand is the script.
   const files = hasScriptOption ? others : others.slice(1)

@@ -2276,9 +2276,15 @@ def start_apart(run, project, head, commands, measure, symlinks=()):
             if not folder.is_dir():
                 raise ValueError("the project folder is not in commit %s" % head[:12])
             apply_symlinks(project, folder, symlinks)  # as the gate's own checkout has them; removed with the checkout
+            links = {os.fsencode(os.path.relpath(folder / name, work)) for name in symlinks}
             for command in commands:
-                # Read again for each: a command before may have put a file of its own where a link was.
-                links = {os.fsencode(os.path.relpath(folder / name, work)) for name in symlinks if swarm_link(folder, name, project)}
+                # Read again for each: a command before may have removed a link or put something of its own there,
+                # which Git does not always list (an ignored folder), and the next would run on another checkout.
+                gone = [name for name in symlinks if not swarm_link(folder, name, project)]
+                if gone:
+                    entries[command] = {"skipped": "the checkout of the start already differs: %s is no longer the link made there"
+                                                   % ", ".join(gone)}
+                    continue
                 entries[command] = measure(command, folder, work, links)
                 entries[command].pop("changed", None)  # in a checkout thrown away: nothing of the user's
         except (OSError, ValueError) as error:
