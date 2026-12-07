@@ -1236,9 +1236,11 @@ class VerifyRegressions(unittest.TestCase):
         try:
             import verify
             table = "PID PPID PGID\nnot a row here\n 10 1 0\n 11 10 11\n 12 11 1\n 13 12 13\n"
-            with mock.patch.object(verify.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=table, returncode=0)):
+            with mock.patch.object(verify.sys, "platform", "darwin"), \
+                 mock.patch.object(verify.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=table, returncode=0)):
                 assert verify.descendant_groups(10) == {11, 13}  # never group 0 (the caller's own) or 1 (init's)
-            with mock.patch.object(verify.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=table, returncode=1)):
+            with mock.patch.object(verify.sys, "platform", "darwin"), \
+                 mock.patch.object(verify.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=table, returncode=1)):
                 assert verify.descendant_groups(10) == set()
         finally:
             sys.path.remove(str(SCRIPTS))
@@ -4680,7 +4682,8 @@ class LandingDataLoss(unittest.TestCase):
         try:
             import verify
             table = "PID PPID PGID\n 10 1 10\n 11 10 11\n 12 11 1\n"
-            with mock.patch.object(verify.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=table, returncode=0)):
+            with mock.patch.object(verify.sys, "platform", "darwin"), \
+                 mock.patch.object(verify.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=table, returncode=0)):
                 pids, groups = verify.descendant_snapshot(10)
             assert {10, 11, 12} <= pids and groups == {10, 11} - {os.getpgrp()}, (pids, groups)
 
@@ -4713,7 +4716,8 @@ class LandingDataLoss(unittest.TestCase):
             err = io.StringIO()
             # ExitStack, not a parenthesized `with`: CI still runs Python 3.8, which reads that as a tuple.
             with contextlib.ExitStack() as patches:
-                for patch in (mock.patch.object(verify, "descendant_snapshot", return_value=({10, 11, 12}, {10, 11})),
+                for patch in (mock.patch.object(verify, "_descendant_snapshot_with_identities",
+                                                return_value=({10, 11, 12}, {10, 11}, {10: "t10", 11: "t11", 12: "t12"})),
                               mock.patch.object(verify.os, "kill", side_effect=fake_kill),
                               mock.patch.object(verify.os, "killpg", side_effect=fake_killpg),
                               mock.patch.object(verify.time, "monotonic", side_effect=lambda: clock[0]),
@@ -4736,13 +4740,13 @@ class LandingDataLoss(unittest.TestCase):
             import verify
             # Call 1: initial group seed; Call 2: SIGTERM initial snapshot; Call 3: SIGTERM rescan sees pid 12!
             snapshots = iter([
-                ({10}, {10}),
-                ({10, 11}, {10, 11}),
-                ({10, 11, 12}, {10, 11, 12}),
-                ({10, 11, 12}, {10, 11, 12}),
-                ({10, 11, 12}, {10, 11, 12}),
-                ({10, 11, 12}, {10, 11, 12}),
-                ({10, 11, 12}, {10, 11, 12}),
+                ({10}, {10}, {10: "t10"}),
+                ({10, 11}, {10, 11}, {10: "t10", 11: "t11"}),
+                ({10, 11, 12}, {10, 11, 12}, {10: "t10", 11: "t11", 12: "t12"}),
+                ({10, 11, 12}, {10, 11, 12}, {10: "t10", 11: "t11", 12: "t12"}),
+                ({10, 11, 12}, {10, 11, 12}, {10: "t10", 11: "t11", 12: "t12"}),
+                ({10, 11, 12}, {10, 11, 12}, {10: "t10", 11: "t11", 12: "t12"}),
+                ({10, 11, 12}, {10, 11, 12}, {10: "t10", 11: "t11", 12: "t12"}),
             ])
             proc = SimpleNamespace(pid=10, poll=lambda: 0, wait=lambda **_k: 0)
             killed_pids, killed_pgs = [], []
@@ -4773,7 +4777,8 @@ class LandingDataLoss(unittest.TestCase):
                 self.addCleanup(signal.signal, number, signal.getsignal(number))
             err = io.StringIO()
             with contextlib.ExitStack() as patches:
-                for patch in (mock.patch.object(verify, "descendant_snapshot", side_effect=lambda _pid: next(snapshots, ({10, 11, 12}, {10, 11, 12}))),
+                for patch in (mock.patch.object(verify, "_descendant_snapshot_with_identities",
+                                                side_effect=lambda _pid: next(snapshots, ({10, 11, 12}, {10, 11, 12}, {10: "t10", 11: "t11", 12: "t12"}))),
                               mock.patch.object(verify.os, "kill", side_effect=fake_kill),
                               mock.patch.object(verify.os, "killpg", side_effect=fake_killpg),
                               mock.patch.object(verify.time, "monotonic", side_effect=lambda: clock[0]),
@@ -4798,11 +4803,13 @@ class LandingDataLoss(unittest.TestCase):
                 self.addCleanup(signal.signal, number, signal.getsignal(number))
 
             # 1. Escaped descendant (12) leaves PPID tree during SIGTERM while (11) exits; 12 is still SIGKILLed & reported.
-            snapshots = iter([({10, 11, 12}, {10, 11}), ({10, 11, 12}, {10, 11})])
-            start_calls = iter([
-                {10: "t10", 11: "t11", 12: "t12"},  # SIGTERM seed
-                {12: "t12"},                         # SIGKILL validation
-                {12: "t12"},                         # final survivor validation
+            snapshots = iter([
+                ({10, 11, 12}, {10, 11}, {10: "t10", 11: "t11", 12: "t12"}),  # initial snapshot
+                ({10, 11, 12}, {10, 11}, {10: "t10", 11: "t11", 12: "t12"}),  # SIGTERM seed
+                ({10, 11, 12}, {10, 11}, {10: "t10", 11: "t11", 12: "t12"}),  # SIGTERM rescan
+                ({10}, {10}, {10: "t10", 12: "t12"}),                         # SIGKILL validation (12 escaped PPID tree)
+                ({10}, {10}, {10: "t10", 12: "t12"}),                         # SIGKILL rescan
+                ({10}, {10}, {10: "t10", 12: "t12"}),                         # final survivor validation
             ])
             proc = SimpleNamespace(pid=10, poll=lambda: 0, wait=lambda **_k: 0)
             killed_pids = []
@@ -4818,8 +4825,8 @@ class LandingDataLoss(unittest.TestCase):
             err = io.StringIO()
             with contextlib.ExitStack() as patches:
                 for patch in (
-                    mock.patch.object(verify, "descendant_snapshot", side_effect=lambda _pid: next(snapshots, (set(), set()))),
-                    mock.patch.object(verify, "pid_start_times", side_effect=lambda _pids: next(start_calls, {})),
+                    mock.patch.object(verify, "_descendant_snapshot_with_identities",
+                                      side_effect=lambda _pid: next(snapshots, (set(), set(), {}))),
                     mock.patch.object(verify.os, "kill", side_effect=fake_kill),
                     mock.patch.object(verify.os, "killpg", side_effect=ProcessLookupError),
                     mock.patch.object(verify.time, "monotonic", side_effect=lambda: clock[0]),
@@ -4833,19 +4840,21 @@ class LandingDataLoss(unittest.TestCase):
             assert "12" in err.getvalue(), err.getvalue()
 
             # 2. PID reuse between SIGTERM and SIGKILL (different start_time) is NOT SIGKILLed or reported.
-            snapshots2 = iter([({10, 12}, {10}), ({10, 12}, {10})])
-            start_calls2 = iter([
-                {10: "t10", 12: "t12"},
-                {12: "t12-reused"},
-                {12: "t12-reused"},
+            snapshots2 = iter([
+                ({10, 12}, {10}, {10: "t10", 12: "t12"}),
+                ({10, 12}, {10}, {10: "t10", 12: "t12"}),
+                ({10, 12}, {10}, {10: "t10", 12: "t12"}),
+                ({10, 12}, {10}, {10: "t10", 12: "t12-reused"}),
+                ({10, 12}, {10}, {10: "t10", 12: "t12-reused"}),
+                ({10, 12}, {10}, {10: "t10", 12: "t12-reused"}),
             ])
             killed_pids2 = []
             clock2 = [0.0]
             err2 = io.StringIO()
             with contextlib.ExitStack() as patches:
                 for patch in (
-                    mock.patch.object(verify, "descendant_snapshot", side_effect=lambda _pid: next(snapshots2, (set(), set()))),
-                    mock.patch.object(verify, "pid_start_times", side_effect=lambda _pids: next(start_calls2, {})),
+                    mock.patch.object(verify, "_descendant_snapshot_with_identities",
+                                      side_effect=lambda _pid: next(snapshots2, (set(), set(), {}))),
                     mock.patch.object(verify.os, "kill", side_effect=lambda p, s: killed_pids2.append((p, s))),
                     mock.patch.object(verify.os, "killpg", side_effect=ProcessLookupError),
                     mock.patch.object(verify.time, "monotonic", side_effect=lambda: clock2[0]),
@@ -4856,6 +4865,53 @@ class LandingDataLoss(unittest.TestCase):
                 verify.cleanup(proc)
             assert (12, signal.SIGKILL) not in killed_pids2, killed_pids2
             assert err2.getvalue() == "", err2.getvalue()
+
+            # 3. First snapshot retains identity even if descendant reparents before SIGTERM; unestablished identity is not SIGKILLed.
+            snapshots3 = iter([
+                ({10, 12, 13}, {10}, {10: "t10", 12: "t12"}),  # 12 has identity, 13 has none
+                ({10, 13}, {10}, {10: "t10", 12: "t12"}),      # 12 reparented before SIGTERM seed, still same ident
+                ({10, 13}, {10}, {10: "t10", 12: "t12"}),
+                ({10, 13}, {10}, {10: "t10", 12: "t12"}),
+                ({10, 13}, {10}, {10: "t10", 12: "t12"}),
+                ({10, 13}, {10}, {10: "t10", 12: "t12"}),
+            ])
+            killed_pids3 = []
+            clock3 = [0.0]
+            err3 = io.StringIO()
+            with contextlib.ExitStack() as patches:
+                for patch in (
+                    mock.patch.object(verify, "_descendant_snapshot_with_identities",
+                                      side_effect=lambda _pid: next(snapshots3, (set(), set(), {}))),
+                    mock.patch.object(verify.os, "kill", side_effect=lambda p, s: killed_pids3.append((p, s))),
+                    mock.patch.object(verify.os, "killpg", side_effect=ProcessLookupError),
+                    mock.patch.object(verify.time, "monotonic", side_effect=lambda: clock3[0]),
+                    mock.patch.object(verify.time, "sleep", side_effect=lambda dt: clock3.__setitem__(0, clock3[0] + dt)),
+                    mock.patch.object(verify.sys, "stderr", err3),
+                ):
+                    patches.enter_context(patch)
+                verify.cleanup(proc)
+            assert (12, signal.SIGTERM) in killed_pids3 and (12, signal.SIGKILL) in killed_pids3, killed_pids3
+            assert (13, signal.SIGTERM) in killed_pids3 and (13, signal.SIGKILL) not in killed_pids3, killed_pids3
+        finally:
+            sys.path.remove(str(SCRIPTS))
+
+    def test_proc_stat_rows_parses_linux_proc(self):
+        from unittest import mock
+        sys.path.insert(0, str(SCRIPTS))
+        try:
+            import verify
+            with tempfile.TemporaryDirectory() as tmp:
+                proc_dir = Path(tmp)
+                (proc_dir / "10").mkdir()
+                # comm with spaces and parens: "(my (app))"
+                fields = ["S", "1", "10", "10", "0", "-1", "0"] + ["0"] * 12 + ["123456", "0"]
+                (proc_dir / "10" / "stat").write_text("10 (my (app)) " + " ".join(fields))
+                (proc_dir / "notapid").mkdir()
+                real_open = open
+                with mock.patch.object(verify.os, "listdir", return_value=["10", "notapid"]), \
+                     mock.patch("builtins.open", side_effect=lambda p, *a, **kw: real_open(str(proc_dir / "10" / "stat"), *a, **kw) if p == "/proc/10/stat" else real_open(p, *a, **kw)):
+                    rows = verify._proc_stat_rows()
+                self.assertEqual(rows, [(10, 1, 10, "123456")])
         finally:
             sys.path.remove(str(SCRIPTS))
 
@@ -5719,6 +5775,7 @@ class M2AcceptClosePolicy(unittest.TestCase):
             subprocess.run(["git", "-C", str(p), "init", "-q", "-b", "main"], check=True)
             subprocess.run(["git", "-C", str(p), "config", "user.email", "t@t"], check=True)
             subprocess.run(["git", "-C", str(p), "config", "user.name", "t"], check=True)
+            subprocess.run(["git", "-C", str(p), "config", "commit.gpgsign", "false"], check=True)
             (p / "f.txt").write_text("base\n")
             subprocess.run(["git", "-C", str(p), "add", "f.txt"], check=True)
             subprocess.run(["git", "-C", str(p), "commit", "-q", "-m", "base"], check=True)
@@ -5767,6 +5824,34 @@ class M2AcceptClosePolicy(unittest.TestCase):
             self.assertEqual(after2.get("closed_by"), "engine")
             events2 = [json.loads(line) for line in (board2 / "events.jsonl").read_text().splitlines() if line.strip()]
             self.assertTrue(any(ev.get("kind") == "transition" and ev.get("what") == "accepted" and ev.get("candidate") == cand2 for ev in events2))
+
+            # 3. Isolated accept retry ("Already accepted") still calls close_landed outside the lock.
+            proj3 = Path(tmp) / "iso3"
+            init_repo(proj3)
+            board3 = Path(b(str(proj3 / ".swarm" / "r3"), "init", "Iso retry detached_checks=off accept=coordinator close=preapproved").strip())
+            b(str(board3), "member", "w")
+            b(str(board3), "member", "v", "role=verifier")
+            subprocess.run(["git", "-C", str(proj3), "checkout", "-q", "-b", "w-branch"], check=True)
+            (proj3 / "f.txt").write_text("w3\n")
+            subprocess.run(["git", "-C", str(proj3), "commit", "-q", "-am", "w3"], check=True)
+            rev3 = subprocess.check_output(["git", "-C", str(proj3), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(proj3), "checkout", "-q", "main"], check=True)
+            b(str(board3), "ready", "w", rev3, text="done")
+            cand3 = json.loads(run(sys.executable, SCRIPTS / "verify.py", str(board3), str(proj3), "prepare", "isolated", "--check", "true"))["candidate"]
+            run(sys.executable, SCRIPTS / "verify.py", str(board3), str(proj3), "test", cand3, "v")
+            subprocess.run([sys.executable, SCRIPTS / "board.py", str(board3), "verdict", "v"],
+                           input=json.dumps({"outcome": "pass", "candidate": cand3, "rejects": [], "findings": [], "rulings": {}}),
+                           text=True, check=True, capture_output=True)
+            run(sys.executable, SCRIPTS / "verify.py", str(board3), str(proj3), "accept", cand3)
+            # Simulate a prior accept that exited after saving accepted=True but before close_landed completed.
+            st3 = json.loads((board3 / "members.json").read_text())
+            st3["closed"] = False
+            st3.pop("closed_by", None)
+            (board3 / "members.json").write_text(json.dumps(st3))
+            retry_out = run(sys.executable, SCRIPTS / "verify.py", str(board3), str(proj3), "accept", cand3)
+            self.assertIn(f"Already accepted {cand3}", retry_out)
+            self.assertIn("closed: by the run's policy", retry_out)
+            self.assertTrue(json.loads((board3 / "members.json").read_text()).get("closed"))
 
 
 class M4VerifyTests(unittest.TestCase):
@@ -6529,6 +6614,38 @@ class M4VerifyTests(unittest.TestCase):
         # e. Backward compatibility: missing symlink_digest or empty symlinks does not fail
         self.assertFalse(verify.symlink_digest_changed({"project": str(proj_d), "symlinks": ["node_modules"]}))
         self.assertFalse(verify.symlink_digest_changed({"project": str(proj_d), "symlinks": [], "symlink_digest": "abc"}))
+
+        # f. Local package symlink to project_root skips .swarm/, regular-file symlink targets are fingerprinted,
+        #    and unchanged_since() refuses to reuse legacy candidates missing symlink_digest.
+        with tempfile.TemporaryDirectory() as tmp_s:
+            proj_s = Path(tmp_s) / "proj"
+            ext_s = Path(tmp_s) / "ext"
+            (proj_s / ".swarm" / "r1").mkdir(parents=True)
+            (proj_s / "node_modules" / ".bin").mkdir(parents=True)
+            ext_s.mkdir()
+            ext_lint = ext_s / "lint"
+            ext_lint.write_text("#!/bin/sh\necho v1\n")
+            os.symlink(proj_s, proj_s / "node_modules" / "local-app")
+            os.symlink(ext_lint, proj_s / "node_modules" / ".bin" / "lint")
+
+            d1 = verify.symlink_digest(["node_modules"], proj_s)
+            (proj_s / ".swarm" / "r1" / "verification.json").write_text('{"candidate":"c1"}')
+            self.assertEqual(verify.symlink_digest(["node_modules"], proj_s), d1)
+
+            ext_lint.write_text("#!/bin/sh\necho v2-longer\n")
+            d2 = verify.symlink_digest(["node_modules"], proj_s)
+            self.assertNotEqual(d2, d1)
+
+            ext_lint.unlink()
+            d3 = verify.symlink_digest(["node_modules"], proj_s)
+            self.assertNotEqual(d3, d2)
+
+            # unchanged_since() refuses legacy isolated candidate with symlinks but no symlink_digest
+            proj_l, board_l, cand_l = setup_linked("legacy-keep", "true")
+            vjson = board_l / "verification.json"
+            prev_rec = json.loads(vjson.read_text())
+            prev_rec.pop("symlink_digest", None)
+            self.assertFalse(verify.unchanged_since(proj_l, "isolated", prev_rec, prev_rec, prev_rec["commit"], {}))
 
 
 if __name__ == "__main__":

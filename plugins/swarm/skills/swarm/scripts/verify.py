@@ -210,7 +210,16 @@ def _queue_subdir(path, name, rel, st, subdirs, visited):
         subdirs.append((path, rel))
 
 
-def _hash_dep_entry(update, entry, rel_prefix, subdirs, visited):
+def _swarm_dir_keys(base):
+    """Return {(st_dev, st_ino)} for BASE/.swarm (if any) so symlinks into the project root skip run data."""
+    keys = set()
+    swarm_st = _stat_follow(base / ".swarm")
+    if swarm_st is not None and stat.S_ISDIR(swarm_st.st_mode):
+        keys.add((swarm_st.st_dev, swarm_st.st_ino))
+    return keys
+
+
+def _hash_dep_entry(update, entry, rel_prefix, subdirs, visited, skip_keys=()):
     """Hash one directory entry's metadata (relative path, mode, size, mtime — not content or ctime) and queue subdirs."""
     name_bytes = os.fsencode(entry.name)
     rel = name_bytes if not rel_prefix else rel_prefix + b"/" + name_bytes
@@ -223,11 +232,16 @@ def _hash_dep_entry(update, entry, rel_prefix, subdirs, visited):
     if stat.S_ISLNK(mode):
         update(b"l\0" + rel + b"\0" + mode.to_bytes(4, "big") + _read_link_target(entry.path) + b"\0")
         target_st = _stat_follow(entry.path)
-        if target_st is not None and stat.S_ISDIR(target_st.st_mode):
+        if target_st is None:
+            update(b"lm\0")
+        elif stat.S_ISDIR(target_st.st_mode):
             _queue_subdir(entry.path, entry.name, rel, target_st, subdirs, visited)
+        elif stat.S_ISREG(target_st.st_mode):
+            update(b"lf\0" + target_st.st_mode.to_bytes(4, "big") + target_st.st_size.to_bytes(8, "big")
+                   + target_st.st_mtime_ns.to_bytes(8, "big", signed=True))
         return
     if stat.S_ISDIR(mode):
-        if entry.name not in DEP_SKIP_DIRS:
+        if entry.name not in DEP_SKIP_DIRS and (st.st_dev, st.st_ino) not in skip_keys:
             update(b"d\0" + rel + b"\0" + mode.to_bytes(4, "big"))
             _queue_subdir(entry.path, entry.name, rel, st, subdirs, visited)
         return
@@ -235,7 +249,7 @@ def _hash_dep_entry(update, entry, rel_prefix, subdirs, visited):
            + st.st_mtime_ns.to_bytes(8, "big", signed=True))
 
 
-def _hash_dep_dir(update, root_dir):
+def _hash_dep_dir(update, root_dir, skip_keys=()):
     """Fast metadata fingerprint of a --symlink dependency directory, skipping ephemeral cache subdirs."""
     try:
         root_stat = os.stat(root_dir)
@@ -246,7 +260,7 @@ def _hash_dep_dir(update, root_dir):
         update(b"notdir\0" + root_stat.st_mode.to_bytes(4, "big") + root_stat.st_size.to_bytes(8, "big")
                + root_stat.st_mtime_ns.to_bytes(8, "big", signed=True))
         return
-    visited = {(root_stat.st_dev, root_stat.st_ino)}
+    visited = {(root_stat.st_dev, root_stat.st_ino), *skip_keys}
     stack = [(os.fspath(root_dir), b"")]
     while stack:
         dirpath, rel_prefix = stack.pop()
@@ -258,7 +272,7 @@ def _hash_dep_dir(update, root_dir):
             continue
         subdirs = []
         for entry in items:
-            _hash_dep_entry(update, entry, rel_prefix, subdirs, visited)
+            _hash_dep_entry(update, entry, rel_prefix, subdirs, visited, skip_keys)
         stack.extend(reversed(subdirs))
 
 
@@ -269,9 +283,10 @@ def symlink_digest(symlinks, link_from):
         return None
     digest = hashlib.sha256()
     base = Path(link_from)
+    skip_keys = _swarm_dir_keys(base)
     for name in sorted(symlinks):
         digest.update(b"symlink-dep\0" + os.fsencode(name) + b"\0")
-        _hash_dep_dir(digest.update, base / name)
+        _hash_dep_dir(digest.update, base / name, skip_keys)
     return digest.hexdigest()
 
 
@@ -1553,6 +1568,7 @@ def unchanged_since(project, mode, previous, candidate, commit, recorded):
                 and (previous.get("exact") is None
                      or source_digest(Path(previous["path"]), skip_untracked=previous_symlinks,
                                     link_from=previous.get("project")) == previous["exact"])
+                and not (previous_symlinks and previous.get("symlink_digest") is None)
                 and not symlink_digest_changed(previous)
                 # Every writer's commit, one registered since included: equal trees hold no empty commit.
                 and all(git(project, "merge-base", "--is-ancestor", revision, previous["commit"], optional=True)
@@ -1892,26 +1908,68 @@ def run_check(command, cwd, timeout, output=None, *, output_dir=None, on_start=N
             signal.signal(number, handler)
 
 
-def descendant_snapshot(pid):
-    """(pids, groups) below pid, found from one ps snapshot."""
+def _proc_stat_rows():
+    """Read (pid, ppid, pgid, starttime) rows from /proc/<pid>/stat on Linux in one pass."""
+    rows = []
     try:
-        listed = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid="], capture_output=True, text=True)
+        entries = os.listdir("/proc")
     except OSError:
-        return set(), set()
+        return rows
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", encoding="utf-8", errors="replace") as f:
+                data = f.read()
+        except OSError:
+            continue
+        rpar = data.rfind(")")
+        if rpar == -1:
+            continue
+        rest = data[rpar + 2:].split()
+        # rest[1]=ppid, rest[2]=pgrp, rest[19]=starttime (fields 4, 5, 22 in proc(5))
+        if len(rest) > 19 and rest[1].isdigit() and rest[2].isdigit() and rest[19].isdigit():
+            rows.append((int(entry), int(rest[1]), int(rest[2]), rest[19]))
+    return rows
+
+
+def _ps_rows():
+    """Read (pid, ppid, pgid, lstart) rows from one `ps` call on macOS/BSD."""
+    try:
+        listed = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid=,lstart="], capture_output=True, text=True)
+    except OSError:
+        return []
     if listed.returncode != 0:
-        return set(), set()
-    rows = [tuple(map(int, fields)) for fields in map(str.split, listed.stdout.splitlines())
-            if len(fields) == 3 and all(field.isdigit() for field in fields)]
+        return []
+    rows = []
+    for line in listed.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[0].isdigit() and fields[1].isdigit() and fields[2].isdigit():
+            ident = " ".join(fields[3:]) if len(fields) >= 4 else None
+            rows.append((int(fields[0]), int(fields[1]), int(fields[2]), ident))
+    return rows
+
+
+def _descendant_snapshot_with_identities(pid):
+    """(pids, groups, identities) below PID from a single process-table scan."""
+    rows = _proc_stat_rows() if sys.platform.startswith("linux") else _ps_rows()
     below, grew = {pid}, True
     while grew:
         grew = False
-        for child, parent, _ in rows:
+        for child, parent, _, _ in rows:
             if parent in below and child not in below:
                 below.add(child)
                 grew = True
     pids = {child for child in below if child > 1 and child != os.getpid()}
     # Group 0 is the caller's own to killpg, and group 1 is init's.
-    groups = {group for child, _, group in rows if child in below and group > 1} - {os.getpgrp()}
+    groups = {group for child, _, group, _ in rows if child in below and group > 1} - {os.getpgrp()}
+    identities = {child: ident for child, _, _, ident in rows if ident}
+    return pids, groups, identities
+
+
+def descendant_snapshot(pid):
+    """(pids, groups) below pid, found from one ps snapshot."""
+    pids, groups, _ = _descendant_snapshot_with_identities(pid)
     return pids, groups
 
 
@@ -1923,35 +1981,6 @@ def descendant_groups(pid):
 MAX_CLEANUP_RESCANS = 3
 
 
-def pid_start_times(pids):
-    """Best-effort {pid: lstart} for PIDS from one `ps` call."""
-    if not pids:
-        return {}
-    try:
-        listed = subprocess.run(
-            ["ps", "-p", ",".join(str(p) for p in sorted(pids)), "-o", "pid=,lstart="],
-            capture_output=True, text=True,
-        )
-    except OSError:
-        return {}
-    if listed.returncode != 0:
-        return {}
-    starts = {}
-    for line in listed.stdout.splitlines():
-        fields = line.split()
-        if len(fields) >= 2 and fields[0].isdigit():
-            starts[int(fields[0])] = " ".join(fields[1:])
-    return starts
-
-
-def _matching_pids(known):
-    """Return subset of KNOWN {pid: start} whose PID still has the same start time."""
-    if not known:
-        return {}
-    current = pid_start_times(known)
-    return {pid: start for pid, start in known.items() if start and current.get(pid) == start}
-
-
 def cleanup(process):
     """Best-effort termination of PROCESS's process group and reachable descendants.
 
@@ -1961,7 +1990,8 @@ def cleanup(process):
     Discovered (pid, start_time) identities are retained across SIGTERM -> SIGKILL
     (excluding PIDs that already exited during SIGTERM, and validated against PID
     reuse) so descendants that escape via setsid() and parent exit are still
-    terminated and reported.
+    terminated and reported. SIGKILL is never escalated to a PID whose identity
+    cannot be established.
 
     OS-level limitation: processes that have already daemonized (created a new
     session/process group) and been reparented to init/PID 1 before the snapshot
@@ -1971,9 +2001,10 @@ def cleanup(process):
     # groups are gone. The caller's finally restores the previous handlers.
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, signal.SIG_IGN)
-    _, groups = descendant_snapshot(process.pid)
+    first_pids, groups, first_idents = _descendant_snapshot_with_identities(process.pid)
     groups.add(process.pid)
-    known = {}
+    known = {p: first_idents[p] for p in (first_pids | {process.pid}) if p in first_idents}
+    rejected = set()
 
     def pid_alive(pid):
         if pid == process.pid and process.poll() is not None:
@@ -2014,29 +2045,42 @@ def cleanup(process):
             time.sleep(0.02)
 
     def seed_phase_pids(sig):
-        phase_pids, more = descendant_snapshot(process.pid)
-        phase_pids.add(process.pid)
+        phase_pids, more, all_idents = _descendant_snapshot_with_identities(process.pid)
         groups.update(more)
         if sig == signal.SIGTERM:
-            known.update(pid_start_times(phase_pids))
-        else:
-            retained = _matching_pids(known)
-            known.clear()
-            known.update(retained)
-            phase_pids.update(retained)
-        return phase_pids
+            phase_pids.add(process.pid)
+            for p in phase_pids:
+                if p in all_idents:
+                    known[p] = all_idents[p]
+            phase_pids.update(p for p, ident in known.items() if all_idents.get(p) == ident)
+            return phase_pids
+        retained = {p: ident for p, ident in known.items() if all_idents.get(p) == ident}
+        rejected.update(p for p in known if p not in retained)
+        known.clear()
+        known.update(retained)
+        for p in phase_pids | {process.pid}:
+            if p in all_idents and p not in known and p not in rejected:
+                known[p] = all_idents[p]
+        return set(known)
 
     def terminate_phase(sig):
         phase_pids = seed_phase_pids(sig)
         signal_all(phase_pids, groups, sig)
         for _ in range(MAX_CLEANUP_RESCANS):
-            fresh_pids, fresh_groups = descendant_snapshot(process.pid)
-            extra_pids = fresh_pids - phase_pids
+            fresh_pids, fresh_groups, fresh_idents = _descendant_snapshot_with_identities(process.pid)
+            if sig == signal.SIGTERM:
+                for p in fresh_pids:
+                    if p in fresh_idents:
+                        known[p] = fresh_idents[p]
+                extra_pids = fresh_pids - phase_pids
+            else:
+                verified = {p for p in fresh_pids if p in fresh_idents and p not in rejected}
+                for p in verified:
+                    known.setdefault(p, fresh_idents[p])
+                extra_pids = {p for p in verified if known.get(p) == fresh_idents[p]} - phase_pids
             extra_groups = fresh_groups - groups
             if not extra_pids and not extra_groups:
                 break
-            if sig == signal.SIGTERM and extra_pids:
-                known.update(pid_start_times(extra_pids))
             phase_pids.update(extra_pids)
             groups.update(extra_groups)
             signal_all(extra_pids, extra_groups, sig)
@@ -2047,7 +2091,11 @@ def cleanup(process):
 
     for number in (signal.SIGTERM, signal.SIGKILL):
         terminate_phase(number)
-    pids = descendant_snapshot(process.pid)[0] | {process.pid} | set(_matching_pids(known))
+    final_pids, _, final_idents = _descendant_snapshot_with_identities(process.pid)
+    retained_final = {p for p, ident in known.items() if final_idents.get(p) == ident}
+    pids = {p for p in final_pids if p not in rejected and (p not in known or final_idents.get(p) == known[p])} | retained_final
+    if process.pid not in rejected and (process.pid not in known or final_idents.get(process.pid) == known.get(process.pid)):
+        pids.add(process.pid)
 
     survivors = sorted(p for p in pids if pid_alive(p))
     if survivors:
@@ -3727,125 +3775,134 @@ def commit(run, project, identifier, message):
         close_landed(run)
 
 
+def _accept_locked(run, project, identifier):
+    candidate = candidate_for(run, project, identifier)
+    if candidate.get("partial"):
+        raise ValueError("candidate %s holds only %s: a partial candidate tests pieces early and is never accepted. "
+                         "Prepare one without --members once every worker is ready"
+                         % (identifier, ", ".join("@" + name for name in candidate["members"])))
+    if "check" in candidate and (candidate["check"] or {}).get("state") != "green":
+        raise ValueError("candidate %s's checks are %s, not green: nothing a pass says can be accepted"
+                         % (identifier, (candidate["check"] or {}).get("state")))
+    if not candidate.get("verified_by"):
+        raise ValueError("no passing verification for this candidate: a verifier's NOT PASSED or NOT VERIFIED "
+                         "withdraws an earlier pass, so have the verifier run the test again")
+    if candidate.get("accepted"):
+        check_current(run, candidate)
+        state, posts = load(run)
+        if "accepted_seq" not in state:
+            state["accepted_seq"] = len(posts)
+            save(run, state)
+        # The index may have changed since the first acceptance, and the fingerprint leaves run data out: the
+        # commit this retry prints the command for is guarded as the first one was.
+        found = repository(project) if candidate["mode"] != "isolated" else None
+        if found is not None:
+            landing_guards(found)
+        print(f"Already accepted {identifier}")
+        if found is not None:
+            print(landing(run, project, identifier))
+        return candidate, None, "", True
+    active_verifier(run, candidate["verified_by"])
+    check_inputs(run, candidate)
+    exact = candidate.get("exact")  # every file, as `test` read it; a record from before it was kept has none
+    if exact is not None and source_digest(Path(candidate["path"]), skip_untracked=candidate.get("symlinks") or (),
+                                           link_from=candidate.get("project")) != exact:
+        raise ValueError("the candidate's checkout changed since it was prepared (a submodule filled in or emptied?); "
+                         "prepare and test a new candidate")
+    state, posts = load(run)
+    if accept_policy(state) == "user" and (state.get("approved") or {}).get("accept") != identifier:
+        raise ValueError(f"accept is the user's under this run's policy: tell them candidate {identifier} passed; "
+                         f"they approve it by typing /swarm-approve accept")
+    verifier = candidate["verified_by"]
+    expected_line = f"VERIFIED {identifier} {candidate.get('commit') or candidate.get('digest')}"
+    latest_input_seq = max((seq for seq, _ in candidate["inputs"].values()), default=0)
+    latest_rejection_seq = max(
+        (
+            p["seq"]
+            for p in posts
+            if verdict_word(p, state["members"]) in {"NOT PASSED", "NOT VERIFIED"}
+            and p.get("candidate") in (None, identifier)  # a late verdict on a candidate this one replaced
+        ),
+        default=0,
+    )
+    cutoff_seq = max(latest_input_seq, latest_rejection_seq)
+    # A verdict action's pass records the candidate and its commit or digest; an older post carried them as its line.
+    if not any(
+        p["seq"] > cutoff_seq
+        and p["agent"] == verifier
+        and verdict_word(p, state["members"]) == "VERIFIED"
+        and ((p.get("candidate"), p.get("digest")) == (identifier, candidate.get("commit") or candidate.get("digest"))
+             if "outcome" in p else re.search(rf"(?<!\w){re.escape(expected_line)}(?!\w)", p["text"].split("\n")[0]))
+        for p in posts
+    ):
+        raise ValueError(f"@{verifier} has not posted {expected_line} on the board")
+    guidance = None
+    if candidate["mode"] == "isolated":
+        # A candidate built on a named base is accepted from whatever branch sits on that base, not from the
+        # branch the checkout happened to be on when it was prepared.
+        if "branch" in candidate and not candidate.get("onto"):
+            branch = git(project, "symbolic-ref", "-q", "HEAD", optional=True)
+            if (os.fsdecode(branch).strip() if branch else None) != candidate["branch"]:
+                raise ValueError("the user checkout switched branches; rebuild and reverify")
+        head = git(project, "rev-parse", "HEAD").decode().strip()
+        if candidate.get("onto") and head not in {candidate["base"], candidate["commit"]}:
+            raise ValueError("this candidate was built on %s, not on the checkout: deliver the verified commits from "
+                             "the members' branches, or check out that base and accept again" % candidate["onto"])
+        if head not in {candidate["base"], candidate["commit"]}:
+            raise ValueError("the user checkout moved; rebuild and reverify")
+        if pending_changes(project):
+            raise ValueError("the user checkout has pending changes; keep the verified candidate and report the blocker")
+        moved = head != candidate["commit"]
+        if moved:
+            # By default a fast-forward overwrites an ignored file in the way of the new commit, a parent
+            # folder's name included; refused, git names each one and the checkout stays as it was.
+            try:
+                git(project, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", candidate["commit"])
+            except ValueError as error:
+                raise ValueError(f"{error}\nmove them aside and accept again") from None
+        try:
+            if git(project, "rev-parse", "HEAD").decode().strip() != candidate["commit"]:
+                raise ValueError("the checkout did not reach the verified commit")
+            if source_digest(project, pointers=True) != candidate["digest"]:
+                raise ValueError("the checkout reached the commit but its files differ from the tested candidate")
+        except BaseException as error:  # an interrupt too
+            # A refused acceptance leaves the checkout where it found it; --keep never discards a local change.
+            if moved and git(project, "reset", "--keep", head, optional=True) is None:
+                raise ValueError(f"{error or type(error).__name__}; the checkout could not be rolled back safely") from error
+            raise
+    elif (found := repository(project)) is not None:
+        # Built before the candidate is saved as accepted: a retry after that takes the "already accepted" path.
+        landing_guards(found)
+        guidance = landing(run, project, identifier)
+    state, posts = load(run)
+    if accept_policy(state) == "user" and (state.get("approved") or {}).get("accept") != identifier:
+        raise ValueError(f"accept is the user's under this run's policy: tell them candidate {identifier} passed; "
+                         f"they approve it by typing /swarm-approve accept")
+    state["accepted_seq"] = len(posts)  # the board counts failed verification cycles from here again
+    # What landed is where the run's work starts now, as `ready` keeps it; no READY may come before the next `prepare`.
+    landed = candidate["commit"] if candidate["mode"] == "isolated" else (
+        candidate.get("landed") or (git(project, "rev-parse", "--verify", "-q", "HEAD", optional=True) or b"").decode().strip())
+    if landed:
+        state["start"] = landed
+    save(run, state)
+    candidate["accepted"] = True
+    save_candidate(run, candidate)
+    milestone_note = ""
+    if candidate.get("mode") == "isolated" and candidate.get("commit"):
+        try:
+            land_milestone(run, *load(run), candidate, candidate["commit"])
+        except (OSError, ValueError) as error:
+            milestone_note = f"note: the candidate was accepted, but its milestone could not be settled ({error}); the next board command settles it"
+    return candidate, guidance, milestone_note, False
+
+
 def accept(run, project, identifier):
     with board_lock(run):
-        candidate = candidate_for(run, project, identifier)
-        if candidate.get("partial"):
-            raise ValueError("candidate %s holds only %s: a partial candidate tests pieces early and is never accepted. "
-                             "Prepare one without --members once every worker is ready"
-                             % (identifier, ", ".join("@" + name for name in candidate["members"])))
-        if "check" in candidate and (candidate["check"] or {}).get("state") != "green":
-            raise ValueError("candidate %s's checks are %s, not green: nothing a pass says can be accepted"
-                             % (identifier, (candidate["check"] or {}).get("state")))
-        if not candidate.get("verified_by"):
-            raise ValueError("no passing verification for this candidate: a verifier's NOT PASSED or NOT VERIFIED "
-                             "withdraws an earlier pass, so have the verifier run the test again")
-        if candidate.get("accepted"):
-            check_current(run, candidate)
-            state, posts = load(run)
-            if "accepted_seq" not in state:
-                state["accepted_seq"] = len(posts)
-                save(run, state)
-            # The index may have changed since the first acceptance, and the fingerprint leaves run data out: the
-            # commit this retry prints the command for is guarded as the first one was.
-            found = repository(project) if candidate["mode"] != "isolated" else None
-            if found is not None:
-                landing_guards(found)
-            print(f"Already accepted {identifier}")
-            if found is not None:
-                print(landing(run, project, identifier))
-            return
-        active_verifier(run, candidate["verified_by"])
-        check_inputs(run, candidate)
-        exact = candidate.get("exact")  # every file, as `test` read it; a record from before it was kept has none
-        if exact is not None and source_digest(Path(candidate["path"]), skip_untracked=candidate.get("symlinks") or (),
-                                               link_from=candidate.get("project")) != exact:
-            raise ValueError("the candidate's checkout changed since it was prepared (a submodule filled in or emptied?); "
-                             "prepare and test a new candidate")
-        state, posts = load(run)
-        if accept_policy(state) == "user" and (state.get("approved") or {}).get("accept") != identifier:
-            raise ValueError(f"accept is the user's under this run's policy: tell them candidate {identifier} passed; "
-                             f"they approve it by typing /swarm-approve accept")
-        verifier = candidate["verified_by"]
-        expected_line = f"VERIFIED {identifier} {candidate.get('commit') or candidate.get('digest')}"
-        latest_input_seq = max((seq for seq, _ in candidate["inputs"].values()), default=0)
-        latest_rejection_seq = max(
-            (
-                p["seq"]
-                for p in posts
-                if verdict_word(p, state["members"]) in {"NOT PASSED", "NOT VERIFIED"}
-                and p.get("candidate") in (None, identifier)  # a late verdict on a candidate this one replaced
-            ),
-            default=0,
-        )
-        cutoff_seq = max(latest_input_seq, latest_rejection_seq)
-        # A verdict action's pass records the candidate and its commit or digest; an older post carried them as its line.
-        if not any(
-            p["seq"] > cutoff_seq
-            and p["agent"] == verifier
-            and verdict_word(p, state["members"]) == "VERIFIED"
-            and ((p.get("candidate"), p.get("digest")) == (identifier, candidate.get("commit") or candidate.get("digest"))
-                 if "outcome" in p else re.search(rf"(?<!\w){re.escape(expected_line)}(?!\w)", p["text"].split("\n")[0]))
-            for p in posts
-        ):
-            raise ValueError(f"@{verifier} has not posted {expected_line} on the board")
-        guidance = None
+        candidate, guidance, milestone_note, already_accepted = _accept_locked(run, project, identifier)
+    if already_accepted:
         if candidate["mode"] == "isolated":
-            # A candidate built on a named base is accepted from whatever branch sits on that base, not from the
-            # branch the checkout happened to be on when it was prepared.
-            if "branch" in candidate and not candidate.get("onto"):
-                branch = git(project, "symbolic-ref", "-q", "HEAD", optional=True)
-                if (os.fsdecode(branch).strip() if branch else None) != candidate["branch"]:
-                    raise ValueError("the user checkout switched branches; rebuild and reverify")
-            head = git(project, "rev-parse", "HEAD").decode().strip()
-            if candidate.get("onto") and head not in {candidate["base"], candidate["commit"]}:
-                raise ValueError("this candidate was built on %s, not on the checkout: deliver the verified commits from "
-                                 "the members' branches, or check out that base and accept again" % candidate["onto"])
-            if head not in {candidate["base"], candidate["commit"]}:
-                raise ValueError("the user checkout moved; rebuild and reverify")
-            if pending_changes(project):
-                raise ValueError("the user checkout has pending changes; keep the verified candidate and report the blocker")
-            moved = head != candidate["commit"]
-            if moved:
-                # By default a fast-forward overwrites an ignored file in the way of the new commit, a parent
-                # folder's name included; refused, git names each one and the checkout stays as it was.
-                try:
-                    git(project, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", candidate["commit"])
-                except ValueError as error:
-                    raise ValueError(f"{error}\nmove them aside and accept again") from None
-            try:
-                if git(project, "rev-parse", "HEAD").decode().strip() != candidate["commit"]:
-                    raise ValueError("the checkout did not reach the verified commit")
-                if source_digest(project, pointers=True) != candidate["digest"]:
-                    raise ValueError("the checkout reached the commit but its files differ from the tested candidate")
-            except BaseException as error:  # an interrupt too
-                # A refused acceptance leaves the checkout where it found it; --keep never discards a local change.
-                if moved and git(project, "reset", "--keep", head, optional=True) is None:
-                    raise ValueError(f"{error or type(error).__name__}; the checkout could not be rolled back safely") from error
-                raise
-        elif (found := repository(project)) is not None:
-            # Built before the candidate is saved as accepted: a retry after that takes the "already accepted" path.
-            landing_guards(found)
-            guidance = landing(run, project, identifier)
-        state, posts = load(run)
-        if accept_policy(state) == "user" and (state.get("approved") or {}).get("accept") != identifier:
-            raise ValueError(f"accept is the user's under this run's policy: tell them candidate {identifier} passed; "
-                             f"they approve it by typing /swarm-approve accept")
-        state["accepted_seq"] = len(posts)  # the board counts failed verification cycles from here again
-        # What landed is where the run's work starts now, as `ready` keeps it; no READY may come before the next `prepare`.
-        landed = candidate["commit"] if candidate["mode"] == "isolated" else (
-            candidate.get("landed") or (git(project, "rev-parse", "--verify", "-q", "HEAD", optional=True) or b"").decode().strip())
-        if landed:
-            state["start"] = landed
-        save(run, state)
-        candidate["accepted"] = True
-        save_candidate(run, candidate)
-        milestone_note = ""
-        if candidate.get("mode") == "isolated" and candidate.get("commit"):
-            try:
-                land_milestone(run, *load(run), candidate, candidate["commit"])
-            except (OSError, ValueError) as error:
-                milestone_note = f"note: the candidate was accepted, but its milestone could not be settled ({error}); the next board command settles it"
+            close_landed(run)
+        return
     print(f"ACCEPTED {identifier} {candidate['commit'] or candidate['digest']}")
     if milestone_note:
         print(milestone_note, file=sys.stderr)

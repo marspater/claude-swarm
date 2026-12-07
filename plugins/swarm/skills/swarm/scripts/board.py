@@ -1548,12 +1548,15 @@ def stop_gate(d, state, name, reason, persist=True):
     if not isinstance(gate_rec, dict) or gate_rec.get("state") not in LIVE_CHECK:
         return
     # Any token: a newer READY queues over a gate still running, and that run's waiter must stop too.
+    running_path = os.path.join(d, GATE_RUNNING_PREFIX + name + JSON_EXT)
     if gate_waiter_running(d, name):
-        end_group(d, gate_running_record(d, name), GATE_WAITER_PREFIX + name)
+        running = gate_running_record(d, name)
+        if not end_group(d, running, GATE_WAITER_PREFIX + name) and running:
+            stop_recovered_group(running, record_written(running_path))
     if gate_rec.get("state") in LIVE_CHECK:
         end_gate(d, state, name, reason, persist=persist)
     with contextlib.suppress(OSError):
-        os.remove(os.path.join(d, GATE_RUNNING_PREFIX + name + JSON_EXT))
+        os.remove(running_path)
 
 
 def stop_gates(d, state, reason):

@@ -5454,6 +5454,7 @@ class SoftDependencies(unittest.TestCase):
             subprocess.run(["git", "-C", project, "init", "-q"], check=True)
             subprocess.run(["git", "-C", project, "config", "user.email", "t@t"], check=True)
             subprocess.run(["git", "-C", project, "config", "user.name", "t"], check=True)
+            subprocess.run(["git", "-C", project, "config", "commit.gpgsign", "false"], check=True)
             with open(os.path.join(project, "a.txt"), "w") as f:
                 f.write("base\n")
             subprocess.run(["git", "-C", project, "add", "a.txt"], check=True)
@@ -7992,6 +7993,51 @@ class GateBoardTests(unittest.TestCase):
         assert (g["state"], g["reason"]) == ("infrastructure", "crashed"), g
         assert saved(d)["owed_dispatch"]["author"] == "w", saved(d).get("owed_dispatch")
         assert [argv[-2:] for argv in started] == [["dispatch", "--owed"]], started
+
+    def test_stop_gate_recovers_when_end_group_returns_false(self):
+        d, _project, _git = self._git_project()
+        run(d, "member", "w")
+        state = saved(d)
+        state["members"]["w"]["gate"] = {
+            "seq": 1, "commit": "abc", "token": "tok", "state": "running",
+            "queued": time.time(), "started": time.time(), "finished": None,
+            "waited": None, "seconds": None, "reason": None, "results": [],
+        }
+        running_path = os.path.join(d, ".gate-running-w.json")
+        with open(running_path, "w", encoding="utf-8") as f:
+            json.dump({"token": "tok", "member": "w", "pid": 999998, "pgid": 999998, "check_pgid": 999997}, f)
+        module = board_module()
+        recovered = []
+
+        def fake_recover(running, written):
+            recovered.append((running, written, os.path.exists(running_path)))
+            return True
+
+        with mock.patch.object(module, "gate_waiter_running", return_value=True), \
+             mock.patch.object(module, "end_group", return_value=False), \
+             mock.patch.object(module, "stop_recovered_group", side_effect=fake_recover), \
+             contextlib.redirect_stdout(io.StringIO()):
+            module.stop_gate(d, state, "w", "killed", persist=False)
+        assert len(recovered) == 1, recovered
+        assert recovered[0][0]["check_pgid"] == 999997
+        assert recovered[0][1] is not None
+        assert recovered[0][2] is True, "running record must be retained until stop_recovered_group finishes"
+        assert not os.path.exists(running_path)
+        assert state["members"]["w"]["gate"]["state"] == "infrastructure"
+        assert state["members"]["w"]["gate"]["reason"] == "killed"
+
+        # Normal live-process shutdown (end_group returns True) does not invoke stop_recovered_group.
+        state["members"]["w"]["gate"]["state"] = "running"
+        with open(running_path, "w", encoding="utf-8") as f:
+            json.dump({"token": "tok2", "member": "w", "pid": 999998, "pgid": 999998, "check_pgid": 999997}, f)
+        recovered.clear()
+        with mock.patch.object(module, "gate_waiter_running", return_value=True), \
+             mock.patch.object(module, "end_group", return_value=True), \
+             mock.patch.object(module, "stop_recovered_group", side_effect=fake_recover), \
+             contextlib.redirect_stdout(io.StringIO()):
+            module.stop_gate(d, state, "w", "killed", persist=False)
+        assert recovered == [], recovered
+        assert not os.path.exists(running_path)
 
 
 class M2BoardTests(unittest.TestCase):
