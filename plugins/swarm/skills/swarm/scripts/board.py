@@ -2031,7 +2031,10 @@ FAMILIES = ("haiku", "sonnet", "opus", "fable")
 LIMITS = {"max_effort", "advisor", "max_workers", "max_members", "budget", "member_budget", *FAMILIES}
 INHERITED = ("role", "group", "profile", "writes", "depends", "after", "owns", "paths", "model", "effort", "consult", "size", "reviews",
              "after_checks", "milestone")
-MEMBER_FIELDS = {*INHERITED, "id", "killed", "isolated", "budget", "why"}  # why: the reason it was retired
+MEMBER_FIELDS = {*INHERITED, "id", "killed", "isolated", "budget", "why", "apart"}  # why: the reason it was retired
+# A branch counts as work the run may repeat while its newest commit is this recent, and only the newest few are read.
+APART_DAYS = 30
+APART_MOST = 20
 # The budget a run gets from its planned team, in charged tokens, until the user names one. A piece costs what its
 # type usually spends, times the size the coordinator read from the task and the effort it runs at.
 # Measured: a worker's piece 0.4-1.1M, a verifier 0.3-1.3M, the coordinator about 0.3M in a fresh conversation, an
@@ -2232,6 +2235,70 @@ def validate_member(name, member, changes, members):
     if clash:
         raise ValueError("@%s and @%s both claim %s. No path has two writers: give it to one of them and have the other "
                          "depend on that member or post what it needs changed there" % (name, clash[0], clash[1]))
+
+
+def work_apart(project: str, start: str, before: "int | None" = None) -> "list[dict]":
+    """The branches, local and the remotes', that hold commits START does not, newest first: [{"ref", "commits",
+    "newest", "files"}], FILES from the project folder (None for one outside it). Only those committed to within
+    APART_DAYS, at most APART_MOST, and of each only what was committed by BEFORE, the moment the run began: what a
+    member of the run commits on its own branch is the run's work, not work done elsewhere. [] when Git cannot say: this saves tokens, it guards nothing, so it never stops a
+    run it cannot read. Seen live: a run started beside a draft branch that already held two of its fixes, and two
+    workers and a verifier were paid to write them again."""
+    import verify  # late: verify.py imports this module
+    listed = verify.git(project, "for-each-ref", "--sort=-committerdate",
+                        "--format=%(refname)%00%(objectname)%00%(committerdate:unix)", "refs/heads", "refs/remotes", optional=True)
+    prefix = verify.git(project, "rev-parse", "--show-prefix", optional=True)
+    if listed is None or prefix is None or not start:
+        return []
+    before = int(time.time()) if before is None else before
+    prefix, oldest = prefix.decode().strip(), before - APART_DAYS * 86400
+    found, seen = [], set()
+    for line in listed.decode(errors="replace").splitlines():
+        ref, _, rest = line.partition("\0")
+        tip, _, when = rest.partition("\0")
+        if len(found) >= APART_MOST or not when.isdigit() or int(when) < oldest:
+            break  # newest first: everything after is older still
+        if ref.endswith("/HEAD"):
+            continue
+        held = verify.git(project, "rev-list", "-1", f"--before={before}", tip, optional=True)
+        tip = held.decode().strip() if held else ""
+        if not tip or tip in seen:
+            continue
+        seen.add(tip)
+        count = verify.git(project, "rev-list", "--count", f"{start}..{tip}", optional=True)
+        names = verify.git(project, "diff", "--name-only", "-z", f"{start}...{tip}", optional=True)
+        # What the branch changed and START holds otherwise: a change that landed squashed leaves its branch behind
+        # with the same content, and that is no work the run could repeat.
+        differs = verify.git(project, "diff", "--name-only", "-z", start, tip, optional=True)
+        if not count or not int(count.strip() or 0) or names is None or differs is None:
+            continue  # merged already, or unreadable
+        still = set(differs.decode(errors="replace").split("\0"))
+        files = [name[len(prefix):] if name.startswith(prefix) else None
+                 for name in names.decode(errors="replace").split("\0") if name and name in still]
+        if not files:
+            continue
+        found.append({"ref": ref.split("/", 2)[2], "commits": int(count.strip()), "newest": int(when), "files": files})
+    return found
+
+
+def repeats_work(d: str, state: dict, name: str, member: dict) -> "str | None":
+    """The refusal of a writer's paths= that a branch outside the run's start has already changed, or None. `apart=`
+    names the branches the member's work knowingly stands apart from."""
+    if not writes(member) or member.get("killed") or not claims(member) or not state.get("start") or not state.get("started_at"):
+        return None
+    known = {ref.strip() for ref in member.get("apart", "").split(",") if ref.strip()}
+    project = os.path.dirname(os.path.dirname(os.path.abspath(d)))
+    for branch in work_apart(project, state["start"], state.get("started_at")):
+        if branch["ref"] in known:
+            continue
+        hit = next((path for path in branch["files"] if path is not None and any(path_covers(c, path) for c in claims(member))), None)
+        if hit:
+            return ("@%s claims %s, which %s has changed in %s this run's start does not hold (newest %s): the work may be done there "
+                    "already. Start the run from that branch or merge it first; or, if this work stands apart from it, register "
+                    "with apart=%s. Nothing was changed"
+                    % (name, hit, branch["ref"], "%d commit%s" % (branch["commits"], "" if branch["commits"] == 1 else "s"),
+                       time.strftime("%Y-%m-%d", time.localtime(branch["newest"])), ",".join(sorted(known | {branch["ref"]}))))
+    return None
 
 
 def usable_name(name, members):
@@ -4578,9 +4645,17 @@ def init(d, title, policy=None):
         head = verify.git(os.path.dirname(parent), "rev-parse", "--verify", "-q", "HEAD^{commit}", optional=True)
         if head:
             state["start"] = head.decode().strip()
+            state["started_at"] = int(time.time())  # `work_apart` reads no commit made after it
         save(d, state)
         atomic_write(os.path.join(parent, "current"), run + "\n")
     print(d)
+    apart = work_apart(os.path.dirname(parent), state.get("start", ""), state.get("started_at"))
+    if apart:
+        print("note: %s hold%s commits this checkout does not, so the run cannot see that work: %s. Check them before "
+              "planning what may be done there already" % (
+                  "1 branch" if len(apart) == 1 else "%d branches" % len(apart), "s" if len(apart) == 1 else "",
+                  "; ".join("%s (+%d, %s)" % (a["ref"], a["commits"], time.strftime("%Y-%m-%d", time.localtime(a["newest"]))) for a in apart[:5])
+                  + ("; …" if len(apart) > 5 else "")), file=sys.stderr)
     print("note: the run pauses at %s tokens until the team is registered; `plan` then shows the budget allocated from it. "
           "The user names another with limit budget=<tokens>, or budget= for none" % f"{DEFAULT_BUDGET:,}", file=sys.stderr)
 
@@ -5637,6 +5712,11 @@ def main(argv):
                 if standing and "killed" not in previous:
                     member["stood"] = standing  # the commit that counted when it left: work built on it stays good
             validate_member(name, member, changes, members)
+            if {"paths", "apart"} & changes.keys():
+                # Not named `repeated`: that is a function this command reads elsewhere, and a local would hide it.
+                done_apart = repeats_work(d, state, name, member)
+                if done_apart:
+                    raise ValueError(done_apart)
             hold_milestones(state)
             if changes.get("id") and member.get("milestone_held") == "1":
                 sys.exit(held_refusal(state, name, member))

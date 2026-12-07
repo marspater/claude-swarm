@@ -2801,7 +2801,12 @@ test('bashWriteTargets reads every redirection form and the commands that write'
   expect(read('rm -rf src/dest')).toEqual({ targets: ['/project/src/dest'], unreadable: false, trees: ['/project/src/dest'] })
   expect(read('rm src/dest')).toEqual({ targets: ['/project/src/dest'], unreadable: false })
   expect(read('install a src/dest').targets).toEqual(['/project/src/dest', '/project/src/dest/a'])
-  expect(read('ln -s x src/dest').targets).toEqual(['/project/src/dest', '/project/src/dest/x'])
+  // A link is a way to write what it points to: its target is named, from the shell's folder and from the link's.
+  expect(read('ln -s x src/dest')).toEqual({ targets: ['/project/x', '/project/src/dest/x', '/project/src/dest/../x', '/project/src/dest'], unreadable: false, trees: ['/project/x', '/project/src/dest/x', '/project/src/dest/../x'] })
+  expect(read('ln -s /project/.swarm/r /tmp/l').trees).toEqual(['/project/.swarm/r'])
+  // What `find -exec` runs names places of its own beside the files found.
+  expect(read('find /tmp/x -name "*.ts" -exec cp {} src/peer/ ;').trees).toEqual(['/tmp/x', '/project/src/peer/'])
+  expect(read('find src -exec grep -l x {} +')).toEqual({ targets: [], unreadable: false })
   expect(read('mkdir -p src/dest')).toEqual({ targets: ['/project/src/dest'], unreadable: false })
   expect(read('cp src/*.ts src/dest').unreadable).toBe(true)
   expect(read('cp $F src/dest').unreadable).toBe(true)

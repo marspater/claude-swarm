@@ -1211,6 +1211,8 @@ const END_OF_OPTIONS = '--'
 const DEV_NULL = '/dev/null'
 // `dd`'s output file: "of=disk.img".
 const DD_OUTPUT = 'of='
+// find's stand-in for the file it found.
+const FOUND = '{}'
 // The git subcommands whose operands are the files they rewrite or remove.
 const GIT_NAMES_FILES = new Set(['rm', 'mv', 'restore'])
 // Stands for `$TMPDIR` at the start of a decoded word until the hooks' TMPDIR replaces it; a link under it may lead into a checkout.
@@ -1508,7 +1510,11 @@ function destinations(cmd: string, rest: readonly string[]): string[] {
   // are asked for: `-T`, or BSD's `cp -R a/ .`.
   const fillsDest = rest.some(w => NO_TARGET_DIRECTORY.test(w)) || (cmd === 'cp' && sources.some(src => src.endsWith('/')))
   const isWhole = trees && into === undefined && (cmd === 'cp' || sources.length === 1) && (fillsDest || !HERE_OR_ABOVE.test(dest))
-  return [...(cmd === 'mv' ? tree(sources) : []), isWhole ? TREE + dest : dest, ...(trees ? tree(landed) : landed)]
+  // A link is a way to write what it points to, from a folder no claim covers (`ln -s .swarm/r "$TMPDIR/l"`): what it
+  // points to is checked as written, whole. A symbolic link's relative target is read from the link's folder, or the
+  // destination's when that is a folder: both are named, and from the shell's folder as `ln` without `-s` reads it.
+  const linked = cmd === 'ln' ? sources.flatMap(src => (src.startsWith('/') ? [src] : [src, `${dest}/${src}`, `${dest}/../${src}`])) : []
+  return [...(cmd === 'mv' ? tree(sources) : []), ...tree(linked), isWhole ? TREE + dest : dest, ...(trees ? tree(landed) : landed)]
 }
 
 /** The files `chmod` or `chown` changes: its words without the flags and the mode or owner (which `--reference` replaces). */
@@ -1566,17 +1572,20 @@ function gitFiles(rest: readonly string[]): string[] | undefined {
 /** The folders `find` starts from when `-delete`, or `-exec` of a command that writes, changes what lies under them. */
 function findRoots(rest: readonly string[]): string[] | undefined {
   // What `-exec` runs: its words up to `;`, or to `+` after `{}`. A command left unnamed may write.
-  const runsWriter = (j: number): boolean => {
-    const end = rest.findIndex((w, k) => k > j && (w === ';' || (w === '+' && rest[k - 1] === '{}')))
+  // The operands it writes, or undefined when it writes none.
+  const written = (j: number): string[] | undefined => {
+    const end = rest.findIndex((w, k) => k > j && (w === ';' || (w === '+' && rest[k - 1] === FOUND)))
     const words = rest.slice(j + 1, end < 0 ? rest.length : end)
     const at = executableIndex(words)
-    return words[at] === undefined || writeOperands(baseName(words[at]), words.slice(at + 1)) !== undefined
+    return words[at] === undefined ? [] : writeOperands(baseName(words[at]), words.slice(at + 1))
   }
-  const writes = rest.some((w, j) => w === '-delete' || (FIND_RUNS.test(w) && runsWriter(j)))
-  if (!writes) return undefined
+  const runs = rest.flatMap((w, j) => (FIND_RUNS.test(w) ? [written(j)] : [])).filter(ops => ops !== undefined)
+  if (!runs.length && !rest.includes('-delete')) return undefined
   const first = rest.findIndex(w => FIND_EXPRESSION.test(w))
   const roots = rest.slice(0, first < 0 ? rest.length : first)
-  return roots.length ? roots : ['.']
+  // A found file (`{}`) lies under a root; any other operand is a place of its own: `-exec cp {} src/peer/ ;`.
+  const named = runs.flat().map(w => (w.startsWith(TREE) ? w.slice(TREE.length) : w)).filter(w => !w.includes(FOUND))
+  return [...(roots.length ? roots : ['.']), ...named]
 }
 
 type Writes = (cmd: string, rest: readonly string[]) => string[] | undefined

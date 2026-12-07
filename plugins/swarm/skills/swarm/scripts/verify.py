@@ -1507,7 +1507,9 @@ def swarm_link(folder: "str | Path", name: object, project: "str | Path | None")
     if path is None or not project:
         return False
     try:
-        return os.readlink(path) == str(Path(project) / name)
+        # Not a path from outside: FOLDER is a checkout the run recorded in its own state file, which only the
+        # engine writes, under the board lock; `link_at` keeps NAME to one file name inside it.
+        return os.readlink(path) == str(Path(project) / name)  # NOSONAR pythonsecurity:S2083
     except OSError:
         return False
 
@@ -1547,17 +1549,13 @@ def validate_symlinks(project: Path, raw_symlinks: "list[str] | tuple[str, ...] 
     """Validate --symlink values: ignored top-level folder names in PROJECT, no '..', never .git or .swarm (in any
     case: a volume that ignores case reads .SWARM as the run data)."""
     seen = []
-    # Looked up among the folders PROJECT holds, never opened by a name that was given.
-    folders = set()
-    if raw_symlinks:
-        with os.scandir(project) as listing:
-            folders = {entry.name for entry in listing if entry.is_dir()}
     for raw in raw_symlinks or ():
         given = raw.strip().rstrip("/")
         name = os.path.basename(given)  # one name, never a path: what is looked at below lies in PROJECT itself
         if not name or name != given or ".." in name or name.lower() in {".", ".git", ".swarm"}:
             raise ValueError(f"--symlink {raw!r} must be a top-level folder name, not .git or .swarm")
-        if name not in folders:
+        # Not a path from outside: PROJECT is the run's own record of its project, and NAME one file name (above).
+        if not (project / name).is_dir():  # NOSONAR pythonsecurity:S6549
             raise ValueError(f"--symlink {name!r} does not exist as a directory in {project}")
         if git(project, "check-ignore", "-q", name, optional=True) is None:
             raise ValueError(f"--symlink {name!r} must be Git-ignored")

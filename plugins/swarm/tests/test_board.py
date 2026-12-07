@@ -1576,6 +1576,57 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "inv2", "effort=high", ok=False)
         run(d, "member", "inv2", "id=id-inv2b", "effort=high", ok=False)
 
+    def test_a_claim_another_branch_already_changed_is_refused_until_named_apart(self):
+        with tempfile.TemporaryDirectory() as t:
+            def git(*args, when=None):
+                env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+                if when:
+                    env["GIT_COMMITTER_DATE"] = env["GIT_AUTHOR_DATE"] = when
+                subprocess.run(["git", "-C", t, *args], check=True, capture_output=True, env=env)
+
+            def commit(path, text, when=None):
+                os.makedirs(os.path.dirname(os.path.join(t, path)), exist_ok=True)
+                with open(os.path.join(t, path), "w") as out:
+                    out.write(text)
+                git("add", "-A")
+                git("commit", "-qm", path, when=when)
+            git("init", "-q", "-b", "main")
+            commit("src/a.py", "1\n")
+            commit("docs/a.md", "1\n")
+            git("checkout", "-qb", "draft")
+            commit("src/a.py", "2\n")  # the fix the run is about to be asked for
+            git("checkout", "-qb", "stale", "main")
+            commit("docs/a.md", "2\n", when="2020-01-01T00:00:00")  # too old to be work in flight
+            git("checkout", "-q", "main")
+            started = subprocess.run([sys.executable, BOARD, os.path.join(t, ".swarm", "apart"), "init", "Apart"], capture_output=True, text=True)
+            d = started.stdout.strip()
+            assert "draft (+1" in started.stderr and "stale" not in started.stderr, started.stderr
+
+            def refused(*args):
+                r = subprocess.run([sys.executable, BOARD, d, *args], capture_output=True, text=True)
+                assert r.returncode != 0, (args, r.stdout)
+                return r.stderr
+            said = refused("member", "fixer", "paths=src")
+            assert "@fixer claims src/a.py, which draft has changed in 1 commit" in said and "apart=draft" in said, said
+            assert "fixer" not in saved(d)["members"]
+            run(d, "member", "writer", "paths=docs")  # the old branch is no work in flight, and nothing recent touched docs
+            run(d, "member", "reader", "paths=src", "writes=0")  # a member that writes nothing repeats nothing
+            run(d, "member", "fixer", "paths=src", "apart=draft")
+            assert saved(d)["members"]["fixer"]["apart"] == "draft"
+            # What a member commits on its own branch after the run began is the run's work, not work done elsewhere.
+            # A change that landed squashed leaves its branch behind with the same content: nothing to repeat.
+            git("checkout", "-qb", "landed", "main")
+            commit("lib/c.py", "1\n")
+            git("checkout", "-q", "main")
+            commit("lib/c.py", "1\n")
+            started = subprocess.run([sys.executable, BOARD, os.path.join(t, ".swarm", "later"), "init", "Later"], capture_output=True, text=True)
+            assert "landed" not in started.stderr and "draft (+1" in started.stderr, started.stderr
+            run(started.stdout.strip(), "member", "third", "paths=lib/c.py")
+            git("checkout", "-qb", "swarm/writer", "main")
+            commit("lib/b.py", "1\n", when="2099-01-01T00:00:00")
+            git("checkout", "-q", "main")
+            run(d, "member", "second", "paths=lib/b.py")
+
     def test_paths_refuse_a_second_writer_and_pass_to_a_successor(self):
         with tempfile.TemporaryDirectory() as t:
             d = run(os.path.join(t, ".swarm", "claims"), "init", "Claims").strip()
@@ -9126,7 +9177,8 @@ class M4BoardTests(unittest.TestCase):
         for case, (expect_lines, content) in enumerate([(True, "collecting...\nok\nFAILED a.py:12 - AssertionError\n" + "noise\n" * 100),
                                                         (False, "a.py just failed\n"), (False, None)]):
             d = run(os.path.join(self.swarm, f"b2-{case}"), "init", "B2").strip()
-            run(d, "member", "w", "paths=a.py")
+            # Each case leaves a branch that changed a.py: the next run's writer says its work stands apart from them.
+            run(d, "member", "w", "paths=a.py", *([f"apart={','.join(f'w-branch-{n}' for n in range(case))}"] if case else []))
             git("checkout", "-b", f"w-branch-{case}")
             with open(os.path.join(self.project, "a.py"), "w") as f:
                 f.write("one\n" + "x\n" * case)
