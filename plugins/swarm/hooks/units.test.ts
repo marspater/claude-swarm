@@ -2766,7 +2766,17 @@ test('bashWriteTargets marks a copy\'s destination folder and a removed name, un
   // A destination that is filled itself, a whole tree and a recursive removal are no folder and no name.
   expect(read('cp -T /tmp/a.ts src').folders).toBeUndefined()
   expect(read('cp -r /tmp/a src')).toEqual({ targets: ['/p/src', '/p/src/a'], unreadable: false, trees: ['/p/src', '/p/src/a'] })
-  expect(read('rm -r src/link')).toEqual({ targets: ['/p/src/link'], unreadable: false, trees: ['/p/src/link'] })
+  // A whole folder taken away under its own name is a tree and a name: a link there is the link alone.
+  expect(read('rm -r src/link')).toEqual({ targets: ['/p/src/link'], unreadable: false, trees: ['/p/src/link'], names: ['/p/src/link'] })
+  expect(read('mv src/link src/kept').names).toEqual(['/p/src/link'])
+  expect(read('mv src/link src/kept; echo x > src/link').names).toBeUndefined()
+  // An escaped quote stays in a double-quoted redirection word.
+  expect(read('printf x > "src/a\\"b.ts"')).toEqual({ targets: ['/p/src/a"b.ts'], unreadable: false })
+  // BSD sed takes the word after a bare `-i` as the backup suffix, GNU as the script: both are named.
+  expect(read('sed -i .bak p src/o.ts').targets).toEqual(['/p/p', '/p/src/o.ts', '/p/src/o.ts.bak'])
+  expect(read('sed -i .bak -e p src/o.ts').targets).toEqual(['/p/.bak', '/p/src/o.ts', '/p/src/o.ts.bak'])
+  expect(read('sed -i s/a/b/ src/o.ts src/p.ts').targets).toEqual(['/p/src/o.ts', '/p/src/p.ts'])
+  expect(read('perl -i .bak -pe x src/o.ts').targets).not.toContain('/p/src/o.ts.bak')
   expect(read('find . -name x -exec rm {} src/old ;').names).toBeUndefined()
 })
 

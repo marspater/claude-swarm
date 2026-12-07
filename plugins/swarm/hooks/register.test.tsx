@@ -12725,7 +12725,11 @@ test('member Bash write guard: a project Git does not hold has no tracked file, 
   const state = { title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, v: { role: 'verifier', id: 'v1', last_read_seq: 1 } } }
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   // Git answers every question about this folder with "not a repository".
-  on('process.run', (_, e) => e.argv[0] === 'git' ? { value: { exitCode: 128, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } : answer(board(e)))
+  let isGitBroken = false
+  on('process.run', (_, e) => {
+    if (e.argv[0] !== 'git') return answer(board(e))
+    return isGitBroken ? { deny: 'git could not run' } : { value: { exitCode: 128, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
   on('agent.list', () => ({ value: [{ id: 'v1', description: '@v', type: 'swarm:verifier', status: 'running' }] as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
@@ -12733,6 +12737,9 @@ test('member Bash write guard: a project Git does not hold has no tracked file, 
   const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'v1', command })).deny
   expect(await bash('echo x > tests/__pycache__/m.pyc')).toBeUndefined()
   expect(await bash('echo x > src/a.ts')).toContain('read-only')
+  // A lookup that failed is no proof that there is no repository: nothing is waived.
+  isGitBroken = true
+  expect(await bash('echo x > tests/__pycache__/m.pyc')).toContain('read-only')
 })
 
 test('member Bash write guard: a write through a folder reaches the files claimed inside it', async ($, on) => {
@@ -12828,7 +12835,11 @@ test('member Bash write guard: a copy into a folder that exists writes the file 
   expect(await bash('rm src/mine/link')).toBeUndefined()
   expect(await bash('echo x > src/mine/link')).toContain('claimed by @q')
   expect(await bash('rm src/mine/link/f.ts')).toContain('claimed by @q')
-  expect(await bash('rm -r src/mine/link')).toContain('claimed by @q')
+  // A link taken away or renamed whole is still the link alone; through it (`link/`), it is what it points to.
+  expect(await bash('rm -r src/mine/link')).toBeUndefined()
+  expect(await bash('mv src/mine/link src/mine/kept')).toBeUndefined()
+  expect(await bash('rm -r src/mine/link/')).toContain('claimed by @q')
+  expect(await bash('mv src/mine/link/f.ts src/mine/f.ts')).toContain('claimed by @q')
 })
 
 test('member Bash write guard: a tree that holds the run folder is refused like a write into it', async ($, on) => {

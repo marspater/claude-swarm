@@ -1241,9 +1241,12 @@ const tree = (words: readonly string[]): string[] => words.map(w => TREE + w)
 const FOLDER = '\u0005'
 // Marks a target whose own name is removed, never its content: `rm link` takes the link away, not what it points to.
 const NAME = '\u0006'
-const MARKS: readonly string[] = [TREE, FOLDER, NAME]
+// Marks a target that is both: a whole folder, or the link that stands for one, taken away under its own name (`mv link x`, `rm -r link`).
+const MOVED = '\u0007'
+const moved = (words: readonly string[]): string[] => words.map(w => MOVED + w)
+const MARKS: ReadonlySet<string> = new Set([TREE, FOLDER, NAME, MOVED])
 /** The mark that leads WORD ('' for none), and the word without it. */
-const marked = (word: string): { mark: string; word: string } => (MARKS.includes(word[0] ?? '') ? { mark: word[0]!, word: word.slice(1) } : { mark: '', word })
+const marked = (word: string): { mark: string; word: string } => (MARKS.has(word[0] ?? '') ? { mark: word[0]!, word: word.slice(1) } : { mark: '', word })
 const optional = <T>(words: T[] | undefined, f: (w: T[]) => string[]): string[] | undefined => words && f(words)
 // `$TMPDIR` or `${TMPDIR}` whole, up to "/", a quote or the end. Matches "$TMPDIR/a", "${TMPDIR}", `$TMPDIR"/a`;
 // rejects "${TMPDIR/#*//p}", "${TMPDIR:-x}", "$TMPDIRX".
@@ -1261,9 +1264,10 @@ const REDIRECT_OPERATOR = /^(?:&>>?|\d*>&|\d*>>?\|?)\s*/
 // What follows `>&` when it copies a descriptor and writes no file: "2", "-", "1 "; rejects "file" and "2x".
 // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5Cd%2B%7C-%29%28%3F%3A%5B%5Cs%3B%7C%26%3C%3E%28%29%5D%7C%24%29&flags=gm&testString=2%0A-%0A1%20%0Afile%0A2x
 const DESCRIPTOR_COPY = /^(?:\d+|-)(?:[\s;|&<>()]|$)/
-// The word a redirection writes, quotes and escapes kept: "out.txt;" → "out.txt", "'a b' c" → "'a b'"; rejects "&2" and "(x".
-// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%22%5B%5E%22%5D%2A%22%7C%27%5B%5E%27%5D%2A%27%7C%5C%5C.%7C%5B%5E%5Cs%3B%7C%26%3E%22%27%5C%5C%28%29%5D%29%2B&flags=gm&testString=out.txt%3B%0A%27a%20b%27%20c%0A%22a%20b%22%0Aa%5C%5C%20b%0A%262%0A%28x
-const REDIRECT_WORD = /^(?:"[^"]*"|'[^']*'|\\.|[^\s;|&>"'\\()])+/
+// The word a redirection writes, quotes and escapes kept: "out.txt;" → "out.txt", "'a b' c" → "'a b'", `"a\"b" c` → `"a\"b"`;
+// rejects "&2" and "(x".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%22%28%3F%3A%5B%5E%22%5C%5C%5D%7C%5C%5C.%29%2A%22%7C%27%5B%5E%27%5D%2A%27%7C%5C%5C.%7C%5B%5E%5Cs%3B%7C%26%3E%22%27%5C%5C%28%29%5D%29%2B&flags=gm&testString=out.txt%3B%0A%27a%20b%27%20c%0A%22a%20b%22%0A%22a%5C%22b%22%20c%0Aa%5C%5C%20b%0A%262%0A%28x
+const REDIRECT_WORD = /^(?:"(?:[^"\\]|\\.)*"|'[^']*'|\\.|[^\s;|&>"'\\()])+/
 // What ends a redirection that copies a descriptor.
 const COPIES_DESCRIPTOR = '>&'
 // One digit. Matches "2"; rejects "x".
@@ -1588,7 +1592,7 @@ function destinations(cmd: string, rest: readonly string[]): string[] {
   const linked = cmd === 'ln' ? sources.flatMap(src => (src.startsWith('/') ? [src] : [src, `${dest}/${src}`, `${dest}/../${src}`])) : []
   // A destination that is filled itself (`-T`, `cp -R a/ dest`) is no folder the sources only land in.
   const asFolder = fillsDest ? '' : FOLDER
-  return [...(cmd === 'mv' ? tree(sources) : []), ...tree(linked), (isWhole ? TREE : asFolder) + dest, ...(trees ? tree(landed) : landed)]
+  return [...(cmd === 'mv' ? moved(sources) : []), ...tree(linked), (isWhole ? TREE : asFolder) + dest, ...(trees ? tree(landed) : landed)]
 }
 
 /** What `install` writes: its destinations, and BSD's `-M` metalog beside them. */
@@ -1619,7 +1623,7 @@ function modeOperands(rest: readonly string[]): string[] {
 }
 
 /** The files `sed -i` or `perl -i` rewrites, or undefined when it edits none in place. */
-function editedInPlace(rest: readonly string[]): string[] | undefined {
+function editedInPlace(rest: readonly string[], isSed = false): string[] | undefined {
   // BSD sed's `-i ''`: the empty word is the backup suffix, not the script.
   const words = rest.filter((w, j) => !(w === '' && rest[j - 1] === '-i'))
   if (!words.some(w => IN_PLACE.test(w) || w.startsWith('--in-place'))) return undefined
@@ -1627,7 +1631,24 @@ function editedInPlace(rest: readonly string[]): string[] | undefined {
   // Without an option that gives the script, the first operand is the script.
   const files = values.size ? operands : operands.slice(1)
   const suffixes = words.map(inPlaceSuffix).filter(s => s !== undefined)
-  return [...files, ...suffixes.flatMap(suffix => files.flatMap(file => backupsOf(file, suffix)))]
+  const attached = suffixes.flatMap(suffix => files.flatMap(file => backupsOf(file, suffix)))
+  return [...files, ...attached, ...(isSed ? bsdBackups(words, operands, values.size > 0) : [])]
+}
+
+/**
+ * The backups BSD sed writes where GNU's reads none: after a bare `-i` BSD takes the next word as the suffix
+ * (`sed -i .bak p f` writes `f.bak`), GNU as the script. Both readings are named, since the guard cannot tell which sed runs.
+ * shortcut: a next word that holds `/` is read as GNU's script alone (`s/a/b/`), or every substitution over two files
+ * would name a path that is none; BSD's `-i dir/ script f` is then not named. Upgrade when the hooks know the platform's sed.
+ */
+function bsdBackups(words: readonly string[], operands: readonly string[], hasScriptOption: boolean): string[] {
+  const at = words.findIndex(w => IN_PLACE.test(w) && w.endsWith(IN_PLACE_LETTER) && inPlaceSuffix(`${w}x`) !== undefined)
+  const suffix = at < 0 ? undefined : words[at + 1]
+  if (!suffix || suffix.startsWith('-') || suffix.includes('/')) return []
+  const others = operands.filter((_, j) => j !== operands.indexOf(suffix))
+  // Without an option that gives the script, BSD's next operand is the script.
+  const files = hasScriptOption ? others : others.slice(1)
+  return files.flatMap(file => backupsOf(file, suffix))
 }
 
 /** The backup suffix an in-place option word gives (`-i.bak`, `--in-place=.orig`), or undefined when it gives none. */
@@ -1636,7 +1657,7 @@ function inPlaceSuffix(word: string): string | undefined {
   if (word.startsWith(IN_PLACE_LONG)) return equals < 0 ? undefined : word.slice(equals + 1) || undefined
   if (!IN_PLACE.test(word)) return undefined
   const at = word.indexOf(IN_PLACE_LETTER)
-  if ([...word.slice(1, at)].some(letter => VALUE_LETTERS.includes(letter))) return undefined
+  if (word.slice(1, at).split('').some(letter => VALUE_LETTERS.includes(letter))) return undefined
   return word.slice(at + 1) || undefined
 }
 
@@ -1701,7 +1722,7 @@ type Writes = (cmd: string, rest: readonly string[]) => string[] | undefined
 const singleTargets: Writes = (cmd, rest) => {
   const { operands } = splitOptions(rest, VALUED_OPTIONS[cmd])
   if (cmd !== 'rm') return operands
-  return rest.some(w => RECURSIVE.test(w)) ? tree(operands) : operands.map(w => NAME + w)
+  return rest.some(w => RECURSIVE.test(w)) ? moved(operands) : operands.map(w => NAME + w)
 }
 // Every command whose written files are read off its words; a function declaration is hoisted, so `findRoots` may ask it back.
 const WRITERS: ReadonlyMap<string, Writes> = new Map<string, Writes>([
@@ -1710,7 +1731,7 @@ const WRITERS: ReadonlyMap<string, Writes> = new Map<string, Writes>([
   ...['mv', ...DEST_TARGET_CMDS].map((cmd): [string, Writes] => [cmd, destinations]),
   ['install', installWrites],
   ['dd', (_cmd, rest) => rest.filter(w => w.startsWith(DD_OUTPUT)).map(w => w.slice(DD_OUTPUT.length))],
-  ['sed', (_cmd, rest) => editedInPlace(rest)],
+  ['sed', (_cmd, rest) => editedInPlace(rest, true)],
   ['perl', (_cmd, rest) => editedInPlace(rest)],
   ['git', (_cmd, rest) => optional(gitFiles(rest), tree)],
   ['find', (_cmd, rest) => optional(findRoots(rest), tree)],
@@ -1823,10 +1844,10 @@ function wordsWrite(words: readonly string[], dirs: Folders, tmpDir: string, dec
   const pathsOf = (isWanted: (mark: string) => boolean): string[] => read.filter(r => isWanted(r.mark)).flatMap(r => r.paths)
   return {
     targets: pathsOf(() => true),
-    trees: pathsOf(mark => mark === TREE),
+    trees: pathsOf(mark => mark === TREE || mark === MOVED),
     folders: pathsOf(mark => mark === FOLDER),
-    names: pathsOf(mark => mark === NAME),
-    firm: pathsOf(mark => mark !== FOLDER && mark !== NAME),
+    names: pathsOf(mark => mark === NAME || mark === MOVED),
+    firm: pathsOf(mark => mark === '' || mark === TREE),
     unreadable: read.some(r => r.unreadable),
   }
 }

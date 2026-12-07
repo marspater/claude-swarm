@@ -1281,10 +1281,24 @@ const GIT_TIMEOUT_MS = 5000
 // The path as written (no glob) in any letter case: a case-insensitive disk writes `INDEX.ts` into a tracked `index.ts`.
 const LITERAL_ANY_CASE = ':(literal,icase)'
 
+const GIT_FOLDER = '.git'
+/**
+ * Whether REAL_CWD is surely in no repository, which then tracks nothing: Git ran and said so, and no `.git` is at or
+ * above the folder. False whenever either answer fails: a lookup that failed is no proof.
+ */
+async function isNoRepository($: EngineInterface, realCwd: string): Promise<boolean> {
+  const asked = await $.process.run(['git', '-C', realCwd, 'rev-parse', '--show-toplevel'], { timeoutMs: GIT_TIMEOUT_MS }).catch(() => undefined)
+  if (!asked || asked.exitCode === 0) return false
+  for (let dir = realCwd; dir && dir !== '/'; dir = dir.slice(0, dir.lastIndexOf('/'))) {
+    const isThere = await $.fs.exists(`${dir}/${GIT_FOLDER}`).catch(() => true)
+    if (isThere) return false
+  }
+  return true
+}
+
 /** Whether Git tracks no file at REAL_TARGET or under it; false whenever Git cannot say. */
 async function isUntracked($: EngineInterface, realCwd: string, realTarget: string): Promise<boolean> {
-  // A project Git does not hold tracks nothing: no `.git` at or above the session's folder.
-  if (await resolveGitRoot($, realCwd) === undefined) return true
+  if (await isNoRepository($, realCwd)) return true
   const repo = WORKTREE_ROOT.exec(realTarget)?.[1] ?? realCwd
   const argv = ['git', '-C', repo, 'ls-files', '--error-unmatch', '--', `${LITERAL_ANY_CASE}${realTarget}`]
   const listed = await $.process.run(argv, { timeoutMs: GIT_TIMEOUT_MS }).catch(() => undefined)
