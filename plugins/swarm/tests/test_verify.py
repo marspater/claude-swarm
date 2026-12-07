@@ -5003,6 +5003,20 @@ class DetachedChecks(unittest.TestCase):
         self.assertEqual((check["state"], check["reason"], check["results"]), ("infrastructure", "dirty", []))
         self.assertFalse((proj / "should_not_run.txt").exists())
 
+    def test_detached_checks_record_dirty_when_post_run_dirty_check_raises(self):
+        from unittest import mock
+        verify = self._verify()
+        for label, exc in (("oserror", OSError("gone")), ("valueerror", ValueError("missing"))):
+            with self.subTest(label=label):
+                board, cand = self._run("true", name=f"proj-{label}")
+                token = self._queue(board)
+                with mock.patch.object(verify, "dirty", side_effect=[False, exc]):
+                    rc = verify.detached_checks(board, self.proj, cand, token)
+                self.assertEqual(rc, 0)
+                check = self._check(board)
+                self.assertEqual(check["state"], "infrastructure")
+                self.assertEqual(check["reason"], "dirty")
+
     def test_detached_checks_track_check_pgid_during_baseline_replay(self):
         verify = self._verify()
         board, cand = self._run("exit 1")

@@ -2765,7 +2765,11 @@ def detached_checks(run, project, identifier, token):
                 if candidate.get("baseline") else {})
     settle(results, verdicts, started_failing(run, candidate, project))
     # Before the outcome: checks that changed what they read say nothing of the work, whatever they exited.
-    cause = "dirty" if dirty(candidate, untracked_before) else None
+    try:
+        changed = dirty(candidate, untracked_before)
+    except (OSError, ValueError):
+        changed = True
+    cause = "dirty" if changed else None
     with board_lock(run):
         candidate = checks_in(run, project, identifier, token, "running")
         if cause is None and superseded(run, candidate):
