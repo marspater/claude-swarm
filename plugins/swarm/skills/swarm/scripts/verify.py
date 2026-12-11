@@ -2503,7 +2503,29 @@ FULL_SPENT = "the checks before it used the time a plan gives them"
 # folders, and one cut short at FULL_START_TIMEOUT could leave them half-written (`npm ci` empties the folder first).
 LINKED_FULL = ("not measured on the starting commit: it would run with the --symlink links into the project's own "
                "folders, which a check cut short could leave half-written")
-UNREADABLE = "unreadable"  # `left_digest` of a path it cannot read: the same answer twice reads as the same file
+# Nor is a gate: what it writes through a link lands in the user's own folder, and neither Git's status of the
+# throwaway checkout nor `links_gone` sees a change inside the link's target (found in review: a `touch` there).
+LINKED_GATE = ("not measured on the starting commit: it would run with the --symlink links into the project's own "
+               "folders, and what it wrote through them would land there unseen")
+# A full check measured without what the plan's quick checks leave for it, since one of them did not run in this plan:
+# a candidate runs them first in one output folder, so its exit says nothing of the starting commit.
+QUICK_ABSENT = ("its exit is not judged: a quick check before it did not run in this plan, and it may need what that "
+                "check leaves in $SWARM_VERIFY_OUTPUT_DIR")
+# `left_digest` of a path it cannot read, or that its budget does not cover: never read as a change, so a path
+# held back stays so until it is removed, ignored, restored or both sides read and differ (`still_left`).
+UNREADABLE = "unreadable"
+# Each Git read of what a start measurement left (`note_left`, `standing_left`): a status takes seconds even in a
+# large checkout, and this stays well inside what a plan's call already waits for a quick check (QUICK_TIMEOUT).
+LEFT_READ_TIMEOUT = 30
+# What the fingerprints of one call's left files spend between them (`LeftBudget`). Output a check leaves is a few
+# small files; a file past what is left of the bytes, or reached once the seconds are spent, is UNREADABLE unread.
+LEFT_DIGEST_SECONDS = 10
+LEFT_DIGEST_BYTES = 64 << 20
+LEFT_BLOCK = 1 << 20
+# Opened without waiting on a FIFO or a device, and without following a link put there after the lstat.
+LEFT_OPEN_FLAGS = getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+# The "left" key of a check whose folder could not be read after it (`note_left`): NUL is in no path Git names.
+LEFT_UNREAD_KEY = "\0unread\0%s"
 # The read of the folder after a full check gets at least this long, past the span when the check used it all: what a
 # check left there is asked of every plan, and a check cut short at the span's end may have left the most.
 LATE_READ_FLOOR = 5
@@ -2623,52 +2645,129 @@ def replaced_links(entry: "dict[str, Any]", gone: "list[str]") -> None:
         entry["changed"] = [*entry.get("changed", ()), *("%s (no longer the --symlink link)" % name for name in gone)]
 
 
-def left_digest(path: Path) -> "str | None":
-    """sha256 of what PATH holds (of the name it points to, for a link), None when nothing is there (a deletion that
-    still stands), or UNREADABLE."""
+class LeftBudget:
+    """What the fingerprints of one call's left files spend between them: LEFT_DIGEST_SECONDS from its making, and
+    LEFT_DIGEST_BYTES read."""
+
+    def __init__(self) -> None:
+        self.deadline = time.monotonic() + LEFT_DIGEST_SECONDS
+        self.bytes = LEFT_DIGEST_BYTES
+
+    def spent(self) -> bool:
+        return time.monotonic() >= self.deadline
+
+
+def no_wait_opener(name: str, flags: int) -> int:
+    """`open`'s opener for a left file: LEFT_OPEN_FLAGS added, so the open itself neither blocks nor follows a link."""
+    return os.open(name, flags | LEFT_OPEN_FLAGS)
+
+
+def regular_digest(path: Path, budget: LeftBudget) -> str:
+    """sha256 of the regular file at PATH, read within BUDGET, or UNREADABLE: what was opened is read only once its
+    descriptor says it is a regular file, since PATH may have been replaced after the caller's lstat."""
     digest = hashlib.sha256()
+    with open(path, "rb", buffering=0, opener=no_wait_opener) as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            return UNREADABLE
+        while not budget.spent():
+            block = handle.read(min(LEFT_BLOCK, budget.bytes + 1))
+            if not block:
+                return digest.hexdigest()
+            budget.bytes -= len(block)
+            if budget.bytes < 0:  # grown past what was left since the lstat
+                return UNREADABLE
+            digest.update(block)
+    return UNREADABLE
+
+
+def left_digest(path: Path, budget: "LeftBudget | None" = None) -> "str | None":
+    """sha256 of what PATH holds (of the name it points to, for a link), None when nothing is there (a deletion that
+    still stands), or UNREADABLE: anything but a regular file or a link, a file past what is left of BUDGET (one
+    shared by the paths of one call; a fresh one when not given), or one that cannot be read."""
+    budget = budget or LeftBudget()
     try:
-        if path.is_symlink():
-            digest.update(b"link\0" + os.fsencode(os.readlink(path)))
-        else:
-            with path.open("rb") as handle:
-                for block in iter(lambda: handle.read(1 << 20), b""):
-                    digest.update(block)
+        found = os.lstat(path)
+        if stat.S_ISLNK(found.st_mode):
+            return hashlib.sha256(b"link\0" + os.fsencode(os.readlink(path))).hexdigest()
+        # A FIFO opened for reading waits for a writer, and a huge file is read whole: neither is opened.
+        if not stat.S_ISREG(found.st_mode) or found.st_size > budget.bytes or budget.spent():
+            return UNREADABLE
+        return regular_digest(path, budget)
     except FileNotFoundError:
         return None
     except OSError:  # a folder Git lists (a submodule's) or a file it cannot read: compared as such, never waved through
         return UNREADABLE
-    return digest.hexdigest()
 
 
-def still_left(root: Path, path: str, info: object) -> bool:
+def still_left(root: Path, path: str, info: object, budget: "LeftBudget | None" = None) -> bool:
     """Whether PATH, from ROOT, still holds what a start measurement left there (INFO's "digest"); an entry that is
-    not one is read as standing."""
-    return not isinstance(info, dict) or left_digest(root / path) == info.get("digest")
+    not one is read as standing. UNREADABLE on either side is no difference: only a removal, or two readable
+    fingerprints that differ, says the check's output is gone."""
+    if not isinstance(info, dict):
+        return True
+    now, then = left_digest(root / path, budget), info.get("digest")
+    return now == then or (now is not None and UNREADABLE in (now, then))
+
+
+def is_unread(info: object) -> bool:
+    """Whether a "left" entry stands for a check whose folder could not be read after it (`note_left`)."""
+    return isinstance(info, dict) and bool(info.get("unread"))
+
+
+def left_stands(root: Path, path: str, info: object, pending: "set[str]", budget: LeftBudget) -> bool:
+    """Whether the "left" entry INFO for PATH still stands, PENDING being what the folder differs in now: one for an
+    unread folder while it differs in anything, any other while PATH is pending and holds what was left."""
+    if is_unread(info):
+        return bool(pending)
+    return path in pending and still_left(root, path, info, budget)
 
 
 def standing_left(left: "dict[str, Any]", project: Path) -> "dict[str, Any]":
     """The entries of LEFT (`note_left`) for a file PROJECT's folder still differs in, holding what the check left:
-    one removed, restored, ignored or edited since is none."""
+    one removed, restored, ignored or edited since is none. GitTimeout when the folder cannot be read within
+    LEFT_READ_TIMEOUT: what stands is then unknown, and no entry is let go."""
     if not left:
         return {}
-    root = (repository(project) or (project,))[0]
-    pending = {os.fsdecode(name) for name in pending_changes(project)}
-    return {path: info for path, info in left.items() if path in pending and still_left(root, path, info)}
+    deadline = time.monotonic() + LEFT_READ_TIMEOUT
+    root = (repository(project, deadline=deadline) or (project,))[0]
+    pending = {os.fsdecode(name) for name in pending_changes(project, timeout=time_left(deadline))}
+    budget = LeftBudget()
+    return {path: info for path, info in left.items() if left_stands(root, path, info, pending, budget)}
 
 
 def note_left(record: "dict[str, Any]", folder: Path, root: Path, command: str) -> None:
     """Record in RECORD's "left" each file FOLDER now differs in, with what it holds, as COMMAND's output: `start_check`
     runs nothing in an edited folder, so each is that check's. Kept across plans and commits for `probe_output_left`:
     a later plan without COMMAND measures nothing while the folder is edited, and its shared candidate would take
-    the files as the work (found in review: a check left junk.txt, the next plan with `true` was recorded)."""
-    for name in pending_changes(folder):
-        record["left"][os.fsdecode(name)] = {"digest": left_digest(root / os.fsdecode(name)), "command": command}
+    the files as the work (found in review: a check left junk.txt, the next plan with `true` was recorded). A folder
+    Git cannot read within LEFT_READ_TIMEOUT is recorded as such (LEFT_UNREAD_KEY), never as nothing left."""
+    unread = LEFT_UNREAD_KEY % command
+    try:
+        names = [os.fsdecode(name) for name in pending_changes(folder, timeout=LEFT_READ_TIMEOUT)]
+    except GitTimeout:
+        record["left"][unread] = {"unread": True, "command": command}
+        return
+    record["left"].pop(unread, None)  # every file the folder differs in is named now, the unknown ones among them
+    budget = LeftBudget()
+    for name in names:
+        record["left"][name] = {"digest": left_digest(root / name, budget), "command": command}
 
 
-def probe_output_left(run: Path, project: Path) -> "dict[str, str]":
-    """{file: the command that left it} of what a plan's start measurement left in PROJECT's folder and that still
-    stands there as it was left (`standing_left`)."""
+def settle_left(record: "dict[str, Any]", project: Path, root: Path) -> None:
+    """Keep in RECORD's "left" what still stands in PROJECT's folder (`standing_left`), and name what an unread folder
+    held (`note_left`) by the files it differs in now. A folder Git cannot read in time keeps every entry."""
+    try:
+        record["left"] = standing_left(record["left"], project)
+    except GitTimeout:
+        return
+    for info in list(record["left"].values()):
+        if is_unread(info):
+            note_left(record, project, root, str(info.get("command")))
+
+
+def probe_output_left(run: Path, project: Path) -> "dict[str, Any]":
+    """{file: its "left" entry} of what a plan's start measurement left in PROJECT's folder and that still stands
+    there as it was left (`standing_left`). GitTimeout when the folder cannot be read in time."""
     try:
         record = json.loads((run / START_FILE).read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -2677,21 +2776,40 @@ def probe_output_left(run: Path, project: Path) -> "dict[str, str]":
         raise ValueError("%s cannot be read (%s): remove it, and plan again (prepare --when-ready) to measure the start "
                          "anew" % (run / START_FILE, error)) from None
     left = record.get("left") if isinstance(record, dict) else None
-    standing = standing_left(left, project) if isinstance(left, dict) else {}
-    return {path: str(info.get("command")) if isinstance(info, dict) else "?" for path, info in standing.items()}
+    return standing_left(left, project) if isinstance(left, dict) else {}
+
+
+def left_by(info: object) -> str:
+    """The command a "left" entry names."""
+    return str(info.get("command")) if isinstance(info, dict) else "?"
 
 
 def refuse_probe_output(run: Path, project: Path, mode: str) -> None:
-    """Refuse a shared candidate while a plan's start measurement left files in the folder (`probe_output_left`): the
-    candidate would take them as the work, and its commit would land them. Nothing is removed: the files are the
-    user's to put right."""
-    left = {} if mode == "isolated" else probe_output_left(run, project)
+    """Refuse a shared candidate while a plan's start measurement left files in the folder (`probe_output_left`), or
+    while what it left is unknown: the candidate would take them as the work, and its commit would land them. Nothing
+    is removed: the files are the user's to put right."""
+    if mode == "isolated":
+        return
+    try:
+        left = probe_output_left(run, project)
+    except GitTimeout:
+        raise ValueError(
+            "the project folder could not be read within %d seconds, so whether what a check run when the plan was "
+            "made left there still stands is unknown, and a shared candidate would take it as the work: prepare again "
+            "once Git answers in time" % LEFT_READ_TIMEOUT) from None
+    unknown = sorted({left_by(info) for info in left.values() if is_unread(info)})
+    if unknown:
+        raise ValueError(
+            "what %s left in the project folder when the plan was made is unknown (the folder could not be read within "
+            "%d seconds after it), and a shared candidate would take it as the work: plan again (prepare --when-ready), "
+            "which reads the folder anew and names the files it holds, then put right those the check left"
+            % (" and ".join("`%s`" % command for command in unknown), LEFT_READ_TIMEOUT))
     if left:
         raise ValueError(
             "a check run when the plan was made left %s in the project folder, and a shared candidate would take it as "
             "the work: remove a file it added, restore one it changed (git checkout -- FILE) or have Git ignore the "
-            "path, then prepare again" % ", ".join("%s (by `%s`)" % (shown(path), command)
-                                                    for path, command in sorted(left.items())[:8]))
+            "path, then prepare again" % ", ".join("%s (by `%s`)" % (shown(path), left_by(info))
+                                                    for path, info in sorted(left.items())[:8]))
 
 
 def start_entry(record, command, contexts):
@@ -2749,7 +2867,8 @@ def brief_start_check(folder: Path, command: str, log: Path, output_dir: str, ro
     DEADLINE[0] (`time.monotonic`; set by the first of them, so the quick checks before take none of it), or skipped
     when less than a second is left: a `brief` entry either way. The span holds the read of the folder before the check
     and its run; the kill of one cut short comes past it, and so may the read of the folder after it, by at most
-    LATE_READ_FLOOR (`start_check`), which bounds when the next one starts."""
+    LATE_READ_FLOOR (`start_check`), and, for one that left files, `note_left`'s read by at most LEFT_READ_TIMEOUT,
+    which bound when the next one starts."""
     if deadline[0] is None:
         deadline[0] = time.monotonic() + FULL_START_TIMEOUT
     elif deadline[0] - time.monotonic() < 1:
@@ -2768,14 +2887,20 @@ def probe_entry(probe: "dict[str, Any]", command: str, folder: Path, root: Path,
                 log: Path) -> "dict[str, Any]":
     """COMMAND measured in FOLDER as PROBE's plan will run it: a gate with the gates' own output folder, which a
     candidate's checks never see (`run_gate_commands` runs the gates on their own); one of the plan's other checks
-    briefly, and never with --symlink LINKS into the user's folders (LINKED_FULL)."""
-    gate_only = command in probe["apart"] and command not in probe["full"]
+    briefly, and never with --symlink LINKS into the user's folders (LINKED_FULL, LINKED_GATE: `brief`, so no reader
+    takes the skip as a base and the next plan measures it again). A full check that fails while a quick check of
+    this plan did not run (PROBE's "quick_absent") is not judged (QUICK_ABSENT)."""
+    full = command in probe["full"]
+    if links:  # only a throwaway checkout has them, and only gates and full checks are measured there
+        return {"skipped": LINKED_FULL if full else LINKED_GATE, "brief": True}
+    gate_only = command in probe["apart"] and not full
     output_dir = probe["gate_output"] if gate_only else probe["output"]
-    if command not in probe["full"]:
+    if not full:
         return start_check(folder, command, log, output_dir, root, links)
-    if links:
-        return {"skipped": LINKED_FULL, "brief": True}
-    return brief_start_check(folder, command, log, output_dir, root, links, probe["deadline"])
+    entry = brief_start_check(folder, command, log, output_dir, root, links, probe["deadline"])
+    if entry.get("exit") and probe["quick_absent"]:
+        entry["skipped"] = QUICK_ABSENT  # its exit and what it left stay: the plan still refuses one that wrote
+    return entry
 
 
 def measure_start(probe: "dict[str, Any]", command: str, folder: Path, root: Path,
@@ -2787,12 +2912,17 @@ def measure_start(probe: "dict[str, Any]", command: str, folder: Path, root: Pat
     previous = record[context].get(command) or {}
     entry = probe_entry(probe, command, folder, root, links, start_log(probe["logs"], record["head"], command, context))
     entry["where"] = START_WHERE[context]
+    if "skipped" in entry and command not in probe["apart"] and command not in probe["full"]:
+        probe["quick_absent"] = True  # what it leaves for the full checks after it is not in this plan's output
     # A throwaway checkout is new at each plan: one edited there was edited by a command before it.
     if context == "apart":
         record[context][command] = entry
         return entry
-    # What a check left in the folder is still there: its entry stands until the folder is clean again.
-    record[context][command] = previous if previous.get("changed") and entry.get("edited") else entry
+    # What a check left in the folder is still there: its entry stands until the folder is clean again. A quick check
+    # run again only for its output (`start_checks`) and skipped keeps the base it measured.
+    kept = (previous.get("changed") and entry.get("edited")) or (
+        "skipped" in entry and not stale_start(record, command, probe["apart"], probe["full"]))
+    record[context][command] = previous if kept else entry
     if entry.get("changed"):
         note_left(record, folder, root, command)
     return record[context][command]
@@ -2813,14 +2943,20 @@ def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | N
     The commands in FULL (the plan's other checks) share FULL_START_TIMEOUT: enough to fail at once, not to pass. Their
     entries carry "brief": a warning for the plan, never the base a candidate's failure is compared with
     (`started_failing`), since the folder may have been put right since and nothing measures it again. One that would
-    run with the --symlink links is not run (LINKED_FULL).
-    One run per commit, command and context: a plan recorded again on the same commit reads the record."""
+    run with the --symlink links is not run (LINKED_FULL), nor is a gate (LINKED_GATE).
+    One run per commit, command and context, but for the quick checks of a plan with a full check to measure: they run
+    again first, into this plan's output folder, as a candidate runs them before its full checks."""
     head, why = start_commit(project, onto)
     if why:  # nothing measured stands for the base: not recorded under it, and asked again by the next plan
         return {"head": head, "checks": {command: {"skipped": why} for command in commands}}
     path = run / START_FILE
     record = read_start_record(path, head)
-    record["left"] = standing_left(record["left"], project)
+    # A command measured apart now (a gate, an isolated plan's full check) is no longer the folder's quick check:
+    # its folder entry is another role's, and a `brief` or skipped entry here must not let a reader fall back to it.
+    for command in apart:
+        record["checks"].pop(command, None)
+    root = (repository(project) or (project,))[0]
+    settle_left(record, project, root)
     logs = run / "checks"
     logs.mkdir(exist_ok=True)
     # One output folder for the candidate's checks, as `test` gives them one, and one for the gates, which run on
@@ -2828,10 +2964,13 @@ def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | N
     with tempfile.TemporaryDirectory(dir=run, prefix="start-output-") as output_dir, \
             tempfile.TemporaryDirectory(dir=run, prefix="start-output-") as gate_output:
         probe = {"project": project, "record": record, "logs": logs, "apart": apart, "full": full,
-                 "output": output_dir, "gate_output": gate_output, "deadline": [None]}
+                 "output": output_dir, "gate_output": gate_output, "deadline": [None], "quick_absent": False}
         measure = functools.partial(measure_start, probe)
-        todo = [command for command in commands if stale_start(record, command, apart, full)]
-        root = (repository(project) or (project,))[0]
+        # A full check is always measured again (`stale_start`), and in a fresh output folder: the quick checks before
+        # it run again too, or what they leave there is missing and a check that reads it fails at the start alone.
+        again = any(command not in apart or not symlinks for command in full)
+        todo = [command for command in commands if stale_start(record, command, apart, full)
+                or (again and command not in apart and command not in full)]
         for command in todo:
             if command not in apart:
                 measure(command, project, root)
@@ -4441,8 +4580,9 @@ def main():
                 record = start_checks(run, project, start_cmds, args.base, apart, symlinks, full) if start_cmds else {"checks": {}}
                 for command in start_cmds:
                     entry = record["checks"][command]
-                    if "skipped" in entry:
-                        print("START CHECK not run: `%s`: %s" % (command, entry["skipped"]))
+                    if "skipped" in entry:  # one that ran keeps its exit (QUICK_ABSENT)
+                        print("START CHECK %s: `%s`: %s" % ("not judged" if "exit" in entry else "not run", command,
+                                                            entry["skipped"]))
                     elif entry["exit"]:
                         print("START CHECK FAILS: `%s` exits %d on the starting commit %s, before any member's work (log: %s). "
                               "It will fail for every candidate until that is fixed: when the log names a missing tool, "
