@@ -22,7 +22,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import engine  # noqa: E402
 
 # A fixture's Git commands reach the temporary repository, whatever repository a hook that runs the tests is in.
-NO_GIT_ENV = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+# A hermetic global config the runner sets is kept: without it the owner's own hooks and signing reach the fixtures.
+NO_GIT_ENV = {key: value for key, value in os.environ.items()
+              if not key.startswith("GIT_") or key in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")}
 # A READY after a fail answers each finding the board numbered: answers to ids it does not owe are not read.
 ANSWERS = "--answers=" + json.dumps({"F%d" % n: {"status": "fixed", "evidence": "the change holds it"} for n in range(1, 6)})
 
@@ -581,6 +583,206 @@ class VerifyRegressions(unittest.TestCase):
             run(*post, "revise", "w", "one more thing")
             refused = subprocess.run([*gate, "accept", cand], capture_output=True, text=True)
             assert refused.returncode != 0 and "@w" in refused.stderr and "@late" not in refused.stderr, refused.stderr
+
+    def test_a_plan_whose_check_writes_into_the_folder_is_refused_and_a_brief_measurement_is_taken_again(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "wrote", "init", "Wrote", "detached_checks=off").strip())
+            gate = [sys.executable, "-B", str(SCRIPTS / "verify.py"), str(board), str(proj)]
+            run(sys.executable, SCRIPTS / "board.py", board, "member", "w")
+            # Found 2026-12-10: a plan-time check left a build file, the candidate's checks then saw nothing new, and
+            # the shared commit landed the file in the user's history.
+            writes = ["prepare", "shared", "--check", "unit:echo built > junk.txt", "--when-ready"]
+            refused = subprocess.run([*gate, *writes], capture_output=True, text=True)
+            assert refused.returncode != 0, refused.stdout
+            assert "the plan is not recorded: `echo built > junk.txt` wrote into the project folder" in refused.stderr, refused.stderr
+            assert "No plan is recorded" in refused.stderr, refused.stderr
+            assert not (board / "verification-plan.json").exists()
+            assert (proj / "junk.txt").exists()  # never undone: someone may have edited the folder meanwhile
+            # asked again with the file still there it is not measured (the folder differs), and still refused
+            again = subprocess.run([*gate, *writes], capture_output=True, text=True)
+            assert again.returncode != 0, again.stdout
+            assert not (board / "verification-plan.json").exists()
+            (proj / "junk.txt").unlink()
+            # a check skipped because one before it edited the folder is measured again once the folder is clean
+            refused = subprocess.run([*gate, "prepare", "shared", "--quick-check", "echo x > junk.txt", "--quick-check",
+                                      "true", "--when-ready"], capture_output=True, text=True)
+            assert "START CHECK not run: `true`" in refused.stdout, "the folder was edited before it: " + refused.stdout
+            (proj / "junk.txt").unlink()
+            said = run(*gate, "prepare", "shared", "--quick-check", "true", "--when-ready")
+            assert "START CHECK passes: `true`" in said, "a skip for an edited folder was reused: " + said
+            run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready")
+            assert (board / "verification-plan.json").exists()
+            # one that changes a tracked file is refused the same way, and told that ignoring a path does not help it
+            (proj / "lock.txt").write_text("one\n")
+            subprocess.run(["git", "-C", str(proj), "add", "lock.txt"], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-q", "-m", "lock"], check=True)
+            locked = subprocess.run([*gate, "prepare", "shared", "--check", "unit:echo two >> lock.txt", "--when-ready"],
+                                    capture_output=True, text=True)
+            assert locked.returncode != 0, locked.stdout
+            assert "A check that changes tracked files" in locked.stderr, locked.stderr
+            assert "The earlier plan still stands" in locked.stderr, locked.stderr
+            assert json.loads((board / "verification-plan.json").read_text()) == ["shared", "--check=unit:true"]
+            subprocess.run(["git", "-C", str(proj), "checkout", "--", "lock.txt"], check=True)
+            # a check that failed at one plan and was put right reads as passing at the next: its entry is `brief`,
+            # no base for a comparison, so it is measured again (kept, it said START CHECK FAILS for good)
+            with (proj / ".git" / "info" / "exclude").open("a") as f:
+                f.write("ready.flag\n")
+            needs = "test -f ready.flag"
+            said = run(*gate, "prepare", "shared", "--check", "unit:" + needs, "--when-ready")
+            assert "START CHECK FAILS: `%s`" % needs in said, said
+            (proj / "ready.flag").write_text("")
+            said = run(*gate, "prepare", "shared", "--check", "unit:" + needs, "--when-ready")
+            assert "START CHECK passes: `%s`" % needs in said, said
+            # the start record says which commands the starting commit could run (the work's failure, when the
+            # candidate took one's file away: DetachedChecks)
+            sys.path.insert(0, str(SCRIPTS))
+            import verify  # noqa: E402
+            record = json.loads((board / "start-checks.json").read_text())
+            assert needs in verify.started_runnable(board, {"base": record["head"], "mode": "shared"}, proj), record
+            assert verify.started_runnable(board, {"base": "0" * 40, "mode": "shared"}, proj) == set()
+            # an isolated candidate's checkout lacks what the user's folder has installed: nothing is concluded there
+            assert verify.started_runnable(board, {"base": record["head"], "mode": "isolated"}, proj) == set()
+            # runnable at the start alone is no cause: a command that names no file of the project stays the environment's
+            results = [{"command": needs, "reason": "cannot-run"}, {"command": "other", "reason": "cannot-run"}]
+            verify.removed_by_change(results, {needs}, {"base": record["head"], "mode": "shared", "path": str(proj)})
+            assert [result["reason"] for result in results] == ["cannot-run", "cannot-run"], results
+
+    def test_a_start_measurement_is_reused_only_where_it_was_taken(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            with (proj / ".git" / "info" / "exclude").open("a") as f:
+                f.write("local.flag\n")
+            (proj / "local.flag").write_text("")  # in the user's folder, in no checkout of the commit
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "where", "init", "Where", "detached_checks=off").strip())
+            gate = [sys.executable, "-B", str(SCRIPTS / "verify.py"), str(board), str(proj)]
+            run(sys.executable, SCRIPTS / "board.py", board, "member", "w")
+            head = subprocess.run(["git", "-C", str(proj), "rev-parse", "HEAD"], capture_output=True, text=True,
+                                  env=NO_GIT_ENV).stdout.strip()
+            flag = "test -f local.flag"
+            said = run(*gate, "prepare", "isolated", "--check", "unit:true", "--gate", flag, "--when-ready", env=NO_GIT_ENV)
+            assert "START CHECK FAILS: `%s`" % flag in said, "measured as a gate apart, where the flag is not: " + said
+            # the same command as a shared plan's check, at the same commit: measured again where it will run
+            said = run(*gate, "prepare", "shared", "--check", "unit:" + flag, "--when-ready", env=NO_GIT_ENV)
+            assert "START CHECK passes: `%s`" % flag in said, "the shared plan reused the checkout's failure: " + said
+            record = json.loads((board / "start-checks.json").read_text())
+            assert record["checks"][flag]["where"] == "folder", "the folder's entry names its context: %s" % record
+            assert record["apart"][flag]["where"] == "apart", "the gate's entry is kept beside it: %s" % record
+            sys.path.insert(0, str(SCRIPTS))
+            import verify  # noqa: E402
+            failing = verify.started_failing(board, {"base": head, "mode": "isolated"}, proj)
+            assert failing == {flag: record["apart"][flag]["log"]}, "an isolated candidate reads the checkout's: %s" % failing
+            failing = verify.started_failing(board, {"base": head, "mode": "shared"}, proj)
+            assert failing == {}, "a shared candidate never reads a checkout's measurement: %s" % failing
+            # a record from before contexts were kept (an old gate's failure under "checks") is trusted nowhere
+            old = {"head": head, "checks": {flag: {key: value for key, value in record["apart"][flag].items() if key != "where"}}}
+            (board / "start-checks.json").write_text(json.dumps(old))
+            failing = verify.started_failing(board, {"base": head, "mode": "isolated"}, proj)
+            assert failing == {}, "an entry with no context is no base: %s" % failing
+            old["checks"][flag]["exit"] = 0
+            (board / "start-checks.json").write_text(json.dumps(old))
+            runnable = verify.started_runnable(board, {"base": head, "mode": "shared"}, proj)
+            assert runnable == set(), "an entry with no context says nothing of the folder: %s" % runnable
+            said = run(*gate, "prepare", "shared", "--quick-check", flag, "--when-ready", env=NO_GIT_ENV)
+            assert "START CHECK passes: `%s`" % flag in said, "an entry with no context is measured again: " + said
+            # an unchanged quick check is measured once: the next plan reads its entry
+            log = Path(json.loads((board / "start-checks.json").read_text())["checks"][flag]["log"])
+            log.write_text("kept")
+            run(*gate, "prepare", "shared", "--quick-check", flag, "--when-ready", env=NO_GIT_ENV)
+            assert log.read_text() == "kept", "the quick check ran again"
+
+    def test_a_refused_replacement_plan_leaves_the_earlier_plan_in_place(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "keep", "init", "Keep", "detached_checks=off").strip())
+            post = [sys.executable, SCRIPTS / "board.py", board]
+            gate = [sys.executable, "-B", str(SCRIPTS / "verify.py"), str(board), str(proj)]
+            run(*post, "member", "w")
+            run(*post, "member", "v", "role=verifier")
+            run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready", env=NO_GIT_ENV)
+            kept = (board / "verification-plan.json").read_bytes()
+            refused = subprocess.run([*gate, "prepare", "shared", "--check", "unit:echo built > junk.txt", "--when-ready"],
+                                     capture_output=True, text=True, env=NO_GIT_ENV)
+            assert refused.returncode != 0, "the writing plan was recorded: " + refused.stdout
+            assert "The earlier plan still stands" in refused.stderr, "the refusal names the plan in force: " + refused.stderr
+            assert (board / "verification-plan.json").exists(), "the earlier plan was removed"
+            assert (board / "verification-plan.json").read_bytes() == kept, "the earlier plan was changed"
+            (proj / "junk.txt").unlink()
+            (proj / "file.txt").write_text("v2")
+            run(*post, "ready", "w", text="done")
+            candidate = json.loads((board / "verification.json").read_text())
+            assert candidate["checks"] == ["true"], "the READY's candidate is not the earlier plan's: %s" % candidate["checks"]
+
+    def test_an_isolated_plans_check_is_measured_apart_and_a_shared_plans_in_the_folder(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "apart", "init", "Apart", "detached_checks=off").strip())
+            gate = [sys.executable, "-B", str(SCRIPTS / "verify.py"), str(board), str(proj)]
+            run(sys.executable, SCRIPTS / "board.py", board, "member", "w")
+            report = "echo done > report.txt"
+            refused = subprocess.run([*gate, "prepare", "isolated", "--check", "unit:" + report, "--when-ready"],
+                                     capture_output=True, text=True, env=NO_GIT_ENV)
+            assert not (proj / "report.txt").exists(), "the isolated plan's check ran in the user's folder"
+            status = subprocess.run(["git", "-C", str(proj), "status", "--porcelain"], capture_output=True, text=True,
+                                    env=NO_GIT_ENV).stdout
+            assert status == "", "the user's folder changed: " + status
+            entry = json.loads((board / "start-checks.json").read_text())["apart"][report]
+            assert entry["where"] == "apart", "measured apart, not in the folder: %s" % entry
+            assert entry["exit"] == 0, "the check passed in the checkout: %s" % entry
+            assert entry["brief"] is True, "the plan's other check is measured briefly: %s" % entry
+            assert entry.get("changed") == ["report.txt"], "what it wrote there is recorded: %s" % entry
+            # every candidate's checkout would end dirty for it: refused, saying the folder is untouched
+            assert refused.returncode != 0, "a check every candidate ends dirty for was planned: " + refused.stdout
+            assert "the project folder is untouched" in refused.stderr, refused.stderr
+            assert not (board / "verification-plan.json").exists(), "a refused plan was recorded"
+            assert [p.name for p in board.iterdir() if p.name.startswith("baseline-")] == [], "the checkout was left"
+            # a shared plan's candidates run in the folder: measured there, refused, and the file it left stays
+            refused = subprocess.run([*gate, "prepare", "shared", "--check", "unit:" + report, "--when-ready"],
+                                     capture_output=True, text=True, env=NO_GIT_ENV)
+            assert refused.returncode != 0, "the shared plan was recorded: " + refused.stdout
+            assert "wrote into the project folder" in refused.stderr, refused.stderr
+            assert (proj / "report.txt").read_text() == "done\n", "the shared plan's check did not run in the folder"
+
+    def test_a_full_check_that_fails_at_once_on_the_starting_commit_is_named_before_any_work(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "full", "init", "Full", "detached_checks=off").strip())
+            gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+            run(sys.executable, SCRIPTS / "board.py", board, "member", "w")
+            # Seen 2026-12-07: an integration check that could not run in a fresh checkout (a generated file was
+            # missing) failed in 7 s, and was first run after every worker was done.
+            broken = "echo 'error: Unable to load contents of file list' >&2; exit 65"
+            said = run(*gate, "prepare", "shared", "--quick-check", "true", "--check", "unit:true", "--check", "integration:" + broken, "--when-ready")
+            assert "START CHECK FAILS: `%s` exits 65 on the starting commit" % broken in said, said
+            assert "put the folder right now" in said, said
+            assert said.count("START CHECK passes: `true`") == 1, said  # one command, quick and full: measured once
+            record = json.loads((board / "start-checks.json").read_text())
+            assert record["checks"][broken]["exit"] == 65, record
+            assert record["checks"][broken]["brief"] is True, record
+            # a warning for the plan, never the base a candidate is compared with: the folder may be put right since
+            sys.path.insert(0, str(SCRIPTS))
+            import verify  # noqa: E402
+            assert verify.started_failing(board, {"base": record["head"]}, proj) == {}, record
+            # one that is still running has not failed at once: it is not measured, and no candidate's failure is its
+            logs = board / "checks"
+            slow = verify.start_check(proj, "sleep 5", logs / "slow.log", str(logs), proj, timeout=1)
+            assert slow["skipped"] == "it was still running after 1 seconds, so it did not fail at once", slow
+            # the full checks share one span of time: one that leaves none is not started
+            verify.FULL_START_TIMEOUT, kept = 1, verify.FULL_START_TIMEOUT
+            try:
+                shared = verify.start_checks(board, proj, ["sleep 3", "exit 9"], full=["sleep 3", "exit 9"])["checks"]
+            finally:
+                verify.FULL_START_TIMEOUT = kept
+            assert "still running" in shared["sleep 3"]["skipped"], shared
+            assert shared["exit 9"] == {"skipped": "the checks before it used the time a plan gives them", "brief": True,
+                                        "where": "folder"}, shared
+            # --no-checks plans none, so none is measured
+            run(*gate, "prepare", "shared", "--no-checks", "--when-ready")
 
     def test_a_quick_check_runs_on_the_starting_commit_and_its_failure_there_is_named_apart(self):
         with tempfile.TemporaryDirectory() as t:
@@ -2834,9 +3036,10 @@ class DiffHygiene(unittest.TestCase):
 
     BIG = "".join(f"line {n}\n" for n in range(30))
 
-    def _prepare(self, files, changes, report="done", mode="isolated", flags=(), keep=None, declares=()):
+    def _prepare(self, files, changes, report="done", mode="isolated", flags=(), keep=None, declares=(), in_process=False):
         """The result of `prepare MODE FLAGS` for one worker that turned FILES into CHANGES (None deletes) and reported
-        REPORT, declaring DECLARES (`kind:target`). The project is made in KEEP, when given, and left there."""
+        REPORT, declaring DECLARES (`kind:target`). The project is made in KEEP, when given, and left there.
+        IN_PROCESS reads the diff guards here instead (`_hygiene`), on the same board and commits."""
         with tempfile.TemporaryDirectory() as t:
             proj = Path(keep or t).resolve()
 
@@ -2866,95 +3069,176 @@ class DiffHygiene(unittest.TestCase):
                 commit = [g("rev-parse", "HEAD")]
                 g("switch", "-q", "main")
             run(*post, "ready", "w", *commit, *("--declare=" + one for one in declares), text=report)
+            if in_process:
+                if commit:  # the caller check reads the work tree, which in `integrate` is the candidate's checkout
+                    g("switch", "-q", "--detach", commit[0])
+                return self._guards(Path(board), proj, mode, g("rev-parse", "main") if commit else None, commit, flags)
             return subprocess.run([sys.executable, SCRIPTS / "verify.py", board, proj, "prepare", mode, "--check", "true", *flags],
                                   capture_output=True, text=True)
 
+    def _hygiene(self, files: "dict[str, str | None]", changes: "dict[str, str | None]", report: str = "done",
+                 mode: str = "isolated", flags: "tuple[str, ...]" = (), declares: "list[str] | tuple[str, ...]" = ()
+                 ) -> subprocess.CompletedProcess:
+        """`_prepare` with the diff guards read in this process: the same fixture, board and READY, no `prepare` child.
+        For a row about the READY's words or what `check_hygiene` itself refuses of an `--allow`; `_issues` reads the rest."""
+        return self._prepare(files, changes, report, mode, flags, declares=declares, in_process=True)
+
+    @staticmethod
+    def _issues(files: "dict[str, str | None]", changes: "dict[str, str | None]", mode: str = "isolated",
+                flags: "tuple[str, ...]" = (), declares: "list[str] | tuple[str, ...]" = ()) -> subprocess.CompletedProcess:
+        """`hygiene_issues` for one worker that turned FILES into CHANGES (None deletes), on a bare repository: no board,
+        no READY post, no `prepare`. Its reports are shaped as `check_hygiene` builds them: the READY's fields, DECLARES
+        stored through `allowances` as `ready` stores them, then the coordinator's `--allow` FLAGS through `allowances`.
+        What `check_hygiene` adds (an `--allow` naming nothing) is `_hygiene`'s. Isolated: the worker's commit against
+        the one before, its tree checked out as `integrate` leaves it; shared: the files left in the checkout against
+        HEAD. Issues are exit 1 with the lines on stderr, as `prepare` refuses them."""
+        sys.path.insert(0, str(SCRIPTS)) if str(SCRIPTS) not in sys.path else None  # called hundreds of times
+        import verify  # noqa: E402
+        assert set(flags[::2]) <= {"--allow"}, flags
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+
+            def g(*args: str) -> str:
+                return subprocess.run(["git", "-C", str(proj), "-c", "core.hooksPath=/dev/null", "-c", "user.name=T", "-c",
+                                       "user.email=t@example.com", "-c", "commit.gpgsign=false", *args],
+                                      check=True, capture_output=True, text=True, env=NO_GIT_ENV).stdout.strip()
+            g("init", "-q", "-b", "main")
+            for step in (files, changes):
+                for name, content in step.items():
+                    (proj / name).parent.mkdir(parents=True, exist_ok=True)
+                    (proj / name).unlink() if content is None else (proj / name).write_text(content)
+                if step is files or mode == "isolated":
+                    g("add", "-A")
+                    g("commit", "-q", "-m", "x")
+            found = verify.repository(proj)
+            ready = {"answers": {}, **({"declares": verify.allowances(list(declares))} if declares else {})}
+            reports = [ready, {"answers": {}, "declares": verify.allowances(list(flags[1::2]) or None)}]
+            if mode == "isolated":
+                issues = verify.hygiene_issues(proj, g("rev-parse", "HEAD~1"), g("rev-parse", "HEAD"), reports, [found[1]])
+            else:
+                issues = verify.hygiene_issues(proj, "HEAD", None, reports, verify.not_source(found))
+        return subprocess.CompletedProcess(flags, 1 if issues else 0, "", "\n".join(issues))
+
+    @staticmethod
+    def _guards(board: Path, proj: Path, mode: str, base: "str | None", commit: "list[str]",
+                flags: "tuple[str, ...]") -> subprocess.CompletedProcess:
+        """What `prepare` says of the candidate's diff, as it reaches it: `--allow` read by `allowances` (main), the
+        workers by `inputs`, then `check_hygiene` on the worker's commit against BASE (isolated, where `integrate`
+        runs it on the merge of that commit, which holds the same tree) or `shared_hygiene` on the checkout. A refusal
+        is exit 1 with the message on stderr, as `prepare` ends on it."""
+        sys.path.insert(0, str(SCRIPTS)) if str(SCRIPTS) not in sys.path else None
+        import verify  # noqa: E402
+        assert set(flags[::2]) <= {"--allow"}, flags  # the only flag these fixtures pass
+        try:
+            allowed = verify.allowances(list(flags[1::2]) or None)
+            recorded = verify.inputs(board, mode)
+            if mode == "isolated":
+                verify.check_hygiene(board, proj, base, commit[0], recorded, [verify.repository(proj)[1]], allowed)
+            else:
+                verify.shared_hygiene(board, proj, recorded, allowed)
+        except ValueError as error:
+            return subprocess.CompletedProcess(flags, 1, "", str(error))
+        return subprocess.CompletedProcess(flags, 0, "", "")
+
+    @staticmethod
+    def _refused(result: subprocess.CompletedProcess, label: object, *said: str, unsaid: "tuple[str, ...]" = ()) -> None:
+        """RESULT is a refusal that says each of SAID and none of UNSAID; LABEL names the row in any failure."""
+        assert result.returncode, (label, "passed", result.stderr)
+        for text in said:
+            assert text in result.stderr, (label, text, result.stderr)
+        for text in unsaid:
+            assert text not in result.stderr, (label, text, result.stderr)
+
+    @staticmethod
+    def _passes(result: subprocess.CompletedProcess, label: object) -> None:
+        assert result.returncode == 0, (label, result.stderr)
+
     def test_a_whole_file_rewrite_is_refused_unless_declared(self):
         rewritten = "".join(f"other {n}\n" for n in range(15)) + self.BIG[self.BIG.index("line 15"):]
-        for mode in ("isolated", "shared"):
+        # End to end: the refusal isolated and shared (`prepare` reaches the guard from both), and an isolated READY's
+        # --declare reaching it through the board. Every other row reads the guard in this process.
+        for mode, declare in (("isolated", self._prepare), ("shared", self._issues)):
             refused = self._prepare({"big.txt": self.BIG}, {"big.txt": rewritten}, mode=mode)
-            assert refused.returncode and "big.txt lost 15 of its 30 lines (50%)" in refused.stderr, (mode, refused.stderr)
-            assert "--declare=rewrite:big.txt" in refused.stderr and "READY report" not in refused.stderr, refused.stderr
-            declared = self._prepare({"big.txt": self.BIG}, {"big.txt": rewritten}, mode=mode, declares=["rewrite:./big.txt"])
-            assert declared.returncode == 0, (mode, declared.stderr)
+            self._refused(refused, ("rewritten", mode), "big.txt lost 15 of its 30 lines (50%)", "--declare=rewrite:big.txt",
+                          unsaid=("READY report",))
+            declared = declare({"big.txt": self.BIG}, {"big.txt": rewritten}, mode=mode, declares=["rewrite:./big.txt"])
+            self._passes(declared, ("declared", mode))
         # Another file's declaration is no blanket one, a small edit is no rewrite, and neither is a short file.
-        other = self._prepare({"big.txt": self.BIG}, {"big.txt": rewritten}, declares=["rewrite:small.txt"])
-        assert other.returncode and "big.txt" in other.stderr, other.stderr
-        edit = self._prepare({"big.txt": self.BIG}, {"big.txt": self.BIG.replace("line 3\n", "three\n")})
-        assert edit.returncode == 0, edit.stderr
-        short = self._prepare({"short.txt": "a\nb\nc\n"}, {"short.txt": "x\ny\nz\n"})
-        assert short.returncode == 0, short.stderr
+        other = self._issues({"big.txt": self.BIG}, {"big.txt": rewritten}, declares=["rewrite:small.txt"])
+        self._refused(other, "another file declared", "big.txt")
+        self._passes(self._issues({"big.txt": self.BIG}, {"big.txt": self.BIG.replace("line 3\n", "three\n")}), "a small edit")
+        self._passes(self._issues({"short.txt": "a\nb\nc\n"}, {"short.txt": "x\ny\nz\n"}), "a short file")
         # A file deleted or moved loses every line and is no rewrite.
         for mode in ("isolated", "shared"):
-            assert self._prepare({"big.txt": self.BIG, "keep.txt": "k\n"}, {"big.txt": None}, mode=mode).returncode == 0, mode
-            moved = self._prepare({"big.txt": self.BIG}, {"big.txt": None, "moved.txt": self.BIG}, mode=mode)
-            assert moved.returncode == 0, (mode, moved.stderr)
+            self._passes(self._issues({"big.txt": self.BIG, "keep.txt": "k\n"}, {"big.txt": None}, mode=mode), ("deleted", mode))
+            moved = self._issues({"big.txt": self.BIG}, {"big.txt": None, "moved.txt": self.BIG}, mode=mode)
+            self._passes(moved, ("moved", mode))
 
     def test_a_lost_trailing_newline_is_refused(self):
-        for mode in ("isolated", "shared"):
-            refused = self._prepare({"a.txt": "one\ntwo\n"}, {"a.txt": "one\ntwo\nthree"}, mode=mode)
-            assert refused.returncode and "a.txt lost the newline at its end" in refused.stderr, (mode, refused.stderr)
+        # End to end isolated (`prepare` reaches the guard); shared and every other row read it in this process.
+        for prepare, mode in ((self._prepare, "isolated"), (self._issues, "shared")):
+            refused = prepare({"a.txt": "one\ntwo\n"}, {"a.txt": "one\ntwo\nthree"}, mode=mode)
+            self._refused(refused, ("lost", mode), "a.txt lost the newline at its end")
         for declares, flags in ((["newline:a.txt"], ()), ((), ("--allow", "newline:a.txt"))):  # meant, and said so
-            assert self._prepare({"a.txt": "one\ntwo\n"}, {"a.txt": "one\ntwo\nthree"}, flags=flags, declares=declares).returncode == 0
+            meant = self._issues({"a.txt": "one\ntwo\n"}, {"a.txt": "one\ntwo\nthree"}, flags=flags, declares=declares)
+            self._passes(meant, (declares, flags))
         # A path with a space in it is declared and allowed whole; a declaration quoted in a pasted log is none.
         spaced = ({"with space.txt": "one\n"}, {"with space.txt": "one\ntwo"})
-        assert self._prepare(*spaced, declares=["newline:with space.txt"]).returncode == 0
-        assert self._prepare(*spaced, flags=("--allow", "newline:with space.txt")).returncode == 0
-        assert self._prepare(*spaced, declares=["newline:with"]).returncode
+        self._passes(self._issues(*spaced, declares=["newline:with space.txt"]), "declared with its space")
+        self._passes(self._issues(*spaced, flags=("--allow", "newline:with space.txt")), "allowed with its space")
+        self._refused(self._issues(*spaced, declares=["newline:with"]), "declared up to its space")
         # A READY's words declare nothing, in a pasted log or not: only its declares field does.
         for report in ("the log:\n```\nNEWLINE: a.txt\n```", "NEWLINE: a.txt"):
-            said = self._prepare({"a.txt": "one\n"}, {"a.txt": "one\ntwo"}, report)
-            assert said.returncode, said.stderr
-            assert "a.txt lost the newline" in said.stderr, said.stderr
-            assert "--declare=newline:a.txt" in said.stderr and "in the READY report" not in said.stderr, said.stderr
-        kept = self._prepare({"a.txt": "one\ntwo"}, {"a.txt": "one\ntwo\nthree"})  # it never had one
-        assert kept.returncode == 0, kept.stderr
+            said = self._hygiene({"a.txt": "one\n"}, {"a.txt": "one\ntwo"}, report)
+            self._refused(said, report, "a.txt lost the newline", "--declare=newline:a.txt", unsaid=("in the READY report",))
+        self._passes(self._issues({"a.txt": "one\ntwo"}, {"a.txt": "one\ntwo\nthree"}), "it never had one")
         # A new file, a deleted one and a binary one have no newline to lose.
-        other = self._prepare({"a.txt": "one\n", "b.bin": "x\0y\n", "gone.txt": "g\n"},
+        other = self._issues({"a.txt": "one\n", "b.bin": "x\0y\n", "gone.txt": "g\n"},
                               {"new.txt": "no newline", "b.bin": "x\0z", "gone.txt": None})
-        assert other.returncode == 0, other.stderr
+        self._passes(other, "a new, a deleted and a binary file")
 
     def test_a_declaration_means_one_file_and_each_report_is_read_alone(self):
         files = {"cfg": "a\n", "cfg test.txt": "a\n"}
-        refused = self._prepare(files, {"cfg": "b", "cfg test.txt": "b"}, declares=["newline:cfg test.txt"])
-        assert refused.returncode and "cfg lost the newline" in refused.stderr and "cfg test.txt lost" not in refused.stderr, refused.stderr
+        refused = self._issues(files, {"cfg": "b", "cfg test.txt": "b"}, declares=["newline:cfg test.txt"])
+        self._refused(refused, "the other file declared", "cfg lost the newline", unsaid=("cfg test.txt lost",))
         # A code fence the worker left open hides nothing of the coordinator's.
-        allowed = self._prepare(files, {"cfg": "b"}, "done\n```\na log", flags=("--allow", "newline:cfg"))
-        assert allowed.returncode == 0, allowed.stderr
+        allowed = self._hygiene(files, {"cfg": "b"}, "done\n```\na log", flags=("--allow", "newline:cfg"))
+        self._passes(allowed, "allowed after an open fence")
 
     def test_a_structured_declaration_waives_no_file_its_target_begins_with(self):
         # Only `cfg` changes: a READY's declares field and the coordinator's --allow name `cfg test.txt` and nothing else.
         files = {"cfg": "a\n", "cfg test.txt": "a\n"}
-        refused = self._prepare(files, {"cfg": "b"}, declares=["newline:cfg test.txt"])
-        assert refused.returncode and "cfg lost the newline" in refused.stderr, refused.stderr
+        refused = self._issues(files, {"cfg": "b"}, declares=["newline:cfg test.txt"])
+        self._refused(refused, "declared", "cfg lost the newline")
         # The coordinator's allowance naming no changed path is refused outright (see the allowance test).
-        refused = self._prepare(files, {"cfg": "b"}, flags=("--allow", "newline:cfg test.txt"))
-        assert refused.returncode and "names nothing the candidate changes" in refused.stderr, refused.stderr
+        refused = self._hygiene(files, {"cfg": "b"}, flags=("--allow", "newline:cfg test.txt"))
+        self._refused(refused, "allowed", "names nothing the candidate changes")
 
     def test_formatting_mixed_with_real_changes_is_refused_unless_declared(self):
         files = {"a.ts": "if (x) {\n  y()\n}\n", "b.ts": "let n = 1\n", "c.py": "if x:\n    y()\n"}
         spaced = "if (x) {\n    y()\n}\n"
-        for mode in ("isolated", "shared"):
-            refused = self._prepare(files, {"a.ts": spaced, "b.ts": "let n = 2\n"}, mode=mode)
-            assert refused.returncode and "a.ts changed in whitespace only" in refused.stderr and "b.ts" in refused.stderr, \
-                (mode, refused.stderr)
-        assert self._prepare(files, {"a.ts": spaced, "b.ts": "let n = 2\n"}, declares=["reformat:a.ts"]).returncode == 0
-        assert self._prepare(files, {"a.ts": spaced}).returncode == 0  # formatting alone is one kind of change
+        # End to end isolated (`prepare` reaches the guard); shared and every other row read it in this process.
+        for prepare, mode in ((self._prepare, "isolated"), (self._issues, "shared")):
+            refused = prepare(files, {"a.ts": spaced, "b.ts": "let n = 2\n"}, mode=mode)
+            self._refused(refused, ("mixed", mode), "a.ts changed in whitespace only", "b.ts")
+        self._passes(self._issues(files, {"a.ts": spaced, "b.ts": "let n = 2\n"}, declares=["reformat:a.ts"]), "declared")
+        self._passes(self._issues(files, {"a.ts": spaced}), "formatting alone")  # one kind of change
         # A new file is a real change; indentation is meaning in Python, so a re-indent there is no formatting.
-        new = self._prepare(files, {"a.ts": spaced, "new.ts": "let m = 1\n"}, mode="shared")
-        assert new.returncode and "new.ts" in new.stderr, new.stderr
-        assert self._prepare(files, {"c.py": "if x:\n  y()\n", "b.ts": "let n = 2\n"}).returncode == 0
+        new = self._issues(files, {"a.ts": spaced, "new.ts": "let m = 1\n"}, mode="shared")
+        self._refused(new, "beside a new file", "new.ts")
+        self._passes(self._issues(files, {"c.py": "if x:\n  y()\n", "b.ts": "let n = 2\n"}), "a Python re-indent")
 
     def test_a_removed_public_symbol_with_a_caller_left_is_refused_unless_declared(self):
         py = {"lib.py": "def helper():\n    return 1\n\n\ndef kept():\n    return 2\n", "app.py": "from lib import helper\nhelper()\n"}
         gone = {"lib.py": "def kept():\n    return 2\n"}
-        for mode in ("isolated", "shared"):
-            refused = self._prepare(py, gone, mode=mode)
-            assert refused.returncode and 'app.py:1 still refers to "helper"' in refused.stderr, (mode, refused.stderr)
-        assert self._prepare(py, gone, declares=["removed:helper"]).returncode == 0
-        spaced = self._prepare({"mod dir/lib.py": py["lib.py"], "mod dir/app.py": py["app.py"]},
+        # End to end isolated (`prepare` reaches the guard), and the allowance below; every other row in this process.
+        for prepare, mode in ((self._prepare, "isolated"), (self._issues, "shared")):
+            refused = prepare(py, gone, mode=mode)
+            self._refused(refused, ("removed", mode), 'app.py:1 still refers to "helper"')
+        self._passes(self._issues(py, gone, declares=["removed:helper"]), "declared")
+        spaced = self._issues({"mod dir/lib.py": py["lib.py"], "mod dir/app.py": py["app.py"]},
                                {"mod dir/lib.py": gone["lib.py"]}, mode="shared")
-        assert spaced.returncode and 'mod dir/app.py:1 still refers to "helper"' in spaced.stderr, spaced.stderr
+        self._refused(spaced, "a folder with a space", 'mod dir/app.py:1 still refers to "helper"')
         # The coordinator's own override wakes no worker, and stays on the record for the verifier and the export.
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -2968,53 +3252,56 @@ class DiffHygiene(unittest.TestCase):
         assert "allowed these past the diff guards: REMOVED: helper." in Path(
             run(sys.executable, SCRIPTS / "board.py", board, "export")).read_text()
         for flags in (("--allow", "removed:other"), ("--allow", "callers:helper"), ("--allow", "removed:")):
-            assert self._prepare(py, gone, flags=flags).returncode, flags
-        assert self._prepare(py, {**gone, "app.py": "from lib import kept\nkept()\n"}).returncode == 0
+            self._refused(self._hygiene(py, gone, flags=flags), flags)
+        self._passes(self._issues(py, {**gone, "app.py": "from lib import kept\nkept()\n"}), "the caller follows")
         # Moved to another file, an import that still names the old module is broken, once and not for each line;
         # one that follows the move is fine, and so is a re-export left behind. A mention that imports nothing is no caller.
         there = {"other.py": "def helper():\n    return 1\n"}
         for mode in ("isolated", "shared"):
-            moved = self._prepare(py, {**gone, **there}, mode=mode)
-            assert moved.returncode and moved.stderr.count("app.py:") == 1, (mode, moved.stderr)
-        assert self._prepare(py, {**gone, **there, "app.py": "from other import helper\nhelper()\n"}).returncode == 0
-        assert self._prepare(py, {"lib.py": "from other import helper\n" + gone["lib.py"], **there}).returncode == 0
+            moved = self._issues(py, {**gone, **there}, mode=mode)
+            self._refused(moved, ("moved", mode))
+            assert moved.stderr.count("app.py:") == 1, (("moved", mode), moved.stderr)
+        self._passes(self._issues(py, {**gone, **there, "app.py": "from other import helper\nhelper()\n"}), "the import follows")
+        self._passes(self._issues(py, {"lib.py": "from other import helper\n" + gone["lib.py"], **there}), "a re-export left")
         # A mention left in the old module is no re-export: only an import or a binding of the name is.
-        said = self._prepare(py, {"lib.py": "NAME = 'helper'\n" + gone["lib.py"], **there})
-        assert said.returncode and "app.py:1" in said.stderr, said.stderr
-        assert self._prepare(py, {"lib.py": "import other\nhelper = other.helper\n" + gone["lib.py"], **there}).returncode == 0
+        said = self._issues(py, {"lib.py": "NAME = 'helper'\n" + gone["lib.py"], **there})
+        self._refused(said, "a mention left", "app.py:1")
+        bound = self._issues(py, {"lib.py": "import other\nhelper = other.helper\n" + gone["lib.py"], **there})
+        self._passes(bound, "a binding left")
         # Imported under another name, the old module no longer gives out this one.
-        named = self._prepare(py, {"lib.py": "from other import helper as other_helper\n" + gone["lib.py"], **there})
-        assert named.returncode and "app.py:1" in named.stderr, named.stderr
+        named = self._issues(py, {"lib.py": "from other import helper as other_helper\n" + gone["lib.py"], **there})
+        self._refused(named, "imported under another name", "app.py:1")
         # A namesake another file already defines hides no importer of the removed one, and is itself no caller.
         twin = {**py, "twin.py": "def helper():\n    return 3\n", "use_twin.py": "from twin import helper\nhelper()\n"}
-        refused = self._prepare(twin, gone)
-        assert refused.returncode and "app.py:1" in refused.stderr and "use_twin.py" not in refused.stderr, refused.stderr
-        assert self._prepare({**py, "app.py": "# helper is gone\nhelper = 3\n"}, gone).returncode == 0
+        self._refused(self._issues(twin, gone), "a namesake elsewhere", "app.py:1", unsaid=("use_twin.py",))
+        self._passes(self._issues({**py, "app.py": "# helper is gone\nhelper = 3\n"}, gone), "a comment and a binding")
         ts = {"lib.ts": "export function helper() {}\nexport const kept = 1\n", "app.ts": "import { helper } from './lib'\nhelper()\n"}
-        refused = self._prepare(ts, {"lib.ts": "export const kept = 1\n"})
-        assert refused.returncode and 'app.ts:1 still refers to "helper"' in refused.stderr, refused.stderr
+        refused = self._issues(ts, {"lib.ts": "export const kept = 1\n"})
+        self._refused(refused, "TypeScript", 'app.ts:1 still refers to "helper"')
         # The old module importing the moved symbol for its own use exports nothing; a re-export does.
         there = {"other.ts": "export function helper() {}\n"}
-        inner = self._prepare(ts, {"lib.ts": "import { helper } from './other'\nexport const kept = helper\n", **there})
-        assert inner.returncode and "app.ts:1" in inner.stderr, inner.stderr
-        assert self._prepare(ts, {"lib.ts": "export { helper } from './other'\nexport const kept = 1\n", **there}).returncode == 0
-        named = self._prepare(ts, {"lib.ts": "export { helper as other } from './other'\nexport const kept = 1\n", **there})
-        assert named.returncode and "app.ts:1" in named.stderr, named.stderr
+        inner = self._issues(ts, {"lib.ts": "import { helper } from './other'\nexport const kept = helper\n", **there})
+        self._refused(inner, "imported for its own use", "app.ts:1")
+        again = self._issues(ts, {"lib.ts": "export { helper } from './other'\nexport const kept = 1\n", **there})
+        self._passes(again, "a TypeScript re-export")
+        named = self._issues(ts, {"lib.ts": "export { helper as other } from './other'\nexport const kept = 1\n", **there})
+        self._refused(named, "re-exported under another name", "app.ts:1")
         # Removed from two modules, a namesake added elsewhere hides no importer of either.
         two = {**ts, "lib2.ts": "export function helper() {}\n", "app2.ts": "import { helper } from './lib2'\nhelper()\n"}
-        both = self._prepare(two, {"lib.ts": "export const kept = 1\n", "lib2.ts": "export const two = 2\n", **there})
-        assert both.returncode and "app.ts:1" in both.stderr and "app2.ts:1" in both.stderr, both.stderr
+        both = self._issues(two, {"lib.ts": "export const kept = 1\n", "lib2.ts": "export const two = 2\n", **there})
+        self._refused(both, "removed from two modules", "app.ts:1", "app2.ts:1")
         # One module changes the symbol's signature and the other drops it: the importer of the other is still broken.
-        kept = self._prepare(two, {"lib.ts": "export function helper(a: number) {}\nexport const kept = 1\n",
+        kept = self._issues(two, {"lib.ts": "export function helper(a: number) {}\nexport const kept = 1\n",
                                    "lib2.ts": "export const two = 2\n"})
-        assert kept.returncode and "app2.ts:1" in kept.stderr and "app.ts:1" not in kept.stderr, kept.stderr
+        self._refused(kept, "one changed, one dropped", "app2.ts:1", unsaid=("app.ts:1",))
 
     def _removed_symbol_case(self, files, gone, symbol, caller):
-        """A removal of SYMBOL that leaves CALLER behind: refused naming both, passes declared and allowed."""
-        refused = self._prepare(files, gone)
-        assert refused.returncode and 'still refers to "%s"' % symbol in refused.stderr and caller in refused.stderr, refused.stderr
-        assert self._prepare(files, gone, declares=["removed:" + symbol]).returncode == 0
-        assert self._prepare(files, gone, flags=("--allow", "removed:" + symbol)).returncode == 0
+        """A removal of SYMBOL that leaves CALLER behind: refused naming both, passes declared and allowed. Read in this
+        process: the public symbol test runs this rule end to end."""
+        label = (symbol, caller, files)
+        self._refused(self._issues(files, gone), label, 'still refers to "%s"' % symbol, caller)
+        self._passes(self._issues(files, gone, declares=["removed:" + symbol]), ("declared", label))
+        self._passes(self._issues(files, gone, flags=("--allow", "removed:" + symbol)), ("allowed", label))
 
     def test_a_removed_swift_symbol_with_a_caller_left_is_refused_unless_declared(self):
         lib = "public func helper() -> Int { 1 }\nfunc kept() {}\n"
@@ -3022,17 +3309,17 @@ class DiffHygiene(unittest.TestCase):
         self._removed_symbol_case(files, {"Lib.swift": "func kept() {}\n"}, "helper", "App.swift:1")
         # Every kind of top-level declaration counts; a private or fileprivate one is no public symbol.
         for kind in ("class", "struct", "enum", "protocol", "actor", "typealias", "final class", "@MainActor struct"):
-            refused = self._prepare({"Lib.swift": "%s Thing {}\n" % kind, "App.swift": "let t = Thing()\n"}, {"Lib.swift": "\n"})
-            assert refused.returncode and 'still refers to "Thing"' in refused.stderr, (kind, refused.stderr)
+            refused = self._issues({"Lib.swift": "%s Thing {}\n" % kind, "App.swift": "let t = Thing()\n"}, {"Lib.swift": "\n"})
+            self._refused(refused, kind, 'still refers to "Thing"')
         for hidden in ("private", "fileprivate"):
-            quiet = self._prepare({"Lib.swift": "%s func helper() {}\n" % hidden, "App.swift": "helper()\n"}, {"Lib.swift": "\n"})
-            assert quiet.returncode == 0, (hidden, quiet.stderr)
+            quiet = self._issues({"Lib.swift": "%s func helper() {}\n" % hidden, "App.swift": "helper()\n"}, {"Lib.swift": "\n"})
+            self._passes(quiet, hidden)
         # A method indented in a type is no top-level symbol.
-        assert self._prepare({"Lib.swift": "struct S {\n    func helper() {}\n}\n", "App.swift": "helper()\n"},
-                             {"Lib.swift": "struct S {}\n"}).returncode == 0
+        self._passes(self._issues({"Lib.swift": "struct S {\n    func helper() {}\n}\n", "App.swift": "helper()\n"},
+                                   {"Lib.swift": "struct S {}\n"}), "a method")
         # A namesake still defined in another file: the language cannot name the module, so the caller is satisfied.
-        twin = self._prepare({**files, "Twin.swift": "func helper() -> Int { 2 }\n"}, {"Lib.swift": "func kept() {}\n"})
-        assert twin.returncode == 0, twin.stderr
+        twin = self._issues({**files, "Twin.swift": "func helper() -> Int { 2 }\n"}, {"Lib.swift": "func kept() {}\n"})
+        self._passes(twin, "a namesake")
 
     def test_a_removed_rust_item_with_a_caller_left_is_refused_unless_declared(self):
         lib = "pub fn helper() -> i32 { 1 }\nfn kept() {}\n"
@@ -3045,53 +3332,52 @@ class DiffHygiene(unittest.TestCase):
         self._removed_symbol_case(grouped, gone, "helper", "src/app.rs:1")
         for item in ("pub(crate) fn Thing()", "pub struct Thing", "pub enum Thing", "pub trait Thing", "pub type Thing = u8",
                      "pub const Thing: u8 = 1", "pub static Thing: u8 = 1", "pub mod Thing", "pub async unsafe fn Thing()"):
-            refused = self._prepare({"src/lib.rs": item + ";\n", "src/app.rs": "use crate::lib::Thing;\n"}, {"src/lib.rs": "\n"})
-            assert refused.returncode and 'still refers to "Thing"' in refused.stderr, (item, refused.stderr)
+            refused = self._issues({"src/lib.rs": item + ";\n", "src/app.rs": "use crate::lib::Thing;\n"}, {"src/lib.rs": "\n"})
+            self._refused(refused, item, 'still refers to "Thing"')
         # Not pub, an alias of another name, a bare mention and a namesake elsewhere are no references.
         for lib_text, app in (("fn helper() {}\n", "use crate::lib::helper;\n"),
                               ("pub fn helper() {}\n", "use crate::lib::other as helper;\n"),
                               ("pub fn helper() {}\n", "fn helper() {}\n"),
                               ("pub fn helper() {}\n", "let helper = 1;\n")):
-            quiet = self._prepare({"src/lib.rs": lib_text, "src/app.rs": app}, {"src/lib.rs": "\n"})
-            assert quiet.returncode == 0, (lib_text, app, quiet.stderr)
-        twin = self._prepare({**files, "src/twin.rs": "pub fn helper() {}\n"}, gone)
-        assert twin.returncode == 0, twin.stderr
+            quiet = self._issues({"src/lib.rs": lib_text, "src/app.rs": app}, {"src/lib.rs": "\n"})
+            self._passes(quiet, (lib_text, app))
+        self._passes(self._issues({**files, "src/twin.rs": "pub fn helper() {}\n"}, gone), "a namesake")
 
     def test_a_removed_go_symbol_with_a_caller_left_is_refused_unless_declared(self):
         lib = "package pkg\n\nfunc Helper() int { return 1 }\n\nfunc kept() {}\n"
         files = {"pkg/lib.go": lib, "pkg/app.go": "package pkg\n\nvar n = Helper()\n"}
         self._removed_symbol_case(files, {"pkg/lib.go": "package pkg\n\nfunc kept() {}\n"}, "Helper", "pkg/app.go:3")
         for decl in ("type Thing struct{}", "var Thing = 1", "const Thing = 1", "func Thing[T any]() {}"):
-            refused = self._prepare({"pkg/lib.go": "package pkg\n\n%s\n" % decl, "pkg/app.go": "package pkg\n\nvar t = Thing\n"},
+            refused = self._issues({"pkg/lib.go": "package pkg\n\n%s\n" % decl, "pkg/app.go": "package pkg\n\nvar t = Thing\n"},
                                     {"pkg/lib.go": "package pkg\n"})
-            assert refused.returncode and 'still refers to "Thing"' in refused.stderr, (decl, refused.stderr)
+            self._refused(refused, decl, 'still refers to "Thing"')
         # Lower-case is unexported, and a method with a receiver is no top-level function.
         for lib_text in ("package pkg\n\nfunc helper() int { return 1 }\n", "package pkg\n\nfunc (t T) Helper() int { return 1 }\n"):
-            quiet = self._prepare({"pkg/lib.go": lib_text, "pkg/app.go": "package pkg\n\nvar n = Helper() + helper()\n"},
+            quiet = self._issues({"pkg/lib.go": lib_text, "pkg/app.go": "package pkg\n\nvar n = Helper() + helper()\n"},
                                   {"pkg/lib.go": "package pkg\n"})
-            assert quiet.returncode == 0, (lib_text, quiet.stderr)
+            self._passes(quiet, lib_text)
 
     def test_a_go_mention_in_another_folder_counts_only_when_qualified(self):
         gone = {"pkg/lib.go": "package pkg\n"}
         lib = "package pkg\n\nfunc Helper() int { return 1 }\n"
-        bare = self._prepare({"pkg/lib.go": lib, "cmd/app.go": "package main\n\nvar n = Helper()\n"}, gone)
-        assert bare.returncode == 0, bare.stderr
-        qualified = self._prepare({"pkg/lib.go": lib, "cmd/app.go": "package main\n\nvar n = pkg.Helper()\n"}, gone)
-        assert qualified.returncode and "cmd/app.go:3" in qualified.stderr, qualified.stderr
+        bare = self._issues({"pkg/lib.go": lib, "cmd/app.go": "package main\n\nvar n = Helper()\n"}, gone)
+        self._passes(bare, "bare")
+        qualified = self._issues({"pkg/lib.go": lib, "cmd/app.go": "package main\n\nvar n = pkg.Helper()\n"}, gone)
+        self._refused(qualified, "qualified", "cmd/app.go:3")
 
     def test_a_go_export_moved_within_its_package_is_no_removal(self):
         old = "package api\n\nfunc Parse() int { return 1 }\n\nfunc kept() {}\n"
         files = {"api/old.go": old, "cmd/main.go": "package main\n\nvar n = api.Parse()\n"}
         gone = {"api/old.go": "package api\n\nfunc kept() {}\n"}
         # Moved to another file of the same folder: `api.Parse` still resolves.
-        moved = self._prepare(files, {**gone, "api/new.go": "package api\n\nfunc Parse() int { return 1 }\n"})
-        assert moved.returncode == 0, moved.stderr
+        moved = self._issues(files, {**gone, "api/new.go": "package api\n\nfunc Parse() int { return 1 }\n"})
+        self._passes(moved, "moved within its package")
         # Removed with the external caller left: refused.
         self._removed_symbol_case(files, gone, "Parse", "cmd/main.go:3")
         # Defined only in another package (or a test file of its own) now: `api.Parse` is still broken.
         for there in ("other/new.go", "api/old_test.go"):
-            refused = self._prepare({**files, "other/doc.go": "package other\n"}, {**gone, there:"package %s\n\nfunc Parse() int { return 1 }\n" % there.split("/")[0]})
-            assert refused.returncode and "cmd/main.go:3" in refused.stderr, (there, refused.stderr)
+            refused = self._issues({**files, "other/doc.go": "package other\n"}, {**gone, there:"package %s\n\nfunc Parse() int { return 1 }\n" % there.split("/")[0]})
+            self._refused(refused, there, "cmd/main.go:3")
 
     def test_a_commented_out_mention_is_no_reference_in_swift_rust_or_go(self):
         for name, lib, gone, comment, live in (
@@ -3102,9 +3388,9 @@ class DiffHygiene(unittest.TestCase):
                 ("lib.go", "package p\n\nfunc Helper() {}\n", "package p\n", "package p\n\n// Helper()\n/* Helper() */\nvar x = 1\n",
                  "package p\n\nvar x = Helper()\n")):
             ext = name.rsplit(".", 1)[1]
-            assert self._prepare({name: lib, "app." + ext: comment}, {name: gone}).returncode == 0, name
+            self._passes(self._issues({name: lib, "app." + ext: comment}, {name: gone}), (name, "commented out"))
             # The same mention outside a comment is a reference.
-            assert self._prepare({name: lib, "app." + ext: live}, {name: gone}).returncode, name
+            self._refused(self._issues({name: lib, "app." + ext: live}, {name: gone}), (name, "live"))
 
     def test_a_removed_go_name_in_a_grouped_declaration_counts_as_a_public_symbol(self):
         lib = ("package pkg\n\nvar (\n\tAlpha = 1\n\tBeta, gamma = 2, 3\n\thidden = 4\n)\n\n"
@@ -3121,10 +3407,9 @@ class DiffHygiene(unittest.TestCase):
         self._removed_symbol_case(typed, {"pkg/lib.go": "package pkg\n\ntype (\n\tOther int\n)\n"}, "Thing", "pkg/app.go:3")
         # A lower-case name, a struct field and a line changed in place are no removed public symbols.
         for line, caller in (("\thidden = 4\n", "hidden"), ("\tField string\n", "Field")):
-            quiet = self._prepare({"pkg/lib.go": lib, "pkg/app.go": app % caller}, without(line))
-            assert quiet.returncode == 0, (line, quiet.stderr)
-        changed = self._prepare({"pkg/lib.go": lib, "pkg/app.go": app % "Alpha"}, {"pkg/lib.go": lib.replace("Alpha = 1", "Alpha = 9")})
-        assert changed.returncode == 0, changed.stderr
+            self._passes(self._issues({"pkg/lib.go": lib, "pkg/app.go": app % caller}, without(line)), line)
+        changed = self._issues({"pkg/lib.go": lib, "pkg/app.go": app % "Alpha"}, {"pkg/lib.go": lib.replace("Alpha = 1", "Alpha = 9")})
+        self._passes(changed, "changed in place")
 
     def test_a_rust_glob_import_of_the_module_a_symbol_left_is_a_reference(self):
         lib = "pub fn helper() {}\nfn kept() {}\n"
@@ -3134,8 +3419,8 @@ class DiffHygiene(unittest.TestCase):
                            ("src/main.rs", "use crate::*;\n")):
             self._removed_symbol_case({path: lib, "src/app.rs": glob[:-1] + " fn f() { helper(); }\n"}, {path: gone}, "helper", "src/app.rs:1")
         # The glob must sit in a file that also mentions the symbol (the search is for the name). Another module's is none.
-        quiet = self._prepare({"src/foo.rs": lib, "src/app.rs": "use crate::bar::*; fn f() { helper(); }\n"}, {"src/foo.rs": gone})
-        assert quiet.returncode == 0, quiet.stderr
+        quiet = self._issues({"src/foo.rs": lib, "src/app.rs": "use crate::bar::*; fn f() { helper(); }\n"}, {"src/foo.rs": gone})
+        self._passes(quiet, "another module's glob")
 
     @staticmethod
     def _caller_issues(before, after):
@@ -3230,20 +3515,20 @@ class DiffHygiene(unittest.TestCase):
 
     def test_an_allow_naming_nothing_the_candidate_changed_is_refused(self):
         files, changes = {"cfg.txt": self.BIG}, {"cfg.txt": "".join(f"other {n}\n" for n in range(15)) + self.BIG[self.BIG.index("line 15"):]}
-        for flag in ("rewrite:cfg.txt because the tool wrote it", 'rewrite:"cfg.txt"', "rewrite:other.txt", "reformat:cfg.txt, tidied"):
-            refused = self._prepare(files, changes, flags=("--allow", flag))
-            target = flag.partition(":")[2]
-            assert refused.returncode and "names nothing the candidate changes" in refused.stderr and target in refused.stderr \
-                and "nothing after it" in refused.stderr, (flag, refused.stderr)
-        assert self._prepare(files, changes, flags=("--allow", "rewrite:cfg.txt")).returncode == 0
-        assert self._prepare(files, changes, flags=("--allow", "rewrite:./cfg.txt")).returncode == 0
+        # The first end to end (`prepare` reaches the allowance check); every other row in this process.
+        flags = ("rewrite:cfg.txt because the tool wrote it", 'rewrite:"cfg.txt"', "rewrite:other.txt", "reformat:cfg.txt, tidied")
+        for prepare, flag in zip((self._prepare, self._hygiene, self._hygiene, self._hygiene), flags):
+            refused = prepare(files, changes, flags=("--allow", flag))
+            self._refused(refused, flag, "names nothing the candidate changes", flag.partition(":")[2], "nothing after it")
+        self._passes(self._hygiene(files, changes, flags=("--allow", "rewrite:cfg.txt")), "rewrite:cfg.txt")
+        self._passes(self._hygiene(files, changes, flags=("--allow", "rewrite:./cfg.txt")), "rewrite:./cfg.txt")
         gone = {"src/lib.rs": "fn kept() {}\n"}
         files = {"src/lib.rs": "pub fn helper() {}\nfn kept() {}\n", "src/app.rs": "use crate::lib::helper;\n"}
-        refused = self._prepare(files, gone, flags=("--allow", "removed:nothere"))
-        assert refused.returncode and "names nothing the candidate removes" in refused.stderr, refused.stderr
-        assert self._prepare(files, gone, flags=("--allow", "removed:helper")).returncode == 0
+        refused = self._hygiene(files, gone, flags=("--allow", "removed:nothere"))
+        self._refused(refused, "removed:nothere", "names nothing the candidate removes")
+        self._passes(self._hygiene(files, gone, flags=("--allow", "removed:helper")), "removed:helper")
         # A worker's own declaration may say more than it changed.
-        assert self._prepare({"cfg.txt": "a\n"}, {"cfg.txt": "b\n"}, declares=["rewrite:never.txt"]).returncode == 0
+        self._passes(self._issues({"cfg.txt": "a\n"}, {"cfg.txt": "b\n"}, declares=["rewrite:never.txt"]), "declared more")
 
     def test_a_double_slash_inside_a_string_starts_no_comment(self):
         for name, lib, gone, app, comment in (
@@ -3255,11 +3540,9 @@ class DiffHygiene(unittest.TestCase):
                 ("lib.go", "package p\n\nfunc Helper() {}\n", "package p\n", "package p\n\nvar u, _ = `a//b`, Helper()\n",
                  "package p\n\nvar u = `a//b` // Helper()\n")):
             ext = name.rsplit(".", 1)[1]
-            refused = self._prepare({name: lib, "app." + ext: app}, {name: gone})
-            assert refused.returncode and "still refers to" in refused.stderr, (name, app, refused.stderr)
+            self._refused(self._issues({name: lib, "app." + ext: app}, {name: gone}), (name, app), "still refers to")
             # A real comment after the string is still a comment.
-            quiet = self._prepare({name: lib, "app." + ext: comment}, {name: gone})
-            assert quiet.returncode == 0, (name, quiet.stderr)
+            self._passes(self._issues({name: lib, "app." + ext: comment}, {name: gone}), (name, comment))
 
     def test_an_import_alias_is_no_caller_of_the_name_it_binds(self):
         sys.path.insert(0, str(SCRIPTS))
@@ -3277,9 +3560,9 @@ class DiffHygiene(unittest.TestCase):
         finally:
             sys.path.remove(str(SCRIPTS))
         ts = {"m.ts": "export function old() {}\nexport function current() {}\n", "app.ts": "import { current as old } from './m'\nold()\n"}
-        assert self._prepare(ts, {"m.ts": "export function current() {}\n"}).returncode == 0
+        self._passes(self._issues(ts, {"m.ts": "export function current() {}\n"}), "TypeScript")
         py = {"m.py": "def old():\n    return 1\n\n\ndef current():\n    return 2\n", "app.py": "from m import current as old\nold()\n"}
-        assert self._prepare(py, {"m.py": "def current():\n    return 2\n"}).returncode == 0
+        self._passes(self._issues(py, {"m.py": "def current():\n    return 2\n"}), "Python")
 
     def test_a_namesake_hides_no_literal_require_or_dynamic_import_of_the_module_a_symbol_left(self):
         sys.path.insert(0, str(SCRIPTS))
@@ -3297,8 +3580,8 @@ class DiffHygiene(unittest.TestCase):
             sys.path.remove(str(SCRIPTS))
         files = {"lib.ts": "export function old() {}\nexport const kept = 1\n", "twin.ts": "export function old() {}\n",
                  "app.js": "const { old } = require('./lib')\nold()\n", "use_twin.js": "const { old } = require('./twin')\nold()\n"}
-        refused = self._prepare(files, {"lib.ts": "export const kept = 1\n"})
-        assert refused.returncode and "app.js:1" in refused.stderr and "use_twin.js" not in refused.stderr, refused.stderr
+        refused = self._issues(files, {"lib.ts": "export const kept = 1\n"})
+        self._refused(refused, "require of the module it left", "app.js:1", unsaid=("use_twin.js",))
 
     def test_the_import_rules_read_the_shapes_they_were_written_for(self):
         sys.path.insert(0, str(SCRIPTS))
@@ -3384,57 +3667,31 @@ class DiffHygiene(unittest.TestCase):
             sys.path.remove(str(SCRIPTS))
 
     def test_removed_from_index_or_init_with_namesake_and_colon_reason_declared(self):
-        def prepare_nested(files, changes, declare=""):
-            with tempfile.TemporaryDirectory() as t:
-                proj = Path(t).resolve()
-                g = lambda *a: subprocess.run(["git", "-C", str(proj), *a], check=True, capture_output=True, text=True,
-                                              env=NO_GIT_ENV).stdout.strip()
-                g("init", "-b", "main")
-                for setting in (("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")):
-                    g("config", *setting)
-                for name, content in files.items():
-                    (proj / name).parent.mkdir(parents=True, exist_ok=True)
-                    (proj / name).write_text(content)
-                g("add", ".")
-                g("commit", "-m", "init")
-                board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "hyg", "init", "Nested", "detached_checks=off")
-                post = [sys.executable, SCRIPTS / "board.py", board]
-                run(*post, "member", "w")
-                run(*post, "member", "v", "role=verifier")
-                g("switch", "-q", "-c", "work")
-                for name, content in changes.items():
-                    (proj / name).write_text(content)
-                g("add", "-A", "--", ":/", ":(exclude).swarm")
-                g("commit", "-q", "-m", "work")
-                commit = g("rev-parse", "HEAD")
-                g("switch", "-q", "main")
-                run(*post, "ready", "w", commit, *(["--declare=" + declare] if declare else []), text="done")
-                return subprocess.run([sys.executable, SCRIPTS / "verify.py", board, proj, "prepare", "isolated", "--check", "true"],
-                                      capture_output=True, text=True)
-
         ts = {
             "src/auth/index.ts": "export function login() {}\nexport const kept = 1\n",
             "src/other.ts": "export function login() {}\n",
             "app.ts": 'import { login } from "./src/auth"\nlogin()\n',
         }
-        refused = prepare_nested(ts, {"src/auth/index.ts": "export const kept = 1\n"})
-        assert refused.returncode and 'app.ts:1 still refers to "login"' in refused.stderr, refused.stderr
-        assert prepare_nested(ts, {"src/auth/index.ts": "export const kept = 1\n"}, "removed:login").returncode == 0
+        refused = self._issues(ts, {"src/auth/index.ts": "export const kept = 1\n"})
+        self._refused(refused, "index.ts", 'app.ts:1 still refers to "login"')
+        declared = self._issues(ts, {"src/auth/index.ts": "export const kept = 1\n"}, declares=["removed:login"])
+        self._passes(declared, "index.ts declared")
         py = {
             "pkg/__init__.py": "def setup():\n    return 1\n\ndef kept():\n    return 2\n",
             "other.py": "def setup():\n    return 3\n",
             "app.py": "from pkg import setup\nsetup()\n",
         }
-        refused_py = prepare_nested(py, {"pkg/__init__.py": "def kept():\n    return 2\n"})
-        assert refused_py.returncode and 'app.py:1 still refers to "setup"' in refused_py.stderr, refused_py.stderr
-        assert prepare_nested(py, {"pkg/__init__.py": "def kept():\n    return 2\n"}, "removed:setup").returncode == 0
+        refused_py = self._issues(py, {"pkg/__init__.py": "def kept():\n    return 2\n"})
+        self._refused(refused_py, "__init__.py", 'app.py:1 still refers to "setup"')
+        declared = self._issues(py, {"pkg/__init__.py": "def kept():\n    return 2\n"}, declares=["removed:setup"])
+        self._passes(declared, "__init__.py declared")
         # Removing formatLabel from old/api/index.ts must not flag a client importing from new/api/index.ts.
         sibling = {
             "old/api/index.ts": "export function formatLabel() { return 'old' }\nexport const kept = 1\n",
             "new/api/index.ts": "export function formatLabel() { return 'new' }\n",
             "client.ts": 'import { formatLabel } from "./new/api"\nformatLabel()\n',
         }
-        assert prepare_nested(sibling, {"old/api/index.ts": "export const kept = 1\n"}).returncode == 0
+        self._passes(self._issues(sibling, {"old/api/index.ts": "export const kept = 1\n"}), "a sibling package")
         # Abbreviated flags like --time are rejected (allow_abbrev=False), aligning verify.py with guard.ts.
         abbrev = subprocess.run([sys.executable, SCRIPTS / "verify.py", "/nonexistent", "/nonexistent", "test", "--time", "60", "abc", "v"],
                                 capture_output=True, text=True)
@@ -3489,6 +3746,35 @@ class BaselineDiff(unittest.TestCase):
 
     OLD = 'echo "in $(pwd)"\necho "FAILED tests/test_old.py::test_a - assert 1 == 2"\necho "1 failed, 3 passed in 0.52s"\nexit 1\n'
 
+    @staticmethod
+    def _judged(before: str, after: str) -> "tuple[bool, str]":
+        """(waived, why) for check.sh failing here as AFTER with the base's as BEFORE, judged in this process as
+        `same_on_base` judges one check: `unjudgeable_verdicts` first, then `base_verdict` on the output as it
+        compares it. Each side runs through `run_check` in a folder of its own."""
+        sys.path.insert(0, str(SCRIPTS)) if str(SCRIPTS) not in sys.path else None
+        import verify  # noqa: E402
+        with tempfile.TemporaryDirectory() as here_dir, tempfile.TemporaryDirectory() as base_dir:
+            ends, logs = [], []
+            for folder, script in ((here_dir, after), (base_dir, before)):
+                Path(folder, "check.sh").write_text(script)
+                logs.append(Path(folder, "check.log"))
+                with logs[-1].open("wb") as log:
+                    ends.append(verify.run_check("sh check.sh", Path(folder), 60, log))
+            assert ends[0], ("it passes here: nothing to judge", after)
+            unjudged = verify.unjudgeable_verdicts([("sh check.sh", ends[0], logs[0])])
+            if unjudged:
+                return unjudged[0]
+            roots = [here_dir, os.path.realpath(here_dir), base_dir, os.path.realpath(base_dir)]
+            here, there = (verify.normalized_failure(log.read_bytes().decode(errors="replace"), roots) for log in logs)
+            return verify.base_verdict(ends[0], ends[1], False, here, there, "base", logs[1])
+
+    def _not_waived(self, before: str, after: str, *why: str) -> None:
+        """The failure of AFTER is not waived against BEFORE, for a reason that says each of WHY."""
+        waived, reason = self._judged(before, after)
+        assert waived is False, (after, reason)
+        for text in why:
+            assert text in reason, (after, text, reason)
+
     def test_baseline_replays_only_completed_checks_before_a_timeout(self):
         from unittest import mock
         with mock.patch.dict(os.environ, {"SWARM_VERIFY_TIMEOUT": "0.5"}):
@@ -3527,8 +3813,7 @@ class BaselineDiff(unittest.TestCase):
         more = self.OLD.replace("exit 1", 'echo "FAILED tests/test_new.py::test_b"\nexit 1')
         result, _, _ = self._test(self.OLD, more, "--baseline-diff")
         assert result.returncode and "Not waived: it fails on the base" in result.stdout and "other output" in result.stdout, result.stdout
-        result, _, _ = self._test("exit 0\n", self.OLD, "--baseline-diff")
-        assert result.returncode and "Not waived: it passes on the base" in result.stdout, result.stdout
+        self._not_waived("exit 0\n", self.OLD, "it passes on the base")  # in this process: the verdict alone
 
     def test_only_the_same_failure_with_the_same_setup_is_waived(self):
         # What an earlier check sets up is there on the base too: without it the base would fail for want of the fixture.
@@ -3542,30 +3827,49 @@ class BaselineDiff(unittest.TestCase):
         # The same exit and other output is another setup too.
         result, _, _ = self._test(self.OLD, self.OLD, "--baseline-diff", checks=("cat new.txt 2>/dev/null; echo set up", "sh check.sh"))
         assert result.returncode and "Not waived: an earlier check ends or prints otherwise on the base" in result.stdout, result.stdout
+        # The rows that turn on the output alone are judged in this process (`_judged`); the setups above and the
+        # first dependency list below need the base's checkout, and run end to end.
         # Counts name no failure: one failed test of two may be another one.
         counts = 'echo "1 failed, 1 passed in 0.10s"\nexit 1\n'
-        result, _, _ = self._test(counts, counts + "# changed\n", "--baseline-diff")
-        assert result.returncode and "Not waived: it prints nothing that names a failure" in result.stdout, result.stdout
+        self._not_waived(counts, counts + "# changed\n", "it prints nothing that names a failure")
         # A banner, an error that names no test, and the path of a log: none says which test failed.
         for said in ("", 'echo "make: *** [test] Error 1"\n', 'echo "error logs saved in reports/check.log"\n'):
             banner = 'echo "Running unit tests"\necho "1 failed, 1 passed"\n' + said + 'exit 1\n'
-            result, _, _ = self._test(banner, banner + "# changed\n", "--baseline-diff")
-            assert result.returncode and "Not waived: it prints nothing that names a failure" in result.stdout, result.stdout
+            self._not_waived(banner, banner + "# changed\n", "it prints nothing that names a failure")
         # Progress marks alone name no failure.
         marks = 'echo "..F [100%]"\nexit 1\n'
-        result, _, _ = self._test(marks, marks + "# changed\n", "--baseline-diff")
-        assert result.returncode and "Not waived: it prints nothing that names a failure" in result.stdout, result.stdout
+        self._not_waived(marks, marks + "# changed\n", "it prints nothing that names a failure")
         # Another exit code, or nothing printed on either side, shows no same failure.
-        result, _, _ = self._test("exit 1\n", "exit 2\n", "--baseline-diff")
-        assert result.returncode and "Not waived: it exits 1 on the base" in result.stdout and "and 2 here" in result.stdout, result.stdout
-        result, _, _ = self._test("exit 1\n", "exit 1\n# changed\n", "--baseline-diff")
-        assert result.returncode and "Not waived: it prints nothing that names a failure" in result.stdout, result.stdout
+        self._not_waived("exit 1\n", "exit 2\n", "it exits 1 on the base", "and 2 here")
+        self._not_waived("exit 1\n", "exit 1\n# changed\n", "it prints nothing that names a failure")
         # A dependency list under a name of the project's own changes what the base runs with.
         result, _, _ = self._test(self.OLD, self.OLD, "--baseline-diff", files={"requirements-dev.txt": "a\n"},
                                   changes={"requirements-dev.txt": "a\nb\n"})
         assert result.returncode and "Not waived: the candidate changes requirements-dev.txt" in result.stdout, result.stdout
-        result, _, _ = self._test(self.OLD, self.OLD, "--baseline-diff", files={".npmrc": "a\n"}, changes={".npmrc": "b\n"})
-        assert result.returncode and "Not waived: the candidate changes .npmrc" in result.stdout, result.stdout
+        npmrc = self._dependency_inputs({".npmrc": "a\n"}, {".npmrc": "b\n"})  # in this process
+        assert npmrc == [".npmrc"], (".npmrc", npmrc)
+
+    @staticmethod
+    def _dependency_inputs(files: "dict[str, str]", changes: "dict[str, str]") -> "list[str]":
+        """`changed_dependency_inputs` of a candidate whose commit turns FILES into CHANGES (and adds new.txt), read in
+        this process: what `same_on_base` names in "the candidate changes ..." before it asks the base anything."""
+        sys.path.insert(0, str(SCRIPTS)) if str(SCRIPTS) not in sys.path else None
+        import verify  # noqa: E402
+        with tempfile.TemporaryDirectory() as temp:
+            proj = Path(temp).resolve()
+
+            def g(*args: str) -> str:
+                return subprocess.run(["git", "-C", str(proj), "-c", "user.name=T", "-c", "user.email=t@example.com", "-c",
+                                       "commit.gpgsign=false", *args], check=True, capture_output=True, text=True,
+                                      env=NO_GIT_ENV).stdout.strip()
+            g("init", "-q", "-b", "main")
+            for commit in (files, {**changes, "new.txt": "new\n"}):
+                for name, content in commit.items():
+                    (proj / name).write_text(content)
+                g("add", "-A")
+                g("commit", "-q", "-m", "x")
+            return verify.changed_dependency_inputs({"worktree": str(proj), "base": g("rev-parse", "HEAD~1"),
+                                                     "commit": g("rev-parse", "HEAD")})
 
     def test_the_base_is_asked_only_after_every_check_ran_here(self):
         # The replay of an earlier check on the base writes the marker again: a later check here must not read that.
@@ -3589,12 +3893,11 @@ class BaselineDiff(unittest.TestCase):
         result, _, board = self._test(broken, broken, "--baseline-diff")
         assert result.returncode and "Not waived: the check could not run here" in result.stdout, result.stdout
         assert not list((board / "checks").glob("*-base.log"))  # the base was not even asked
+        # The next two in this process: whether it could run is read from its own output and exit code.
         missing = 'echo "sh: line 1: mytool: command not found"\nexit 127\n'  # the shell's own code for it
-        result, _, _ = self._test(missing, missing, "--baseline-diff")
-        assert result.returncode and "Not waived: the check could not run here" in result.stdout, result.stdout
+        self._not_waived(missing, missing, "the check could not run here")
         wrapped = './tools/missing-tool || exit 1\n'  # the command around it gives its own exit code
-        result, _, _ = self._test(wrapped, wrapped + "# changed\n", "--baseline-diff")
-        assert result.returncode and "Not waived: the check could not run here" in result.stdout, result.stdout
+        self._not_waived(wrapped, wrapped + "# changed\n", "the check could not run here")
         refused, _, _ = self._test(self.OLD, self.OLD, "--baseline-diff", mode="shared")
         assert refused.returncode and "--baseline-diff is for an isolated candidate" in refused.stderr, refused.stderr
 
@@ -5118,6 +5421,65 @@ class DetachedChecks(unittest.TestCase):
         self.assertIsNone(check["results"][1]["reason"])
         self.assertEqual((board / "start-checks.json").read_text(), started)
 
+    def test_a_command_that_cannot_run_is_the_works_failure_only_when_the_candidate_took_its_file_away(self):
+        proj = self.root / "proj"
+        proj.mkdir()
+        VerifyRegressions._init_git(self, proj)
+        (proj / "run.sh").write_text("exit 0\n")
+        (proj / "tool.sh").write_text("#!/bin/sh\nexit 0\n")
+        (proj / "tool.sh").chmod(0o755)
+        for args in (("add", "run.sh", "tool.sh"), ("commit", "-q", "-m", "scripts")):
+            subprocess.run(["git", "-C", str(proj), *args], check=True, capture_output=True, env=NO_GIT_ENV)
+        # a tool on PATH at plan time, uninstalled before the checks: the same 127, with the candidate untouched
+        tools = self.root / "tools"
+        tools.mkdir()
+        (tools / "swarm-start-tool").write_text("#!/bin/sh\nexit 0\n")
+        (tools / "swarm-start-tool").chmod(0o755)
+        env = {**NO_GIT_ENV, "PATH": str(tools) + os.pathsep + os.environ.get("PATH", "")}
+        board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "det", "init", "Detached", "detached_checks=off")).resolve()
+        post = [sys.executable, SCRIPTS / "board.py", board]
+        run(*post, "member", "w")
+        run(*post, "member", "v", "role=verifier")
+        self.gate = [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj)]
+        commands = ["bash run.sh", "./tool.sh", "swarm-start-tool"]  # dash exits 2 for a missing script, bash 127
+        said = run(*self.gate, "prepare", "shared", *(arg for c in commands for arg in ("--check", c)), "--when-ready", env=env)
+        self.assertEqual(said.count("START CHECK passes"), 3, said)
+        # the worker deletes one script and takes the other's executable bit; the tool goes from PATH
+        (proj / "run.sh").unlink()
+        (proj / "tool.sh").chmod(0o644)
+        (tools / "swarm-start-tool").unlink()
+        run(*post, "ready", "w", text="done")
+        cand = json.loads((board / "verification.json").read_text())["candidate"]
+        done = self._checks(cand, self._queue(board), env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        results = self._check(board)["results"]
+        self.assertEqual([r["exit"] for r in results], [127, 126, 127], results)
+        self.assertEqual(results[0]["reason"], "exit", "a script the candidate deleted is the work's failure")
+        self.assertEqual(results[1]["reason"], "exit", "an executable bit the candidate took is the work's failure")
+        self.assertEqual(results[2]["reason"], "cannot-run", "a tool gone from PATH is the environment's")
+        self.assertEqual(self._check(board)["state"], "infrastructure", "what cannot run still decides first")
+
+    def test_a_command_whose_cause_git_cannot_establish_stays_cannot_run(self):
+        sys.path.insert(0, str(SCRIPTS))
+        import verify  # noqa: E402
+        from unittest import mock
+
+        candidate = {"mode": "shared", "path": str(self.root)}
+        for failure in (OSError("git could not start"), ValueError("git could not read the folder")):
+            with self.subTest(failure=type(failure).__name__):
+                log = self.root / "tool.log"
+                log.write_text("sh: ./tool.sh: not found\n")
+                results = [{"command": "./tool.sh", "reason": "cannot-run", "log": str(log)},
+                           {"command": "bash run.sh", "reason": "cannot-run", "log": None}]
+                with mock.patch.object(verify, "git", side_effect=failure), \
+                        contextlib.redirect_stderr(io.StringIO()) as said:
+                    verify.removed_by_change(results, {"./tool.sh", "bash run.sh"}, candidate)
+                self.assertEqual(results[0]["reason"], "cannot-run", "an unknown cause stays infrastructure")
+                self.assertEqual(results[1]["reason"], "cannot-run", "one command's failure decides nothing of another's")
+                self.assertIn("note: whether the candidate took away what './tool.sh' runs is unknown", log.read_text(),
+                              "the note goes to the log the post names")
+                self.assertIn("'bash run.sh' runs is unknown", said.getvalue(), "with no log the note goes to stderr")
+
     def test_a_token_changed_while_the_checks_run_writes_nothing(self):
         board, cand = self._run("true")
         swap = ("import json, sys; p = sys.argv[1]; r = json.load(open(p)); r['check']['token'] = 'other'; "
@@ -5376,7 +5738,7 @@ class GateChecks(unittest.TestCase):
                   "--symlink", "node_modules")
         self.assertNotIn("START CHECK FAILS", out)  # measured apart, in a checkout that has the folder too
         # Measured, not skipped: under `node_modules/` Git lists the link as untracked, and that read as an edit.
-        measured = json.loads((board / "start-checks.json").read_text())["checks"]["test -e node_modules/ok"]
+        measured = json.loads((board / "start-checks.json").read_text())["apart"]["test -e node_modules/ok"]
         self.assertEqual(measured.get("exit"), 0, measured)
         git = ["git", "-C", str(proj)]
         subprocess.run([*git, "checkout", "-q", "-b", "work"], check=True, capture_output=True)
@@ -5426,9 +5788,12 @@ class GateChecks(unittest.TestCase):
         proj, board = self._project()
         self._commit(proj, "tracked.txt", "kept\n")
         base = [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj)]
-        out = run(*base, "prepare", "isolated", "--when-ready", "--check", "true",
-                  "--gate", "echo regenerated >> tracked.txt && false")
-        self.assertIn("START CHECK FAILS", out)
+        refused = subprocess.run([*base, "prepare", "isolated", "--when-ready", "--check", "true",
+                                  "--gate", "echo regenerated >> tracked.txt && false"], capture_output=True, text=True)
+        self.assertIn("START CHECK FAILS", refused.stdout)
+        # the gate's own checkout would end dirty on every READY: refused now, with the user's folder untouched
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("in a checkout of the starting commit", refused.stderr)
         self.assertEqual((proj / "tracked.txt").read_text(), "kept\n")
         status = subprocess.check_output(["git", "-C", str(proj), "status", "--porcelain"], text=True)
         self.assertNotIn("tracked.txt", status)
@@ -5436,8 +5801,9 @@ class GateChecks(unittest.TestCase):
         self.assertEqual(worktrees.count("worktree "), 1, worktrees)
         self.assertFalse((board / ".baselines.json").exists())  # nothing left for prune
         self.assertEqual([p.name for p in board.iterdir() if p.name.startswith("baseline-")], [])
-        # A quick check still runs in the project folder itself.
-        run(*base, "prepare", "isolated", "--when-ready", "--quick-check", "echo here > quick.txt", "--check", "true")
+        # A quick check still runs in the project folder itself. One that writes there is no check to plan with: the
+        # plan is refused, and what it wrote stays (the folder may have been edited meanwhile).
+        run(*base, "prepare", "isolated", "--when-ready", "--quick-check", "echo here > quick.txt", "--check", "true", ok=False)
         self.assertTrue((proj / "quick.txt").exists())
 
     def test_failing_before_needs_the_same_exit_and_output_as_the_start(self):
@@ -5853,6 +6219,48 @@ class M2AcceptClosePolicy(unittest.TestCase):
             self.assertIn("closed: by the run's policy", retry_out)
             self.assertTrue(json.loads((board3 / "members.json").read_text()).get("closed"))
 
+    def test_approve_accept_reports_what_landed_or_why_not(self):
+        # It printed "approved accept" and exited 0 whether the acceptance landed or not: the user's toast said approved.
+        proj = self.root / "approve"
+        proj.mkdir()
+        VerifyRegressions._init_git(self, proj)
+        board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "a", "init", "Approve",
+                         "detached_checks=off", "accept=user", "close=coordinator")).resolve()
+        b = lambda *a, **kw: run(sys.executable, SCRIPTS / "board.py", board, *a, **kw)
+        git = lambda *a: subprocess.run(["git", "-C", str(proj), *a], check=True, capture_output=True, text=True).stdout.strip()
+        b("member", "w")
+        b("member", "v", "role=verifier")
+        base = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-b", "w-branch")
+        (proj / "file.txt").write_text("worker\n", encoding="utf-8")
+        git("commit", "-q", "-am", "w")
+        rev = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-")
+        b("ready", "w", rev, text="done")
+        vbase = [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj)]
+        cand = json.loads(run(*vbase, "prepare", "isolated", "--check", "true"))["candidate"]
+        run(*vbase, "test", cand, "v")
+        subprocess.run([sys.executable, str(SCRIPTS / "board.py"), str(board), "verdict", "v"], text=True, check=True,
+                       capture_output=True,
+                       input=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        (proj / "other.txt").write_text("moved\n", encoding="utf-8")  # the user's checkout moves off the candidate's base
+        git("add", "other.txt")
+        git("commit", "-q", "-m", "moved")
+        refused = subprocess.run([sys.executable, str(SCRIPTS / "board.py"), str(board), "approve", "accept", cand],
+                                 capture_output=True, text=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(f"approved accept {cand}, but it did not land: verification: the user checkout moved", refused.stderr)
+        self.assertIn("The approval stays recorded", refused.stderr)
+        self.assertEqual(json.loads((board / "members.json").read_text())["approved"], {"accept": cand})
+        git("reset", "-q", "--hard", base)
+        landed = subprocess.run([sys.executable, str(SCRIPTS / "board.py"), str(board), "approve", "accept", cand],
+                                capture_output=True, text=True)
+        self.assertEqual(landed.returncode, 0, landed.stderr)
+        self.assertEqual(landed.stdout.splitlines()[0], f"approved accept {cand}")
+        commit = json.loads((board / "verification.json").read_text())["commit"]
+        self.assertIn(f"landed {cand}: commit {commit[:12]}", landed.stdout)
+        self.assertEqual(git("rev-parse", "HEAD"), commit)
+
 
 class M4VerifyTests(unittest.TestCase):
     def setUp(self):
@@ -6017,7 +6425,7 @@ class M4VerifyTests(unittest.TestCase):
 
     def test_commit_on_closed_run_does_not_land_milestone(self):
         b = lambda d, *a, **kw: run(sys.executable, SCRIPTS / "board.py", d, *a, **kw)
-        proj, d, git = self._git_project("detached_checks=off")
+        proj, d, git = self._git_project("detached_checks=off close=coordinator")
         b(d, "milestone", "a", "scope=phase a")
         b(d, "milestone", "b", "scope=phase b")
         b(d, "member", "wa", "milestone=a")

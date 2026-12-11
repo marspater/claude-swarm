@@ -1,6 +1,6 @@
 import { statusCss } from './palette'
 import { easeOut, elapsedMs, hashSeed, loopDelay } from './motion'
-import { head as clipHead, mentions } from './text'
+import { head as clipHead, mentions, statusLabel } from './text'
 import type { Post, Swarm } from '../types'
 
 // Read as the board routes a post (board.py's mentions()): outside code, and a cited author ("per @bob #5") is no
@@ -722,7 +722,7 @@ export function drawGraph(
     if (status) nodeStatuses.add(status)
     const silent = unaddressed.get(member.name) ?? 0
     const sent = broadcasts.get(member.name) ?? 0
-    const title = [member.name, status, silent > 0 ? `${silent} ${silent === 1 ? 'post' : 'posts'} with no mention` : '',
+    const title = [member.name, statusLabel(status), silent > 0 ? `${silent} ${silent === 1 ? 'post' : 'posts'} with no mention` : '',
       sent > 0 ? `${sent} to @all` : ''].filter(part => part !== '').join(' · ')
     const emphasis = sender ? ' sender' : recipient ? ' recipient' : ''
     const rect = `x="${-p.half}" y="${-PILL_HEIGHT / 2}" width="${p.half * 2}" height="${PILL_HEIGHT}" rx="13"`
@@ -784,7 +784,7 @@ export function drawGraph(
   })
 
   // The key under the diagram is drawn with the diagram's own classes, so it cannot say one thing and the lines another.
-  const STATUS_ORDER = ['coordinating', 'working', 'waiting', 'paused', 'not started', 'closed', 'stopped', 'failed', 'unreachable', 'killed'] as const
+  const STATUS_ORDER = ['coordinating', 'idle', 'working', 'waiting', 'not in session', 'paused', 'not started', 'closed', 'stopped', 'failed', 'unreachable', 'killed'] as const
   const presentStatuses = live ? STATUS_ORDER.filter(s => nodeStatuses.has(s)) : []
   const rowStatuses = presentStatuses.filter(s => s !== 'closed')
   const row = height + 14
@@ -796,7 +796,7 @@ export function drawGraph(
   const labelWidth = (text: string): number =>
     [...text].reduce((w, ch) => w + (GLYPH_ADVANCES.find(([glyphs]) => glyphs.includes(ch))?.[1] ?? DEFAULT_ADVANCE), 0)
   for (const st of rowStatuses) {
-    const itemW = 14 + labelWidth(st)
+    const itemW = 14 + labelWidth(statusLabel(st))
     if (lx > 16 && lx + itemW > width - 12) {
       lx = 16
       rowY += 18
@@ -804,7 +804,7 @@ export function drawGraph(
     }
     statusLegendParts.push(
       `<g transform="translate(${n1(lx + 4.5)} ${rowY})">${statusGlyph(st, 0, false, 0)}</g>` +
-      `<text x="${n1(lx + 13)}" y="${rowY}" dy=".35em">${esc(st)}</text>`,
+      `<text x="${n1(lx + 13)}" y="${rowY}" dy=".35em">${esc(statusLabel(st))}</text>`,
     )
     lx += itemW + 14
   }
@@ -826,7 +826,7 @@ export function drawGraph(
     statusLegendParts.join('') + '</g>'
   const key = 'Arrow: @mention, thicker for more · Dashed arrow: reached via @all · Dashed outline: posted with no mention · ' +
     (allPosts === 0 ? 'No @all posts yet' : `“@all N” on a member: its @all posts (${allPosts} in all), ${expandAll ? 'drawn as dashed arrows' : 'drawn by Expand @all'}`) +
-    (presentStatuses.length > 0 ? ` · Statuses: ${presentStatuses.join(', ')}` : '')
+    (presentStatuses.length > 0 ? ` · Statuses: ${presentStatuses.map(statusLabel).join(', ')}` : '')
 
   const statusAnimCss = liveMotion
     ? `.p-ping,.p-wait{transform-box:fill-box;transform-origin:center}` +

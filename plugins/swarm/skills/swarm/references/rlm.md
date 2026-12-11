@@ -116,7 +116,7 @@ Read the board with `BOARD read coordinator --headers`. Each report then costs y
 
 ### 8. Report
 
-Give the user the synthesis, the slice count, and the gaps the synthesizer listed. Then `BOARD close`.
+Give the user the synthesis, the slice count, and the gaps the synthesizer listed. The run stays open for their follow-up questions (see **Finish** in the skill).
 
 ## Recursion
 

@@ -653,7 +653,23 @@ const REDIRECT = /^(\d*|&)(<<<|<<-?|<>|>>|>\||&>>?|[<>]&?)/
  * target is quoted (`>'out file'`) begins bare and carries none.
  */
 const QUOTED_START = '\u0001'
-export function shellWords(text: string): string[] {
+/**
+ * In a word `shellWords(text, true)` gives, leads a character that stands for itself: one of QUOTED_LITERALS that was
+ * quoted or escaped (`'app/[id]'`), or one of MARKED_RAW typed or decoded into the word, which no reader takes as
+ * literal. Only the write-target reader in guard.ts asks for it, and takes it off.
+ */
+export const QUOTED_CHAR = '\u000e'
+/** What the shell expands bare and leaves alone quoted or escaped: a glob, a brace, a tilde (`$` and a backquote stay expansions). */
+export const QUOTED_LITERALS = '~*?[{'
+// The control characters the hooks use as marks (QUOTED_START, UNREAD, guard.ts's TEMP_DIR to MOVED) and QUOTED_CHAR.
+const MARKED_RAW = `\u0001${UNREAD}\u0003\u0004\u0005\u0006\u0007${QUOTED_CHAR}`
+/** TEXT as it goes into a word: with MARK, each quoted literal and each raw mark character behind a QUOTED_CHAR. */
+function marking(text: string, isQuoted: boolean, mark: boolean): string {
+  if (!mark) return text
+  return [...text].map(ch => (isQuoted && QUOTED_LITERALS.includes(ch)) || MARKED_RAW.includes(ch) ? QUOTED_CHAR + ch : ch).join('')
+}
+/** With MARK, a quoted or escaped glob, brace or tilde keeps a QUOTED_CHAR before it; nothing but the write-target reader asks. */
+export function shellWords(text: string, mark = false): string[] {
   text = fold(text)
   const words: string[] = []
   let word: string | undefined
@@ -668,15 +684,16 @@ export function shellWords(text: string): string[] {
     if (/\s/.test(ch)) {
       push()
     } else if (ch === '\\') {
-      word = (word ?? '') + (text[++i] ?? '')
+      word = (word ?? '') + marking(text[++i] ?? '', true, mark)
     } else if (ch === '$' && text[i + 1] === '{') {
       const end = braceEnd(text, i + 2)
       const stop = end < 0 ? text.length : end + 1
-      word = (word ?? '') + text.slice(i, stop)
+      word = (word ?? '') + marking(text.slice(i, stop), false, mark)
       i = stop - 1
     } else if (ch === "'" && word?.endsWith('$') && text[i - 1] === '$' && !escaped(text, i - 1)) {
       const end = ansiQuoteEnd(text, i)
-      word = word.slice(0, -1) + ansiC(text.slice(i + 1, end < 0 ? text.length : end))
+      // Left unmarked: a glob that `$'…'` decodes stays unreadable.
+      word = word.slice(0, -1) + marking(ansiC(text.slice(i + 1, end < 0 ? text.length : end)), false, mark)
       i = end < 0 ? text.length : end
     } else if (ch === "'" || ch === '"') {
       word ??= ''
@@ -684,16 +701,16 @@ export function shellWords(text: string): string[] {
         const end = ch === '"' ? expansionEnd(text, i, true) : undefined
         if (end !== undefined) {
           const stop = end < 0 ? text.length : end + 1
-          word += text.slice(i, stop)
+          word += marking(text.slice(i, stop), false, mark)
           i = stop - 1
           continue
         }
         // Inside double quotes a backslash escapes only these: `"a\$b"` is a$b, `"a\b"` is a\b.
         if (text[i] === '\\' && ch === '"' && i + 1 < text.length && '$`"\\\n'.includes(text[i + 1]!)) i++
-        word += text[i]
+        word += marking(text[i]!, true, mark)
       }
     } else {
-      word = (word ?? '') + ch
+      word = (word ?? '') + marking(ch, false, mark)
     }
   }
   push()
@@ -1174,12 +1191,17 @@ function pythonRuns(args: readonly string[], file: string, input: string, includ
 }
 type PythonRun = 'script' | 'other' | 'reader' | undefined
 type OptionStep = { readonly ends: true; readonly how: PythonRun } | { readonly ends: false; readonly next: number; readonly inspects: boolean }
+// FILE as a path's own part, never the tail of another name: a test run of `tests/test_verify.py -k checks`, or an
+// edit of `dashboard.py`, was refused as the engine itself (found 2026-12-10). For "board.py": matches "/p/board.py",
+// "open('board.py')" and "board.py.bak"; rejects "test_board.py", "dashboard.py" and "board.pyc".
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5Cw.-%5D%29board%5C.py%28%3F%21%5B%5Cw-%5D%29&flags=gm&testString=%2Fp%2Fboard.py%0Aopen%28%27board.py%27%29%0Aboard.py.bak%0Atest_board.py%0Adashboard.py%0Aboard.pyc
+const namesPart = (text: string, file: string): boolean => new RegExp(`(?<![\\w.-])${file.replace('.', '\\.')}(?![\\w-])`).test(text)
 function namesFile(words: readonly string[], file: string): boolean {
-  return words.some(word => word.includes(file))
+  return words.some(word => namesPart(word, file))
 }
 // Python reads its program from its input, or `-` reads it there and gives it the words after: either may name the script.
 function fromInput(input: string, file: string, rest: readonly string[]): PythonRun {
-  return input.includes(file) || namesFile(rest, file) ? 'other' : undefined
+  return namesPart(input, file) || namesFile(rest, file) ? 'other' : undefined
 }
 /** Whether ARGS[at], the word python takes as its script, is `file`; on `'script'`, FOUND.at is AT. */
 function pythonScript(args: readonly string[], at: number, file: string, input: string, inspects: boolean, found: { at?: number }): PythonRun {
@@ -1286,9 +1308,14 @@ const READERS: ReadonlySet<string> = new Set(['grep', 'egrep', 'fgrep', 'cat', '
 function onlyReads(command: string, args: readonly string[]): boolean {
   return READERS.has(command) ||
       (command === 'rg' && !args.some(arg => arg.startsWith('--pre'))) ||
-      (command === 'git' && /^(?:log|show|diff|grep|blame)$/.test(args[0] ?? '')) ||
+      // Subcommands that take files and run none of them: a member's `git add src/board.py` was refused as a board
+      // command (found 2026-12-10). Matches "add" and "ls-files"; rejects "bisect" and "-c".
+      // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Alog%7Cshow%7Cdiff%7Cgrep%7Cblame%7Cadd%7Cstatus%7Crm%7Cmv%7Crestore%7Cls-files%29%24&flags=gm&testString=add%0Als-files%0Abisect%0A-c
+      (command === 'git' && /^(?:log|show|diff|grep|blame|add|status|rm|mv|restore|ls-files)$/.test(args[0] ?? '')) ||
       (command === 'ruff' && args[0] === 'check') ||
-      (command === 'find' && args.length === 3 && /^(?:-name|-path)$/.test(args[1]!)) ||
+      // `find` runs a file it finds only through these: without one it lists. Matches "-exec" and "-okdir"; rejects "-name".
+      // https://regex101.com/?flavor=javascript&regex=%5E-%28%3F%3Aexec%7Cexecdir%7Cok%7Cokdir%29%24&flags=gm&testString=-exec%0A-okdir%0A-name
+      (command === 'find' && !args.some(arg => /^-(?:exec|execdir|ok|okdir)$/.test(arg))) ||
       (/^(?:for|select)$/.test(command) && args[1] === 'in')
 }
 /** How python at WORDS[k] runs `file`; undefined when the statement's later words decide. */
@@ -1308,8 +1335,8 @@ function interpreterLaunch(words: readonly string[], k: number, file: string, st
   if (!isCommandAt(words, k)) return undefined
   if (SHELLS.test(name)) return shellLaunch(after).stdin && stdin.includes(file) ? RUN_OTHER : undefined
   if (!SCRIPTERS.test(name)) return undefined
-  if (after.some(word => word.includes(file))) return RUN_OTHER
-  return !after.some(word => !word.startsWith('-')) && stdin.includes(file) ? RUN_OTHER : undefined
+  if (namesFile(after, file)) return RUN_OTHER
+  return !after.some(word => !word.startsWith('-')) && namesPart(stdin, file) ? RUN_OTHER : undefined
 }
 
 /** Whether a statement runs a variable that holds the board script, with `init` after it: `S=…/board.py; python3 $S <run> init …`. */

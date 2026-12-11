@@ -3,6 +3,7 @@ import type { EngineInterface, ResolveInput } from 'claude-code'
 
 import type { Milestone, MilestoneBoundary, Post, Swarm } from '../types'
 import { CLIP, counted, formatMarkdown, verdictOf } from './text'
+import { acceptPolicy } from './roster'
 import { emblemStateOf, liveIndicator, memberAccents, memberHex, progressBar, semanticIcon, swarmEmblem, verdictIconOf } from './palette'
 import { graphHeight, graphWidth } from './graph'
 
@@ -40,7 +41,7 @@ export interface ShortcutBadge {
   readonly isPrimary: boolean
 }
 
-/** The Swarm Board shortcut's badge: what a live run is doing (paused, working, coordinating) and its attention count. */
+/** The Swarm Board shortcut's badge: what a live run is doing (paused, working, coordinating, waiting for the person, landed) and its attention count. */
 export function shortcutBadge(shown: Swarm | undefined): ShortcutBadge {
   if (shown === undefined || shown.dir === '' || shown.isClosed) return { text: '', color: 'claude', isPrimary: false }
   const working = shown.members.filter(m => m.status === 'working').length
@@ -51,10 +52,21 @@ export function shortcutBadge(shown: Swarm | undefined): ShortcutBadge {
     [shown.isPaused, 'paused'],
     [working > 0, `${working} working`],
     [coordinating > 0, `${coordinating} coordinating`],
+    [waitsForAcceptance(shown), 'waiting for you'],
+    [shown.isResting === true, 'landed'],
   ] as const).find(([holds]) => holds)?.[1]
-  const text = [activity, attention > 0 ? `${attention} attention` : undefined].filter(Boolean).join(' · ')
+  const text = [activity, attention > 0 ? attentionCount(attention) : undefined].filter(Boolean).join(' · ')
   const calm = working > 0 ? 'success' : 'claude'
   return { text, color: shown.isPaused || attention > 0 ? 'warning' : calm, isPrimary: !shown.isPaused || attention > 0 }
+}
+
+/** How many attention items an open run holds, as the band, the widget and the pane say it: `1 needs attention`, `2 need attention`. */
+export const attentionCount = (items: number): string => `${items} ${items === 1 ? 'needs' : 'need'} attention`
+
+/** Whether the open run waits for the person's `/swarm-approve accept`: a candidate is ready and acceptance is the user's. */
+export function waitsForAcceptance(shown: Pick<Swarm, 'isClosed' | 'readyToAccept' | 'policy' | 'milestones' | 'milestoneBoundary'>): boolean {
+  return !shown.isClosed && Boolean(shown.readyToAccept) &&
+    acceptPolicy({ policy: shown.policy, milestones: shown.milestones, milestone_boundary: shown.milestoneBoundary }) === 'user'
 }
 
 export type RichRenderEvent = Extract<AnyRenderEvent, { surface: 'desktop' | 'vscode' | 'mobile' }>
@@ -477,7 +489,7 @@ export function MilestoneLine($: EngineInterface, e: ResolveInput, { milestones,
     if (boundary) {
       return (
         <Text size="caption" color="warning" wrap="truncate-end">
-          {`milestone ${boundary.accepted} accepted · ${compacting ? 'compacting' : 'waiting at the boundary'}`}
+          {`milestone ${boundary.accepted} accepted · ${compacting ? 'compacting' : 'next milestone not started'}`}
         </Text>
       )
     }

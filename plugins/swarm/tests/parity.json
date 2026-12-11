@@ -1875,7 +1875,7 @@
   {"post": {"seq": 4, "agent": "v", "text": "ok", "outcome": "pass", "ask": false}, "expect": "VERIFIED"}
  ],
  "causes": ["compile", "unit", "integration", "seam", "hygiene", "spec-miss", "design", "review", "infra"],
- "decided_actions": {"board": ["init", "member", "limit", "replace", "confirm", "pause", "resume", "retry", "close", "post", "grant", "handover", "milestone"], "verify": ["prepare", "accept", "commit"]},
+ "decided_actions": {"board": ["init", "member", "limit", "replace", "confirm", "pause", "resume", "retry", "close", "post", "grant", "handover", "milestone", "checks"], "verify": ["prepare", "accept", "commit"]},
  "relayed_actions": {"board": ["dispatch"], "tools": ["SendMessage", "Agent"]},
  "brief": [
   {"post": {"seq": 1, "agent": "coordinator", "text": "@w fix the lexer", "ask": false, "brief": "w"}, "expect": "w"},
@@ -1890,7 +1890,7 @@
   {"post": {"seq": 10, "agent": "coordinator", "text": "@w BRIEF fix the lexer", "ask": false, "addressed": []}, "expect": ""}
  ],
  "policy": {
-  "new": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "on", "context_cap": "", "milestone_compact": "off"},
+  "new": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "user", "handover": "on", "context_cap": "", "milestone_compact": "off"},
   "legacy": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "off", "context_cap": "", "milestone_compact": "off"},
   "cases": [
    {"name": "invalid_values_fall_back_to_legacy", "raw": {"wake_on_ready": "bogus", "accept": "invalid", "handover": "maybe", "milestone_compact": "yes", "protected": 42}, "expect": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "off", "context_cap": "", "milestone_compact": "off"}},
@@ -1968,5 +1968,10 @@
   {"counts": [["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 1, 999999999999999]], "detail": "tools=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx:1:999999999999999"},
   {"counts": null, "detail": "tools=Read:0:10"},
   {"counts": null, "detail": "tools=a b:1:1"}
+ ],
+ "peeked": [
+  {"through": 12, "new": 2, "remaining": 0, "line": "peeked through=12 new=2 remaining=0"},
+  {"through": 12, "new": 0, "remaining": 0, "line": "peeked through=12 new=0 remaining=0"},
+  {"through": 7, "new": 3, "remaining": 1, "line": "peeked through=7 new=3 remaining=1"}
  ]
 }

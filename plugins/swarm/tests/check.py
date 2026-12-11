@@ -8,17 +8,25 @@
     python3 tests/check.py --strict        do not retry parallel failures sequentially (or CHECK_STRICT=1)
     python3 tests/check.py --list          print what would run, and run nothing
 
-Python tests run one test per process, several at once: each spawns board.py or verify.py many times, so the suite
-is bound by process starts, not by any one test. A test that fails under that load is run once more on its own
-before it counts as failed. An edit inside one test of a test file runs that test alone.
+Python tests run in chunks (the tests of one class, about 10 s by the times the last run recorded), several chunks at
+once: each test spawns board.py or verify.py many times, so the suite is bound by process starts, not by any one test.
+A failed chunk prints its output and its tests are run again, one per process: those runs decide. An edit inside one
+test of a test file runs that test alone. CHECK_CHUNKS=0 runs one test per process, as before.
+
+Test processes read and write Python bytecode in <tmp>/swarm-checks-<uid>/pyc (never in the plugin folder), so the
+standard library is compiled once, and use <tmp>/swarm-checks-<uid>/gitconfig as their global git config, so the user's
+hooks and signing do not slow every commit. Delete the folder to start from nothing.
 """
 import ast
 import contextlib
 import glob
 import io
+import itertools
+import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,7 +47,8 @@ RULES = (
     (r"tests/parity\.json$", ("parity", "units")),
     (r"skills/swarm/scripts/.*\.py$", ("board", "verify")),
     (r"hooks/(?:units\.test\.ts|graph\.test\.tsx)$", ("types", "units")),
-    (r"hooks/register\.test\.tsx$", ("types", "host")),
+    (r"hooks/register[\w.-]*\.test\.tsx$", ("types", "host", "validate")),  # validate type-checks test files too
+    (r"hooks/register\.fixtures\.tsx$", ("types", "host", "validate")),
     (r"(?:hooks|types)/|tsconfig\.json$|bunfig\.toml$|\.claude-plugin/", ("types", "units", "host", "validate")),
     (r"", ("validate",)),  # skills, agents, the README: text the plugin loads
 )
@@ -127,32 +136,187 @@ def host_drift(binary):
     return host, stale, "" if not pin or pin[1] == host else "CI validates against %s" % pin[1]
 
 
-def command(args):
+def command(args, env=None):
     started = time.time()
-    done = subprocess.run(args, cwd=ROOT, capture_output=True, text=True)
+    done = subprocess.run(args, cwd=ROOT, capture_output=True, text=True, env=env)
     return done.returncode == 0, done.stdout + done.stderr, time.time() - started
 
 
-def python_tests(ids, strict=False):
-    """Every id in a process of its own, on all cores but two (CHECK_JOBS sets another count); a failure is tried
-    once more alone unless strict is set. Measured on ten cores: eight workers finish in the time of the longest single test."""
-    def one(name):
-        return (name, *command([sys.executable, "-B", "-m", "unittest", name]))
-    started = time.time()
-    with ThreadPoolExecutor(max_workers=int(os.environ.get("CHECK_JOBS") or max(2, (os.cpu_count() or 4) - 2))) as pool:
-        results = list(pool.map(one, ids))
-    if strict:
-        failed = [(name, output) for name, passed, output, _ in results if not passed]
-        retried = []
+# What a chunk's process runs: unittest's own text runner, plus each test's time in the file CHECK_TIMINGS names.
+RUNNER = """
+import json, os, sys, time, unittest
+class Timed(unittest.TextTestResult):
+    times = {}
+    def startTest(self, test):
+        self.began = time.perf_counter()
+        super().startTest(test)
+    def stopTest(self, test):
+        super().stopTest(test)
+        self.times[test.id()] = time.perf_counter() - self.began
+result = unittest.TextTestRunner(resultclass=Timed).run(unittest.defaultTestLoader.loadTestsFromNames(sys.argv[1:]))
+with open(os.environ["CHECK_TIMINGS"], "w") as file:
+    json.dump(Timed.times, file)
+sys.exit(not result.wasSuccessful())
+"""
+CHUNK_SECONDS = 10.0  # a chunk's recorded time, about
+ALONE_SECONDS = 5.0  # a test over this runs in a process of its own
+UNKNOWN_SECONDS = 1.0  # what a test with no recorded time counts for
+GIT_CONFIG = "[user]\n\tname = Swarm Test\n\temail = swarm@example.invalid\n[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = main\n"
+
+
+def private_dir(path: str) -> bool:
+    """PATH is a real folder (no link) owned by us that no one else could ever write: its bits as found, since a chmod
+    afterwards would not make bytecode or a git config someone else put there trustworthy."""
+    try:
+        found = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(found.st_mode) and found.st_uid == os.getuid() and not found.st_mode & 0o077
+
+
+def cache_dir(base=None) -> str:
+    """The folder for bytecode, the test git config and recorded times: <tmp>/swarm-checks-<uid>, mode 0700. A folder
+    that is not private_dir is not used: a fresh private one takes its place, said on stderr. BASE replaces <tmp>."""
+    base = base or tempfile.gettempdir()
+    if hasattr(os, "getuid"):
+        path = os.path.join(base, "swarm-checks-%d" % os.getuid())
+        try:
+            os.mkdir(path, 0o700)  # the umask only takes bits away
+        except OSError:
+            pass  # there already (made by anyone, a link included), or not makeable: private_dir decides
+        if private_dir(path):
+            return path
+        why = "%s is not a private folder of ours" % path
     else:
-        failed = [one(name) for name, passed, _, _ in results if not passed]
-        retried = [name for name, passed, _, _ in failed if passed]
-        failed = [(name, output) for name, passed, output, _ in failed if not passed]
-    slowest = sorted(results, key=lambda result: -result[3])[:3]
-    note = "%d tests, slowest %s" % (len(ids), ", ".join("%s %.0fs" % (name.rsplit(".", 1)[1], took) for name, _, _, took in slowest))
+        why = "this system has no user ids"
+    fresh = tempfile.mkdtemp(prefix="swarm-checks-", dir=base)
+    print("check.py: %s; using %s, which starts with no cache" % (why, fresh), file=sys.stderr)
+    return fresh
+
+
+def read_timings(path: str) -> dict:
+    """The recorded times, keeping only names with a finite time: a damaged file guides nothing."""
+    return {name: seconds for name, seconds in read_json(path).items()
+            if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and 0 <= seconds < float("inf")}
+
+
+def engine_env(cache: str) -> dict:
+    """The environment of the engine tests and the commands they start: bytecode goes to the cache, git config is a
+    file of ours. The app sets PYTHONDONTWRITEBYTECODE, which would leave the standard library uncompiled."""
+    config = os.path.join(cache, "gitconfig")
+    try:
+        with open(config, encoding="utf-8") as file:
+            current = file.read()
+    except FileNotFoundError:
+        current = None
+    if current != GIT_CONFIG:
+        with tempfile.NamedTemporaryFile("w", dir=cache, delete=False, encoding="utf-8") as file:
+            file.write(GIT_CONFIG)
+        os.replace(file.name, config)
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONDONTWRITEBYTECODE"}
+    env.update(PYTHONPYCACHEPREFIX=os.path.join(cache, "pyc"), GIT_CONFIG_GLOBAL=config, GIT_CONFIG_NOSYSTEM="1")
+    return env
+
+
+def warm(env: dict) -> None:
+    """Compile what every test process imports into the cache once, before the pool: the test files set
+    sys.dont_write_bytecode, so they never cache unittest.mock themselves."""
+    code = ("import sys; sys.path[:0] = ['.', 'skills/swarm/scripts']; "
+            "import unittest, unittest.mock, json, fcntl, shlex, signal, tempfile, board, verify, compileall; "
+            "compileall.compile_dir('tests', quiet=1)")
+    passed, output, _ = command([sys.executable, "-c", code], env)
+    if not passed:
+        sys.exit("could not warm the bytecode cache:\n" + output)
+
+
+def read_json(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as file:
+            found = json.load(file)
+    except (OSError, ValueError):  # not there yet, or cut short by a crash: nothing recorded
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def chunked(ids, timings: dict, per_chunk: bool = True) -> list:
+    """IDS grouped by class into chunks of about CHUNK_SECONDS by their recorded times; a test over ALONE_SECONDS is a
+    chunk of its own; the longest chunk first. per_chunk False: one test per chunk."""
+    seconds = lambda name: timings.get(name, UNKNOWN_SECONDS)
+    if not per_chunk:
+        return sorted(([name] for name in ids), key=lambda chunk: -seconds(chunk[0]))
+    classes = {}
+    for name in ids:
+        classes.setdefault(name.rsplit(".", 1)[0], []).append(name)
+    chunks = []
+    for names in classes.values():
+        current, total = [], 0.0
+        for name in sorted(names, key=lambda name: -seconds(name)):
+            if seconds(name) > ALONE_SECONDS:
+                chunks.append([name])
+                continue
+            if current and total + seconds(name) > CHUNK_SECONDS:
+                chunks.append(current)
+                current, total = [], 0.0
+            current.append(name)
+            total += seconds(name)
+        if current:
+            chunks.append(current)
+    return sorted(chunks, key=lambda chunk: -sum(seconds(name) for name in chunk))
+
+
+def python_tests(ids, strict=False, env=None, timings=None):
+    """The ids in chunks (CHECK_CHUNKS=0: one test per process), on all cores but two (CHECK_JOBS sets another count).
+    A failed chunk prints its output and its tests run again one per process, and those runs decide, so a test that
+    leaks state into its neighbours is no false red; strict skips the second run and fails with the chunk's output.
+    TIMINGS (name -> seconds) picks the chunks and takes the new times of the tests that passed. Measured on ten
+    cores: eight workers finish in the time of the longest chunk."""
+    timings = {} if timings is None else timings
+    counter = itertools.count()
+    with tempfile.TemporaryDirectory() as scratch:
+        def one(chunk):
+            record = os.path.join(scratch, "%d.json" % next(counter))
+            passed, output, took = command([sys.executable, "-c", RUNNER, *chunk], dict(env or os.environ, CHECK_TIMINGS=record))
+            return chunk, passed, output, took, read_json(record)
+        started = time.time()
+        chunks = chunked(ids, timings, os.environ.get("CHECK_CHUNKS") != "0")
+        with ThreadPoolExecutor(max_workers=int(os.environ.get("CHECK_JOBS") or max(2, (os.cpu_count() or 4) - 2))) as pool:
+            results = list(pool.map(one, chunks))
+        took = {name: seconds for _, _, _, _, times in results for name, seconds in times.items()}
+        failed, retried = [], []
+        for chunk, passed, output, _, _ in results:
+            if passed:
+                continue
+            if strict:
+                failed.append(output)
+                continue
+            if len(chunk) > 1:
+                print("chunk of %d tests failed, its tests run again one by one:\n%s" % (len(chunk), output.strip()[-3000:]), flush=True)
+            alone = [(name, *one([name])[1:3]) for name in chunk]
+            failed += [output for _, passed_alone, output in alone if not passed_alone]
+            if all(passed_alone for _, passed_alone, _ in alone):  # else the chunk's red is explained by the test that failed
+                retried += [name for name, _, _ in alone]
+    bad = {name for chunk, passed, _, _, _ in results if not passed for name in chunk}  # a time from a failing chunk is no guide
+    timings.update({name: seconds for name, seconds in took.items() if name not in bad})
+    slowest = sorted(took.items(), key=lambda item: -item[1])[:3]
+    note = "%d tests in %d processes, slowest %s" % (len(ids), len(chunks), ", ".join("%s %.0fs" % (name.rsplit(".", 1)[1], seconds) for name, seconds in slowest))
     if retried:
         note += "; passed only when run alone: " + ", ".join(name.rsplit(".", 1)[1] for name in retried)
-    return not failed, "\n".join(output for _, output in failed), time.time() - started, note
+    return not failed, "\n".join(failed), time.time() - started, note
+
+
+def engine_tests(ids, strict=False):
+    """python_tests in the cached environment, the warm-up and the recorded times included."""
+    started = time.time()
+    cache = cache_dir()
+    env = engine_env(cache)
+    warm(env)
+    path = os.path.join(cache, "timings.json")
+    timings = read_timings(path)
+    passed, output, _, note = python_tests(ids, strict, env, timings)
+    with tempfile.NamedTemporaryFile("w", dir=cache, delete=False, encoding="utf-8") as file:
+        json.dump(timings, file)
+    os.replace(file.name, path)
+    return passed, output, time.time() - started, note
 
 
 def selector():
@@ -163,7 +327,12 @@ def selector():
         "tests/test_board.py": ("board",),
         "skills/swarm/scripts/verify.py": ("board", "verify"),
         "hooks/graph.test.tsx": ("types", "units"),
-        "hooks/register.test.tsx": ("types", "host"),
+        "hooks/register.test.tsx": ("types", "host", "validate"),
+        "hooks/register.pane.test.tsx": ("types", "host", "validate"),
+        "hooks/register.milestone.test.tsx": ("types", "host", "validate"),
+        "hooks/register.guard.test.tsx": ("types", "host", "validate"),
+        "hooks/register.handback.test.tsx": ("types", "host", "validate"),
+        "hooks/register.fixtures.tsx": ("types", "host", "validate"),
         "hooks/register.tsx": ("types", "units", "host", "validate"),
         "skills/swarm/SKILL.md": ("validate",),
     }
@@ -189,7 +358,7 @@ def selector():
     orig_cmd = globals()["command"]
     calls = {"n": 0}
     try:
-        def flaky_cmd(_args):
+        def flaky_cmd(_args, _env=None):
             calls["n"] += 1
             return (calls["n"] > 1, "flaky", 0.01)
         globals()["command"] = flaky_cmd
@@ -229,7 +398,45 @@ def selector():
             wrong.append("changed() left out %s" % sorted(missing))
     finally:
         globals().update(held)
+    wrong += cache_cases()
     return not wrong, "\n".join(wrong), time.time() - started
+
+
+def cache_cases() -> list:
+    """cache_dir uses <base>/swarm-checks-<uid> only when it is private_dir as found; read_timings drops bad times."""
+    wrong = []
+    if not hasattr(os, "getuid"):
+        return wrong
+    with tempfile.TemporaryDirectory() as base, contextlib.redirect_stderr(io.StringIO()):
+        path = os.path.join(base, "swarm-checks-%d" % os.getuid())
+        if cache_dir(base) != path or not private_dir(path):
+            wrong.append("cache_dir did not make a private folder where none was")
+        os.chmod(path, 0o700)
+        if cache_dir(base) != path:
+            wrong.append("cache_dir passed over its own 0700 folder")
+        os.chmod(path, 0o777)
+        if cache_dir(base) == path:
+            wrong.append("cache_dir used a folder others can write")
+        os.rmdir(path)
+        target = os.path.join(base, "elsewhere")
+        os.mkdir(target, 0o700)
+        os.symlink(target, path)
+        if cache_dir(base) == path:
+            wrong.append("cache_dir used a link to a folder")
+        os.unlink(path)
+        open(path, "w").close()
+        if cache_dir(base) == path:
+            wrong.append("cache_dir used a file in the folder's place")
+        timings = os.path.join(base, "timings.json")
+        with open(timings, "w", encoding="utf-8") as file:
+            json.dump({"a": 1.5, "b": "slow", "c": True, "d": -1, "e": None}, file)
+        if read_timings(timings) != {"a": 1.5}:
+            wrong.append("read_timings kept %r" % read_timings(timings))
+        with open(timings, "w", encoding="utf-8") as file:
+            file.write("[1, 2")
+        if read_timings(timings) != {}:
+            wrong.append("read_timings trusted a damaged file")
+    return wrong
 
 
 def main(argv):
@@ -278,7 +485,7 @@ def main(argv):
     for check in [check for check in picked if check not in ids] + (["engine"] if engine else []):
         note = ""
         if check == "engine":
-            passed, output, took, note = python_tests([name for module in engine for name in ids[module]], strict=strict)
+            passed, output, took, note = engine_tests([name for module in engine for name in ids[module]], strict=strict)
             note = "%s: %s" % (" and ".join(engine), note)
         elif check == "selector":
             passed, output, took = selector()

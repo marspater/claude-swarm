@@ -25,6 +25,9 @@ def asking(args):
     args = [str(arg) for arg in args]
     if args[1:2] in (["post"], ["ready"], ["revise"]) and not {"--ask", "--no-ask"} & set(args):
         args.append("--no-ask")
+    # A new run is the user's to close (`close=user`): a test that is not about who closes lets the coordinator.
+    if args[1:2] == ["init"] and not any("close=" in arg for arg in args):
+        args.append("close=coordinator")
     return args
 
 

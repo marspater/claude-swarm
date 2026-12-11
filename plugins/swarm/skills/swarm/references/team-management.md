@@ -19,9 +19,9 @@ You are the coordinator. The roster in `<run>/members.json` is the team: who exi
 | `effort` | The effort, when it is not the type's default: `low`, `medium`, `high`, `xhigh` or `max` | You, at registration and before the spawn: a start whose effort differs from the roster is refused |
 | `model` | The model, when it is not the type's default: a family (`haiku`, `sonnet`, `opus`, `fable`, which starts the newest model of it), an exact model id, or `inherit` for this conversation's model (`Agent.model` only accepts family names, so for `inherit` or exact IDs register `model=` here and omit `model` or pass the matching family on `Agent` (for `inherit`, this conversation's own family) so the hook applies the exact target) | You, at registration and before the spawn: a start on another model than the roster's is refused |
 | `id` | The agent's address. Mentions are delivered to it | The hooks, when the agent starts. You, only when they are not loaded or missed it |
-| `killed` | `1`: removed for good | You |
+| `killed` | `1`: retired for good | You |
 
-A member's life: register, brief, spawn, record its id, work, `READY` (and `revise` then `READY` again after a change), then either wait until the run closes or be shut down.
+A member's life: register, brief, spawn (the hooks record its id), work, `READY` (and `revise` then `READY` again after a change), then either wait until the run closes or be shut down.
 
 Register every name before you post any brief, so a brief can name its neighbours and dependencies.
 
@@ -84,7 +84,7 @@ If it does not answer after it has been woken, stop its agent, then mark it.
 1. If it is only unreachable, try `BOARD retry <name>` once and wait for the next delivery.
 2. Check it has no live session, so two agents never hold one piece. If a retired member's agent is still alive (`running`, `pending`, or `waiting`), the Swarm pane's Attention tab (and a hook context notice after `replace` / `killed=1`) flags `retired-running`, and the spawn hook refuses spawning the replacement while any predecessor (or a killed member with overlapping `paths=`) is still active.
 3. `BOARD replace parser parser-2`, with `model=<m>` and `effort=<e>` when they should change. Escalating an investigator to Fable needs both: `model=fable effort=medium`. A worker that keeps failing verification goes one model up only when its `rework` item in `BOARD attention` offers it, with the command to run; the successor carries the piece's failure count. `BOARD replace` refuses an already-replaced member. Otherwise it marks parser `killed=1`, registers parser-2 with the same type, ownership, group and dependencies, moves every member that waited for parser onto parser-2, and posts parser-2 a brief: any shared brief that addressed parser and others (above the rest, whatever order they were posted in), parser's brief, plus the numbers of parser's posts and the instruction to read them first. When `handover=on` (the default for new runs), `replace` writes `<run>/handovers/parser-<n>.json` and builds parser-2's inherited block from that record (revision, remaining scope, open findings, next check, dead ends, and closing words); `init … handover=off` turns records off and keeps the legacy brief. To snapshot a member's state on request before replacing or ending work, run `BOARD handover <name>` (tool `action: "handover"` with `name`, or a member with `dead_ends`), which writes `<run>/handovers/<name>-<n>.json`.
-4. Spawn parser-2 as the type the command prints, and record its id.
+4. Spawn parser-2 as the type the command prints; record its id only if `BOARD status` shows none.
 
 A living member's model cannot be changed. Replacement is the only way.
 
@@ -107,7 +107,7 @@ After this conversation is compacted or Claude Code restarts, the board is the m
 
 1. Code changes: `VERIFY accept` has succeeded. Read-only work: the reports are in and cross-checked.
 2. Isolated runs: the integration worktree is removed by acceptance or by you; worker worktrees with unlanded work are either landed or reported to the user, never silently dropped.
-3. `BOARD read coordinator`, then `BOARD close`. The board refuses to close while posts addressed to you are unread. Delivery and monitoring stop. Close notes a pass that was never accepted, or that a later change voided; `BOARD export` shows such a pass as stale.
+3. A new run is the user's to close (`close=user`): it stays open for follow-ups until they type `/swarm-approve close`, and you do not ask for that. Their close ends the run even with scope left at a context ceiling, recorded as a partial end. Where the run's policy is `close=coordinator`, and the user has said they are finished: `BOARD read coordinator`, then `BOARD close`. The board refuses to close while posts addressed to you are unread. Delivery and monitoring stop. Close notes a pass that was never accepted, or that a later change voided; `BOARD export` shows such a pass as stale.
 4. Leave the run folder in place. It is the record, and `.swarm` ignores itself in git.
 
 Waiting members cost nothing, so there is no need to remove them before closing unless the user asks.
