@@ -1493,6 +1493,10 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
         }
       }
       const writes = bashWriteTargets(command, shellCwd, tmpDir ?? '')
+      // Refused for every member, before any target: such a command may be any command, writing anything.
+      if (writes.unnamed) {
+        return { deny: `@${memberName} ran a Bash command whose command name the guard cannot read: a variable, substitution or backquote as the command or git's subcommand (\`$X a\`, \`"$PYTHON" x.py\`, \`git $SUB a\`, \`find . -exec "$X" {} +\`), a built variable name before it (\`env "$X=1" git rm a\`), or a script built from a variable handed to \`bash -c\`, \`eval\`, a here-string, \`watch\`, \`flock -c\` or \`env -S\`. Nothing in it ran. Spell the command name (\`python3 x.py\`, not \`"$PYTHON" x.py\`) and type the script itself, not a variable that holds it.` }
+      }
       // Refused for every member: an unread target may be `.swarm/`, another member's claim or another worktree.
       if (writes.unreadable) {
         const askOutside = readOnlyAs(member) ? '' : `; ask for a file outside your paths= with \`BOARD post ${memberName} --ask --needs=<file>\``

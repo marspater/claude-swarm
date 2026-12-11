@@ -3596,6 +3596,39 @@ test('a turn whose only call queues the checks again is decided', () => {
   expect(turnOutcome(['board checks'])).toBe('decided')
 })
 
+test('bashWriteTargets: a command named only when the line runs is unnamed, whatever it writes', () => {
+  // The command word, git's subcommand or a command find runs holds an expansion; a wrapper assigns under a built name;
+  // or a script built from an expansion goes to a shell that parses it again (finding 2 of the PR 28 bug hunt).
+  for (const command of ['X=rm; $X ../other/file', '$X rm /tmp/o/a.ts', '${X} a', '"$X" a', '"${X}" a', '$(echo rm) -r src', '`echo rm` x',
+    '"$PYTHON" x.py', 'sudo "$X" a', 'nohup $X a', 'timeout 5 $X a', 'xargs $X < list', 'a | $X b', '{ $X a; }', '( $X a )', 'if $X; then :; fi',
+    'x=$(${X} a)', '$X=1', 'git $X a', 'git -C /x $X a', 'find . -exec "$X" {} +', 'find . -exec git $X {} +',
+    'env "$X=1" git rm a.ts', 'X=GIT_DIR env "$X=/p/.git" git rm a.ts', 'env "$X=1" rm a', 'find . -exec env "$X=1" git rm {} +',
+    `CMD='rm x'; bash -c "$CMD"`, 'bash -c "rm $F"', 'sh -c "$1" _ x', 'xargs sh -c "$X"', 'bash <<< "$X"', 'eval "$CMD"',
+    'command eval "$X"', 'watch "rm $X"', 'flock /tmp/l -c "rm $X"', 'flock -c "rm $X" /tmp/l', 'env -S "rm $X"']) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', true])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', true])
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', []])
+  }
+  // One unnamed statement leaves the whole line unreadable, whatever the others name.
+  const beside = bashWriteTargets('eval "$SETUP"; git rm a', '/project')
+  expect(beside.unnamed).toBe(true)
+  expect(beside.unreadable).toBe(true)
+  // A literal command, an expansion in an argument or an assignment's value, and a literal script stay as they were read.
+  for (const [command, targets, unreadable] of [['rm a', ['/project/a'], false], ['nice -n "$N" rm a', ['/project/a'], false],
+    ['sudo -u "$U" rm a', ['/project/a'], false], ['env -u "$V" rm a', ['/project/a'], false], ['X=1 env Y=$Z git rm a', ['/project/a'], false],
+    ['X=$(pwd) make', [], false], ['python3 x.py "$A"', [], false], ['echo $(date) > out', ['/project/out'], false],
+    ['if [ -n "$X" ]; then rm a; fi', ['/project/a'], false], ['case $X in a) rm a;; esac', ['/project/a'], false],
+    ['git commit -m "$M"', [], false], ['git -c "a=$B" status', [], false], ["eval 'rm a'", ['/project/a'], false],
+    ["bash -c 'rm \"$1\"' _ a", [], true], ['find src -name "$N" -delete', ['/project/src'], false], ['flock /tmp/l rm a', ['/project/a'], false],
+    ['rm "$F"', [], true], ['git rm "$F"', [], true]] as const) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', unreadable])
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', targets])
+  }
+})
+
 test('bashWriteTargets: a git pathspec with a quoted glob or an escape writes the folder before it, as a whole', () => {
   // Each result property is asserted on its own, labelled with the command.
   const expectTree = (command: string, folder: string) => {

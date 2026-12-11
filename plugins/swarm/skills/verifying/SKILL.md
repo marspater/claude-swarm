@@ -52,6 +52,8 @@ The Apple and glass rules its redline checks are in `<plugin>/skills/design-craf
 
 ## Verify the integrated behavior
 
+Type each command you run with its name spelled out (`python3 x.py`, not `"$PYTHON" x.py`), and a script as text, not a variable handed to `bash -c` or `eval`: the write guard refuses a command it cannot name. When a check command you were given names its program through a variable, run the program by name.
+
 Your agent definition gives the order: design checks first, then exactly the coordinator's candidate command. A worker's rerun request may still find problems, but only the candidate's command records a pass, and the board takes `outcome` `pass` for no other. A candidate that could not be tested gets `outcome` `blocked`, with the command, the decisive output, and what would unblock it in `note`. When a candidate is on the table, give its id in `candidate`: a verdict that names none is taken as answering the candidate you last ran `verify.py test` on and have not yet given a verdict on, else the one the latest request you read names. A verdict on a candidate the coordinator has since replaced leaves the new one's test and pass alone; its fail withdraws a worker's newer `READY` only when you have read it and the verdict names no candidate and follows no test of yours.
 
 When the candidate's checks ran detached, the board woke you on green and the CANDIDATE post holds the results. Run no check and no `verify.py test` (it is refused there). Review the diff, the `READY` reports and the results, name each waived check in the pass `note`, and post your verdict. A check that failed never reaches you: the board routed it to the owner or the coordinator. With `detached_checks=off`, the flow above applies.
