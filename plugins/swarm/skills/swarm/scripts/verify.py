@@ -2760,9 +2760,9 @@ def settle_left(record: "dict[str, Any]", project: Path, root: Path) -> None:
         record["left"] = standing_left(record["left"], project)
     except GitTimeout:
         return
-    for info in list(record["left"].values()):
-        if is_unread(info):
-            note_left(record, project, root, str(info.get("command")))
+    unread = [str(info.get("command")) for info in record["left"].values() if is_unread(info)]
+    for command in unread:  # note_left writes to record["left"]: the commands are taken off it first
+        note_left(record, project, root, command)
 
 
 def probe_output_left(run: Path, project: Path) -> "dict[str, Any]":

@@ -2,7 +2,7 @@
 // as the shell runs it. Needs the engine only for the file system and git.
 import type { EngineInterface } from 'claude-code'
 
-import { ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMAND_CAP, COMMITTING, isOverlong, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, QUOTED_CHAR, QUOTED_LITERALS, quoteEnd, RUNNERS, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, SOURCES_FILE, STARTUP_ENV, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
+import { ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMAND_CAP, COMMITTING, isOverlong, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, QUOTED_CHAR, QUOTED_LITERALS, guardedQuoteEnd, RUNNERS, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, SOURCES_FILE, STARTUP_ENV, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
 import { pathCovers, type Roster } from './roster'
 
 export function normalizePath(p: string): string {
@@ -1561,13 +1561,15 @@ const STARTUP_FILE = /--(?:rcfile|init-file)(?![\w-])/
 // Text that has the shell read a file this cannot see, which may set any variable, a Git one included: a sourced file
 // (`source x`, `. x`), a BASH_ENV or ENV file, or a start-up file named to a shell.
 const READS_FILE: readonly RegExp[] = [SOURCES_FILE, STARTUP_ENV, STARTUP_FILE]
-// A word whose part before its first `=` (all of it, when it has none) holds an expansion or a part left unread (UNREAD):
-// the variable it names is built when the line runs. Matches "$G=/x", "${G}", "`n`=1"; rejects "GIT_DIR=/x", "x=$y" and "-v".
-// https://regex101.com/?flavor=javascript&regex=%5E%5B%5E%3D%5D%2A%5B%24%60%5Cu0002%5D&flags=gm&testString=%24G%3D%2Fx%0A%24%7BG%7D%0A%60n%60%3D1%0AGIT_DIR%3D%2Fx%0Ax%3D%24y%0A-v
-const BUILT_NAME = /^[^=]*[$`\u0002]/
-// A word that holds an expansion or a part left unread (UNREAD). Matches "$cmd" and "`x`"; rejects "git rm a".
-// https://regex101.com/?flavor=javascript&regex=%5B%24%60%5Cu0002%5D&flags=gm&testString=%24cmd%0A%60x%60%0Agit%20rm%20a
-const EXPANDS = /[$`\u0002]/
+// A shell expansion in a word: matches "$cmd" and "`x`"; rejects "git rm a".
+const EXPANSION = /[$`]/
+/** Whether WORD holds an expansion or a part left unread (UNREAD). */
+const expands = (word: string): boolean => EXPANSION.test(word) || word.includes(UNREAD)
+/**
+ * Whether the part of WORD before its first `=` (all of it, when it has none) expands, so the variable it names is built
+ * when the line runs: "$G=/x", "${G}", "`n`=1"; not "GIT_DIR=/x", "x=$y" or "-v".
+ */
+const isBuiltName = (word: string): boolean => expands(word.split('=', 1)[0] ?? '')
 // The builtins that set the variables their operands name: `export $G=/x`, `declare -x "$G"`, `read $G`.
 const SETS_NAMED: ReadonlySet<string> = new Set(['export', 'declare', 'typeset', 'local', 'readonly', 'read', 'mapfile', 'readarray', 'getopts', 'let'])
 // printf's option whose value names the variable it sets.
@@ -1576,13 +1578,13 @@ const PRINTF_VARIABLE = '-v'
 type BuiltVariable = (words: readonly string[], at: number) => boolean
 const BUILT_VARIABLES: readonly BuiltVariable[] = [
   // An assignment or a command whose name is built: `$G=/x` in an eval'd script, `env "$G=/x" git …`, `$CMD git rm a`.
-  (words, at) => words.slice(0, at + 1).some(word => BUILT_NAME.test(word)),
-  (words, at) => SETS_NAMED.has(words[at] ?? '') && words.slice(at + 1).some(word => !word.startsWith('-') && BUILT_NAME.test(word)),
+  (words, at) => words.slice(0, at + 1).some(word => isBuiltName(word)),
+  (words, at) => SETS_NAMED.has(words[at] ?? '') && words.slice(at + 1).some(word => !word.startsWith('-') && isBuiltName(word)),
   // `printf -v "$G" …` and `printf -v$G …`.
   (words, at) => words[at] === 'printf' && words.some((word, k) => k > at &&
-    (word === PRINTF_VARIABLE ? BUILT_NAME.test(words[k + 1] ?? '') : word.startsWith(PRINTF_VARIABLE) && BUILT_NAME.test(word.slice(PRINTF_VARIABLE.length)))),
+    (word === PRINTF_VARIABLE ? isBuiltName(words[k + 1] ?? '') : word.startsWith(PRINTF_VARIABLE) && isBuiltName(word.slice(PRINTF_VARIABLE.length)))),
   // eval of anything expanded runs a script built when the line runs.
-  (words, at) => words[at] === 'eval' && words.slice(at + 1).some(word => EXPANDS.test(word)),
+  (words, at) => words[at] === 'eval' && words.slice(at + 1).some(word => expands(word)),
 ]
 /**
  * Whether SCRIPT may change the environment in a way no word of it names: a variable set under a built name, or a file
@@ -1744,7 +1746,7 @@ function afterQuoted(text: string, i: number): number {
     return nl < 0 ? text.length : nl + 1
   }
   if (ch === '\\') return i + 1 < text.length ? i + 2 : -1
-  if (ch === '"') return endPlusOne(quoteEnd(text, i))
+  if (ch === '"') return endPlusOne(guardedQuoteEnd(text, i))
   if (ch === '$' && text[i + 1] === "'") return endPlusOne(ansiQuoteEnd(text, i + 1))
   if (ch === "'") return endPlusOne(text.indexOf("'", i + 1))
   return i

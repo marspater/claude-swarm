@@ -119,7 +119,7 @@ const arithScan = (command: string, i: number): number => {
   for (let j = i + 2; j < command.length; j++) {
     const ch = command[j]
     if (ch === '\\') j++
-    else if (ch === '"') j = quoteClose(command, j)
+    else if (ch === '"') j = quoteEnd(command, j)
     else if (ch === "'") j = command[j - 1] === '$' && !escaped(command, j - 1) ? ansiQuoteEnd(command, j) : command.indexOf("'", j + 1)
     else if (ch === '$' || ch === '`') j = expansionEnd(command, j) ?? j
     else if (ch === '(') depth++
@@ -163,8 +163,8 @@ const expansionEnd = (command: string, i: number, inDouble = false): number | un
 }
 
 /** Index of the quote closing the double quote at `i`, or -1: escapes, `${…}`, substitutions and arithmetic inside it are stepped over. */
-export const quoteEnd = (command: string, i: number): number => guardedRead(command, () => quoteClose(command, i), () => -1)
-const quoteClose = (command: string, i: number): number =>
+export const guardedQuoteEnd = (command: string, i: number): number => guardedRead(command, () => quoteEnd(command, i), () => -1)
+const quoteEnd = (command: string, i: number): number =>
   noCloserAfter(command, i, '"') ? -1 : nested(command, i, () => quoteScan(command, i))
 const quoteScan = (command: string, i: number): number => {
   for (let j = i + 1; j < command.length; j++) {
@@ -194,7 +194,7 @@ const braceScan = (command: string, from: number, inDouble: boolean): number => 
       depth++
       j++
     } else if (ch === '"') {
-      j = quoteClose(command, j)
+      j = quoteEnd(command, j)
       if (j < 0) return -1
     } else if (ch === "'" && !inDouble) {
       j = command[j - 1] === '$' && !escaped(command, j - 1, from) ? ansiQuoteEnd(command, j) : command.indexOf("'", j + 1)
@@ -396,7 +396,7 @@ const parenScan = (command: string, from: number): number => {
       j = braceEnd(command, j + 2)
       if (j < 0) return -1
     } else if (ch === '"' || ch === '`') {
-      j = ch === '"' ? quoteClose(command, j) : tickEnd(command, j)
+      j = ch === '"' ? quoteEnd(command, j) : tickEnd(command, j)
       if (j < 0) return -1
     } else if (ch === '(') {
       // A pattern may open with `(`, as in `(a|b)`, which nests nothing.
@@ -597,7 +597,7 @@ function statementsOf(command: string): Statement[] {
       // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5B%5Cs%28%7B%21%5D%7C%28%3F%3Athen%7Cdo%7Celse%7Celif%7Cif%7Cwhile%7Cuntil%7Ctime%29%5Cb%29%2A%24&flags=gm&testString=then%20%28%20%0Aecho%20done%20%7C%20
       const leadFrom = Math.max(start, commandStart)
       const atCommand = word !== undefined && leadFrom !== leadFailedFrom &&
-        /^(?:[\s({!]|(?:then|do|else|elif|if|while|until|time)\b)*$/.test(command.slice(leadFrom, i).replace(/\\\n/g, ''))
+        /^(?:[\s({!]|(?:then|do|else|elif|if|while|until|time)\b)*$/.test(command.slice(leadFrom, i).replaceAll('\\\n', ''))
       if (word !== undefined && !atCommand) leadFailedFrom = leadFrom
       if (word === 'in' && kase?.state === 'word') kase.state = 'pattern'
       else if (word === 'esac' && kase && (kase.state === 'pattern' || atCommand)) close('case')
@@ -1081,7 +1081,7 @@ function closing(text: string): { text: string; closes: number } {
       kept += text.slice(i, stop)
       i = stop - 1
     } else if (ch === '"') {
-      const end = quoteClose(text, i)
+      const end = quoteEnd(text, i)
       const stop = end < 0 ? text.length : end + 1
       kept += text.slice(i, stop)
       i = stop - 1
