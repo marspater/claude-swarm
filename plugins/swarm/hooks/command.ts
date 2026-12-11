@@ -1191,11 +1191,12 @@ function pythonRuns(args: readonly string[], file: string, input: string, includ
 }
 type PythonRun = 'script' | 'other' | 'reader' | undefined
 type OptionStep = { readonly ends: true; readonly how: PythonRun } | { readonly ends: false; readonly next: number; readonly inspects: boolean }
+const ESCAPED_DOT = String.raw`\.`
 // FILE as a path's own part, never the tail of another name: a test run of `tests/test_verify.py -k checks`, or an
 // edit of `dashboard.py`, was refused as the engine itself (found 2026-12-10). For "board.py": matches "/p/board.py",
 // "open('board.py')" and "board.py.bak"; rejects "test_board.py", "dashboard.py" and "board.pyc".
 // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5Cw.-%5D%29board%5C.py%28%3F%21%5B%5Cw-%5D%29&flags=gm&testString=%2Fp%2Fboard.py%0Aopen%28%27board.py%27%29%0Aboard.py.bak%0Atest_board.py%0Adashboard.py%0Aboard.pyc
-const namesPart = (text: string, file: string): boolean => new RegExp(`(?<![\\w.-])${file.replace('.', '\\.')}(?![\\w-])`).test(text)
+const namesPart = (text: string, file: string): boolean => new RegExp(String.raw`(?<![\w.-])${file.replace('.', ESCAPED_DOT)}(?![\w-])`).test(text)
 function namesFile(words: readonly string[], file: string): boolean {
   return words.some(word => namesPart(word, file))
 }

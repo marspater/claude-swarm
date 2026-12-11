@@ -979,7 +979,8 @@ export type FallbackDenial = 'limit' | 'checks' | 'approve'
  * reader that throws refuses. A conversation with no run has no limit to set and no checks to run, so it is refused
  * only `approve`: one read as such, or, when the reader throws, text that names the engine and approve as words.
  */
-export function fallbackBashDenial(command: string, hasRun: boolean, isCoordinator: boolean, readers: FallbackReaders = { mayLimit, runsVerifyChecks, runsBoardApprove }): FallbackDenial | undefined {
+const READERS: FallbackReaders = { mayLimit, runsVerifyChecks, runsBoardApprove }
+export function fallbackBashDenial(command: string, hasRun: boolean, isCoordinator: boolean, readers: FallbackReaders = READERS): FallbackDenial | undefined {
   const reads = (read: (text: string) => boolean, onThrow: boolean): boolean => {
     try {
       return read(command)
@@ -1004,20 +1005,25 @@ export function runsBoardApprove(command: string): boolean {
   for (const { text, words, script } of statements) {
     if (boardCalls(text).some(call => call.action === 'approve')) return true
     const { at: scriptAt, ambiguous } = findScriptAt(words, file, BOARD_PY, expand)
-    if (scriptAt >= 0) {
-      const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
-      if ((expand(action).includes('approve') || SPELLED.test(action) || action.includes(UNREAD) ||
-          boardActionHidden(words, scriptAt, 'approve', expand)) &&
-          launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
-    } else {
-      const named = words.some(word => expand(word).includes('approve')) || APPROVE_WORD.test(text)
-      if (((ambiguous || (runsModule(words, 'board', expand) && (named || mayHideAction(words)))) && launches(words, file, script) !== undefined) ||
-          (named && launches(words, file, script))) {
-        return true
-      }
-    }
+    const runs = scriptAt >= 0
+      ? approveAtScript(words, scriptAt, file, expand)
+      : approveUnnamed(text, words, script, ambiguous, file, expand)
+    if (runs) return true
   }
   return false
+}
+// The script found at SCRIPT_AT: its action is approve, or may be, and the statement launches it.
+function approveAtScript(words: readonly string[], scriptAt: number, file: string, expand: (word: string) => string[]): boolean {
+  const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
+  return (expand(action).includes('approve') || SPELLED.test(action) || action.includes(UNREAD) ||
+      boardActionHidden(words, scriptAt, 'approve', expand)) &&
+      Boolean(launches(words.map((word, i) => i === scriptAt ? file : word), file))
+}
+// No script word found: an ambiguous one, or `-m board`, with approve named or hidden, or approve named in a launch.
+function approveUnnamed(text: string, words: readonly string[], script: string, ambiguous: boolean, file: string, expand: (word: string) => string[]): boolean {
+  const named = words.some(word => expand(word).includes('approve')) || APPROVE_WORD.test(text)
+  return ((ambiguous || (runsModule(words, 'board', expand) && (named || mayHideAction(words)))) && launches(words, file, script) !== undefined) ||
+    (named && Boolean(launches(words, file, script)))
 }
 
 // Why `verify.py … checks` is refused to every agent: the board's checks waiter alone runs it, with the token it queued.

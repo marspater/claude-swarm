@@ -2557,6 +2557,43 @@ def start_contexts(candidate):
     return ("checks",) if candidate.get("mode") == "shared" else ("apart", "checks")
 
 
+def read_start_record(path: Path, head: str) -> dict:
+    """The start measurements recorded at PATH for commit HEAD, both contexts present; an empty record for any other
+    commit or an unreadable file."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        record = {}
+    if not isinstance(record, dict) or record.get("head") != head or not isinstance(record.get("checks"), dict):
+        record = {"head": head, "checks": {}}
+    if not isinstance(record.get("apart"), dict):
+        record["apart"] = {}
+    return record
+
+
+def stale_start(record: dict, command: str, apart) -> bool:
+    """COMMAND is measured again: one measured elsewhere or before contexts were recorded (a pass in a throwaway
+    checkout is none in the user's folder); a `brief` entry, which says what the folder was like at one plan and is no
+    base for any comparison (kept, a check moved to --quick-check was never measured in full, and one put right still
+    read as failing: found 2026-12-10); one that left files behind, until it leaves none; and one skipped for an edited
+    folder, which may be clean now."""
+    context = "apart" if command in apart else "checks"
+    entry = record[context].get(command)
+    return bool(not isinstance(entry, dict) or entry.get("where") != START_WHERE[context] or entry.get("brief")
+                or entry.get("changed") or entry.get("edited"))
+
+
+def brief_start_check(folder, command: str, log, output_dir, root, links, left: list) -> dict:
+    """One of the plan's other checks, measured within the time LEFT[0] still holds of FULL_START_TIMEOUT (spent here),
+    or skipped when none is left: a `brief` entry either way."""
+    if left[0] < 1:
+        return {"skipped": "the checks before it used the time a plan gives them", "brief": True}
+    began = time.monotonic()
+    entry = {**start_check(folder, command, log, output_dir, root, links, left[0]), "brief": True}
+    left[0] -= time.monotonic() - began
+    return entry
+
+
 def start_checks(run, project, commands, onto=None, apart=(), symlinks=(), full=()):
     """Each quick check, run once in PROJECT on the commit the run starts from, before any member's work: {command:
     {"exit": code, "log": path, "digest": d} or {"skipped": why}} under that commit's id. The commands in APART (the
@@ -2575,14 +2612,7 @@ def start_checks(run, project, commands, onto=None, apart=(), symlinks=(), full=
     if why:  # nothing measured stands for the base: not recorded under it, and asked again by the next plan
         return {"head": head, "checks": {command: {"skipped": why} for command in commands}}
     path = run / START_FILE
-    try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        record = {}
-    if not isinstance(record, dict) or record.get("head") != head or not isinstance(record.get("checks"), dict):
-        record = {"head": head, "checks": {}}
-    if not isinstance(record.get("apart"), dict):
-        record["apart"] = {}
+    record = read_start_record(path, head)
     logs = run / "checks"
     logs.mkdir(exist_ok=True)
     # One output folder for the sequence, as `test` gives a candidate's checks one: what a check leaves there for the
@@ -2596,14 +2626,10 @@ def start_checks(run, project, commands, onto=None, apart=(), symlinks=(), full=
             log = logs / ("start-%s-%s%s.log" % (head[:12], hashlib.sha256(command.encode()).hexdigest()[:10],
                                                  "-apart" if context == "apart" else ""))
             previous = record[context].get(command) or {}
-            if command not in full:
-                entry = start_check(folder, command, log, output_dir, root, links)
-            elif left[0] < 1:
-                entry = {"skipped": "the checks before it used the time a plan gives them", "brief": True}
+            if command in full:
+                entry = brief_start_check(folder, command, log, output_dir, root, links, left)
             else:
-                began = time.monotonic()
-                entry = {**start_check(folder, command, log, output_dir, root, links, left[0]), "brief": True}
-                left[0] -= time.monotonic() - began
+                entry = start_check(folder, command, log, output_dir, root, links)
             entry["where"] = START_WHERE[context]
             # What a check left in the folder is still there: its entry stands until the folder is clean again. (A
             # throwaway checkout is new at each plan: one edited there was edited by a command before it.)
@@ -2611,17 +2637,7 @@ def start_checks(run, project, commands, onto=None, apart=(), symlinks=(), full=
                                         else entry)
             return record[context][command]
 
-        def stale(command):
-            # Measured again: one measured elsewhere or before contexts were recorded (a pass in a throwaway checkout
-            # is none in the user's folder); a `brief` entry, which says what the folder was like at one plan and is no
-            # base for any comparison (kept, a check moved to --quick-check was never measured in full, and one put
-            # right still read as failing: found 2026-12-10); one that left files behind, until it leaves none; and one
-            # skipped for an edited folder, which may be clean now.
-            context = "apart" if command in apart else "checks"
-            entry = record[context].get(command)
-            return (not isinstance(entry, dict) or entry.get("where") != START_WHERE[context] or entry.get("brief")
-                    or entry.get("changed") or entry.get("edited"))
-        todo = [command for command in commands if stale(command)]
+        todo = [command for command in commands if stale_start(record, command, apart)]
         root = (repository(project) or (project,))[0]
         for command in todo:
             if command not in apart:

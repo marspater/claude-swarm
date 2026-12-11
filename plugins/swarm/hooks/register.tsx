@@ -2045,7 +2045,8 @@ async function refresh($: EngineInterface): Promise<void> {
       silentSince = since
     }
     if (epoch !== generation || isEnding) return
-    const nextCoordStatus = state.closed ? 'closed' : coordinating ? 'coordinating' : IDLE
+    const openCoordStatus = coordinating ? 'coordinating' : IDLE
+    const nextCoordStatus = state.closed ? 'closed' : openCoordStatus
     const coord = full.members.find(m => m.role === 'coordinator')
     const coordChanged = coord !== undefined && coord.status !== 'killed' && coord.status !== nextCoordStatus
     if (coordChanged) {
@@ -2330,6 +2331,15 @@ async function refresh($: EngineInterface): Promise<void> {
       ].filter(Boolean).join(',')
       const wake = { member: 'coordinator', trigger: wakeNext, source }
       wakeSource = source
+      // A wake that woke nobody: what it marked told is owed again.
+      const untell = (): void => {
+        noticeHold = 0
+        wakeNext = wakeSource = ''
+        if (askRelay && relayHinted === keyToRelay) relayHinted = told.relayHinted
+        if (answerThrough && hinted === answerThrough) hinted = told.hinted
+        if (askSpawn && spawnTold === spawnKey) spawnTold = prevSpawnTold
+        if (askIdle && idleTold === quietReport?.key) idleTold = prevIdleTold
+      }
       void $.prompt.submit({ text: `Swarm: ${heading}\nRun: ${full.title.replace(/\s+/g, ' ')}\n${notices.join('\n\n')}` })
         .then(result => {
           // Logged once the prompt is taken: one dropped or refused woke nobody.
@@ -2340,22 +2350,12 @@ async function refresh($: EngineInterface): Promise<void> {
           noticeFailures = noticeRetry = 0
           // An explicit drop can mean the user stopped the session. Leave the notice on the board.
           if (result.drop) {
-            noticeHold = 0
-            wakeNext = wakeSource = ''
-            if (askRelay && relayHinted === keyToRelay) relayHinted = told.relayHinted
-            if (answerThrough && hinted === answerThrough) hinted = told.hinted
-            if (askSpawn && spawnTold === spawnKey) spawnTold = prevSpawnTold
-            if (askIdle && idleTold === quietReport?.key) idleTold = prevIdleTold
+            untell()
             $.ui.toast('Swarm was unable to notify the coordinator. Check the board for pending work.')
           }
         }).catch(() => {
           if (epoch !== generation) return
-          noticeHold = 0
-          wakeNext = wakeSource = ''
-          if (askRelay && relayHinted === keyToRelay) relayHinted = told.relayHinted
-          if (answerThrough && hinted === answerThrough) hinted = told.hinted
-          if (askSpawn && spawnTold === spawnKey) spawnTold = prevSpawnTold
-          if (askIdle && idleTold === quietReport?.key) idleTold = prevIdleTold
+          untell()
           if (++noticeFailures >= WAKE_ATTEMPTS) {
             noticeFailures = 0
             $.ui.toast('Swarm was unable to notify the coordinator. Check the board for pending work.')
@@ -3928,9 +3928,10 @@ async function control($: EngineInterface, dir: string, ...steps: string[][]): P
         logEvent($, dir, REFUSED, { member: 'user', tool: `pane ${args[0] ?? ''}`, why: clipPlain(clean(result.stderr).trim().split('\n')[0] ?? '', WHY_CHARS) })
         const why = await pausedWhy($, dir)
         const raise = steps[0]![0]
+        const failed = wordFor(CONTROL_FAILED, args[0]) ?? `the board's ${args[0]} command failed`
         $.ui.toast(index
           ? await stillPaused($, dir, steps[0]!, why || (wordFor(RAISE_LEFT_PAUSED, raise) ?? 'ask the coordinator why.'))
-          : `Swarm: ${wordFor(CONTROL_FAILED, args[0]) ?? `the board's ${args[0]} command failed`}. ${why || 'Ask the coordinator why.'}`)
+          : `Swarm: ${failed}. ${why || 'Ask the coordinator why.'}`)
         break
       }
     }
@@ -4235,6 +4236,8 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
 const when = <T,>(on: unknown, ...items: T[]): T[] => on ? items : []
 // The views of the board the coordinator's `read` may ask for, beside its unread posts.
 const READ_VIEWS: readonly string[] = ['--headers', '--all']
+// The views as the board tool's options are written: ["--headers"] and ["--all"].
+const READ_VIEW_OPTIONS = READ_VIEWS.map(view => `["${view}"]`).join(' and ')
 // The coordinator drives the run this conversation owns, or makes one with init.
 async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   const { action } = e
@@ -4276,7 +4279,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   // tool gave every report in full (seen 2026-12-07: one refused step, then the full reports).
   const isReadView = action === 'read' && Array.isArray(options) && options.length === 1 && READ_VIEWS.includes(options[0] ?? '')
   if (action === 'read' && !isReadView && (!Array.isArray(options) || options.length)) {
-    return { deny: `read takes no options, or one of ${READ_VIEWS.map(view => `["${view}"]`).join(' and ')}.` }
+    return { deny: `read takes no options, or one of ${READ_VIEW_OPTIONS}.` }
   }
   const allowRaise = action === 'limit' || action === 'milestone'
   if (isMilestoneNext && options.length > 0) {
@@ -5944,7 +5947,8 @@ export const register: Register = on => {
     // its stderr line alone: the approval line stdout may still hold is no success.
     const said = clean(res.exitCode === 0 ? res.stdout : res.stderr).trim().split('\n').filter(Boolean).join(' · ')
     const outcome = res.exitCode === 0 ? APPROVED[arg] : APPROVAL_FAILED[arg]
-    $.ui.toast(`Swarm: ${said ? `${outcome.lead}${said}` : outcome.silent}`)
+    const told = said ? `${outcome.lead}${said}` : outcome.silent
+    $.ui.toast(`Swarm: ${told}`)
     void refresh($)
     return {}
   })
@@ -7037,12 +7041,18 @@ export const register: Register = on => {
                 {isPlainAsk && isDriven && pillButton($, e, {
                   key: `attention-ask-${itemKey}`,
                   label: item.member === 'coordinator' ? 'Tell coordinator' : 'Ask coordinator to handle',
-                  onPress: () => ask(`Swarm: Needs your attention\n${item.text}${item.seq ? ` It is board post #${item.seq}: read it with the board's show --post=${item.seq}.` : ''} Deal with it now, or tell the user why it stands.`),
+                  onPress: () => {
+                    const where = item.seq ? `It is board post #${item.seq}: read it with the board's show --post=${item.seq}. ` : ''
+                    return ask(`Swarm: Needs your attention\n${item.text} ${where}Deal with it now, or tell the user why it stands.`)
+                  },
                 })}
                 {item.kind === 'rework' && isDriven && pillButton($, e, {
                   key: `attention-rework-${itemKey}`,
                   label: 'Ask coordinator to intervene',
-                  onPress: () => ask(`Swarm: @${item.member} keeps failing verification\n${item.text}${item.seq ? ` (board post #${item.seq})` : ''}`),
+                  onPress: () => {
+                    const where = item.seq ? ` (board post #${item.seq})` : ''
+                    return ask(`Swarm: @${item.member} keeps failing verification\n${item.text}${where}`)
+                  },
                 })}
               </Box>
               )}
@@ -7613,7 +7623,7 @@ export const register: Register = on => {
     // First that holds names the run's state; an open, unpaused run says what it waits for, else what its members do.
     const headerState = ([
       [shown.isClosed, 'Closed'],
-      [shown.isPaused, <Text color="warning" weight="medium">Paused</Text>],
+      [shown.isPaused, <Text key="paused" color="warning" weight="medium">Paused</Text>],
     ] as const).find(([holds]) => holds)?.[1] ?? waitSummary ?? activeSummary
     // Why a paused run stays paused, said only where this conversation drives it and Resume run is not the step.
     const pauseReason = !shown.isClosed && isDriven && pause?.key !== 'other' ? pauseText : undefined

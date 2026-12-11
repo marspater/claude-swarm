@@ -3373,6 +3373,24 @@ def disputers(finding):
             if kind == "disputed" and seq < finding["judged"].get(owner, 0)]
 
 
+def upstream_block(dep: str, member: dict, members: dict, posts: list, ready, held) -> "str | None":
+    """Why DEP, which MEMBER waits on, holds it up, or None when it does not (yet)."""
+    upstream = members.get(dep, {})
+    if not upstream:
+        return "is missing"
+    if upstream.get("killed"):
+        return "was retired"
+    if upstream.get("paused"):
+        return "is paused: %s" % upstream["paused"]
+    if unreachable(dep, members, posts):
+        return "is unreachable"
+    if ignored(dep, members, posts):
+        return "is ignoring its mentions"
+    if "id" not in upstream and "id" in member and runnable(dep, members, posts, ready, held):
+        return "was never started"
+    return None
+
+
 def attention(state, posts, d=None):
     """What needs someone, each item naming the post that shows it, and a view of every member."""
     members = state["members"]
@@ -3479,13 +3497,7 @@ def attention(state, posts, d=None):
         if name in ready:
             continue
         for dep in unmet(member, members, ready):
-            upstream = members.get(dep, {})
-            why = ("is missing" if not upstream else "was retired" if upstream.get("killed")
-                   else "is paused: %s" % upstream["paused"] if upstream.get("paused")
-                   else "is unreachable" if unreachable(dep, members, posts)
-                   else "is ignoring its mentions" if ignored(dep, members, posts)
-                   else "was never started" if "id" not in upstream and "id" in member
-                   and runnable(dep, members, posts, ready, held) else None)
+            why = upstream_block(dep, member, members, posts, ready, held)
             if why:
                 last = [p["seq"] for p in posts if p["agent"] == dep]
                 items.append({"kind": "blocked", "member": name, "seq": last[-1] if last else 0,
@@ -4795,11 +4807,16 @@ def next_milestone_context(state, extra):
     return ctx_val
 
 
+def report_label(seq: "int | None") -> str:
+    """How a gap (open_gaps) names the member's last report: its number, or that it made none."""
+    return "report #%d" % seq if seq else "no report"
+
+
 def gaps_text(gaps: list) -> str:
     """The coordinator's post when the run's policy would close it while GAPS (open_gaps) are open."""
     return ("@coordinator The run did not close by its policy: %s stopped at the context ceiling with scope not covered. "
             "Give the rest to a fresh member (%s), or end the run without it: close --partial=REASON" % (
-                " and ".join("@%s (%s)" % (name, "report #%d" % seq if seq else "no report") for name, seq in gaps),
+                " and ".join("@%s (%s)" % (name, report_label(seq)) for name, seq in gaps),
                 "; ".join("replace %s <new>" % name for name, _ in gaps)))
 
 
@@ -5119,7 +5136,7 @@ def main(argv):
             print("closed: by the user" if by == "user" else "closed: by the run's policy")
             if gaps:
                 print("note: closed with scope left at the context ceiling: %s"
-                      % " and ".join("@%s (%s)" % (name, "report #%d" % seq if seq else "no report") for name, seq in gaps))
+                      % " and ".join("@%s (%s)" % (name, report_label(seq)) for name, seq in gaps))
             pass_notes(candidate, stale)
             return True
 
@@ -7449,7 +7466,7 @@ def main(argv):
             # The hooks' wake that carries the coordinator's unread posts: a peek prints them, --through marks that page.
             if (peek or bounds) and me != COORDINATOR:
                 sys.exit("--peek and --through are for the coordinator only")
-            if bounds and not (re.fullmatch(r"--through=[0-9]{1,9}", bounds[0]) and int(bounds[0].partition("=")[2]) <= len(posts)):
+            if bounds and not (re.fullmatch(r"--through=\d{1,9}", bounds[0], re.ASCII) and int(bounds[0].partition("=")[2]) <= len(posts)):
                 sys.exit("--through takes the number of a post on the board")
             # A post past the bound arrived after the page it marks was shown: it stays unread.
             bound = int(bounds[0].partition("=")[2]) if bounds else len(posts)
@@ -7899,8 +7916,7 @@ def main(argv):
                          "closes it (ready --uncovered='[]'): a \"Not covered: none\" line in a report's text, as runs "
                          "before 0.4.12 wrote, closes nothing. Either give the rest to a fresh member, briefed on what "
                          "the report lists as not covered (%s), or end the run without it: close --partial=REASON" % (
-                             " and ".join("@%s stopped (%s)" % (name, "report #%d" % seq if seq else "no report")
-                                          for name, seq in gaps),
+                             " and ".join("@%s stopped (%s)" % (name, report_label(seq)) for name, seq in gaps),
                              "; ".join("replace %s <new>" % name for name, _ in gaps)))
             if reasons and not gaps:
                 sys.exit("--partial is for a run that ends with a scope left unfinished at the context ceiling, and none "

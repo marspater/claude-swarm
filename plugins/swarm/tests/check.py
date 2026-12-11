@@ -414,9 +414,9 @@ def cache_cases() -> list:
         os.chmod(path, 0o700)
         if cache_dir(base) != path:
             wrong.append("cache_dir passed over its own 0700 folder")
-        os.chmod(path, 0o777)
+        os.chmod(path, 0o750)  # any group or other bit disqualifies it; a group bit proves that without opening it to all
         if cache_dir(base) == path:
-            wrong.append("cache_dir used a folder others can write")
+            wrong.append("cache_dir used a folder its group can read")
         os.rmdir(path)
         target = os.path.join(base, "elsewhere")
         os.mkdir(target, 0o700)
