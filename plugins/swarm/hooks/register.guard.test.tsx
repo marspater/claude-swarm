@@ -2588,6 +2588,33 @@ test('reading a closed run while an open one is driven binds nothing, another op
   expect(binds()[3]).not.toContain('--takeover')
 })
 
+// Bug hunt 2026-12-11: a resume the board refused kept the takeover armed, and the next bind of any run, one the user
+// never resumed here, carried --takeover and took it where the board allows (resting, at a milestone boundary).
+test('a /swarm:swarm resume whose bind the board refuses arms no takeover for a later bind', async ($, on) => {
+  const HELD = '/project/.swarm/held-20261201-101010'
+  const RESTING = '/project/.swarm/resting-20261202-101010'
+  const { seen, answer, board } = owning(on, { board: () => '', roster: () => '{}' })
+  on('process.run', (_, e) => {
+    const out = board(e)
+    if (!e.argv.includes('bind') || !e.argv.some(arg => arg.includes(HELD))) return answer(out)
+    return { value: { exitCode: 1, stdout: '', stderr: 'another conversation owns this run', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('agent.list', () => ({ value: [] }))
+  on('tool.call', () => ({ result: {} }))
+  on('command.run', () => ({ text: '' }))
+  mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  const binds = () => seen.commands.filter(command => command.startsWith('bind'))
+  const read = (dir: string) => toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${dir}" read coordinator` })
+  await $.command.run({ command: 'swarm:swarm', args: 'resume', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 80 } })
+  await read(HELD)
+  expect(['refused resume binds', binds().length]).toEqual(['refused resume binds', 1])
+  expect(['refused resume takes over', binds()[0]?.includes('--takeover')]).toEqual(['refused resume takes over', true])
+  await read(RESTING)
+  expect(['later bind', binds().length]).toEqual(['later bind', 2])
+  expect(['later bind takes over', binds()[1]?.includes('--takeover')]).toEqual(['later bind takes over', false])
+})
+
 test('/swarm-kill with no run driven from this conversation answers so and runs nothing', async ($, on) => {
   const { seen, answer, board } = owning(on, { board: () => '', roster: () => '{}' })
   on('process.run', (_, e) => answer(board(e)))

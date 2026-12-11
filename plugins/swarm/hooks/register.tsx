@@ -1563,10 +1563,11 @@ async function bindOnce($: EngineInterface, dir: string): Promise<boolean> {
     // `--takeover` only once, after the user typed /swarm:swarm resume here: the board then lets it take a run that
     // waits at a milestone boundary or rests. A stray read from another session took one, and was compacted for it;
     // so did a second /swarm:swarm conversation whose coordinator only read the first one's resting run.
-    const isTakeover = isResumeAsked
+    // Spent by the attempt, not by its success: a refused resume left it armed, and a later bind of any run took one.
+    const isTakeover = isResumeAsked && sEpoch === sessionEpoch
+    if (isTakeover) isResumeAsked = false
     const saved = await boardCommand($, canonical, ['bind', await lookupKey($), ...(isTakeover ? ['--takeover'] : [])])
     if (saved.exitCode !== 0) return false
-    if (isTakeover && sEpoch === sessionEpoch) isResumeAsked = false
     // The session ended while the board answered (/clear): the run is the old conversation's, not this one's.
     if (sEpoch !== sessionEpoch || isEnding) return false
     const out = saved.stdout.trim()
