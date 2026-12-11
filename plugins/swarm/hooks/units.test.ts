@@ -3547,10 +3547,14 @@ test('bashWriteTargets: a git pathspec with a quoted glob or an escape writes th
   expectTree("cd src && git rm '../o*'", '/project/src/..')
   // `mv` and `--literal-pathspecs` still take the path as written.
   expectTree("git --literal-pathspecs rm -r 'app/[id]'", '/project/app/[id]')
+  // `--literal-pathspecs` turns pathspec magic off too: a leading `:` is part of the file's name.
+  expectTree('git --literal-pathspecs rm -r :notes', '/project/:notes')
   // Git folds a `..` after the glob before it matches, a shell expansion after it may hold one, and `--icase-pathspecs`
   // matches `App` to `app`: none names a folder.
   for (const command of ["git rm -r 'app/[id]/../../other/*'", "git rm 'src/*'$X", "git rm 'src/*'/{..,x}", 'git rm src/*.ts',
     `git rm "$TMPDIR"'*'`, "git --icase-pathspecs rm 'App/*'", 'git --icase-pathspecs rm App/x', "git rm ':(glob)src/*'",
+    // Magic counts again once `--no-literal-pathspecs` turns literal mode off.
+    'git --literal-pathspecs --no-literal-pathspecs rm :notes',
     // A work tree moved by a setting is another folder.
     'git -c core.workTree=/other rm a', 'git --config-env=core.worktree=W rm a', 'git --config-env core.worktree=W rm a']) {
     const got = writesOf(command, '/project')

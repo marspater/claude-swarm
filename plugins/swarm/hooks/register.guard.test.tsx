@@ -3393,18 +3393,30 @@ test('a kill the board committed before it failed is finished from the roster', 
 })
 
 test('a poll that read the roster before the kill does not let a retired member go on', async ($, on) => {
+  const poll = gate()
+  let isHolding = false
   let stale = ''
   killable(on, { alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 } }, undefined, {
+    // the next poll's roster read captures the run still open, then waits until the test lets it go
+    hold: (path, state) => {
+      if (!isHolding || path !== `${OWNED}/members.json`) return undefined
+      isHolding = false
+      stale = JSON.stringify(state)
+      return poll.wait()
+    },
     read: path => stale && path === `${OWNED}/members.json` ? stale : undefined,
   })
   on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
   const clock = mock.clock(on)
   await settle(clock, $)
-  const open = JSON.stringify({ title: 'Kill swarm', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 } } })
+  isHolding = true
+  const polling = clock.advance(2000)
+  await poll.held
+  expect(stale).toContain('"id":"alice-1"')
   await killCommand($)
-  // a read of the roster as it was before the kill lands afterwards
-  stale = open
-  await clock.advance(2000)
+  // the poll's read of the roster as it was before the kill lands afterwards
+  poll.open()
+  await polling
   await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" status` })
   await clock.advance(2000)
   expect((await toolCall($, { tool: 'Edit', file_path: '/project/src/alice/a.ts', old_string: 'a', new_string: 'b', agentId: 'alice-1' })).deny).toContain('retired')

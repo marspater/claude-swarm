@@ -165,6 +165,8 @@ test('spend guards: a read-only member past the context ceiling may only report,
   let postFails = false
   const postFlags: (string | undefined)[] = []
   const handbacks: string[][] = []
+  // the board numbers each post it takes; a refused one takes no number
+  let postSeq = 7
   let ready = ''
   let urgent = ''
   let builderStatus = 'running'
@@ -187,7 +189,7 @@ test('spend guards: a read-only member past the context ceiling may only report,
       mirrored.push(e.init?.stdin)
       postFlags.push(e.argv[5])
       handbacks.push(e.argv.slice(6))
-      return answer('posted #7 -> @coordinator\n')
+      return answer(`posted #${postSeq++} -> @coordinator\n`)
     }
     if (e.argv[3] === 'ready') return (board(e), answer('posted #2 -> @coordinator\n'))
     return answer(e.argv[3] === 'account' ? JSON.stringify({ title: 'Sweep', total: 0, budget: 1000000, paused: false }) : board(e))
@@ -262,7 +264,7 @@ test('spend guards: a read-only member past the context ceiling may only report,
   const long = `${'A'.repeat(11_000)}TAIL-FINDING ${'B'.repeat(500)}. Should the sweep go on?`
   await $.prompt.submit({ text: `Another Claude session sent a message:\n<agent-message from="scout-1">\n[Subagent hand-back] ${long}</agent-message>`, origin: { kind: 'peer' }, wait: false })
   expect(mirrored.slice(1).map(text => [text?.includes('part 1 of 2'), text?.includes('part 2 of 2'), text?.includes('TAIL-FINDING')])).toEqual([[true, false, false], [false, true, true]])
-  expect([seen.prompts.at(-1)?.includes('whole, in posts #7, #7'), seen.prompts.at(-1)?.includes('TAIL-FINDING')]).toEqual([true, false])
+  expect([seen.prompts.at(-1)?.includes('whole, in posts #8, #9'), seen.prompts.at(-1)?.includes('TAIL-FINDING')]).toEqual([true, false])
   // one question, one open ask: only the last part carries it, whichever part holds the question mark
   expect(postFlags.slice(-2)).toEqual(['--no-ask', '--ask'])
   // every post of a hand-back, each part of a long one too, is marked one by its field, not by its heading

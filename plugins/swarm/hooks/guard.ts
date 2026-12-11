@@ -1927,9 +1927,12 @@ function backupsOf(file: string, given: string): string[] {
   return [named, file.slice(0, file.length - base.length) + named, suffix.split(BACKUP_NAME).join(file)]
 }
 
-/** Whether FILES are not the paths git writes: another repository or work tree, a pathspec file, or pathspec magic. */
-function gitPathsUnread(isElsewhere: boolean, args: readonly string[], files: readonly string[]): boolean {
-  return isElsewhere || args.some(w => w.startsWith(PATHSPEC_FROM_FILE)) || files.some(f => f.startsWith(PATHSPEC_MAGIC))
+/**
+ * Whether FILES are not the paths git writes: another repository or work tree, a pathspec file, or pathspec magic,
+ * which `--literal-pathspecs` (ISLITERAL) turns off: `:notes` then names the file `:notes`.
+ */
+function gitPathsUnread(isElsewhere: boolean, isLiteral: boolean, args: readonly string[], files: readonly string[]): boolean {
+  return isElsewhere || args.some(w => w.startsWith(PATHSPEC_FROM_FILE)) || (!isLiteral && files.some(f => f.startsWith(PATHSPEC_MAGIC)))
 }
 
 const GIT_GLOBAL_VALUED = new Set([
@@ -1964,7 +1967,7 @@ function gitFiles(rest: readonly string[]): string[] | undefined {
   else if (sub === 'checkout' && !args.some(w => CHECKOUT_MAKES_BRANCH.has(w))) files = args.filter(w => !w.startsWith('-'))
   // In another repository or work tree, matched in any case, or named by a pathspec file or magic, the paths are not
   // these words. A quoted glob is still Git's own, save in `mv`, which takes its paths as written: it names the folder it may match in.
-  if (!files || gitPathsUnread(isElsewhere, args, files)) return files && [UNREAD_WORD]
+  if (!files || gitPathsUnread(isElsewhere, isLiteral, args, files)) return files && [UNREAD_WORD]
   return isLiteral || sub === 'mv' ? files : files.map(pathspecFolder)
 }
 

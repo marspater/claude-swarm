@@ -780,6 +780,7 @@ test('a read-only specialist can report to the board under its own assignment', 
   on('command.register', (_, spec) => ({ value: { command: spec.name } }))
   on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
   on('session.start', (_, event) => ({ cwd: event.cwd }))
+  on('session.root', () => ({ value: '/project' }))
   let isTooLong = false
   on('session.id', () => ({ value: 'fixture-conversation' }))
   on('fs.read', () => ({ value: JSON.stringify({ members }) }))
@@ -787,7 +788,8 @@ test('a read-only specialist can report to the board under its own assignment', 
   on('tool.call', () => ({ deny: 'unexpected call' }))
   on('process.run', (_, event) => {
     const args = event.argv.slice(2)
-    const restored = args.includes('restore')
+    // the run is restored only from the project's own `.swarm`
+    const restored = args[0] === '/project/.swarm' && args.includes('restore')
     if (!restored) processed.push({ args, stdin: event.init?.stdin })
     if (isTooLong && args.includes('show')) {
       const stdout = Array.from({ length: 2000 }, (_, i) => `#${i + 1} @parser ${'x'.repeat(40)}`).join('\n')
@@ -1086,10 +1088,12 @@ test('a restored run enforces its saved budget before the first pane refresh', a
   on('command.register', (_, spec) => ({ value: { command: spec.name } }))
   on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.root', () => ({ value: '/project' }))
   on('session.id', () => ({ value: 'fixture-conversation' }))
   on('fs.read', () => ({ value: JSON.stringify(roster) }))
+  // the run is restored only from the project's own `.swarm`
   on('process.run', (_, e) => ({
-    value: { exitCode: 0, stdout: e.argv.includes('restore') ? directory : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+    value: { exitCode: 0, stdout: e.argv[2] === '/project/.swarm' && e.argv.includes('restore') ? directory : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
   }))
   on('agent.spawn', () => ({ model: 'sonnet', agentId: 'started' }))
   mock.clock(on)
