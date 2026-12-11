@@ -17,7 +17,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off]  prints the run folder i
        board.py DIR read ME --max-bytes=N          page the unread output without consuming the next unread post; a post longer than a page is cut and names the show command that prints it whole
        board.py DIR read coordinator --attention  the same, then what attention prints once nothing unread is left
        board.py DIR read coordinator --peek       print what the read would print and mark nothing, then a last line "peeked through=N new=E remaining=R": the post that read would mark read through, the new posts it showed, those left for the next page
-       board.py DIR read coordinator --through=N  the read of the posts up to #N alone: a peek's page marked read as reading it would have marked it (the hooks' wake that carries the posts)
+       board.py DIR read coordinator --through=N  the read of the posts up to #N alone, never paged (--max-bytes is ignored): a peek's page marked read as reading it would have marked it (the hooks' wake that carries the posts)
        board.py DIR show [NAME | --post=N [--json]]  print history, optionally for one member or post; marks nothing
        board.py DIR verdict NAME [--re=N[,N]]     a verifier's verdict, a JSON object on stdin (--re names the posts it answers; a verdict never asks): {"outcome": "pass"|"fail"|"blocked", "candidate": ID, "rejects": [worker...], "findings": [{"id", "revision", "status": "open"|"resolved", "evidence", "cause"}], "rulings": {"F1": "resolved"|"open"}, "note": TEXT}; a finding with no id is new, the board numbers it, and it names its root cause: compile, unit, integration, seam, hygiene, spec-miss, design, review or infra (one raised again keeps its own)
        board.py DIR ready NAME [--ask|--no-ask] [--re=N[,N]] [COMMIT|HEAD] [--answers=JSON] [--declare=KIND:TARGET ...] [--uncovered=JSON]  record readiness and tell the coordinator, the dependents it lets start, and the verifiers once every worker is ready; HEAD is the checkout's own commit. --answers answers each open finding, {"F1": {"status": "fixed"|"disputed", "evidence": TEXT}}; --declare takes rewrite:<path>, reformat:<path>, newline:<path> or removed:<symbol>, as prepare's --allow; --uncovered lists what the report left out (["x"], or [] for nothing), required of a member stopped at the context ceiling and of its successor; a COMMIT may change only files the member's paths= cover and no other writer claims
@@ -461,6 +461,26 @@ def hold_member(member, started):
         member["milestone_held"] = "1"
     else:
         member.pop("milestone_held", None)
+
+
+def keeps_accepted_milestone(member: "dict[str, object]", state: "dict[str, object]") -> bool:
+    """Whether a successor that inherits MEMBER's milestone could never start: that milestone was accepted, so
+    `hold_member` holds the successor for good and the spawn hook refuses it."""
+    milestones = state.get("milestones") if isinstance(state.get("milestones"), list) else []
+    named = member.get("milestone")
+    return bool(named) and any(isinstance(m, dict) and m.get("name") == named and m.get("stage") == "accepted"
+                               for m in milestones)
+
+
+def put_in_place(names: "list[str]", state: "dict[str, object]") -> str:
+    """What puts a member in the place of the retired NAMES: `replace` of one whose successor can start, else a member
+    of its own, since a replacement keeps the accepted milestone its predecessor was retired with."""
+    members = state["members"]
+    plain = [name for name in names if not keeps_accepted_milestone(members[name], state)]
+    if plain:
+        return "register a member for it (member NAME …) or replace one (replace %s NEW)" % plain[0]
+    return ("register a member for it (member NAME …); a replacement would keep @%s's accepted milestone and never "
+            "start" % names[0])
 
 
 def milestone_refusal(name, ms_name, role, has_id, milestones):
@@ -1317,6 +1337,16 @@ def owe_checks(d, table):
     except OSError:
         end_check(d, table, "spawn-error")
         return False
+
+
+def stale_candidate_refusal(candidate: "str | None", why: Exception, has_plan: bool) -> str:
+    """Why `checks` queues nothing for CANDIDATE, whose files changed since it was prepared (WHY), and what makes the
+    next one. `dispatch` only where a plan is recorded (HAS_PLAN): without one it prepares nothing."""
+    remedy = ("Run dispatch, which prepares the candidate from the files as they are now and queues its checks" if has_plan
+              else "It was prepared by hand and no plan is recorded, so dispatch would prepare nothing: run the same "
+                   "verify.py prepare again on the files as they are now, then checks")
+    return ("nothing to rerun: candidate %s is no longer what its checks would test (%s). %s; when a check itself wrote "
+            "the files, remove them first and have it write under an ignored path" % (candidate, why, remedy))
 
 
 def queue_checks(d, table):
@@ -5840,8 +5870,8 @@ def main(argv):
                 sys.exit("@%s is not on the roster, so there is nobody to retire. Nothing was changed" % name)
             # A retired member's record is history: its role still says whose verdicts and reports its posts were.
             if previous.get("killed") and changes.keys() - {"killed", "why"}:
-                sys.exit("@%s has been retired, so its assignment no longer changes. To put a member in its place: replace %s NEW"
-                         % (name, name))
+                sys.exit("@%s has been retired, so its assignment no longer changes. To put a member in its place, %s"
+                         % (name, put_in_place([name], state)))
             if "id" in changes and changes["id"] != member.get("id"):
                 for key in AGENT_STATE:
                     member.pop(key, None)
@@ -6012,14 +6042,13 @@ def main(argv):
             try:
                 verify.check_inputs(verify.Path(os.path.abspath(d)), table)
             except (ValueError, OSError, KeyError) as stale:
-                sys.exit("nothing to rerun: candidate %s is no longer what its checks would test (%s). Run dispatch, which "
-                         "prepares the candidate from the files as they are now and queues its checks; when a check itself "
-                         "wrote the files, remove them first and have it write under an ignored path"
-                         % (table.get("candidate"), stale))
+                sys.exit(stale_candidate_refusal(table.get("candidate"), stale, planned(d) is not None))
             table["check"] = new_check(table)
             write_table(d, table)
             check_event(d, table.get("candidate"), table["check"])
-            owe_checks(d, table)
+            if not owe_checks(d, table):  # the check ended spawn-error, which a later `checks` reruns
+                sys.exit("checks of %s could not be started: the waiter did not launch, so nothing runs. Run checks "
+                         "again to retry" % table.get("candidate"))
             print("checks of %s queued%s" % (table.get("candidate"), "" if unqueued else " again"))
 
         elif cmd == "dispatch":  # verify.py's, after `prepare --when-ready` recorded the plan
@@ -6422,6 +6451,10 @@ def main(argv):
             if members[old].get("budget"):  # a cap named for the piece stays on it: the default would be a raise nobody gave
                 entry["budget"] = members[old]["budget"]
             entry.update(given)
+            if "milestone" not in given and keeps_accepted_milestone(entry, state):
+                sys.exit("@%s's milestone %s was accepted, so @%s would keep it and never start: give it an open one "
+                         "(milestone=NAME) or register a member for the piece (member NAME …); nothing was changed"
+                         % (old, entry["milestone"], new))
             if "milestone" in given:  # as `member` takes it
                 why = milestone_refusal(new, given["milestone"], entry.get("role", "worker"), given.get("id"),
                                         state.get("milestones") if isinstance(state.get("milestones"), list) else [])
@@ -6803,11 +6836,11 @@ def main(argv):
                 gone = sorted(n for n in targets(text, members, include_killed=True, sender=sender)
                               if n != sender and members[n].get("killed"))
                 if gone:
-                    sys.exit("%s retired (%s), so this post would reach nobody. For more work on that piece register a "
-                             "member for it (member NAME …) or replace one (replace %s NEW), then post to it; to only "
-                             "note something, write the name without @. Nothing was posted"
+                    sys.exit("%s retired (%s), so this post would reach nobody. For more work on that piece %s, then "
+                             "post to it; to only note something, write the name without @. Nothing was posted"
                              % (" and ".join("@" + n for n in gone) + (" is" if len(gone) == 1 else " are"),
-                                "; ".join(sorted({members[n].get("why") or "removed" for n in gone})), gone[0]))
+                                "; ".join(sorted({members[n].get("why") or "removed" for n in gone})),
+                                put_in_place(gone, state)))
             if briefs and (order := shell_order(text)):
                 # Refused, the brief is corrected in the same step. Seen live: three investigators told to read
                 # `git diff` rebuilt it by comparing two copies of a 5,000-line file.
@@ -7470,6 +7503,10 @@ def main(argv):
                 sys.exit("--through takes the number of a post on the board")
             # A post past the bound arrived after the page it marks was shown: it stays unread.
             bound = int(bounds[0].partition("=")[2]) if bounds else len(posts)
+            if bounds:
+                # The mark acknowledges a page already shown, whole: paged again, a post the reader now gets in full
+                # (its verifier retired after the peek) could fill the page and leave a delivered post unread.
+                maximum = None
             new = [p for p in posts if members[me]["last_read_seq"] < p["seq"] <= bound]
             latest, role, deps = latest_reports(posts), members[me].get("role"), dependencies(members[me])
             current = readiness(members, posts)

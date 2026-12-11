@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import { wakeMessage } from './command'
-import { BOARD, OWNED, PANE, ROSTER, askRun, auditEngine, compactCommand, demoPane, economyRun, ends, gate, growPast, killCommand, killable, owning, plainHandBack, posts, quietRun, regrow, settle, toolCall, type ToolInput } from './register.fixtures'
+import { BOARD, OWNED, PANE, ROSTER, askRun, auditEngine, carriedRun, compactCommand, demoPane, economyRun, ends, gate, growPast, killCommand, killable, owning, plainHandBack, posts, quietRun, regrow, settle, toolCall, type ToolInput } from './register.fixtures'
 
 test('#5: isolated writer cannot edit main checkout, empty cwd falls back to activeDir, and isUnrecorded resume preserves isolated', async ($, on) => {
   let cwdValue = '/project'
@@ -3212,7 +3212,8 @@ test('a wake is logged once its prompt is taken, never for one the session refus
   await clock.advance(12_000)
   const wakes = () => seen.commands.filter(command => command.startsWith('event wake '))
   // the prompt was tried and refused: nobody woke
-  expect([seen.prompts.filter(prompt => prompt.includes('Unread board mentions')).length, wakes()]).toEqual([1, []])
+  expect(['prompt tried', seen.prompts.filter(prompt => prompt.includes('Unread board mentions')).length]).toEqual(['prompt tried', 1])
+  expect(['no wake logged', wakes()]).toEqual(['no wake logged', []])
   seen.isDeaf = false
   for (let i = 0; i < 4; i++) await clock.advance(5000)
   expect(wakes()).toEqual([`event wake ${JSON.stringify({ member: 'coordinator', trigger: 'unread', source: '#2' })}`])
@@ -3298,6 +3299,68 @@ test('a wake carries the unread posts and marks them read once its prompt is tak
   expect(notices()[4]).toContain('is the grammar frozen?')
   expect(notices()[4]).toContain('and the tokens?')
   expect(order.filter(step => step.includes('--through='))).toEqual(['read coordinator --max-bytes=48000 --through=2', 'read coordinator --max-bytes=48000 --through=5'])
+})
+
+// Review 0.4.13: the notice said the posts were marked read before the mark ran, and a mark the board did not save
+// left the coordinator told to skip a read the board still owed.
+for (const [label, exitCode, isTold] of [['a saved mark', 0, false], ['an unsaved mark', 1, true]] as const) {
+  test(`a carried wake claims no mark, and after ${label} the coordinator's next call is ${isTold ? '' : 'not '}told to read`, async ($, on) => {
+    const { seen, clock, marks } = await carriedRun($, on, { mark: exitCode })
+    await clock.advance(2000)
+    await clock.advance(12_000)
+    await clock.advance(10)
+    const notice = seen.prompts.find(prompt => prompt.includes('Unread board mentions')) ?? ''
+    expect(['carried', notice.includes('which parser file?')]).toEqual(['carried', true])
+    expect(['claims no mark', notice.includes('marked read')]).toEqual(['claims no mark', false])
+    expect(['marked once', marks]).toEqual(['marked once', ['read coordinator --max-bytes=48000 --through=2']])
+    const next = await toolCall($, { tool: 'Read', file_path: '/project/a.ts' })
+    expect([label, String(next.context ?? '').includes('you have not read it')]).toEqual([label, isTold])
+  })
+}
+
+// Review 0.4.13: a coordinator turn that read the board and ended while the peek ran was woken again for posts it had read.
+test('a wake whose posts the coordinator read during the peek is not sent', async ($, on) => {
+  const held = gate()
+  let peek: (() => Promise<void>) | undefined = held.wait
+  const { seen, clock, state } = await carriedRun($, on, { peek: () => peek?.() })
+  await clock.advance(2000)
+  const advanced = clock.advance(12_000)
+  await held.held
+  peek = undefined
+  await $.turn.start({ text: 'What is new?', turnId: 'u1' })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  state.members.coordinator.last_read_seq = 2
+  await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false, turnId: 'u1', reason: 'answer' })
+  held.open()
+  await advanced
+  for (let i = 0; i < 3; i++) await clock.advance(5000)
+  expect(['no wake', seen.prompts.filter(prompt => prompt.includes('Unread board mentions'))]).toEqual(['no wake', []])
+})
+
+// Review 0.4.13: the hold was set from the clock read before the peek, so a peek past the hold left none, and a second
+// notice went out while the first still waited for its turn.
+test('a wake after a slow peek holds the next notice from when it is sent, not from before the peek', async ($, on) => {
+  const held = gate()
+  let peek: (() => Promise<void>) | undefined = held.wait
+  const submitted = gate()
+  const { seen, clock, list } = await carriedRun($, on, { peek: () => peek?.(), submit: () => submitted.wait() })
+  await clock.advance(2000)
+  const advanced = clock.advance(12_000)
+  await held.held
+  peek = undefined
+  await clock.advance(11_000)
+  held.open()
+  await advanced
+  // the first notice waits for its turn; a mention for inv1, whose agent ended, asks the coordinator to relay it
+  list.push({ agent: 'inv2', to: ['inv1'], text: '@inv1 which parser file did you mean?' })
+  // past when a hold set before the peek has run out and the relay is due (about 7 s here), within the hold set after it
+  for (let i = 0; i < 9; i++) await clock.advance(1000)
+  const relays = () => seen.prompts.filter(prompt => prompt.includes('Delivering board mentions'))
+  expect(['first notice', seen.prompts.filter(prompt => prompt.includes('Unread board mentions')).length]).toEqual(['first notice', 1])
+  expect(['held', relays()]).toEqual(['held', []])
+  submitted.open()
+  for (let i = 0; i < 3; i++) await clock.advance(5000)
+  expect(['relayed after the hold', relays().length]).toEqual(['relayed after the hold', 1])
 })
 
 // Review 0.4.12: a closing-words write past its time limit landed later on the path the member's next hand-back had

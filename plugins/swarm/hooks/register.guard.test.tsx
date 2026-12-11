@@ -2363,7 +2363,10 @@ test('no run here: tool calls, turns and the chat are left as they are, though a
   await clock.advance(5000)
   await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
   await clock.advance(60_000)
-  expect({ placed: seen.placed, opened: seen.opened, toasts: seen.toasts, prompts: seen.prompts, sends: seen.sends }).toEqual({ placed: [], opened: [], toasts: [], prompts: [], sends: [] })
+  const sideEffects: readonly (readonly [string, readonly unknown[]])[] = [['placed', seen.placed], ['opened', seen.opened], ['toasts', seen.toasts], ['prompts', seen.prompts], ['sends', seen.sends]]
+  for (const [label, got] of sideEffects) {
+    expect([label, got]).toEqual([label, []])
+  }
   // by run and by action: nothing was asked of the other run's folder, and nothing bound, read or charged anywhere
   expect(seen.calls.filter(call => call.run === other || ['bind', 'tail', 'account', 'read', 'started'].includes(call.action))).toEqual([])
   expect(seen.reads.filter(path => path === `${other}/board.jsonl`)).toEqual([])

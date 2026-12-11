@@ -668,52 +668,106 @@ function marking(text: string, isQuoted: boolean, mark: boolean): string {
   if (!mark) return text
   return [...text].map(ch => (isQuoted && QUOTED_LITERALS.includes(ch)) || MARKED_RAW.includes(ch) ? QUOTED_CHAR + ch : ch).join('')
 }
+/** What one step of `shellWords` read: the word so far with what it took, and the index of the last character it took. */
+interface WordRead {
+  readonly word: string
+  readonly last: number
+}
+/** One step of `shellWords` at AT, given the word read before it (undefined when AT opens a word). */
+type WordStep = (text: string, at: number, word: string | undefined, mark: boolean) => WordRead
+
+const BACKSLASH = '\\'
+const DOUBLE_QUOTE = '"'
+const SINGLE_QUOTE = "'"
+const DOLLAR = '$'
+const OPEN_BRACE = '{'
+// Inside double quotes a backslash escapes only these: `"a\$b"` is a$b, `"a\b"` is a\b.
+const DOUBLE_QUOTE_ESCAPES = '$`"\\\n'
+// What opens a quoted word: a redirection-like word they open is an argument (`'>out'`), which `withoutRedirects` keeps.
+const WORD_QUOTES = BACKSLASH + SINGLE_QUOTE + DOUBLE_QUOTE
+// What ends a word outside quotes. Matches " ", "\t", "\n"; rejects "a" and "\\".
+// https://regex101.com/?flavor=javascript&regex=%5Cs&flags=gm&testString=a%20b%09c%0Ad%5C
+const WORD_BREAK = /\s/
+
+/** A character that stands for itself, or a `$` that opens no `${`. */
+const bareStep: WordStep = (text, at, word, mark) => ({ word: (word ?? '') + marking(text.charAt(at), false, mark), last: at })
+/** A backslash and the character it escapes; at the end of the text, nothing. */
+const escapeStep: WordStep = (text, at, word, mark) => ({ word: (word ?? '') + marking(text.charAt(at + 1), true, mark), last: at + 1 })
+/** `${…}` whole, to the end of the text when unclosed: its words and quotes are the expansion's, never the statement's. */
+const braceStep: WordStep = (text, at, word, mark) => {
+  const end = braceEnd(text, at + 2)
+  const stop = end < 0 ? text.length : end + 1
+  return { word: (word ?? '') + marking(text.slice(at, stop), false, mark), last: stop - 1 }
+}
+const dollarStep: WordStep = (text, at, word, mark) => (text[at + 1] === OPEN_BRACE ? braceStep : bareStep)(text, at, word, mark)
+
+/** Whether the single quote at AT opens `$'…'`: the word so far ends in a `$` typed right before it, and not escaped. */
+function opensAnsiC(text: string, at: number, word: string | undefined): boolean {
+  return Boolean(word?.endsWith(DOLLAR)) && text[at - 1] === DOLLAR && !escaped(text, at - 1)
+}
+/** `$'…'` decoded, its `$` taken off the word. Left unmarked: a glob that `$'…'` decodes stays unreadable. */
+const ansiCStep: WordStep = (text, at, word, mark) => {
+  const end = ansiQuoteEnd(text, at)
+  const close = end < 0 ? text.length : end
+  return { word: (word ?? '').slice(0, -1) + marking(ansiC(text.slice(at + 1, close)), false, mark), last: close }
+}
+
+/** One piece inside the QUOTE that is open at AT: an expansion of a double quote whole, else one character past its escape. */
+function quotedPiece(text: string, at: number, quote: string, mark: boolean): WordRead {
+  const end = quote === DOUBLE_QUOTE ? expansionEnd(text, at, true) : undefined
+  if (end !== undefined) {
+    const stop = end < 0 ? text.length : end + 1
+    return { word: marking(text.slice(at, stop), false, mark), last: stop - 1 }
+  }
+  const isEscape = quote === DOUBLE_QUOTE && text[at] === BACKSLASH && at + 1 < text.length && DOUBLE_QUOTE_ESCAPES.includes(text.charAt(at + 1))
+  const last = isEscape ? at + 1 : at
+  return { word: marking(text.charAt(last), true, mark), last }
+}
+/** A quoted span to its closing quote, or to the end of the text when unclosed. */
+const quotedStep: WordStep = (text, at, word, mark) => {
+  const quote = text.charAt(at)
+  let read = word ?? ''
+  let i = at + 1
+  // An index loop: a piece may be a whole expansion, and says where it stopped.
+  for (; i < text.length && text[i] !== quote; i++) {
+    const piece = quotedPiece(text, i, quote, mark)
+    read += piece.word
+    i = piece.last
+  }
+  return { word: read, last: i }
+}
+const singleQuoteStep: WordStep = (text, at, word, mark) => (opensAnsiC(text, at, word) ? ansiCStep : quotedStep)(text, at, word, mark)
+
+// The step each character that is no word break starts; any other is bare.
+const WORD_STEPS: ReadonlyMap<string, WordStep> = new Map<string, WordStep>([
+  [BACKSLASH, escapeStep], [DOLLAR, dollarStep], [SINGLE_QUOTE, singleQuoteStep], [DOUBLE_QUOTE, quotedStep],
+])
+
+/** WORD as `shellWords` gives it: a quoted one that reads like a redirection leads with QUOTED_START. */
+function finishedWord(word: string, isBare: boolean): string {
+  return !isBare && REDIRECT.test(word) ? QUOTED_START + word : word
+}
+
 /** With MARK, a quoted or escaped glob, brace or tilde keeps a QUOTED_CHAR before it; nothing but the write-target reader asks. */
 export function shellWords(text: string, mark = false): string[] {
-  text = fold(text)
+  const folded = fold(text)
   const words: string[] = []
   let word: string | undefined
   let isBare = true
-  const push = () => {
-    if (word !== undefined) words.push(!isBare && REDIRECT.test(word) ? QUOTED_START + word : word)
-    word = undefined
-  }
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!
-    if (word === undefined && !/\s/.test(ch)) isBare = ch !== '\\' && ch !== "'" && ch !== '"'
-    if (/\s/.test(ch)) {
-      push()
-    } else if (ch === '\\') {
-      word = (word ?? '') + marking(text[++i] ?? '', true, mark)
-    } else if (ch === '$' && text[i + 1] === '{') {
-      const end = braceEnd(text, i + 2)
-      const stop = end < 0 ? text.length : end + 1
-      word = (word ?? '') + marking(text.slice(i, stop), false, mark)
-      i = stop - 1
-    } else if (ch === "'" && word?.endsWith('$') && text[i - 1] === '$' && !escaped(text, i - 1)) {
-      const end = ansiQuoteEnd(text, i)
-      // Left unmarked: a glob that `$'…'` decodes stays unreadable.
-      word = word.slice(0, -1) + marking(ansiC(text.slice(i + 1, end < 0 ? text.length : end)), false, mark)
-      i = end < 0 ? text.length : end
-    } else if (ch === "'" || ch === '"') {
-      word ??= ''
-      for (i++; i < text.length && text[i] !== ch; i++) {
-        const end = ch === '"' ? expansionEnd(text, i, true) : undefined
-        if (end !== undefined) {
-          const stop = end < 0 ? text.length : end + 1
-          word += marking(text.slice(i, stop), false, mark)
-          i = stop - 1
-          continue
-        }
-        // Inside double quotes a backslash escapes only these: `"a\$b"` is a$b, `"a\b"` is a\b.
-        if (text[i] === '\\' && ch === '"' && i + 1 < text.length && '$`"\\\n'.includes(text[i + 1]!)) i++
-        word += marking(text[i]!, true, mark)
-      }
-    } else {
-      word = (word ?? '') + marking(ch, false, mark)
+  // An index loop: a step may take many characters (a quote, an expansion), and says where it stopped.
+  for (let at = 0; at < folded.length; at++) {
+    const ch = folded.charAt(at)
+    if (WORD_BREAK.test(ch)) {
+      if (word !== undefined) words.push(finishedWord(word, isBare))
+      word = undefined
+      continue
     }
+    if (word === undefined) isBare = !WORD_QUOTES.includes(ch)
+    const read = (WORD_STEPS.get(ch) ?? bareStep)(folded, at, word, mark)
+    word = read.word
+    at = read.last
   }
-  push()
+  if (word !== undefined) words.push(finishedWord(word, isBare))
   return words
 }
 

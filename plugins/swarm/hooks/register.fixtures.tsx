@@ -275,6 +275,45 @@ export async function askRun($: Engine, on: On, post: Record<string, unknown>) {
   return { seen, clock }
 }
 
+// askRun's run, with the board's carried-wake commands: a peek prints the posts after the coordinator's cursor as a
+// read does (once PEEK lets go, when given), and a mark (`read coordinator --through=N`) exits with MARK, kept in MARKS.
+// SUBMIT holds a prompt as `owning` does. inv1's question (#2) is on the board once it returns.
+export async function carriedRun($: Engine, on: On, options: { peek?: () => Promise<void> | undefined; mark?: number; submit?: () => Promise<void> | undefined } = {}) {
+  const state = { title: 'Ask swarm', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
+    inv2: { role: 'worker', profile: 'investigator', id: 'inv2-1', last_read_seq: 1 },
+  } }
+  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [{ agent: 'coordinator', to: ['inv1', 'inv2'], text: '@inv1 @inv2 BRIEF' }]
+  const marks: string[] = []
+  const { seen, answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state), submit: options.submit })
+  on('process.run', async (_, e) => {
+    if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {} }))
+    const stdout = board(e)
+    if (e.argv.includes('--peek')) {
+      await options.peek?.()
+      const page = list.map((post, index) => `* #${index + 1} @${post.agent} -> @coordinator\n  ${post.text}`).slice(state.members.coordinator.last_read_seq)
+      return answer(`${page.join('\n')}\npeeked through=${list.length} new=${page.length} remaining=0\n`)
+    }
+    if (!e.argv.some(arg => arg.startsWith('--through='))) return answer(stdout)
+    marks.push(e.argv.slice(3).join(' '))
+    const exitCode = options.mark ?? 0
+    return { value: { exitCode, stdout: '', stderr: exitCode ? 'board unreadable' : '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  // The host's agent record holds more fields than these tests read.
+  on('agent.list', () => ({ value: [
+    { id: 'inv1-1', description: '@inv1', type: 'swarm:investigator', status: 'completed' },
+    { id: 'inv2-1', description: '@inv2', type: 'swarm:investigator', status: 'running' },
+  ] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+  list.push({ agent: 'inv1', to: ['coordinator'], text: 'which parser file?', ask: true })
+  return { seen, clock, state, list, marks }
+}
+
 // The pane's engine on the demo run, its board and roster as the test holds them.
 export function demoPane(on: On, board: () => string, roster: () => string) {
   on('command.register', () => ({ value: { command: 'swarm-board' } }))
@@ -322,7 +361,7 @@ export async function nearBudget($: Parameters<Extract<Parameters<typeof test>[1
   on('tool.call', () => ({ result: {} }))
   on('turn.step', async function* (_, e) {
     // The step streams no chunk: it delegates to an empty stream, then answers.
-    yield* noChunks()
+    yield* NO_CHUNKS
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const, usage: { model: 'm', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }
   })
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
@@ -331,7 +370,7 @@ export async function nearBudget($: Parameters<Extract<Parameters<typeof test>[1
 }
 export const ends = { answer: '', durationMs: 1, isAborted: false, reason: 'answer' } as const
 // An empty chunk stream: a `turn.step` fixture that answers at once delegates to it.
-async function* noChunks(): AsyncGenerator<never, void> {}
+const NO_CHUNKS: readonly never[] = []
 
 // The tests below pin the fixes of the 0.3.47 audit; the first three are its host probes, made to assert the fix.
 

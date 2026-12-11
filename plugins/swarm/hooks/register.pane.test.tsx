@@ -2043,7 +2043,9 @@ test('a turn\'s end whose write failed is charged in full when it is reported ag
   expect([run.state.usage.tokens.coordinator, run.failed.length]).toEqual([95, 1])
   run.isFailing = false
   await $.turn.complete({ ...ends, turnId: 'r', usage: ten })
-  expect([run.state.usage.tokens.coordinator, run.state.paused, run.landed]).toEqual([105, 'token budget of 100 spent', run.failed])
+  expect(['retried total', run.state.usage.tokens.coordinator]).toEqual(['retried total', 105])
+  expect(['retried pause', run.state.paused]).toEqual(['retried pause', 'token budget of 100 spent'])
+  expect(['replayed charge', run.landed]).toEqual(['replayed charge', run.failed])
   expect(run.seen.prompts.map(text => text.split('\n')[0])).toEqual(['Swarm: Run paused at token budget'])
   // once it landed, a further report adds nothing
   await $.turn.complete({ ...ends, turnId: 'r', usage: ten })
@@ -2231,7 +2233,9 @@ test('a step whose write failed is charged at its turn\'s end under its own repo
   expect([run.state.usage.tokens.coordinator, run.failed.length]).toEqual([95, 1])
   run.isFailing = false
   await $.turn.complete({ ...ends, turnId: 's' })
-  expect([run.state.usage.tokens.coordinator, run.state.paused, run.landed]).toEqual([105, 'token budget of 100 spent', run.failed])
+  expect(['retried total', run.state.usage.tokens.coordinator]).toEqual(['retried total', 105])
+  expect(['retried pause', run.state.paused]).toEqual(['retried pause', 'token budget of 100 spent'])
+  expect(['replayed charge', run.landed]).toEqual(['replayed charge', run.failed])
   expect(run.seen.prompts.map(text => text.split('\n')[0])).toEqual(['Swarm: Run paused at token budget'])
 })
 

@@ -5,6 +5,7 @@ from contextlib import contextmanager, suppress
 import errno
 import fcntl
 import filecmp
+import functools
 import hashlib
 import json
 import math
@@ -21,23 +22,36 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Any, Callable
 import uuid
 
 sys.dont_write_bytecode = True
-from common import GIT_ENV_STRIP, atomic_write, clean_env, git  # noqa: F401,E402  (re-exported: tests patch these names here)
+from common import GIT_ENV_STRIP, GitTimeout, atomic_write, clean_env, git  # noqa: F401,E402  (re-exported: tests patch these names here)
 from board import accept_policy, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, planned, private, readiness, save, shown, unfenced, withdrawn_in
 
 RUN_CLOSED = "the run is closed"
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
 
 
-def linked_worktrees(root):
+def time_left(deadline: "float | None") -> "float | None":
+    """What is left until DEADLINE (`time.monotonic`) for one Git call, None for no DEADLINE; GitTimeout once none is
+    left, as when the call itself runs out."""
+    if deadline is None:
+        return None
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise GitTimeout("no time was left for git")
+    return left
+
+
+def linked_worktrees(root: "Path | bytes | str", *, deadline: "float | None" = None) -> "list[list[bytes]]":
     """Registered linked worktrees inside the repository, as paths Git names them from its root: they are other
-    checkouts, not this one's source."""
+    checkouts, not this one's source. DEADLINE (`time.monotonic`) bounds the Git calls (`time_left`)."""
     # NUL-ended records: a path may hold a newline. Git before 2.36 has no -z, and its newline form still serves the rest.
-    out, end = git(root, "worktree", "list", "--porcelain", "-z", optional=True), b"\0"
+    out, end = git(root, "worktree", "list", "--porcelain", "-z", optional=True, timeout=time_left(deadline)), b"\0"
     if out is None:
-        out, end = git(root, "worktree", "list", "--porcelain", optional=True) or b"", b"\n"
+        out, end = git(root, "worktree", "list", "--porcelain", optional=True,
+                       timeout=time_left(deadline)) or b"", b"\n"
     top = Path(os.fsdecode(root)).resolve()
     inside = []
     for line in out.split(end):
@@ -51,12 +65,13 @@ def linked_worktrees(root):
     return inside
 
 
-def not_source(found, run_data=None):
+def not_source(found: "tuple[Path, list[bytes]]", run_data: "list[bytes] | None" = None, *,
+               deadline: "float | None" = None) -> "list[list[bytes]]":
     """What the fingerprint leaves out, as paths Git names from the repository root: Swarm's run data (the project's
     .swarm folder, or RUN_DATA for a checkout whose top folder is not the run's project) and linked worktrees inside
-    the repository. FOUND is what `repository` returns."""
+    the repository. FOUND is what `repository` returns; DEADLINE bounds the Git calls (`time_left`)."""
     root, own = found
-    return [run_data or own, *linked_worktrees(root)]
+    return [run_data or own, *linked_worktrees(root, deadline=deadline)]
 
 
 def stage_verified(root, skip, index):
@@ -98,11 +113,14 @@ def trial_merge(project, base, revision, others):
     return conflicts
 
 
-def toplevel(project):
+def toplevel(project: "Path | str", *, deadline: "float | None" = None) -> "bytes | None":
     """The repository root, or None outside a repository. Any other Git failure is an error, never 'no repository':
-    a fallback there would fingerprint ignored files and call a broken checkout verified."""
+    a fallback there would fingerprint ignored files and call a broken checkout verified. DEADLINE bounds the call
+    (`time_left`), and running out of it is raised as such."""
     try:
-        return git(project, "rev-parse", "--show-toplevel")
+        return git(project, "rev-parse", "--show-toplevel", timeout=time_left(deadline))
+    except GitTimeout:
+        raise
     except ValueError as error:
         if "not a git repository" in str(error) or "Git is required" in str(error):
             return None
@@ -115,9 +133,10 @@ def checked_out(path):
     return top is not None and Path(os.fsdecode(top.rstrip(b"\n"))).resolve() == path.resolve()
 
 
-def repository(project):
-    """The repository root and the project's own .swarm folder as Git names it from there, or None outside one."""
-    top = toplevel(project)
+def repository(project: Path, *, deadline: "float | None" = None) -> "tuple[Path, list[bytes]] | None":
+    """The repository root and the project's own .swarm folder as Git names it from there, or None outside one.
+    DEADLINE bounds the Git call (`time_left`)."""
+    top = toplevel(project, deadline=deadline)
     if top is None:
         return None
     root = Path(os.fsdecode(top.rstrip(b"\n"))).resolve()
@@ -706,15 +725,19 @@ def is_run_data(name, run_data):
     return name.rstrip(b"/").split(b"/")[:len(run_data)] == run_data
 
 
-def pending_changes(project, run_data=None, codes=False, *, git_index=None):
+def pending_changes(project: Path, run_data: "list[bytes] | None" = None, codes: bool = False, *,
+                    git_index: "str | None" = None, timeout: "float | None" = None) -> "list[Any]":
     """Paths git reports as changed or untracked, other than Swarm's own run data: the project's .swarm folder, or
-    RUN_DATA for a checkout whose top folder is not the run's project. With CODES, (XY, path) pairs of git's status."""
-    found = repository(project)
+    RUN_DATA for a checkout whose top folder is not the run's project. With CODES, (XY, path) pairs of git's status.
+    TIMEOUT, when given, is the whole read's: its Git calls share it, and GitTimeout says it ran out."""
+    # One span for every call: a timeout each would let the read take several times what the caller allowed.
+    deadline = None if timeout is None else time.monotonic() + timeout
+    found = repository(project, deadline=deadline)
     if found is None:
         raise ValueError("not a git repository")
-    skip = not_source(found, run_data)
+    skip = not_source(found, run_data, deadline=deadline)
     entries = git(project, "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all",
-                  ALL_SUBMODULES, index=git_index).split(b"\0")
+                  ALL_SUBMODULES, index=git_index, timeout=time_left(deadline)).split(b"\0")
     pending, index = [], 0
     while index < len(entries):
         entry = entries[index]
@@ -1748,8 +1771,9 @@ def apply_symlinks(project: Path, work: Path, symlinks: "list[str] | tuple[str, 
         os.symlink(str(project / name), str(target))
 
 
-def prepare(run, project, mode, checks, onto=None, subset=None, baseline=False, allowed=(), keep_standing=False,
-            classes=None, symlinks=()):
+def prepare(run: Path, project: Path, mode: str, checks: "list[str] | None", onto: "str | None" = None,
+            subset: "list[str] | None" = None, baseline: bool = False, allowed: "list[str] | tuple[str, ...]" = (),
+            keep_standing: bool = False, classes: "list[str] | None" = None, symlinks: "tuple[str, ...]" = ()) -> None:
     """CHECKS is None for a candidate with nothing a command could test, such as a designer's assets. CLASSES names
     each check's class (integration when not given).
     KEEP_STANDING leaves the candidate on the table in place when this one would be the same thing again.
@@ -1760,6 +1784,8 @@ def prepare(run, project, mode, checks, onto=None, subset=None, baseline=False, 
         recorded = inputs(run, mode, subset)
         if checks is None:
             check_no_checks(run, recorded)
+    # After the team's readiness: the board reads a refusal for an unready team as "nothing to prepare yet".
+    refuse_probe_output(run, project, mode)
     work = project
     integration = None
     base = commit = branch = None
@@ -2471,34 +2497,78 @@ def failure_digest(log, roots):
     return hashlib.sha256(printed.encode()).hexdigest()
 
 
-def start_check(project, command, log, output_dir, root, links=(), timeout=QUICK_TIMEOUT):
+# A full check the plan's span for them ran out on before it could start.
+FULL_SPENT = "the checks before it used the time a plan gives them"
+# An isolated plan's full check is not run with the --symlink links: it would write through them into the user's own
+# folders, and one cut short at FULL_START_TIMEOUT could leave them half-written (`npm ci` empties the folder first).
+LINKED_FULL = ("not measured on the starting commit: it would run with the --symlink links into the project's own "
+               "folders, which a check cut short could leave half-written")
+UNREADABLE = "unreadable"  # `left_digest` of a path it cannot read: the same answer twice reads as the same file
+# The read of the folder after a full check gets at least this long, past the span when the check used it all: what a
+# check left there is asked of every plan, and a check cut short at the span's end may have left the most.
+LATE_READ_FLOOR = 5
+# The "changed" of a full check whose folder could not be read after it: not known to be clean, so measured again at
+# the next plan, and refused as one that wrote (the plan's `wrote`) until a read says otherwise.
+FOLDER_UNREAD = "(what it left is unknown: the folder could not be read within %d seconds after it)"
+
+
+def run_start_check(command: str, project: Path, log: Path, output_dir: str, timeout: float) -> "dict[str, Any]":
+    """COMMAND run once in PROJECT with its output in LOG: {"exit": code, "log": LOG}, or {"skipped": why, "log": LOG}
+    when it ran past TIMEOUT or printed past the output limit."""
+    with log.open("wb") as output:
+        try:
+            return {"exit": run_check(command, project, timeout, output, output_dir=output_dir), "log": str(log)}
+        except subprocess.TimeoutExpired:
+            why = ("it did not end within %d seconds, so it is no quick check" % timeout if timeout == QUICK_TIMEOUT
+                   else "it was still running after %d seconds, so it did not fail at once" % round(timeout))
+            return {"skipped": why, "log": str(log)}
+        except CheckOutputLimit as error:
+            return {"skipped": str(error), "log": str(log)}
+
+
+def start_check(project: Path, command: str, log: Path, output_dir: str, root: "Path | str",
+                links: "set[bytes] | tuple[bytes, ...]" = (), timeout: float = QUICK_TIMEOUT,
+                deadline: "float | None" = None) -> "dict[str, Any]":
     """How COMMAND ended in PROJECT as its commit holds it: {"exit": code, "log": LOG, "digest": its failure's, as
     `failure_digest` gives it with ROOT, PROJECT's checkout, taken out}, or {"skipped": why} when the folder is already
-    edited or the check is no quick one; "changed" names files it left changed."""
+    edited or the check is no quick one; "changed" names files it left changed. DEADLINE (`time.monotonic`), when
+    given, bounds the read of the folder before the check and cuts TIMEOUT to what is left of it after that read
+    (FULL_SPENT once none is); the read after the check gets what is left, at least LATE_READ_FLOOR, and one that runs
+    out of it is FOLDER_UNREAD."""
     # Only the commit's own files are the start: a folder already edited would be measured as the run's work is.
     # LINKS, the --symlink links a throwaway checkout was given, are no edit: Git lists one as untracked when the
     # ignore rule names a directory only (`node_modules/`), and the gate command was then never measured.
-    edited = [name for name in pending_changes(project) if name not in links]
+    try:
+        edited = changes_besides(project, links, time_left(deadline))
+    except GitTimeout:  # nothing ran, so nothing was written
+        return {"skipped": FULL_SPENT}
     if edited:
         return {"skipped": "the folder already differs from its commit in %s"
                 % ", ".join(shown(os.fsdecode(name)) for name in edited[:5]), "edited": True}
-    with log.open("wb") as output:
-        try:
-            entry = {"exit": run_check(command, project, timeout, output, output_dir=output_dir), "log": str(log)}
-        except subprocess.TimeoutExpired:
-            entry = {"skipped": "it did not end within %d seconds, so it is no quick check" % timeout if timeout == QUICK_TIMEOUT
-                     else "it was still running after %d seconds, so it did not fail at once" % round(timeout), "log": str(log)}
-        except CheckOutputLimit as error:
-            entry = {"skipped": str(error), "log": str(log)}
+    if deadline is not None:  # the read above came out of the span: the check gets what is left, never all of it
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            return {"skipped": FULL_SPENT}
+    entry = run_start_check(command, project, log, output_dir, timeout)
     if entry.get("exit"):
         entry["digest"] = failure_digest(log, [str(root), str(Path(root).resolve()), str(output_dir)])
-    left = [name for name in pending_changes(project) if name not in links]
+    late = None if deadline is None else max(LATE_READ_FLOOR, deadline - time.monotonic())
+    try:
+        left = [shown(os.fsdecode(name)) for name in changes_besides(project, links, late)[:8]]
+    except GitTimeout:  # never read as clean: the check ran, and may have written
+        left = [FOLDER_UNREAD % late]
     if left:  # said, never undone: the files are the user's
-        entry["changed"] = [shown(os.fsdecode(name)) for name in left[:8]]
+        entry["changed"] = left
     return entry
 
 
-def start_apart(run, project, head, commands, measure, symlinks=()):
+def changes_besides(project: Path, links: "set[bytes] | tuple[bytes, ...]", timeout: "float | None") -> "list[bytes]":
+    """What PROJECT's folder differs from its commit in, LINKS left out (`pending_changes`, within TIMEOUT)."""
+    return [name for name in pending_changes(project, timeout=timeout) if name not in links]
+
+
+def start_apart(run: Path, project: Path, head: str, commands: "list[str]", measure: "Callable[..., dict[str, Any]]",
+                symlinks: "list[str] | tuple[str, ...]" = ()) -> "dict[str, dict[str, Any]]":
     """MEASURE(command, folder, root) for each of COMMANDS in a checkout of HEAD made for them and removed after, so
     nothing they write reaches the user's folder: {command: entry}, each {"skipped": why} when no checkout could be
     made. Named `baseline-…` and recorded so: `prune` treats one a killed prepare left as it treats a baseline's."""
@@ -2521,13 +2591,16 @@ def start_apart(run, project, head, commands, measure, symlinks=()):
             for command in commands:
                 # Read again for each: a command before may have removed a link or put something of its own there,
                 # which Git does not always list (an ignored folder), and the next would run on another checkout.
-                gone = [name for name in symlinks if not swarm_link(folder, name, project)]
+                gone = links_gone(folder, symlinks, project)
                 if gone:
                     entries[command] = {"skipped": "the checkout of the start already differs: %s is no longer the link made there"
                                                    % ", ".join(gone)}
                     continue
                 # "changed" is kept: nothing of the user's, but a candidate's checkout would end `dirty` the same way.
                 entries[command] = measure(command, folder, work, links)
+                # And read after it: a link it took away is no change to Git under an ignore rule, but one to a
+                # candidate's checkout (`_links_left`), which then ends `dirty` the same way.
+                replaced_links(entries[command], links_gone(folder, symlinks, project))
         except (OSError, ValueError) as error:
             for command in commands:
                 entries.setdefault(command, {"skipped": "no checkout of the start could be made: %s" % error})
@@ -2537,6 +2610,88 @@ def start_apart(run, project, head, commands, measure, symlinks=()):
             if not (work / ".git").exists():
                 record_baseline(run, work.name, add=False)
     return entries
+
+
+def links_gone(folder: Path, symlinks: "list[str] | tuple[str, ...]", project: Path) -> "list[str]":
+    """The --symlink names in FOLDER that are no longer the link `apply_symlinks` made from PROJECT."""
+    return [name for name in symlinks if not swarm_link(folder, name, project)]
+
+
+def replaced_links(entry: "dict[str, Any]", gone: "list[str]") -> None:
+    """Name in ENTRY's "changed" the --symlink links GONE after its command ran."""
+    if gone:
+        entry["changed"] = [*entry.get("changed", ()), *("%s (no longer the --symlink link)" % name for name in gone)]
+
+
+def left_digest(path: Path) -> "str | None":
+    """sha256 of what PATH holds (of the name it points to, for a link), None when nothing is there (a deletion that
+    still stands), or UNREADABLE."""
+    digest = hashlib.sha256()
+    try:
+        if path.is_symlink():
+            digest.update(b"link\0" + os.fsencode(os.readlink(path)))
+        else:
+            with path.open("rb") as handle:
+                for block in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(block)
+    except FileNotFoundError:
+        return None
+    except OSError:  # a folder Git lists (a submodule's) or a file it cannot read: compared as such, never waved through
+        return UNREADABLE
+    return digest.hexdigest()
+
+
+def still_left(root: Path, path: str, info: object) -> bool:
+    """Whether PATH, from ROOT, still holds what a start measurement left there (INFO's "digest"); an entry that is
+    not one is read as standing."""
+    return not isinstance(info, dict) or left_digest(root / path) == info.get("digest")
+
+
+def standing_left(left: "dict[str, Any]", project: Path) -> "dict[str, Any]":
+    """The entries of LEFT (`note_left`) for a file PROJECT's folder still differs in, holding what the check left:
+    one removed, restored, ignored or edited since is none."""
+    if not left:
+        return {}
+    root = (repository(project) or (project,))[0]
+    pending = {os.fsdecode(name) for name in pending_changes(project)}
+    return {path: info for path, info in left.items() if path in pending and still_left(root, path, info)}
+
+
+def note_left(record: "dict[str, Any]", folder: Path, root: Path, command: str) -> None:
+    """Record in RECORD's "left" each file FOLDER now differs in, with what it holds, as COMMAND's output: `start_check`
+    runs nothing in an edited folder, so each is that check's. Kept across plans and commits for `probe_output_left`:
+    a later plan without COMMAND measures nothing while the folder is edited, and its shared candidate would take
+    the files as the work (found in review: a check left junk.txt, the next plan with `true` was recorded)."""
+    for name in pending_changes(folder):
+        record["left"][os.fsdecode(name)] = {"digest": left_digest(root / os.fsdecode(name)), "command": command}
+
+
+def probe_output_left(run: Path, project: Path) -> "dict[str, str]":
+    """{file: the command that left it} of what a plan's start measurement left in PROJECT's folder and that still
+    stands there as it was left (`standing_left`)."""
+    try:
+        record = json.loads((run / START_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as error:  # what it says is unknown: refused, never taken as nothing left
+        raise ValueError("%s cannot be read (%s): remove it, and plan again (prepare --when-ready) to measure the start "
+                         "anew" % (run / START_FILE, error)) from None
+    left = record.get("left") if isinstance(record, dict) else None
+    standing = standing_left(left, project) if isinstance(left, dict) else {}
+    return {path: str(info.get("command")) if isinstance(info, dict) else "?" for path, info in standing.items()}
+
+
+def refuse_probe_output(run: Path, project: Path, mode: str) -> None:
+    """Refuse a shared candidate while a plan's start measurement left files in the folder (`probe_output_left`): the
+    candidate would take them as the work, and its commit would land them. Nothing is removed: the files are the
+    user's to put right."""
+    left = {} if mode == "isolated" else probe_output_left(run, project)
+    if left:
+        raise ValueError(
+            "a check run when the plan was made left %s in the project folder, and a shared candidate would take it as "
+            "the work: remove a file it added, restore one it changed (git checkout -- FILE) or have Git ignore the "
+            "path, then prepare again" % ", ".join("%s (by `%s`)" % (shown(path), command)
+                                                    for path, command in sorted(left.items())[:8]))
 
 
 def start_entry(record, command, contexts):
@@ -2557,44 +2712,95 @@ def start_contexts(candidate):
     return ("checks",) if candidate.get("mode") == "shared" else ("apart", "checks")
 
 
-def read_start_record(path: Path, head: str) -> dict:
+def read_start_record(path: Path, head: str) -> "dict[str, Any]":
     """The start measurements recorded at PATH for commit HEAD, both contexts present; an empty record for any other
-    commit or an unreadable file."""
+    commit or an unreadable file. What a measurement left in the folder ("left") is kept whatever the commit."""
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         record = {}
-    if not isinstance(record, dict) or record.get("head") != head or not isinstance(record.get("checks"), dict):
+    record = record if isinstance(record, dict) else {}
+    left = record.get("left") if isinstance(record.get("left"), dict) else {}
+    if record.get("head") != head or not isinstance(record.get("checks"), dict):
         record = {"head": head, "checks": {}}
     if not isinstance(record.get("apart"), dict):
         record["apart"] = {}
+    record["left"] = left
     return record
 
 
-def stale_start(record: dict, command: str, apart) -> bool:
+def stale_start(record: "dict[str, Any]", command: str, apart: "list[str] | tuple[str, ...]",
+                full: "list[str] | tuple[str, ...]" = ()) -> bool:
     """COMMAND is measured again: one measured elsewhere or before contexts were recorded (a pass in a throwaway
     checkout is none in the user's folder); a `brief` entry, which says what the folder was like at one plan and is no
     base for any comparison (kept, a check moved to --quick-check was never measured in full, and one put right still
-    read as failing: found 2026-12-10); one that left files behind, until it leaves none; and one skipped for an edited
-    folder, which may be clean now."""
+    read as failing: found 2026-12-10); a check in FULL, the plan's other checks, which only a `brief` entry
+    measures (an entry from when it was a quick check was read as the start, found in review); one that left files
+    behind, until it leaves none; and one skipped for an edited folder, which may be clean now."""
     context = "apart" if command in apart else "checks"
     entry = record[context].get(command)
-    return bool(not isinstance(entry, dict) or entry.get("where") != START_WHERE[context] or entry.get("brief")
-                or entry.get("changed") or entry.get("edited"))
+    return bool(command in full or not isinstance(entry, dict) or entry.get("where") != START_WHERE[context]
+                or entry.get("brief") or entry.get("changed") or entry.get("edited"))
 
 
-def brief_start_check(folder, command: str, log, output_dir, root, links, left: list) -> dict:
-    """One of the plan's other checks, measured within the time LEFT[0] still holds of FULL_START_TIMEOUT (spent here),
-    or skipped when none is left: a `brief` entry either way."""
-    if left[0] < 1:
-        return {"skipped": "the checks before it used the time a plan gives them", "brief": True}
-    began = time.monotonic()
-    entry = {**start_check(folder, command, log, output_dir, root, links, left[0]), "brief": True}
-    left[0] -= time.monotonic() - began
-    return entry
+def brief_start_check(folder: Path, command: str, log: Path, output_dir: str, root: Path,
+                      links: "set[bytes] | tuple[bytes, ...]", deadline: "list[float | None]") -> "dict[str, Any]":
+    """One of the plan's other checks, measured within what is left of the FULL_START_TIMEOUT span that ends at
+    DEADLINE[0] (`time.monotonic`; set by the first of them, so the quick checks before take none of it), or skipped
+    when less than a second is left: a `brief` entry either way. The span holds the read of the folder before the check
+    and its run; the kill of one cut short comes past it, and so may the read of the folder after it, by at most
+    LATE_READ_FLOOR (`start_check`), which bounds when the next one starts."""
+    if deadline[0] is None:
+        deadline[0] = time.monotonic() + FULL_START_TIMEOUT
+    elif deadline[0] - time.monotonic() < 1:
+        return {"skipped": FULL_SPENT, "brief": True}
+    return {**start_check(folder, command, log, output_dir, root, links, FULL_START_TIMEOUT, deadline[0]), "brief": True}
 
 
-def start_checks(run, project, commands, onto=None, apart=(), symlinks=(), full=()):
+def start_log(logs: Path, head: str, command: str, context: str) -> Path:
+    """The log of COMMAND's start measurement in CONTEXT: named by the command and where it ran, so one measured again
+    writes over its own log, never over another's."""
+    return logs / ("start-%s-%s%s.log" % (head[:12], hashlib.sha256(command.encode()).hexdigest()[:10],
+                                          "-apart" if context == "apart" else ""))
+
+
+def probe_entry(probe: "dict[str, Any]", command: str, folder: Path, root: Path, links: "set[bytes] | tuple[bytes, ...]",
+                log: Path) -> "dict[str, Any]":
+    """COMMAND measured in FOLDER as PROBE's plan will run it: a gate with the gates' own output folder, which a
+    candidate's checks never see (`run_gate_commands` runs the gates on their own); one of the plan's other checks
+    briefly, and never with --symlink LINKS into the user's folders (LINKED_FULL)."""
+    gate_only = command in probe["apart"] and command not in probe["full"]
+    output_dir = probe["gate_output"] if gate_only else probe["output"]
+    if command not in probe["full"]:
+        return start_check(folder, command, log, output_dir, root, links)
+    if links:
+        return {"skipped": LINKED_FULL, "brief": True}
+    return brief_start_check(folder, command, log, output_dir, root, links, probe["deadline"])
+
+
+def measure_start(probe: "dict[str, Any]", command: str, folder: Path, root: Path,
+                  links: "set[bytes] | tuple[bytes, ...]" = ()) -> "dict[str, Any]":
+    """COMMAND measured in FOLDER, the project's own or a throwaway checkout's under ROOT, and recorded in PROBE's
+    record under that context; what it left in the folder is noted (`note_left`)."""
+    context = "checks" if folder == probe["project"] else "apart"
+    record = probe["record"]
+    previous = record[context].get(command) or {}
+    entry = probe_entry(probe, command, folder, root, links, start_log(probe["logs"], record["head"], command, context))
+    entry["where"] = START_WHERE[context]
+    # A throwaway checkout is new at each plan: one edited there was edited by a command before it.
+    if context == "apart":
+        record[context][command] = entry
+        return entry
+    # What a check left in the folder is still there: its entry stands until the folder is clean again.
+    record[context][command] = previous if previous.get("changed") and entry.get("edited") else entry
+    if entry.get("changed"):
+        note_left(record, folder, root, command)
+    return record[context][command]
+
+
+def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | None" = None,
+                 apart: "list[str] | tuple[str, ...]" = (), symlinks: "tuple[str, ...]" = (),
+                 full: "list[str] | tuple[str, ...]" = ()) -> "dict[str, Any]":
     """Each quick check, run once in PROJECT on the commit the run starts from, before any member's work: {command:
     {"exit": code, "log": path, "digest": d} or {"skipped": why}} under that commit's id. The commands in APART (the
     gate's, and an isolated plan's other checks) run in a checkout of that commit of their own, as a gate or an
@@ -2606,38 +2812,25 @@ def start_checks(run, project, commands, onto=None, apart=(), symlinks=(), full=
     main cost a whole verification cycle, and a worker was given a file outside its piece to get past it.
     The commands in FULL (the plan's other checks) share FULL_START_TIMEOUT: enough to fail at once, not to pass. Their
     entries carry "brief": a warning for the plan, never the base a candidate's failure is compared with
-    (`started_failing`), since the folder may have been put right since and nothing measures it again.
+    (`started_failing`), since the folder may have been put right since and nothing measures it again. One that would
+    run with the --symlink links is not run (LINKED_FULL).
     One run per commit, command and context: a plan recorded again on the same commit reads the record."""
     head, why = start_commit(project, onto)
     if why:  # nothing measured stands for the base: not recorded under it, and asked again by the next plan
         return {"head": head, "checks": {command: {"skipped": why} for command in commands}}
     path = run / START_FILE
     record = read_start_record(path, head)
+    record["left"] = standing_left(record["left"], project)
     logs = run / "checks"
     logs.mkdir(exist_ok=True)
-    # One output folder for the sequence, as `test` gives a candidate's checks one: what a check leaves there for the
-    # next is there on both sides.
-    with tempfile.TemporaryDirectory(dir=run, prefix="start-output-") as output_dir:
-        left = [float(FULL_START_TIMEOUT)]
-
-        def measure(command, folder, root, links=()):
-            context = "checks" if folder == project else "apart"
-            # Named by the command and where it ran: one measured again writes over its own log, never over another's.
-            log = logs / ("start-%s-%s%s.log" % (head[:12], hashlib.sha256(command.encode()).hexdigest()[:10],
-                                                 "-apart" if context == "apart" else ""))
-            previous = record[context].get(command) or {}
-            if command in full:
-                entry = brief_start_check(folder, command, log, output_dir, root, links, left)
-            else:
-                entry = start_check(folder, command, log, output_dir, root, links)
-            entry["where"] = START_WHERE[context]
-            # What a check left in the folder is still there: its entry stands until the folder is clean again. (A
-            # throwaway checkout is new at each plan: one edited there was edited by a command before it.)
-            record[context][command] = (previous if context == "checks" and previous.get("changed") and entry.get("edited")
-                                        else entry)
-            return record[context][command]
-
-        todo = [command for command in commands if stale_start(record, command, apart)]
+    # One output folder for the candidate's checks, as `test` gives them one, and one for the gates, which run on
+    # their own: what a check leaves there for the next is there on both sides, and only there.
+    with tempfile.TemporaryDirectory(dir=run, prefix="start-output-") as output_dir, \
+            tempfile.TemporaryDirectory(dir=run, prefix="start-output-") as gate_output:
+        probe = {"project": project, "record": record, "logs": logs, "apart": apart, "full": full,
+                 "output": output_dir, "gate_output": gate_output, "deadline": [None]}
+        measure = functools.partial(measure_start, probe)
+        todo = [command for command in commands if stale_start(record, command, apart, full)]
         root = (repository(project) or (project,))[0]
         for command in todo:
             if command not in apart:
@@ -2702,8 +2895,9 @@ def invoked_file(command: str) -> "tuple[str, bool] | None":
         return None
     if not words or "=" in words[0]:
         return None
-    if SCRIPT_RUNNERS.fullmatch(os.path.basename(words[0])):
-        return (words[1], False) if len(words) > 1 and not words[1].startswith("-") else None
+    if SCRIPT_RUNNERS.fullmatch(os.path.basename(words[0])) and len(words) > 1 and not words[1].startswith("-"):
+        return words[1], False
+    # A runner given no file is a path like any other: `./node` is the project's own file (found in review).
     return (words[0], True) if "/" in words[0] else None
 
 
@@ -2724,7 +2918,9 @@ def removed_by_candidate(candidate: dict, command: str) -> bool:
     name = os.path.relpath(os.path.normpath(os.path.join(candidate["path"], word)), str(top[0]))
     if name == os.curdir or name.split(os.sep)[0] == os.pardir:
         return False
-    listed = git(top[0], "--literal-pathspecs", "ls-tree", "-z", base, "--", name, optional=True) or b""
+    # Not optional: a lookup Git failed (no such tree) raises for `removed_by_change`'s note, where an empty answer
+    # (no such path at the base) is the only one read as "not tracked".
+    listed = git(top[0], "--literal-pathspecs", "ls-tree", "-z", base, "--", name)
     mode = listed.split(b" ", 1)[0]
     if mode not in (b"100644", b"100755", b"120000"):
         return False  # not tracked at the base as a file: nothing of the candidate's was taken away
@@ -4287,8 +4483,9 @@ def main():
                         "the plan is not recorded: %s wrote files Git does not ignore in a checkout of the starting "
                         "commit (see START CHECK above; the project folder is untouched), and each candidate's or "
                         "gate's checkout would end dirty for it. %s. Have it write under a path Git ignores, or into "
-                        "$SWARM_VERIFY_OUTPUT_DIR, and run this command again; a check that changes tracked files cannot "
-                        "be planned: run this command again without it, and tell the user it was left out"
+                        "$SWARM_VERIFY_OUTPUT_DIR, and leave each --symlink link in place, and run this command "
+                        "again; a check that changes tracked files cannot be planned: run this command again "
+                        "without it, and tell the user it was left out"
                         % (named, standing))
                 atomic_write(run / PLAN_FILE, json.dumps(plan))  # only now: a refused plan leaves the earlier one
                 dispatching = True

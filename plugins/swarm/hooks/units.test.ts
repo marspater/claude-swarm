@@ -3240,7 +3240,7 @@ test('found 2026-12-10: a name that only ends in the engine\'s, a file command o
   // git's file subcommands and a find that executes nothing run no operand
   expect(actsAsAnother('git add skills/swarm/scripts/board.py && git commit -m fix', 'parser', worker)).toBeUndefined()
   expect(actsAsAnother('git restore skills/swarm/scripts/verify.py', 'parser', worker)).toBeUndefined()
-  expect(actsAsAnother("find . -name '*.py' -type f", 'parser', worker)).toBeUndefined()
+  expect(actsAsAnother('find . -name board.py -type f', 'parser', worker)).toBeUndefined()
   expect(actsAsAnother('find . -name board.py -exec python3 {} /r close \\;', 'parser', worker)).toBeDefined()
   // a module that is only named board, run with no action word and nothing that could hide one
   expect(runsBoardApprove('python3 -m chess.board --demo')).toBe(false)
@@ -3549,6 +3549,7 @@ test('bashWriteTargets: a git pathspec with a quoted glob or an escape writes th
   expectTree("git --literal-pathspecs rm -r 'app/[id]'", '/project/app/[id]')
   // `--literal-pathspecs` turns pathspec magic off too: a leading `:` is part of the file's name.
   expectTree('git --literal-pathspecs rm -r :notes', '/project/:notes')
+  expectTree("git --literal-pathspecs restore -- ':notes.txt'", '/project/:notes.txt')
   // Git folds a `..` after the glob before it matches, a shell expansion after it may hold one, and `--icase-pathspecs`
   // matches `App` to `app`: none names a folder.
   for (const command of ["git rm -r 'app/[id]/../../other/*'", "git rm 'src/*'$X", "git rm 'src/*'/{..,x}", 'git rm src/*.ts',
@@ -3561,12 +3562,25 @@ test('bashWriteTargets: a git pathspec with a quoted glob or an escape writes th
     expect([command, 'targets', got.targets]).toEqual([command, 'targets', []])
     expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', true])
   }
-  // A variable that moves the work tree or folds case, anywhere in the command, leaves what it names unread.
+  // A Git variable the line names, as typed or decoded, leaves what a git command there names unread: in a nested script,
+  // set by `+=`, `printf -v` or GIT_CONFIG_*, decoded by `eval` or quotes, or with git's own name quoted or escaped.
   for (const command of ['GIT_WORK_TREE=/other git rm a', 'GIT_DIR=/o/.git git restore a', 'env GIT_ICASE_PATHSPECS=1 git rm App/x',
-    'export GIT_ICASE_PATHSPECS=1; git rm App/x']) {
+    'export GIT_ICASE_PATHSPECS=1; git rm App/x', "GIT_DIR=/x sh -c 'git rm a'", "sh -c 'GIT_WORK_TREE=/x git rm a'",
+    'find . -exec env GIT_DIR=/x git rm {} \\;', 'GIT_DIR=/x g\\it rm a', 'GIT_DIR=/x "g"it rm a', 'eval "GI""T_DIR=/x git rm a"',
+    'GIT_DIR+=/o/.git git rm a', 'printf -v GIT_DIR /o/.git; export GIT_DIR; git rm a', 'env G\\IT_DIR=/x git rm a', 'export "GIT"_DIR=/x; git rm a',
+    `sh -c "eval 'GI''T_DIR=/x git rm a'"`,
+    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.worktree GIT_CONFIG_VALUE_0=/other git rm a',
+    // Bash runs the word after `+=` or an array element too, which no reader takes for the command: unread, so refused.
+    'X+=1 rm -r src', 'A[0]=1 rm -r src']) {
     expect([command, 'unreadable', writesOf(command, '/project').unreadable]).toEqual([command, 'unreadable', true])
   }
-  // Another setting, or a variable of another name, moves nothing.
+  // Another setting, or a variable of another name, moves nothing; nor does a Git variable another command's words
+  // only print, or one before a git command whose only target is the shell's redirection (found 2026-12-11).
   expectTree('git -c core.editor=vi rm -r src', '/project/src')
-  expect(writesOf('MY_GIT_DIR=x rm -r src', '/project').unreadable).toBe(false)
+  for (const [command, target] of [['MY_GIT_DIR=x rm -r src', '/project/src'], ["printf '%s\\n' 'GIT_DIR=/tmp/demo' > /tmp/notes", '/tmp/notes'],
+    ['GIT_DIR=/o/.git git status > out', '/project/out'], ['PATH+=:/x; rm -r src', '/project/src']] as const) {
+    const got = writesOf(command, '/project')
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', [target]])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+  }
 })

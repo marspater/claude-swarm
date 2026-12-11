@@ -524,9 +524,11 @@ const ATTENTION_VIEWS = {
   unreachable: { label: 'UNREACHABLE', say: who => `${who} could not be woken.` },
   ignored: { label: 'NOT READING', say: who => `${who} was woken several times and has not read its mentions.` },
   blocked: { label: 'BLOCKED', say: who => `${who} waits for a member that cannot deliver now.` },
-  stale: { label: 'STALE PASS', say: () => 'A verified pass no longer holds: the work changed after it.' },
+  // Cause-neutral: a retired verifier makes a pass stale with no file changed (board.py `stale_pass`).
+  stale: { label: 'STALE PASS', say: () => 'A verified pass no longer holds: the candidate needs verifying again.' },
   conflict: { label: 'CONFLICT', say: who => `${who}'s changes conflict with another member's.` },
-  checks: { label: 'CHECKS', say: () => 'The candidate\'s checks did not finish. The coordinator can run them again.' },
+  // Cause-neutral: checks that changed their files ended (`dirty`) and are prepared anew, not rerun (board.py `checks_item`).
+  checks: { label: 'CHECKS', say: () => 'The candidate\'s checks gave no result to judge. The coordinator runs them again or prepares the candidate anew.' },
   dispatch: { label: 'NOT PREPARED', say: () => 'The planned candidate was not prepared. The coordinator can prepare it again.' },
   silent: { label: 'STOPPED SILENT', say: who => `${who} stopped without reporting.` },
   'retired-running': { label: 'RETIRED BUT RUNNING', say: who => `${who} was retired, but its agent still runs.` },

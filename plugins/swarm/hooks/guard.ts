@@ -1529,11 +1529,14 @@ const FIND_EXPRESSION = /^[-(!]/
 // A command that sets TMPDIR, so `$TMPDIR` is wherever it says. Matches "TMPDIR=/x rm a", "export TMPDIR=."; rejects "$TMPDIR/a".
 // https://regex101.com/?flavor=javascript&regex=%5CbTMPDIR%3D&flags=gm&testString=TMPDIR%3D%2Fx%20rm%20a%0Aexport%20TMPDIR%3D.%0A%24TMPDIR%2Fa
 const SETS_TMPDIR = /\bTMPDIR=/
-// A variable that moves Git's repository or work tree, or matches its pathspecs in any letter case, anywhere in the command
-// (a prefix, `env`, an `export`): a git command's words are then not the paths it writes. Matches "GIT_WORK_TREE=/x git rm a",
-// "export GIT_ICASE_PATHSPECS=1"; rejects "MY_GIT_DIR=x" and "GIT_LITERAL_PATHSPECS=1".
-// https://regex101.com/?flavor=javascript&regex=%5CbGIT_%28%3F%3ADIR%7CWORK_TREE%7CICASE_PATHSPECS%29%3D&flags=gm&testString=GIT_WORK_TREE%3D%2Fx%20git%20rm%20a%0Aexport%20GIT_ICASE_PATHSPECS%3D1%0AMY_GIT_DIR%3Dx%0AGIT_LITERAL_PATHSPECS%3D1
-const GIT_PATHS_ENV = /\bGIT_(?:DIR|WORK_TREE|ICASE_PATHSPECS)=/
+// Any Git variable a script names, as typed or as its words decode (a prefix, `env`, `export`, `GIT_DIR+=`, `printf -v`,
+// `read`): GIT_DIR, GIT_WORK_TREE and GIT_ICASE_PATHSPECS move or fold the paths, and GIT_CONFIG_* sets `core.worktree`
+// as `-c` does, so a git command's words are then not the paths it writes. Matches "GIT_WORK_TREE=/x git rm a",
+// "read GIT_DIR", "GIT_CONFIG_KEY_0=core.worktree"; rejects "MY_GIT_DIR=x" and "git rm a".
+// https://regex101.com/?flavor=javascript&regex=%5CbGIT_%5BA-Z0-9_%5D%2B&flags=gm&testString=GIT_WORK_TREE%3D%2Fx%20git%20rm%20a%0Aread%20GIT_DIR%0AGIT_CONFIG_KEY_0%3Dcore.worktree%0AMY_GIT_DIR%3Dx%0Agit%20rm%20a
+const GIT_ENV = /\bGIT_[A-Z0-9_]+/
+// The command whose operands a Git variable moves.
+const GIT_COMMAND = 'git'
 // The setting that moves Git's work tree, as `-c` or `--config-env` gives it (a key in any case). Matches "core.worktree=/x",
 // "core.workTree=/x"; rejects "core.editor=vi".
 // https://regex101.com/?flavor=javascript&regex=%5Ecore%5C.worktree%3D&flags=gm&testString=core.worktree%3D%2Fx%0Acore.workTree%3D%2Fx%0Acore.editor%3Dvi
@@ -1749,6 +1752,11 @@ function resolveBashTarget(word: string, dirs: ReadonlySet<string | undefined>, 
   return { paths: folders.map(dir => `${dir}/${cleaned}`), unreadable: false }
 }
 
+// An assignment Bash takes before a command where `assignment` reads none: `+=` or an array element. Matches "X+=1",
+// "A[0]=1" (and "X=1", which `scanPrefixes` skips first); rejects "rm" and "=x".
+// https://regex101.com/?flavor=javascript&regex=%5E%5BA-Za-z_%5D%5Cw%2A%28%3F%3A%5C%5B%5B%5E%5C%5D%5D%2A%5C%5D%29%3F%5C%2B%3F%3D&flags=gm&testString=X%2B%3D1%0AA%5B0%5D%3D1%0AX%3D1%0Arm%0A%3Dx
+const LATER_ASSIGNMENT = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/
+
 /**
  * The files a command's words write, or `unreadable` when a write command takes them from its input (`xargs rm`).
  * Only the commands listed here are read: an interpreter or a tool that writes on its own (`python3 -c`, `git checkout`)
@@ -1756,6 +1764,8 @@ function resolveBashTarget(word: string, dirs: ReadonlySet<string | undefined>, 
  */
 function commandWriteOperands(words: readonly string[]): { operands: string[]; unreadable: boolean } {
   const at = executableIndex(words)
+  // `X+=1 rm -r src` removes src: Bash runs the word after such an assignment, which `scanPrefixes` reads as the command.
+  if (words.length > at + 1 && LATER_ASSIGNMENT.test(words[at] ?? '')) return { operands: [], unreadable: true }
   const cmd = words[at] === undefined ? undefined : baseName(words[at])
   if (cmd !== undefined && RUNNERS.has(cmd) && !PREFIXES.has(cmd)) return { operands: [], unreadable: true }
   const found = cmd === undefined ? undefined : writeOperands(cmd, words.slice(at + 1))
@@ -2099,9 +2109,10 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''): { t
   nested.forEach(stmt => found.push(statementWrites(stmt, isLost ? NOWHERE : led.everywhere, tmpDir)))
   const targets = [...new Set(found.flatMap(f => f.targets))]
   const trees = [...new Set(found.flatMap(f => f.trees))]
-  // A command that sets TMPDIR writes wherever it says; one that moves Git's work tree, wherever that is (any target
-  // it names is unreadable then, a file another command of it writes too).
-  const unreadable = scripts.includes(UNREAD) || SETS_TMPDIR.test(command) || found.some(f => f.unreadable) || (GIT_PATHS_ENV.test(command) && Boolean(targets.length))
+  // A command that sets TMPDIR writes wherever it says; a git command's operands, wherever a Git variable named in any
+  // script of the line moves them (`eval` and quotes decoded: `"GIT"_DIR`). Only git reads it: another command's targets stay known.
+  const movesGitPaths = found.some(f => f.byGit) && scripts.some(script => GIT_ENV.test(script) || GIT_ENV.test(shellWords(script).join(' ')))
+  const unreadable = scripts.includes(UNREAD) || SETS_TMPDIR.test(command) || found.some(f => f.unreadable) || movesGitPaths
   const firm = new Set(found.flatMap(f => f.firm))
   const only = (paths: readonly string[]): string[] => [...new Set(paths)].filter(path => !firm.has(path))
   const folders = only(found.flatMap(f => f.folders))
@@ -2112,7 +2123,8 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''): { t
 type Folders = ReadonlySet<string | undefined>
 /**
  * What one piece of a command writes: its targets, those of them written as whole folders, those that are only a
- * copy's destination folder or a removed name, those written in any other way (FIRM), and whether one could not be read.
+ * copy's destination folder or a removed name, those written in any other way (FIRM), whether one could not be read,
+ * and whether a command that names git wrote some of its operands (BYGIT: a Git variable moves them).
  */
 interface Written {
   readonly targets: readonly string[]
@@ -2121,6 +2133,7 @@ interface Written {
   readonly names: readonly string[]
   readonly firm: readonly string[]
   readonly unreadable: boolean
+  readonly byGit: boolean
 }
 // The one unknown folder: every relative target read from it is unreadable.
 const NOWHERE: Folders = new Set([undefined])
@@ -2139,10 +2152,11 @@ function wordsWrite(words: readonly string[], dirs: Folders, tmpDir: string, dec
     names: pathsOf(mark => mark === NAME || mark === MOVED),
     firm: pathsOf(mark => mark === '' || mark === TREE),
     unreadable: read.some(r => r.unreadable),
+    byGit: false,
   }
 }
 
-const NOTHING_READ: Written = { targets: [], trees: [], folders: [], names: [], firm: [], unreadable: true }
+const NOTHING_READ: Written = { targets: [], trees: [], folders: [], names: [], firm: [], unreadable: true, byGit: false }
 
 /** What one statement writes from DIRS: its redirections, then the operands of its command. */
 function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Written {
@@ -2151,7 +2165,8 @@ function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Writte
   if (redir.unreadable) return NOTHING_READ
   const redirected = wordsWrite(redir.targets, dirs, tmpDir)
   if (boardCalls(stmt.text).length && !hasOutputRedirect(stmt.text)) return redirected
-  const found = commandWriteOperands(withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text, true)).words)
+  const words = withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text, true)).words
+  const found = commandWriteOperands(words)
   const operands = wordsWrite(found.operands, dirs, tmpDir, { quotedTmpDir: quotesTmpDir(stmt.text) })
   return {
     targets: [...redirected.targets, ...operands.targets],
@@ -2160,6 +2175,8 @@ function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Writte
     names: [...redirected.names, ...operands.names],
     firm: [...redirected.firm, ...operands.firm],
     unreadable: redirected.unreadable || operands.unreadable || found.unreadable,
+    // git's operands are read off these same decoded words, so no git that writes one escapes a word named git (`g\it`, `find -exec git`).
+    byGit: Boolean(operands.targets.length) && words.some(word => baseName(word) === GIT_COMMAND),
   }
 }
 

@@ -2334,7 +2334,8 @@ test('Resume run is offered only where the board resumes the run; elsewhere it i
   expect(['boundary', await steps()]).toEqual(['boundary', { resume: false, off: true, raise: false }])
   expect(['boundary line', Boolean(await ui.find({ type: 'Text', text: /^Milestone m1 landed\. Ask the coordinator to start milestone m2, or type \/swarm:swarm resume in a new session\.$/ }))]).toEqual(['boundary line', true])
   await ui.press({ key: 'tab-attention' })
-  expect(['boundary item', Boolean(await ui.find({ key: 'off-attention-resume-run-paused-coordinator-0' })), Boolean(await ui.find({ key: 'attention-resume-run-paused-coordinator-0' }))]).toEqual(['boundary item', true, false])
+  expect(['boundary item disabled', Boolean(await ui.find({ key: 'off-attention-resume-run-paused-coordinator-0' }))]).toEqual(['boundary item disabled', true])
+  expect(['boundary item enabled', Boolean(await ui.find({ key: 'attention-resume-run-paused-coordinator-0' }))]).toEqual(['boundary item enabled', false])
   roster = { ...ROSTER_STATE, paused: 'milestone m1 budget spent', paused_by: 'milestone-budget', usage: { tokens: { coordinator: 150 } }, milestones: [{ name: 'm1', scope: 'a', stage: 'started', budget: 100, spent_at_start: 0 }] }
   await clock.advance(2000)
   expect(['milestone budget', await steps()]).toEqual(['milestone budget', { resume: false, off: true, raise: false }])

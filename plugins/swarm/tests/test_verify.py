@@ -423,7 +423,8 @@ class VerifyRegressions(unittest.TestCase):
 
     def _init_git(self, path, name="proj"):
         def g(*args, cwd=path):
-            return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
+            return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True,
+                                  env=NO_GIT_ENV).stdout.strip()
         g("init", "-b", "main")
         g("config", "user.name", "Test")
         g("config", "user.email", "test@example.com")
@@ -616,15 +617,15 @@ class VerifyRegressions(unittest.TestCase):
             assert (board / "verification-plan.json").exists()
             # one that changes a tracked file is refused the same way, and told that ignoring a path does not help it
             (proj / "lock.txt").write_text("one\n")
-            subprocess.run(["git", "-C", str(proj), "add", "lock.txt"], check=True)
-            subprocess.run(["git", "-C", str(proj), "commit", "-q", "-m", "lock"], check=True)
+            subprocess.run(["git", "-C", str(proj), "add", "lock.txt"], check=True, env=NO_GIT_ENV)
+            subprocess.run(["git", "-C", str(proj), "commit", "-q", "-m", "lock"], check=True, env=NO_GIT_ENV)
             locked = subprocess.run([*gate, "prepare", "shared", "--check", "unit:echo two >> lock.txt", "--when-ready"],
                                     capture_output=True, text=True)
             assert locked.returncode != 0, locked.stdout
             assert "A check that changes tracked files" in locked.stderr, locked.stderr
             assert "The earlier plan still stands" in locked.stderr, locked.stderr
             assert json.loads((board / "verification-plan.json").read_text()) == ["shared", "--check=unit:true"]
-            subprocess.run(["git", "-C", str(proj), "checkout", "--", "lock.txt"], check=True)
+            subprocess.run(["git", "-C", str(proj), "checkout", "--", "lock.txt"], check=True, env=NO_GIT_ENV)
             # a check that failed at one plan and was put right reads as passing at the next: its entry is `brief`,
             # no base for a comparison, so it is measured again (kept, it said START CHECK FAILS for good)
             with (proj / ".git" / "info" / "exclude").open("a") as f:
@@ -647,7 +648,8 @@ class VerifyRegressions(unittest.TestCase):
             # runnable at the start alone is no cause: a command that names no file of the project stays the environment's
             results = [{"command": needs, "reason": "cannot-run"}, {"command": "other", "reason": "cannot-run"}]
             verify.removed_by_change(results, {needs}, {"base": record["head"], "mode": "shared", "path": str(proj)})
-            assert [result["reason"] for result in results] == ["cannot-run", "cannot-run"], results
+            assert results[0]["reason"] == "cannot-run", "%s names no file of the project: %s" % (needs, results[0])
+            assert results[1]["reason"] == "cannot-run", "other was not runnable at the start: %s" % results[1]
 
     def test_a_start_measurement_is_reused_only_where_it_was_taken(self):
         with tempfile.TemporaryDirectory() as t:
@@ -715,6 +717,51 @@ class VerifyRegressions(unittest.TestCase):
             run(*post, "ready", "w", text="done")
             candidate = json.loads((board / "verification.json").read_text())
             assert candidate["checks"] == ["true"], "the READY's candidate is not the earlier plan's: %s" % candidate["checks"]
+
+    def test_what_a_refused_plans_check_left_holds_back_every_shared_candidate_until_it_is_gone(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "left", "init", "Left", "detached_checks=off").strip())
+            post = [sys.executable, SCRIPTS / "board.py", board]
+            gate = [sys.executable, "-B", str(SCRIPTS / "verify.py"), str(board), str(proj)]
+            run(*post, "member", "w")
+            writes = "echo built > junk.txt"
+            refused = subprocess.run([*gate, "prepare", "shared", "--check", "unit:" + writes, "--when-ready"],
+                                     capture_output=True, text=True, env=NO_GIT_ENV)
+            assert refused.returncode != 0, "the writing plan was recorded: " + refused.stdout
+            # Found in review: the next plan measures nothing in the edited folder, and nothing of it wrote.
+            run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready", env=NO_GIT_ENV)
+            assert (board / "verification-plan.json").exists(), "the plan without the writing check is recorded"
+            (proj / "file.txt").write_text("v2")
+            run(*post, "ready", "w", text="done")
+            assert not (board / "verification.json").exists(), "the READY's planned candidate took the check's output"
+            held = subprocess.run([*gate, "prepare", "shared", "--check", "true"], capture_output=True, text=True,
+                                  env=NO_GIT_ENV)
+            assert held.returncode != 0, "a shared candidate took the check's output as the work: " + held.stdout
+            assert "junk.txt (by `%s`)" % writes in held.stderr, "the refusal names the file and its check: " + held.stderr
+            assert (proj / "junk.txt").exists(), "the file was removed: it is the user's to put right"
+            (proj / "junk.txt").unlink()
+            made = json.loads(run(*gate, "prepare", "shared", "--check", "true", env=NO_GIT_ENV))
+            assert made.get("candidate"), "a clean folder is prepared again: %s" % made
+
+    def test_a_quick_check_made_a_full_one_is_measured_again(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            with (proj / ".git" / "info" / "exclude").open("a") as f:
+                f.write("ready.flag\n")
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "role", "init", "Role", "detached_checks=off").strip())
+            gate = [sys.executable, "-B", str(SCRIPTS / "verify.py"), str(board), str(proj)]
+            run(sys.executable, SCRIPTS / "board.py", board, "member", "w")
+            needs = "test -f ready.flag"
+            said = run(*gate, "prepare", "shared", "--quick-check", needs, "--when-ready", env=NO_GIT_ENV)
+            assert "START CHECK FAILS: `%s`" % needs in said, said
+            (proj / "ready.flag").write_text("")  # the folder put right, at the same commit
+            said = run(*gate, "prepare", "shared", "--check", "unit:" + needs, "--when-ready", env=NO_GIT_ENV)
+            assert "START CHECK passes: `%s`" % needs in said, "the quick check's entry was read for the full one: " + said
+            entry = json.loads((board / "start-checks.json").read_text())["checks"][needs]
+            assert entry.get("brief") is True, "a full check's entry is brief, no base for a comparison: %s" % entry
 
     def test_an_isolated_plans_check_is_measured_apart_and_a_shared_plans_in_the_folder(self):
         with tempfile.TemporaryDirectory() as t:
@@ -5480,6 +5527,32 @@ class DetachedChecks(unittest.TestCase):
                               "the note goes to the log the post names")
                 self.assertIn("'bash run.sh' runs is unknown", said.getvalue(), "with no log the note goes to stderr")
 
+    def test_a_runner_named_by_a_path_with_no_file_is_the_file_it_runs(self):
+        sys.path.insert(0, str(SCRIPTS))
+        import verify  # noqa: E402
+        vectors = {"./node": ("./node", True), "tools/python3 --version": ("tools/python3", True),
+                   "node script.js": ("script.js", False), "/usr/bin/python3 tools/x.py": ("tools/x.py", False),
+                   ".venv/bin/python3 tools/x.py": ("tools/x.py", False), "node": None, "python3 -m pytest": None}
+        for command, expected in vectors.items():
+            self.assertEqual(verify.invoked_file(command), expected, command)
+
+    def test_a_tree_git_cannot_read_is_noted_and_an_empty_lookup_is_not(self):
+        sys.path.insert(0, str(SCRIPTS))
+        import verify  # noqa: E402
+        proj = self.root / "tree"
+        proj.mkdir()
+        VerifyRegressions._init_git(self, proj)
+        head = subprocess.run(["git", "-C", str(proj), "rev-parse", "HEAD"], capture_output=True, text=True,
+                              env=NO_GIT_ENV).stdout.strip()
+        for base, noted in ((head, False), ("0" * 40, True)):
+            log = self.root / "tree.log"
+            log.write_text("sh: ./tool.sh: not found\n")
+            results = [{"command": "./tool.sh", "reason": "cannot-run", "log": str(log)}]
+            verify.removed_by_change(results, {"./tool.sh"}, {"mode": "shared", "path": str(proj), "base": base})
+            self.assertEqual(results[0]["reason"], "cannot-run", "nothing tracked was taken away at %s" % base)
+            self.assertEqual("is unknown" in log.read_text(), noted,
+                             "only a lookup Git failed is noted (base %s): %s" % (base, log.read_text()))
+
     def test_a_token_changed_while_the_checks_run_writes_nothing(self):
         board, cand = self._run("true")
         swap = ("import json, sys; p = sys.argv[1]; r = json.load(open(p)); r['check']['token'] = 'other'; "
@@ -5618,9 +5691,10 @@ class GateChecks(unittest.TestCase):
     @staticmethod
     def _commit(proj, filename, content):
         (proj / filename).write_text(content, encoding="utf-8")
-        subprocess.run(["git", "-C", str(proj), "add", filename], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(proj), "commit", "-q", "-m", filename], check=True, capture_output=True)
-        return subprocess.check_output(["git", "-C", str(proj), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", str(proj), "add", filename], check=True, capture_output=True, env=NO_GIT_ENV)
+        subprocess.run(["git", "-C", str(proj), "commit", "-q", "-m", filename], check=True, capture_output=True,
+                       env=NO_GIT_ENV)
+        return subprocess.check_output(["git", "-C", str(proj), "rev-parse", "HEAD"], text=True, env=NO_GIT_ENV).strip()
 
     @staticmethod
     def _queue_gate(board, member, commit, token=None):
@@ -5805,6 +5879,160 @@ class GateChecks(unittest.TestCase):
         # plan is refused, and what it wrote stays (the folder may have been edited meanwhile).
         run(*base, "prepare", "isolated", "--when-ready", "--quick-check", "echo here > quick.txt", "--check", "true", ok=False)
         self.assertTrue((proj / "quick.txt").exists())
+
+    def test_a_gate_that_replaces_a_symlink_link_is_refused_at_the_plan(self):
+        proj, board = self._project()
+        self._commit(proj, ".gitignore", ".swarm\nnode_modules/\n")  # under this rule Git lists no replaced link
+        (proj / "node_modules").mkdir()
+        base = [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj)]
+        replaces = "rm node_modules && mkdir node_modules"
+        refused = subprocess.run([*base, "prepare", "isolated", "--when-ready", "--check", "true", "--gate", replaces,
+                                  "--symlink", "node_modules"], capture_output=True, text=True, env=NO_GIT_ENV)
+        self.assertNotEqual(refused.returncode, 0, "every gate's checkout would end dirty: " + refused.stdout)
+        self.assertIn("node_modules (no longer the --symlink link)", refused.stdout, "the link is named as changed")
+        self.assertFalse((board / "verification-plan.json").exists(), "the refused plan was recorded")
+        self.assertTrue((proj / "node_modules").is_dir(), "the user's folder is untouched")
+
+    def test_an_isolated_plans_full_check_never_runs_through_the_symlink_links(self):
+        verify = self._verify()
+        proj, board = self._project()
+        self._commit(proj, ".gitignore", ".swarm\nnode_modules/\n")
+        (proj / "node_modules").mkdir()
+        base = [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj)]
+        writes = "touch node_modules/regenerated"
+        said = run(*base, "prepare", "isolated", "--when-ready", "--check", writes, "--symlink", "node_modules")
+        self.assertFalse((proj / "node_modules" / "regenerated").exists(), "the probe wrote into the user's folder")
+        self.assertIn("START CHECK not run: `%s`: %s" % (writes, verify.LINKED_FULL), said, "the skip is said")
+
+    def test_a_gates_output_folder_is_not_the_candidates_checks(self):
+        proj, board = self._project()
+        base = [sys.executable, str(SCRIPTS / "verify.py"), str(board), str(proj)]
+        leaves = 'touch "$SWARM_VERIFY_OUTPUT_DIR/token"'
+        needs = 'test -f "$SWARM_VERIFY_OUTPUT_DIR/token"'
+        said = run(*base, "prepare", "isolated", "--when-ready", "--check", needs, "--gate", leaves)
+        self.assertIn("START CHECK FAILS: `%s`" % needs, said, "a candidate's checks never see the gate's output")
+        said = run(*base, "prepare", "isolated", "--when-ready", "--quick-check", leaves, "--check", needs)
+        self.assertIn("START CHECK passes: `%s`" % needs, said, "a candidate's checks share one output folder")
+
+    def test_a_full_checks_span_holds_the_read_of_the_folder_before_it(self):
+        from unittest import mock
+        verify = self._verify()
+        proj, board = self._project()
+        clock, given = [1000.0], []
+
+        def slow_status(*_args, **_kwargs):
+            clock[0] += 30  # a `git status` that takes 30 s
+            return []
+
+        def check(_command, _cwd, timeout, _output=None, **_kwargs):
+            given.append(timeout)
+            return 0
+        with mock.patch.object(verify.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(verify, "pending_changes", slow_status), mock.patch.object(verify, "run_check", check):
+            got = verify.start_checks(board, proj, ["first", "second"], full=["first", "second"])["checks"]
+            with mock.patch.object(verify, "FULL_START_TIMEOUT", 20):
+                spent = verify.start_checks(board, proj, ["first"], full=["first"])["checks"]
+        self.assertEqual(given, [15.0], "the check got only what the read before it left of the 45 s")
+        self.assertEqual(got["second"].get("skipped"), verify.FULL_SPENT, "nothing was left for the next: %s" % got)
+        self.assertEqual(spent["first"].get("skipped"), verify.FULL_SPENT, "a read that spent it all runs nothing: %s" % spent)
+
+    def _timed_reads(self, verify, proj, late_times_out):
+        """A start_check of a full check under a fake clock and a fake Git: every call given a timeout runs out before
+        the check (LATE_TIMES_OUT false) or after it. (entry, the checks run, the timeouts the Git calls got)."""
+        from unittest import mock
+        clock, ran, timeouts = [1000.0], [], []
+
+        def fake_git(_path, *args, timeout=None, **_kwargs):
+            timeouts.append(timeout)
+            if timeout is not None and bool(ran) == late_times_out:
+                raise verify.GitTimeout("git ran out")
+            return str(proj).encode() + b"\n" if args[:2] == ("rev-parse", "--show-toplevel") else b""
+
+        def check(command, _cwd, timeout, _output=None, **_kwargs):
+            ran.append(command)
+            clock[0] += timeout  # a check that uses all it was given
+            return 0
+        logs = proj / "logs"
+        logs.mkdir(exist_ok=True)
+        with mock.patch.object(verify.time, "monotonic", lambda: clock[0]), mock.patch.object(verify, "git", fake_git), \
+                mock.patch.object(verify, "run_check", check):
+            entry = verify.start_check(proj, "build", logs / "build.log", str(logs), proj,
+                                       timeout=verify.FULL_START_TIMEOUT, deadline=clock[0] + verify.FULL_START_TIMEOUT)
+        return entry, ran, timeouts
+
+    def test_a_full_checks_read_before_it_that_runs_out_runs_nothing(self):
+        verify = self._verify()
+        proj, _board = self._project()
+        entry, ran, timeouts = self._timed_reads(verify, proj, late_times_out=False)
+        self.assertEqual(ran, [], "nothing ran after a read that ran out")
+        self.assertEqual(entry, {"skipped": verify.FULL_SPENT}, "the span's skip, nothing written: %s" % entry)
+        self.assertEqual(timeouts, [verify.FULL_START_TIMEOUT], "the read got what was left of the span: %s" % timeouts)
+
+    def test_a_full_checks_read_after_it_that_runs_out_is_no_clean_folder(self):
+        verify = self._verify()
+        proj, _board = self._project()
+        entry, ran, timeouts = self._timed_reads(verify, proj, late_times_out=True)
+        self.assertEqual(ran, ["build"], "the check ran")
+        self.assertEqual(entry.get("exit"), 0, "how it ended is kept: %s" % entry)
+        self.assertEqual(entry.get("changed"), [verify.FOLDER_UNREAD % verify.LATE_READ_FLOOR],
+                         "an unread folder is never read as clean: %s" % entry)
+        self.assertEqual(timeouts[-1], verify.LATE_READ_FLOOR, "a check that used its span still gets its read: %s" % timeouts)
+        self.assertTrue(verify.stale_start({"checks": {"build": {**entry, "where": "folder"}}}, "build", ()),
+                        "measured again at the next plan")
+
+    def test_git_with_a_timeout_raises_its_own_error_even_when_optional(self):
+        from unittest import mock
+        verify = self._verify()
+        expired = subprocess.TimeoutExpired(["git"], 1)
+        with mock.patch.object(verify.subprocess, "run", side_effect=expired):
+            with self.assertRaises(verify.GitTimeout, msg="running out is no answer from Git"):
+                verify.git(self.root, "status", optional=True, timeout=1)
+        self.assertTrue(issubclass(verify.GitTimeout, ValueError), "every `except ValueError` still reads it")
+
+    def test_git_without_a_timeout_runs_with_none(self):
+        from unittest import mock
+        verify = self._verify()
+        done = subprocess.CompletedProcess(["git"], 0, b"out", b"")
+        with mock.patch.object(verify.subprocess, "run", return_value=done) as called:
+            verify.git(self.root, "status")
+        self.assertIn("timeout", called.call_args.kwargs, "the timeout is passed")
+        self.assertIsNone(called.call_args.kwargs.get("timeout"), "unbounded, as before")
+
+    def test_what_a_start_measurement_left_holds_back_only_while_it_stands(self):
+        verify = self._verify()
+        proj, board = self._project()
+        self._commit(proj, "tracked.txt", "kept\n")
+        start, exclude = board / verify.START_FILE, proj / ".git" / "info" / "exclude"
+        ignores = exclude.read_text()
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(proj), *args], check=True, capture_output=True, env=NO_GIT_ENV)
+
+        def add(path):
+            path.write_text("built\n")
+        cases = [  # (what the probe did, the file, the probe's change, what happened since, still held back)
+            ("added, left as it was", "junk.txt", add, lambda path: None, True),
+            ("added, then removed", "junk.txt", add, lambda path: path.unlink(), False),
+            ("added, then edited", "junk.txt", add, lambda path: path.write_text("mine\n"), False),
+            ("added, then ignored", "junk.txt", add, lambda path: exclude.write_text(ignores + "junk.txt\n"), False),
+            ("changed a tracked file, then restored", "tracked.txt", add, lambda path: git("checkout", "--", path.name), False),
+            ("deleted a tracked file, still gone", "tracked.txt", lambda path: path.unlink(), lambda path: None, True),
+        ]
+        for label, name, change, since, held in cases:
+            change(proj / name)
+            # Recorded as `note_left` records it, under another commit: what is in the folder is the folder's.
+            left = {name: {"digest": verify.left_digest(proj / name), "command": "probe"}}
+            start.write_text(json.dumps({"head": "0" * 40, "checks": {}, "left": left}))
+            since(proj / name)
+            self.assertEqual(name in verify.probe_output_left(board, proj), held, label)
+            exclude.write_text(ignores)
+            (proj / "junk.txt").unlink(missing_ok=True)
+            git("checkout", "--", "tracked.txt")
+        self.assertEqual(verify.read_start_record(start, "1" * 40)["left"], left, "a new commit keeps what was left")
+        start.write_text("{")
+        with self.assertRaises(ValueError, msg="an unreadable record is refused, never read as nothing left"):
+            verify.probe_output_left(board, proj)
+        self.assertIsNone(verify.refuse_probe_output(board, proj, "isolated"), "an isolated candidate is built from commits")
 
     def test_failing_before_needs_the_same_exit_and_output_as_the_start(self):
         proj, board = self._project()
@@ -6227,7 +6455,8 @@ class M2AcceptClosePolicy(unittest.TestCase):
         board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "a", "init", "Approve",
                          "detached_checks=off", "accept=user", "close=coordinator")).resolve()
         b = lambda *a, **kw: run(sys.executable, SCRIPTS / "board.py", board, *a, **kw)
-        git = lambda *a: subprocess.run(["git", "-C", str(proj), *a], check=True, capture_output=True, text=True).stdout.strip()
+        git = lambda *a: subprocess.run(["git", "-C", str(proj), *a], check=True, capture_output=True, text=True,
+                                        env=NO_GIT_ENV).stdout.strip()
         b("member", "w")
         b("member", "v", "role=verifier")
         base = git("rev-parse", "HEAD")
