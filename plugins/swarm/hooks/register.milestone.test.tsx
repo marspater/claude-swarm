@@ -1666,6 +1666,12 @@ test('member Bash write guard: a command named only when the line runs is refuse
     expect([command, await bash('s1', command)]).toEqual([command, expect.stringContaining('Spell the command name')])
   }
   expect(await bash('v1', '"$PYTHON" x.py')).toContain('Spell the command name')
+  // A function's body is held to the claim where it is defined; an alias, which stands for any words, is refused.
+  expect(await bash('s1', 'f() { rm other/a.ts; }; f')).toContain('--ask --needs=other/a.ts')
+  expect(await bash('s1', "trap 'rm ../other/a' EXIT")).toContain('cannot name')
+  expect(await bash('s1', 'alias r=rm\nr ../other/a')).toContain('Type the commands themselves')
+  expect(await bash('s1', "trap '' INT")).toBeUndefined()
+  expect(await bash('s1', 'f() { rm src/a.ts; }; f')).toBeUndefined()
   // The name spelled out, with an expansion as an argument only, runs as before.
   expect(await bash('s1', 'python3 x.py "$A"')).toBeUndefined()
   expect(await bash('s1', 'rm src/a.ts')).toBeUndefined()

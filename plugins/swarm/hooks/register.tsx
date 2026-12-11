@@ -1494,6 +1494,9 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
       }
       const writes = bashWriteTargets(command, shellCwd, tmpDir ?? '')
       // Refused for every member, before any target: such a command may be any command, writing anything.
+      if (writes.unnamed === 'defined') {
+        return { deny: `@${memberName} ran a Bash command that defines an alias or a command name the guard cannot follow (\`alias r=…\`, \`BASH_ALIASES[…]=\`, \`BASH_FUNC_…=\`, \`enable -f\`): it cannot tell what a later call to it writes. Nothing in it ran. Type the commands themselves, each with its name spelled out, or save them to a script file and run that file.` }
+      }
       if (writes.unnamed) {
         return { deny: `@${memberName} ran a Bash command whose command name the guard cannot read: a variable, substitution or backquote as the command or git's subcommand (\`$X a\`, \`"$PYTHON" x.py\`, \`git $SUB a\`, \`find . -exec "$X" {} +\`), a built variable name before it (\`env "$X=1" git rm a\`), or a script built from a variable handed to \`bash -c\`, \`eval\`, a here-string, \`watch\`, \`flock -c\` or \`env -S\`. Nothing in it ran. Spell the command name (\`python3 x.py\`, not \`"$PYTHON" x.py\`) and type the script itself, not a variable that holds it.` }
       }

@@ -1867,8 +1867,14 @@ test('guard: a # inside a word is no comment, a substitution that never closes i
   for (const command of [
     'echo "$(git status # a\\ comment\n)"', 'echo a\\ \\#b # git commit', 'echo "$(git status a\\ #b)" commit', 'git cherry-pick -xn abc', 'git cherry-pick -m 1 -n abc',
     'git merge --commit --no-commit --no-ff topic',
-    'git am --show-current-patch=diff', 'git rebase --edit-todo', 'alias g=git\ng status', 'alias ll="ls -l"; ll',
+    'git am --show-current-patch=diff', 'git rebase --edit-todo',
   ]) expect(await deny(command), command).toBeUndefined()
+  // An alias that commits nothing is no commit, but the write guard refuses every alias: it stands for any words.
+  for (const command of ['alias g=git\ng status', 'alias ll="ls -l"; ll']) {
+    const denied = await deny(command)
+    expect(denied, command).not.toContain(REFUSED)
+    expect(denied, command).toContain('defines an alias')
+  }
 })
 
 test('guard: an interpreter\'s options are read with their values, and a program that names the board is refused', async ($, on) => {

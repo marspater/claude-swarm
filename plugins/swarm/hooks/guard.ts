@@ -1652,9 +1652,55 @@ function handsOnScript(words: readonly string[], at: number, fed: string | undef
  * built from an expansion to a shell (`handsOnScript`: `bash -c "$CMD"`, `eval "rm $F"`, not `bash -c 'rm "$1"'`).
  * Decided before its write targets are read: such a command may be any command, writing anything.
  */
+/**
+ * Why a statement's command is read nowhere: `expanded`, its name is built when the line runs (`runsUnnamed`);
+ * `defined`, it gives a later command a body (`definesCommand`).
+ */
+export type UnnamedCommand = 'expanded' | 'defined'
 function runsUnnamed(stmt: Statement, words: readonly string[], fed: string | undefined): boolean {
   const at = executableIndex(words)
   return namedWhenRun(words, at) || (handsOnScript(words, at, fed) && expandingSigns(stmt.text, EXPANDING).size > 0)
+}
+// A function's head as its first word: "f()", "f(){", "f()(", "a.b-c()"; rejects "f", "()" and "x=f()".
+// https://regex101.com/?flavor=javascript&regex=%5E%5B%5E%3D%28%29%5D%2B%5C%28%5C%29&flags=gm&testString=f%28%29%0Af%28%29%7B%0Af%28%29%28%0Aa.b-c%28%29%0Af%0A%28%29%0Ax%3Df%28%29
+const FUNCTION_NAME_HEAD = /^[^=()]+\(\)/
+// The pair of words that follows a function's name when a space parts them: "()", "(){".
+const FUNCTION_PARENS = '()'
+// A function's head at the start of its unwrapped text, with the space after it: "f() ", "f () ", "function f ",
+// "function f() "; rejects "f a", "x=f() " and "echo f()".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Afunction%5Cs%2B%5B%5E%5Cs%28%29%7B%7D%3B%26%7C%3C%3E%5D%2B%28%3F%3A%5Cs%2A%5C%28%5Cs%2A%5C%29%29%3F%7C%5B%5E%5Cs%3D%28%29%7B%7D%3B%26%7C%3C%3E%5D%2B%5Cs%2A%5C%28%5Cs%2A%5C%29%29%5Cs%2A&flags=gm&testString=f%28%29%20%7B%20rm%20a%0Af%20%28%29%20%28%20rm%20a%20%29%0Afunction%20f%20%7B%20rm%20a%0Afunction%20f%28%29%20%7B%20rm%20a%0Af%20a%0Ax%3Df%28%29%20%7B%0Aecho%20f%28%29
+const FUNCTION_DEFINITION = /^(?:function\s+[^\s(){};&|<>]+(?:\s*\(\s*\))?|[^\s=(){};&|<>]+\s*\(\s*\))\s*/
+/** Whether WORDS, whose command is at AT, define a shell function: "f()", "f(){", "f ()", "function f". */
+const definesFunction = (words: readonly string[], at: number): boolean =>
+  words[at] === 'function' || FUNCTION_NAME_HEAD.test(words[at] ?? '') || Boolean(words[at + 1]?.startsWith(FUNCTION_PARENS))
+// The variables through which Bash takes a function or an alias from its environment or a plain assignment:
+// "BASH_FUNC_f%%=() { … }", "BASH_ALIASES[r]=rm"; rejects "MY_BASH_ALIASES" and "BASH_ENV".
+// https://regex101.com/?flavor=javascript&regex=%5CbBASH_%28%3F%3AFUNC_%7CALIASES%5Cb%29&flags=gm&testString=BASH_FUNC_f%25%25%3D%28%29%20%7B%20rm%20a%3B%20%7D%0ABASH_ALIASES%5Br%5D%3Drm%0AMY_BASH_ALIASES%0ABASH_ENV
+const DEFINES_BY_VARIABLE = /\bBASH_(?:FUNC_|ALIASES\b)/
+// enable's option that loads a builtin from a shared object, which may take any command's name: "-f", "-nf"; not "-n".
+// https://regex101.com/?flavor=javascript&regex=%5E-%5Ba-zA-Z%5D%2Af&flags=gm&testString=-f%0A-nf%0A-n
+const LOADS_BUILTIN = /^-[a-zA-Z]*f/
+/**
+ * Whether one statement's WORDS (TEXT as typed) give a later command a meaning this reads nowhere: an alias, which
+ * stands for any words before the ones typed after it (`alias r=rm` then `r ../x`), a function or an alias set through
+ * Bash's variables (`BASH_FUNC_f%%=…`, `BASH_ALIASES[r]=…`), or a builtin loaded from a file (`enable -f`).
+ */
+function definesCommand(text: string, words: readonly string[]): boolean {
+  if (DEFINES_BY_VARIABLE.test(text) || DEFINES_BY_VARIABLE.test(words.join(' '))) return true
+  const at = executableIndex(words)
+  const rest = words.slice(at + 1)
+  if (words[at] === 'alias') return rest.some(word => word.includes('='))
+  return words[at] === 'enable' && rest.some(word => LOADS_BUILTIN.test(word))
+}
+// The trap actions that run no script: reset ("-") and ignore ("").
+const TRAP_NO_SCRIPT: ReadonlySet<string> = new Set(['-', ''])
+/** The script a `trap` statement's WORDS (unmarked, its command at AT) sets, or undefined for one that sets none. */
+function trapScript(words: readonly string[], at: number): string | undefined {
+  if (words[at] !== 'trap') return undefined
+  const rest = words.slice(at + 1)
+  const first = rest.findIndex(word => !word.startsWith('-') || word === '-' || word === END_OF_OPTIONS)
+  const action = rest[first] === END_OF_OPTIONS ? rest[first + 1] : rest[first]
+  return action === undefined || TRAP_NO_SCRIPT.has(action) ? undefined : action
 }
 // The setting that moves Git's work tree, as `-c` or `--config-env` gives it (a key in any case). Matches "core.worktree=/x",
 // "core.workTree=/x"; rejects "core.editor=vi".
@@ -2227,11 +2273,12 @@ function changesDir(stmt: Statement): boolean {
  * `names`, when any: the targets whose own name is removed (`rm link`), so a link there is not followed.
  * Neither holds a target the command also writes in any other way.
  * `byGit`: a git command writes some of the targets, so a Git variable the shell inherits would move them.
- * `unnamed`: a statement runs a command named only when the line runs (`$X a`, `env "$X=1" git rm a`, `bash -c "$CMD"`),
- * so the command is `unreadable` before any of its targets is read; the caller asks for the command name spelled out.
+ * `unnamed`: a statement runs a command named only when the line runs (`expanded`: `$X a`, `env "$X=1" git rm a`,
+ * `bash -c "$CMD"`) or gives a later command a body this reads nowhere (`defined`: a function, an alias, a trap), so the
+ * line is `unreadable` before any target is read; the first such statement's kind, which the caller's refusal names.
  */
 export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
-  { targets: string[]; unreadable: boolean; trees?: string[]; folders?: string[]; names?: string[]; byGit?: true; unnamed?: true } {
+  { targets: string[]; unreadable: boolean; trees?: string[]; folders?: string[]; names?: string[]; byGit?: true; unnamed?: UnnamedCommand } {
   const scripts = scriptsRun(command)
   const top = scanShell(command)
   const led = leadingFolders(top, cwd, tmpDir)
@@ -2259,7 +2306,7 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
   const only = (paths: readonly string[]): string[] => [...new Set(paths)].filter(path => !firm.has(path))
   const folders = only(found.flatMap(f => f.folders))
   const names = only(found.flatMap(f => f.names))
-  const unnamed = found.some(f => f.unnamed)
+  const unnamed = found.find(f => f.unnamed)?.unnamed
   return {
     targets, unreadable, ...(trees.length ? { trees } : {}), ...(folders.length ? { folders } : {}), ...(names.length ? { names } : {}),
     ...(byGit ? { byGit } : {}), ...(unnamed ? { unnamed } : {}),
@@ -2280,8 +2327,8 @@ interface Written {
   readonly firm: readonly string[]
   readonly unreadable: boolean
   readonly byGit: boolean
-  // A command this cannot name before the line runs (`runsUnnamed`): unreadable, whatever it writes.
-  readonly unnamed?: true
+  // A command this cannot name before the line runs, or a body it reads nowhere: unreadable, whatever it writes.
+  readonly unnamed?: UnnamedCommand
 }
 // The one unknown folder: every relative target read from it is unreadable.
 const NOWHERE: Folders = new Set([undefined])
@@ -2305,13 +2352,19 @@ function wordsWrite(words: readonly string[], dirs: Folders, tmpDir: string, dec
 }
 
 const NOTHING_READ: Written = { targets: [], trees: [], folders: [], names: [], firm: [], unreadable: true, byGit: false }
-const UNNAMED: Written = { ...NOTHING_READ, unnamed: true }
+const UNNAMED: Readonly<Record<UnnamedCommand, Written>> = { expanded: { ...NOTHING_READ, unnamed: 'expanded' }, defined: { ...NOTHING_READ, unnamed: 'defined' } }
 
 /** What one statement writes from DIRS: its redirections, then the operands of its command. */
 function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Written {
   if (stmt.unread) return NOTHING_READ
   const { words, fed } = withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text, true))
-  if (runsUnnamed(stmt, words, fed)) return UNNAMED
+  if (runsUnnamed(stmt, words, fed)) return UNNAMED.expanded
+  if (definesCommand(stmt.text, words)) return UNNAMED.defined
+  const at = executableIndex(words)
+  // A function's body runs where its call does, which only a later statement of this line can be: read it here.
+  if (definesFunction(words, at)) return functionBodyWrites(stmt, dirs, tmpDir)
+  const trap = trapScript(withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text)).words, at)
+  if (trap !== undefined) return trapWrites(trap, tmpDir)
   const redir = scanRedirectTargets(stmt.text)
   if (redir.unreadable) return NOTHING_READ
   const redirected = wordsWrite(redir.targets, dirs, tmpDir)
@@ -2327,6 +2380,27 @@ function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Writte
     unreadable: redirected.unreadable || operands.unreadable || found.unreadable,
     // git's operands are read off these same decoded words, so no git that writes one escapes a word named git (`g\it`, `find -exec git`).
     byGit: Boolean(operands.targets.length) && words.some(word => baseName(word) === GIT_COMMAND),
+  }
+}
+
+/** What the body of the function STMT defines writes from DIRS; unreadable when its head cannot be told from it. */
+function functionBodyWrites(stmt: Statement, dirs: Folders, tmpDir: string): Written {
+  const text = closesAfter(unwrap(stmt.text, true).text).text.trimStart()
+  const head = FUNCTION_DEFINITION.exec(text)
+  return head ? statementWrites({ ...stmt, text: text.slice(head[0].length) }, dirs, tmpDir) : UNNAMED.defined
+}
+
+/**
+ * What a trap's SCRIPT writes when it runs: at the shell's exit or a signal, wherever the shell then stands, so a
+ * relative target is read from no known folder.
+ */
+function trapWrites(script: string, tmpDir: string): Written {
+  const read = bashWriteTargets(script, '', tmpDir)
+  const loose = new Set([...read.folders ?? [], ...read.names ?? []])
+  return {
+    targets: read.targets, trees: read.trees ?? [], folders: read.folders ?? [], names: read.names ?? [],
+    firm: read.targets.filter(target => !loose.has(target)),
+    unreadable: read.unreadable, byGit: Boolean(read.byGit), ...(read.unnamed ? { unnamed: read.unnamed } : {}),
   }
 }
 

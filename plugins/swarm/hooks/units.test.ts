@@ -2902,7 +2902,7 @@ test('bashWriteTargets extracts repository writes and ignores caches, /tmp, $TMP
 
 /** `bashWriteTargets` without `folders` and `names`, the marks its caller alone reads: they have a test of their own. */
 function writesOf(...args: Parameters<typeof bashWriteTargets>): Pick<ReturnType<typeof bashWriteTargets>, 'targets' | 'unreadable' | 'trees'> {
-  const { folders: _folders, names: _names, byGit: _byGit, ...rest } = bashWriteTargets(...args)
+  const { folders: _folders, names: _names, byGit: _byGit, unnamed: _unnamed, ...rest } = bashWriteTargets(...args)
   return rest
 }
 
@@ -3606,13 +3606,13 @@ test('bashWriteTargets: a command named only when the line runs is unnamed, what
     `CMD='rm x'; bash -c "$CMD"`, 'bash -c "rm $F"', 'sh -c "$1" _ x', 'xargs sh -c "$X"', 'bash <<< "$X"', 'eval "$CMD"',
     'command eval "$X"', 'watch "rm $X"', 'flock /tmp/l -c "rm $X"', 'flock -c "rm $X" /tmp/l', 'env -S "rm $X"']) {
     const got = bashWriteTargets(command, '/project')
-    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', true])
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', 'expanded'])
     expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', true])
     expect([command, 'targets', got.targets]).toEqual([command, 'targets', []])
   }
   // One unnamed statement leaves the whole line unreadable, whatever the others name.
   const beside = bashWriteTargets('eval "$SETUP"; git rm a', '/project')
-  expect(beside.unnamed).toBe(true)
+  expect(beside.unnamed).toBe('expanded')
   expect(beside.unreadable).toBe(true)
   // A literal command, an expansion in an argument or an assignment's value, and a literal script stay as they were read.
   for (const [command, targets, unreadable] of [['rm a', ['/project/a'], false], ['nice -n "$N" rm a', ['/project/a'], false],
@@ -3625,6 +3625,41 @@ test('bashWriteTargets: a command named only when the line runs is unnamed, what
     const got = bashWriteTargets(command, '/project')
     expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
     expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', unreadable])
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', targets])
+  }
+})
+
+test('bashWriteTargets: a function body and a trap script are read where they run; an alias and a loaded name are unread', () => {
+  // `f() { rm ../x; }; f` named no target: the body was read as the arguments of a command named "f()".
+  for (const [command, targets] of [['f() { rm ../x; }; f', ['/project/../x']], ['function f { rm ../x; }; f', ['/project/../x']],
+    ['function f() { rm ../x; }', ['/project/../x']], ['f () ( rm ../x ); f', ['/project/../x']], ['f(){ rm a; }', ['/project/a']],
+    ['{ f() { rm ../x; }; }', ['/project/../x']], ["sh -c 'f() { rm ../x; }; f'", ['/project/../x']], ['x=$(f() { rm a; }; f)', ['/project/a']],
+    ['f() { a; rm ../x; }', ['/project/../x']], ['f() { git status; }; f', []],
+    // A trap runs wherever the shell stands at its signal: an absolute target is known, and nested scripts are read.
+    ["trap 'rm -f /tmp/x' EXIT", ['/tmp/x']], ["trap -- 'rm /tmp/a' EXIT", ['/tmp/a']], [`trap 'sh -c "rm /project/y"' EXIT`, ['/project/y']]] as const) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', targets])
+  }
+  // A relative target in a trap, an expansion in a body or a trap, and a body that takes its operands from the call.
+  for (const [command, unnamed] of [["trap 'rm ../x' EXIT", undefined], ['f() { rm "$1"; }; f a', undefined],
+    ['f() { $X a; }', 'expanded'], ['trap "$X" EXIT', 'expanded'],
+    // An alias stands for any words before those typed after it; Bash's variables and `enable -f` define names unseen.
+    ["alias r='rm ../x'", 'defined'], ['alias g=git\ng rm ../x', 'defined'], ["env 'BASH_FUNC_f%%=() { rm ../x; }' bash -c f", 'defined'],
+    ["BASH_ALIASES[r]='rm ../x'", 'defined'], ['enable -f ./x.so rm', 'defined'], ['time f() { rm a; }', 'defined']] as const) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', unnamed])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', true])
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', []])
+  }
+  // A trap that resets, ignores or lists, an alias listed, parentheses inside a word, and the words printed stay as read.
+  for (const [command, targets] of [["trap '' INT", []], ['trap - EXIT', []], ['trap -p', []], ['trap', []], ['alias', []], ['alias ll', []],
+    ["python3 -c 'print(f())'", []], ['echo "f()" > out', ['/project/out']], ['enable -n echo', []], ['echo function alias trap', []],
+    ['rm a', ['/project/a']]] as const) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
     expect([command, 'targets', got.targets]).toEqual([command, 'targets', targets])
   }
 })
