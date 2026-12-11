@@ -5920,6 +5920,9 @@ class GateChecks(unittest.TestCase):
         proj, board = self._project()
         clock, given = [1000.0], []
 
+        def now() -> float:
+            return clock[0]  # read at each call: the fakes below move it
+
         def slow_status(*_args, **_kwargs):
             clock[0] += 30  # a `git status` that takes 30 s
             return []
@@ -5927,7 +5930,7 @@ class GateChecks(unittest.TestCase):
         def check(_command, _cwd, timeout, _output=None, **_kwargs):
             given.append(timeout)
             return 0
-        with mock.patch.object(verify.time, "monotonic", lambda: clock[0]), \
+        with mock.patch.object(verify.time, "monotonic", now), \
                 mock.patch.object(verify, "pending_changes", slow_status), mock.patch.object(verify, "run_check", check):
             got = verify.start_checks(board, proj, ["first", "second"], full=["first", "second"])["checks"]
             with mock.patch.object(verify, "FULL_START_TIMEOUT", 20):
@@ -5942,6 +5945,9 @@ class GateChecks(unittest.TestCase):
         from unittest import mock
         clock, ran, timeouts = [1000.0], [], []
 
+        def now() -> float:
+            return clock[0]  # read at each call: the fake check moves it
+
         def fake_git(_path, *args, timeout=None, **_kwargs):
             timeouts.append(timeout)
             if timeout is not None and bool(ran) == late_times_out:
@@ -5954,7 +5960,7 @@ class GateChecks(unittest.TestCase):
             return 0
         logs = proj / "logs"
         logs.mkdir(exist_ok=True)
-        with mock.patch.object(verify.time, "monotonic", lambda: clock[0]), mock.patch.object(verify, "git", fake_git), \
+        with mock.patch.object(verify.time, "monotonic", now), mock.patch.object(verify, "git", fake_git), \
                 mock.patch.object(verify, "run_check", check):
             entry = verify.start_check(proj, "build", logs / "build.log", str(logs), proj,
                                        timeout=verify.FULL_START_TIMEOUT, deadline=clock[0] + verify.FULL_START_TIMEOUT)

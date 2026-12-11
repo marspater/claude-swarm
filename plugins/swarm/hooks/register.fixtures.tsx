@@ -360,8 +360,8 @@ export async function nearBudget($: Parameters<Extract<Parameters<typeof test>[1
   })
   on('tool.call', () => ({ result: {} }))
   on('turn.step', async function* (_, e) {
-    // The step streams no chunk: it delegates to an empty stream, then answers.
-    yield* NO_CHUNKS
+    // The step streams no chunk: it reads an empty stream through, then answers.
+    for await (const chunk of NO_CHUNKS) yield chunk
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const, usage: { model: 'm', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }
   })
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
@@ -369,8 +369,10 @@ export async function nearBudget($: Parameters<Extract<Parameters<typeof test>[1
   return fixture
 }
 export const ends = { answer: '', durationMs: 1, isAborted: false, reason: 'answer' } as const
-// An empty chunk stream: a `turn.step` fixture that answers at once delegates to it.
-const NO_CHUNKS: readonly never[] = []
+// An empty chunk stream, asynchronous as the host's are: a `turn.step` fixture that answers at once reads it through.
+const NO_CHUNKS: AsyncIterable<never> = {
+  [Symbol.asyncIterator]: (): AsyncIterator<never> => ({ next: (): Promise<IteratorResult<never>> => Promise.resolve({ done: true, value: undefined }) }),
+}
 
 // The tests below pin the fixes of the 0.3.47 audit; the first three are its host probes, made to assert the fix.
 

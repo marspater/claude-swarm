@@ -729,10 +729,10 @@ const quotedStep: WordStep = (text, at, word, mark) => {
   let read = word ?? ''
   let i = at + 1
   // An index loop: a piece may be a whole expansion, and says where it stopped.
-  for (; i < text.length && text[i] !== quote; i++) {
+  while (i < text.length && text[i] !== quote) {
     const piece = quotedPiece(text, i, quote, mark)
     read += piece.word
-    i = piece.last
+    i = piece.last + 1
   }
   return { word: read, last: i }
 }
@@ -755,17 +755,20 @@ export function shellWords(text: string, mark = false): string[] {
   let word: string | undefined
   let isBare = true
   // An index loop: a step may take many characters (a quote, an expansion), and says where it stopped.
-  for (let at = 0; at < folded.length; at++) {
+  let at = 0
+  while (at < folded.length) {
     const ch = folded.charAt(at)
+    let last = at
     if (WORD_BREAK.test(ch)) {
       if (word !== undefined) words.push(finishedWord(word, isBare))
       word = undefined
-      continue
+    } else {
+      if (word === undefined) isBare = !WORD_QUOTES.includes(ch)
+      const read = (WORD_STEPS.get(ch) ?? bareStep)(folded, at, word, mark)
+      word = read.word
+      last = read.last
     }
-    if (word === undefined) isBare = !WORD_QUOTES.includes(ch)
-    const read = (WORD_STEPS.get(ch) ?? bareStep)(folded, at, word, mark)
-    word = read.word
-    at = read.last
+    at = last + 1
   }
   if (word !== undefined) words.push(finishedWord(word, isBare))
   return words

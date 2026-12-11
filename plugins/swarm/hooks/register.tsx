@@ -3793,40 +3793,67 @@ async function logCoordinatorTurn($: EngineInterface, ended: NonNullable<typeof 
  * after another (`boardCallsRan`): each reads the run the one before may have bound.
  */
 async function boardCallRan<R extends ToolCallResult>($: EngineInterface, agentId: string | undefined, c: ParsedBoardCall, stdout: string, result: R): Promise<R> {
-  // `init` names the folder to make the run under and prints the run folder it made.
-  const rawDir = c.action === 'init' && agentId === undefined
-    ? stdout.split('\n').map(line => line.trim()).findLast(line => RUN.test(line)) ?? ''
-    : c.dir
+  const isCoordinator = agentId === undefined
+  const rawDir = namedRunDir(c, isCoordinator, stdout)
   const isReadCoord = c.action === 'read' && COORDINATOR_READ.test(c.rest)
   // A read whose run could not be read off the command still changed what is owed: the roster is read again now.
-  if (isReadCoord && agentId === undefined && !RUN.test(rawDir)) $.clock.after(0, () => void refresh($))
+  if (isReadCoord && isCoordinator && !RUN.test(rawDir)) $.clock.after(0, () => void refresh($))
   if (!RUN.test(rawDir)) return result
   const dir = await resolveRunDir($, rawDir)
   const owned = await read($, run)
-  // The coordinator's own planning shows whose run it is as surely as its first read, which it may skip: the
-  // run is bound from `init` on, so that planning is charged to it. `plan` only reads, so it claims a run only
-  // while none is owned. The board refuses a run another conversation owns.
-  const claims = isReadCoord || c.action === 'init' || c.action === 'member' || c.action === 'milestone' || (c.action === 'plan' && owned === '')
-  // Reading a closed run's board while an open one is driven is only a read: the board answers a bind of this
-  // conversation's own closed run, and that took the open run's pane, wakes, budget and guards away, with its
-  // members refused every call (found 2026-12-10). Another open run is still switched to, as a resume does.
-  const isFree = !owned || (ownedRoster?.dir === owned && ownedRoster.closed)
-  if (agentId === undefined && isReadCoord && !isFree && dir !== owned && await isClosedRun($, dir)) return result
+  if (isCoordinator && isReadCoord && dir !== owned && await keepsOwnedRun($, owned, dir)) return result
+  const binds = isCoordinator && claimsRun(c, isReadCoord, owned) && dir !== owned
   // Nor a run outside this session's project: a run made by hand in a temporary folder made a session that only
   // edits the plugin a coordinator, with its edits and background commands refused.
-  if (agentId === undefined && claims && dir !== owned && !(await isProjectRun($, dir))) {
-    return result.deny === undefined
-      ? { ...result, context: [...(result.context ?? []), `Swarm: ${dir} is not a run of this session's project (${await swarmRoot($)}), so this conversation does not drive it: no pane, wakes, budget or guards follow it. A run for this project is made with the board tool's init.`] }
-      : result
-  }
-  // One that could not be bound is said so: the pane, the wakes and the budget would quietly follow nothing.
-  const told = agentId === undefined && claims && dir !== owned && !(await bind($, dir)) && result.deny === undefined
-    ? { ...result, context: [...(result.context ?? []), `Swarm: ${dir} could not be bound to this conversation (another conversation may own it, or the board did not answer), so the pane, the wakes and the budget do not follow it. Run its read coordinator command again, or tell the user.`] }
-    : result
+  if (binds && !(await isProjectRun($, dir))) return outsideProjectNote($, dir, result)
+  const told = binds ? await bindNote($, dir, result) : result
   // The roster may now record an agent that was looked up before it was on it.
-  if (agentId === undefined) strangers.clear()
-  if (dir === owned || agentId === undefined) $.clock.after(0, () => void refresh($))
+  if (isCoordinator) strangers.clear()
+  if (dir === owned || isCoordinator) $.clock.after(0, () => void refresh($))
   return told
+}
+
+/** The run folder a board command names: `init`'s is the run folder it printed, not the folder it names to make it under. */
+function namedRunDir(c: ParsedBoardCall, isCoordinator: boolean, stdout: string): string {
+  if (c.action !== 'init' || !isCoordinator) return c.dir
+  return stdout.split('\n').map(line => line.trim()).findLast(line => RUN.test(line)) ?? ''
+}
+
+/**
+ * Whether a command shows whose run it is. The coordinator's own planning does as surely as its first read, which it
+ * may skip: the run is bound from `init` on, so that planning is charged to it. `plan` only reads, so it claims a run
+ * only while none is OWNED. The board refuses a run another conversation owns.
+ */
+function claimsRun(c: ParsedBoardCall, isReadCoord: boolean, owned: string): boolean {
+  return isReadCoord || c.action === 'init' || c.action === 'member' || c.action === 'milestone' || (c.action === 'plan' && owned === '')
+}
+
+/**
+ * Whether a read of DIR leaves the OWNED run bound. Reading a closed run's board while an open one is driven is only a
+ * read: the board answers a bind of this conversation's own closed run, and that took the open run's pane, wakes,
+ * budget and guards away, with its members refused every call (found 2026-12-10). Another open run is still switched
+ * to, as a resume does.
+ */
+async function keepsOwnedRun($: EngineInterface, owned: string, dir: string): Promise<boolean> {
+  const isFree = !owned || (ownedRoster?.dir === owned && ownedRoster.closed)
+  return !isFree && await isClosedRun($, dir)
+}
+
+/** RESULT with NOTE among its context. */
+function withNote<R extends ToolCallResult>(result: R, note: string): R {
+  return { ...result, context: [...(result.context ?? []), note] }
+}
+
+/** RESULT, told that DIR lies outside this session's project; a denied call is told nothing. */
+async function outsideProjectNote<R extends ToolCallResult>($: EngineInterface, dir: string, result: R): Promise<R> {
+  if (result.deny !== undefined) return result
+  return withNote(result, `Swarm: ${dir} is not a run of this session's project (${await swarmRoot($)}), so this conversation does not drive it: no pane, wakes, budget or guards follow it. A run for this project is made with the board tool's init.`)
+}
+
+/** Binds DIR; one that could not be bound is said so, or the pane, the wakes and the budget would quietly follow nothing. */
+async function bindNote<R extends ToolCallResult>($: EngineInterface, dir: string, result: R): Promise<R> {
+  if (await bind($, dir) || result.deny !== undefined) return result
+  return withNote(result, `Swarm: ${dir} could not be bound to this conversation (another conversation may own it, or the board did not answer), so the pane, the wakes and the budget do not follow it. Run its read coordinator command again, or tell the user.`)
 }
 
 /** What board commands change here, typed in Bash or made through the board tool: the run they bind, the roster they sync. */
