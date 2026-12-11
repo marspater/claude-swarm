@@ -2,7 +2,7 @@
 // as the shell runs it. Needs the engine only for the file system and git.
 import type { EngineInterface } from 'claude-code'
 
-import { ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMITTING, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, QUOTED_CHAR, QUOTED_LITERALS, quoteEnd, RUNNERS, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
+import { ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMAND_CAP, COMMITTING, isOverlong, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, QUOTED_CHAR, QUOTED_LITERALS, quoteEnd, RUNNERS, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, SOURCES_FILE, STARTUP_ENV, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
 import { pathCovers, type Roster } from './roster'
 
 export function normalizePath(p: string): string {
@@ -112,6 +112,7 @@ export async function blocksRelativeBoardLimit($: EngineInterface, command: stri
 }
 
 async function inspectBash($: EngineInterface, command: string, cwd: string, checkLimit?: CheckLimit): Promise<boolean> {
+  if (isOverlong(command)) return true
   const directoryAfter = (current: string | undefined, path?: string) => {
     // A path the shell expands (`$PWD`, `~`, a glob) leads where this cannot tell: it may be the checkout.
     if (path === undefined || path === '_' || /[$`~*?[{]/.test(path)) return undefined
@@ -918,6 +919,8 @@ function mayHideAction(words: readonly string[]): boolean {
 const ARGUMENT_FEEDERS: ReadonlySet<string> = new Set(['xargs', 'parallel'])
 
 function hasHiddenBoardAction(command: string, actionName: string, actionWord: RegExp): boolean {
+  // Before the quick test: a command no reader takes is refused whatever words it holds.
+  if (isOverlong(command)) return true
   if (!SHELL_META.test(command) && !command.includes(actionName) && !command.includes('board')) return false
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return true
@@ -972,7 +975,10 @@ export type FallbackReaders = {
   readonly runsVerifyChecks: (command: string) => boolean
   readonly runsBoardApprove: (command: string) => boolean
 }
-export type FallbackDenial = 'limit' | 'checks' | 'approve'
+export type FallbackDenial = 'limit' | 'checks' | 'approve' | 'overlong'
+
+/** Why a Bash command past COMMAND_CAP is refused: no reader parses it, so nothing in it can be checked. */
+export const OVERLONG_DENIAL = `Nothing ran: this command is longer than the ${COMMAND_CAP / 1024} KiB the guard reads, so it could not be checked. Write long content to a file with the Write tool and run a short command that uses the file, or split the command into shorter ones.`
 
 /**
  * The refusal a Bash command gets when the guard that should have checked it failed. Where a run is or was driven, a
@@ -981,6 +987,11 @@ export type FallbackDenial = 'limit' | 'checks' | 'approve'
  */
 const READERS: FallbackReaders = { mayLimit, runsVerifyChecks, runsBoardApprove }
 export function fallbackBashDenial(command: string, hasRun: boolean, isCoordinator: boolean, readers: FallbackReaders = READERS): FallbackDenial | undefined {
+  // Read by no reader, as one that throws is: refused where a run is, and with none only when it may name approve.
+  if (isOverlong(command)) {
+    if (hasRun) return 'overlong'
+    return mayNameApprove(command) ? 'approve' : undefined
+  }
   const reads = (read: (text: string) => boolean, onThrow: boolean): boolean => {
     try {
       return read(command)
@@ -996,6 +1007,9 @@ export function fallbackBashDenial(command: string, hasRun: boolean, isCoordinat
 // Why `board.py … approve` is refused to every agent: only the user's `/swarm-approve` command runs it.
 export const APPROVE_DENIAL = "approve is the user's: they type /swarm-approve accept|close"
 export function runsBoardApprove(command: string): boolean {
+  // Read by no reader: approve when the text names the engine and approve as words, as for a reader that throws, so a
+  // long command in a conversation with no run is not refused for its length alone (a run refuses it before this).
+  if (isOverlong(command)) return mayNameApprove(command)
   // The command names approve or board, or holds a quote, backslash, glob character or substitution: matches "echo approve" and "$X"; rejects "ls -la".
   // https://regex101.com/?flavor=javascript&regex=approve%7Cboard%7C%5B%27%22%5C%5C%24%60%2A%3F%5B%7B%5D&flags=g&testString=echo%20approve%0A%24X%0Als%20-la
   if (!/approve|board|['"\\$`*?[{]/.test(command)) return false
@@ -1061,6 +1075,7 @@ const SPELLED = /[$`*?[{]/
  * or split, or one left unread. A line with fewer words, or a command that only names the file, runs no checks.
  */
 export function runsVerifyChecks(command: string): boolean {
+  if (isOverlong(command)) return true
   // The command names verify, checks or gate, or holds a quote, backslash, glob character or substitution: matches "verify.py r p gate" and "$X"; rejects "ls -la".
   // https://regex101.com/?flavor=javascript&regex=verify%7Cchecks%7Cgate%7C%5B%27%22%5C%5C%24%60%2A%3F%5B%7B%5D&flags=g&testString=verify.py%20r%20p%20gate%0A%24X%0Als%20-la
   if (!/verify|checks|gate|['"\\$`*?[{]/.test(command)) return false
@@ -1102,6 +1117,7 @@ export function runsVerifyChecks(command: string): boolean {
  * pattern, so one in the pattern, in a comment or in a later command excuses nothing.
  */
 export function waitsOnLooseMatch(command: string): boolean {
+  if (isOverlong(command)) return true
   // A command cut short while read is refused whole, whatever words it holds: `sleep` still lets it through to that.
   if (!/\b(?:sleep|while|until|for|select)\b/.test(command)) return false
   let loops = false
@@ -1244,7 +1260,9 @@ export function actsAsAnother(
       for (const [index, word] of words.entries()) {
         const values = expand(word).flatMap(value => index === atCommand && value !== word && /\s/.test(value)
           ? [shellWords(value)] : [[value]]).map(value => value.map(part => globNames(part, file) ? file : part))
-        readings = readings.flatMap(reading => values.map(value => [...reading, ...value]))
+        // One value extends each reading in place: copied per word, a long line cost the square of its words.
+        if (values.length === 1) for (const reading of readings) reading.push(...values[0]!)
+        else readings = readings.flatMap(reading => values.map(value => [...reading, ...value]))
         // ponytail: past 64 readings they are not tried one by one; refused when the command, or any value a word
         // of it may take, names the script
         if (readings.length > 64) {
@@ -1537,6 +1555,48 @@ const SETS_TMPDIR = /\bTMPDIR=/
 const GIT_ENV = /\bGIT_[A-Z0-9_]+/
 // The command whose operands a Git variable moves.
 const GIT_COMMAND = 'git'
+// A start-up file named to a shell, which it reads before the command: `bash --rcfile x`, `--init-file=x`; not `--rcfiles`.
+// https://regex101.com/?flavor=javascript&regex=--%28%3F%3Arcfile%7Cinit-file%29%28%3F%21%5B%5Cw-%5D%29&flags=gm&testString=bash%20--rcfile%20x%0Abash%20--init-file%3Dx%0Abash%20--rcfiles
+const STARTUP_FILE = /--(?:rcfile|init-file)(?![\w-])/
+// Text that has the shell read a file this cannot see, which may set any variable, a Git one included: a sourced file
+// (`source x`, `. x`), a BASH_ENV or ENV file, or a start-up file named to a shell.
+const READS_FILE: readonly RegExp[] = [SOURCES_FILE, STARTUP_ENV, STARTUP_FILE]
+// A word whose part before its first `=` (all of it, when it has none) holds an expansion or a part left unread (UNREAD):
+// the variable it names is built when the line runs. Matches "$G=/x", "${G}", "`n`=1"; rejects "GIT_DIR=/x", "x=$y" and "-v".
+// https://regex101.com/?flavor=javascript&regex=%5E%5B%5E%3D%5D%2A%5B%24%60%5Cu0002%5D&flags=gm&testString=%24G%3D%2Fx%0A%24%7BG%7D%0A%60n%60%3D1%0AGIT_DIR%3D%2Fx%0Ax%3D%24y%0A-v
+const BUILT_NAME = /^[^=]*[$`\u0002]/
+// A word that holds an expansion or a part left unread (UNREAD). Matches "$cmd" and "`x`"; rejects "git rm a".
+// https://regex101.com/?flavor=javascript&regex=%5B%24%60%5Cu0002%5D&flags=gm&testString=%24cmd%0A%60x%60%0Agit%20rm%20a
+const EXPANDS = /[$`\u0002]/
+// The builtins that set the variables their operands name: `export $G=/x`, `declare -x "$G"`, `read $G`.
+const SETS_NAMED: ReadonlySet<string> = new Set(['export', 'declare', 'typeset', 'local', 'readonly', 'read', 'mapfile', 'readarray', 'getopts', 'let'])
+// printf's option whose value names the variable it sets.
+const PRINTF_VARIABLE = '-v'
+/** A form of statement, by its words and the index of its command, that may set a variable whose name this cannot read. */
+type BuiltVariable = (words: readonly string[], at: number) => boolean
+const BUILT_VARIABLES: readonly BuiltVariable[] = [
+  // An assignment or a command whose name is built: `$G=/x` in an eval'd script, `env "$G=/x" git …`, `$CMD git rm a`.
+  (words, at) => words.slice(0, at + 1).some(word => BUILT_NAME.test(word)),
+  (words, at) => SETS_NAMED.has(words[at] ?? '') && words.slice(at + 1).some(word => !word.startsWith('-') && BUILT_NAME.test(word)),
+  // `printf -v "$G" …` and `printf -v$G …`.
+  (words, at) => words[at] === 'printf' && words.some((word, k) => k > at &&
+    (word === PRINTF_VARIABLE ? BUILT_NAME.test(words[k + 1] ?? '') : word.startsWith(PRINTF_VARIABLE) && BUILT_NAME.test(word.slice(PRINTF_VARIABLE.length)))),
+  // eval of anything expanded runs a script built when the line runs.
+  (words, at) => words[at] === 'eval' && words.slice(at + 1).some(word => EXPANDS.test(word)),
+]
+/**
+ * Whether SCRIPT may change the environment in a way no word of it names: a variable set under a built name, or a file
+ * read that may set any. Read off the text as typed and as its words decode (`"sou"rce x`).
+ */
+function hidesEnvironment(script: string): boolean {
+  const decoded = shellWords(script).join(' ')
+  if (READS_FILE.some(form => form.test(script) || form.test(decoded))) return true
+  return scanShell(script).some(stmt => {
+    const words = withoutRedirects(shellWords(unwrap(stmt.text, true).text)).words
+    const at = executableIndex(words)
+    return BUILT_VARIABLES.some(form => form(words, at))
+  })
+}
 // The setting that moves Git's work tree, as `-c` or `--config-env` gives it (a key in any case). Matches "core.worktree=/x",
 // "core.workTree=/x"; rejects "core.editor=vi".
 // https://regex101.com/?flavor=javascript&regex=%5Ecore%5C.worktree%3D&flags=gm&testString=core.worktree%3D%2Fx%0Acore.workTree%3D%2Fx%0Acore.editor%3Dvi
@@ -1937,12 +1997,21 @@ function backupsOf(file: string, given: string): string[] {
   return [named, file.slice(0, file.length - base.length) + named, suffix.split(BACKUP_NAME).join(file)]
 }
 
+// A `..` after a name in a path: Git folds it off the name as written, while the guard resolves the name first, so
+// through a link (`src/link -> ../safe/deep`) `src/link/../other` is `src/other` to Git and `safe/other` to the guard.
+// A leading `..` climbs from the shell's own folder, already resolved, and reads the same both ways.
+// Matches "src/link/../other", "src/link/..", "/p/a/../b"; rejects "../x", "src/a.ts" and "a..b/c".
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5C%2F%29%28%3F%21%5C.%5C.%28%3F%3A%5C%2F%7C%24%29%29%5B%5E%2F%5D%2B%5C%2F%5C.%5C.%28%3F%3A%5C%2F%7C%24%29&flags=gm&testString=src%2Flink%2F..%2Fother%0Asrc%2Flink%2F..%0A%2Fp%2Fa%2F..%2Fb%0A..%2Fx%0Asrc%2Fa.ts%0Aa..b%2Fc
+const CLIMBS_AFTER_NAME = /(?:^|\/)(?!\.\.(?:\/|$))[^/]+\/\.\.(?:\/|$)/
+
 /**
- * Whether FILES are not the paths git writes: another repository or work tree, a pathspec file, or pathspec magic,
- * which `--literal-pathspecs` (ISLITERAL) turns off: `:notes` then names the file `:notes`.
+ * Whether FILES are not the paths git writes: another repository or work tree, a pathspec file, pathspec magic, which
+ * `--literal-pathspecs` (ISLITERAL) turns off (`:notes` then names the file `:notes`), or a `..` after a name, which
+ * Git folds as written and the guard after following links.
  */
 function gitPathsUnread(isElsewhere: boolean, isLiteral: boolean, args: readonly string[], files: readonly string[]): boolean {
-  return isElsewhere || args.some(w => w.startsWith(PATHSPEC_FROM_FILE)) || (!isLiteral && files.some(f => f.startsWith(PATHSPEC_MAGIC)))
+  return isElsewhere || args.some(w => w.startsWith(PATHSPEC_FROM_FILE)) || (!isLiteral && files.some(f => f.startsWith(PATHSPEC_MAGIC))) ||
+    files.some(f => CLIMBS_AFTER_NAME.test(f))
 }
 
 const GIT_GLOBAL_VALUED = new Set([
@@ -2091,8 +2160,9 @@ function changesDir(stmt: Statement): boolean {
  * `folders`, when any: the targets that are only where a copy lands (`cp a dest`): one that is a folder is not written, the file in it is.
  * `names`, when any: the targets whose own name is removed (`rm link`), so a link there is not followed.
  * Neither holds a target the command also writes in any other way.
+ * `byGit`: a git command writes some of the targets, so a Git variable the shell inherits would move them.
  */
-export function bashWriteTargets(command: string, cwd: string, tmpDir = ''): { targets: string[]; unreadable: boolean; trees?: string[]; folders?: string[]; names?: string[] } {
+export function bashWriteTargets(command: string, cwd: string, tmpDir = ''): { targets: string[]; unreadable: boolean; trees?: string[]; folders?: string[]; names?: string[]; byGit?: true } {
   const scripts = scriptsRun(command)
   const top = scanShell(command)
   const led = leadingFolders(top, cwd, tmpDir)
@@ -2110,14 +2180,17 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''): { t
   const targets = [...new Set(found.flatMap(f => f.targets))]
   const trees = [...new Set(found.flatMap(f => f.trees))]
   // A command that sets TMPDIR writes wherever it says; a git command's operands, wherever a Git variable named in any
-  // script of the line moves them (`eval` and quotes decoded: `"GIT"_DIR`). Only git reads it: another command's targets stay known.
-  const movesGitPaths = found.some(f => f.byGit) && scripts.some(script => GIT_ENV.test(script) || GIT_ENV.test(shellWords(script).join(' ')))
+  // script of the line moves them (`eval` and quotes decoded: `"GIT"_DIR`), or one set under a name built when it runs,
+  // or by a file it reads. Anywhere in the line, not only before the git: stricter, and no order to get wrong. Only git
+  // reads them: another command's targets stay known.
+  const byGit = found.some(f => f.byGit)
+  const movesGitPaths = byGit && scripts.some(script => GIT_ENV.test(script) || GIT_ENV.test(shellWords(script).join(' ')) || hidesEnvironment(script))
   const unreadable = scripts.includes(UNREAD) || SETS_TMPDIR.test(command) || found.some(f => f.unreadable) || movesGitPaths
   const firm = new Set(found.flatMap(f => f.firm))
   const only = (paths: readonly string[]): string[] => [...new Set(paths)].filter(path => !firm.has(path))
   const folders = only(found.flatMap(f => f.folders))
   const names = only(found.flatMap(f => f.names))
-  return { targets, unreadable, ...(trees.length ? { trees } : {}), ...(folders.length ? { folders } : {}), ...(names.length ? { names } : {}) }
+  return { targets, unreadable, ...(trees.length ? { trees } : {}), ...(folders.length ? { folders } : {}), ...(names.length ? { names } : {}), ...(byGit ? { byGit } : {}) }
 }
 
 type Folders = ReadonlySet<string | undefined>

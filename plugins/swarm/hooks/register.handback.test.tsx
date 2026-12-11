@@ -264,7 +264,8 @@ test('spend guards: a read-only member past the context ceiling may only report,
   const long = `${'A'.repeat(11_000)}TAIL-FINDING ${'B'.repeat(500)}. Should the sweep go on?`
   await $.prompt.submit({ text: `Another Claude session sent a message:\n<agent-message from="scout-1">\n[Subagent hand-back] ${long}</agent-message>`, origin: { kind: 'peer' }, wait: false })
   expect(mirrored.slice(1).map(text => [text?.includes('part 1 of 2'), text?.includes('part 2 of 2'), text?.includes('TAIL-FINDING')])).toEqual([[true, false, false], [false, true, true]])
-  expect([seen.prompts.at(-1)?.includes('whole, in posts #8, #9'), seen.prompts.at(-1)?.includes('TAIL-FINDING')]).toEqual([true, false])
+  expect(['names its posts', seen.prompts.at(-1)?.includes('whole, in posts #8, #9')]).toEqual(['names its posts', true])
+  expect(['leaves the tail out', seen.prompts.at(-1)?.includes('TAIL-FINDING')]).toEqual(['leaves the tail out', false])
   // one question, one open ask: only the last part carries it, whichever part holds the question mark
   expect(postFlags.slice(-2)).toEqual(['--no-ask', '--ask'])
   // every post of a hand-back, each part of a long one too, is marked one by its field, not by its heading
@@ -3302,11 +3303,18 @@ test('a wake carries the unread posts and marks them read once its prompt is tak
 })
 
 // Review 0.4.13: the notice said the posts were marked read before the mark ran, and a mark the board did not save
-// left the coordinator told to skip a read the board still owed.
-for (const [label, exitCode, isTold] of [['a saved mark', 0, false], ['an unsaved mark', 1, true]] as const) {
+// left the coordinator told to skip a read the board still owed; so did one after an earlier call had been told of the
+// same posts, whose hint the failed mark restored.
+for (const [label, exitCode, isTold, isHintedFirst] of [['a saved mark', 0, false, false], ['an unsaved mark', 1, true, false],
+  ['an unsaved mark after an earlier hint', 1, true, true], ['a saved mark after an earlier hint', 0, false, true]] as const) {
   test(`a carried wake claims no mark, and after ${label} the coordinator's next call is ${isTold ? '' : 'not '}told to read`, async ($, on) => {
     const { seen, clock, marks } = await carriedRun($, on, { mark: exitCode })
     await clock.advance(2000)
+    if (isHintedFirst) {
+      const hint = await toolCall($, { tool: 'Read', file_path: '/project/a.ts' })
+      expect([label, 'hinted first', String(hint.context ?? '').includes('you have not read it')]).toEqual([label, 'hinted first', true])
+      await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c1', reason: 'answer' })
+    }
     await clock.advance(12_000)
     await clock.advance(10)
     const notice = seen.prompts.find(prompt => prompt.includes('Unread board mentions')) ?? ''

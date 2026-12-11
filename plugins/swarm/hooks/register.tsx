@@ -3,8 +3,8 @@ import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolCallResult } from 'claude-code'
 
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
-import { COMMITTING, COORDINATOR_READ, RUN, boardCalls, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, runsHeldInit, shellQuote } from './command'
-import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, capAllows, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
+import { COMMITTING, COORDINATOR_READ, RUN, boardCalls, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, runsHeldInit, shellQuote } from './command'
+import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, capAllows, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
@@ -1470,6 +1470,7 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
     }
     return checkMemberWritePath($, { call, name: memberName, member, members, isIsolated, isShared, cwd }, { raw: rawTarget })
   } else if (call.tool === 'Bash') {
+    if (isOverlong(command)) return { deny: OVERLONG_DENIAL }
     // init prints the folder's real path when the command named it from the shell's folder, and the members type that.
     const spoof = actsAsAnother(command, memberName, member, [activeDir, await realRun($, activeDir)], isIsolated ? undefined : checkout)
     if (spoof) {
@@ -1497,6 +1498,19 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
         const askOutside = readOnlyAs(member) ? '' : `; ask for a file outside your paths= with \`BOARD post ${memberName} --ask --needs=<file>\``
         return { deny: `@${memberName} ran a Bash command that writes a file the guard cannot name: a path with a variable, a glob, \`~\` or a substitution (a path that holds a bracket, star, question mark, brace or tilde itself: quote it; git reads a quoted glob as the whole folder before it, and one with \`..\` after it not at all, so name the exact path with \`--literal-pathspecs\` right after \`git\`), one relative to a folder it cannot follow (a \`cd\` after the first command or inside a group, \`pushd\`, a nested script), or a git command that takes the whole work tree (\`reset --hard\`, \`stash\`, \`clean\`, \`checkout .\`; name the files: \`git checkout -- <file>\`). Write to a literal path, absolute or after a leading \`cd <folder> &&\`${askOutside}.` }
       }
+      // A Git variable the shell inherits moves what a git command's words name: read only for a git write, so any other
+      // command costs nothing.
+      if (writes.byGit) {
+        let variable: string | undefined
+        try {
+          variable = await inheritedGitVariable($)
+        } catch {
+          return { deny: `@${memberName} ran a git command that writes files, and the guard could not read the session's Git variables, which may move where it writes. Change the files with Edit or Write instead.` }
+        }
+        if (variable) {
+          return { deny: `@${memberName} ran a git command that writes files while this session's environment sets ${variable}, which moves the repository or the paths Git writes, so the guard cannot tell which files it changes. Change the files with Edit or Write instead; the person can start the session without ${variable}.` }
+        }
+      }
       const refused = await refusedTarget($, { call, name: memberName, member, members, isIsolated, isShared, cwd }, writes)
       if (refused.deny) return refused
     }
@@ -1505,6 +1519,27 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
     if (isShared && !call.isBackground) return { headWatch: { checkout, name: memberName } }
   }
   return {}
+}
+
+/**
+ * The first Git variable set in the hooks' environment that moves the repository, the work tree, the index or the paths
+ * a git command writes; the shell of every Bash call starts from this environment, as it does for TMPDIR. A variable the
+ * shell's own profile sets is not seen here. Each name is spelled at its call, as `$.env.get` requires; a failed read throws.
+ */
+async function inheritedGitVariable($: EngineInterface): Promise<string | undefined> {
+  const reads: ReadonlyArray<readonly [string, Promise<string | undefined>]> = [
+    ['GIT_DIR', $.env.get('GIT_DIR')], ['GIT_WORK_TREE', $.env.get('GIT_WORK_TREE')], ['GIT_INDEX_FILE', $.env.get('GIT_INDEX_FILE')],
+    ['GIT_OBJECT_DIRECTORY', $.env.get('GIT_OBJECT_DIRECTORY')], ['GIT_COMMON_DIR', $.env.get('GIT_COMMON_DIR')],
+    ['GIT_NAMESPACE', $.env.get('GIT_NAMESPACE')], ['GIT_CEILING_DIRECTORIES', $.env.get('GIT_CEILING_DIRECTORIES')],
+    ['GIT_LITERAL_PATHSPECS', $.env.get('GIT_LITERAL_PATHSPECS')], ['GIT_GLOB_PATHSPECS', $.env.get('GIT_GLOB_PATHSPECS')],
+    ['GIT_NOGLOB_PATHSPECS', $.env.get('GIT_NOGLOB_PATHSPECS')], ['GIT_ICASE_PATHSPECS', $.env.get('GIT_ICASE_PATHSPECS')],
+    // GIT_CONFIG_KEY_<n> counts only under GIT_CONFIG_COUNT, and `-c` reaches a child as GIT_CONFIG_PARAMETERS.
+    ['GIT_CONFIG_COUNT', $.env.get('GIT_CONFIG_COUNT')], ['GIT_CONFIG_PARAMETERS', $.env.get('GIT_CONFIG_PARAMETERS')],
+    ['GIT_CONFIG_GLOBAL', $.env.get('GIT_CONFIG_GLOBAL')], ['GIT_CONFIG_SYSTEM', $.env.get('GIT_CONFIG_SYSTEM')],
+    ['GIT_CONFIG', $.env.get('GIT_CONFIG')],
+  ]
+  const values = await Promise.all(reads.map(([, value]) => value))
+  return reads.find((_, k) => values[k] !== undefined)?.[0]
 }
 
 // Six members started at once ask for the same run at once: they share one answer.
@@ -2345,9 +2380,10 @@ async function refresh($: EngineInterface): Promise<void> {
         if (askSpawn && spawnTold === spawnKey) spawnTold = prevSpawnTold
         if (askIdle && idleTold === quietReport?.key) idleTold = prevIdleTold
       }
-      // A carried page the board did not mark: the coordinator's next tool call is owed the read again.
+      // A carried page the board did not mark: the coordinator's next tool call is owed the read again. Below the page's
+      // last post even when an earlier call had told it through there already: restored to that, it was never told again.
       const unmarked = (): void => {
-        if (epoch === generation && hinted === answerThrough) hinted = told.hinted
+        if (epoch === generation && hinted === answerThrough) hinted = Math.min(told.hinted, answerThrough - 1)
       }
       void $.prompt.submit({ text: `Swarm: ${heading}\nRun: ${full.title.replace(/\s+/g, ' ')}\n${notices.join('\n\n')}` })
         .then(result => {
@@ -3566,7 +3602,7 @@ function uncheckedMemberCall(agentId: string, e: { readonly agentId?: string; re
 
 const COORDINATOR_EDIT_UNCHECKED = `Swarm could not check this edit against the open run, so it was refused. ${COORDINATOR_EDIT_INSTEAD}`
 
-const FALLBACK_DENIALS: Readonly<Record<FallbackDenial, string>> = { limit: BUDGET_NEEDS_PLAIN_ARGS, checks: VERIFY_CHECKS_DENIAL, approve: APPROVE_DENIAL }
+const FALLBACK_DENIALS: Readonly<Record<FallbackDenial, string>> = { limit: BUDGET_NEEDS_PLAIN_ARGS, checks: VERIFY_CHECKS_DENIAL, approve: APPROVE_DENIAL, overlong: OVERLONG_DENIAL }
 
 function toolCallFallbackDeny(
   e: { readonly agentId?: string; readonly tool: string; readonly command?: unknown },
@@ -4753,6 +4789,13 @@ export const register: Register = on => {
       if (e.agentId !== undefined && (e.tool as string) === 'SubagentHandback') {
         handedBack.set(e.agentId, { turn: memberTurns.get(e.agentId) ?? 0, readsOnly: boardReadsOnly.get(e.agentId) === true })
         return next(e)
+      }
+      // A command no reader parses is decided before any check below, whose own text would otherwise answer: by the
+      // fallback's rule, refused while a run is, and with none only when its text may name approve.
+      if (e.tool === 'Bash' && isOverlong(String(e.command ?? ''))) {
+        const hasRun = Boolean(isRestoreOwed || closedRun || ownedPath) || Boolean(await read($, run))
+        const overlong = fallbackBashDenial(String(e.command), hasRun, e.agentId === undefined)
+        if (overlong) return { deny: FALLBACK_DENIALS[overlong] }
       }
       // A member's command that is nothing but the board's `ready` or `post` reports as the board tool does: let through a pause.
       const reporting = reportsOnly(e)

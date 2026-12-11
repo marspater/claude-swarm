@@ -3,7 +3,7 @@ import { expect, test } from 'claude-code/testing'
 import { keepClosingNow } from './handback'
 import type { Milestone, MilestoneBoundary, Policy, Post } from '../types'
 import { filterAdvisor } from './advisor'
-import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
+import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
 import { actsAsAnother, bashWriteTargets, capAllows, commitsInSharedCheckout, coordinatorEdit, fallbackBashDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, resolveRealPath, runsBoardApprove, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
@@ -2171,6 +2171,11 @@ test('the fallback refuses a command its readers cannot read where a run is driv
     ['no run, -m swarm.board approve, reader throws', 'python3 -m swarm.board /r approve close', false, false, failing, 'approve'],
     // a reader that answers decides: a literal scan never overrides it
     ['no run, engine and approve named, reader says no', ENGINE_APPROVE, false, true, { mayLimit: thrown, runsVerifyChecks: thrown, runsBoardApprove: () => false }, undefined],
+    // past the cap no reader is asked (these would throw): refused in a run, and with none only when approve is named
+    ['in run, coordinator, over the cap', `git status ${'x'.repeat(COMMAND_CAP)}`, true, true, failing, 'overlong'],
+    ['in run, member, over the cap', `git status ${'x'.repeat(COMMAND_CAP)}`, true, false, failing, 'overlong'],
+    ['no run, ordinary command over the cap', `git status ${'x'.repeat(COMMAND_CAP)}`, false, true, failing, undefined],
+    ['no run, engine and approve named over the cap', `${ENGINE_APPROVE} ${'x'.repeat(COMMAND_CAP)}`, false, true, failing, 'approve'],
   ]
   for (const [label, command, hasRun, isCoordinator, readers, expected] of ROWS) {
     expect([label, fallbackBashDenial(command, hasRun, isCoordinator, readers)]).toEqual([label, expected])
@@ -2194,6 +2199,70 @@ test('a command too long to read whole is refused by every guard, and quickly', 
   expect(performance.now() - at).toBeLessThan(3000)
   // Below the budget nothing changes: forty evals are read whole.
   expect(scriptsRun(`${'eval '.repeat(40)}ls`)).not.toContain(UNREAD)
+})
+
+const PLAIN_WORKER = { role: 'worker', last_read_seq: 0 } as const
+/** What every guard answers for COMMAND, each as refused (`true`, or the fallback's denial) or not. */
+async function guardAnswers(command: string): Promise<ReadonlyArray<readonly [string, unknown]>> {
+  return [
+    ['approve', runsBoardApprove(`python3 /p/board.py /r approve accept ${command}`)],
+    ['checks', runsVerifyChecks(command)],
+    ['limit', hasHiddenBoardLimit(command)],
+    ['milestone', hasHiddenBoardMilestone(command)],
+    ['loose wait', waitsOnLooseMatch(command)],
+    ['another', actsAsAnother(command, 'w', PLAIN_WORKER) !== undefined],
+    ['cap', !capAllows(command, 'w')],
+    ['writes', bashWriteTargets(command, '/project').unreadable],
+    ['commit', await commitsInSharedCheckout(mockGuardEngine(), command, '/project')],
+    ['fallback', fallbackBashDenial(command, true, true)],
+    ['scripts', scriptsRun(command).includes(UNREAD)],
+  ]
+}
+
+test('a command past the cap is refused by every guard unparsed, and quickly', async () => {
+  // 100,000 unclosed `${` took 11 to 17 s in the approve and checks readers, past the host's wait, which lets the call through.
+  const at = performance.now()
+  for (const [label, got] of await guardAnswers('${'.repeat(100_000))) expect([label, got]).toEqual([label, label === 'fallback' ? 'overlong' : true])
+  expect(['100,000 openers, every guard', performance.now() - at < 2000]).toEqual(['100,000 openers, every guard', true])
+  // One code unit past the cap is refused as it is.
+  const pastCap = `git status ${'a '.repeat(COMMAND_CAP)}`.slice(0, COMMAND_CAP + 1)
+  for (const [label, got] of await guardAnswers(pastCap)) expect([label, got]).toEqual([label, label === 'fallback' ? 'overlong' : true])
+})
+
+test('a plain command at the cap is read as before, and every guard takes it quickly', () => {
+  // `actsAsAnother` copied its readings at each word, the square of 65,000 words: 14 s at the cap.
+  const atCap = `git status ${'a '.repeat(COMMAND_CAP)}`.slice(0, COMMAND_CAP)
+  const at = performance.now()
+  for (const [label, got] of [['approve', runsBoardApprove(atCap)], ['checks', runsVerifyChecks(atCap)], ['limit', hasHiddenBoardLimit(atCap)],
+    ['loose wait', waitsOnLooseMatch(atCap)], ['another', actsAsAnother(atCap, 'w', PLAIN_WORKER) !== undefined],
+    ['cap', !capAllows(atCap, 'w')], ['writes', bashWriteTargets(atCap, '/project').unreadable], ['fallback', fallbackBashDenial(atCap, true, true) !== undefined],
+    ['scripts', scriptsRun(atCap).includes(UNREAD)]] as const) {
+    expect(['at the cap', label, got]).toEqual(['at the cap', label, false])
+  }
+  expect(['at the cap, every guard', performance.now() - at < 3000]).toEqual(['at the cap, every guard', true])
+})
+
+// Under the cap a run of openers grows with its length, not its square (a square would be four times): the fastest of
+// three runs at each size, so a busy machine moves both alike; below 50 ms the timer and JIT decide, not the reader.
+for (const opener of ['${', '$(', '$((', '"$(', '"${']) {
+  test(`a run of \`${opener}\` is read in linear time`, () => {
+    const fastest = (command: string): number => Math.min(...[1, 2, 3].map(() => {
+      const start = performance.now()
+      runsBoardApprove(command)
+      runsVerifyChecks(command)
+      return performance.now() - start
+    }))
+    const small = fastest(opener.repeat(COMMAND_CAP / 4 / opener.length))
+    const large = fastest(opener.repeat(COMMAND_CAP / 2 / opener.length))
+    expect([opener, 'linear', large < 3 * Math.max(small, 50)]).toEqual([opener, 'linear', true])
+  })
+}
+
+test('an opener whose one closer lies past a run of unclosed ones cuts the read, quickly', () => {
+  // It was rescanned per opener.
+  const cutAt = performance.now()
+  expect(['rescanned run is cut', scriptsRun(`${'$('.repeat(COMMAND_CAP / 2 - 1)})`).includes(UNREAD)]).toEqual(['rescanned run is cut', true])
+  expect(['cut quickly', performance.now() - cutAt < 2000]).toEqual(['cut quickly', true])
 })
 
 test('inert words before a command cost the guards nothing, and a board limit after them is still found', () => {
@@ -2833,7 +2902,7 @@ test('bashWriteTargets extracts repository writes and ignores caches, /tmp, $TMP
 
 /** `bashWriteTargets` without `folders` and `names`, the marks its caller alone reads: they have a test of their own. */
 function writesOf(...args: Parameters<typeof bashWriteTargets>): Pick<ReturnType<typeof bashWriteTargets>, 'targets' | 'unreadable' | 'trees'> {
-  const { folders: _folders, names: _names, ...rest } = bashWriteTargets(...args)
+  const { folders: _folders, names: _names, byGit: _byGit, ...rest } = bashWriteTargets(...args)
   return rest
 }
 
@@ -2869,7 +2938,7 @@ test('bashWriteTargets marks a copy\'s destination folder and a removed name, un
   // So does GNU's long option, which BSD sed does not have: the form that writes the file alone.
   expect(read('sed --in-place -e s/a/b/ src/o.ts').targets).toEqual(['/p/src/o.ts'])
   // `checkout` without `--` cannot tell a branch from a file: every word is read as a file it rewrites.
-  expect(read('git checkout src/peer.ts')).toEqual({ targets: ['/p/src/peer.ts'], unreadable: false, trees: ['/p/src/peer.ts'] })
+  expect(read('git checkout src/peer.ts')).toEqual({ targets: ['/p/src/peer.ts'], unreadable: false, trees: ['/p/src/peer.ts'], byGit: true })
   expect(read('git checkout -q HEAD^ src').targets).toEqual(['/p/HEAD^', '/p/src'])
   // A word with `~` is no path the guard can name.
   expect(read('git checkout HEAD~1 src').unreadable).toBe(true)
@@ -2907,6 +2976,10 @@ test('bashWriteTargets reads every redirection form and the commands that write'
   expect(read('git checkout HEAD -- src/a.ts src/b.ts')).toEqual({ targets: files, unreadable: false, trees: files })
   expect(read('git restore --staged src/a.ts && git rm -q src/b.ts')).toEqual({ targets: files, unreadable: false, trees: files })
   expect(read('git -c core.pager=cat mv src/a.ts src/b.ts')).toEqual({ targets: files, unreadable: false, trees: files })
+  // Only a git command that writes marks the targets as Git's, which has the hooks read the session's Git variables.
+  expect(['git rm', bashWriteTargets('git rm src/a.ts', '/project').byGit]).toEqual(['git rm', true])
+  expect(['rm', bashWriteTargets('rm src/a.ts', '/project').byGit]).toEqual(['rm', undefined])
+  expect(['git status', bashWriteTargets('git status > out', '/project').byGit]).toEqual(['git status', undefined])
   expect(read('git checkout -b topic && git status && git log -- src/a.ts')).toEqual({ targets: [], unreadable: false })
   expect(read('git -C /elsewhere checkout -- src/a.ts')).toEqual({ targets: [], unreadable: true })
   expect(read('echo x > "$TMPDIR/a" && mkdir -p ${TMPDIR}/b')).toEqual({ targets: ['/tmp/T/a', '/tmp/T/b'], unreadable: false })
@@ -3557,7 +3630,9 @@ test('bashWriteTargets: a git pathspec with a quoted glob or an escape writes th
     // Magic counts again once `--no-literal-pathspecs` turns literal mode off.
     'git --literal-pathspecs --no-literal-pathspecs rm :notes',
     // A work tree moved by a setting is another folder.
-    'git -c core.workTree=/other rm a', 'git --config-env=core.worktree=W rm a', 'git --config-env core.worktree=W rm a']) {
+    'git -c core.workTree=/other rm a', 'git --config-env=core.worktree=W rm a', 'git --config-env core.worktree=W rm a',
+    // Git folds a `..` after a name as written, the guard through a link there: `src/link -> ../safe/deep` (found in review).
+    "git rm -f -- 'src/link/../other*'", 'git rm -f -- src/link/../other.ts', "git rm -r 'src/link/..'"]) {
     const got = writesOf(command, '/project')
     expect([command, 'targets', got.targets]).toEqual([command, 'targets', []])
     expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', true])
@@ -3571,14 +3646,21 @@ test('bashWriteTargets: a git pathspec with a quoted glob or an escape writes th
     `sh -c "eval 'GI''T_DIR=/x git rm a'"`,
     'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.worktree GIT_CONFIG_VALUE_0=/other git rm a',
     // Bash runs the word after `+=` or an array element too, which no reader takes for the command: unread, so refused.
-    'X+=1 rm -r src', 'A[0]=1 rm -r src']) {
+    'X+=1 rm -r src', 'A[0]=1 rm -r src',
+    // A variable set under a name built when the line runs, or a file the shell reads first, may be a Git one.
+    'G=GIT_DIR; export $G=/o/.git; git rm a', 'declare -x "$G=/x"; git rm a', 'printf -v "$G" /x; git rm a', 'eval "$SETUP"; git rm a',
+    'source ./env.sh; git rm a', '. ./env.sh && git rm a', "BASH_ENV=./env.sh bash -c 'git rm a'",
+    "bash --rcfile ./env.sh -c 'git rm a'", "bash --init-file=./env.sh -c 'git rm a'"]) {
     expect([command, 'unreadable', writesOf(command, '/project').unreadable]).toEqual([command, 'unreadable', true])
   }
   // Another setting, or a variable of another name, moves nothing; nor does a Git variable another command's words
   // only print, or one before a git command whose only target is the shell's redirection (found 2026-12-11).
   expectTree('git -c core.editor=vi rm -r src', '/project/src')
   for (const [command, target] of [['MY_GIT_DIR=x rm -r src', '/project/src'], ["printf '%s\\n' 'GIT_DIR=/tmp/demo' > /tmp/notes", '/tmp/notes'],
-    ['GIT_DIR=/o/.git git status > out', '/project/out'], ['PATH+=:/x; rm -r src', '/project/src']] as const) {
+    ['GIT_DIR=/o/.git git status > out', '/project/out'], ['PATH+=:/x; rm -r src', '/project/src'],
+    // A built name or a sourced file beside a command other than git, and a `..` before any name, leave what it names known.
+    ['export $G=/x; rm -r src', '/project/src'], ['source ./env.sh; rm -r src', '/project/src'], ['x=$y; git rm a', '/project/a'],
+    ['git rm ../a', '/project/../a']] as const) {
     const got = writesOf(command, '/project')
     expect([command, 'targets', got.targets]).toEqual([command, 'targets', [target]])
     expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])

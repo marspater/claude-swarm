@@ -1625,6 +1625,7 @@ test('member Bash write guard: a git pathspec with a quoted glob is held to the 
   on('process.run', (_, e) => lsFiles(e.argv) ?? answer(board(e)))
   on('agent.list', () => ({ value: ['w', 'n', 's'].map(name => ({ id: `${name}1`, description: `@${name}`, type: 'swarm:worker', status: 'running' })) as never }))
   on('tool.call', () => ({ result: {} }))
+  mock.env(on, {})
   const clock = mock.clock(on)
   await settle(clock, $)
   const bash = async (agentId: string, command: string) => (await toolCall($, { tool: 'Bash', agentId, command })).deny
@@ -1638,7 +1639,33 @@ test('member Bash write guard: a git pathspec with a quoted glob is held to the 
   expect(await bash('s1', "git rm '*.ts'")).toContain('.swarm/')
   // A `..` after the glob leaves no folder to hold it to.
   expect(await bash('s1', "git rm -r 'src/[a]/../../app/*'")).toContain('cannot name')
+  // Nor does a `..` after a name before it: Git folds `app/x/..` as written, the guard through a link there.
+  expect(await bash('w1', "git rm -f -- 'app/blog/../other*'")).toContain('cannot name')
 })
+
+for (const [label, env, denial] of [
+  ['an inherited GIT_DIR', { GIT_DIR: '/other/.git' }, 'environment sets GIT_DIR'],
+  ['an inherited GIT_CONFIG_PARAMETERS', { GIT_CONFIG_PARAMETERS: "'core.worktree'='/other'" }, 'environment sets GIT_CONFIG_PARAMETERS'],
+  ['no Git variable', {}, undefined],
+  ['an environment it cannot read', undefined, "could not read the session's Git variables"],
+] as const) {
+  test(`member Bash write guard: a git write under ${label} in the session's environment is ${denial ? 'refused' : 'allowed'}`, async ($, on) => {
+    const state = { title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, s: { role: 'worker', id: 's1', paths: 'src', last_read_seq: 1 } } }
+    const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+    on('process.run', (_, e) => lsFiles(e.argv) ?? answer(board(e)))
+    on('agent.list', () => ({ value: [{ id: 's1', description: '@s', type: 'swarm:worker', status: 'running' }] as never }))
+    on('tool.call', () => ({ result: {} }))
+    if (env) mock.env(on, env)
+    const clock = mock.clock(on)
+    await settle(clock, $)
+    const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 's1', command })).deny
+    const deny = await bash('git rm src/a.ts')
+    if (denial) expect([label, deny]).toEqual([label, expect.stringContaining(denial)])
+    else expect([label, deny]).toEqual([label, undefined])
+    // Only a git write reads the environment: another command's targets stay known.
+    expect([label, 'rm', await bash('rm src/a.ts')]).toEqual([label, 'rm', undefined])
+  })
+}
 
 test('member Bash write guard: a cache-named folder waives nothing for a file Git tracks, or when Git cannot say', async ($, on) => {
   const state = {

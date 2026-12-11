@@ -41,6 +41,60 @@ export const runsNamed = (prompt: string) => {
  */
 export type Statement = { text: string; piped: boolean; next: '&&' | '||' | ';' | ';;' | ';&' | '|' | '&' | ''; inner?: string[]; plain?: string; unread?: true }
 
+/**
+ * The longest command any reader here takes, in UTF-16 code units (`String.length`, the unit the host's string is
+ * indexed in). Every reader steps through its text by code unit, so the cap bounds their work exactly; a UTF-8 byte
+ * count is never below the code-unit count, so a cap in bytes would refuse more and bound the work no better. Over it a
+ * reader parses nothing and answers UNREAD, which every guard refuses.
+ */
+export const COMMAND_CAP = 128 * 1024
+/** Whether COMMAND is past COMMAND_CAP, so that no reader parses it. */
+export const isOverlong = (command: string): boolean => command.length > COMMAND_CAP
+
+// How deep the closing scans below nest (`"${…"${…`): a shell line nests a handful, and each level is a stack frame:
+// sixty thousand of them overflowed the stack. Past it the read is cut.
+const MAX_NESTING = 64
+// The characters the closing scans of one outermost read may cover between them. A command under the cap is covered a
+// few times over; an opener whose closer lies past a run of unclosed ones is rescanned once per opener, which took
+// seconds, and is cut here instead.
+const WORK_LIMIT = 32 * COMMAND_CAP
+/** The outermost read in progress: how many reads are open in it, how deep its scans nest, what they covered, whether it was cut. */
+const reading = { open: 0, depth: 0, work: 0, isCut: false }
+
+/** SCAN, the closing scan of COMMAND from FROM, one level deeper; -1, and the read cut, past MAX_NESTING or once cut. */
+function nested(command: string, from: number, scan: () => number): number {
+  if (reading.depth >= MAX_NESTING) reading.isCut = true
+  if (reading.isCut) return -1
+  reading.depth++
+  try {
+    const end = scan()
+    reading.work += (end < 0 ? command.length : end) - from
+    if (reading.work > WORK_LIMIT) reading.isCut = true
+    return end
+  } finally {
+    reading.depth--
+  }
+}
+
+/**
+ * READ of TEXT as a reader's entry point. The outermost one starts the count of `nested`. An over-long TEXT, or a read
+ * cut on the way, answers CUT; what a cut read remembered is dropped, so no later read takes its unclosed answers.
+ */
+function guardedRead<T>(text: string, read: () => T, cut: () => T): T {
+  const isOuter = !reading.open
+  if (isOuter) Object.assign(reading, { depth: 0, work: 0, isCut: false })
+  reading.open++
+  try {
+    if (isOverlong(text)) reading.isCut = true
+    if (reading.isCut) return cut()
+    const result = read()
+    return reading.isCut ? cut() : result
+  } finally {
+    reading.open--
+    if (isOuter && reading.isCut) scanned = { command: '', ends: new Map() }
+  }
+}
+
 // The scans below call each other: a `$((` that never closes is read again as `$(`, so each nested one would double
 // the work. Their answers for the command at hand are kept, which holds an unclosed run to polynomial time.
 let scanned = { command: '', ends: new Map<string, number>() }
@@ -50,15 +104,22 @@ const remembered = (command: string, key: string, scan: () => number): number =>
   if (end === undefined) scanned.ends.set(key, end = scan())
   return end
 }
+/**
+ * Whether no CLOSER stands after AT in COMMAND, so that no scan from AT can close: a run of unclosed openers was each
+ * scanned to the end, the time growing with the square of the run. The last index is remembered per command.
+ */
+const noCloserAfter = (command: string, at: number, closer: string): boolean =>
+  remembered(command, `last${closer}`, () => command.lastIndexOf(closer)) <= at
 
 /** Index of the `))` closing the `((` that opens at `i`, or -1: escapes, quotes and expansions inside it are stepped over. */
-const arithEnd = (command: string, i: number): number => remembered(command, `a${i}`, () => arithScan(command, i))
+const arithEnd = (command: string, i: number): number =>
+  noCloserAfter(command, i + 1, ')') ? -1 : remembered(command, `a${i}`, () => nested(command, i, () => arithScan(command, i)))
 const arithScan = (command: string, i: number): number => {
   let depth = 0
   for (let j = i + 2; j < command.length; j++) {
     const ch = command[j]
     if (ch === '\\') j++
-    else if (ch === '"') j = quoteEnd(command, j)
+    else if (ch === '"') j = quoteClose(command, j)
     else if (ch === "'") j = command[j - 1] === '$' && !escaped(command, j - 1) ? ansiQuoteEnd(command, j) : command.indexOf("'", j + 1)
     else if (ch === '$' || ch === '`') j = expansionEnd(command, j) ?? j
     else if (ch === '(') depth++
@@ -69,7 +130,8 @@ const arithScan = (command: string, i: number): number => {
 }
 
 /** Index of the backtick closing the one at `i`, or -1. */
-const tickEnd = (command: string, i: number) => {
+const tickEnd = (command: string, i: number): number => {
+  if (noCloserAfter(command, i, '`')) return -1
   for (let j = i + 1; j < command.length; j++) {
     if (command[j] === '\\') j++
     else if (command[j] === '`') return j
@@ -101,7 +163,10 @@ const expansionEnd = (command: string, i: number, inDouble = false): number | un
 }
 
 /** Index of the quote closing the double quote at `i`, or -1: escapes, `${…}`, substitutions and arithmetic inside it are stepped over. */
-export const quoteEnd = (command: string, i: number): number => {
+export const quoteEnd = (command: string, i: number): number => guardedRead(command, () => quoteClose(command, i), () => -1)
+const quoteClose = (command: string, i: number): number =>
+  noCloserAfter(command, i, '"') ? -1 : nested(command, i, () => quoteScan(command, i))
+const quoteScan = (command: string, i: number): number => {
   for (let j = i + 1; j < command.length; j++) {
     const ch = command[j]
     if (ch === '\\') j++
@@ -118,7 +183,9 @@ export const quoteEnd = (command: string, i: number): number => {
 }
 
 /** Index of the `}` closing a `${` whose body starts at `from`, or -1: nested `${…}`, quotes and substitutions are stepped over. */
-const braceEnd = (command: string, from: number, inDouble = false): number => {
+const braceEnd = (command: string, from: number, inDouble = false): number =>
+  noCloserAfter(command, from - 1, '}') ? -1 : nested(command, from, () => braceScan(command, from, inDouble))
+const braceScan = (command: string, from: number, inDouble: boolean): number => {
   let depth = 0
   for (let j = from; j < command.length; j++) {
     const ch = command[j]!
@@ -127,7 +194,7 @@ const braceEnd = (command: string, from: number, inDouble = false): number => {
       depth++
       j++
     } else if (ch === '"') {
-      j = quoteEnd(command, j)
+      j = quoteClose(command, j)
       if (j < 0) return -1
     } else if (ch === "'" && !inDouble) {
       j = command[j - 1] === '$' && !escaped(command, j - 1, from) ? ansiQuoteEnd(command, j) : command.indexOf("'", j + 1)
@@ -274,7 +341,8 @@ const startsWord = (command: string, j: number, from = 0, boundary = /[\s;&|(]/)
 }
 
 /** Index of the `)` closing a `(` whose body starts at `from`, or -1: quotes, heredoc bodies, arithmetic, case patterns and nested parentheses are stepped over. */
-const parenEnd = (command: string, from: number): number => remembered(command, `p${from}`, () => parenScan(command, from))
+const parenEnd = (command: string, from: number): number =>
+  noCloserAfter(command, from - 1, ')') ? -1 : remembered(command, `p${from}`, () => nested(command, from, () => parenScan(command, from)))
 const parenScan = (command: string, from: number): number => {
   let depth = 0
   const heredocs: Heredoc[] = []
@@ -328,7 +396,7 @@ const parenScan = (command: string, from: number): number => {
       j = braceEnd(command, j + 2)
       if (j < 0) return -1
     } else if (ch === '"' || ch === '`') {
-      j = ch === '"' ? quoteEnd(command, j) : tickEnd(command, j)
+      j = ch === '"' ? quoteClose(command, j) : tickEnd(command, j)
       if (j < 0) return -1
     } else if (ch === '(') {
       // A pattern may open with `(`, as in `(a|b)`, which nests nothing.
@@ -351,13 +419,21 @@ const fold = (text: string) =>
       m[0] === "'" || m[0] === '$' ? m : m[0] === '"' ? m.replace(/\\[\s\S]/g, e => e === '\\\n' ? '' : e) : m === '\\\n' ? '' : m)
     : text
 
+// What a command no reader parses (over the cap, or cut on the way) reads as: one statement that cannot be read.
+const CUT_STATEMENT: Readonly<Statement> = { text: UNREAD, piped: true, next: '', unread: true }
+
 /** Splits a shell line into statements, flagging those whose stdout goes to a pipe or a redirect. */
 export function scanShell(command: string): Statement[] {
+  return guardedRead(command, () => statementsOf(command), () => [{ ...CUT_STATEMENT }])
+}
+function statementsOf(command: string): Statement[] {
   const segments: Statement[] = []
   const pendingHeredocs: Heredoc[] = []
   let quote: "'" | '"' | undefined
   // Saved outer quote state for each open `${…}` so nested quotes inside `"${…}"` cannot flip the outer quote.
   const braceQuotes: Array<'"' | undefined> = []
+  // How many of braceQuotes are '"': asked at every character, a search of the stack grew with its depth.
+  let doubledBraces = 0
   let start = 0
   let textEnd = -1
   let redirected = false
@@ -375,6 +451,10 @@ export function scanShell(command: string): Statement[] {
   let redirectedAfterClose = false
   // Where the command of this statement starts: after a case pattern's `)`.
   let commandStart = 0
+  // Where the lead before a word last failed to be only blanks and opening keywords. It fails for every later word from
+  // the same place too, since each such word follows a boundary that ends the lead: retested per word, the lead was
+  // read again from the statement's start, the time growing with the square of its words.
+  let leadFailedFrom = -1
   const close = (kind: Group['kind']) => {
     if (groups.at(-1)?.kind !== kind) return
     const open = groups.pop()!.at
@@ -444,7 +524,7 @@ export function scanShell(command: string): Statement[] {
         continue
       }
     }
-    const inDouble = quote === '"' || braceQuotes.includes('"')
+    const inDouble = quote === '"' || doubledBraces > 0
     if ((ch === '$' || (!inDouble && (ch === '<' || ch === '>'))) && command[i + 1] === '(') {
       const end = parenEnd(command, i + 2)
       if (end > 0) {
@@ -463,6 +543,7 @@ export function scanShell(command: string): Statement[] {
     }
     if (ch === '$' && command[i + 1] === '{') {
       braceQuotes.push(quote)
+      if (quote === '"') doubledBraces++
       quote = undefined
       i++
       continue
@@ -472,10 +553,12 @@ export function scanShell(command: string): Statement[] {
       continue
     }
     if (braceQuotes.length > 0) {
-      if (ch === '}') quote = braceQuotes.pop()
-      else if (ch === '$') dollar = i
+      if (ch === '}') {
+        quote = braceQuotes.pop()
+        if (quote === '"') doubledBraces--
+      } else if (ch === '$') dollar = i
       else if (ch === '"') quote = ch
-      else if (ch === "'" && !braceQuotes.includes('"')) {
+      else if (ch === "'" && !doubledBraces) {
         if (dollar === i - 1) {
           const end = ansiQuoteEnd(command, i)
           if (end < 0) {
@@ -512,7 +595,10 @@ export function scanShell(command: string): Statement[] {
       // A keyword only where a command starts: `echo done | head` closes nothing. The text before the word holds only blanks,
       // `(`, `{`, `!` and keywords that open a command: matches "then ( ", rejects "echo done | ".
       // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5B%5Cs%28%7B%21%5D%7C%28%3F%3Athen%7Cdo%7Celse%7Celif%7Cif%7Cwhile%7Cuntil%7Ctime%29%5Cb%29%2A%24&flags=gm&testString=then%20%28%20%0Aecho%20done%20%7C%20
-      const atCommand = word !== undefined && /^(?:[\s({!]|(?:then|do|else|elif|if|while|until|time)\b)*$/.test(command.slice(Math.max(start, commandStart), i).replace(/\\\n/g, ''))
+      const leadFrom = Math.max(start, commandStart)
+      const atCommand = word !== undefined && leadFrom !== leadFailedFrom &&
+        /^(?:[\s({!]|(?:then|do|else|elif|if|while|until|time)\b)*$/.test(command.slice(leadFrom, i).replace(/\\\n/g, ''))
+      if (word !== undefined && !atCommand) leadFailedFrom = leadFrom
       if (word === 'in' && kase?.state === 'word') kase.state = 'pattern'
       else if (word === 'esac' && kase && (kase.state === 'pattern' || atCommand)) close('case')
       else if (atCommand && word === 'case') groups.push({ at: segments.length, kind: 'case', state: 'word' })
@@ -631,17 +717,24 @@ const WRAPPER = new RegExp(`^(?:[({!]|(?:if|elif|while|until|then|do|else|comman
 const SYNTAX_WRAPPER = new RegExp(String.raw`^(?:[({!]|(?:if|elif|while|until|then|do|else)(?=\s|$)(?:\s+-\S+)*|` +
   String.raw`case\s+(?:"[^"]*"|'[^']*'|\S+)\s+in(?=\s|$)|${CASE_ARMS}(?!\s*\d*[<>]))\s*`)
 
+// The two patterns read in place from an index (sticky), without their `^`: taking one wrapper off a copy of the text at
+// a time made a run of wrappers cost the square of its length.
+const WRAPPER_AT = new RegExp(WRAPPER.source.slice(1), 'y')
+const SYNTAX_WRAPPER_AT = new RegExp(SYNTAX_WRAPPER.source.slice(1), 'y')
+
 /** A statement without the wrappers before its command, and whether an odd number of `!` negates it. */
 export function unwrap(statement: string, keepRunners = false): { text: string; negated: boolean } {
-  let text = fold(statement).trim()
+  const text = fold(statement).trim()
   let negated = false
-  const pattern = keepRunners ? SYNTAX_WRAPPER : WRAPPER
-  for (let prev = ''; prev !== text;) {
-    prev = text
-    if (text.startsWith('!')) negated = !negated
-    text = text.replace(pattern, '')
+  const pattern = keepRunners ? SYNTAX_WRAPPER_AT : WRAPPER_AT
+  let at = 0
+  for (let taken = -1; taken; ) {
+    if (text.startsWith('!', at)) negated = !negated
+    pattern.lastIndex = at
+    taken = pattern.exec(text)?.[0].length ?? 0
+    at += taken
   }
-  return { text, negated }
+  return { text: text.slice(at), negated }
 }
 
 /** A statement's words with their quotes and escapes taken off: `"git" commit` and `\git commit` read as they run. */
@@ -750,6 +843,9 @@ function finishedWord(word: string, isBare: boolean): string {
 
 /** With MARK, a quoted or escaped glob, brace or tilde keeps a QUOTED_CHAR before it; nothing but the write-target reader asks. */
 export function shellWords(text: string, mark = false): string[] {
+  return guardedRead(text, () => wordsOf(text, mark), () => [UNREAD])
+}
+function wordsOf(text: string, mark: boolean): string[] {
   const folded = fold(text)
   const words: string[] = []
   let word: string | undefined
@@ -963,6 +1059,9 @@ export const GIT_BUILTINS = new Set(['add', 'annotate', 'apply', 'archive', 'bis
  * `git commit` and one close. Quoted and escaped parentheses, and pairs such as `a=(1 2)`, stay.
  */
 export function closesAfter(text: string): { text: string; closes: number } {
+  return guardedRead(text, () => closing(text), () => ({ text: UNREAD, closes: 0 }))
+}
+function closing(text: string): { text: string; closes: number } {
   let kept = ''
   let depth = 0
   let closes = 0
@@ -982,7 +1081,7 @@ export function closesAfter(text: string): { text: string; closes: number } {
       kept += text.slice(i, stop)
       i = stop - 1
     } else if (ch === '"') {
-      const end = quoteEnd(text, i)
+      const end = quoteClose(text, i)
       const stop = end < 0 ? text.length : end + 1
       kept += text.slice(i, stop)
       i = stop - 1
@@ -1060,21 +1159,25 @@ export function shellLaunch(args: readonly string[]): { code?: string; operands:
 export const PRINTERS: readonly string[] = ['echo', 'printf']
 // A script that gives echo or printf another meaning (an alias, a function), so that its words may run something;
 // or that turns the builtin off or points the name elsewhere (`enable -n`, zsh's `disable`, `hash -p`, zsh's
-// `functions[echo]=`, `BASH_ALIASES[echo]=`, a `BASH_ENV`/`ENV` file a shell reads first). The name itself is not
+// `functions[echo]=`, `BASH_ALIASES[echo]=`, or a STARTUP_ENV file). The name itself is not
 // required after those, as the shell may build it (`enable -n "ec"ho`): an over-read only reads the printed words again.
-// Matches "alias echo='sh -c'", "function echo { :; }", "echo() { sh; }", "enable -n echo", "functions[echo]=x" and
-// "BASH_ENV=d bash"; rejects "echo hello world", "printf '%s' alias", "git hash-object x" and "MY_ENV=1".
-// https://regex101.com/?flavor=javascript&regex=%5Cb%28%3F%3Aalias%7Cfunction%29%5Cb%5B%5E%5Cn%3B%26%7C%5D%2A%5Cb%28%3F%3Aecho%7Cprintf%29%5Cb%7C%5Cb%28%3F%3Aecho%7Cprintf%29%5Cs%2A%5C%28%5Cs%2A%5C%29%7C%28%3F%3A%5E%7C%5B%5E%5Cw-%5D%29%28%3F%3Aenable%7Cdisable%7Chash%7Cfunctions%7Caliases%7CBASH_ALIASES%7Cautoload%29%28%3F%21%5B%5Cw-%5D%29%7C%28%3F%3A%5E%7C%5B%5E%5Cw%5D%29%28%3F%3ABASH_%29%3FENV%3D&flags=gm&testString=alias%20echo%3D%27sh%20-c%27%0Afunction%20echo%20%7B%20%3A%3B%20%7D%0Aecho%28%29%20%7B%20sh%3B%20%7D%0Aenable%20-n%20echo%0Afunctions%5Becho%5D%3Dx%0ABASH_ENV%3Dd%20bash%0Aecho%20hello%20world%0Aprintf%20%27%25s%27%20alias%0Agit%20hash-object%20x%0AMY_ENV%3D1
-const REDEFINES_PRINTER = /\b(?:alias|function)\b[^\n;&|]*\b(?:echo|printf)\b|\b(?:echo|printf)\s*\(\s*\)|(?:^|[^\w-])(?:enable|disable|hash|functions|aliases|BASH_ALIASES|autoload)(?![\w-])|(?:^|[^\w])(?:BASH_)?ENV=/
+// Matches "alias echo='sh -c'", "function echo { :; }", "echo() { sh; }", "enable -n echo" and "functions[echo]=x";
+// rejects "echo hello world", "printf '%s' alias" and "git hash-object x".
+// https://regex101.com/?flavor=javascript&regex=%5Cb%28%3F%3Aalias%7Cfunction%29%5Cb%5B%5E%5Cn%3B%26%7C%5D%2A%5Cb%28%3F%3Aecho%7Cprintf%29%5Cb%7C%5Cb%28%3F%3Aecho%7Cprintf%29%5Cs%2A%5C%28%5Cs%2A%5C%29%7C%28%3F%3A%5E%7C%5B%5E%5Cw-%5D%29%28%3F%3Aenable%7Cdisable%7Chash%7Cfunctions%7Caliases%7CBASH_ALIASES%7Cautoload%29%28%3F%21%5B%5Cw-%5D%29&flags=gm&testString=alias%20echo%3D%27sh%20-c%27%0Afunction%20echo%20%7B%20%3A%3B%20%7D%0Aecho%28%29%20%7B%20sh%3B%20%7D%0Aenable%20-n%20echo%0Afunctions%5Becho%5D%3Dx%0Aecho%20hello%20world%0Aprintf%20%27%25s%27%20alias%0Agit%20hash-object%20x
+const REDEFINES_PRINTER = /\b(?:alias|function)\b[^\n;&|]*\b(?:echo|printf)\b|\b(?:echo|printf)\s*\(\s*\)|(?:^|[^\w-])(?:enable|disable|hash|functions|aliases|BASH_ALIASES|autoload)(?![\w-])/
+// A `BASH_ENV` or `ENV` file, which a shell started after it reads before its first command: it may define or set anything.
+// Matches "BASH_ENV=d bash" and "ENV=x sh"; rejects "MY_ENV=1".
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5B%5E%5Cw%5D%29%28%3F%3ABASH_%29%3FENV%3D&flags=gm&testString=BASH_ENV%3Dd%20bash%0AENV%3Dx%20sh%0AMY_ENV%3D1
+export const STARTUP_ENV = /(?:^|[^\w])(?:BASH_)?ENV=/
 // A script that sources another file (`source x`, `. x`), which may define echo or printf where nothing here shows it:
 // the word anywhere a word starts, so a wrapper (`builtin source`, `command .`) or a quote (`eval '. x'`) hides none.
 // Matches "source defs.sh", "x; . ./defs.sh", "then . defs", "builtin source d" and "eval '. d'"; rejects "./run.sh",
 // "../x", "echo a. b" and "echo sourced". Over-reads "echo a . b": its words are only read again.
 // https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5B%5E%5Cw.%2F-%5D%29%28%3F%3Asource%7C%5C.%29%5Cs&flags=gm&testString=source%20defs.sh%0Ax%3B%20.%20.%2Fdefs.sh%0Athen%20.%20defs%0Abuiltin%20source%20d%0Aeval%20%27.%20d%27%0A.%2Frun.sh%0A..%2Fx%0Aecho%20a.%20b%0Aecho%20sourced
-const SOURCES_FILE = /(?:^|[^\w./-])(?:source|\.)\s/
+export const SOURCES_FILE = /(?:^|[^\w./-])(?:source|\.)\s/
 /** Whether a script may make echo or printf run what they print: it redefines or replaces them, or sources a file. */
 export function printersMayRun(script: string): boolean {
-  return REDEFINES_PRINTER.test(script) || SOURCES_FILE.test(script)
+  return REDEFINES_PRINTER.test(script) || STARTUP_ENV.test(script) || SOURCES_FILE.test(script)
 }
 // How deep scriptsRun reads scripts inside scripts.
 const SCRIPT_DEPTH = 6
@@ -1090,6 +1193,9 @@ const SCRIPT_BUDGET = 1_000_000
  * guard refuses a command whose list holds it.
  */
 export function scriptsRun(command: string): string[] {
+  return guardedRead(command, () => listScripts(command), () => [UNREAD])
+}
+function listScripts(command: string): string[] {
   const found: string[] = []
   // The shallowest depth each script was read at: one met again shallower is read again, deeper as before it is not.
   const readAt = new Map<string, number>()
