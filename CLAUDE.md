@@ -5,6 +5,7 @@ The plugin lives in `plugins/swarm`; run everything below from there.
 ## Checks
 - `python3 -B tests/check.py` - runs the checks the uncommitted changes need, and only those. It must pass before a commit. `--base origin/main` covers a whole branch; `--list` prints the selection and runs nothing.
 - `python3 -B tests/check.py --all` - everything. It must pass before a version bump; CI runs the same checks on every push.
+- `lint` runs `ruff@0.17.7 check` with `plugins/swarm/ruff.toml` (Python 3.8 target) over the engine scripts and tests, for every changed `.py` or `ruff.toml`. It selects only the rule families with no findings today; a new rule goes in `ruff.toml` in the same change that fixes every finding it reports, never with a `# noqa` or a baseline. It uses `ruff` on PATH when that is exactly `0.17.7`, else `uvx`; CI installs `ruff==0.17.7` (the selector fails when the workflow's pin and `RUFF` differ).
 - What it selects from: the engine tests (`tests/test_board.py`, `tests/test_verify.py`, one test per process, several at once), `bunx tsc --noEmit`, `bun test hooks/units.test.ts hooks/graph.test.tsx`, `claude plugin test .` (host tests for `hooks/*.test.ts(x)`; 5 s limit per test) and `claude plugin validate .` (must print no "not type-checked" warning).
 - An edit inside one test of `tests/test_*.py` runs that test alone. A change to `board.py` or `verify.py` runs both engine modules. Text-only changes (skills, agents, README) run the validation alone.
 - A new path that needs a check gets a line in `RULES` in `tests/check.py`.
