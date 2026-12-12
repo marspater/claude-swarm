@@ -2,7 +2,7 @@
 // as the shell runs it. Needs the engine only for the file system and git.
 import type { EngineInterface } from 'claude-code'
 
-import { ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMAND_CAP, COMMITTING, isOverlong, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, QUOTED_CHAR, QUOTED_LITERALS, guardedQuoteEnd, RUNNERS, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, SOURCES_FILE, STARTUP_ENV, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
+import { ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMAND_CAP, COMMITTING, isOverlong, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, QUOTED_CHAR, QUOTED_LITERALS, guardedQuoteEnd, RUNNERS, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, STARTUP_ENV, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
 import { pathCovers, type Roster } from './roster'
 
 export function normalizePath(p: string): string {
