@@ -2910,7 +2910,11 @@ def measure_start(probe: "dict[str, Any]", command: str, folder: Path, root: Pat
     context = "checks" if folder == probe["project"] else "apart"
     record = probe["record"]
     previous = record[context].get(command) or {}
-    entry = probe_entry(probe, command, folder, root, links, start_log(probe["logs"], record["head"], command, context))
+    log = start_log(probe["logs"], record["head"], command, context)
+    # A quick check run again only for its output (`start_checks`) logs apart: its base's log stays as it was
+    # unless the run ends, so a rerun cut short keeps the failure it measured with its own evidence (found in review).
+    rerun = context == "checks" and not stale_start(record, command, probe["apart"], probe["full"])
+    entry = probe_entry(probe, command, folder, root, links, log.with_name(log.stem + "-rerun.log") if rerun else log)
     entry["where"] = START_WHERE[context]
     if "skipped" in entry and command not in probe["apart"] and command not in probe["full"]:
         probe["quick_absent"] = True  # what it leaves for the full checks after it is not in this plan's output
@@ -2918,14 +2922,46 @@ def measure_start(probe: "dict[str, Any]", command: str, folder: Path, root: Pat
     if context == "apart":
         record[context][command] = entry
         return entry
-    # What a check left in the folder is still there: its entry stands until the folder is clean again. A quick check
-    # run again only for its output (`start_checks`) and skipped keeps the base it measured.
-    kept = (previous.get("changed") and entry.get("edited")) or (
-        "skipped" in entry and not stale_start(record, command, probe["apart"], probe["full"]))
-    record[context][command] = previous if kept else entry
+    if rerun and "skipped" not in entry and entry.get("log"):  # it ended: its measurement is the base now
+        os.replace(entry["log"], log)
+        entry["log"] = str(log)
+    # What a check left in the folder is still there: its entry stands until the folder is clean again. A rerun
+    # skipped keeps the base it measured, with what it left this time, which the plan reports and refuses (`wrote`).
+    if previous.get("changed") and entry.get("edited"):
+        record[context][command] = previous
+    elif rerun and "skipped" in entry:
+        record[context][command] = {**previous, **({"changed": entry["changed"]} if entry.get("changed") else {})}
+    else:
+        record[context][command] = entry
     if entry.get("changed"):
         note_left(record, folder, root, command)
     return record[context][command]
+
+
+def drop_folder_entries(record: "dict[str, Any]", apart: "list[str] | tuple[str, ...]") -> bool:
+    """Take out of RECORD's folder entries ("checks") each command of APART, measured apart now (a gate, an isolated
+    plan's full check): such an entry is another role's, and a reader must not fall back to it (`start_entry`, the
+    gates' `failing-before`). Whether any was taken out."""
+    checks = record.get("checks")
+    if not isinstance(checks, dict):
+        return False
+    dropped = False
+    for command in apart:
+        if command in checks:
+            del checks[command]
+            dropped = True
+    return dropped
+
+
+def forget_folder_entries(path: Path, apart: "list[str] | tuple[str, ...]") -> None:
+    """`drop_folder_entries` on the record at PATH, whatever commit it is for, by a plan that measures nothing (its
+    --base is not the folder's commit): a gate of a candidate built on a later commit still reads that record."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(record, dict) and drop_folder_entries(record, apart):
+        atomic_write(path, json.dumps(record, indent=2))
 
 
 def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | None" = None,
@@ -2947,14 +2983,12 @@ def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | N
     One run per commit, command and context, but for the quick checks of a plan with a full check to measure: they run
     again first, into this plan's output folder, as a candidate runs them before its full checks."""
     head, why = start_commit(project, onto)
-    if why:  # nothing measured stands for the base: not recorded under it, and asked again by the next plan
-        return {"head": head, "checks": {command: {"skipped": why} for command in commands}}
     path = run / START_FILE
+    if why:  # nothing measured stands for the base: not recorded under it, and asked again by the next plan
+        forget_folder_entries(path, apart)
+        return {"head": head, "checks": {command: {"skipped": why} for command in commands}}
     record = read_start_record(path, head)
-    # A command measured apart now (a gate, an isolated plan's full check) is no longer the folder's quick check:
-    # its folder entry is another role's, and a `brief` or skipped entry here must not let a reader fall back to it.
-    for command in apart:
-        record["checks"].pop(command, None)
+    drop_folder_entries(record, apart)
     root = (repository(project) or (project,))[0]
     settle_left(record, project, root)
     logs = run / "checks"
