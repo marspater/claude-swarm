@@ -6895,7 +6895,9 @@ def main(argv):
                 text = verdict_text(given, given["candidate"], passed and (passed.get("commit") or passed.get("digest")) or "")
             recipients = [name for name in targets(text, members, sender=sender) if name != sender]
             briefs = [n for n in question.get("brief", "").split(",") if n]  # a verdict's has neither `ask` nor `brief`
-            recipients += [name for name in briefs if name not in recipients]  # a brief reaches the members it is for
+            # A brief reaches the members it is for, and only them: a member its prose names has nothing briefed to it
+            # and was woken for it (seen in #24 and #25: @fix-swift twice, 54k tokens, named only in the text).
+            recipients = briefs or recipients
             if sender == COORDINATOR and not given and not recipients:
                 # Seen 2026-12-10: after the last milestone landed its team was retired, and the follow-up posted to it
                 # went to nobody with exit 0. By the mentions the post is addressed with, as `targets` reads them.

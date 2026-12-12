@@ -3849,6 +3849,11 @@ class BoardRegressions(unittest.TestCase):
         posts = board_posts(d)
         assert posts[-1]["brief"] == "b,a", posts[-1]
         assert sorted(posts[-1]["to"]) == ["a", "b"], posts[-1]
+        # The prose names a member the brief is not for: it is no addressee, so the brief wakes only those it briefs.
+        run(d, "member", "c")
+        run(d, "post", "coordinator", "--brief=a", stdin="@b and @c read this too")
+        assert board_posts(d)[-1]["to"] == ["a"], board_posts(d)[-1]
+        assert board_posts(d)[-1]["brief"] == "a", board_posts(d)[-1]
         run(d, "post", "coordinator", "--brief=money", stdin="the money type")  # a group is resolved to its members
         assert board_posts(d)[-1]["brief"] == "a,b", board_posts(d)[-1]
         state = saved(d)  # a member registered before names had to end in a letter or digit is briefed by its name
@@ -3857,6 +3862,7 @@ class BoardRegressions(unittest.TestCase):
             json.dump(state, f)
         run(d, "post", "coordinator", "--brief=legacy_", stdin="the old parser")
         assert board_posts(d)[-1]["brief"] == "legacy_", board_posts(d)[-1]
+        before = len(board_posts(d))
         for given in ("a,nobody", "a,gone", "a,coordinator", ",", "a,", "a/typo", "money.x", "legacy_/x"):
             code, _, err = engine.board(d, "post", "coordinator", "--no-ask", "--brief=" + given, stdin="x")
             assert code, (given, err)
@@ -3865,7 +3871,7 @@ class BoardRegressions(unittest.TestCase):
         code, _, err = engine.board(d, "post", "coordinator", "--no-ask", "--brief=a,probe", stdin="Run `git diff` first.")
         assert code, err
         assert "@probe has no shell" in err, err  # each member a shared brief is for runs its orders
-        assert len(board_posts(d)) == 3
+        assert len(board_posts(d)) == before, "a refused brief posted something"
 
     def test_replace_carries_a_shared_brief_field_beside_the_own_one(self):
         d = self.init_run()
