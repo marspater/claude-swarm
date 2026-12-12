@@ -16,6 +16,7 @@ import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcas
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount } from './view'
 import { boardAnswer, boardCommand, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { countRender, forgetRenders, noteRenderCause } from './render-log'
+import { sameSnapshot } from './snapshot'
 import { turnActions, turnOutcome } from './turns'
 import { type Delivery, senderOf, HANDBACK_MIN, HANDBACK, unframed, HANDBACK_POST, type TurnEnd, keepClosingNow, type Mirrored, type HandBack, partsOf } from './handback'
 
@@ -2216,7 +2217,9 @@ async function refresh($: EngineInterface): Promise<void> {
           isRefreshOwed = true
           return
         }
-        await update($, swarm, () => next)
+        // A snapshot the pane already draws is nothing to draw again, and every draw makes the app's images anew: a
+        // poll that read the same board as the one before writes nothing.
+        if (!sameSnapshot(previous, next)) await update($, swarm, () => next)
         seen = key
         seenBoard = board
         snapshot = full
@@ -2252,7 +2255,11 @@ async function refresh($: EngineInterface): Promise<void> {
       const updatedMembers = full.members
       full = { ...full, mood }
       snapshot = full
-      await update($, swarm, prev => prev.dir === dir ? { ...prev, members: updatedMembers, mood } : prev)
+      // Written only when it changes what is drawn: the poll above has usually just written the same members.
+      const drawn = await read($, swarm)
+      if (drawn.dir === dir && !sameSnapshot(drawn, { ...drawn, members: updatedMembers, mood })) {
+        await update($, swarm, () => ({ ...drawn, members: updatedMembers, mood }))
+      }
     }
     if (await read($, loadError)) await update($, loadError, () => '')
     const policy = currentPolicy(dir)
