@@ -794,6 +794,32 @@ class VerifyRegressions(unittest.TestCase):
             failing = verify.started_failing(board, isolated, proj)
             assert failing == {broken: record["checks"][broken]["log"]}, "the quick check's failure is read: %s" % failing
 
+    def test_a_plan_on_another_base_still_drops_a_folder_entry_now_measured_apart(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "based", "init", "Based", "detached_checks=off").strip())
+            gate = [sys.executable, "-B", str(SCRIPTS / "verify.py"), str(board), str(proj)]
+            run(sys.executable, SCRIPTS / "board.py", board, "member", "w")
+            broken = "echo old defect; exit 3"
+            run(*gate, "prepare", "isolated", "--quick-check", broken, "--check", "unit:true", "--when-ready", env=NO_GIT_ENV)
+            assert broken in json.loads((board / "start-checks.json").read_text())["checks"], "measured in the folder"
+            first = subprocess.run(["git", "-C", str(proj), "rev-parse", "HEAD"], capture_output=True, text=True,
+                                   env=NO_GIT_ENV).stdout.strip()
+            subprocess.run(["git", "-C", str(proj), "commit", "-q", "--allow-empty", "-m", "later"], check=True,
+                           capture_output=True, env=NO_GIT_ENV)
+            later = subprocess.run(["git", "-C", str(proj), "rev-parse", "HEAD"], capture_output=True, text=True,
+                                   env=NO_GIT_ENV).stdout.strip()
+            subprocess.run(["git", "-C", str(proj), "checkout", "-q", first], check=True, capture_output=True,
+                           env=NO_GIT_ENV)
+            # Found in review: a plan whose --base is not the folder's commit measures nothing and returned before
+            # the folder entry of a check it now runs apart was dropped, so a gate built later still read it.
+            out = run(*gate, "prepare", "isolated", "--base", later, "--check", "unit:" + broken, "--when-ready",
+                      env=NO_GIT_ENV)
+            assert "is not the commit the folder holds" in out, "the plan measured on another base: " + out
+            record = json.loads((board / "start-checks.json").read_text())
+            assert broken not in record["checks"], "the folder entry outlived its role: %s" % record
+
     def test_a_repeated_plan_on_the_same_commit_reports_the_same_start(self):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
@@ -6305,6 +6331,44 @@ class GateChecks(unittest.TestCase):
         record["left"] = {verify.LEFT_UNREAD_KEY % "build": {"unread": True, "command": "build"}}
         verify.settle_left(record, proj, proj)
         self.assertEqual(record["left"], {}, "a clean folder holds nothing the check left")
+
+    def _rerun_cut_short(self, leaves: "str | None") -> "tuple[Path, dict[str, typing.Any], dict[str, typing.Any]]":
+        """A quick check whose failure is cached, run again for a plan's full check and cut short, after writing LEAVES
+        into the folder when given: (its base log, the entry returned, the record's entry)."""
+        from unittest import mock
+        verify = self._verify()
+        proj, board = self._project()
+        logs = board / "checks"
+        logs.mkdir(exist_ok=True)
+        head = "0" * 40
+        log = verify.start_log(logs, head, "quick", "checks")
+        log.write_text("old defect\n")
+        cached = {"exit": 3, "log": str(log), "digest": "d", "where": verify.START_WHERE["checks"]}
+        record = {"head": head, "checks": {"quick": dict(cached)}, "apart": {}, "left": {}}
+        probe = {"project": proj, "record": record, "logs": logs, "apart": [], "full": ["build"], "output": str(logs),
+                 "gate_output": str(logs), "deadline": [None], "quick_absent": False}
+
+        def cut_short(_command: str, _project: Path, timeout: float, output: "typing.IO[bytes]",
+                      **_kwargs: object) -> int:
+            output.write(b"still running\n")
+            if leaves:
+                (proj / leaves).write_text("junk\n")
+            raise subprocess.TimeoutExpired("quick", timeout)
+        with mock.patch.object(verify, "run_check", cut_short):
+            entry = verify.measure_start(probe, "quick", proj, proj)
+        return log, entry, record["checks"]["quick"]
+
+    def test_a_quick_check_rerun_cut_short_keeps_its_base_and_its_log(self):
+        log, entry, kept = self._rerun_cut_short(None)
+        self.assertEqual(kept.get("exit"), 3, "the cached failure was let go: %s" % kept)
+        self.assertEqual(kept.get("log"), str(log), "the base names another log: %s" % kept)
+        self.assertEqual(log.read_text(), "old defect\n", "the base's log holds the cut-short rerun")
+        self.assertNotIn("changed", entry, "a clean rerun reported a change: %s" % entry)
+
+    def test_a_quick_check_rerun_cut_short_still_reports_what_it_left(self):
+        _log, entry, kept = self._rerun_cut_short("junk.txt")
+        self.assertEqual(kept.get("exit"), 3, "the cached failure was let go: %s" % kept)
+        self.assertIn("junk.txt", entry.get("changed", []), "the plan was not told of the rerun's write: %s" % entry)
 
     def test_a_folder_unread_in_time_keeps_what_was_left_standing(self):
         from unittest import mock
