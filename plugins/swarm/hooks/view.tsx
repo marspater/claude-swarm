@@ -42,6 +42,38 @@ export interface ShortcutBadge {
   readonly isPrimary: boolean
 }
 
+// The pane's own measures, in CSS pixels: a column is 8.77 across, as `graph.ts` measures a label's legibility with it,
+// and a line is taken as 24, the larger of what the pane's chrome gives one (the tab bar's half-line padding puts it
+// near 17). The larger figure is the one that keeps a slot from ever asking for more room than the image itself does.
+const SLOT_COLUMN_PX = 8.77
+const SLOT_ROW_PX = 24
+
+/** The room an image's slot asks for, in the pane's cells: floors, so an image drawn larger still sets its row. */
+export function slotFloors(width: number, height: number): { minWidth: number; minHeight: number } {
+  const cells = (px: number, of: number) => Math.floor((px / of) * 10) / 10
+  return { minWidth: cells(width, SLOT_COLUMN_PX), minHeight: cells(height, SLOT_ROW_PX) }
+}
+
+/**
+ * An image held in a slot of its own: the `Svg` at the size its site declares, inside a `Box` of that same size in the
+ * pane's own cells. The desktop draws every image on the pane anew on each render, and an image it has just made asks
+ * for no size until it is drawn: the slot then keeps the row the image was drawn in, so nothing above or below it moves
+ * and the board does not jump under the pointer.
+ */
+export function imageSlot(
+  $: EngineInterface,
+  e: AnyRenderEvent,
+  props: { key?: string; source: string; alt: string; width: number; height: number; isInteractive?: boolean },
+) {
+  if (e.surface === 'terminal') return null
+  const { Box, Svg } = $.ui.resolve(e)
+  return (
+    <Box key={props.key} flexShrink={0} alignItems="center" justifyContent="center" {...slotFloors(props.width, props.height)}>
+      <Svg source={props.source} alt={props.alt} width={props.width} height={props.height} isInteractive={props.isInteractive} />
+    </Box>
+  )
+}
+
 /** The Swarm Board shortcut's badge: what a live run is doing (paused, working, coordinating, waiting for the person, landed) and its attention count. */
 export function shortcutBadge(shown: Swarm | undefined): ShortcutBadge {
   if (shown === undefined || shown.dir === '' || shown.isClosed) return { text: '', color: 'claude', isPrimary: false }
@@ -165,9 +197,7 @@ export function GraphMembersStrip(
         return (
           <Box key={`graph-feed-wrap-${member.name}`} flexDirection="row" alignItems="center" columnGap="xs">
             {StripSvg ? (
-              <Box flexShrink={0}>
-                <StripSvg source={memberHex(memberAccents[hue], isCoord)} alt={member.name} width={12} height={12} />
-              </Box>
+              imageSlot($, e, { source: memberHex(memberAccents[hue], isCoord), alt: member.name, width: 12, height: 12 })
             ) : (
               <Text color={hue}>{isCoord ? '⬢' : '⬡'}</Text>
             )}
@@ -197,7 +227,7 @@ export function GraphPostCard(
     onToggleDetails: () => Promise<void>
   },
 ) {
-  const { Box, Text, Button, Markdown, Svg } = $.ui.resolve(e)
+  const { Box, Text, Button, Markdown } = $.ui.resolve(e)
   const { post, postKind, time, detailsOpen, strippedGraphBody, graphPostBody, hue, isCoordinator, onOpenAgent, onToggleDetails } = props
   return (
     <Box
@@ -214,9 +244,7 @@ export function GraphPostCard(
     >
       <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" columnGap="sm" minWidth={0}>
         <Box flexDirection="row" alignItems="center" columnGap="xs" flexWrap="wrap" minWidth={0}>
-          <Box flexShrink={0}>
-            <Svg source={memberHex(memberAccents[hue], isCoordinator)} alt={post.agent} width={12} height={12} />
-          </Box>
+          {imageSlot($, e, { source: memberHex(memberAccents[hue], isCoordinator), alt: post.agent, width: 12, height: 12 })}
           <Button
             key="graph-post-agent"
             plain
@@ -231,7 +259,7 @@ export function GraphPostCard(
           )}
           {postKind !== undefined && (
             <Box flexDirection="row" alignItems="center" columnGap="xs">
-              <Box flexShrink={0}><Svg source={semanticIcon(verdictIconOf(postKind.label))} alt={postKind.label} width={12} height={12} /></Box>
+              {imageSlot($, e, { source: semanticIcon(verdictIconOf(postKind.label)), alt: postKind.label, width: 12, height: 12 })}
               <Text size="caption" weight="semibold" color={postKind.color}>{postKind.covered?.length ? `${postKind.label} · ${postKind.covered.map(name => `@${name}`).join(' ')}` : postKind.label}</Text>
             </Box>
           )}
@@ -281,12 +309,11 @@ export function shortcut($: EngineInterface, e: AnyRenderEvent, isFrosted: boole
   const badge = shortcutBadge(shown)
   const button = shortcutButton($, e, badge, badge.text !== '' && !singleCaption)
   if (e.surface === 'terminal') return button
-  const { Svg } = $.ui.resolve(e)
   const state = shown ? emblemStateOf(shown) : 'idle'
   if (e.surface !== 'desktop') {
     return (
       <Box flexDirection="row" alignItems="center" flexShrink={0} columnGap="xs">
-        <Box flexShrink={0}><Svg source={swarmEmblem(state, emblemOffset)} alt="Swarm" width={16} height={16} /></Box>
+        {imageSlot($, e, { source: swarmEmblem(state, emblemOffset), alt: 'Swarm', width: 16, height: 16 })}
         {button}
       </Box>
     )
@@ -313,7 +340,7 @@ export function shortcut($: EngineInterface, e: AnyRenderEvent, isFrosted: boole
       marginBottom={-1.16}
       paddingBottom={singleCaption ? 0.16 : 1.16}
     >
-      <Box flexShrink={0}><Svg source={swarmEmblem(state, emblemOffset)} alt="Swarm" width={16} height={16} /></Box>
+      {imageSlot($, e, { source: swarmEmblem(state, emblemOffset), alt: 'Swarm', width: 16, height: 16 })}
       {button}
     </Box>
   )
@@ -333,7 +360,7 @@ export function GraphCanvas(
     fallbackRoutes: ReturnType<typeof shortcut>
   },
 ) {
-  const { Box, Text, Svg } = $.ui.resolve(e)
+  const { Box, Text } = $.ui.resolve(e)
   const { source, isLegible, post, columns, drawnMembers, hiddenRoutes, legendHeight, fallbackRoutes } = props
   if (source === undefined) {
     return (
@@ -345,14 +372,14 @@ export function GraphCanvas(
   }
   return (
     <Box flexDirection="column" gap="sm" alignItems="center" minWidth={0}>
-      <Svg
-        key="message-routes"
-        source={source}
-        width={graphWidth(columns, drawnMembers, legendHeight)}
-        height={graphHeight(columns, drawnMembers, legendHeight)}
-        alt={`Post ${post.seq} · @${post.agent}${post.to.length ? ` to ${post.to.map(name => `@${name}`).join(', ')}` : ' · no mentions'}. A mention graph of ${counted(drawnMembers.length, 'member')}: List the routes below for each one in words.`}
-        isInteractive
-      />
+      {imageSlot($, e, {
+        key: 'message-routes',
+        source,
+        width: graphWidth(columns, drawnMembers, legendHeight),
+        height: graphHeight(columns, drawnMembers, legendHeight),
+        alt: `Post ${post.seq} · @${post.agent}${post.to.length ? ` to ${post.to.map(name => `@${name}`).join(', ')}` : ' · no mentions'}. A mention graph of ${counted(drawnMembers.length, 'member')}: List the routes below for each one in words.`,
+        isInteractive: true,
+      })}
       {hiddenRoutes > 0 && (
         <Text size="caption" dimColor>{`${counted(hiddenRoutes, 'quieter route')} not drawn: one drawing holds only so many.`}</Text>
       )}
@@ -406,7 +433,7 @@ export function GraphControls(
     onToggleExpand: () => Promise<boolean>
   },
 ) {
-  const { Box, Text, Svg } = $.ui.resolve(e)
+  const { Box, Text } = $.ui.resolve(e)
   const { shown, isLiveVisible, live, browsed: isBrowsed, index, last, playing, isExpanded, hasBroadcast, liveOffset, timelineRatio, timelineBarWidth, timelineOffset, inactiveControl, retiredControl, onSeek, onPlay, onToggleExpand } = props
   // A step that leads nowhere is text, not a control that does nothing; active steps share one uniform pill size with Play.
   const step = (key: string, label: string, seq: number | undefined) => seq === undefined
@@ -428,7 +455,7 @@ export function GraphControls(
       <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" columnGap="sm" rowGap="xs" minWidth={0}>
         {isLiveVisible ? (
           <Box flexDirection="row" alignItems="center" gap="xs">
-            <Box flexShrink={0}><Svg key="live-indicator" source={liveIndicator(liveOffset)} alt="Live activity" width={16} height={16} /></Box>
+            {imageSlot($, e, { key: 'live-indicator', source: liveIndicator(liveOffset), alt: 'Live activity', width: 16, height: 16 })}
             <Text size="caption" weight="semibold" color="success">Live</Text>
           </Box>
         ) : (
@@ -462,14 +489,12 @@ export function GraphControls(
         {step('replay-next', 'Next ›', index < last ? shown.posts[index + 1]!.seq : undefined)}
         {step('replay-last', 'Last', index < last ? shown.posts[last]!.seq : undefined)}
       </Box>
-      {shown.posts.length > 1 && (
-        <Svg
-          source={progressBar(timelineRatio, isLiveVisible ? 'success' : 'accent', playing, timelineOffset, timelineBarWidth)}
-          alt={`Timeline position ${index + 1} of ${shown.posts.length}`}
-          width={timelineBarWidth}
-          height={6}
-        />
-      )}
+      {shown.posts.length > 1 && imageSlot($, e, {
+        source: progressBar(timelineRatio, isLiveVisible ? 'success' : 'accent', playing, timelineOffset, timelineBarWidth),
+        alt: `Timeline position ${index + 1} of ${shown.posts.length}`,
+        width: timelineBarWidth,
+        height: 6,
+      })}
     </Box>
   )
 }
