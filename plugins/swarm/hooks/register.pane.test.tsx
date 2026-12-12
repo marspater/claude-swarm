@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import { wakeMessage } from './command'
 import { semanticIcon } from './palette'
-import { RENDER_CAUSES, type RenderCause, type RenderTally } from './render-log'
+import { INVALIDATE_SITES, RENDER_CAUSES, type RenderCause, type RenderTally } from './render-log'
 import { BOARD, OWNED, PANE, ROSTER, demoPane, ends, gate, killCommand, nearBudget, owning, posts, toolCall, type ToolInput } from './register.fixtures'
 
 test('with no swarm the pane says how to start one', async $ => {
@@ -470,6 +470,42 @@ test('the live graph holds a status change while a packet is in flight', async (
   expect(String((await graph())?.props.source)).toContain('parser · waiting')
   await clock.advance(1800)
   expect(String((await graph())?.props.source)).toContain('parser · working')
+  await ui.unmount()
+})
+
+test('a draw the settle asked for names the settle, and naming it draws no more', async ($, on) => {
+  const { seen, answer, board } = owning(on, { board: () => BOARD, roster: () => ROSTER })
+  on('process.run', (_, e) => answer(board(e)))
+  let parserStatus = 'idle'
+  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: parserStatus }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-graph' })
+  // A status the live graph holds while its settle runs out: the fallback redraw that finishes the settle is a draw the
+  // settle asked for, so its render line can say so.
+  parserStatus = 'running'
+  await clock.advance(2000)
+  await clock.advance(2000)
+  // A second drawn after the settle's closes the window its draw counted into.
+  await clock.advance(1200)
+  await ui.redraw(PANE.props)
+  // The settle finished: the graph took the status it held.
+  const graph = async () => (await ui.findAll({ type: 'Svg' })).find(svg => /^Post /.test(String(svg.props.alt)))
+  expect(String((await graph())?.props.source)).toContain('parser · working')
+  const lines = seen.commands.filter(command => command.startsWith('event render')).map(command => {
+    const tally: unknown = JSON.parse(command.replace(/^event render /, ''))
+    if (!isTally(tally)) throw new Error(`a render event carries no tally: ${command}`)
+    return tally
+  })
+  // Every name a line carries is one the table holds, and the settle's own fallback is among them.
+  for (const tally of lines) if (tally.why !== undefined) expect(INVALIDATE_SITES).toContain(tally.why)
+  expect(lines.some(tally => tally.why === 'settle')).toBe(true)
+  // Naming the site adds no draw: no second of this recording holds the rate the 50 ms floor runs at.
+  for (const tally of lines) expect(tally.renders).toBeLessThanOrEqual(10)
   await ui.unmount()
 })
 

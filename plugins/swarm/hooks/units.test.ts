@@ -12,6 +12,8 @@ import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './moti
 import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
 import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorSpent, checkLabel, checkOf, contextStop, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
+import { countRender, forgetRenders, invalidateRender } from './render-log'
+import { settlePairKey, owesSettleArm } from './settle'
 import { sameSnapshot } from './snapshot'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
 import { attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, STATUS_LINES } from './text'
@@ -4047,4 +4049,40 @@ test('two snapshots draw the same thing whatever order the host stored their key
   expect(sameSnapshot({ members: [{ name: 'a' }] }, { members: [{ name: 'a' }, { name: 'b' }] })).toBe(false)
   expect(sameSnapshot({ posts: [] }, { posts: {} })).toBe(false)
   expect(sameSnapshot({ mood: 'sleep' }, { mood: 'forage' })).toBe(false)
+})
+
+test('a settle fallback is owed for a frame and its statuses, and a pair armed for is owed nothing more', async () => {
+  const held = new Map([['parser', 'running'], ['verifier', 'idle']])
+  const key = settlePairKey('post 5/loop', held)
+  // Names are compared as a set: the same statuses in another order are the same pair.
+  expect(settlePairKey('post 5/loop', new Map([['verifier', 'idle'], ['parser', 'running']]))).toBe(key)
+  // A new frame is another pair, and so is a status that moved.
+  expect(settlePairKey('post 6/loop', held)).not.toBe(key)
+  expect(settlePairKey('post 5/loop', new Map([['parser', 'idle'], ['verifier', 'idle']]))).not.toBe(key)
+  // A name and a status are told apart from the pair either could spell out if the two were run together.
+  expect(settlePairKey('a=b', new Map([['c', 'd']]))).not.toBe(settlePairKey('a', new Map([['b=c', 'd']])))
+  // The first render for a pair owes the fallback; every render after it, while that pair waits, owes nothing.
+  expect(owesSettleArm(undefined, key)).toBe(true)
+  expect(owesSettleArm(key, key)).toBe(false)
+  expect(owesSettleArm(key, settlePairKey('post 6/loop', held))).toBe(true)
+})
+
+test('a draw a site asked for carries its name, and the name costs no draw of its own', async () => {
+  const asked: string[] = []
+  const sink = { ui: { invalidate: (event: 'ui.render') => { asked.push(event) } } }
+  forgetRenders()
+  invalidateRender(sink, 'browse')
+  invalidateRender(sink, 'browse')
+  // Two renders asked for, two asked of the host: the name is carried, not acted on.
+  expect(asked).toEqual(['ui.render', 'ui.render'])
+  const at = 1000
+  expect(countRender(at)).toBeUndefined()
+  const tally = countRender(at + 1000)
+  expect(tally?.renders).toBe(2)
+  expect(tally?.why).toBe('browse')
+  // A draw nobody named carries no name rather than the last one, and a run forgot starts its count again.
+  forgetRenders()
+  countRender(at)
+  const unnamed = countRender(at + 1000)
+  expect(unnamed?.why).toBeUndefined()
 })
