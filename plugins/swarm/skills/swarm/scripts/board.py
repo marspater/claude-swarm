@@ -432,8 +432,8 @@ def events_of(d):
         try:
             line = raw.decode("utf-8")
             entry = json.loads(line)
-        except (UnicodeDecodeError, ValueError):
-            continue  # a line cut by a crash
+        except ValueError:  # a line cut by a crash, or one that is not UTF-8
+            continue
         if isinstance(entry, dict) and isinstance(entry.get("kind"), str) and isinstance(entry.get("time"), str):
             found.append(entry)
     return found
@@ -1162,13 +1162,24 @@ def gate_on(state):
     return policy_of(state)["gate"] == "on"
 
 
+def gate_file(d, prefix, name, suffix=""):
+    """The gate file for NAME in run folder D. A member name is one name, so one that would name a path anywhere else
+    is refused rather than opened or removed: the run folder holds every gate file."""
+    path = os.path.join(d, prefix + name + suffix)
+    if (not isinstance(name, str) or name in ("", ".", "..") or name != os.path.basename(name)
+            or os.path.dirname(path) != os.path.normpath(d)):
+        raise ValueError("member name %r does not name a gate file in %s" % (name, d))
+    return path
+
+
 def gate_waiter_running(d, name):
-    return lock_held(os.path.join(d, GATE_WAITER_PREFIX + name))
+    return lock_held(gate_file(d, GATE_WAITER_PREFIX, name))
 
 
 def gate_running_record(d, name):
+    path = gate_file(d, GATE_RUNNING_PREFIX, name, JSON_EXT)
     try:
-        with open(os.path.join(d, GATE_RUNNING_PREFIX + name + JSON_EXT), encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             running = json.load(f)
     except (OSError, ValueError):
         return {}
@@ -1515,17 +1526,18 @@ def recover_check(d, table, check, posts):
 
 def recover_gate(d, state, name, gate_rec):
     """recover_checks for NAME's live gate GATE_REC, whose waiter is gone."""
+    running_path = gate_file(d, GATE_RUNNING_PREFIX, name, JSON_EXT)
     if gate_rec["state"] == "running":
         running = gate_running_record(d, name)
         if running.get("token") == gate_rec.get("token") and not stop_recovered_group(
-                running, record_written(os.path.join(d, GATE_RUNNING_PREFIX + name + JSON_EXT))):
+                running, record_written(running_path)):
             end_gate(d, state, name, "crashed")
             with contextlib.suppress(OSError):
-                os.remove(os.path.join(d, GATE_RUNNING_PREFIX + name + JSON_EXT))
+                os.remove(running_path)
             owe_crashed_gate(d, state, name)
             return
         with contextlib.suppress(OSError):
-            os.remove(os.path.join(d, GATE_RUNNING_PREFIX + name + JSON_EXT))
+            os.remove(running_path)
         gate_rec.update(state="queued", token=uuid.uuid4().hex, reason="recovered", queued=time.time(),
                         started=None, finished=None, waited=None, seconds=None, results=[])
         save(d, state)
@@ -1615,7 +1627,7 @@ def stop_gate(d, state, name, reason, persist=True):
     if not isinstance(gate_rec, dict) or gate_rec.get("state") not in LIVE_CHECK:
         return
     # Any token: a newer READY queues over a gate still running, and that run's waiter must stop too.
-    running_path = os.path.join(d, GATE_RUNNING_PREFIX + name + JSON_EXT)
+    running_path = gate_file(d, GATE_RUNNING_PREFIX, name, JSON_EXT)
     if gate_waiter_running(d, name):
         running = gate_running_record(d, name)
         if not end_group(d, running, GATE_WAITER_PREFIX + name) and running:
@@ -1861,7 +1873,7 @@ def load(d, *, repair=True):
                 continue
             try:
                 post = json.loads(line)
-            except (ValueError, UnicodeError) as error:
+            except ValueError as error:
                 if line.endswith(b"\n"):
                     raise ValueError(f"invalid board record after post #{len(posts)}") from error
                 # A killed writer may leave one incomplete record. Preserve all committed lines.
@@ -5471,7 +5483,6 @@ def main(argv):
         def owe_dispatch(author, waiter):
             """Record, under the board lock, that the plan's dispatch waits for the verification lock, and start the one
             waiter that serves it. `token` is new with each refusal, so a dispatch clears only what it served."""
-            owed = state.get("owed_dispatch") if isinstance(state.get("owed_dispatch"), dict) else {}
             # A token of its own for each refusal, never reused: a counter would start again once an entry is cleared,
             # and a dispatch still waiting for the lock could then take a newer refusal's entry for the one it served.
             state["owed_dispatch"] = {"token": uuid.uuid4().hex, "author": author}
@@ -5742,7 +5753,7 @@ def main(argv):
             run_dir = os.path.abspath(d)
             project = os.path.dirname(os.path.dirname(run_dir))
             script = os.path.join(os.path.dirname(os.path.abspath(__file__)), VERIFY_SCRIPT)
-            with open(os.path.join(d, GATE_WAITER_PREFIX + name), "a") as waiter:
+            with open(gate_file(d, GATE_WAITER_PREFIX, name), "a") as waiter:
                 try:
                     fcntl.flock(waiter, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
@@ -5783,7 +5794,7 @@ def main(argv):
                         if running.get("token") == token and foreign_group(running.get("check_pgid")):
                             signal_group(running["check_pgid"], signal.SIGKILL)  # its command runs in a session of its own
                         with contextlib.suppress(OSError):
-                            os.remove(os.path.join(d, GATE_RUNNING_PREFIX + name + JSON_EXT))
+                            os.remove(gate_file(d, GATE_RUNNING_PREFIX, name, JSON_EXT))
                         end_gate(d, state, name, "crashed")
                     publish_gate(name, token)
 

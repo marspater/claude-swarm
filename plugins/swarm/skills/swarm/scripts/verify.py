@@ -211,8 +211,17 @@ def _read_link_target(path):
         return b""
 
 
-def _stat_follow(path):
-    """Return os.stat(PATH) following symlinks, or None on OSError."""
+def _inside(root, path):
+    """Whether PATH, with any `..` resolved and links left as the walk named them, lies inside ROOT: the only paths a
+    fingerprint may ever be asked about."""
+    return os.path.abspath(os.fspath(path)).startswith(os.path.abspath(os.fspath(root)) + os.sep)
+
+
+def _stat_follow(path, root):
+    """Return os.stat(PATH) following symlinks, or None when it cannot be read or names anything outside ROOT. One
+    answer covers both, so no failure kind, and no folder the run does not hold, is distinguishable from another."""
+    if not _inside(root, path):
+        return None
     try:
         return os.stat(path)
     except OSError:
@@ -232,13 +241,13 @@ def _queue_subdir(path, name, rel, st, subdirs, visited):
 def _swarm_dir_keys(base):
     """Return {(st_dev, st_ino)} for BASE/.swarm (if any) so symlinks into the project root skip run data."""
     keys = set()
-    swarm_st = _stat_follow(base / ".swarm")
+    swarm_st = _stat_follow(base / ".swarm", base)
     if swarm_st is not None and stat.S_ISDIR(swarm_st.st_mode):
         keys.add((swarm_st.st_dev, swarm_st.st_ino))
     return keys
 
 
-def _hash_dep_entry(update, entry, rel_prefix, subdirs, visited, skip_keys=()):
+def _hash_dep_entry(update, entry, rel_prefix, subdirs, visited, root, skip_keys=()):
     """Hash one directory entry's metadata (relative path, mode, size, mtime — not content or ctime) and queue subdirs."""
     name_bytes = os.fsencode(entry.name)
     rel = name_bytes if not rel_prefix else rel_prefix + b"/" + name_bytes
@@ -250,7 +259,7 @@ def _hash_dep_entry(update, entry, rel_prefix, subdirs, visited, skip_keys=()):
     mode = st.st_mode
     if stat.S_ISLNK(mode):
         update(b"l\0" + rel + b"\0" + mode.to_bytes(4, "big") + _read_link_target(entry.path) + b"\0")
-        target_st = _stat_follow(entry.path)
+        target_st = _stat_follow(entry.path, root)
         if target_st is None:
             update(b"lm\0")
         elif stat.S_ISDIR(target_st.st_mode):
@@ -280,7 +289,8 @@ def _hash_dep_dir(update, root_dir, skip_keys=()):
                + root_stat.st_mtime_ns.to_bytes(8, "big", signed=True))
         return
     visited = {(root_stat.st_dev, root_stat.st_ino), *skip_keys}
-    stack = [(os.fspath(root_dir), b"")]
+    root = os.fspath(root_dir)
+    stack = [(root, b"")]
     while stack:
         dirpath, rel_prefix = stack.pop()
         try:
@@ -291,7 +301,7 @@ def _hash_dep_dir(update, root_dir, skip_keys=()):
             continue
         subdirs = []
         for entry in items:
-            _hash_dep_entry(update, entry, rel_prefix, subdirs, visited, skip_keys)
+            _hash_dep_entry(update, entry, rel_prefix, subdirs, visited, root, skip_keys)
         stack.extend(reversed(subdirs))
 
 
@@ -301,11 +311,16 @@ def symlink_digest(symlinks, link_from):
     if not symlinks or not link_from:
         return None
     digest = hashlib.sha256()
-    base = Path(link_from)
+    base = Path(os.path.realpath(os.fspath(link_from)))
     skip_keys = _swarm_dir_keys(base)
     for name in sorted(symlinks):
+        # One folder name in LINK_FROM, as `validate_symlinks` let it in: a recorded name that is a path, or leaves
+        # the project, is refused rather than followed, so no fingerprint ever answers for it.
+        path = link_at(link_from, name)
+        if path is None:
+            raise ValueError("--symlink %r is not one folder name in %s" % (name, link_from))
         digest.update(b"symlink-dep\0" + os.fsencode(name) + b"\0")
-        _hash_dep_dir(digest.update, base / name, skip_keys)
+        _hash_dep_dir(digest.update, path, skip_keys)
     return digest.hexdigest()
 
 
