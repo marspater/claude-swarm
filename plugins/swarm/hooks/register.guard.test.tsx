@@ -3583,6 +3583,41 @@ test('coordinator Bash is read for writes while a run is open, and the workflow\
   expect(['after close', await bash('printf x >> /project/src/a.ts')]).toEqual(['after close', ''])
 })
 
+test('the board-init exception excuses the one init invocation, never a neighbour beside it', async ($, on) => {
+  const { answer, board } = owning(on, {
+    board: () => '',
+    roster: () => JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator' }, w: { role: 'worker', id: 'a1', paths: 'src' } } }),
+  })
+  on('process.run', (_, e) => lsFiles(e.argv, ['/project:/project/src/dist/index.ts']) ?? answer(board(e)))
+  on('agent.list', () => ({ value: [] }))
+  mock.env(on, { TMPDIR: '/tmp/T' })
+  // What the tool would run, had the guard let it through: a refused call never reaches this.
+  let ran = 0
+  on('tool.call', () => { ran++; return { result: {} } })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', command })).deny ?? ''
+  // A lone init, held in a variable of the line (single- or multi-statement), in a substitution, or typed out, still runs.
+  for (const command of ['R=/p/board.py; $R /project/.swarm/x init t', 'R=/p/board.py && $R /project/.swarm/x init "Next"',
+    'R=/p/board.py; R=$(python3 $R /project/.swarm/x init t)', 'python3 /p/board.py /project/.swarm/x init t']) {
+    const before = ran
+    expect([command, await bash(command)]).toEqual([command, ''])
+    expect([command, ran]).toEqual([command, before + 1])
+  }
+  // The git a variable names rides no exemption from the init beside it: the call is denied before Bash starts, so the
+  // commit never reaches the tool.
+  const before = ran
+  expect(['hidden commit', await bash('TOOL=git; R=/p/board.py; $TOOL commit -am "x"; $R /project/.swarm/x init t')])
+    .toEqual(['hidden commit', expect.stringContaining('Nothing in it ran')])
+  expect(['hidden commit reaches the tool', ran]).toEqual(['hidden commit reaches the tool', before])
+  // A file write hidden beside the init is refused the same way, whether it is a command or a target read from a variable.
+  for (const command of ['R=/p/board.py; $R /project/.swarm/x init t; WRITE="echo x >> /project/src/a.ts"; eval "$WRITE"',
+    'R=/p/board.py; $R /project/.swarm/x init t; $WRITE /project/src/a.ts',
+    'R=/p/board.py; $R /project/.swarm/x init t\necho x > $OUT/ok.log']) {
+    expect([command, await bash(command)]).toEqual([command, expect.stringContaining('Nothing in it ran')])
+  }
+})
+
 test('a removal is checked against the name it removes, never the file a link points to', async ($, on) => {
   const { answer, board } = owning(on, {
     board: () => '',
