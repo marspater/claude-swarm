@@ -698,7 +698,9 @@ function statementsOf(command: string): Statement[] {
           // The shell runs what an unquoted heredoc's body substitutes: it belongs to the statement that reads it.
           const ran = heredoc.quoted ? [] : heredocSubstitutions(text)
           if (ran.length > 0) {
-            (owner.inner ??= []).push(...ran)
+            const inner = owner.inner ?? []
+            inner.push(...ran)
+            owner.inner = inner
           }
           // A shell that reads its input runs the body as its script (`bash <<'EOF'`): kept for the readers.
           ;(owner.docs ??= []).push(text)

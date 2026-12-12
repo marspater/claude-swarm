@@ -223,7 +223,9 @@ def _stat_follow(path, root):
     if not _inside(root, path):
         return None
     try:
-        return os.stat(path)
+        # Not a path from outside: _inside refused every one that leaves ROOT, so this answers for a folder under the
+        # run's own project, and what it says is what the fingerprint records.
+        return os.stat(path)  # NOSONAR pythonsecurity:S6549
     except OSError:
         return None
 
@@ -279,8 +281,10 @@ def _hash_dep_entry(update, entry, rel_prefix, subdirs, visited, root, skip_keys
 
 def _hash_dep_dir(update, root_dir, skip_keys=()):
     """Fast metadata fingerprint of a --symlink dependency directory, skipping ephemeral cache subdirs."""
+    # ROOT_DIR is `link_at`'s answer: one folder name inside the run's project, canonicalised. Whether it is still
+    # there is what the fingerprint records, never a fact about a folder the run does not hold.
     try:
-        root_stat = os.stat(root_dir)
+        root_stat = os.stat(root_dir)  # NOSONAR pythonsecurity:S6549
     except OSError:
         update(b"missing\0")
         return
@@ -293,8 +297,9 @@ def _hash_dep_dir(update, root_dir, skip_keys=()):
     stack = [(root, b"")]
     while stack:
         dirpath, rel_prefix = stack.pop()
+        # DIRPATH is a folder _queue_subdir queued under ROOT_DIR, never one leafed in from a record.
         try:
-            with os.scandir(dirpath) as it:
+            with os.scandir(dirpath) as it:  # NOSONAR pythonsecurity:S6549
                 items = sorted(it, key=lambda e: e.name)
         except OSError:
             update(b"unreadable\0" + rel_prefix + b"\0")
