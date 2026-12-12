@@ -16,6 +16,7 @@ import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcas
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
 import { boardAnswer, boardCommand, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { countRender, forgetRenders, noteRenderCause } from './render-log'
+import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
 import { turnActions, turnOutcome } from './turns'
 import { type Delivery, senderOf, HANDBACK_MIN, HANDBACK, unframed, HANDBACK_POST, type TurnEnd, keepClosingNow, type Mirrored, type HandBack, partsOf } from './handback'
@@ -43,10 +44,14 @@ const REPLAY_FRAME_MS = 1200
 const STATUS_SETTLE_MS = 2600
 let heldStatuses: { frame: string; at: number; statuses: Map<string, string> } | undefined
 let statusTimer: Timer | undefined
+// The pair the fallback was last armed for: the frame and the statuses held at that moment, as `settlePairKey` names
+// them. A render asking again for the same pair keeps the wait it has, so the fallback runs once per settle.
+let statusArmedFor: string | undefined
 
 function clearHeldStatuses(): void {
   statusTimer?.cancel()
   statusTimer = undefined
+  statusArmedFor = undefined
   heldStatuses = undefined
 }
 
@@ -63,16 +68,31 @@ function settledStatuses($: EngineInterface, shown: Swarm, frame: string, isMovi
   const isSame = held !== undefined && held.statuses.size === statuses.size &&
     [...statuses].every(([name, status]) => held.statuses.get(name) === status)
   if (!held || held.frame !== frame || (!isSame && !isMoving && now - held.at >= STATUS_SETTLE_MS)) {
+    // This render takes the statuses: whatever fallback was armed finished, or was overtaken by the draw it asked for.
+    statusTimer?.cancel()
+    statusTimer = undefined
+    statusArmedFor = undefined
     heldStatuses = { frame, at: now, statuses }
     return shown
   }
-  if (isSame) return shown
-  // A packet's end redraws by itself; the timer is the fallback if it never does.
-  const wait = Math.max(50, isMoving ? STATUS_SETTLE_MS : held.at + STATUS_SETTLE_MS - now)
-  statusTimer ??= $.clock.after(wait, () => {
+  if (isSame) {
+    // Nothing is held back, so nothing is owed a fallback.
+    statusTimer?.cancel()
     statusTimer = undefined
-    void $.ui.invalidate('ui.render')
-  })
+    return shown
+  }
+  // A packet's end redraws by itself; the timer is the fallback if it never does, armed once for this pair of frame and
+  // held statuses. `isMoving` keeps a short wait while a packet is in flight, and that wait is why re-arming must not
+  // be free: every render asking again would run the floor on for as long as the packet stayed in flight.
+  const pair = settlePairKey(frame, statuses)
+  if (statusTimer === undefined && owesSettleArm(statusArmedFor, pair)) {
+    statusArmedFor = pair
+    const wait = Math.max(50, isMoving ? STATUS_SETTLE_MS : held.at + STATUS_SETTLE_MS - now)
+    statusTimer = $.clock.after(wait, () => {
+      statusTimer = undefined
+      void $.ui.invalidate('ui.render')
+    })
+  }
   return { ...shown, members: shown.members.map(m => held.statuses.has(m.name) ? { ...m, status: held.statuses.get(m.name)! } : m) }
 }
 
