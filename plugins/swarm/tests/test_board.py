@@ -6781,8 +6781,9 @@ class DetachedChecks(unittest.TestCase):
         run(d, "member", "free", "role=verifier")  # unset under policy off: not held
         run(d, "ready", "w", stdin="done")
         cand = self._prepare(d, project)
+        # A first failure with no owner is run once more (0.6.1): the coordinator hears of the second one.
         red = self._check(d, "code-failure", [{"command": "false", "class": "unit", "exit": 1, "seconds": 0.1,
-                                               "log": os.path.join(d, "no-such.log"), "reason": "exit"}])
+                                               "log": os.path.join(d, "no-such.log"), "reason": "exit"}], tries=2)
         run(d, "checks", "--owed")
         posts = board_posts(d)
         assert not [p for p in posts if p.get("requests")], posts
@@ -7147,6 +7148,70 @@ class DetachedChecks(unittest.TestCase):
         assert done["state"] == "green", done
         assert len(done["results"]) == 1, done
 
+    def test_a_no_owner_check_failure_is_run_once_more_before_the_coordinator_hears(self):
+        d, project, _git = self._git_project()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        # Outside the project, so nothing it writes changes the candidate's source.
+        flags = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, flags, True)
+        once = os.path.join(flags, "flaky.flag")
+        flaky = "sh -c 'test -f %s || { touch %s; exit 3; }'" % (once, once)
+        self._prepare(d, project, "shared", "--check", flaky)
+        self._check(d, "queued")
+        self._waiter(d)
+        done = table(d)["check"]
+        # Seen live in the pr62 sweep: an xcodebuild test host crashed, the rerun passed, and the coordinator had paid
+        # 216k tokens for a turn that only had to say "run it again".
+        assert (done["state"], done["tries"]) == ("green", 2), done
+        assert not [p for p in board_posts(d) if p.get("route")], board_posts(d)
+        assert [p for p in board_posts(d) if p.get("check") and p["check"]["state"] == "green"], board_posts(d)
+        # Twice is the coordinator's to hear, once, and the post says it.
+        twice = os.path.join(flags, "twice.flag")
+        broken = "sh -c 'touch %s; exit 3'" % twice
+        self._prepare(d, project, "shared", "--check", broken)
+        self._check(d, "queued")
+        self._waiter(d)
+        routed = [p for p in board_posts(d) if p.get("route")]
+        assert len(routed) == 1, routed
+        assert routed[0]["route"] == "no-owner", routed
+        assert table(d)["check"]["tries"] == 2, table(d)["check"]
+        assert "failed twice" in routed[0]["text"], routed[0]
+
+    def _waiter(self, d):
+        """Serve this run's queued checks as its waiter does, to the end."""
+        subprocess.run([sys.executable, BOARD, d, "checks", "--owed"], start_new_session=True, timeout=120,
+                       stdin=subprocess.DEVNULL, capture_output=True)
+
+    def test_a_failure_that_failed_before_or_has_an_owner_is_not_run_again(self):
+        sys.path.insert(0, os.path.dirname(BOARD))
+        try:
+            import verify  # noqa: E402
+        finally:
+            sys.path.remove(os.path.dirname(BOARD))
+        module = board_module()
+        posts = []
+        table = {"candidate": "c1", "path": "/project", "mode": "shared", "digest": "0" * 64, "inputs": {}}
+
+        def failed(reason, tries=1):
+            return {"candidate": "c1", "check": {"state": "code-failure", "token": "t", "tries": tries,
+                                                 "results": [{"command": "true", "class": "unit", "reason": reason, "exit": 3}]}}
+        assert not module.rerun_no_owner("/nowhere", failed("failing-before"), posts)
+        assert not module.rerun_no_owner("/nowhere", failed("exit", tries=2), posts)
+        assert not module.rerun_no_owner("/nowhere", {**failed("exit"), "check": {"state": "green", "token": "t"}}, posts)
+        with mock.patch.object(module, "route_of", lambda *a: ("w", "one-owner", ["src/a.py"])):
+            assert not module.rerun_no_owner("/nowhere", failed("exit"), posts)
+        with mock.patch.object(module, "route_of", lambda *a: (None, "many-owners", ["src/a.py"])), \
+                mock.patch.object(verify, "check_inputs", lambda *a: None):
+            assert not module.rerun_no_owner("/nowhere", failed("exit"), posts)
+        with mock.patch.object(module, "route_of", lambda *a: (None, "no-owner", [])), \
+                mock.patch.object(verify, "check_inputs", lambda *a: None):
+            assert module.rerun_no_owner("/nowhere", failed("exit"), posts), failed("exit")
+        # The work moved on since: the candidate this failure is about holds nothing any more.
+        with mock.patch.object(module, "route_of", lambda *a: (None, "no-owner", [])):
+            assert not module.rerun_no_owner("/nowhere", failed("exit"), posts)
+
     def test_kill_stops_the_running_checks_and_every_waiter(self):
         d, project = self._fresh()
         run(d, "member", "w")
@@ -7330,7 +7395,7 @@ class DetachedChecks(unittest.TestCase):
         assert posted[0]["requests"] == cand, posted
         assert posted[0]["check"]["token"] == token, posted
         red = self._check(d, "code-failure", [{"command": "false", "class": "unit", "exit": 1, "seconds": 0.1,
-                                               "log": os.path.join(d, "no-such.log"), "reason": "exit"}])
+                                               "log": os.path.join(d, "no-such.log"), "reason": "exit"}], tries=2)
         run(d, "show")
         until(lambda: [p for p in board_posts(d) if p.get("check", {}).get("token") == red], 20)
         until(lambda: not board_module().checks_running(d), 10)
@@ -10184,6 +10249,8 @@ class M4BoardTests(unittest.TestCase):
             table["check"] = {
                 "token": "tok1",
                 "state": "code-failure",
+                # A first failure with no owner is run once more (0.6.1): this one is the second try.
+                "tries": 2,
                 "digest": table.get("digest"),
                 "exact": table.get("exact"),
                 "reason": "exit",

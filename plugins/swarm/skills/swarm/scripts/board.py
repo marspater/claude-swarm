@@ -1818,6 +1818,27 @@ def route_of(d, table, failing, posts):
     return None, "no-owner", []
 
 
+def rerun_no_owner(d, table, posts):
+    """Whether the checks on the table are run once more before anyone hears of them: they ended a code failure that
+    no worker's change explains, no result failed before the work, it is this candidate's first run, and the candidate
+    still holds. The failure is then often the machine's (seen live: an xcodebuild test host crashed, the coordinator
+    paid 216k tokens for it, and the rerun passed)."""
+    check = check_of(table)
+    if not check or check.get("state") != "code-failure" or check.get("tries", 1) != 1:
+        return False
+    failing = [one for one in check.get("results") or [] if isinstance(one, dict) and one.get("reason") in FAILING]
+    if not failing or any(one.get("reason") == "failing-before" for one in failing):
+        return False
+    if route_of(d, table, failing, posts)[1] != "no-owner":
+        return False
+    import verify  # late: verify.py imports this module
+    try:
+        verify.check_inputs(verify.Path(os.path.abspath(d)), table)
+    except (OSError, ValueError, KeyError, TypeError):  # the work moved on: nobody would test these files again
+        return False
+    return True
+
+
 ROUTE_WHY = {"no-owner": "the logs name no file a worker changed, or the check failed before any work",
              "unchanged-file": "the logs name only files no worker changed",
              "many-owners": "the files the logs name were changed by more than one worker",
@@ -5649,6 +5670,11 @@ def main(argv):
             mark = {"candidate": table.get("candidate"), "token": check.get("token"), "state": check.get("state")}
             if mark["state"] == "green":
                 post = green_post(table, mark)
+            elif mark["state"] == "code-failure" and rerun_no_owner(d, table, posts):
+                table["check"] = new_check(table, tries=2, reason="rerun")
+                write_table(d, table)
+                check_event(d, mark["candidate"], table["check"])
+                return
             elif mark["state"] == "code-failure":
                 post = route_post(table, mark)
             else:
@@ -5700,9 +5726,10 @@ def main(argv):
                     return owner_post(table, mark, failing, owner, files)
             elif why == "one-owner":
                 why = "no-owner"  # its owner is retired with no successor
-            text = "@coordinator The checks of candidate %s failed, and no one worker's change explains it (%s): %s.\n%s\n" \
+            twice = " twice" if (table["check"].get("tries") or 1) > 1 else ""
+            text = "@coordinator The checks of candidate %s failed%s, and no one worker's change explains it (%s): %s.\n%s\n" \
                    "Give it to the worker it belongs to, or settle it yourself." % (
-                       mark["candidate"], why, ROUTE_WHY[why],
+                       mark["candidate"], twice, why, ROUTE_WHY[why],
                        "\n".join(result_line(one) + failure_note(one) for one in failing))
             post = post_message(COORDINATOR, text, [COORDINATOR], told=False, check=mark, route=why)
             event(d, "route", candidate=mark["candidate"], finding=None, to=COORDINATOR, why=why, token=mark["token"])
