@@ -51,6 +51,7 @@ RULES = (
     (r"hooks/register[\w.-]*\.test\.tsx$", ("types", "host", "validate")),  # validate type-checks test files too
     (r"hooks/register\.fixtures\.tsx$", ("types", "host", "validate")),
     (r"(?:hooks|types)/|tsconfig\.json$|bunfig\.toml$|\.claude-plugin/", ("types", "units", "host", "validate")),
+    (r"(?:\.\./)*\.github/workflows/", ("selector",)),
     (r"", ("validate",)),  # skills, agents, the README: text the plugin loads
 )
 LINT = r"(?:\.py|ruff\.toml)$"
@@ -68,6 +69,10 @@ def changed(base):
     # -z: a name git would quote arrives as it is. --no-renames: a moved file's old path still picks its checks.
     names = git("diff", "--name-only", "--no-renames", "-z", "--relative", base or "HEAD", "--", ".").split("\0")
     names += git("ls-files", "--others", "--exclude-standard", "-z", "--", ".").split("\0")
+    up = git("rev-parse", "--show-cdup").strip()
+    flows = git("diff", "--name-only", "--no-renames", "-z", base or "HEAD", "--", ":(top).github/workflows").split("\0")
+    flows += git("ls-files", "--others", "--exclude-standard", "-z", "--", ":(top).github/workflows").split("\0")
+    names += [up + name for name in flows if name]
     return sorted({name for name in names if name})
 
 
@@ -204,6 +209,19 @@ def host_drift(binary):
         pin = None
     stale = "" if stamp == host else "the declarations in .claude-plugin/types are from Claude Code %s and the host is %s" % (stamp or "no stamped version", host)
     return host, stale, "" if not pin or pin[1] == host else "CI validates against %s" % pin[1]
+
+
+def unparsed(folder):
+    """Why a workflow file in FOLDER is not YAML, '' when every one loads. GitHub starts no job of a file that does not
+    parse, so no check of that file reports anything, and a merge looks green."""
+    ruby = shutil.which("ruby")
+    if ruby is None:
+        return "ruby was not found: the workflow files could not be parsed"
+    for file in sorted(glob.glob(os.path.join(folder, "*.yml"))):
+        done = subprocess.run([ruby, "-ryaml", "-e", "YAML.safe_load(File.read(ARGV[0]))", file], capture_output=True, text=True)
+        if done.returncode != 0:
+            return "%s is not YAML: %s" % (os.path.basename(file), done.stderr.strip().split("\n")[0])
+    return ""
 
 
 def ruff_command():
@@ -414,6 +432,7 @@ def selector():
         "hooks/register.fixtures.tsx": ("types", "host", "validate"),
         "hooks/register.tsx": ("types", "units", "host", "validate"),
         "skills/swarm/SKILL.md": ("validate",),
+        "../../.github/workflows/swarm-checks.yml": ("selector",),
     }
     wrong = ["%s picks %s, not %s" % (path, picked, checks) for path, checks in expected.items()
              if (picked := next(found for pattern, found in RULES if re.match(pattern, path))) != checks]
@@ -475,8 +494,20 @@ def selector():
                 wrong.append("types_written took another version's declarations for the host's")
         finally:
             globals()["TYPES_STAMP"], globals()["TYPES_TOOLS"] = held_types
+    flaw = unparsed(os.path.join(ROOT, "../../.github/workflows"))
+    if flaw:
+        wrong.append(flaw)
+    with tempfile.TemporaryDirectory() as folder:
+        for name, line in (("bad.yml", "- run: python3 -m pip install --only-binary :all: ruff==0.17.7"), ("good.yml", "- run: \"python3 -m pip install --only-binary ':all:' ruff==0.17.7\"")):
+            with open(os.path.join(folder, name), "w", encoding="utf-8") as file:
+                file.write("steps:\n  %s\n" % line)
+        if not unparsed(folder).startswith("bad.yml is not YAML"):
+            wrong.append("unparsed let a workflow line with ': ' in an unquoted value through: %r" % unparsed(folder))
+        os.remove(os.path.join(folder, "bad.yml"))
+        if unparsed(folder):
+            wrong.append("unparsed refused a workflow line whose value is quoted: %r" % unparsed(folder))
     with open(os.path.join(ROOT, "../../.github/workflows/swarm-checks.yml"), encoding="utf-8") as file:
-        installed = re.findall(r"ruff==(\S+)", file.read())
+        installed = re.findall(r"ruff==([0-9.]+)", file.read())
     if installed != [RUFF, RUFF]:
         wrong.append("the workflow installs ruff %s in its two Python jobs, not %s twice" % (installed, RUFF))
     held = {name: globals()[name] for name in ("changed", "touched_tests", "ROOT")}
@@ -511,7 +542,10 @@ def selector():
             git("-c", "user.name=x", "-c", "user.email=x@x", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "one")
             git("mv", "skills/swarm/scripts/board.py", "docs/board.txt")
             open(os.path.join(repo, 'hooks/a"b.ts'), "w").close()
-            missing = {"skills/swarm/scripts/board.py", 'hooks/a"b.ts'} - set(changed(None))
+            os.makedirs(os.path.join(repo, ".github/workflows"))
+            with open(os.path.join(repo, ".github/workflows/w.yml"), "w", encoding="utf-8"):
+                pass
+            missing = {"skills/swarm/scripts/board.py", 'hooks/a"b.ts', ".github/workflows/w.yml"} - set(changed(None))
         if missing:
             wrong.append("changed() left out %s" % sorted(missing))
     finally:
