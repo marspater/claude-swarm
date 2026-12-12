@@ -287,15 +287,16 @@ const KINDS = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_
 /**
  * What an agent's advisor has spent so far, off the agent's own per-model usage: the entries of the advisor's family.
  * A step's usage holds the member's own tokens alone, so the advisor's are charged from here, under their own name.
- * ponytail: told apart by family, so an advisor of the member's own family is not counted apart; compare model ids
- * if such a pairing is ever allowed.
+ * The host keys that usage by model id, so only the entry on the member's own id holds the member's tokens too: an
+ * advisor on another id is separable even within the member's own family, and one on the same id is not.
+ * `ownModel` '' is a model the host did not report: no entry can then be told apart, and none is skipped.
  */
-export function advisorSpent(usage: readonly (Partial<Spent> & { model: string })[] | undefined, advisorFamily: string | ReadonlySet<string>, ownFamily: string, familyOf: (model: string) => string): Spent & { model: string } {
+export function advisorSpent(usage: readonly (Partial<Spent> & { model: string })[] | undefined, advisorFamily: string | ReadonlySet<string>, ownModel: string, familyOf: (model: string) => string): Spent & { model: string } {
   const total = { ...none(), model: '' }
   const families = typeof advisorFamily === 'string' ? new Set([advisorFamily]) : advisorFamily
   for (const entry of usage ?? []) {
     const family = familyOf(entry.model)
-    if (!family || family === ownFamily || !families.has(family)) continue
+    if (!family || !families.has(family) || (ownModel !== '' && entry.model === ownModel)) continue
     for (const kind of KINDS) total[kind] += positive(entry[kind])
     total.model = entry.model
   }

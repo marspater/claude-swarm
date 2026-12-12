@@ -1919,13 +1919,28 @@ test('a family the run keeps a member off bars a session advisor of that family,
     { model: 'claude-fable-5-2', input_tokens: 117_096, output_tokens: 18_544, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
     { model: 'claude-haiku-5-5', input_tokens: 500, output_tokens: 50 },  // a summary or a classifier call: nobody's advisor
   ]
-  const spent = advisorSpent(usage, 'fable', 'sonnet', familyOf)
+  const spent = advisorSpent(usage, 'fable', 'claude-sonnet-5-5', familyOf)
   expect(spent).toEqual({ input_tokens: 117_096, output_tokens: 18_544, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, model: 'claude-fable-5-2' })
   expect(owedOf(spent, undefined)).toEqual({ amount: 135_640, detail: '117096,0,0,18544' })
   expect(owedOf(spent, { ...spent, input_tokens: 100_000, output_tokens: 18_544 })).toEqual({ amount: 17_096, detail: '17096,0,0,0' })
   expect(owedOf(spent, spent).amount).toBe(0)
   // No advisor set, or one of the member's own family: nothing can be told apart, so nothing is charged twice.
-  expect([advisorSpent(usage, '', 'sonnet', familyOf).input_tokens, advisorSpent(usage, 'sonnet', 'sonnet', familyOf).input_tokens, advisorSpent(undefined, 'fable', 'sonnet', familyOf).input_tokens]).toEqual([0, 0, 0])
+  expect([advisorSpent(usage, '', 'claude-sonnet-5-5', familyOf).input_tokens, advisorSpent(usage, 'sonnet', 'claude-sonnet-5-5', familyOf).input_tokens, advisorSpent(undefined, 'fable', 'claude-sonnet-5-5', familyOf).input_tokens]).toEqual([0, 0, 0])
+})
+
+// Seen live (2026-12-12): @trust ran claude-opus-5-5 and its advisor answered on claude-opus-5-5, which the host's
+// per-model usage cannot tell from the member's own tokens.
+test('an advisor is charged apart by model id, not family: the same id is inseparable and another id of that family is not', () => {
+  const usage = [
+    { model: 'claude-sonnet-5-5', input_tokens: 1_000 },  // the member's own model, holding its own tokens too
+    { model: 'claude-sonnet-5', input_tokens: 400 },  // the advisor, another id of the member's own family
+    { model: 'claude-opus-5-5', input_tokens: 50 },
+  ]
+  expect(advisorSpent(usage, 'sonnet', 'claude-sonnet-5-5', familyOf)).toEqual({ input_tokens: 400, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, model: 'claude-sonnet-5' })
+  expect(advisorSpent([{ model: 'claude-opus-5-5', input_tokens: 900 }], 'opus', 'claude-opus-5-5', familyOf).input_tokens).toBe(0)
+  expect(advisorSpent(usage, 'opus', 'claude-sonnet-5-5', familyOf).input_tokens).toBe(50)
+  // a member's model the host did not report skips nothing: its own family's entries cannot be told apart
+  expect(advisorSpent(usage, 'sonnet', '', familyOf).input_tokens).toBe(1_400)
 })
 
 test('a not-started bee keeps its pips and its antenna inside the icon at the peak of its motion', () => {
@@ -2203,7 +2218,7 @@ test('advisor limits remove active and deferred declarations while preserving me
   let actual = ''
   const rewritten = filterAdvisor(original, [], 'claude-opus-5-5', undefined, undefined, model => { actual = model })
   expect(JSON.parse(rewritten).tools[1].model).toBe('claude-opus-5-5')
-  expect(advisorSpent([{ model: actual, input_tokens: 123 }], familyOf(actual), 'sonnet', familyOf).input_tokens).toBe(123)
+  expect(advisorSpent([{ model: actual, input_tokens: 123 }], familyOf(actual), 'claude-sonnet-5-5', familyOf).input_tokens).toBe(123)
   expect(filterAdvisor(original, [], 'claude-fable-5-2')).toBe(original)
   const strict = JSON.parse(filterAdvisor(original.replaceAll('claude-fable-5-2', 'claude-sonnet-5-5'), ['sonnet', 'haiku', 'opus', 'fable'], 'claude-opus-5-5', 'claude-sonnet-5-5'))
   expect(strict.tools).toEqual([read])
