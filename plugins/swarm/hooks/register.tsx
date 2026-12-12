@@ -9,7 +9,7 @@ import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
-import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, type SemanticIconKind } from './palette'
+import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
@@ -7543,10 +7543,13 @@ export const register: Register = on => {
         const summaryLines = last ? bodyOf(last).split('\n').slice(0, summaryCount).filter(l => l.trim() !== '').join(' · ') : ''
         const meta = metaOf(member)
         const memberSpend = spentBy(member)
+        // A line the state itself says takes the state's own ink and icon, not the verdict colour an empty detail reads
+        // as; a detail the roster stores keeps its own.
+        const isStateLine = detail === ''
         const detailColor = member.status === 'closed' || member.detail.startsWith(LAST_REPORT)
           ? verdictColor(member.detail)
-          : own?.color ?? stateColor(isBroken || member.status === 'killed', detail)
-        const detailIcon = own?.icon ?? detailIconOf(detail, member.status, isBroken)
+          : own?.color ?? (isStateLine ? statusColor : stateColor(isBroken || member.status === 'killed', detail))
+        const detailIcon = own?.icon ?? (isStateLine ? statusIcon(effectiveStatus) : detailIconOf(detail, member.status, isBroken))
         const identity = (
           <Text wrap="truncate-end">
             <Text weight="semibold" color={hue} strikethrough={member.status === 'killed'}>@{member.name}</Text>

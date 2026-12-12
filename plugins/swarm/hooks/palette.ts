@@ -598,3 +598,14 @@ export function detailIconOf(detail: string, status: string, isBroken: boolean):
   if (detail === 'No outcome recorded') return 'info'
   return 'warn'
 }
+
+// The icon of a member's state where that state's own words are the card's line: a broken state's error, a pause's pause,
+// and information for the rest — never the warn an empty detail would read as.
+const STATE_ICONS = {
+  coordinating: 'info', working: 'info', waiting: 'info', paused: 'paused',
+  failed: 'error', stopped: 'error', unreachable: 'error', inactive: 'info',
+} as const satisfies Record<StatusToken, SemanticIconKind>
+
+export function statusIcon(status: string): SemanticIconKind {
+  return STATE_ICONS[statusKey(status)]
+}

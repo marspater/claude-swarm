@@ -1,5 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import { wakeMessage } from './command'
+import { semanticIcon } from './palette'
 import { BOARD, OWNED, PANE, ROSTER, demoPane, ends, gate, killCommand, nearBudget, owning, posts, toolCall, type ToolInput } from './register.fixtures'
 
 test('with no swarm the pane says how to start one', async $ => {
@@ -4085,5 +4086,42 @@ test('a member\'s Posts press does not undo a tab press the person made while it
   await ui.press({ key: 'tab-graph' })
   await feeding
   expect(await ui.find({ type: 'Text', text: /@parser → @verifier/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a card with no detail of its own inks its line by the state it is in, never by an empty verdict', async ($, on) => {
+  const roster = JSON.stringify({
+    title: 'Demo swarm',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 2 },
+      parser: { role: 'worker', id: 'a1', last_read_seq: 2 },
+      old: { role: 'worker', killed: '1', last_read_seq: 0 },
+    },
+  })
+  const { answer, board } = owning(on, { board: () => BOARD, roster: () => roster })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await clock.advance(2000)
+  await ui.press({ key: 'tab-members' })
+  // Every drawing of the line's alt, the state dot's beside the line's own icon.
+  const arts = async (alt: string) => (await ui.findAll({ type: 'Svg' })).filter(svg => svg.props.alt === alt).map(svg => String(svg.props.source))
+  // A working member's line is its state's own, so it draws the ink of a working member and the state's icon: an empty
+  // detail is no warning, and its line alone names the state.
+  const working = await ui.find({ type: 'Text', text: /^working$/ })
+  expect(working?.props.color).toBe('success')
+  expect(await arts('working')).toContain(semanticIcon('info'))
+  expect(await arts('working')).not.toContain(semanticIcon('warn'))
+  // A retired one is inactive, not failed: neither the error colour nor the error icon, which the stored-detail
+  // branches (LAST_REPORT, a verdict) still give a member that reported.
+  const retired = await ui.find({ type: 'Text', text: /^retired$/ })
+  expect(retired?.props.color).toBe('subtle')
+  expect(await arts('retired')).not.toContain(semanticIcon('error'))
+  expect(await arts('retired')).toContain(semanticIcon('info'))
   await ui.unmount()
 })
