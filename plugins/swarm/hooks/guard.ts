@@ -1665,15 +1665,15 @@ function handsOnScript(words: readonly string[], at: number, fed: string | undef
   return launch.code !== undefined || (launch.stdin && fed !== undefined)
 }
 /**
- * Whether one statement runs a command this cannot name before the line runs (`namedWhenRun`), or hands a script
- * built from an expansion to a shell (`handsOnScript`: `bash -c "$CMD"`, `eval "rm $F"`, not `bash -c 'rm "$1"'`).
- * Decided before its write targets are read: such a command may be any command, writing anything.
- */
-/**
  * Why a statement's command is read nowhere: `expanded`, its name is built when the line runs (`runsUnnamed`);
  * `defined`, it gives a later command a body (`definesCommand`).
  */
 export type UnnamedCommand = 'expanded' | 'defined'
+/**
+ * Whether one statement runs a command this cannot name before the line runs (`namedWhenRun`), or hands a script
+ * built from an expansion to a shell (`handsOnScript`: `bash -c "$CMD"`, `eval "rm $F"`, not `bash -c 'rm "$1"'`).
+ * Decided before its write targets are read: such a command may be any command, writing anything.
+ */
 function runsUnnamed(stmt: Statement, words: readonly string[], fed: string | undefined): boolean {
   const at = executableIndex(words)
   return namedWhenRun(words, at) || (handsOnScript(words, at, fed) && expandingSigns(stmt.text, EXPANDING).size > 0)
@@ -2196,7 +2196,6 @@ function pathspecFolder(word: string): string {
   return cut < 0 ? '.' : word.slice(0, cut) || '/'
 }
 
-/** The folders `find` starts from when `-delete`, or `-exec` of a command that writes, changes what lies under them. */
 /** The commands find's words REST run: each `-exec` (and its like) to its `;`, or to `+` after `{}`. */
 function findCommands(rest: readonly string[]): string[][] {
   return rest.flatMap((w, j) => {
@@ -2205,6 +2204,7 @@ function findCommands(rest: readonly string[]): string[][] {
     return [rest.slice(j + 1, end < 0 ? rest.length : end)]
   })
 }
+/** The folders `find` starts from when `-delete`, or `-exec` of a command that writes, changes what lies under them. */
 function findRoots(rest: readonly string[]): string[] | undefined {
   // The operands a command find runs writes, or undefined when it writes none. A command left unnamed may write.
   const written = (words: readonly string[]): string[] | undefined => {
@@ -2319,8 +2319,8 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
   const trees = [...new Set(found.flatMap(f => f.trees))]
   // A command that sets TMPDIR writes wherever it says; a git command's operands, wherever a Git variable named in any
   // script of the line moves them (`eval` and quotes decoded: `"GIT"_DIR`), or one a builtin sets under a name built
-  // when it runs (`export $G=/x`), or by a file it reads. Anywhere in the line, not only before the git: stricter, and no order to get wrong. Only git
-  // reads them: another command's targets stay known.
+  // when it runs (`export $G=/x`), or by a file it reads. Anywhere in the line, not only before the git: stricter, and
+  // no order to get wrong. Only git reads them: another command's targets stay known.
   const byGit = found.some(f => f.byGit)
   const movesGitPaths = byGit && scripts.some(script => GIT_ENV.test(script) || GIT_ENV.test(shellWords(script).join(' ')) || hidesEnvironment(script))
   // A file the shell reads may `cd`, or redefine the command that writes: no target named beside it is known.
