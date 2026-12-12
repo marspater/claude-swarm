@@ -184,10 +184,17 @@ export type Member = {
   milestone?: string
   /** `'1'` when the member belongs to a milestone that has not started yet. */
   milestone_held?: '1'
+  /** `'1'` when a verifier waits for a candidate's detached checks: only a candidate wakes it. */
+  checks_held?: '1'
   /** Retired on the roster, but its underlying agent is still running. */
   isZombie?: boolean
   /** The usage keys of the addresses it ran under before its current one: its spend is theirs and its current key's. */
   spentAs?: string[]
+  /** The post count the roster had when it was retired (`retired_at`), and why it was retired. */
+  retiredAt?: number
+  why?: string
+  /** The post that last woke it (`last_nudged_seq`): the card says what it was woken for. */
+  lastNudged?: number
   unread: number
   posts: number
 }
@@ -275,6 +282,6 @@ declare module 'claude-code' {
 
   interface PluginState {
     /** `replay` is the seq the graph shows; 0 follows the newest post. */
-    swarm: { swarm: Shaped<Swarm>; tab: Tab; replay: number; loadError: string; isPlaying: boolean; livePulse: number; earlier: number; latestOnly: boolean; hideInactive: boolean; expandAll: boolean; expanded: number; inspected: Post | null; history: { dir: string; posts: Post[] } | null; run: string; query: string; diff: { seq: number; text: string } }
+    swarm: { swarm: Shaped<Swarm>; tab: Tab; replay: number; loadError: string; isPlaying: boolean; livePulse: number; earlier: number; latestOnly: boolean; hideInactive: boolean; hideRetired: boolean; expandAll: boolean; expanded: number; inspected: Post | null; history: { dir: string; posts: Post[] } | null; run: string; query: string; diff: { seq: number; text: string } }
   }
 }

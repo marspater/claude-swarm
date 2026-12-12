@@ -3322,7 +3322,9 @@ class BoardRegressions(unittest.TestCase):
                 ("rate-limit", {"window": "5h", "used": 90, "resetsAt": "x"}), ("api-failure", {"member": "w", "class": "overloaded"}),
                 ("compaction", {"stage": "owed", "held": 150000, "least": 120000}),
                 ("compaction", {"stage": "failed", "why": "stopped for this session", "route": "command", "held": 170000}),
-                ("advisor", {"member": "w", "model": "m", "seconds": 3, "usage": "not reported"})):
+                ("advisor", {"member": "w", "model": "m", "seconds": 3, "usage": "not reported"}),
+                # The pane's own count, one line a second while it is open: kept in the file, never in the report.
+                ("render", {"renders": 4, "causes": {"poll": 3, "press": 1}})):
             run(d, "event", kind, json.dumps(fields))
         run(d, "account", "%064x" % 1, "coordinator", "900", "user:100,700,1000,0,180000", "claude-opus-5-5")
         with open(run(d, "export").strip(), encoding="utf-8") as f:
@@ -3335,6 +3337,7 @@ class BoardRegressions(unittest.TestCase):
             assert part in report, (part, report)
         assert report.index("| @w | Bash | 2 |") < report.index("| @w | Agent | 1 |")
         assert "`refused`" not in report and "`wake`" in report, report
+        assert "`render`" not in report and "renders=" not in report, report
         quiet = self.init_run("quiet")
         with open(run(quiet, "export").strip(), encoding="utf-8") as f:
             text = f.read()
@@ -3618,6 +3621,8 @@ class BoardRegressions(unittest.TestCase):
         for brief in ("@probe BRIEF\nRead `git diff` for your files first.", "@probe @w BRIEF\nSeams: start with `git diff hooks/a.ts`."):
             refused = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", "coordinator", "--brief=probe"], input=brief, capture_output=True, text=True).stderr
             assert "@probe has no shell" in refused and "git diff" in refused and "Nothing was posted" in refused, refused
+            # The coordinator runs it itself, and the file it leaves is the one it reads: not inside the project.
+            assert "writing its output outside the project (under $TMPDIR)" in refused, refused
         for brief in ("@probe BRIEF\nRun ls -la first.", "@probe BRIEF\nExecute `wc -c` on each file."):  # any command after "run"
             refused = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", "coordinator", "--brief=probe"], input=brief, capture_output=True, text=True)
             assert refused.returncode != 0 and "@probe has no shell" in refused.stderr, (brief, refused.stderr)
@@ -3849,6 +3854,11 @@ class BoardRegressions(unittest.TestCase):
         posts = board_posts(d)
         assert posts[-1]["brief"] == "b,a", posts[-1]
         assert sorted(posts[-1]["to"]) == ["a", "b"], posts[-1]
+        # The prose names a member the brief is not for: it is no addressee, so the brief wakes only those it briefs.
+        run(d, "member", "c")
+        run(d, "post", "coordinator", "--brief=a", stdin="@b and @c read this too")
+        assert board_posts(d)[-1]["to"] == ["a"], board_posts(d)[-1]
+        assert board_posts(d)[-1]["brief"] == "a", board_posts(d)[-1]
         run(d, "post", "coordinator", "--brief=money", stdin="the money type")  # a group is resolved to its members
         assert board_posts(d)[-1]["brief"] == "a,b", board_posts(d)[-1]
         state = saved(d)  # a member registered before names had to end in a letter or digit is briefed by its name
@@ -3857,6 +3867,7 @@ class BoardRegressions(unittest.TestCase):
             json.dump(state, f)
         run(d, "post", "coordinator", "--brief=legacy_", stdin="the old parser")
         assert board_posts(d)[-1]["brief"] == "legacy_", board_posts(d)[-1]
+        before = len(board_posts(d))
         for given in ("a,nobody", "a,gone", "a,coordinator", ",", "a,", "a/typo", "money.x", "legacy_/x"):
             code, _, err = engine.board(d, "post", "coordinator", "--no-ask", "--brief=" + given, stdin="x")
             assert code, (given, err)
@@ -3865,7 +3876,7 @@ class BoardRegressions(unittest.TestCase):
         code, _, err = engine.board(d, "post", "coordinator", "--no-ask", "--brief=a,probe", stdin="Run `git diff` first.")
         assert code, err
         assert "@probe has no shell" in err, err  # each member a shared brief is for runs its orders
-        assert len(board_posts(d)) == 3
+        assert len(board_posts(d)) == before, "a refused brief posted something"
 
     def test_replace_carries_a_shared_brief_field_beside_the_own_one(self):
         d = self.init_run()
@@ -5162,6 +5173,18 @@ class BoardRegressions(unittest.TestCase):
             run(d, "limit", "--raise", "budget=" + figure)  # the user's figure, whichever way it moves the budget
             assert "alloc" not in saved(d)["members"]["w"], saved(d)
             assert "member_paused" not in self.account(d, "agent-w", 2_000_000)
+
+    def test_a_budget_raise_lifts_the_member_pause_its_share_had_set(self):
+        d = self.init_run("freed")
+        run(d, "member", "w")
+        run(d, "member", "w", "id=agent-w")
+        share = int(int(saved(d)["members"]["w"]["alloc"]) * board_module().MEMBER_CAP)
+        assert "member_paused" in self.account(d, "agent-w", share), saved(d)["members"]["w"]
+        assert saved(d)["members"]["w"]["paused"].startswith("token budget of"), saved(d)["members"]["w"]
+        # The raise drops every share, and with it the budget this member was stopped at: nobody is left paused for it.
+        out = run(d, "limit", "--raise", "budget=9000000")
+        assert "paused" not in saved(d)["members"]["w"], saved(d)["members"]["w"]
+        assert "lifted the token budget pause of @w" in out, out
 
     def test_a_derived_effort_stays_derived_when_a_member_starts(self):
         d = self.init_run()
@@ -6775,8 +6798,9 @@ class DetachedChecks(unittest.TestCase):
         run(d, "member", "free", "role=verifier")  # unset under policy off: not held
         run(d, "ready", "w", stdin="done")
         cand = self._prepare(d, project)
+        # A first failure with no owner is run once more (0.6.1): the coordinator hears of the second one.
         red = self._check(d, "code-failure", [{"command": "false", "class": "unit", "exit": 1, "seconds": 0.1,
-                                               "log": os.path.join(d, "no-such.log"), "reason": "exit"}])
+                                               "log": os.path.join(d, "no-such.log"), "reason": "exit"}], tries=2)
         run(d, "checks", "--owed")
         posts = board_posts(d)
         assert not [p for p in posts if p.get("requests")], posts
@@ -7141,6 +7165,70 @@ class DetachedChecks(unittest.TestCase):
         assert done["state"] == "green", done
         assert len(done["results"]) == 1, done
 
+    def test_a_no_owner_check_failure_is_run_once_more_before_the_coordinator_hears(self):
+        d, project, _git = self._git_project()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        # Outside the project, so nothing it writes changes the candidate's source.
+        flags = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, flags, True)
+        once = os.path.join(flags, "flaky.flag")
+        flaky = "sh -c 'test -f %s || { touch %s; exit 3; }'" % (once, once)
+        self._prepare(d, project, "shared", "--check", flaky)
+        self._check(d, "queued")
+        self._waiter(d)
+        done = table(d)["check"]
+        # Seen live in the pr62 sweep: an xcodebuild test host crashed, the rerun passed, and the coordinator had paid
+        # 216k tokens for a turn that only had to say "run it again".
+        assert (done["state"], done["tries"]) == ("green", 2), done
+        assert not [p for p in board_posts(d) if p.get("route")], board_posts(d)
+        assert [p for p in board_posts(d) if p.get("check") and p["check"]["state"] == "green"], board_posts(d)
+        # Twice is the coordinator's to hear, once, and the post says it.
+        twice = os.path.join(flags, "twice.flag")
+        broken = "sh -c 'touch %s; exit 3'" % twice
+        self._prepare(d, project, "shared", "--check", broken)
+        self._check(d, "queued")
+        self._waiter(d)
+        routed = [p for p in board_posts(d) if p.get("route")]
+        assert len(routed) == 1, routed
+        assert routed[0]["route"] == "no-owner", routed
+        assert table(d)["check"]["tries"] == 2, table(d)["check"]
+        assert "failed twice" in routed[0]["text"], routed[0]
+
+    def _waiter(self, d):
+        """Serve this run's queued checks as its waiter does, to the end."""
+        subprocess.run([sys.executable, BOARD, d, "checks", "--owed"], start_new_session=True, timeout=120,
+                       stdin=subprocess.DEVNULL, capture_output=True)
+
+    def test_a_failure_that_failed_before_or_has_an_owner_is_not_run_again(self):
+        sys.path.insert(0, os.path.dirname(BOARD))
+        try:
+            import verify  # noqa: E402
+        finally:
+            sys.path.remove(os.path.dirname(BOARD))
+        module = board_module()
+        posts = []
+        table = {"candidate": "c1", "path": "/project", "mode": "shared", "digest": "0" * 64, "inputs": {}}
+
+        def failed(reason, tries=1):
+            return {"candidate": "c1", "check": {"state": "code-failure", "token": "t", "tries": tries,
+                                                 "results": [{"command": "true", "class": "unit", "reason": reason, "exit": 3}]}}
+        assert not module.rerun_no_owner("/nowhere", failed("failing-before"), posts)
+        assert not module.rerun_no_owner("/nowhere", failed("exit", tries=2), posts)
+        assert not module.rerun_no_owner("/nowhere", {**failed("exit"), "check": {"state": "green", "token": "t"}}, posts)
+        with mock.patch.object(module, "route_of", lambda *a: ("w", "one-owner", ["src/a.py"])):
+            assert not module.rerun_no_owner("/nowhere", failed("exit"), posts)
+        with mock.patch.object(module, "route_of", lambda *a: (None, "many-owners", ["src/a.py"])), \
+                mock.patch.object(verify, "check_inputs", lambda *a: None):
+            assert not module.rerun_no_owner("/nowhere", failed("exit"), posts)
+        with mock.patch.object(module, "route_of", lambda *a: (None, "no-owner", [])), \
+                mock.patch.object(verify, "check_inputs", lambda *a: None):
+            assert module.rerun_no_owner("/nowhere", failed("exit"), posts), failed("exit")
+        # The work moved on since: the candidate this failure is about holds nothing any more.
+        with mock.patch.object(module, "route_of", lambda *a: (None, "no-owner", [])):
+            assert not module.rerun_no_owner("/nowhere", failed("exit"), posts)
+
     def test_kill_stops_the_running_checks_and_every_waiter(self):
         d, project = self._fresh()
         run(d, "member", "w")
@@ -7206,6 +7294,38 @@ class DetachedChecks(unittest.TestCase):
         until(lambda: table(d)["candidate"] != first and table(d).get("check", {}).get("state") in LIVE, 60)
         assert not [p for p in board_posts(d) if p.get("check")]  # a superseded check is no news
         run(d, "kill")
+
+    def test_a_held_verifier_is_woken_for_a_candidate_alone(self):
+        d, project = self._fresh()
+        run(d, "member", "w", "id=w1")
+        run(d, "member", "v", "role=verifier", "id=v1")
+        run(d, "ready", "w", stdin="done")
+        put_table(d, {"candidate": "c1", "path": project, "mode": "shared", "digest": "0" * 64, "detached": True})
+        self._check(d, "queued")
+        run(d, "status")  # a read: the roster is derived as it is loaded
+        assert saved(d)["members"]["v"]["checks_held"] == "1", saved(d)["members"]["v"]
+        # A note, a worker's REVISE and a resume leave it asleep: none of them is work it could do.
+        run(d, "post", "coordinator", "--no-ask", stdin="@v the seam will be yours")
+        assert "@v" not in woken(d), woken(d)
+        run(d, "revise", "w", "--no-ask", stdin="the parser needs another pass")
+        assert "@v" not in woken(d), woken(d)
+        run(d, "pause", "waiting for the user")
+        assert "@v" not in run(d, "resume"), "a held verifier was resumed"
+        items = json.loads(run(d, "attention", "--json"))["items"]
+        assert not [i for i in items if i["member"] == "v"], "a held verifier was an attention item"
+        # Green checks are the candidate it reviews: released, everything addressed to it reaches it.
+        self._check(d, "green")
+        run(d, "status")
+        assert "checks_held" not in saved(d)["members"]["v"], saved(d)["members"]["v"]
+        run(d, "revise", "w", "--no-ask", stdin="@v the numbers moved")
+        assert "@v" in woken(d), woken(d)
+        # A candidate it cannot act on yet holds it again, and a question put to it is work: the ask reaches it.
+        self._check(d, "queued")
+        run(d, "status")
+        assert saved(d)["members"]["v"]["checks_held"] == "1", saved(d)["members"]["v"]
+        run(d, "post", "coordinator", "--ask", stdin="@v which of the two seams do you want first?")
+        assert "checks_held" not in saved(d)["members"]["v"], saved(d)["members"]["v"]
+        assert "@v" in woken(d), woken(d)
 
     def test_a_busy_lock_that_is_not_this_runs_check_stops_nothing(self):
         d, project = self._fresh()
@@ -7292,7 +7412,7 @@ class DetachedChecks(unittest.TestCase):
         assert posted[0]["requests"] == cand, posted
         assert posted[0]["check"]["token"] == token, posted
         red = self._check(d, "code-failure", [{"command": "false", "class": "unit", "exit": 1, "seconds": 0.1,
-                                               "log": os.path.join(d, "no-such.log"), "reason": "exit"}])
+                                               "log": os.path.join(d, "no-such.log"), "reason": "exit"}], tries=2)
         run(d, "show")
         until(lambda: [p for p in board_posts(d) if p.get("check", {}).get("token") == red], 20)
         until(lambda: not board_module().checks_running(d), 10)
@@ -10146,6 +10266,8 @@ class M4BoardTests(unittest.TestCase):
             table["check"] = {
                 "token": "tok1",
                 "state": "code-failure",
+                # A first failure with no owner is run once more (0.6.1): this one is the second try.
+                "tries": 2,
                 "digest": table.get("digest"),
                 "exact": table.get("exact"),
                 "reason": "exit",

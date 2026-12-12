@@ -655,6 +655,77 @@ class VerifyRegressions(unittest.TestCase):
             assert results[0]["reason"] == "cannot-run", "%s names no file of the project: %s" % (needs, results[0])
             assert results[1]["reason"] == "cannot-run", "other was not runnable at the start: %s" % results[1]
 
+    def test_a_probe_is_skipped_while_a_started_writer_may_be_editing(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "edit", "init", "Edit",
+                             "detached_checks=off").strip())
+            post = [sys.executable, SCRIPTS / "board.py", board]
+            gate = [sys.executable, "-B", str(SCRIPTS / "verify.py"), str(board), str(proj)]
+            sys.path.insert(0, str(SCRIPTS))
+            import verify  # noqa: E402
+            run(*post, "member", "w", "paths=src", "id=a1")
+            # Seen live in the pr62 bug sweep: a 45 s probe ran while the woken @fix-dart edited its claimed test
+            # file, so the probe measured the member's work and every shared prepare was refused for it.
+            said = run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready")
+            assert "START CHECK not run: `true`: %s" % verify.START_BUSY in said, said
+            # The skip is no base for a comparison: once the member reports, the probe measures the folder again.
+            run(*post, "ready", "w", text="done")
+            again = run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready")
+            assert "START CHECK passes: `true`" in again, "a skip for a busy folder was kept: " + again
+
+    def test_a_woken_writer_may_be_editing_again_after_its_ready(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "woken", "init", "Woken",
+                             "detached_checks=off").strip())
+            post = [sys.executable, SCRIPTS / "board.py", board]
+            gate = [sys.executable, "-B", str(SCRIPTS / "verify.py"), str(board), str(proj)]
+            sys.path.insert(0, str(SCRIPTS))
+            import verify  # noqa: E402
+            run(*post, "member", "w", "paths=src", "id=a1")
+            run(*post, "ready", "w", text="done")
+            # Seen in review: a note after its READY is the ordinary "fix this now", and the probe then measured the
+            # member's own edit as the check's output.
+            run(*post, "post", "coordinator", text="@w the parser test still fails; fix it")
+            said = run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready")
+            assert "START CHECK not run: `true`: %s" % verify.START_BUSY in said, said
+            # Its own REVISE is that word too, with nothing addressed to it since.
+            run(*post, "revise", "w", text="redoing the parse")
+            again = run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready")
+            assert "START CHECK not run: `true`: %s" % verify.START_BUSY in again, again
+            # Its closing words end it: a member that handed back edits nothing more, so the probe measures the folder.
+            run(*post, "post", "w", "--handback", text="nothing left in my scope")
+            done = run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready")
+            assert "START CHECK passes: `true`" in done, done
+
+    def test_a_claimed_file_a_member_edits_is_never_taken_for_a_probe_output(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "claim", "init", "Claim",
+                             "detached_checks=off").strip())
+            post = [sys.executable, SCRIPTS / "board.py", board]
+            gate = [sys.executable, "-B", str(SCRIPTS / "verify.py"), str(board), str(proj)]
+            sys.path.insert(0, str(SCRIPTS))
+            import verify  # noqa: E402
+            run(*post, "member", "w", "paths=src", "id=a1")
+            (proj / "src").mkdir()
+            (proj / "src" / "dart_test.txt").write_text("the member's own work\n")
+            # A probe that never ended is recorded as pending; the folder read after it names what it holds, and the
+            # member's own file is not the check's output.
+            verify.write_leftovers(proj, board, {"left": {}, "pending": {str(board): ["true"]}})
+            store = verify.read_leftovers(proj, board)
+            verify.settle_left(store, proj, proj)
+            assert "src/dart_test.txt" not in store["left"], store["left"]
+            assert store["pending"] == {}, store["pending"]
+            # And a shared prepare goes through: nothing a member holds is refused as a check's leftovers.
+            said = run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready")
+            assert "START CHECK not run: `true`" in said, said
+            assert "src/dart_test.txt" not in said, "the member's own file was named as a check's: " + said
+
     def test_a_start_measurement_is_reused_only_where_it_was_taken(self):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
@@ -4704,7 +4775,7 @@ class LandingDataLoss(unittest.TestCase):
             assert json.loads(run(*gate, "prepare", "isolated", "--check", "true", "--members", "a,b"))["partial"]
             assert json.loads(run(*gate, "prepare", "isolated", "--check", "true", "--members", "b"))["partial"]
 
-    def test_keep_standing_does_not_reuse_accepted_candidate_and_run_plan_skips_accepted(self):
+    def test_keep_standing_keeps_an_accepted_candidate_the_prepare_changed_nothing_of(self):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
@@ -4719,25 +4790,23 @@ class LandingDataLoss(unittest.TestCase):
             line = run(*gate, "test", first["candidate"], "v").splitlines()[-1]
             run(*post, "verdict", "v", text=passing(line))
             run(*gate, "accept", first["candidate"])
-            # Accepted candidate must never be returned as standing to test again.
+            # An accepted candidate the prepare changed nothing of stays on the table: a second one would only re-run
+            # the checks it passed, so none is recorded.
             reprepared = json.loads(run(*gate, "prepare", "shared", "--check", "true", "--keep-standing"))
-            assert not reprepared.get("standing") and reprepared["candidate"] != first["candidate"], reprepared
+            assert reprepared.get("standing") and reprepared["candidate"] == first["candidate"], reprepared
             current = json.loads((board / "verification.json").read_text())
-            assert not current.get("accepted") and current["candidate"] == reprepared["candidate"]
-            # If verification.json becomes accepted while run_plan runs, dispatch must not post a test command for it.
+            assert current.get("accepted") and current["candidate"] == first["candidate"], current
+            # If verification.json is accepted while run_plan runs, dispatch must not post a test command for it.
             sys.path.insert(0, str(SCRIPTS))
             try:
                 import board as board_module
                 from unittest import mock
-                line2 = run(*gate, "test", reprepared["candidate"], "v").splitlines()[-1]
-                run(*post, "verdict", "v", text=passing(line2))
-                run(*gate, "accept", reprepared["candidate"])
                 (board / "verification-plan.json").write_text(json.dumps(["shared", "--check", "true"]))
                 real = subprocess.run
 
                 def fake_prepare(argv, *args, **kwargs):
                     if "prepare" in argv:
-                        return subprocess.CompletedProcess(argv, 0, json.dumps({"candidate": reprepared["candidate"], "standing": True}) + "\n", "")
+                        return subprocess.CompletedProcess(argv, 0, json.dumps({"candidate": first["candidate"], "standing": True}) + "\n", "")
                     return real(argv, *args, **kwargs)
                 before_posts = (board / "board.jsonl").read_text().splitlines()
                 with mock.patch.object(board_module.subprocess, "run", fake_prepare), \
@@ -4747,6 +4816,29 @@ class LandingDataLoss(unittest.TestCase):
                 assert (board / "board.jsonl").read_text().splitlines() == before_posts
             finally:
                 sys.path.remove(str(SCRIPTS))
+
+    def test_keep_standing_keeps_a_committed_candidate_the_prepare_changed_nothing_of(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Kept", "detached_checks=off"))
+            post = [sys.executable, SCRIPTS / "board.py", board]
+            gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+            run(*post, "member", "w")
+            run(*post, "member", "v", "role=verifier")
+            (proj / "file.txt").write_text("v2\n")
+            run(*post, "ready", "w", text="done")
+            first = json.loads(run(*gate, "prepare", "shared", "--check", "true"))
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", first["candidate"], "v").splitlines()[-1]))
+            run(*gate, "accept", first["candidate"])
+            assert "COMMITTED" in run(*gate, "commit", first["candidate"], "-m", "land")
+            # The landing moved the base the candidate was prepared onto: its files and reports are what stayed, so a
+            # prepare that changed nothing of them keeps it on the table and tests nothing a second time.
+            posts = (board / "board.jsonl").read_text()
+            reprepared = json.loads(run(*gate, "prepare", "shared", "--check", "true", "--keep-standing"))
+            assert reprepared.get("standing"), reprepared
+            assert reprepared["candidate"] == first["candidate"], reprepared
+            assert (board / "board.jsonl").read_text() == posts
 
     def test_a_planned_candidate_is_prepared_for_work_that_follows_a_committed_one(self):
         with tempfile.TemporaryDirectory() as t:

@@ -568,6 +568,43 @@ const STATUS_LABELS = { killed: 'retired', closed: 'run closed' } as const satis
 export const statusLabel = (status: string): string =>
   Object.hasOwn(STATUS_LABELS, status) ? STATUS_LABELS[status as keyof typeof STATUS_LABELS] : status
 
+// The words a card gives a member whose own detail is empty: the row under "owns …" is never blank. The pane chooses
+// one of these; none is ever stored in `member.detail`, where a retired member with a detail reads as a zombie.
+export const STATUS_LINES = {
+  coordinating: 'coordinating the run',
+  idle: 'nothing asked of it',
+  working: 'working',
+  waiting: 'nothing asked of it',
+  'not in session': 'its agent is not in this session',
+  'not started': 'registered, not started yet',
+  failed: 'its agent failed',
+  stopped: 'its agent was stopped',
+  unreachable: 'cannot be woken',
+  killed: 'retired',
+  closed: 'the run closed',
+  // A member paused with the run, or on its own budget, whose own detail says nothing.
+  paused: 'paused',
+} as const satisfies Record<MemberStatus | 'paused', string>
+
+// What a working member is doing, by the mood its last tool call set (`toolMood`): no mood is only "working".
+export const MOOD_LINES = { inspect: 'reading code', build: 'editing', verify: 'running checks', relay: 'on the board' } as const
+
+/** What a card says for a state with nothing else to say, in the pane's words: never empty for a known status. */
+export function statusLine(
+  status: string,
+  extra: { mood?: string; nudged?: number; retiredAt?: number; why?: string } = {},
+): string {
+  if (status === 'working') {
+    const doing = Object.hasOwn(MOOD_LINES, extra.mood ?? '') ? MOOD_LINES[extra.mood as keyof typeof MOOD_LINES] : 'working'
+    return extra.nudged ? `${doing} · since #${extra.nudged}` : doing
+  }
+  if (status === 'killed') {
+    if (extra.why === undefined) return 'retired'
+    return extra.retiredAt ? `retired after #${extra.retiredAt} (${extra.why})` : `retired (${extra.why})`
+  }
+  return Object.hasOwn(STATUS_LINES, status) ? STATUS_LINES[status as keyof typeof STATUS_LINES] : ''
+}
+
 const utf8Encoder = new TextEncoder()
 
 export const byteLength = (text: string) => utf8Encoder.encode(text).length

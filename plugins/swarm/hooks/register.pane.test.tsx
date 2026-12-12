@@ -1,11 +1,76 @@
 import { expect, mock, test } from 'claude-code/testing'
 import { wakeMessage } from './command'
+import { semanticIcon } from './palette'
+import { RENDER_CAUSES, type RenderCause, type RenderTally } from './render-log'
 import { BOARD, OWNED, PANE, ROSTER, demoPane, ends, gate, killCommand, nearBudget, owning, posts, toolCall, type ToolInput } from './register.fixtures'
 
 test('with no swarm the pane says how to start one', async $ => {
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
 
   expect(await ui.find({ type: 'Text', text: /No swarm in this project/ })).toBeDefined()
+  await ui.unmount()
+})
+
+// The tally a `render` event carries, read from the line the pane wrote: a draw count and the causes it names.
+const isTally = (value: unknown): value is RenderTally =>
+  typeof value === 'object' && value !== null && 'renders' in value && typeof value.renders === 'number' &&
+  'causes' in value && typeof value.causes === 'object' && value.causes !== null
+
+test('the pane counts what it drew into the run events a second at a time, with what caused each draw', async ($, on) => {
+  const { seen, answer, board } = owning(on, { board: () => BOARD, roster: () => ROSTER })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [] }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  // A run this conversation drives is the one the pane draws, and the one its counts go to.
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // A poll of a run that changed draws, and a press draws: both are what the line is for.
+  await clock.advance(2400)
+  await ui.press({ key: 'tab-members' })
+  await ui.press({ key: 'hide-inactive' })
+  await clock.advance(1200)
+  await ui.redraw(PANE.props)
+  const counted = seen.commands.filter(command => command.startsWith('event render'))
+  expect(counted.length).toBeGreaterThan(0)
+  const tallies: RenderTally[] = []
+  for (const line of counted) {
+    const tally: unknown = JSON.parse(line.replace(/^event render /, ''))
+    if (!isTally(tally)) throw new Error(`a render event carries no tally: ${line}`)
+    tallies.push(tally)
+  }
+  // The causes the draws carry, summed over the seconds they were counted in: a poll that found a changed run, and the
+  // pill press, are each what the line says caused a draw.
+  const countOf = (cause: RenderCause) => tallies.reduce((sum, tally) => sum + (tally.causes[cause] ?? 0), 0)
+  expect(countOf('poll')).toBeGreaterThan(0)
+  expect(countOf('press')).toBeGreaterThan(0)
+  // Every draw is attributed to a cause the tally's own vocabulary holds, so a draw read as an unexplained one fails here.
+  for (const tally of tallies) expect(RENDER_CAUSES.reduce((sum, cause) => sum + (tally.causes[cause] ?? 0), 0)).toBe(tally.renders)
+  await ui.unmount()
+})
+
+test('a card with nothing else to say names its state: what a working member is doing, and where a retired one ended', async ($, on) => {
+  const members = {
+    coordinator: { role: 'coordinator', last_read_seq: 0 },
+    parser: { role: 'worker', id: 'a1', last_read_seq: 0 },
+    old: { killed: '1', why: 'milestone m1 accepted', retired_at: 3, last_read_seq: 0 },
+  }
+  const { answer, board } = owning(on, { board: () => BOARD, roster: () => JSON.stringify({ title: 'Demo', members }) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await toolCall($, { tool: 'Read', file_path: '/project/a.ts', agentId: 'a1' })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-members' })
+  // The worker's last call was a read; the retired member keeps the post count and the reason the roster recorded.
+  expect(await ui.find({ type: 'Text', text: /^reading code$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^retired after #3 \(milestone m1 accepted\)$/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -124,13 +189,14 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
       }
       await ui.redraw(PANE.props)
     }
-    // the removed member shows until inactive members are hidden
-    expect(await ui.find({ type: 'Text', text: /Retired/ })).toBeDefined()
-    await ui.press({ key: 'hide-inactive' })
-    expect(await ui.find({ type: 'Text', text: /Retired/ })).toBeUndefined()
-    expect(await ui.find({ type: 'Text', text: /Standing by/ })).toBeUndefined()
-    expect(await ui.find({ type: 'Button', text: 'Show inactive (4)' })).toBeDefined()
-    await ui.press({ key: 'hide-inactive' })
+    // a retired member has its own control: it hides what the inactive control leaves in view
+    expect(await ui.find({ type: 'Text', text: /Retired · 1/ })).toBeDefined()
+    await ui.press({ key: 'hide-retired' })
+    expect(await ui.find({ type: 'Text', text: /Retired · 1/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /Standing by/ })).toBeDefined()
+    expect(await ui.find({ type: 'Button', text: /^Show retired \(\d+\)$/ })).toBeDefined()
+    await ui.press({ key: 'hide-retired' })
+    expect(await ui.find({ type: 'Text', text: /Retired · 1/ })).toBeDefined()
 
     await ui.press({ key: 'tab-graph' })
     if (surface === 'terminal') {
@@ -157,13 +223,13 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
       expect(String(badge?.props.source)).toContain('animation:breath 2.4s')
       expect(String(badge?.props.source)).toContain('prefers-reduced-motion')
       expect(await ui.find({ type: 'Button', text: 'Go live' })).toBeUndefined()
-      await ui.press({ key: 'hide-inactive' })
+      // the retired member is drawn until its own control hides it
+      await ui.press({ key: 'hide-retired' })
       const focusedGraph = String((await findSvg(ui, /^Post 3 · @verifier to @parser\./))?.props.source)
       expect(focusedGraph).toContain('verifier · waiting')
-      expect(focusedGraph).not.toContain('old · killed')
-      expect(focusedGraph).not.toContain('later · not started')
-      expect(await ui.find({ type: 'Button', text: 'Show inactive (2)' })).toBeDefined()
-      await ui.press({ key: 'hide-inactive' })
+      expect(focusedGraph).not.toContain('old · retired')
+      expect(await ui.find({ type: 'Button', text: /^Show retired \(\d+\)$/ })).toBeDefined()
+      await ui.press({ key: 'hide-retired' })
       await ui.press({ key: 'replay-back' })
       expect(await findSvg(ui, /^Live activity$/)).toBeUndefined()
       expect(await ui.find({ type: 'Button', text: 'Go live' })).toBeDefined()
@@ -228,9 +294,10 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
   expect(await findSvg(ui, /^Post /).then(svg => svg?.props.alt)).toMatch(/^Post 5 · @later to @verifier\. A mention graph of /)
   expect(String((await findSvg(ui, /^Post /))?.props.source)).toContain('animateMotion')
   await clock.advance(370)
-  await ui.press({ key: 'hide-inactive' })
+  // A control that hides members redraws the graph and keeps the animation clock where it was.
+  await ui.press({ key: 'hide-retired' })
   expect(String((await findSvg(ui, /^Post /))?.props.source)).toContain('animateMotion begin="-370ms"')
-  await ui.press({ key: 'hide-inactive' })
+  await ui.press({ key: 'hide-retired' })
   await clock.advance(830)
   // Post 5 is already in unified play-loop mode (Bug 2): no play -> repeat iframe reload happens at 1200ms
   const repeating = String((await findSvg(ui, /^Post /))?.props.source)
@@ -2990,10 +3057,12 @@ test('wave 2 UI: off-tab clock, dimmed replay guards, markdown fences, hide-inac
   expect(await ui.find({ type: 'Button', key: 'replay-back' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^Live$/ })).toBeDefined()
 
-  // Hide inactive empty state in Members tab when all members are inactive
+  // Hide inactive empty state in Members tab once the retired members are hidden too: each has its own control
   await ui.press({ key: 'tab-members' })
   await ui.press({ key: 'hide-inactive' })
+  await ui.press({ key: 'hide-retired' })
   expect(await ui.find({ type: 'Text', text: /All members are inactive\./ })).toBeDefined()
+  await ui.press({ key: 'hide-retired' })
   await ui.press({ key: 'hide-inactive' })
   await ui.unmount()
 
@@ -4036,5 +4105,42 @@ test('a member\'s Posts press does not undo a tab press the person made while it
   await ui.press({ key: 'tab-graph' })
   await feeding
   expect(await ui.find({ type: 'Text', text: /@parser → @verifier/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a card with no detail of its own inks its line by the state it is in, never by an empty verdict', async ($, on) => {
+  const roster = JSON.stringify({
+    title: 'Demo swarm',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 2 },
+      parser: { role: 'worker', id: 'a1', last_read_seq: 2 },
+      old: { role: 'worker', killed: '1', last_read_seq: 0 },
+    },
+  })
+  const { answer, board } = owning(on, { board: () => BOARD, roster: () => roster })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await clock.advance(2000)
+  await ui.press({ key: 'tab-members' })
+  // Every drawing of the line's alt, the state dot's beside the line's own icon.
+  const arts = async (alt: string) => (await ui.findAll({ type: 'Svg' })).filter(svg => svg.props.alt === alt).map(svg => String(svg.props.source))
+  // A working member's line is its state's own, so it draws the ink of a working member and the state's icon: an empty
+  // detail is no warning, and its line alone names the state.
+  const working = await ui.find({ type: 'Text', text: /^working$/ })
+  expect(working?.props.color).toBe('success')
+  expect(await arts('working')).toContain(semanticIcon('info'))
+  expect(await arts('working')).not.toContain(semanticIcon('warn'))
+  // A retired one is inactive, not failed: neither the error colour nor the error icon, which the stored-detail
+  // branches (LAST_REPORT, a verdict) still give a member that reported.
+  const retired = await ui.find({ type: 'Text', text: /^retired$/ })
+  expect(retired?.props.color).toBe('subtle')
+  expect(await arts('retired')).not.toContain(semanticIcon('error'))
+  expect(await arts('retired')).toContain(semanticIcon('info'))
   await ui.unmount()
 })

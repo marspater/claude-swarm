@@ -26,8 +26,8 @@ from typing import Any, Callable, NoReturn
 import uuid
 
 sys.dont_write_bytecode = True
-from common import GIT_ENV_STRIP, GitTimeout, atomic_write, clean_env, git  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import accept_policy, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, planned, private, readiness, save, shown, unfenced, withdrawn_in
+from common import GIT_ENV_STRIP, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
+from board import COORDINATOR, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, planned, private, readiness, save, shown, unfenced, withdrawn_in, writes
 
 RUN_CLOSED = "the run is closed"
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
@@ -1644,11 +1644,23 @@ def unchanged_since(project, mode, previous, candidate, commit, recorded):
     return isinstance(previous, dict) and all(previous.get(key) == candidate[key] for key in ("digest", "exact"))
 
 
-def stands_again(previous, candidate, recorded):
-    """Whether the unchanged PREVIOUS candidate is CANDIDATE again: not accepted, with the same settings and reports."""
-    same = ("mode", "project", "base", "onto", "checks", "no_checks", "baseline", "partial")
+def same_sources(run, previous, entries):
+    """Whether an accepted PREVIOUS candidate holds the source entries ENTRIES, as its landing left them.
+
+    Its digest holds the checkout's HEAD, which the landing moved: the files, which are what a candidate is, do not."""
+    old = sources_of(run, previous)
+    return isinstance(old, dict) and bool(entries) and old == entries
+
+
+def stands_again(previous, candidate, recorded, landed=False):
+    """Whether the unchanged PREVIOUS candidate is CANDIDATE again: not accepted, or LANDED and accepted, with the same
+    settings and reports."""
+    same = ("mode", "project", "checks", "no_checks", "baseline", "partial")
+    if not landed:
+        # A landing moves the base the accepted candidate was prepared onto: its files and reports are what stayed.
+        same = same + ("base", "onto")
     return (isinstance(previous.get("candidate"), str)
-            and not previous.get("accepted")
+            and bool(previous.get("accepted")) == landed
             and all(previous.get(key) == candidate[key] for key in same)
             and classes_of(previous) == candidate["classes"]
             and previous.get("allowed", []) == candidate.get("allowed", [])
@@ -1694,12 +1706,16 @@ def settle_candidate(run, project, mode, subset, keep_standing, identifier, cand
     if current_inputs != recorded:
         raise ValueError("worker readiness changed; prepare and test a new candidate")
     previous = read_previous(run)
+    # A candidate whose files and reports are an accepted one's: the landing put them on the target already, so a
+    # second candidate would only re-run the checks it passed.
+    landed = isinstance(previous, dict) and bool(previous.get("accepted"))
     # The same files, checks and reports of the same workers as the candidate on the table: a READY that
     # changed nothing it holds (a follow-up worker's, or a second one racing the first) makes no new candidate,
     # so a pass that stands is not thrown away and the verifier is not sent to test the same thing twice.
-    unchanged = unchanged_since(project, mode, previous, candidate, commit, recorded)
+    unchanged = (same_sources(run, previous, entries) if landed
+                 else unchanged_since(project, mode, previous, candidate, commit, recorded))
     standing, comparison = None, {}
-    if keep_standing and unchanged and stands_again(previous, candidate, recorded):
+    if keep_standing and unchanged and stands_again(previous, candidate, recorded, landed):
         standing = previous
     # The candidates this one replaces, with the reports each held: a verdict on one of them that arrives
     # late is the board's to tell from a verdict on this one.
@@ -2582,6 +2598,58 @@ LATE_READ_FLOOR = 5
 FOLDER_UNREAD = "(what it left is unknown: the folder could not be read within %d seconds after it)"
 
 
+# Why a start probe does not run: a worker may be editing the folder it would measure, so what the folder holds is
+# not the check's output.
+START_BUSY = "a member may be editing the folder now"
+
+
+def may_be_editing(name, member, posts):
+    """Whether MEMBER may be editing the shared checkout now: a writer with an agent, neither killed nor paused, that
+    has not reported READY since it was last started, woken or revised. Roster fields and post kinds only, never a
+    post's words. A wake after its READY is the ordinary "fix this now" and it edits again; so does its own REVISE. A
+    false positive costs one plan the probe it would have measured, which the next plan measures again."""
+    if name == COORDINATOR or not writes(member) or member.get("isolated") == "1":
+        return False
+    if not member.get("id") or member.get("killed") or member.get("paused"):
+        return False
+    start = member.get("assigned_at", 0)
+    said = [post for post in posts if post.get("seq", 0) > start and post.get("agent") == name]
+    # Its closing words are its last: a member that handed back takes no further edit in this scope.
+    if said and said[-1].get("handback"):
+        return False
+    # Its latest own word was not a READY: a REVISE or a note leaves it where it may still be working.
+    if said and said[-1].get("kind") != "ready":
+        return True
+    readies = [post for post in said if post.get("kind") == "ready"]
+    if not readies:
+        return True
+    # Anything addressed to it since that READY is a wake it has not answered yet, as `unread_of` reads one.
+    since = readies[-1].get("seq", 0)
+    return any(post.get("seq", 0) > since and name in (post.get("to") or ()) for post in posts)
+
+
+def roster_claims(run):
+    """([(member, claim)] of the members that may be editing the checkout now, [(member, claim)] of every member's
+    claim). A start measurement never takes the first for its own output, and a refusal never advises a checkout for a
+    file the second holds. A roster that cannot be read holds none, so a read that failed gives away nothing."""
+    try:
+        state, posts = load(run, repair=False)
+    except (OSError, ValueError):
+        return [], []
+    live, every = [], []
+    for name, member in (state.get("members") or {}).items():
+        for claim in claims(member):
+            every.append((name, claim))
+            if may_be_editing(name, member, posts):
+                live.append((name, claim))
+    return live, every
+
+
+def claimed_now(claims, path):
+    """Whether PATH, named from the project folder, lies under a claim of `roster_claims`."""
+    return any(path_covers(claim, path) for _, claim in claims)
+
+
 def run_start_check(command: str, project: Path, log: Path, output_dir: str, timeout: float) -> "dict[str, Any]":
     """COMMAND run once in PROJECT with its output in LOG: {"exit": code, "log": LOG}, or {"skipped": why, "log": LOG}
     when it ran past TIMEOUT or printed past the output limit."""
@@ -2598,13 +2666,17 @@ def run_start_check(command: str, project: Path, log: Path, output_dir: str, tim
 
 def start_check(project: Path, command: str, log: Path, output_dir: str, root: "Path | str",
                 links: "set[bytes] | tuple[bytes, ...]" = (), timeout: float = QUICK_TIMEOUT,
-                deadline: "float | None" = None) -> "dict[str, Any]":
+                deadline: "float | None" = None, busy: bool = False) -> "dict[str, Any]":
     """How COMMAND ended in PROJECT as its commit holds it: {"exit": code, "log": LOG, "digest": its failure's, as
     `failure_digest` gives it with ROOT, PROJECT's checkout, taken out}, or {"skipped": why} when the folder is already
     edited or the check is no quick one; "changed" names files it left changed. DEADLINE (`time.monotonic`), when
     given, bounds the read of the folder before the check and cuts TIMEOUT to what is left of it after that read
     (FULL_SPENT once none is); the read after the check gets what is left, at least LATE_READ_FLOOR, and one that runs
-    out of it is FOLDER_UNREAD."""
+    out of it is FOLDER_UNREAD. BUSY: a member may be editing the folder now, so nothing it holds is this check's
+    output: the probe is not run at all, and the entry is the skip an edited folder gets, which the next plan measures
+    again."""
+    if busy:
+        return {"skipped": START_BUSY, "edited": True}
     # Only the commit's own files are the start: a folder already edited would be measured as the run's work is.
     # LINKS, the --symlink links a throwaway checkout was given, are no edit: Git lists one as untracked when the
     # ignore rule names a directory only (`node_modules/`), and the gate command was then never measured.
@@ -2802,7 +2874,10 @@ def note_left(record: "dict[str, Any]", folder: Path, root: Path, command: str,
         return
     record["left"].pop(unread, None)  # every file the folder differs in is named now, the unknown ones among them
     budget = LeftBudget()
+    live, _ = roster_claims(run) if run is not None else ([], [])
     for name in names:
+        if claimed_now(live, name):
+            continue  # a member's own edit while it works, never this check's output
         record["left"][name] = {"digest": left_digest(root / name, budget), **by}
 
 
@@ -2947,8 +3022,10 @@ def refuse_probe_output(run: Path, project: Path, mode: str) -> None:
     them as the work, and its commit would land them. Nothing is removed: the files are the user's to put right."""
     if mode == "isolated":
         return
+    live, every = roster_claims(run)
     try:
-        left = probe_output_left(run, project)
+        # A file a member that may be editing claims is that member's work, never a check's output.
+        left = {path: info for path, info in probe_output_left(run, project).items() if not claimed_now(live, path)}
     except GitTimeout:
         raise ValueError(
             "the project folder could not be read within %d seconds, so whether what a check run when the plan was "
@@ -2969,11 +3046,14 @@ def refuse_probe_output(run: Path, project: Path, mode: str) -> None:
             "which reads the folder anew and names the files it holds, then put right those the check left"
             % (" and ".join("`%s`" % command for command in unknown), LEFT_READ_TIMEOUT))
     if left:
+        advice = ("remove a file it added, restore one it changed (git checkout -- FILE) or have Git ignore the path"
+                  if not any(claimed_now(every, path) for path in left)
+                  else "remove a file it added or have Git ignore the path, and leave a file a member claims to that "
+                       "member: it is that member's work, never the check's")
         raise ValueError(
             "a check run when the plan was made left %s in the project folder, and a shared candidate would take it as "
-            "the work: remove a file it added, restore one it changed (git checkout -- FILE) or have Git ignore the "
-            "path, then prepare again" % ", ".join("%s (by `%s`)" % (shown(path), left_by(info))
-                                                    for path, info in sorted(left.items())[:8]))
+            "the work: %s, then prepare again" % (", ".join("%s (by `%s`)" % (shown(path), left_by(info))
+                                                             for path, info in sorted(left.items())[:8]), advice))
 
 
 def start_entry(record, command, contexts):
@@ -3026,7 +3106,8 @@ def stale_start(record: "dict[str, Any]", command: str, apart: "list[str] | tupl
 
 
 def brief_start_check(folder: Path, command: str, log: Path, output_dir: str, root: Path,
-                      links: "set[bytes] | tuple[bytes, ...]", deadline: "list[float | None]") -> "dict[str, Any]":
+                      links: "set[bytes] | tuple[bytes, ...]", deadline: "list[float | None]",
+                      busy: bool = False) -> "dict[str, Any]":
     """One of the plan's other checks, measured within what is left of the FULL_START_TIMEOUT span that ends at
     DEADLINE[0] (`time.monotonic`; set by the first of them, so the quick checks before take none of it), or skipped
     when less than a second is left: a `brief` entry either way. The span holds the read of the folder before the check
@@ -3037,7 +3118,8 @@ def brief_start_check(folder: Path, command: str, log: Path, output_dir: str, ro
         deadline[0] = time.monotonic() + FULL_START_TIMEOUT
     elif deadline[0] - time.monotonic() < 1:
         return {"skipped": FULL_SPENT, "brief": True}
-    return {**start_check(folder, command, log, output_dir, root, links, FULL_START_TIMEOUT, deadline[0]), "brief": True}
+    return {**start_check(folder, command, log, output_dir, root, links, FULL_START_TIMEOUT, deadline[0], busy=busy),
+            "brief": True}
 
 
 def start_log(logs: Path, head: str, command: str, context: str) -> Path:
@@ -3059,9 +3141,11 @@ def probe_entry(probe: "dict[str, Any]", command: str, folder: Path, root: Path,
         return {"skipped": LINKED_FULL if full else LINKED_GATE, "brief": True}
     gate_only = command in probe["apart"] and not full
     output_dir = probe["gate_output"] if gate_only else probe["output"]
+    # An isolated plan's checkout is nobody's folder to edit: only the project folder is measured busy.
+    busy = bool(probe.get("busy")) and folder == probe["project"]
     if not full:
-        return start_check(folder, command, log, output_dir, root, links)
-    entry = brief_start_check(folder, command, log, output_dir, root, links, probe["deadline"])
+        return start_check(folder, command, log, output_dir, root, links, busy=busy)
+    entry = brief_start_check(folder, command, log, output_dir, root, links, probe["deadline"], busy)
     if entry.get("exit") and probe["quick_absent"]:
         entry["skipped"] = QUICK_ABSENT  # its exit and what it left stay: the plan still refuses one that wrote
     return entry
@@ -3167,6 +3251,8 @@ def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | N
         forget_folder_entries(path, apart)
         return {"head": head, "checks": {command: {"skipped": why} for command in commands}}
     record = read_start_record(path, head)
+    # Read once for the plan: every probe in the project folder is skipped while a member may be editing it.
+    busy = bool(roster_claims(run)[0])
     drop_folder_entries(record, apart)
     root = (repository(project) or (project,))[0]
     leftovers = read_leftovers(project, run)
@@ -3180,7 +3266,7 @@ def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | N
             tempfile.TemporaryDirectory(dir=run, prefix="start-output-") as gate_output:
         probe = {"project": project, "record": record, "logs": logs, "apart": apart, "full": full,
                  "output": output_dir, "gate_output": gate_output, "deadline": [None], "quick_absent": False,
-                 "run": run, "leftovers": leftovers}
+                 "run": run, "leftovers": leftovers, "busy": busy}
         measure = functools.partial(measure_start, probe)
         # A full check is always measured again (`stale_start`), and in a fresh output folder: the quick checks before
         # it run again too, or what they leave there is missing and a check that reads it fails at the start alone.

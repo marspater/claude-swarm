@@ -792,6 +792,41 @@ test('S2: the commit guard follows escapes, case arms, env options and clustered
   }
 })
 
+test('F3: a command behind rtk reads as the command it runs, and any other rtk word is refused', async ($, on) => {
+  const state = {
+    title: 'Guard swarm',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
+      bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '0', last_read_seq: 1 },
+      cara: { role: 'worker', id: 'cara-1', paths: 'src/cara', isolated: '1', last_read_seq: 1 },
+    },
+  }
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: ['alice-1', 'bob-1', 'cara-1'].map(id => ({ id, description: `@${id}`, type: 'swarm:worker', status: 'running' })) as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await clock.advance(2000)
+  const bash = (command: string, agentId = 'alice-1') => toolCall($, { tool: 'Bash', command, agentId })
+  // the wrapper runs what follows it, so each write names its own target: an unclaimed one is refused
+  expect((await bash('rtk bypass rm -rf src')).deny).toContain('claimed by @bob')
+  // `rtk proxy` is bypass's deprecated alias (`rtk bypass --help`), and reads the same
+  expect((await bash('rtk proxy rm -rf src')).deny).toContain('claimed by @bob')
+  // a git write behind the wrapper is refused as the git write it is
+  expect((await bash('rtk bypass git rm -rf src/bob/b.ts')).deny).toContain('instead')
+  expect((await bash('rtk bypass git checkout -- .')).deny).toContain('instead')
+  // a path the member may write still passes behind the wrapper
+  expect((await bash('rtk bypass git add src/bob/b.ts')).deny).toBeUndefined()
+  // any other rtk word hands the rest of its line to a tool no reader can place: the commit it may run is refused
+  expect((await bash('rtk err git commit -m x')).deny).toContain('Shared-checkout writers')
+  // and in a worktree of its own, the write it hides is refused for what cannot be named
+  expect((await bash('rtk frobnicate rm -rf src', 'cara-1')).deny).toContain('writes a file the guard cannot name')
+  expect((await bash('rtk err rm -rf src', 'cara-1')).deny).toContain('writes a file the guard cannot name')
+})
+
 test('S3: a member name that is only "@" is refused rather than read as no name', async ($, on) => {
   const state = { title: 'Team', members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, alice: { role: 'worker', id: 'alice-1', last_read_seq: 0 } } }
   const { seen, answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
@@ -2494,6 +2529,7 @@ test('a conversation with no Swarm run is refused nothing but approve, and a run
     { tool: 'Bash', command: 'python3 /p/verify.py /r /project checks c1 --token=t1' },
     { tool: 'Bash', command: "find . -name '*.py' -exec grep -n checks {} +" },
     { tool: 'Bash', command: 'git add skills/swarm/scripts/board.py && git commit -m fix' },
+    { tool: 'Bash', command: 'rtk bypass grep -n start_check skills/swarm/scripts/verify.py' },
     { tool: 'Bash', command: 'sleep 30; pgrep -f build', run_in_background: true },
     { tool: 'Edit', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' },
     { tool: 'Write', file_path: '/project/src/b.ts', content: 'b' },
@@ -2505,6 +2541,8 @@ test('a conversation with no Swarm run is refused nothing but approve, and a run
   expect(refused).toEqual([])
   // approve is the user's in every conversation
   expect((await toolCall($, { tool: 'Bash', command: 'python3 /p/board.py /r approve accept' })).deny).toContain("approve is the user's")
+  // a command passed through rtk's bypass runs as itself: a read stays a read, and approve stays the user's
+  expect((await toolCall($, { tool: 'Bash', command: 'rtk bypass python3 /p/board.py /r approve accept' })).deny).toContain("approve is the user's")
   // a run made by hand in a temporary folder (a bug reproduced there) is not bound: no pane, wakes or guards follow it
   const made = await toolCall($, { tool: 'Bash', command: 'python3 /p/board.py /tmp/x/.swarm/scratch init "Scratch"' })
   expect(seen.commands.filter(command => command.startsWith('bind'))).toEqual([])
@@ -3662,4 +3700,66 @@ test('a member whose run or roster cannot be read is refused, not passed as an o
   const bash = await toolCall($, { tool: 'Bash', agentId: 'a1', command: 'echo x > src/a.ts' })
   expect(['member bash', bash.deny ?? '']).toEqual(['member bash', expect.stringContaining("could not read the run's roster")])
   expect(['ordinary agent', await edit('x1')]).toEqual(['ordinary agent', ''])
+})
+
+test('A2: a shell cd into the run folder does not move the claim base', async ($, on) => {
+  const roster = JSON.stringify({ title: 'Team', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
+  } })
+  // The coordinator's own `cd .swarm/<run>` moved the shell's folder; the project's stays where the session started.
+  const { answer, board } = owning(on, {
+    board: () => '', roster: () => roster, cwd: () => OWNED, root: () => '/project',
+    exists: path => path === '/project/.git',
+  })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const edit = async (file_path: string) => (await toolCall($, { tool: 'Edit', file_path, old_string: 'a', new_string: 'b', agentId: 'alice-1' })).deny
+  expect(await edit('/project/src/alice/a.ts')).toBeUndefined()
+  expect(await edit('/project/src/bob/b.ts')).toContain('not "src/bob/b.ts"')
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', command, agentId: 'alice-1' })).deny
+  expect(await bash('echo x > /project/src/alice/a.ts')).toBeUndefined()
+  expect(await bash('echo x > /project/src/bob/b.ts')).toContain('not "src/bob/b.ts"')
+})
+
+test('A4: deliver sends nothing to a verifier held for a candidate', async ($, on) => {
+  const policy = {
+    wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '',
+    accept: 'coordinator', close: 'coordinator', handover: 'on', context_cap: '120000',
+  }
+  const state = {
+    title: 'Held verifier',
+    policy,
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      v: { role: 'verifier', id: 'ver1', checks_held: '1', last_read_seq: 0 } as Record<string, unknown>,
+    },
+  }
+  const { answer, board } = owning(on, {
+    board: () => [{ seq: 1, time: '2026-11-16T14:03:22+0100', agent: 'coordinator', to: ['v'], text: '@v a note about the seam' }]
+      .map(post => JSON.stringify(post)).join('\n'),
+    roster: () => JSON.stringify(state),
+  })
+  on('process.run', (_, e) => answer(e.argv[3] === 'claim' ? 'a'.repeat(32)
+    : e.argv[3] === 'attention' ? JSON.stringify({ items: [], policy, quiet: null }) : board(e)))
+  on('agent.list', () => ({ value: [{ id: 'ver1', description: '@v', type: 'swarm:verifier', status: 'idle' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const sends: string[] = []
+  on('session.send', (_, e) => {
+    sends.push(e.text)
+    return { isDelivered: true }
+  })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+  for (let i = 0; i < 4; i++) await clock.advance(2000)
+  expect(sends).toEqual([])
+  // Released by its candidate, the same note reaches it.
+  delete state.members.v!.checks_held
+  await clock.advance(2000)
+  expect(sends.some(text => text.includes('read v'))).toBe(true)
 })

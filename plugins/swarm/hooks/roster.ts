@@ -479,8 +479,12 @@ export type Roster = Record<
     dead_ends?: string[]
     milestone?: string
     milestone_held?: string
+    checks_held?: string
     id?: string
     killed?: string
+    /** Why it was retired, and the post count the roster had at that moment (`board.py` writes both). */
+    why?: string
+    retired_at?: number
     /** The members whose READY it waits for, comma-separated. */
     depends?: string
     after?: string
@@ -865,8 +869,12 @@ export function parse(
       ...(typeof member.ceiling === 'string' ? { ceiling: member.ceiling } : {}),
       ...(typeof member.milestone === 'string' && member.milestone ? { milestone: member.milestone } : {}),
       ...(member.milestone_held === '1' ? { milestone_held: '1' as const } : {}),
+      ...(member.checks_held === '1' ? { checks_held: '1' as const } : {}),
       ...(isZombie ? { isZombie: true as const } : {}),
       ...(Array.isArray(member.spent_as) ? { spentAs: member.spent_as.filter((key): key is string => typeof key === 'string') } : {}),
+      ...(positive(member.retired_at) > 0 ? { retiredAt: Number(member.retired_at) } : {}),
+      ...(typeof member.why === 'string' && member.why.trim() !== '' ? { why: clean(member.why) } : {}),
+      ...(positive(member.last_nudged_seq) > 0 ? { lastNudged: Number(member.last_nudged_seq) } : {}),
       // The board counts over its whole journal; the posts read here are only the newest of a long board.
       unread: report?.unread ? countIn(report.unread, name) : counts(name).unread,
       posts: report?.sent ? countIn(report.sent, name) : counts(name).sent,
@@ -914,5 +922,9 @@ const isMemberZombie = (m: Member) => m.isZombie === true || (m.status === 'kill
 export const needsMemberAttention = (m: Member) =>
   ['failed', 'unreachable', 'stopped'].includes(m.status) || isMemberBudgetPaused(m) || isMemberZombie(m)
 
+/** The members a run is done with, drawn apart from those standing by: hiding one is no reason to hide the other. */
+export const retiredOf = (members: Swarm['members']) =>
+  new Set(members.filter(m => m.status === 'killed' && !needsMemberAttention(m)).map(m => m.name))
+
 export const inactiveOf = (members: Swarm['members']) =>
-  new Set(members.filter(m => INACTIVE_STATUSES.has(m.status) && !needsMemberAttention(m)).map(m => m.name))
+  new Set(members.filter(m => INACTIVE_STATUSES.has(m.status) && m.status !== 'killed' && !needsMemberAttention(m)).map(m => m.name))

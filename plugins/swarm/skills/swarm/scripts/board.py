@@ -83,7 +83,7 @@ from collections import Counter
 
 # The late `import verify` would otherwise write __pycache__ into the plugin folder, which may be read-only.
 sys.dont_write_bytecode = True
-from common import atomic_write, clean_env, git  # noqa: E402
+from common import atomic_write, clean_env, git, path_covers  # noqa: E402
 
 # @name at a word start; an email or a path (a@b.com, pkg/@scope) is not a mention
 MENTION = re.compile(r"(?<![A-Za-z0-9_.@/])@([A-Za-z][A-Za-z0-9_-]*)")
@@ -516,8 +516,54 @@ def held_refusal(state, name, member):
             "`milestone --next` has run" % (name, member.get("milestone"), cur_ms))
 
 
+# The posts this process loaded, by run: `save` derives `checks_held` from them without reading board.jsonl again.
+LOADED_POSTS = {}
+
+
+def loaded_posts(d):
+    """The posts of run D as this process loaded them, with every one it appended since; [] for a run it never read."""
+    return LOADED_POSTS.get(os.path.abspath(str(d)), [])
+
+
+def actionable_candidate(table):
+    """The candidate on the table a verifier could take now: unaccepted, its detached checks green or none to run (a
+    partial candidate holds none: a verifier tests it by hand). None otherwise."""
+    if not isinstance(table, dict) or table.get("accepted"):
+        return None
+    check = check_of(table)
+    if table.get("no_checks") or not isinstance(check, dict) or check.get("state") == "green":
+        return table
+    return None
+
+
+def hold_checks(d, state):
+    """Derive member.checks_held: a verifier that waits for the detached checks is woken for a candidate and nothing
+    else (`deliver` reads the field as it reads milestone_held), so a note, a REVISE or a resume leaves it asleep.
+    Released while an unaccepted candidate waits for its verdict and this verifier has given none, and while the
+    coordinator has a question open to it."""
+    members = state.get("members") if isinstance(state.get("members"), dict) else {}
+    asked = {recipient for _, asker, recipient in unanswered(members, loaded_posts(d)) if asker == COORDINATOR}
+    table = None if state.get("closed") else table_of(d)
+    candidate = actionable_candidate(table)
+    # No candidate on the table holds nobody: a verifier with nothing to test is the coordinator's to start.
+    waiting = (holding(members, detached_for(table, state))
+               if isinstance(table, dict) and not table.get("accepted") else set())
+    changed = False
+    for name, member in members.items():
+        if not isinstance(member, dict):
+            continue
+        if name in waiting and name not in asked and not (candidate and candidate.get("verified_by") != name):
+            if member.get("checks_held") != "1":
+                member["checks_held"] = "1"
+                changed = True
+        elif member.pop("checks_held", None) is not None:
+            changed = True
+    return changed
+
+
 def save(d, state):
     hold_milestones(state)
+    hold_checks(d, state)
     allocate(state)
     atomic_write(os.path.join(d, "members.json"), json.dumps(state, indent=1))
 
@@ -1772,6 +1818,27 @@ def route_of(d, table, failing, posts):
     return None, "no-owner", []
 
 
+def rerun_no_owner(d, table, posts):
+    """Whether the checks on the table are run once more before anyone hears of them: they ended a code failure that
+    no worker's change explains, no result failed before the work, it is this candidate's first run, and the candidate
+    still holds. The failure is then often the machine's (seen live: an xcodebuild test host crashed, the coordinator
+    paid 216k tokens for it, and the rerun passed)."""
+    check = check_of(table)
+    if not check or check.get("state") != "code-failure" or check.get("tries", 1) != 1:
+        return False
+    failing = [one for one in check.get("results") or [] if isinstance(one, dict) and one.get("reason") in FAILING]
+    if not failing or any(one.get("reason") == "failing-before" for one in failing):
+        return False
+    if route_of(d, table, failing, posts)[1] != "no-owner":
+        return False
+    import verify  # late: verify.py imports this module
+    try:
+        verify.check_inputs(verify.Path(os.path.abspath(d)), table)
+    except (OSError, ValueError, KeyError, TypeError):  # the work moved on: nobody would test these files again
+        return False
+    return True
+
+
 ROUTE_WHY = {"no-owner": "the logs name no file a worker changed, or the check failed before any work",
              "unchanged-file": "the logs name only files no worker changed",
              "many-owners": "the files the logs name were changed by more than one worker",
@@ -1938,6 +2005,11 @@ def load(d, *, repair=True):
     for post in posts:
         if "to" not in post:
             post["to"] = [name for name in targets(post["text"], state["members"], sender=post["agent"]) if name != post["agent"]]
+    LOADED_POSTS[os.path.abspath(str(d))] = list(posts)  # a copy: `append_post` and its caller each add the post once
+    # Derived on every read, and written when it changed: the hooks' wake list and `deliver` read it, so a command that
+    # only reads (`status`, `attention`) must not leave a held verifier looking wakeable.
+    if repair and hold_checks(d, state):
+        atomic_write(os.path.join(d, "members.json"), json.dumps(state, indent=1))
     return state, posts
 
 
@@ -1953,6 +2025,9 @@ def append_post(d, post):
         f.write(json.dumps(post) + "\n")
         f.flush()
         os.fsync(f.fileno())
+    mine = LOADED_POSTS.get(os.path.abspath(str(d)))
+    if mine is not None:
+        mine.append(post)
 
 
 def dependencies(member):
@@ -2215,15 +2290,6 @@ def writes(entry):
     holds a claim against."""
     return (entry.get("role") == "worker" and not entry.get("killed") and entry.get("writes") != "0"
             and entry.get("consult") != "1" and kind_of(entry) not in READ_ONLY)
-
-
-def path_covers(claim, path):
-    """Whether CLAIM, a paths= entry, covers PATH: the twin of the hooks' `pathCovers` (roster.ts), so both judge
-    alike (tests/parity.json `covers`). A folder covers everything under it; case is ignored."""
-    if claim == ".":
-        return True
-    owner, target = claim.lower(), path.lower()
-    return target == owner or target.startswith(owner + "/")
 
 
 def changed_files(home, revision, base, exclude):
@@ -2566,6 +2632,10 @@ def unread_of(name, members, posts):
 
 
 def unwoken_of(name, members, posts):
+    """The unread posts nobody has woken NAME for yet. A verifier that waits for a candidate (`checks_held`) owes none:
+    everything addressed to it is read with the candidate, and nothing else is its work."""
+    if members[name].get("checks_held") == "1":
+        return []
     return [n for n in unread_of(name, members, posts) if n > members[name].get("last_nudged_seq", 0)]
 
 
@@ -5600,6 +5670,11 @@ def main(argv):
             mark = {"candidate": table.get("candidate"), "token": check.get("token"), "state": check.get("state")}
             if mark["state"] == "green":
                 post = green_post(table, mark)
+            elif mark["state"] == "code-failure" and rerun_no_owner(d, table, posts):
+                table["check"] = new_check(table, tries=2, reason="rerun")
+                write_table(d, table)
+                check_event(d, mark["candidate"], table["check"])
+                return
             elif mark["state"] == "code-failure":
                 post = route_post(table, mark)
             else:
@@ -5613,6 +5688,8 @@ def main(argv):
                                         mark["candidate"], mark["state"], check.get("reason"), "\n" + lines if lines else "",
                                         again), [COORDINATOR], told=False, check=mark)
             posts.append(post)
+            if mark["state"] == "green":  # the candidate is this verifier's now: the roster says so for `deliver`
+                save(d, state)
 
         def green_post(table, mark, recipients=None, told=False):
             """The one CANDIDATE post of green checks: every verifier, and the coordinator when one of them has no agent
@@ -5649,9 +5726,10 @@ def main(argv):
                     return owner_post(table, mark, failing, owner, files)
             elif why == "one-owner":
                 why = "no-owner"  # its owner is retired with no successor
-            text = "@coordinator The checks of candidate %s failed, and no one worker's change explains it (%s): %s.\n%s\n" \
+            twice = " twice" if (table["check"].get("tries") or 1) > 1 else ""
+            text = "@coordinator The checks of candidate %s failed%s, and no one worker's change explains it (%s): %s.\n%s\n" \
                    "Give it to the worker it belongs to, or settle it yourself." % (
-                       mark["candidate"], why, ROUTE_WHY[why],
+                       mark["candidate"], twice, why, ROUTE_WHY[why],
                        "\n".join(result_line(one) + failure_note(one) for one in failing))
             post = post_message(COORDINATOR, text, [COORDINATOR], told=False, check=mark, route=why)
             event(d, "route", candidate=mark["candidate"], finding=None, to=COORDINATOR, why=why, token=mark["token"])
@@ -6221,10 +6299,17 @@ def main(argv):
                          "run it again with --raise" % (changes["budget"], "lift" if not changes["budget"] or not int(changes["budget"])
                                                         else "raise", f"{standing:,}"))
             limits = state.setdefault("limits", {})
+            freed = []
             if "budget" in changes:  # the user's figure, or none: the board allocates no more
                 state.pop("auto_budget", None)
-                for member in members.values():  # nor stops anyone at a share of a budget it no longer sets
+                for name, member in members.items():  # nor stops anyone at a share of a budget it no longer sets
                     member.pop("alloc", None)
+                    # A pause that share set lifts with it: there is no budget left for `resume NAME` to raise, and a
+                    # member left paused for a budget that is gone is a run nothing goes on with (seen in the pr62 sweep).
+                    if (name != COORDINATOR and member.get("paused", "").startswith("token budget of ")
+                            and not member_budget(state, member)):
+                        del member["paused"]
+                        freed.append(name)
             for k, v in changes.items():
                 if v == "" or (k in ("budget", "member_budget") and not int(v)):  # a budget of zero is no budget
                     limits.pop(k, None)
@@ -6248,6 +6333,9 @@ def main(argv):
                     else:
                         updated[k] = v
                 state["policy"] = updated
+            if freed:
+                print("lifted the token budget pause of %s: the raise removed the share it was based on"
+                      % " and ".join("@" + name for name in freed))
             save(d, state)
             print("limits: " + (" ".join("%s=%s" % kv for kv in state["limits"].items()) or "none"))
             if policy:
@@ -6904,7 +6992,9 @@ def main(argv):
                 text = verdict_text(given, given["candidate"], passed and (passed.get("commit") or passed.get("digest")) or "")
             recipients = [name for name in targets(text, members, sender=sender) if name != sender]
             briefs = [n for n in question.get("brief", "").split(",") if n]  # a verdict's has neither `ask` nor `brief`
-            recipients += [name for name in briefs if name not in recipients]  # a brief reaches the members it is for
+            # A brief reaches the members it is for, and only them: a member its prose names has nothing briefed to it
+            # and was woken for it (seen in #24 and #25: @fix-swift twice, 54k tokens, named only in the text).
+            recipients = briefs or recipients
             if sender == COORDINATOR and not given and not recipients:
                 # Seen 2026-12-10: after the last milestone landed its team was retired, and the follow-up posted to it
                 # went to nobody with exit 0. By the mentions the post is addressed with, as `targets` reads them.
@@ -6922,8 +7012,9 @@ def main(argv):
                 # The members the brief is for: one the text only refers to runs nothing.
                 without = [name for name in briefs if kind_of(members[name]) in READ_ONLY]
                 if without:
-                    sys.exit("%s no shell (%s read and search only), so the brief cannot have %s run `%s`. Run it yourself and "
-                             "name the file its output is in, or give that step to a member with a shell. Nothing was posted"
+                    sys.exit("%s no shell (%s read and search only), so the brief cannot have %s run `%s`. Run it yourself, "
+                             "writing its output outside the project (under $TMPDIR), and name the file it is in; or give that "
+                             "step to a member with a shell. Nothing was posted"
                              % (" and ".join("@" + name for name in without) + (" has" if len(without) == 1 else " have"),
                                 ", ".join(sorted({kind_of(members[name]) + "s" for name in without})),
                                 "it" if len(without) == 1 else "them", next(part for part in order.groups() if part).strip()))
@@ -7083,7 +7174,9 @@ def main(argv):
                             grant_added = list(dict.fromkeys(cleaned_needs))
                             members[sender]["paths"] = ",".join(dict.fromkeys([*own_claims, *grant_added]))
                             question["granted"] = True
-            post = post_message(sender, text, recipients, save_roster=bool(stuck) or done or should_void or bool(grant_added),
+            # An asking post changes who is held: a verifier with a question open to it is woken for it.
+            post = post_message(sender, text, recipients,
+                                save_roster=bool(stuck) or done or should_void or bool(grant_added) or bool(question.get("ask")),
                                 void_rejects=verdict.get("rejects", ()) if should_void else None, **verdict, **question)
             posts.append(post)  # on disk already: the plan below reads gates and readiness from posts
             if grant_added:
@@ -7951,7 +8044,8 @@ def main(argv):
                         and (not p.get("rejects") or set(p["rejects"]) & set(candidate["inputs"])) for p in posts)
 
                 halted = [name for name, member in team_of(members).items() if member.get("id") and not member.get("paused")
-                          and member.get("milestone_held") != "1" and name not in asking and (
+                          and member.get("milestone_held") != "1" and member.get("checks_held") != "1"
+                          and name not in asking and (
                     (member.get("role") == "worker" and name not in ready and not unmet(member, members, ready)
                      and reports.get(name, {}).get("kind") != "finding" and (not unread(name) or bool(member.get("told", {}).get("ended"))))
                     or (member.get("role") == "verifier" and (bool(member.get("told", {}).get("ended"))
@@ -8183,8 +8277,9 @@ def main(argv):
                 steps = sum(1 for entry in log if entry["kind"] == "step")
                 lines += ["## Timeline", "", "From `%s` in the run folder, which also holds %d model step(s), one a line." % (EVENTS_FILE, steps), ""]
                 for entry in log:
-                    # `refused` lines are grouped in `## Refusals`, printed whenever any exist.
-                    if entry["kind"] not in {"step", "refused"}:
+                    # `refused` lines are grouped in `## Refusals`, printed whenever any exist. `render` is the pane's
+                    # own count, one line a second, read in the file and never part of the run's story.
+                    if entry["kind"] not in {"step", "refused", "render"}:
                         rest = {key: value for key, value in entry.items() if key not in {"time", "kind"} and value not in ("", None, [])}
                         lines.append("- %s `%s` %s" % (entry["time"][11:19], entry["kind"], cell(", ".join(
                             "%s=%s" % (key, value if isinstance(value, (str, int, float)) else json.dumps(value)) for key, value in rest.items()))))

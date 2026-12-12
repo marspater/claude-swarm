@@ -6,6 +6,7 @@ import { CLIP, counted, formatMarkdown, verdictOf } from './text'
 import { acceptPolicy } from './roster'
 import { emblemStateOf, liveIndicator, memberAccents, memberHex, progressBar, semanticIcon, swarmEmblem, verdictIconOf } from './palette'
 import { graphHeight, graphWidth } from './graph'
+import { noteRenderCause } from './render-log'
 
 export const PANE = 'swarm'
 const TITLE = 'Swarm Board'
@@ -106,8 +107,12 @@ export function pillButton(
   },
 ) {
   const { Button, Text } = $.ui.resolve(e)
+  const onPress = () => {
+    noteRenderCause('press')
+    return props.onPress()
+  }
   return (
-    <Button key={props.key} variant={props.variant ?? 'secondary'} label={props.label} onPress={props.onPress}>
+    <Button key={props.key} variant={props.variant ?? 'secondary'} label={props.label} onPress={onPress}>
       <Text size="caption" weight="medium" color={props.tone === 'caution' ? 'warning' : undefined}>{props.label}</Text>
     </Button>
   )
@@ -395,13 +400,14 @@ export function GraphControls(
     timelineBarWidth: number
     timelineOffset: number
     inactiveControl: ReturnType<typeof shortcut>
+    retiredControl: ReturnType<typeof shortcut>
     onSeek: (seq: number) => Promise<void>
     onPlay: () => Promise<void>
     onToggleExpand: () => Promise<boolean>
   },
 ) {
   const { Box, Text, Svg } = $.ui.resolve(e)
-  const { shown, isLiveVisible, live, browsed: isBrowsed, index, last, playing, isExpanded, hasBroadcast, liveOffset, timelineRatio, timelineBarWidth, timelineOffset, inactiveControl, onSeek, onPlay, onToggleExpand } = props
+  const { shown, isLiveVisible, live, browsed: isBrowsed, index, last, playing, isExpanded, hasBroadcast, liveOffset, timelineRatio, timelineBarWidth, timelineOffset, inactiveControl, retiredControl, onSeek, onPlay, onToggleExpand } = props
   // A step that leads nowhere is text, not a control that does nothing; active steps share one uniform pill size with Play.
   const step = (key: string, label: string, seq: number | undefined) => seq === undefined
     ? disabledControl($, e, key, label)
@@ -443,6 +449,7 @@ export function GraphControls(
             ? pillButton($, e, { key: 'expand-all', label: isExpanded ? 'Collapse @all' : 'Expand @all', variant: isExpanded ? 'primary' : 'secondary', onPress: onToggleExpand })
             : disabledControl($, e, 'expand-all', 'Expand @all')}
           {inactiveControl}
+          {retiredControl}
         </Box>
       </Box>
       <Box {...STEP_ROW}>

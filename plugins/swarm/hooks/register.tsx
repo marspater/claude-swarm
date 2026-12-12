@@ -7,14 +7,15 @@ import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, hidden
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
-import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
-import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, type PauseContext, type PauseLineKey } from './text'
-import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, type SemanticIconKind } from './palette'
+import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
+import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount } from './view'
 import { boardAnswer, boardCommand, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
+import { countRender, forgetRenders, noteRenderCause } from './render-log'
 import { turnActions, turnOutcome } from './turns'
 import { type Delivery, senderOf, HANDBACK_MIN, HANDBACK, unframed, HANDBACK_POST, type TurnEnd, keepClosingNow, type Mirrored, type HandBack, partsOf } from './handback'
 
@@ -89,6 +90,8 @@ const livePulse = atom({ plugin: 'swarm', key: 'livePulse' } as const, 0)
 const latestOnly = atom({ plugin: 'swarm', key: 'latestOnly' } as const, false)
 const earlier = atom({ plugin: 'swarm', key: 'earlier' } as const, 0)
 const hideInactive = atom({ plugin: 'swarm', key: 'hideInactive' } as const, false)
+// Retired members are hidden on their own: a run's history is not the same as its idle members.
+const hideRetired = atom({ plugin: 'swarm', key: 'hideRetired' } as const, false)
 // Whether the graph draws an @all post as a dashed line to each member it reached, or only counts it on its sender.
 const expandAll = atom({ plugin: 'swarm', key: 'expandAll' } as const, false)
 // The seq of the one long post shown in full; 0 for none.
@@ -1206,7 +1209,11 @@ const APPROVAL_FAILED = {
   close: { lead: 'the run was not closed: ', silent: 'the run was not closed, and the board gave no reason. Ask the coordinator why.' },
 } as const satisfies Record<'accept' | 'close', { lead: string; silent: string }>
 const REST_CLOSE = { user: ' · /swarm-approve close when done', coordinator: ' · ask the coordinator to close it when done', preapproved: '' } as const satisfies Record<Policy['close'], string>
-/** The member a write is checked for: its call, its roster entry, the roster, and the folder its session is in. */
+/**
+ * The member a write is checked for: its call, its roster entry, the roster, the project's folder and the folder its
+ * shell is in. Only a relative path is read from the shell's folder: a `cd` in any command moves it, and the claims
+ * are named from the project's.
+ */
 interface Writer {
   readonly call: MemberCall
   readonly name: string
@@ -1215,6 +1222,7 @@ interface Writer {
   readonly isIsolated: boolean
   readonly isShared: boolean
   readonly cwd: string
+  readonly root: string
 }
 /** One file a member writes: RAW as the call names it, VIA_BASH for a target read off a Bash command, IS_TREE for a whole folder, IS_NAME for a name that is removed. */
 interface WriteTarget { readonly raw: string; readonly viaBash?: boolean; readonly isTree?: boolean; readonly isName?: boolean }
@@ -1445,10 +1453,13 @@ async function checkMemberWritePath($: EngineInterface, who: Writer, target: Wri
   const isTree = Boolean(target.isTree)
   const normCwd = normalizePath(who.cwd)
   const realCwd = await resolveRealPath($, normCwd)
+  // The project's folder, which a shell `cd` does not move: the claims are named from it.
+  const normRoot = who.root ? normalizePath(who.root) : normCwd
+  const realRoot = normRoot === normCwd ? realCwd : await resolveRealPath($, normRoot)
   const realTarget = await resolveWritten($, target.raw.startsWith('/') ? target.raw : `${realCwd}/${target.raw}`, Boolean(target.isName))
   // A tree that holds the shell's folder holds the run folder too: `rm -rf .`, `rm -rf ..`, `rm -rf /`.
-  if (isTree && (realTarget === '/' || pathWithin(realTarget, realCwd) !== undefined)) return { deny: swarmDenial(who.member) }
-  const place = { normCwd, realCwd, realTarget }
+  if (isTree && (realTarget === '/' || pathWithin(realTarget, realCwd) !== undefined || pathWithin(realTarget, realRoot) !== undefined)) return { deny: swarmDenial(who.member) }
+  const place = { normCwd: normRoot, realCwd: realRoot, realTarget }
   const found = await locateTarget($, place, who.isIsolated)
   if (!found) return {}
   if (isTree && pathCovers(found.rel, WORKTREES_DIR)) {
@@ -1529,7 +1540,7 @@ async function coordinatorBash($: EngineInterface, command: string, checkout: st
       return `Swarm: the coordinator ran a git command that writes files, and the guard could not read the session's Git variables, which may move where it writes. ${COORDINATOR_EDIT_INSTEAD}`
     }
     if (variable) {
-      return `Swarm: the coordinator ran a git command that writes files while this session's environment sets ${variable}, which moves the repository or the paths Git writes. ${COORDINATOR_EDIT_INSTEAD}`
+      return `Swarm: the coordinator ran a git command that writes files while this session's environment sets ${variable}, which moves the repository, its work tree, its index or the paths Git writes. ${COORDINATOR_EDIT_INSTEAD}`
     }
   }
   const realCheckout = checkout ? await resolveRealPath($, normalizePath(checkout), true) : ''
@@ -1560,13 +1571,14 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
   if (call.tool === 'Edit' || call.tool === 'Write' || call.tool === 'NotebookEdit') {
     const rawTarget = call.target
     const cwd = (await $.session.cwd().catch(() => '')) || checkout
+    const root = await sessionRoot($)
     if (isIsolated && rawTarget && !pathsLogged.has(call.agentId)) {
       // Once a member: the path and the folder as the host gives them to this hook for a member in its own worktree.
       // Not known on 2026-11-26; a relative path is read from the session's folder below, and so refused.
       pathsLogged.add(call.agentId)
       logEvent($, activeDir, 'edit-path', { member: memberName, target: rawTarget.slice(0, 300), cwd })
     }
-    return checkMemberWritePath($, { call, name: memberName, member, members, isIsolated, isShared, cwd }, { raw: rawTarget })
+    return checkMemberWritePath($, { call, name: memberName, member, members, isIsolated, isShared, cwd, root }, { raw: rawTarget })
   } else if (call.tool === 'Bash') {
     if (isOverlong(command)) return { deny: OVERLONG_DENIAL }
     // init prints the folder's real path when the command named it from the shell's folder, and the members type that.
@@ -1580,6 +1592,8 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
     }
     const cwd = (await $.session.cwd().catch(() => '')) || checkout
     if (cwd) {
+      // A `cd` in any command moves the shell's folder: the claims stay named from the project's.
+      const root = await sessionRoot($)
       const shellCwd = isIsolated ? await isolatedShellCwd($, cwd, member.id ?? call.agentId) : cwd
       // `$TMPDIR` is resolved like any path: a link under it may lead into the checkout. Bash children inherit this TMPDIR.
       let tmpDir: string | undefined = ''
@@ -1613,10 +1627,10 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
           return { deny: `@${memberName} ran a git command that writes files, and the guard could not read the session's Git variables, which may move where it writes. Change the files with Edit or Write instead.` }
         }
         if (variable) {
-          return { deny: `@${memberName} ran a git command that writes files while this session's environment sets ${variable}, which moves the repository or the paths Git writes, so the guard cannot tell which files it changes. Change the files with Edit or Write instead; the person can start the session without ${variable}.` }
+          return { deny: `@${memberName} ran a git command that writes files while this session's environment sets ${variable}, which moves the repository, its work tree, its index or the paths Git writes, so the guard cannot tell which files it changes. Change the files with Edit or Write instead; the person can start the session without ${variable}.` }
         }
       }
-      const refused = await refusedTarget($, { call, name: memberName, member, members, isIsolated, isShared, cwd }, writes)
+      const refused = await refusedTarget($, { call, name: memberName, member, members, isIsolated, isShared, cwd, root }, writes)
       if (refused.deny) return refused
     }
     // A commit the guard cannot read (a script, a tool that commits) still moves HEAD. A background
@@ -1628,14 +1642,16 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
 
 /**
  * The first Git variable set in the hooks' environment that moves the repository, the work tree, the index or the paths
- * a git command writes; the shell of every Bash call starts from this environment, as it does for TMPDIR. A variable the
- * shell's own profile sets is not seen here. Each name is spelled at its call, as `$.env.get` requires; a failed read throws.
+ * a git command writes; the shell of every Bash call starts from this environment, as it does for TMPDIR. A variable that
+ * only limits where Git looks upward (`GIT_CEILING_DIRECTORIES`) is not one: it finds the same repository, or none, so
+ * the files a command names stay the files it writes. A variable the shell's own profile sets is not seen here. Each name
+ * is spelled at its call, as `$.env.get` requires; a failed read throws.
  */
 async function inheritedGitVariable($: EngineInterface): Promise<string | undefined> {
   const reads: ReadonlyArray<readonly [string, Promise<string | undefined>]> = [
     ['GIT_DIR', $.env.get('GIT_DIR')], ['GIT_WORK_TREE', $.env.get('GIT_WORK_TREE')], ['GIT_INDEX_FILE', $.env.get('GIT_INDEX_FILE')],
     ['GIT_OBJECT_DIRECTORY', $.env.get('GIT_OBJECT_DIRECTORY')], ['GIT_COMMON_DIR', $.env.get('GIT_COMMON_DIR')],
-    ['GIT_NAMESPACE', $.env.get('GIT_NAMESPACE')], ['GIT_CEILING_DIRECTORIES', $.env.get('GIT_CEILING_DIRECTORIES')],
+    ['GIT_NAMESPACE', $.env.get('GIT_NAMESPACE')],
     ['GIT_LITERAL_PATHSPECS', $.env.get('GIT_LITERAL_PATHSPECS')], ['GIT_GLOB_PATHSPECS', $.env.get('GIT_GLOB_PATHSPECS')],
     ['GIT_NOGLOB_PATHSPECS', $.env.get('GIT_NOGLOB_PATHSPECS')], ['GIT_ICASE_PATHSPECS', $.env.get('GIT_ICASE_PATHSPECS')],
     // GIT_CONFIG_KEY_<n> counts only under GIT_CONFIG_COUNT, and `-c` reaches a child as GIT_CONFIG_PARAMETERS.
@@ -1832,8 +1848,11 @@ async function deliver(
   for (const [name, member] of Object.entries(roster)) {
     if (epoch !== generation) break
     const id = member.id
-    // A member paused on its own budget or held for a future milestone is woken by nobody, as the board's own wake list has it: its turn would be refused.
-    if (member.killed || member.paused || member.milestone_held === '1' || member.role === 'coordinator') continue
+    // A member paused on its own budget, held for a future milestone or held for a candidate's checks is woken by
+    // nobody, as the board's own wake list has it: its turn would be refused, or it has nothing to act on but a
+    // candidate, which arrives with the CANDIDATE post that releases it.
+    if (member.killed || member.paused || member.milestone_held === '1' || member.checks_held === '1' ||
+        member.role === 'coordinator') continue
     const from = Math.max(member.last_read_seq, member.last_nudged_seq ?? 0)
     // `older`: what the board itself says is owed, for a mention that lies before the tail read of a large board.
     const before = older.get(name) ?? 0
@@ -1997,6 +2016,7 @@ function moodOf(full: Swarm, agents: AgentInfo[]): Mood {
 
 async function refresh($: EngineInterface): Promise<void> {
   if (isEnding) return
+  noteRenderCause('poll')
   if (isPolling) {
     isRefreshOwed = true
     return
@@ -6611,10 +6631,15 @@ export const register: Register = on => {
       routeRun = shown.dir
       routesListed = false
       routePages = 1
+      // Another run's draws are another run's count.
+      forgetRenders()
     }
     const error = await read($, loadError)
     // Read on every surface: the checks' age is drawn on the terminal too.
     const now = await $.clock.now().catch(() => 0)
+    // What this pane drew, and why, a second at a time: the recordings are read against it (one board call a second).
+    const tally = countRender(now)
+    if (tally) logEvent($, shown.dir, 'render', { ...tally })
     const checks = checkLabel(shown, now)
     const slot = (part: string) => `${e.surface}:pane:${part}`
     if (e.props.placement === 'widget') {
@@ -6688,6 +6713,7 @@ export const register: Register = on => {
       }
     }
     const hiding = await read($, hideInactive)
+    const hidingRetired = await read($, hideRetired)
     // The rows the pane's own window shows, less the header and the tab row; the viewport only where the surface gives no window.
     const rows = Math.max(8, (e.props.scroll?.bodyRows ?? e.viewport?.rows ?? 24) - 7)
 
@@ -6712,19 +6738,24 @@ export const register: Register = on => {
     }
 
     const inactive = inactiveOf(shown.members)
+    const retired = retiredOf(shown.members)
     const memberOrder = new Map(shown.members.map((member, idx) => [member.name, idx]))
     const hueOf = (name: string) => HUES[(memberOrder.get(name) ?? -1) % HUES.length] ?? 'subtle'
+    // Both are controls wherever they are drawn, even at (0): a count is no reason to take a control away.
     const inactiveToggle = (count: number) =>
-      count === 0 && !hiding ? (
-        <Text size="caption" dimColor>No inactive members</Text>
-      ) : (
-        pillButton($, e, {
-          key: 'hide-inactive',
-          label: `${hiding ? 'Show inactive' : 'Hide inactive'} (${count})`,
-          variant: hiding ? 'primary' : 'secondary',
-          onPress: () => update($, hideInactive, isOn => !isOn),
-        })
-      )
+      pillButton($, e, {
+        key: 'hide-inactive',
+        label: `${hiding ? 'Show inactive' : 'Hide inactive'} (${count})`,
+        variant: hiding ? 'primary' : 'secondary',
+        onPress: () => update($, hideInactive, isOn => !isOn),
+      })
+    const retiredToggle = (count: number) =>
+      pillButton($, e, {
+        key: 'hide-retired',
+        label: `${hidingRetired ? 'Show retired' : 'Hide retired'} (${count})`,
+        variant: hidingRetired ? 'primary' : 'secondary',
+        onPress: () => update($, hideRetired, isOn => !isOn),
+      })
 
     // The buttons that change a run act on the one this conversation owns, while it is open: never on a run only looked at.
     const isDriven = !browsed && !shown.isClosed && (await read($, run)) === shown.dir
@@ -7467,7 +7498,7 @@ export const register: Register = on => {
         ['Active', shown.members.filter(m => !needsAttnNames.has(m.name) && ['working', 'coordinating'].includes(m.status))],
         ['Standing by', shown.members.filter(m => !needsAttnNames.has(m.name) && [IDLE, 'waiting', NOT_IN_SESSION, 'not started'].includes(m.status) && !(hiding && inactive.has(m.name)))],
         ['At close', hiding ? [] : shown.members.filter(m => !needsAttnNames.has(m.name) && m.status === 'closed')],
-        ['Retired', hiding ? [] : shown.members.filter(m => !needsAttnNames.has(m.name) && m.status === 'killed')],
+        ['Retired', hidingRetired ? [] : shown.members.filter(m => !needsAttnNames.has(m.name) && m.status === 'killed')],
         ['Other', shown.members.filter(m => !needsAttnNames.has(m.name) && !knownStatuses.has(m.status))],
       ]
       const visibleGroups = groups.filter(([, list]) => list.length > 0)
@@ -7494,6 +7525,15 @@ export const register: Register = on => {
         const planLine = isCoordinator ? `owns the run · ${counted(shown.members.filter(other => other.role !== 'coordinator').length, 'member')}` : plan
         const own = isCoordinator && !member.detail && !shown.isClosed ? coordinatorStatus(shown, isDriven) : undefined
         const detail = own?.detail ?? member.detail
+        // The state's own words where the roster has none (never written back into `member.detail`): the row under
+        // "owns …" is never blank. The mood is the one the member's last tool call set, read at this redraw.
+        const fallbackDetail = detail === '' ? statusLine(effectiveStatus, {
+          mood: moods.get(isCoordinator ? 'coordinator' : member.id ?? ''),
+          nudged: member.lastNudged,
+          retiredAt: member.retiredAt,
+          why: member.why,
+        }) : ''
+        const shownDetail = detail || fallbackDetail
 
         // The coordinator's conversation is this session's main one, and only for a run it drives or drove.
         const canOpenTalk = member.role === 'coordinator' ? hasMainTalk : member.id !== undefined && member.status !== 'killed'
@@ -7503,10 +7543,13 @@ export const register: Register = on => {
         const summaryLines = last ? bodyOf(last).split('\n').slice(0, summaryCount).filter(l => l.trim() !== '').join(' · ') : ''
         const meta = metaOf(member)
         const memberSpend = spentBy(member)
+        // A line the state itself says takes the state's own ink and icon, not the verdict colour an empty detail reads
+        // as; a detail the roster stores keeps its own.
+        const isStateLine = detail === ''
         const detailColor = member.status === 'closed' || member.detail.startsWith(LAST_REPORT)
           ? verdictColor(member.detail)
-          : own?.color ?? stateColor(isBroken || member.status === 'killed', detail)
-        const detailIcon = own?.icon ?? detailIconOf(detail, member.status, isBroken)
+          : own?.color ?? (isStateLine ? statusColor : stateColor(isBroken || member.status === 'killed', detail))
+        const detailIcon = own?.icon ?? (isStateLine ? statusIcon(effectiveStatus) : detailIconOf(detail, member.status, isBroken))
         const identity = (
           <Text wrap="truncate-end">
             <Text weight="semibold" color={hue} strikethrough={member.status === 'killed'}>@{member.name}</Text>
@@ -7537,13 +7580,13 @@ export const register: Register = on => {
         // Rich surfaces render an exact 2-line context block (padded with non-breaking space when fewer)
         // and place detail/verdict aligned opposite the action pills in the footer so every card border shares
         // the exact same compact height as @coordinator across all window widths.
-        const detailInBody = Boolean(detail) && showCoordinatorUnavailable
-        const showFooterDetail = HeaderArt !== undefined && Boolean(detail) && !detailInBody
+        const detailInBody = Boolean(shownDetail) && showCoordinatorUnavailable
+        const showFooterDetail = HeaderArt !== undefined && Boolean(shownDetail) && !detailInBody
         const handoverFile = typeof member.handover === 'number' && member.handover > 0
           ? `${shown.dir}/handovers/${member.name}-${member.handover}.json`
           : undefined
         const contextRows: { key: string; text: string; color?: typeof detailColor; dim?: boolean; tabular?: boolean }[] = []
-        if (detailInBody) contextRows.push({ key: 'detail', text: detail, color: detailColor, dim: member.status === 'closed' && detailColor === undefined })
+        if (detailInBody) contextRows.push({ key: 'detail', text: shownDetail, color: detailColor, dim: member.status === 'closed' && detailColor === undefined })
         if (member.status !== 'killed' && planLine) contextRows.push({ key: 'plan', text: planLine, dim: true })
         if (last !== undefined) contextRows.push({ key: 'last', text: `#${last.seq}${summaryLines ? `  ${summaryLines}` : ''}`, dim: true, tabular: true })
         const bodyLimit = handoverFile ? 1 : 2
@@ -7553,10 +7596,10 @@ export const register: Register = on => {
         const footerStatus = showFooterDetail ? (
           <Box key={`detail-${member.name}`} flexDirection="row" alignItems="center" columnGap="xs" flexShrink={1} minWidth={0}>
             <Box flexShrink={0}>
-              <HeaderArt source={semanticIcon(detailIcon)} alt={detail} width={12} height={12} />
+              <HeaderArt source={semanticIcon(detailIcon)} alt={shownDetail} width={12} height={12} />
             </Box>
             <Text size="caption" weight="semibold" color={detailColor} dimColor={member.status === 'closed' && detailColor === undefined} wrap="truncate-end">
-              {detail}
+              {shownDetail}
             </Text>
           </Box>
         ) : showCoordinatorUnavailable ? (
@@ -7623,6 +7666,7 @@ export const register: Register = on => {
                 {`#${last.seq}${summaryLines ? `  ${summaryLines}` : ''}`}
               </Text>
             )}
+            {!HeaderArt && fallbackDetail !== '' && <Text size="caption" dimColor wrap="truncate-end">{fallbackDetail}</Text>}
             {!HeaderArt && handoverFile && (
               <Box flexDirection="row" columnGap="xs" alignItems="center">
                 <Link href={`file://${encodeURI(handoverFile)}`} label={`handover ${member.handover}`} />
@@ -7665,8 +7709,11 @@ export const register: Register = on => {
       body = (
         <Box flexDirection="column" marginTop="sm" gap="md">
           {MilestoneLine($, e, { milestones: shown.milestones, boundary: shown.milestoneBoundary, tokensUsed: total, mode: 'list' })}
-          {shown.members.length > 0 && visibleGroups.length === 0 && (
-            <Box flexDirection="row" justifyContent="flex-end">{inactiveToggle(inactive.size)}</Box>
+          {shown.members.length > 0 && (
+            <Box flexDirection="row" justifyContent="flex-end" columnGap="xs">
+              {inactiveToggle(inactive.size)}
+              {retiredToggle(retired.size)}
+            </Box>
           )}
           {shown.members.length === 0 ? (
             <Box flexDirection="row" alignItems="center" columnGap="xs" borderStyle="round" borderColor="subtle" borderDimColor paddingX="sm" paddingY="xs" minWidth={0}>
@@ -7683,10 +7730,9 @@ export const register: Register = on => {
                   <Text dimColor>All members are inactive.</Text>
                 </Box>
               </Box>
-              {pillButton($, e, { key: 'show-inactive-empty', label: `Show inactive (${inactive.size})`, onPress: () => update($, hideInactive, () => false) })}
             </Box>
           ) : (
-            visibleGroups.map(([title, list], groupIdx) => {
+            visibleGroups.map(([title, list]) => {
               const groupTone: Record<string, StatusToken> = {
                 'Needs attention': 'failed',
                 Active: 'working',
@@ -7706,7 +7752,6 @@ export const register: Register = on => {
                       )}
                       <Text size="caption" weight="semibold" dimColor tabular>{`${title} · ${list.length}`}</Text>
                     </Box>
-                    {groupIdx === 0 && inactiveToggle(inactive.size)}
                   </Box>
                   <Box flexDirection="column" gap="sm" minWidth={0}>
                     {[...list].sort(byName).map(card)}
@@ -7759,7 +7804,11 @@ export const register: Register = on => {
         memberOf(name)?.role !== 'coordinator' && (participants === undefined || participants.has(name)) &&
         name !== post.agent && !post.to.includes(name),
       )
-      const hidden = new Set(hiding ? hideable : [])
+      const retiredHideable = [...(graphSwarm === shown ? retired : retiredOf(graphSwarm.members))].filter(name =>
+        memberOf(name)?.role !== 'coordinator' && (participants === undefined || participants.has(name)) &&
+        name !== post.agent && !post.to.includes(name),
+      )
+      const hidden = new Set([...(hiding ? hideable : []), ...(hidingRetired ? retiredHideable : [])])
       const isExpanded = await read($, expandAll)
       const hasBroadcast = shown.posts.some(isBroadcast) || Object.keys(shown.earlierEdges ?? {}).some(edge => edge.endsWith('>@all'))
       if (!isLiveVisible) hideMotion(slot('live'))
@@ -7817,6 +7866,7 @@ export const register: Register = on => {
             timelineBarWidth,
             timelineOffset,
             inactiveControl: inactiveToggle(hideable.length),
+            retiredControl: retiredToggle(retiredHideable.length),
             onSeek: seq => seek($, seq),
             onPlay: () => play($),
             onToggleExpand: () => update($, expandAll, isOn => !isOn),
@@ -7860,7 +7910,8 @@ export const register: Register = on => {
       const hasBroadcast = shown.posts.some(isBroadcast) || Object.keys(shown.earlierEdges ?? {}).some(edge => edge.endsWith('>@all'))
       // As in the diagram: the coordinator is never hidden for being idle.
       const hideable = [...inactive].filter(name => memberOf(name)?.role !== 'coordinator')
-      const hiddenSet = new Set(hiding ? hideable : [])
+      const retiredHideable = [...retired].filter(name => memberOf(name)?.role !== 'coordinator')
+      const hiddenSet = new Set([...(hiding ? hideable : []), ...(hidingRetired ? retiredHideable : [])])
       const feedMembers = shown.members.filter(member => !hiddenSet.has(member.name) && member.posts > 0)
       body = (
         <Box flexDirection="column" marginTop="sm" gap="sm" minWidth={0}>
@@ -7869,6 +7920,7 @@ export const register: Register = on => {
               ? pillButton($, e, { key: 'expand-all', label: isExpanded ? 'Collapse @all' : 'Expand @all', variant: isExpanded ? 'primary' : 'secondary', onPress: () => update($, expandAll, isOn => !isOn) })
               : disabledControl($, e, 'expand-all', 'Expand @all')}
             {inactiveToggle(hideable.length)}
+            {retiredToggle(retiredHideable.length)}
           </Box>
           {routeList(isExpanded, hiddenSet)}
           {GraphMembersStrip($, e, {

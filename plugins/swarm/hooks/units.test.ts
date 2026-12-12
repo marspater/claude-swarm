@@ -1,9 +1,9 @@
 import type { EngineInterface } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 import { keepClosingNow } from './handback'
-import type { Milestone, MilestoneBoundary, Policy, Post } from '../types'
+import type { MemberStatus, Milestone, MilestoneBoundary, Policy, Post } from '../types'
 import { filterAdvisor } from './advisor'
-import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
+import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
 import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, fallbackBashDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
@@ -13,7 +13,7 @@ import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicato
 import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorSpent, checkLabel, checkOf, contextStop, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
-import { attentionSentence, formatAttentionKind, pauseLine, statusLabel } from './text'
+import { attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, STATUS_LINES } from './text'
 import { asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, time: '2026-11-16T14:03:22+0100' })
@@ -792,6 +792,71 @@ test('a file command whose glob may name board.py runs no board command', () => 
   // An unknown command handed the script still counts as running it.
   expect(launches(['uv', 'run', 'board.py', 'run', 'close'], 'board.py')).toBe('other')
   expect(hasHiddenBoardLimit('S=/p/board.py; uv run $S /p/.swarm/r-20260101-000000 limit budget=1')).toBe(true)
+})
+
+test('rtk bypass hands the command after it to the readers, and any other rtk word is refused', () => {
+  const words = (command: string) => shellWords(command)
+  // Seen live: `rtk bypass grep … board.py …` was refused as a board command the reader could not place.
+  expect(launches(words('rtk bypass grep -rn start_check skills/swarm/scripts/verify.py'), 'verify.py')).toBeUndefined()
+  expect(launches(words('rtk bypass grep -n board.py tests/*.py'), 'board.py')).toBeUndefined()
+  expect(launches(words('rtk bypass git status'), 'board.py')).toBeUndefined()
+  // the script's own index counts the two words it came behind, as a caller reading its statement words expects
+  expect(scriptIndex(words('rtk bypass python3 /p/board.py /r post coordinator briefly'), 'board.py')).toBe(3)
+  expect(launches(words('rtk bypass python3 /p/board.py /r approve accept'), 'board.py')).toBe('script')
+  // only `bypass` is read through: rtk's own subcommands run nothing this can place
+  expect(launches(words('rtk read /p/board.py'), 'board.py')).toBe('other')
+  expect(launches(words('rtk bypass'), 'board.py')).toBeUndefined()
+  expect(launches(words('rtk bypass --help board.py'), 'board.py')).toBe('other')
+  // a member reading the engine's own sources through it is no board command, and one running the board is judged
+  const worker = { role: 'worker', last_read_seq: 0 } as const
+  expect(actsAsAnother('rtk bypass grep -rn start_check skills/swarm/scripts/board.py', 'parser', worker)).toBeUndefined()
+  // one that runs the board through it is still refused: a wrapper in the name is never guessed at
+  expect(actsAsAnother('rtk bypass python3 /p/board.py /project/.swarm/demo approve accept', 'parser', worker)).toContain('checked only when')
+  // the write guard reads it too: a removal behind the wrapper removes its own target, and a read writes nothing
+  expect(bashWriteTargets('rtk bypass rm -rf src', '/project').trees).toEqual(['/project/src'])
+  expect(bashWriteTargets('rtk bypass rm -rf src', '/project').targets).toEqual(['/project/src'])
+  // `rtk proxy` is bypass's deprecated alias (`rtk bypass --help`): it runs the command it wraps the same way
+  expect(bashWriteTargets('rtk proxy rm -rf src', '/project').trees).toEqual(['/project/src'])
+  // what stands before the wrapper stays in place, and so does rtk's own valueless option
+  expect(bashWriteTargets('env T=1 rtk bypass rm -rf src', '/project').targets).toEqual(['/project/src'])
+  expect(bashWriteTargets('rtk bypass --skip-env rm -rf src', '/project').targets).toEqual(['/project/src'])
+  // every other rtk word hands its line to a tool of its own: refused, never read as writing nothing
+  for (const command of ['rtk recall 3f2a', 'rtk err rm -rf src', 'rtk git rm -rf src', 'rtk frobnicate rm -rf src']) {
+    expect([command, bashWriteTargets(command, '/project').unreadable]).toEqual([command, true])
+  }
+  // an option where the command should stand may take it as its value, so the words it runs are not readable
+  expect(bashWriteTargets('rtk bypass -e rm -rf src', '/project').unreadable).toBe(true)
+  // rtk's own help runs nothing, and neither does a wrapper that names no command
+  expect(bashWriteTargets('rtk --help', '/project').unreadable).toBe(false)
+  expect(bashWriteTargets('rtk bypass', '/project').unreadable).toBe(false)
+  // the readers that take a statement's command words read behind the wrapper as well
+  expect(runsCommit('rtk bypass git commit -m x')).toBe(true)
+  expect(runsCommit('rtk proxy git commit -m x')).toBe(true)
+  expect(runsCommit('rtk err git commit -m x')).toBe(true)
+  expect(runsInlineProgram('rtk bypass python3 -c "print(1)"')).toBe(true)
+  expect(runsInlineProgram('rtk err python3 -c "print(1)"')).toBe(true)
+  expect(runsVerifyChecks('rtk bypass python3 /p/verify.py /r /p gate')).toBe(true)
+  expect(runsVerifyChecks('rtk err python3 /p/verify.py /r /p gate')).toBe(true)
+  // an rtk form no reader can place names no target it can read
+  expect(bashWriteTargets('rtk recall rm -rf src', '/project').targets).toEqual([])
+})
+
+test('a card with nothing else to say names the member\'s state, and a working one what it is doing', () => {
+  // Every state the roster gives a member has a line: the row under "owns …" is never blank.
+  const statuses: MemberStatus[] = ['coordinating', 'idle', 'working', 'waiting', 'not in session', 'not started', 'failed', 'stopped', 'unreachable', 'killed', 'closed']
+  for (const status of statuses) expect([status, statusLine(status)]).toEqual([status, STATUS_LINES[status]])
+  // A working member says what its last tool call was doing, and the post that woke it.
+  for (const [mood, words] of Object.entries(MOOD_LINES)) expect([mood, statusLine('working', { mood })]).toEqual([mood, words])
+  expect(statusLine('working')).toBe('working')
+  expect(statusLine('working', { mood: 'sleep' })).toBe('working')
+  expect(statusLine('working', { mood: 'verify', nudged: 38 })).toBe('running checks · since #38')
+  // A retired member says where its work ended and why, as the roster kept them.
+  expect(statusLine('killed')).toBe('retired')
+  expect(statusLine('killed', { retiredAt: 12 })).toBe('retired')
+  expect(statusLine('killed', { why: 'milestone m1 accepted' })).toBe('retired (milestone m1 accepted)')
+  expect(statusLine('killed', { retiredAt: 12, why: 'milestone m1 accepted' })).toBe('retired after #12 (milestone m1 accepted)')
+  // A state this does not know says nothing rather than something wrong.
+  expect(statusLine('something else')).toBe('')
 })
 
 test('F23: a question mark before a long run of blanks is read in linear time', () => {

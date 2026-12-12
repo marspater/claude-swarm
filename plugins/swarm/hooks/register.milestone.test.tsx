@@ -1680,6 +1680,8 @@ test('member Bash write guard: a command named only when the line runs is refuse
 for (const [label, env, denial] of [
   ['an inherited GIT_DIR', { GIT_DIR: '/other/.git' }, 'environment sets GIT_DIR'],
   ['an inherited GIT_CONFIG_PARAMETERS', { GIT_CONFIG_PARAMETERS: "'core.worktree'='/other'" }, 'environment sets GIT_CONFIG_PARAMETERS'],
+  // It only stops Git's search upward: the repository, and the file a write names, are the same ones.
+  ['an inherited GIT_CEILING_DIRECTORIES', { GIT_CEILING_DIRECTORIES: '/project' }, undefined],
   ['no Git variable', {}, undefined],
   ['an environment it cannot read', undefined, "could not read the session's Git variables"],
 ] as const) {
@@ -1809,6 +1811,13 @@ test('member Bash write guard: a write through a folder reaches the files claime
   expect(await bash('mkdir -p src/dest')).toBeUndefined()
   expect(await bash('rm -rf src/free')).toBeUndefined()
   expect(await bash('cp a src/dest/b')).toBeUndefined()
+  // rtk's `bypass` wrapper changes nothing: the write it wraps is read as itself and its claim still owned
+  expect(await bash('rtk bypass rm -rf src')).toContain('claimed by @o (paths=src/dest/a)')
+  expect(await bash('rtk bypass cp a src/dest/a')).toContain('claimed by @o (paths=src/dest/a)')
+  // a git write behind it is refused as the git write it is
+  expect(await bash('rtk bypass git rm -rf src/dest/a')).toContain('instead')
+  expect(await bash('rtk bypass git checkout -- .')).toContain('instead')
+  expect(await bash('rtk bypass git add src/free/a')).toBeUndefined()
 })
 
 test('isolated member relative Bash writes resolve against its worktree and symlinked /tmp writes into repo are denied', async ($, on) => {
@@ -1939,7 +1948,8 @@ test('isolated member relative Bash writes resolve against its own worktree when
   await settle(clock, $)
   expect((await toolCall($, { tool: 'Bash', agentId: 'bob-1', command: 'touch src/bob/b.ts' })).deny).toBeUndefined()
   expect((await toolCall($, { tool: 'Bash', agentId: 'bob-1', command: 'touch src/alice/b.ts' })).deny).toContain('--ask --needs=src/alice/b.ts')
-  expect((await toolCall($, { tool: 'Bash', agentId: 'bob-1', command: 'touch /project/.claude/worktrees/lead/src/bob/b.ts' })).deny).toContain('isolated to its own worktree')
+  // The lead's worktree is read from the project now, not from the shell: it is another member's worktree.
+  expect((await toolCall($, { tool: 'Bash', agentId: 'bob-1', command: 'touch /project/.claude/worktrees/lead/src/bob/b.ts' })).deny).toContain('an isolated member edits only its own')
 })
 
 for (const [window, fireAt] of [[200_000, 150_000], [1_000_000, 180_000]] as const) {
