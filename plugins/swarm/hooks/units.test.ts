@@ -3735,7 +3735,9 @@ test('bashWriteTargets: a line that only reads a file it cannot see is unreadabl
     expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
   }
   // A `.` operand of another command, a script run by name and a plain word stay read as before.
-  for (const [command, targets] of [['find . -delete', ['/project/.']], ['./run.sh', []], ['echo a . b', []], ['grep -r . src', []]] as const) {
+  // A startup-file name only searched for or printed is no file the shell reads.
+  for (const [command, targets] of [['find . -delete', ['/project/.']], ['./run.sh', []], ['echo a . b', []], ['grep -r . src', []],
+    ["rg 'ENV=' src", []], ['echo BASH_ENV=x', []], ['grep -- --rcfile x', []], ['printenv ENV', []]] as const) {
     const got = bashWriteTargets(command, '/project')
     expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
     expect([command, 'targets', got.targets]).toEqual([command, 'targets', targets])

@@ -2,7 +2,7 @@
 // as the shell runs it. Needs the engine only for the file system and git.
 import type { EngineInterface } from 'claude-code'
 
-import { ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMAND_CAP, COMMITTING, isOverlong, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, QUOTED_CHAR, QUOTED_LITERALS, guardedQuoteEnd, RUNNERS, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, suCommand, STARTUP_ENV, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
+import { ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMAND_CAP, COMMITTING, isOverlong, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, QUOTED_CHAR, QUOTED_LITERALS, guardedQuoteEnd, RUNNERS, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, suCommand, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
 import { pathCovers, type Roster } from './roster'
 
 export function normalizePath(p: string): string {
@@ -1564,6 +1564,10 @@ const GIT_COMMAND = 'git'
 // A start-up file named to a shell, which it reads before the command: `bash --rcfile x`, `--init-file=x`; not `--rcfiles`.
 // https://regex101.com/?flavor=javascript&regex=--%28%3F%3Arcfile%7Cinit-file%29%28%3F%21%5B%5Cw-%5D%29&flags=gm&testString=bash%20--rcfile%20x%0Abash%20--init-file%3Dx%0Abash%20--rcfiles
 const STARTUP_FILE = /--(?:rcfile|init-file)(?![\w-])/
+// A startup-file variable set by a word: "BASH_ENV=x", "ENV=x", "BASH_ENV" (as `export` names it); rejects "MY_ENV=1"
+// and "ENVIRONMENT=x".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3ABASH_%29%3FENV%28%3F%3A%3D%7C%24%29&flags=gm&testString=BASH_ENV%3Dx%0AENV%3Dx%0ABASH_ENV%0AMY_ENV%3D1%0AENVIRONMENT%3Dx
+const STARTUP_VARIABLE = /^(?:BASH_)?ENV(?:=|$)/
 // The commands that read a file into the shell that runs them: `source x` and `. x`, which may `cd` or redefine anything.
 const SOURCE_COMMANDS: ReadonlySet<string> = new Set(['source', '.'])
 // A shell expansion in a word: matches "$cmd" and "`x`"; rejects "git rm a".
@@ -1597,14 +1601,16 @@ const BUILT_VARIABLES: readonly BuiltVariable[] = [
  * BASH_ENV or ENV file, or a start-up file named to a shell. A `.` operand of another command (`find . -delete`) is none.
  */
 function readsUnseenFile(script: string): boolean {
-  const decoded = shellWords(script).join(' ')
-  if (STARTUP_ENV.test(script) || STARTUP_ENV.test(decoded) || STARTUP_FILE.test(script) || STARTUP_FILE.test(decoded)) return true
   return scanShell(script).some(stmt => {
     const words = withoutRedirects(shellWords(unwrap(stmt.text, true).text)).words
-    return SOURCE_COMMANDS.has(baseName(words[executableIndex(words)] ?? ''))
+    const at = executableIndex(words)
+    const name = baseName(words[at] ?? '')
+    if (SOURCE_COMMANDS.has(name)) return true
+    // A BASH_ENV or ENV the line sets: before the command (`BASH_ENV=x bash`, `env ENV=x sh`) or by a builtin (`export`).
+    if (words.some((word, k) => (k < at || SETS_NAMED.has(name)) && STARTUP_VARIABLE.test(word))) return true
+    return SHELLS.test(name) && words.slice(at + 1).some(word => STARTUP_FILE.test(word))
   })
-}
-/**
+}/**
  * Whether SCRIPT may change the environment in a way no word of it names: a variable set under a built name, or a file
  * read that may set any. Read off the text as typed and as its words decode (`"sou"rce x`).
  */
