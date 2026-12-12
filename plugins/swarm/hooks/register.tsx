@@ -13,7 +13,7 @@ import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, secti
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
-import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount } from './view'
+import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
 import { boardAnswer, boardCommand, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { countRender, forgetRenders, noteRenderCause } from './render-log'
 import { sameSnapshot } from './snapshot'
@@ -250,6 +250,8 @@ let seen = ''
 let seenBoard = ''
 // The poll's last drawn report and checks' words, with the key and board it read them under.
 let seenAsked = ''
+// The checks' words as the pane last drew them: their age is read off the clock, so it changes with no snapshot to write.
+let seenLabel = ''
 let seenRoster = ''
 let boardStat: { dir: string; size: number; mtimeMs: number; content: string } | undefined
 let snapshot: Swarm | undefined
@@ -840,7 +842,7 @@ function resetMonitoring(): void {
   appliedRev = 0
   syncedRev = 0
   stepped.unbind()
-  seen = seenBoard = seenAsked = seenRoster = activity = idleTold = spawnTold = bgWarnedRun = compactionDecision = ''
+  seen = seenBoard = seenAsked = seenLabel = seenRoster = activity = idleTold = spawnTold = bgWarnedRun = compactionDecision = ''
   if (engineCloseTold !== closedRun) engineCloseTold = ''
   boundaryAsked = boundaryFailed = boundaryWoken = ''
   boundaryNextFailed = undefined
@@ -2218,8 +2220,15 @@ async function refresh($: EngineInterface): Promise<void> {
           return
         }
         // A snapshot the pane already draws is nothing to draw again, and every draw makes the app's images anew: a
-        // poll that read the same board as the one before writes nothing.
+        // poll that read the same board as the one before writes nothing. The checks' age is the exception: it is read
+        // off the clock at the draw, so its words change under an equal snapshot and the pane is redrawn for them.
+        const label = checkLabel(next, now)
         if (!sameSnapshot(previous, next)) await update($, swarm, () => next)
+        else if (label !== seenLabel) {
+          noteRenderCause('clock')
+          void $.ui.invalidate('ui.render')
+        }
+        seenLabel = label
         seen = key
         seenBoard = board
         snapshot = full
@@ -6483,7 +6492,7 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
     if (e.surface === 'terminal' || e.props.isSummary || !DEPLOYED.test(e.props.text) || !(await read($, run))) return next(e)
-    const { Box, Text, Button, Svg } = $.ui.resolve(e)
+    const { Box, Text, Button } = $.ui.resolve(e)
     const reply = await next(e)
     const shown = await read($, swarm)
     const state = emblemStateOf(shown)
@@ -6513,9 +6522,7 @@ export const register: Register = on => {
           paddingY="xs"
         >
           <Box flexDirection="row" alignItems="center" columnGap="sm" flexShrink={1} minWidth={0}>
-            <Box flexShrink={0}>
-              <Svg source={swarmEmblem(state, emblemOffset)} alt="Swarm" width={20} height={20} />
-            </Box>
+            {imageSlot($, e, { source: swarmEmblem(state, emblemOffset), alt: 'Swarm', width: 20, height: 20 })}
             <Box flexDirection="column" flexShrink={1} minWidth={0}>
               <Text weight="semibold" color={shown.isClosed ? undefined : 'claude'} wrap="truncate-end">Swarm Board</Text>
               <Text size="caption" dimColor wrap="truncate-end">{subtitle}</Text>
@@ -6543,7 +6550,7 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column" borderStyle="round" borderColor="claude" borderDimColor paddingX="sm" paddingY="xs" gap="xs">
         <Box flexDirection="row" alignItems="center" columnGap="xs" minWidth={0}>
-          {Emblem && <Box flexShrink={0}><Emblem source={swarmEmblem('coordinating')} alt="Swarm" width={16} height={16} /></Box>}
+          {Emblem && imageSlot($, e, { source: swarmEmblem('coordinating'), alt: 'Swarm', width: 16, height: 16 })}
           <Box flexShrink={1} minWidth={0}>
             <Text dimColor wrap="truncate-end">
               <Text weight="semibold" color="claude">Swarm</Text>
@@ -6589,7 +6596,7 @@ export const register: Register = on => {
         paddingY="xs"
       >
         <Box flexDirection="row" alignItems="center" columnGap="sm" flexShrink={1} minWidth={0}>
-          {Emblem && <Box flexShrink={0}><Emblem source={swarmEmblem(state, emblemOffset)} alt="Swarm" width={20} height={20} /></Box>}
+          {Emblem && imageSlot($, e, { source: swarmEmblem(state, emblemOffset), alt: 'Swarm', width: 20, height: 20 })}
           <Box flexDirection="column" flexShrink={1} minWidth={0}>
             <Text wrap="truncate-end">
               <Text weight="semibold" color={isShown && !shown.isClosed ? 'claude' : undefined}>Swarm Board</Text>
@@ -6658,7 +6665,7 @@ export const register: Register = on => {
       const state = emblemStateOf(shown)
       return (
         <Box flexDirection="row" columnGap="xs" alignItems="center">
-          {HeaderArt && <Box flexShrink={0}><HeaderArt source={swarmEmblem(state, phase(slot('widget'), shown.dir, state, now))} alt="Swarm" width={16} height={16} /></Box>}
+          {HeaderArt && imageSlot($, e, { source: swarmEmblem(state, phase(slot('widget'), shown.dir, state, now)), alt: 'Swarm', width: 16, height: 16 })}
           <Text weight="semibold">Swarm Board</Text>
           {shown.dir === '' ? (
             <Text dimColor>No swarm</Text>
@@ -6737,7 +6744,7 @@ export const register: Register = on => {
           paddingX="md"
           paddingY="md"
         >
-          {HeaderArt && <HeaderArt key="hive" source={hiveArt('sleep', hiveOffset)} alt="Sleeping bees" width={hiveWidth} height={hiveHeight} />}
+          {HeaderArt && imageSlot($, e, { key: 'hive', source: hiveArt('sleep', hiveOffset), alt: 'Sleeping bees', width: hiveWidth, height: hiveHeight })}
           <Text size="heading" weight="semibold" color={error ? 'warning' : undefined}>{error || 'No swarm in this project'}</Text>
           {!error && <Text dimColor>Start one with /swarm:swarm and a task.</Text>}
         </Box>
@@ -6878,7 +6885,7 @@ export const register: Register = on => {
       const maxDigits = Math.max(1, ...visibleEdges.map(([, c]) => String(c).length))
       return edges.size === 0 ? (
         <Box flexDirection="row" alignItems="center" columnGap="xs" borderStyle="round" borderColor="subtle" borderDimColor paddingX="sm" paddingY="xs" minWidth={0}>
-          {HeaderArt && <Box flexShrink={0}><HeaderArt source={semanticIcon('info')} alt="Info" width={12} height={12} /></Box>}
+          {HeaderArt && imageSlot($, e, { source: semanticIcon('info'), alt: 'Info', width: 12, height: 12 })}
           <Box flexShrink={1} minWidth={0}>
             <Text dimColor>No mentions yet.</Text>
           </Box>
@@ -7082,7 +7089,7 @@ export const register: Register = on => {
             {historyControls}
             <Box flexDirection="column" gap="xs" marginTop={compose || shown.posts.length > 0 ? undefined : 'sm'} borderStyle="round" borderColor={browsed?.boardUnavailable ? 'warning' : 'subtle'} borderDimColor paddingX="sm" paddingY="xs" minWidth={0}>
               <Box flexDirection="row" alignItems="center" columnGap="xs" minWidth={0}>
-                {HeaderArt && <Box flexShrink={0}><HeaderArt source={semanticIcon(browsed?.boardUnavailable ? 'warn' : 'info')} alt={browsed?.boardUnavailable ? 'Unavailable' : 'Info'} width={12} height={12} /></Box>}
+                {HeaderArt && imageSlot($, e, { source: semanticIcon(browsed?.boardUnavailable ? 'warn' : 'info'), alt: browsed?.boardUnavailable ? 'Unavailable' : 'Info', width: 12, height: 12 })}
                 <Box flexShrink={1} minWidth={0}>
                   <Text dimColor>{shown.posts.length > 0 ? 'No posts match the filter.' : browsed?.boardUnavailable ? 'Board data unavailable: its board could not be read.' : 'No posts yet.'}</Text>
                 </Box>
@@ -7163,9 +7170,7 @@ export const register: Register = on => {
                   <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" columnGap="sm" minWidth={0}>
                     <Box flexDirection="row" alignItems="center" columnGap="xs" flexWrap="wrap" minWidth={0}>
                       {HeaderArt ? (
-                        <Box flexShrink={0}>
-                          <HeaderArt source={memberHex(memberAccents[hueOf(post.agent)], memberOf(post.agent)?.role === 'coordinator')} alt={post.agent} width={12} height={12} />
-                        </Box>
+                        imageSlot($, e, { source: memberHex(memberAccents[hueOf(post.agent)], memberOf(post.agent)?.role === 'coordinator'), alt: post.agent, width: 12, height: 12 })
                       ) : (
                         <Text color={hueOf(post.agent)}>{memberOf(post.agent)?.role === 'coordinator' ? '⬢' : '⬡'}</Text>
                       )}
@@ -7188,7 +7193,7 @@ export const register: Register = on => {
                       })}
                       {kind !== undefined && (
                         <Box flexDirection="row" alignItems="center" columnGap="xs">
-                          {HeaderArt && <Box flexShrink={0}><HeaderArt source={semanticIcon(verdictIconOf(kind.label))} alt={kind.label} width={12} height={12} /></Box>}
+                          {HeaderArt && imageSlot($, e, { source: semanticIcon(verdictIconOf(kind.label)), alt: kind.label, width: 12, height: 12 })}
                           <Text size="caption" weight="semibold" color={kind.color}>{kind.covered?.length ? `${kind.label} · ${kind.covered.map(name => `@${name}`).join(' ')}` : kind.label}</Text>
                         </Box>
                       )}
@@ -7259,7 +7264,7 @@ export const register: Register = on => {
       body = shown.attention.length === 0 ? (
         <Box flexDirection="column" gap="xs" marginTop="sm" borderStyle="round" borderColor={isAttentionIssue ? 'warning' : 'subtle'} borderDimColor paddingX="sm" paddingY="xs" minWidth={0}>
           <Box flexDirection="row" alignItems="center" columnGap="xs" minWidth={0}>
-            {HeaderArt && <Box flexShrink={0}><HeaderArt source={semanticIcon(isAttentionIssue ? 'warn' : 'pass')} alt={isAttentionIssue ? 'Unavailable' : 'All clear'} width={12} height={12} /></Box>}
+            {HeaderArt && imageSlot($, e, { source: semanticIcon(isAttentionIssue ? 'warn' : 'pass'), alt: isAttentionIssue ? 'Unavailable' : 'All clear', width: 12, height: 12 })}
             <Box flexShrink={1} minWidth={0}>
               <Text dimColor>{!shown.attentionUnavailable ? 'Nothing needs attention.' : browsed ? 'Attention details unavailable for this run.' : 'Attention details unavailable. Swarm will retry.'}</Text>
             </Box>
@@ -7302,7 +7307,7 @@ export const register: Register = on => {
             >
               <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap="sm" minWidth={0}>
                 <Box flexDirection="row" alignItems="center" columnGap="xs" flexShrink={1} minWidth={0}>
-                  {HeaderArt && <Box flexShrink={0}><HeaderArt source={semanticIcon(attentionIconOf(item.kind, itemTone))} alt={formatAttentionKind(item.kind)} width={12} height={12} /></Box>}
+                  {HeaderArt && imageSlot($, e, { source: semanticIcon(attentionIconOf(item.kind, itemTone)), alt: formatAttentionKind(item.kind), width: 12, height: 12 })}
                   <Text size="caption" weight="semibold" color={itemTone} wrap="truncate-end">{formatAttentionKind(item.kind)}</Text>
                 </Box>
                 {item.seq > 0 && <Text size="caption" dimColor tabular>{`#${item.seq}`}</Text>}
@@ -7432,9 +7437,7 @@ export const register: Register = on => {
               {pillButton($, e, { key: 'talk-back', label: '‹ Members', onPress: () => { closeTalk($); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) } })}
               {member && (
                 HeaderArt ? (
-                  <Box flexShrink={0}>
-                    <HeaderArt source={statusDot(talkStatus, memberOffset, open.name)} alt={talkStatus} width={12} height={12} />
-                  </Box>
+                  imageSlot($, e, { source: statusDot(talkStatus, memberOffset, open.name), alt: talkStatus, width: 12, height: 12 })
                 ) : member.status !== 'closed' ? (
                   <Text color={statusInk(talkStatus)}>{terminalStatusGlyph(member.status, talkPaused)}</Text>
                 ) : null
@@ -7450,7 +7453,7 @@ export const register: Register = on => {
           </Box>
           {open.rows.length === 0 ? (
             <Box flexDirection="row" alignItems="center" columnGap="xs" borderStyle="round" borderColor="subtle" borderDimColor paddingX="sm" paddingY="xs" minWidth={0}>
-              {HeaderArt && <Box flexShrink={0}><HeaderArt source={semanticIcon('info')} alt="Info" width={12} height={12} /></Box>}
+              {HeaderArt && imageSlot($, e, { source: semanticIcon('info'), alt: 'Info', width: 12, height: 12 })}
               <Box flexShrink={1} minWidth={0}>
                 <Text dimColor>Nothing said yet.</Text>
               </Box>
@@ -7566,9 +7569,7 @@ export const register: Register = on => {
         const status = (
           <Box flexDirection="row" alignItems={isCompact ? 'flex-start' : 'center'} columnGap="xs" minWidth={0}>
             {HeaderArt ? (
-              <Box flexShrink={0}>
-                <HeaderArt source={statusDot(effectiveStatus, motionOffset, member.name)} alt={effectiveStatus} width={12} height={12} />
-              </Box>
+              imageSlot($, e, { source: statusDot(effectiveStatus, motionOffset, member.name), alt: effectiveStatus, width: 12, height: 12 })
             ) : member.status === 'closed' ? null : <Text color={statusColor}>{terminalStatusGlyph(member.status, memberPaused)}</Text>}
             <Box flexShrink={1} minWidth={0}>
               <Text tabular size={HeaderArt ? 'caption' : undefined} wrap={isCompact ? 'wrap' : 'truncate-end'}>
@@ -7602,9 +7603,7 @@ export const register: Register = on => {
 
         const footerStatus = showFooterDetail ? (
           <Box key={`detail-${member.name}`} flexDirection="row" alignItems="center" columnGap="xs" flexShrink={1} minWidth={0}>
-            <Box flexShrink={0}>
-              <HeaderArt source={semanticIcon(detailIcon)} alt={shownDetail} width={12} height={12} />
-            </Box>
+            {imageSlot($, e, { source: semanticIcon(detailIcon), alt: shownDetail, width: 12, height: 12 })}
             <Text size="caption" weight="semibold" color={detailColor} dimColor={member.status === 'closed' && detailColor === undefined} wrap="truncate-end">
               {shownDetail}
             </Text>
@@ -7635,7 +7634,7 @@ export const register: Register = on => {
                   {stackIdentity && <Text size="caption" dimColor wrap="truncate-end">{meta || '\u00a0'}</Text>}
                   {status}
                 </Box>
-                <Box key={`bee-${member.name}`} flexShrink={0} paddingRight="xs">
+                <Box key={`bee-${member.name}`} flexShrink={0} paddingRight="xs" {...slotFloors(beeWidth, beeHeight)}>
                   <HeaderArt
                     source={memberBee(accent, member.status, motionOffset, member.name, memberPaused, member.role === 'coordinator')}
                     alt={`Bee for ${member.name}`}
@@ -7724,7 +7723,7 @@ export const register: Register = on => {
           )}
           {shown.members.length === 0 ? (
             <Box flexDirection="row" alignItems="center" columnGap="xs" borderStyle="round" borderColor="subtle" borderDimColor paddingX="sm" paddingY="xs" minWidth={0}>
-              {HeaderArt && <Box flexShrink={0}><HeaderArt source={semanticIcon('info')} alt="Info" width={12} height={12} /></Box>}
+              {HeaderArt && imageSlot($, e, { source: semanticIcon('info'), alt: 'Info', width: 12, height: 12 })}
               <Box flexShrink={1} minWidth={0}>
                 <Text dimColor>No members registered yet.</Text>
               </Box>
@@ -7732,7 +7731,7 @@ export const register: Register = on => {
           ) : visibleGroups.length === 0 ? (
             <Box flexDirection="row" alignItems="center" justifyContent="space-between" flexWrap="wrap" columnGap="sm" rowGap="xs" borderStyle="round" borderColor="subtle" borderDimColor paddingX="sm" paddingY="xs" minWidth={0}>
               <Box flexDirection="row" alignItems="center" columnGap="xs" flexShrink={1} minWidth={0}>
-                {HeaderArt && <Box flexShrink={0}><HeaderArt source={semanticIcon('info')} alt="Info" width={12} height={12} /></Box>}
+                {HeaderArt && imageSlot($, e, { source: semanticIcon('info'), alt: 'Info', width: 12, height: 12 })}
                 <Box flexShrink={1} minWidth={0}>
                   <Text dimColor>All members are inactive.</Text>
                 </Box>
@@ -7752,11 +7751,7 @@ export const register: Register = on => {
                 <Box key={title} flexDirection="column" gap="xs">
                   <Box flexDirection="row" justifyContent="space-between" alignItems="center" columnGap="sm" rowGap="xs" flexWrap="wrap" minWidth={0}>
                     <Box flexDirection="row" alignItems="center" columnGap="xs" minWidth={0}>
-                      {HeaderArt && (
-                        <Box flexShrink={0}>
-                          <HeaderArt source={sectionHex(groupTone[title] ?? 'inactive')} alt={title} width={12} height={12} />
-                        </Box>
-                      )}
+                      {HeaderArt && imageSlot($, e, { source: sectionHex(groupTone[title] ?? 'inactive'), alt: title, width: 12, height: 12 })}
                       <Text size="caption" weight="semibold" dimColor tabular>{`${title} · ${list.length}`}</Text>
                     </Box>
                   </Box>
@@ -7773,7 +7768,7 @@ export const register: Register = on => {
       body = (
         <Box flexDirection="column" gap="xs" marginTop="sm" borderStyle="round" borderColor={browsed?.boardUnavailable ? 'warning' : 'subtle'} borderDimColor paddingX="sm" paddingY="xs" minWidth={0}>
           <Box flexDirection="row" alignItems="center" columnGap="xs" minWidth={0}>
-            {HeaderArt && <Box flexShrink={0}><HeaderArt source={semanticIcon(browsed?.boardUnavailable ? 'warn' : 'info')} alt={browsed?.boardUnavailable ? 'Unavailable' : 'Info'} width={12} height={12} /></Box>}
+            {HeaderArt && imageSlot($, e, { source: semanticIcon(browsed?.boardUnavailable ? 'warn' : 'info'), alt: browsed?.boardUnavailable ? 'Unavailable' : 'Info', width: 12, height: 12 })}
             <Box flexShrink={1} minWidth={0}>
               <Text dimColor>{browsed?.boardUnavailable ? 'Board data unavailable: its board could not be read.' : 'No posts yet.'}</Text>
             </Box>
@@ -7986,7 +7981,7 @@ export const register: Register = on => {
         <Box flexDirection="row" alignItems="center" columnGap="sm" minWidth={0}>
           {/* A narrow pane gives the title the hive's room while keeping exact integer pixel scaling (1x or 2x).
               The host clamps no lines, so a title longer than two lines of its column is cut at a word. */}
-          {HeaderArt && <Box flexShrink={0}><HeaderArt key="hive" source={hiveArt(mood, hiveOffset)} alt={`Swarm hive: ${shown.mood ?? 'sleep'}`} width={hiveWidth} height={hiveHeight} /></Box>}
+          {HeaderArt && imageSlot($, e, { key: 'hive', source: hiveArt(mood, hiveOffset), alt: `Swarm hive: ${shown.mood ?? 'sleep'}`, width: hiveWidth, height: hiveHeight })}
           <Box flexDirection="column" gap="xs" flexGrow={1} flexShrink={1} minWidth={0}>
             <Text size="heading" weight="semibold" wrap="wrap">{isTitleCut && titleOpen !== shown.dir ? clip(shown.title, titleRoom) : shown.title}</Text>
             {isTitleCut && (
@@ -8017,14 +8012,12 @@ export const register: Register = on => {
             {pauseReason && <Text size="caption" color="warning" wrap="wrap">{pauseReason}</Text>}
             {HeaderArt && shown.budget > 0 && (
               <Box flexDirection="row" alignItems="center" columnGap="xs">
-                <Box flexShrink={0}>
-                  <HeaderArt
-                    source={progressBar(budgetRatio, budgetTone, isHeaderLive && total > 0, budgetOffset, budgetBarWidth, total > 0 && !shown.isClosed)}
-                    alt={`Token budget ${Math.round(budgetRatio * 100)}%`}
-                    width={budgetBarWidth}
-                    height={6}
-                  />
-                </Box>
+                {imageSlot($, e, {
+                  source: progressBar(budgetRatio, budgetTone, isHeaderLive && total > 0, budgetOffset, budgetBarWidth, total > 0 && !shown.isClosed),
+                  alt: `Token budget ${Math.round(budgetRatio * 100)}%`,
+                  width: budgetBarWidth,
+                  height: 6,
+                })}
                 <Text size="caption" color={budgetRatio >= 0.9 ? 'error' : budgetRatio >= 0.75 ? 'warning' : undefined} dimColor={budgetRatio < 0.75} tabular>
                   {`${Math.round(budgetRatio * 100)}%`}
                 </Text>
@@ -8034,7 +8027,7 @@ export const register: Register = on => {
         </Box>
         {error && (
           <Box flexDirection="row" alignItems="center" columnGap="xs" marginTop="xs" borderStyle="round" borderColor="warning" borderDimColor paddingX="sm" paddingY="xs" minWidth={0}>
-            {HeaderArt && <Box flexShrink={0}><HeaderArt source={semanticIcon('warn')} alt="Warning" width={12} height={12} /></Box>}
+            {HeaderArt && imageSlot($, e, { source: semanticIcon('warn'), alt: 'Warning', width: 12, height: 12 })}
             <Box flexShrink={1} minWidth={0}><Text color="warning">{error}</Text></Box>
           </Box>
         )}
@@ -8066,7 +8059,7 @@ export const register: Register = on => {
         </Box>
         {HeaderArt && (
           <Box marginTop="xs" alignItems="center">
-            <HeaderArt source={hexDivider(dividerWidth)} alt="Section divider" width={dividerWidth} height={9} />
+            {imageSlot($, e, { source: hexDivider(dividerWidth), alt: 'Section divider', width: dividerWidth, height: 9 })}
           </Box>
         )}
         <Box key="tab-bar" flexDirection="row" gap="xs" flexWrap="wrap" marginTop="sm" {...(e.surface === 'terminal' ? {} : TAB_BAR)}>

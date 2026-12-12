@@ -359,6 +359,39 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
   await ui.unmount()
 })
 
+test('an image keeps the room of its slot when the drawing beneath it changes', async ($, on) => {
+  demoPane(on, () => BOARD, () => ROSTER)
+  let parserStatus = 'idle'
+  on('agent.list', () => ({
+    value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: parserStatus }] as never,
+  }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  type Row = { type: string; key?: string; props: Record<string, unknown>; children?: Row[] }
+  // The hive: an image whose drawing changes with what the run is doing, inside a slot that must not.
+  const hiveSlot = async () => (await ui.find({ key: 'hive' })) as Row | undefined
+  const asleep = await hiveSlot()
+  expect(asleep?.type).toBe('Box')
+  expect(asleep?.props.minHeight).toBeGreaterThan(0)
+  expect(asleep?.props.minWidth).toBeGreaterThan(0)
+  const sleeping = asleep?.children?.[0]
+  expect(sleeping?.type).toBe('Svg')
+  // A member working draws another hive, and the slot holds the size it was drawn at.
+  parserStatus = 'running'
+  await clock.advance(2000)
+  await ui.redraw(PANE.props)
+  const awake = await hiveSlot()
+  expect(awake?.props).toMatchObject({ minWidth: asleep?.props.minWidth, minHeight: asleep?.props.minHeight })
+  const waking = awake?.children?.[0]
+  expect(waking?.type).toBe('Svg')
+  expect(waking?.props).toMatchObject({ width: sleeping?.props.width, height: sleeping?.props.height })
+  expect(waking?.props.source).not.toBe(sleeping?.props.source)
+  await ui.unmount()
+})
+
 test('the live graph holds a status change while a packet is in flight', async ($, on) => {
   let board = BOARD
   demoPane(on, () => board, () => ROSTER)
