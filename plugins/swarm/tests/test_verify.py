@@ -675,6 +675,32 @@ class VerifyRegressions(unittest.TestCase):
             again = run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready")
             assert "START CHECK passes: `true`" in again, "a skip for a busy folder was kept: " + again
 
+    def test_a_woken_writer_may_be_editing_again_after_its_ready(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "woken", "init", "Woken",
+                             "detached_checks=off").strip())
+            post = [sys.executable, SCRIPTS / "board.py", board]
+            gate = [sys.executable, "-B", str(SCRIPTS / "verify.py"), str(board), str(proj)]
+            sys.path.insert(0, str(SCRIPTS))
+            import verify  # noqa: E402
+            run(*post, "member", "w", "paths=src", "id=a1")
+            run(*post, "ready", "w", text="done")
+            # Seen in review: a note after its READY is the ordinary "fix this now", and the probe then measured the
+            # member's own edit as the check's output.
+            run(*post, "post", "coordinator", text="@w the parser test still fails; fix it")
+            said = run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready")
+            assert "START CHECK not run: `true`: %s" % verify.START_BUSY in said, said
+            # Its own REVISE is that word too, with nothing addressed to it since.
+            run(*post, "revise", "w", text="redoing the parse")
+            again = run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready")
+            assert "START CHECK not run: `true`: %s" % verify.START_BUSY in again, again
+            # Its closing words end it: a member that handed back edits nothing more, so the probe measures the folder.
+            run(*post, "post", "w", "--handback", text="nothing left in my scope")
+            done = run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready")
+            assert "START CHECK passes: `true`" in done, done
+
     def test_a_claimed_file_a_member_edits_is_never_taken_for_a_probe_output(self):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()

@@ -2604,15 +2604,28 @@ START_BUSY = "a member may be editing the folder now"
 
 
 def may_be_editing(name, member, posts):
-    """Whether MEMBER may be editing the shared checkout now: a writer with an agent, neither killed nor paused, and no
-    READY of its own since the post that assigned it. Roster fields and post kinds only, never a post's words."""
+    """Whether MEMBER may be editing the shared checkout now: a writer with an agent, neither killed nor paused, that
+    has not reported READY since it was last started, woken or revised. Roster fields and post kinds only, never a
+    post's words. A wake after its READY is the ordinary "fix this now" and it edits again; so does its own REVISE. A
+    false positive costs one plan the probe it would have measured, which the next plan measures again."""
     if name == COORDINATOR or not writes(member) or member.get("isolated") == "1":
         return False
     if not member.get("id") or member.get("killed") or member.get("paused"):
         return False
     start = member.get("assigned_at", 0)
-    return not any(post.get("kind") == "ready" and post.get("seq", 0) > start
-                   and post.get("subject", post.get("agent")) == name for post in posts)
+    said = [post for post in posts if post.get("seq", 0) > start and post.get("agent") == name]
+    # Its closing words are its last: a member that handed back takes no further edit in this scope.
+    if said and said[-1].get("handback"):
+        return False
+    # Its latest own word was not a READY: a REVISE or a note leaves it where it may still be working.
+    if said and said[-1].get("kind") != "ready":
+        return True
+    readies = [post for post in said if post.get("kind") == "ready"]
+    if not readies:
+        return True
+    # Anything addressed to it since that READY is a wake it has not answered yet, as `unread_of` reads one.
+    since = readies[-1].get("seq", 0)
+    return any(post.get("seq", 0) > since and name in (post.get("to") or ()) for post in posts)
 
 
 def roster_claims(run):
