@@ -4283,6 +4283,26 @@ def model_lines(log, members, keys, ran, cell):
     return lines
 
 
+def pre_run_line(log):
+    """The lines under Usage for what the coordinator spent before the run began: the charges of its first turn that
+    named no model. A turn's end bills what its steps did not report, so the planning it did before `init` opened the
+    run is exactly a charge no step of the run reported — the one the board records without a model id. Nothing when
+    its first turn reported each charge under a model, and nothing from the turns after it: those were spent inside
+    the run."""
+    spent, count = 0, 0
+    for entry in log:
+        if entry["kind"] == "coordinator-turn":
+            break  # the first turn ended: what follows is the run's own work
+        if entry["kind"] == "step" and entry.get("actor") == COORDINATOR and not entry.get("model"):
+            count += 1
+            spent += entry["charged"] if type(entry.get("charged")) is int else 0
+    if not count:
+        return []
+    return ["Before the run: the coordinator's first turn holds %d charge(s) with no model id, %s tokens in all — the part "
+            "of that turn no step of the run reported, which is its planning before `init` opened the run. Counted once, "
+            "in the rows above." % (count, f"{spent:,}"), ""]
+
+
 def peeked_line(through: int, new: int, remaining: int) -> str:
     """The last line of `read coordinator --peek`, which the hooks read (PEEKED in hooks/text.ts; parity `peeked`)."""
     return "peeked through=%d new=%d remaining=%d" % (through, new, remaining)
@@ -8430,6 +8450,7 @@ def main(argv):
                             "@" + name, "coordinator" if name == COORDINATOR else kind_of(member), wake,
                             *(f"{n:,}" for n in row), charged)))
                 lines.append("")
+                lines += pre_run_line(events_of(d))
             log = events_of(d)
             lines += model_lines(log, members, keys, ran, cell)
             # The advisor answers on its own model, inside a member's step: no roster row and no family limit of the
