@@ -3023,6 +3023,35 @@ test('an advisor on the member\'s own model is logged with the reason, and a ste
   expect(advisorLines.at(-1)).toEqual({ member: 'parser', model: 'claude-sonnet-5-5', seconds: 1 })
 })
 
+test('a turn\'s end charge names the model the host reported, and its retry names it again', async ($, on) => {
+  const state = { title: 'Demo swarm', usage: { tokens: {} as Record<string, number> }, members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  const endModels: string[] = []
+  // The turn's end is billed as one `step`: what it names here is the model the board's Models section prints.
+  let isLost = true
+  on('process.run', (_, e) => {
+    if (e.argv[3] !== 'account') return answer(board(e))
+    // Seen live: a charge whose answer never arrived is owed again, and the retry reports the same step line.
+    if (isLost) {
+      isLost = false
+      return { value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    endModels.push(String(e.argv[8] ?? ''))
+    return answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false }))
+  })
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({ value: [] as never }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const usage = (model: string, input_tokens: number) => ({ model, input_tokens, output_tokens: 3, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 })
+  await $.turn.start({ text: 'work', turnId: 'lost' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId: 'lost', usage: usage('claude-opus-5-5', 10) })
+  await $.turn.start({ text: 'work', turnId: 'next' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId: 'next', usage: usage('claude-sonnet-5-5', 5) })
+  // its own end first, then the turn the board never took, under that turn's own model
+  expect(endModels).toEqual(['claude-sonnet-5-5', 'claude-opus-5-5'])
+})
+
 // A post's `ask` decides whether it needs the coordinator now: a FINDING that asks with no question mark wakes it after
 // the short grace, and one whose words hold a question but that asks nothing waits as routine. Each wake is logged.
 // A post with `ask` is a report by its `kind` alone: a plain post that only starts with FINDING wakes it as any post.
