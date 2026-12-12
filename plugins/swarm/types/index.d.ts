@@ -141,8 +141,10 @@ export interface OpenGate {
 
 export type MemberStatus =
   | 'coordinating'
+  | 'idle'
   | 'working'
   | 'waiting'
+  | 'not in session'
   | 'not started'
   | 'failed'
   | 'stopped'
@@ -164,7 +166,7 @@ export type Member = {
   /** The members whose READY it waits for, and what it owns, as the roster records them. */
   depends: string[]
   owns: string
-  /** `coordinating`, `working`, `waiting`, `not started`, `failed`, `stopped` (its agent was killed while it is still on the roster), `unreachable`, `killed` (retired), or in a closed run `closed` (there at the close). */
+  /** `coordinating` (in a turn) or `idle` (between turns) for the coordinator; for a member `working`, `waiting` (its agent ended), `not in session` (this session lists no agent of its), `not started`, `failed`, `stopped` (its agent was killed while it is still on the roster), `unreachable`, `killed` (retired), or in a closed run `closed` (there at the close). */
   status: MemberStatus | (string & {})
   /** What a member that is not working waits for, in words; empty when nothing is pending. A member paused on its own token budget says so even while it works. */
   detail: string
@@ -200,6 +202,10 @@ export type Swarm = {
   /** The coordinator closed the run: nothing more is woken or called. */
   isClosed: boolean
   isPaused?: boolean
+  /** Why a paused open run stays paused (roster.ts `pauseCause`); absent when it is not paused. */
+  pauseCause?: 'boundary' | 'milestone-budget' | 'budget' | 'other'
+  /** The last candidate landed and nothing is asked of anyone since (`attention --json`'s `resting`). */
+  isResting?: true
   /** The newest posts only; `total` counts them all. */
   posts: Post[]
   /** Every post on the board. Absent in a state stored by an older version. */
@@ -230,7 +236,7 @@ declare module 'claude-code' {
     mcp__swarm__board: {
       /** A member's actions, then the coordinator's. */
       action: 'read' | 'show' | 'post' | 'verdict' | 'ready' | 'revise' | 'handover' | 'status' |
-        'init' | 'member' | 'limit' | 'grant' | 'milestone' | 'dispatch' | 'plan' | 'attention' | 'confirm' | 'retry' | 'replace' | 'pause' | 'resume' | 'close' | 'export'
+        'init' | 'member' | 'limit' | 'grant' | 'milestone' | 'dispatch' | 'plan' | 'attention' | 'confirm' | 'retry' | 'replace' | 'pause' | 'resume' | 'close' | 'export' | 'checks'
       member?: string
       seq?: number
       text?: string

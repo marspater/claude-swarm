@@ -26,6 +26,10 @@ const positive = (value: unknown) => {
 // The board's check states, and the two in which the checks still work: no terminal state is written yet.
 export const CHECK_STATES = Object.freeze(['queued', 'running', 'green', 'code-failure', 'timeout', 'infrastructure'] as const satisfies readonly CheckState[])
 const CHECKS_WORKING: ReadonlySet<CheckState> = new Set(['queued', 'running'])
+// The pane's words for each check state: the board's own state words stay in its records.
+const CHECK_WORDS = {
+  queued: 'queued', running: 'running', green: 'passed', 'code-failure': 'failed', timeout: 'timed out', infrastructure: 'could not run',
+} as const satisfies Record<CheckState, string>
 const SECONDS_PER_MINUTE = 60
 const SECONDS_PER_HOUR = 3600
 const isCheckState = (value: unknown): value is CheckState => (CHECK_STATES as readonly unknown[]).includes(value)
@@ -115,6 +119,23 @@ export function acceptPolicy(state: {
 export const milestoneUsed = (state: BudgetState, m: Milestone): number =>
   Math.max(0, tokensUsed(state.usage?.tokens) - (m.spent_at_start ?? 0))
 
+/**
+ * Why a paused run stays paused, in the order the board's `resume` refuses one: `boundary` (it waits at a milestone
+ * boundary), `milestone-budget` (the started milestone spent its own budget), `budget` (the run spent its own), else
+ * `other`, which `resume` lifts. Read off `paused_by` and the budgets, never the pause's words; undefined when not paused.
+ */
+export type PauseCause = NonNullable<Swarm['pauseCause']>
+export function pauseCause(state: BudgetState & { readonly paused?: unknown; readonly paused_by?: unknown; readonly milestones?: unknown }): PauseCause | undefined {
+  if (!state.paused) return undefined
+  if (state.paused_by === 'milestone-boundary') return 'boundary'
+  const started = Array.isArray(state.milestones)
+    ? (state.milestones as unknown[]).filter(isRecord).find(m => m.stage === 'started' && typeof m.budget === 'number' && m.budget > 0) as Milestone | undefined
+    : undefined
+  if (started?.budget && milestoneUsed(state, started) >= started.budget) return 'milestone-budget'
+  const budget = budgetOf(state)
+  return budget && tokensUsed(state.usage?.tokens) >= budget ? 'budget' : 'other'
+}
+
 /** Token ceiling for KIND under optional CAP, or undefined. Mirrors board.py context_stop. */
 export function contextStop(kind: string, cap?: number): number | undefined {
   if (kind === 'verifier') return undefined
@@ -203,7 +224,7 @@ const ageOf = (elapsed: number): string => {
 export function checkLabel(swarm: Pick<Swarm, 'check' | 'isClosed'>, nowMs: number): string {
   const check = swarm.check
   if (!check || swarm.isClosed) return ''
-  if (!isChecking(swarm)) return `checks ${check.state}`
+  if (!isChecking(swarm)) return `checks ${CHECK_WORDS[check.state]}`
   return `checks ${check.state} ${ageOf(nowMs / 1000 - (check.started ?? check.queued))}`
 }
 
@@ -521,6 +542,8 @@ export type Report = {
   coordinator_wake?: { seq: number; trigger: string } | null
   quiet?: { key: string; waiting_on: string[] } | null
   closed_by?: string | null
+  /** The last candidate landed and nothing is asked of anyone since: the run waits for a follow-up or its close. Absent from an older board. */
+  resting?: boolean
 }
 
 // Outside these a member that waits for nothing it can name says its last report instead: a verifier's verdict is
@@ -584,16 +607,22 @@ export function findAgent(agents: AgentInfo[], id: string | undefined): AgentInf
   return matches.findLast(one => RUNNING_AGENT_STATUSES.has(one.status)) ?? matches.at(-1)
 }
 
+/** The coordinator between turns, and a member whose agent this session does not list (started in another, say). */
+export const IDLE = 'idle'
+export const NOT_IN_SESSION = 'not in session'
+/** Statuses of a member with an agent that is not at work: `waiting` once its agent ended, `not in session` when none is listed. */
+export const AGENT_AT_REST: ReadonlySet<string> = new Set(['waiting', NOT_IN_SESSION])
+
 export function statusOf(
   role: string,
   member: Roster[string],
   agents: AgentInfo[],
 ): string {
   if (member.killed) return 'killed'
-  if (role === 'coordinator') return 'waiting'
+  if (role === 'coordinator') return IDLE
   if (!member.id) return 'not started'
   const agent = findAgent(agents, member.id)
-  if (agent === undefined) return 'waiting'
+  if (agent === undefined) return NOT_IN_SESSION
   if (agent.status === 'running' || agent.status === 'pending' || agent.status === 'waiting') return 'working'
 
   // `killed` is the roster's word for a retired member. One still on the roster whose agent someone stopped is
@@ -725,7 +754,9 @@ export function parse(
     title?: string
     closed?: boolean
     paused?: string
+    paused_by?: string
     members?: Roster
+    milestones?: unknown
   } & BudgetState
   // A roster cut short or edited by hand still draws what it holds: an entry that is no object is left out.
   const roster: Roster = Object.fromEntries(entriesOf(state.members).filter(([, member]) => member && typeof member === 'object'))
@@ -797,7 +828,7 @@ export function parse(
     const isInvestigatorReview = member.profile === 'investigator' && Boolean(report?.items?.some(item => item.kind === 'review' && item.member === name))
     if (!isClosed && !state.paused && !member.paused && (member.role ?? 'worker') === 'worker' &&
         member.profile !== 'explorer' && member.profile !== 'architect' && member.consult !== '1' &&
-        member.id !== undefined && status === 'waiting' &&
+        member.id !== undefined && AGENT_AT_REST.has(status) &&
         hint !== undefined && !hint.ready && !hint.asked && !hint.paused && !hint.heavy && !hint.blocked_on?.length &&
         !isInvestigatorReview && unreadCount === 0 && lastHeard > 0 && (said.get(name) ?? 0) < lastHeard) {
       zombieAttention.push({
@@ -844,12 +875,15 @@ export function parse(
 
   // `slice(-0)` is the whole list, so a limit of none is spelled out.
   const kept = limit > 0 ? posts.slice(-limit) : []
+  const cause = isClosed ? undefined : pauseCause(state)
 
   return {
     title: clean(String(state.title ?? '')),
     dir,
     isClosed,
     isPaused: Boolean(state.paused),
+    ...(cause ? { pauseCause: cause } : {}),
+    ...(!isClosed && report?.resting === true ? { isResting: true as const } : {}),
     posts: kept,
     total: Math.max(posts.length, posts.at(-1)?.seq ?? 0),
     earlierEdges: earlierEdgesOf(posts, kept, report?.edges, report?.through),
@@ -871,7 +905,7 @@ export function parse(
   }
 }
 
-const INACTIVE_STATUSES = new Set(['waiting', 'not started', 'killed', 'closed'])
+const INACTIVE_STATUSES = new Set(['waiting', NOT_IN_SESSION, IDLE, 'not started', 'killed', 'closed'])
 
 export const isMemberBudgetPaused = (m: Member) => m.isPaused === true || m.detail === 'its token budget is spent'
 

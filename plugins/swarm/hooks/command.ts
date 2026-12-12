@@ -39,7 +39,67 @@ export const runsNamed = (prompt: string) => {
  * without them and without arithmetic, when it has any. `unread`: a substitution in it never closes, so what it runs
  * is not in `inner`.
  */
-export type Statement = { text: string; piped: boolean; next: '&&' | '||' | ';' | ';;' | ';&' | '|' | '&' | ''; inner?: string[]; plain?: string; unread?: true }
+export type Statement = {
+  text: string; piped: boolean; next: '&&' | '||' | ';' | ';;' | ';&' | '|' | '&' | ''; inner?: string[]; plain?: string; unread?: true
+  /** The bodies of the heredocs it reads, which a shell reading its input runs as its script. */
+  docs?: string[]
+  /** Whether a heredoc body it reads is unquoted and holds a `$` or backquote the shell expands. */
+  docExpands?: true
+}
+
+/**
+ * The longest command any reader here takes, in UTF-16 code units (`String.length`, the unit the host's string is
+ * indexed in). Every reader steps through its text by code unit, so the cap bounds their work exactly; a UTF-8 byte
+ * count is never below the code-unit count, so a cap in bytes would refuse more and bound the work no better. Over it a
+ * reader parses nothing and answers UNREAD, which every guard refuses.
+ */
+export const COMMAND_CAP = 128 * 1024
+/** Whether COMMAND is past COMMAND_CAP, so that no reader parses it. */
+export const isOverlong = (command: string): boolean => command.length > COMMAND_CAP
+
+// How deep the closing scans below nest (`"${…"${…`): a shell line nests a handful, and each level is a stack frame:
+// sixty thousand of them overflowed the stack. Past it the read is cut.
+const MAX_NESTING = 64
+// The characters the closing scans of one outermost read may cover between them. A command under the cap is covered a
+// few times over; an opener whose closer lies past a run of unclosed ones is rescanned once per opener, which took
+// seconds, and is cut here instead.
+const WORK_LIMIT = 32 * COMMAND_CAP
+/** The outermost read in progress: how many reads are open in it, how deep its scans nest, what they covered, whether it was cut. */
+const reading = { open: 0, depth: 0, work: 0, isCut: false }
+
+/** SCAN, the closing scan of COMMAND from FROM, one level deeper; -1, and the read cut, past MAX_NESTING or once cut. */
+function nested(command: string, from: number, scan: () => number): number {
+  if (reading.depth >= MAX_NESTING) reading.isCut = true
+  if (reading.isCut) return -1
+  reading.depth++
+  try {
+    const end = scan()
+    reading.work += (end < 0 ? command.length : end) - from
+    if (reading.work > WORK_LIMIT) reading.isCut = true
+    return end
+  } finally {
+    reading.depth--
+  }
+}
+
+/**
+ * READ of TEXT as a reader's entry point. The outermost one starts the count of `nested`. An over-long TEXT, or a read
+ * cut on the way, answers CUT; what a cut read remembered is dropped, so no later read takes its unclosed answers.
+ */
+function guardedRead<T>(text: string, read: () => T, cut: () => T): T {
+  const isOuter = !reading.open
+  if (isOuter) Object.assign(reading, { depth: 0, work: 0, isCut: false })
+  reading.open++
+  try {
+    if (isOverlong(text)) reading.isCut = true
+    if (reading.isCut) return cut()
+    const result = read()
+    return reading.isCut ? cut() : result
+  } finally {
+    reading.open--
+    if (isOuter && reading.isCut) scanned = { command: '', ends: new Map() }
+  }
+}
 
 // The scans below call each other: a `$((` that never closes is read again as `$(`, so each nested one would double
 // the work. Their answers for the command at hand are kept, which holds an unclosed run to polynomial time.
@@ -50,9 +110,16 @@ const remembered = (command: string, key: string, scan: () => number): number =>
   if (end === undefined) scanned.ends.set(key, end = scan())
   return end
 }
+/**
+ * Whether no CLOSER stands after AT in COMMAND, so that no scan from AT can close: a run of unclosed openers was each
+ * scanned to the end, the time growing with the square of the run. The last index is remembered per command.
+ */
+const noCloserAfter = (command: string, at: number, closer: string): boolean =>
+  remembered(command, `last${closer}`, () => command.lastIndexOf(closer)) <= at
 
 /** Index of the `))` closing the `((` that opens at `i`, or -1: escapes, quotes and expansions inside it are stepped over. */
-const arithEnd = (command: string, i: number): number => remembered(command, `a${i}`, () => arithScan(command, i))
+const arithEnd = (command: string, i: number): number =>
+  noCloserAfter(command, i + 1, ')') ? -1 : remembered(command, `a${i}`, () => nested(command, i, () => arithScan(command, i)))
 const arithScan = (command: string, i: number): number => {
   let depth = 0
   for (let j = i + 2; j < command.length; j++) {
@@ -69,7 +136,8 @@ const arithScan = (command: string, i: number): number => {
 }
 
 /** Index of the backtick closing the one at `i`, or -1. */
-const tickEnd = (command: string, i: number) => {
+const tickEnd = (command: string, i: number): number => {
+  if (noCloserAfter(command, i, '`')) return -1
   for (let j = i + 1; j < command.length; j++) {
     if (command[j] === '\\') j++
     else if (command[j] === '`') return j
@@ -101,7 +169,10 @@ const expansionEnd = (command: string, i: number, inDouble = false): number | un
 }
 
 /** Index of the quote closing the double quote at `i`, or -1: escapes, `${…}`, substitutions and arithmetic inside it are stepped over. */
-export const quoteEnd = (command: string, i: number): number => {
+export const guardedQuoteEnd = (command: string, i: number): number => guardedRead(command, () => quoteEnd(command, i), () => -1)
+const quoteEnd = (command: string, i: number): number =>
+  noCloserAfter(command, i, '"') ? -1 : nested(command, i, () => quoteScan(command, i))
+const quoteScan = (command: string, i: number): number => {
   for (let j = i + 1; j < command.length; j++) {
     const ch = command[j]
     if (ch === '\\') j++
@@ -118,7 +189,9 @@ export const quoteEnd = (command: string, i: number): number => {
 }
 
 /** Index of the `}` closing a `${` whose body starts at `from`, or -1: nested `${…}`, quotes and substitutions are stepped over. */
-const braceEnd = (command: string, from: number, inDouble = false): number => {
+const braceEnd = (command: string, from: number, inDouble = false): number =>
+  noCloserAfter(command, from - 1, '}') ? -1 : nested(command, from, () => braceScan(command, from, inDouble))
+const braceScan = (command: string, from: number, inDouble: boolean): number => {
   let depth = 0
   for (let j = from; j < command.length; j++) {
     const ch = command[j]!
@@ -236,6 +309,9 @@ const heredocsEnd = (command: string, pos: number, pending: Heredoc[], inParen =
   return pos
 }
 
+// A `$` or backquote an unquoted heredoc expands: one no backslash escapes. Matches "rm $F", "a `b`"; rejects "rm \\$F" and "rm a".
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5C%5C%29%5B%24%60%5D&flags=gm&testString=rm%20%24F%0Aa%20%60b%60%0Arm%20%5C%24F%0Arm%20a
+const HEREDOC_EXPANDS = /(?<!\\)[$`]/
 /** The `$(…)` and backtick bodies in the text of an unquoted heredoc, where nothing but a backslash quotes. */
 const heredocSubstitutions = (body: string): string[] => {
   const found: string[] = []
@@ -274,7 +350,8 @@ const startsWord = (command: string, j: number, from = 0, boundary = /[\s;&|(]/)
 }
 
 /** Index of the `)` closing a `(` whose body starts at `from`, or -1: quotes, heredoc bodies, arithmetic, case patterns and nested parentheses are stepped over. */
-const parenEnd = (command: string, from: number): number => remembered(command, `p${from}`, () => parenScan(command, from))
+const parenEnd = (command: string, from: number): number =>
+  noCloserAfter(command, from - 1, ')') ? -1 : remembered(command, `p${from}`, () => nested(command, from, () => parenScan(command, from)))
 const parenScan = (command: string, from: number): number => {
   let depth = 0
   const heredocs: Heredoc[] = []
@@ -351,13 +428,21 @@ const fold = (text: string) =>
       m[0] === "'" || m[0] === '$' ? m : m[0] === '"' ? m.replace(/\\[\s\S]/g, e => e === '\\\n' ? '' : e) : m === '\\\n' ? '' : m)
     : text
 
+// What a command no reader parses (over the cap, or cut on the way) reads as: one statement that cannot be read.
+const CUT_STATEMENT: Readonly<Statement> = { text: UNREAD, piped: true, next: '', unread: true }
+
 /** Splits a shell line into statements, flagging those whose stdout goes to a pipe or a redirect. */
 export function scanShell(command: string): Statement[] {
+  return guardedRead(command, () => statementsOf(command), () => [{ ...CUT_STATEMENT }])
+}
+function statementsOf(command: string): Statement[] {
   const segments: Statement[] = []
   const pendingHeredocs: Heredoc[] = []
   let quote: "'" | '"' | undefined
   // Saved outer quote state for each open `${…}` so nested quotes inside `"${…}"` cannot flip the outer quote.
   const braceQuotes: Array<'"' | undefined> = []
+  // How many of braceQuotes are '"': asked at every character, a search of the stack grew with its depth.
+  let doubledBraces = 0
   let start = 0
   let textEnd = -1
   let redirected = false
@@ -375,6 +460,10 @@ export function scanShell(command: string): Statement[] {
   let redirectedAfterClose = false
   // Where the command of this statement starts: after a case pattern's `)`.
   let commandStart = 0
+  // Where the lead before a word last failed to be only blanks and opening keywords. It fails for every later word from
+  // the same place too, since each such word follows a boundary that ends the lead: retested per word, the lead was
+  // read again from the statement's start, the time growing with the square of its words.
+  let leadFailedFrom = -1
   const close = (kind: Group['kind']) => {
     if (groups.at(-1)?.kind !== kind) return
     const open = groups.pop()!.at
@@ -444,7 +533,7 @@ export function scanShell(command: string): Statement[] {
         continue
       }
     }
-    const inDouble = quote === '"' || braceQuotes.includes('"')
+    const inDouble = quote === '"' || doubledBraces > 0
     if ((ch === '$' || (!inDouble && (ch === '<' || ch === '>'))) && command[i + 1] === '(') {
       const end = parenEnd(command, i + 2)
       if (end > 0) {
@@ -463,6 +552,7 @@ export function scanShell(command: string): Statement[] {
     }
     if (ch === '$' && command[i + 1] === '{') {
       braceQuotes.push(quote)
+      if (quote === '"') doubledBraces++
       quote = undefined
       i++
       continue
@@ -472,10 +562,12 @@ export function scanShell(command: string): Statement[] {
       continue
     }
     if (braceQuotes.length > 0) {
-      if (ch === '}') quote = braceQuotes.pop()
-      else if (ch === '$') dollar = i
+      if (ch === '}') {
+        quote = braceQuotes.pop()
+        if (quote === '"') doubledBraces--
+      } else if (ch === '$') dollar = i
       else if (ch === '"') quote = ch
-      else if (ch === "'" && !braceQuotes.includes('"')) {
+      else if (ch === "'" && !doubledBraces) {
         if (dollar === i - 1) {
           const end = ansiQuoteEnd(command, i)
           if (end < 0) {
@@ -512,7 +604,10 @@ export function scanShell(command: string): Statement[] {
       // A keyword only where a command starts: `echo done | head` closes nothing. The text before the word holds only blanks,
       // `(`, `{`, `!` and keywords that open a command: matches "then ( ", rejects "echo done | ".
       // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%5B%5Cs%28%7B%21%5D%7C%28%3F%3Athen%7Cdo%7Celse%7Celif%7Cif%7Cwhile%7Cuntil%7Ctime%29%5Cb%29%2A%24&flags=gm&testString=then%20%28%20%0Aecho%20done%20%7C%20
-      const atCommand = word !== undefined && /^(?:[\s({!]|(?:then|do|else|elif|if|while|until|time)\b)*$/.test(command.slice(Math.max(start, commandStart), i).replace(/\\\n/g, ''))
+      const leadFrom = Math.max(start, commandStart)
+      const atCommand = word !== undefined && leadFrom !== leadFailedFrom &&
+        /^(?:[\s({!]|(?:then|do|else|elif|if|while|until|time)\b)*$/.test(command.slice(leadFrom, i).replaceAll('\\\n', ''))
+      if (word !== undefined && !atCommand) leadFailedFrom = leadFrom
       if (word === 'in' && kase?.state === 'word') kase.state = 'pattern'
       else if (word === 'esac' && kase && (kase.state === 'pattern' || atCommand)) close('case')
       else if (atCommand && word === 'case') groups.push({ at: segments.length, kind: 'case', state: 'word' })
@@ -603,6 +698,9 @@ export function scanShell(command: string): Statement[] {
           // The shell runs what an unquoted heredoc's body substitutes: it belongs to the statement that reads it.
           const ran = heredoc.quoted ? [] : heredocSubstitutions(text)
           if (ran.length > 0) (owner.inner ??= []).push(...ran)
+          // A shell that reads its input runs the body as its script (`bash <<'EOF'`): kept for the readers.
+          ;(owner.docs ??= []).push(text)
+          if (!heredoc.quoted && HEREDOC_EXPANDS.test(text)) owner.docExpands = true
         }
         start = i + 1
       }
@@ -631,17 +729,24 @@ const WRAPPER = new RegExp(`^(?:[({!]|(?:if|elif|while|until|then|do|else|comman
 const SYNTAX_WRAPPER = new RegExp(String.raw`^(?:[({!]|(?:if|elif|while|until|then|do|else)(?=\s|$)(?:\s+-\S+)*|` +
   String.raw`case\s+(?:"[^"]*"|'[^']*'|\S+)\s+in(?=\s|$)|${CASE_ARMS}(?!\s*\d*[<>]))\s*`)
 
+// The two patterns read in place from an index (sticky), without their `^`: taking one wrapper off a copy of the text at
+// a time made a run of wrappers cost the square of its length.
+const WRAPPER_AT = new RegExp(WRAPPER.source.slice(1), 'y')
+const SYNTAX_WRAPPER_AT = new RegExp(SYNTAX_WRAPPER.source.slice(1), 'y')
+
 /** A statement without the wrappers before its command, and whether an odd number of `!` negates it. */
 export function unwrap(statement: string, keepRunners = false): { text: string; negated: boolean } {
-  let text = fold(statement).trim()
+  const text = fold(statement).trim()
   let negated = false
-  const pattern = keepRunners ? SYNTAX_WRAPPER : WRAPPER
-  for (let prev = ''; prev !== text;) {
-    prev = text
-    if (text.startsWith('!')) negated = !negated
-    text = text.replace(pattern, '')
+  const pattern = keepRunners ? SYNTAX_WRAPPER_AT : WRAPPER_AT
+  let at = 0
+  for (let taken = -1; taken; ) {
+    if (text.startsWith('!', at)) negated = !negated
+    pattern.lastIndex = at
+    taken = pattern.exec(text)?.[0].length ?? 0
+    at += taken
   }
-  return { text, negated }
+  return { text: text.slice(at), negated }
 }
 
 /** A statement's words with their quotes and escapes taken off: `"git" commit` and `\git commit` read as they run. */
@@ -653,50 +758,127 @@ const REDIRECT = /^(\d*|&)(<<<|<<-?|<>|>>|>\||&>>?|[<>]&?)/
  * target is quoted (`>'out file'`) begins bare and carries none.
  */
 const QUOTED_START = '\u0001'
-export function shellWords(text: string): string[] {
-  text = fold(text)
+/**
+ * In a word `shellWords(text, true)` gives, leads a character that stands for itself: one of QUOTED_LITERALS that was
+ * quoted or escaped (`'app/[id]'`), or one of MARKED_RAW typed or decoded into the word, which no reader takes as
+ * literal. Only the write-target reader in guard.ts asks for it, and takes it off.
+ */
+export const QUOTED_CHAR = '\u000e'
+/** What the shell expands bare and leaves alone quoted or escaped: a glob, a brace, a tilde (`$` and a backquote stay expansions). */
+export const QUOTED_LITERALS = '~*?[{'
+// The control characters the hooks use as marks (QUOTED_START, UNREAD, guard.ts's TEMP_DIR to MOVED) and QUOTED_CHAR.
+const MARKED_RAW = `\u0001${UNREAD}\u0003\u0004\u0005\u0006\u0007${QUOTED_CHAR}`
+/** TEXT as it goes into a word: with MARK, each quoted literal and each raw mark character behind a QUOTED_CHAR. */
+function marking(text: string, isQuoted: boolean, mark: boolean): string {
+  if (!mark) return text
+  return [...text].map(ch => (isQuoted && QUOTED_LITERALS.includes(ch)) || MARKED_RAW.includes(ch) ? QUOTED_CHAR + ch : ch).join('')
+}
+/** What one step of `shellWords` read: the word so far with what it took, and the index of the last character it took. */
+interface WordRead {
+  readonly word: string
+  readonly last: number
+}
+/** One step of `shellWords` at AT, given the word read before it (undefined when AT opens a word). */
+type WordStep = (text: string, at: number, word: string | undefined, mark: boolean) => WordRead
+
+const BACKSLASH = '\\'
+const DOUBLE_QUOTE = '"'
+const SINGLE_QUOTE = "'"
+const DOLLAR = '$'
+const OPEN_BRACE = '{'
+// Inside double quotes a backslash escapes only these: `"a\$b"` is a$b, `"a\b"` is a\b.
+const DOUBLE_QUOTE_ESCAPES = '$`"\\\n'
+// What opens a quoted word: a redirection-like word they open is an argument (`'>out'`), which `withoutRedirects` keeps.
+const WORD_QUOTES = BACKSLASH + SINGLE_QUOTE + DOUBLE_QUOTE
+// What ends a word outside quotes. Matches " ", "\t", "\n"; rejects "a" and "\\".
+// https://regex101.com/?flavor=javascript&regex=%5Cs&flags=gm&testString=a%20b%09c%0Ad%5C
+const WORD_BREAK = /\s/
+
+/** A character that stands for itself, or a `$` that opens no `${`. */
+const bareStep: WordStep = (text, at, word, mark) => ({ word: (word ?? '') + marking(text.charAt(at), false, mark), last: at })
+/** A backslash and the character it escapes; at the end of the text, nothing. */
+const escapeStep: WordStep = (text, at, word, mark) => ({ word: (word ?? '') + marking(text.charAt(at + 1), true, mark), last: at + 1 })
+/** `${…}` whole, to the end of the text when unclosed: its words and quotes are the expansion's, never the statement's. */
+const braceStep: WordStep = (text, at, word, mark) => {
+  const end = braceEnd(text, at + 2)
+  const stop = end < 0 ? text.length : end + 1
+  return { word: (word ?? '') + marking(text.slice(at, stop), false, mark), last: stop - 1 }
+}
+const dollarStep: WordStep = (text, at, word, mark) => (text[at + 1] === OPEN_BRACE ? braceStep : bareStep)(text, at, word, mark)
+
+/** Whether the single quote at AT opens `$'…'`: the word so far ends in a `$` typed right before it, and not escaped. */
+function opensAnsiC(text: string, at: number, word: string | undefined): boolean {
+  return Boolean(word?.endsWith(DOLLAR)) && text[at - 1] === DOLLAR && !escaped(text, at - 1)
+}
+/** `$'…'` decoded, its `$` taken off the word. Left unmarked: a glob that `$'…'` decodes stays unreadable. */
+const ansiCStep: WordStep = (text, at, word, mark) => {
+  const end = ansiQuoteEnd(text, at)
+  const close = end < 0 ? text.length : end
+  return { word: (word ?? '').slice(0, -1) + marking(ansiC(text.slice(at + 1, close)), false, mark), last: close }
+}
+
+/** One piece inside the QUOTE that is open at AT: an expansion of a double quote whole, else one character past its escape. */
+function quotedPiece(text: string, at: number, quote: string, mark: boolean): WordRead {
+  const end = quote === DOUBLE_QUOTE ? expansionEnd(text, at, true) : undefined
+  if (end !== undefined) {
+    const stop = end < 0 ? text.length : end + 1
+    return { word: marking(text.slice(at, stop), false, mark), last: stop - 1 }
+  }
+  const isEscape = quote === DOUBLE_QUOTE && text[at] === BACKSLASH && at + 1 < text.length && DOUBLE_QUOTE_ESCAPES.includes(text.charAt(at + 1))
+  const last = isEscape ? at + 1 : at
+  return { word: marking(text.charAt(last), true, mark), last }
+}
+/** A quoted span to its closing quote, or to the end of the text when unclosed. */
+const quotedStep: WordStep = (text, at, word, mark) => {
+  const quote = text.charAt(at)
+  let read = word ?? ''
+  let i = at + 1
+  // An index loop: a piece may be a whole expansion, and says where it stopped.
+  while (i < text.length && text[i] !== quote) {
+    const piece = quotedPiece(text, i, quote, mark)
+    read += piece.word
+    i = piece.last + 1
+  }
+  return { word: read, last: i }
+}
+const singleQuoteStep: WordStep = (text, at, word, mark) => (opensAnsiC(text, at, word) ? ansiCStep : quotedStep)(text, at, word, mark)
+
+// The step each character that is no word break starts; any other is bare.
+const WORD_STEPS: ReadonlyMap<string, WordStep> = new Map<string, WordStep>([
+  [BACKSLASH, escapeStep], [DOLLAR, dollarStep], [SINGLE_QUOTE, singleQuoteStep], [DOUBLE_QUOTE, quotedStep],
+])
+
+/** WORD as `shellWords` gives it: a quoted one that reads like a redirection leads with QUOTED_START. */
+function finishedWord(word: string, isBare: boolean): string {
+  return !isBare && REDIRECT.test(word) ? QUOTED_START + word : word
+}
+
+/** With MARK, a quoted or escaped glob, brace or tilde keeps a QUOTED_CHAR before it; nothing but the write-target reader asks. */
+export function shellWords(text: string, mark = false): string[] {
+  return guardedRead(text, () => wordsOf(text, mark), () => [UNREAD])
+}
+function wordsOf(text: string, mark: boolean): string[] {
+  const folded = fold(text)
   const words: string[] = []
   let word: string | undefined
   let isBare = true
-  const push = () => {
-    if (word !== undefined) words.push(!isBare && REDIRECT.test(word) ? QUOTED_START + word : word)
-    word = undefined
-  }
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!
-    if (word === undefined && !/\s/.test(ch)) isBare = ch !== '\\' && ch !== "'" && ch !== '"'
-    if (/\s/.test(ch)) {
-      push()
-    } else if (ch === '\\') {
-      word = (word ?? '') + (text[++i] ?? '')
-    } else if (ch === '$' && text[i + 1] === '{') {
-      const end = braceEnd(text, i + 2)
-      const stop = end < 0 ? text.length : end + 1
-      word = (word ?? '') + text.slice(i, stop)
-      i = stop - 1
-    } else if (ch === "'" && word?.endsWith('$') && text[i - 1] === '$' && !escaped(text, i - 1)) {
-      const end = ansiQuoteEnd(text, i)
-      word = word.slice(0, -1) + ansiC(text.slice(i + 1, end < 0 ? text.length : end))
-      i = end < 0 ? text.length : end
-    } else if (ch === "'" || ch === '"') {
-      word ??= ''
-      for (i++; i < text.length && text[i] !== ch; i++) {
-        const end = ch === '"' ? expansionEnd(text, i, true) : undefined
-        if (end !== undefined) {
-          const stop = end < 0 ? text.length : end + 1
-          word += text.slice(i, stop)
-          i = stop - 1
-          continue
-        }
-        // Inside double quotes a backslash escapes only these: `"a\$b"` is a$b, `"a\b"` is a\b.
-        if (text[i] === '\\' && ch === '"' && i + 1 < text.length && '$`"\\\n'.includes(text[i + 1]!)) i++
-        word += text[i]
-      }
+  // An index loop: a step may take many characters (a quote, an expansion), and says where it stopped.
+  let at = 0
+  while (at < folded.length) {
+    const ch = folded.charAt(at)
+    let last = at
+    if (WORD_BREAK.test(ch)) {
+      if (word !== undefined) words.push(finishedWord(word, isBare))
+      word = undefined
     } else {
-      word = (word ?? '') + ch
+      if (word === undefined) isBare = !WORD_QUOTES.includes(ch)
+      const read = (WORD_STEPS.get(ch) ?? bareStep)(folded, at, word, mark)
+      word = read.word
+      last = read.last
     }
+    at = last + 1
   }
-  push()
+  if (word !== undefined) words.push(finishedWord(word, isBare))
   return words
 }
 
@@ -889,6 +1071,9 @@ export const GIT_BUILTINS = new Set(['add', 'annotate', 'apply', 'archive', 'bis
  * `git commit` and one close. Quoted and escaped parentheses, and pairs such as `a=(1 2)`, stay.
  */
 export function closesAfter(text: string): { text: string; closes: number } {
+  return guardedRead(text, () => closing(text), () => ({ text: UNREAD, closes: 0 }))
+}
+function closing(text: string): { text: string; closes: number } {
   let kept = ''
   let depth = 0
   let closes = 0
@@ -948,7 +1133,20 @@ export function withoutRedirects(words: readonly string[]): { words: string[]; f
   return fed === undefined ? { words: kept } : { words: kept, fed }
 }
 
-export const SHELLS = /^(?:ba|da|k|z)?sh$/
+// The shells that run a `-c` script, a script file or their input: sh, bash, rbash, dash, ash, ksh, mksh, pdksh, lksh,
+// oksh, zsh, yash, posh, csh, tcsh, fish. Rejects "ssh", "push" and "finish".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Ar%3Fba%7Cd%3Fa%7C%28%3F%3Amk%7Cpdk%7Clk%7Cok%7Ck%29%7Cz%7Cya%7Cpo%7Ct%3Fc%7Cfi%29%3Fsh%24&flags=gm&testString=sh%0Abash%0Arbash%0Adash%0Aash%0Aksh%0Amksh%0Azsh%0Ayash%0Atcsh%0Acsh%0Afish%0Assh%0Apush%0Afinish
+export const SHELLS = /^(?:r?ba|d?a|(?:mk|pdk|lk|ok|k)|z|ya|po|t?c|fi)?sh$/
+/** The script `su`'s words after its name hand to a shell (`-c x`, `-lc x`, `--command=x`), or undefined. */
+export function suCommand(args: readonly string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i]!
+    if (word === '--') return undefined
+    if (word.startsWith('--command=')) return word.slice('--command='.length)
+    if (word === '--command' || /^-[a-z]*c$/.test(word)) return args[i + 1] ?? ''
+  }
+  return undefined
+}
 /**
  * What a shell's words after its name run: the program `-c` gives (`code`, with the operands after it, which the
  * program may run as `$1`), a script file, or its input (`stdin`). `-o`, `-O` and `--rcfile` take a value, so
@@ -986,21 +1184,25 @@ export function shellLaunch(args: readonly string[]): { code?: string; operands:
 export const PRINTERS: readonly string[] = ['echo', 'printf']
 // A script that gives echo or printf another meaning (an alias, a function), so that its words may run something;
 // or that turns the builtin off or points the name elsewhere (`enable -n`, zsh's `disable`, `hash -p`, zsh's
-// `functions[echo]=`, `BASH_ALIASES[echo]=`, a `BASH_ENV`/`ENV` file a shell reads first). The name itself is not
+// `functions[echo]=`, `BASH_ALIASES[echo]=`, or a STARTUP_ENV file). The name itself is not
 // required after those, as the shell may build it (`enable -n "ec"ho`): an over-read only reads the printed words again.
-// Matches "alias echo='sh -c'", "function echo { :; }", "echo() { sh; }", "enable -n echo", "functions[echo]=x" and
-// "BASH_ENV=d bash"; rejects "echo hello world", "printf '%s' alias", "git hash-object x" and "MY_ENV=1".
-// https://regex101.com/?flavor=javascript&regex=%5Cb%28%3F%3Aalias%7Cfunction%29%5Cb%5B%5E%5Cn%3B%26%7C%5D%2A%5Cb%28%3F%3Aecho%7Cprintf%29%5Cb%7C%5Cb%28%3F%3Aecho%7Cprintf%29%5Cs%2A%5C%28%5Cs%2A%5C%29%7C%28%3F%3A%5E%7C%5B%5E%5Cw-%5D%29%28%3F%3Aenable%7Cdisable%7Chash%7Cfunctions%7Caliases%7CBASH_ALIASES%7Cautoload%29%28%3F%21%5B%5Cw-%5D%29%7C%28%3F%3A%5E%7C%5B%5E%5Cw%5D%29%28%3F%3ABASH_%29%3FENV%3D&flags=gm&testString=alias%20echo%3D%27sh%20-c%27%0Afunction%20echo%20%7B%20%3A%3B%20%7D%0Aecho%28%29%20%7B%20sh%3B%20%7D%0Aenable%20-n%20echo%0Afunctions%5Becho%5D%3Dx%0ABASH_ENV%3Dd%20bash%0Aecho%20hello%20world%0Aprintf%20%27%25s%27%20alias%0Agit%20hash-object%20x%0AMY_ENV%3D1
-const REDEFINES_PRINTER = /\b(?:alias|function)\b[^\n;&|]*\b(?:echo|printf)\b|\b(?:echo|printf)\s*\(\s*\)|(?:^|[^\w-])(?:enable|disable|hash|functions|aliases|BASH_ALIASES|autoload)(?![\w-])|(?:^|[^\w])(?:BASH_)?ENV=/
+// Matches "alias echo='sh -c'", "function echo { :; }", "echo() { sh; }", "enable -n echo" and "functions[echo]=x";
+// rejects "echo hello world", "printf '%s' alias" and "git hash-object x".
+// https://regex101.com/?flavor=javascript&regex=%5Cb%28%3F%3Aalias%7Cfunction%29%5Cb%5B%5E%5Cn%3B%26%7C%5D%2A%5Cb%28%3F%3Aecho%7Cprintf%29%5Cb%7C%5Cb%28%3F%3Aecho%7Cprintf%29%5Cs%2A%5C%28%5Cs%2A%5C%29%7C%28%3F%3A%5E%7C%5B%5E%5Cw-%5D%29%28%3F%3Aenable%7Cdisable%7Chash%7Cfunctions%7Caliases%7CBASH_ALIASES%7Cautoload%29%28%3F%21%5B%5Cw-%5D%29&flags=gm&testString=alias%20echo%3D%27sh%20-c%27%0Afunction%20echo%20%7B%20%3A%3B%20%7D%0Aecho%28%29%20%7B%20sh%3B%20%7D%0Aenable%20-n%20echo%0Afunctions%5Becho%5D%3Dx%0Aecho%20hello%20world%0Aprintf%20%27%25s%27%20alias%0Agit%20hash-object%20x
+const REDEFINES_PRINTER = /\b(?:alias|function)\b[^\n;&|]*\b(?:echo|printf)\b|\b(?:echo|printf)\s*\(\s*\)|(?:^|[^\w-])(?:enable|disable|hash|functions|aliases|BASH_ALIASES|autoload)(?![\w-])/
+// A `BASH_ENV` or `ENV` file, which a shell started after it reads before its first command: it may define or set anything.
+// Matches "BASH_ENV=d bash" and "ENV=x sh"; rejects "MY_ENV=1".
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5B%5E%5Cw%5D%29%28%3F%3ABASH_%29%3FENV%3D&flags=gm&testString=BASH_ENV%3Dd%20bash%0AENV%3Dx%20sh%0AMY_ENV%3D1
+export const STARTUP_ENV = /(?:^|[^\w])(?:BASH_)?ENV=/
 // A script that sources another file (`source x`, `. x`), which may define echo or printf where nothing here shows it:
 // the word anywhere a word starts, so a wrapper (`builtin source`, `command .`) or a quote (`eval '. x'`) hides none.
 // Matches "source defs.sh", "x; . ./defs.sh", "then . defs", "builtin source d" and "eval '. d'"; rejects "./run.sh",
 // "../x", "echo a. b" and "echo sourced". Over-reads "echo a . b": its words are only read again.
 // https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5B%5E%5Cw.%2F-%5D%29%28%3F%3Asource%7C%5C.%29%5Cs&flags=gm&testString=source%20defs.sh%0Ax%3B%20.%20.%2Fdefs.sh%0Athen%20.%20defs%0Abuiltin%20source%20d%0Aeval%20%27.%20d%27%0A.%2Frun.sh%0A..%2Fx%0Aecho%20a.%20b%0Aecho%20sourced
-const SOURCES_FILE = /(?:^|[^\w./-])(?:source|\.)\s/
+export const SOURCES_FILE = /(?:^|[^\w./-])(?:source|\.)\s/
 /** Whether a script may make echo or printf run what they print: it redefines or replaces them, or sources a file. */
 export function printersMayRun(script: string): boolean {
-  return REDEFINES_PRINTER.test(script) || SOURCES_FILE.test(script)
+  return REDEFINES_PRINTER.test(script) || STARTUP_ENV.test(script) || SOURCES_FILE.test(script)
 }
 // How deep scriptsRun reads scripts inside scripts.
 const SCRIPT_DEPTH = 6
@@ -1016,6 +1218,9 @@ const SCRIPT_BUDGET = 1_000_000
  * guard refuses a command whose list holds it.
  */
 export function scriptsRun(command: string): string[] {
+  return guardedRead(command, () => listScripts(command), () => [UNREAD])
+}
+function listScripts(command: string): string[] {
   const found: string[] = []
   // The shallowest depth each script was read at: one met again shallower is read again, deeper as before it is not.
   const readAt = new Map<string, number>()
@@ -1043,7 +1248,7 @@ export function scriptsRun(command: string): string[] {
         if (budget < 0) return
         const name = word.replace(/^.*\//, '')
         const isShell = SHELLS.test(name)
-        if (!isShell && name !== 'eval' && name !== 'watch' && name !== 'flock') return
+        if (!isShell && name !== 'eval' && name !== 'watch' && name !== 'flock' && name !== 'su') return
         // The words after a launcher, copied only for a launcher and charged to the budget: copied for every word,
         // thirty thousand inert words made hundreds of millions of entries the budget never saw.
         budget -= words.length - k
@@ -1054,6 +1259,11 @@ export function scriptsRun(command: string): string[] {
           // The program, and the operands after it, which it may run as `$1`.
           if (shell.code !== undefined) for (const code of [shell.code, ...shell.operands]) walk(code, depth + 1)
           else if (shell.stdin && shell.fed !== undefined) walk(shell.fed, depth + 1)
+          // A heredoc it reads is its script, whatever its quoting: an unquoted one's expansions are refused apart.
+          else if (shell.stdin) for (const doc of statement.docs ?? []) walk(doc, depth + 1)
+        } else if (name === 'su') {
+          const script = suCommand(after)
+          if (script !== undefined) walk(script, depth + 1)
         } else if (name === 'eval') walk(after.join(' '), depth + 1)
         else if (name === 'watch') walk(watchCommand(after), depth + 1)
         else if (name === 'flock') {
@@ -1174,12 +1384,18 @@ function pythonRuns(args: readonly string[], file: string, input: string, includ
 }
 type PythonRun = 'script' | 'other' | 'reader' | undefined
 type OptionStep = { readonly ends: true; readonly how: PythonRun } | { readonly ends: false; readonly next: number; readonly inspects: boolean }
+const ESCAPED_DOT = String.raw`\.`
+// FILE as a path's own part, never the tail of another name: a test run of `tests/test_verify.py -k checks`, or an
+// edit of `dashboard.py`, was refused as the engine itself (found 2026-12-10). For "board.py": matches "/p/board.py",
+// "open('board.py')" and "board.py.bak"; rejects "test_board.py", "dashboard.py" and "board.pyc".
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5Cw.-%5D%29board%5C.py%28%3F%21%5B%5Cw-%5D%29&flags=gm&testString=%2Fp%2Fboard.py%0Aopen%28%27board.py%27%29%0Aboard.py.bak%0Atest_board.py%0Adashboard.py%0Aboard.pyc
+const namesPart = (text: string, file: string): boolean => new RegExp(String.raw`(?<![\w.-])${file.replace('.', ESCAPED_DOT)}(?![\w-])`).test(text)
 function namesFile(words: readonly string[], file: string): boolean {
-  return words.some(word => word.includes(file))
+  return words.some(word => namesPart(word, file))
 }
 // Python reads its program from its input, or `-` reads it there and gives it the words after: either may name the script.
 function fromInput(input: string, file: string, rest: readonly string[]): PythonRun {
-  return input.includes(file) || namesFile(rest, file) ? 'other' : undefined
+  return namesPart(input, file) || namesFile(rest, file) ? 'other' : undefined
 }
 /** Whether ARGS[at], the word python takes as its script, is `file`; on `'script'`, FOUND.at is AT. */
 function pythonScript(args: readonly string[], at: number, file: string, input: string, inspects: boolean, found: { at?: number }): PythonRun {
@@ -1286,9 +1502,14 @@ const READERS: ReadonlySet<string> = new Set(['grep', 'egrep', 'fgrep', 'cat', '
 function onlyReads(command: string, args: readonly string[]): boolean {
   return READERS.has(command) ||
       (command === 'rg' && !args.some(arg => arg.startsWith('--pre'))) ||
-      (command === 'git' && /^(?:log|show|diff|grep|blame)$/.test(args[0] ?? '')) ||
+      // Subcommands that take files and run none of them: a member's `git add src/board.py` was refused as a board
+      // command (found 2026-12-10). Matches "add" and "ls-files"; rejects "bisect" and "-c".
+      // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Alog%7Cshow%7Cdiff%7Cgrep%7Cblame%7Cadd%7Cstatus%7Crm%7Cmv%7Crestore%7Cls-files%29%24&flags=gm&testString=add%0Als-files%0Abisect%0A-c
+      (command === 'git' && /^(?:log|show|diff|grep|blame|add|status|rm|mv|restore|ls-files)$/.test(args[0] ?? '')) ||
       (command === 'ruff' && args[0] === 'check') ||
-      (command === 'find' && args.length === 3 && /^(?:-name|-path)$/.test(args[1]!)) ||
+      // `find` runs a file it finds only through these: without one it lists. Matches "-exec" and "-okdir"; rejects "-name".
+      // https://regex101.com/?flavor=javascript&regex=%5E-%28%3F%3Aexec%7Cexecdir%7Cok%7Cokdir%29%24&flags=gm&testString=-exec%0A-okdir%0A-name
+      (command === 'find' && !args.some(arg => /^-(?:exec|execdir|ok|okdir)$/.test(arg))) ||
       (/^(?:for|select)$/.test(command) && args[1] === 'in')
 }
 /** How python at WORDS[k] runs `file`; undefined when the statement's later words decide. */
@@ -1308,8 +1529,8 @@ function interpreterLaunch(words: readonly string[], k: number, file: string, st
   if (!isCommandAt(words, k)) return undefined
   if (SHELLS.test(name)) return shellLaunch(after).stdin && stdin.includes(file) ? RUN_OTHER : undefined
   if (!SCRIPTERS.test(name)) return undefined
-  if (after.some(word => word.includes(file))) return RUN_OTHER
-  return !after.some(word => !word.startsWith('-')) && stdin.includes(file) ? RUN_OTHER : undefined
+  if (namesFile(after, file)) return RUN_OTHER
+  return !after.some(word => !word.startsWith('-')) && namesPart(stdin, file) ? RUN_OTHER : undefined
 }
 
 /** Whether a statement runs a variable that holds the board script, with `init` after it: `S=…/board.py; python3 $S <run> init …`. */

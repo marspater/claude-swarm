@@ -1,5 +1,5 @@
 // How board text is shown: cleaned of what a drawing refuses, labelled by its first line, cut to a size.
-import type { Cause, FindingAnswer, Post, PostKind, Ruling, VerdictOutcome } from '../types'
+import type { AttentionItem, Cause, FindingAnswer, MemberStatus, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
 
 export const compact = (tokens: number) =>
   tokens >= 999_500 ? `${(tokens / 1e6).toFixed(1)}M` : tokens >= 1000 ? `${Math.round(tokens / 1000)}k` : String(tokens)
@@ -505,7 +505,68 @@ export function visualWidth(text: string): number {
 export const estimateRows = (text: string, columns: number) =>
   text.split('\n').reduce((sum, line) => sum + Math.max(1, Math.ceil(visualWidth(line) / columns)), 0)
 
-export const formatAttentionKind = (kind: string) => String(kind || 'note').replace(/[_-]+/g, ' ').toUpperCase()
+/** What the pane tells the person of an attention item: a label, and a sentence built from its kind, member and post alone. */
+interface AttentionView { readonly label: string; readonly say: (who: string, seq: number) => string }
+// Every kind the board's `attention` writes, and the two the pane adds (`silent`, `retired-running`). The item's own text
+// is written for the coordinator and still goes to it; an unknown kind, from a newer board, shows that text as it is.
+const ATTENTION_VIEWS = {
+  paused: { label: 'PAUSED', say: () => 'The run is paused.' },
+  unread: { label: 'UNREAD BY COORDINATOR', say: (_, seq) => `The coordinator has not read the posts addressed to it, from #${seq} on.` },
+  review: { label: 'FINDING TO REVIEW', say: who => `${who} reported a finding. The coordinator reviews its evidence before anyone acts on it.` },
+  rework: { label: 'REWORK', say: who => `${who} has failed verification several times in a row.` },
+  dispute: { label: 'DISPUTE', say: who => `${who} disputes a finding the verifier keeps open. The coordinator settles it.` },
+  spend: { label: 'HIGH SPEND', say: who => `${who} has used a large share of the run's tokens.` },
+  heavy: { label: 'CONTEXT CEILING', say: who => `${who} reached its context ceiling and is woken no more. More work on its piece goes to a successor.` },
+  member_paused: { label: 'MEMBER PAUSED', say: who => `${who} spent its own token budget and is paused. Press +250k & resume, or type a new budget for it in the chat.` },
+  loop: { label: 'NO PROGRESS', say: who => `${who} has worked a long time without posting or reading the board.` },
+  question: { label: 'UNANSWERED', say: who => `${who} has not answered a question put to it.` },
+  unstarted: { label: 'NOT STARTED', say: who => `${who} has a brief but no agent yet.` },
+  unreachable: { label: 'UNREACHABLE', say: who => `${who} could not be woken.` },
+  ignored: { label: 'NOT READING', say: who => `${who} was woken several times and has not read its mentions.` },
+  blocked: { label: 'BLOCKED', say: who => `${who} waits for a member that cannot deliver now.` },
+  // Cause-neutral: a retired verifier makes a pass stale with no file changed (board.py `stale_pass`).
+  stale: { label: 'STALE PASS', say: () => 'A verified pass no longer holds: the candidate needs verifying again.' },
+  conflict: { label: 'CONFLICT', say: who => `${who}'s changes conflict with another member's.` },
+  // Cause-neutral: checks that changed their files ended (`dirty`) and are prepared anew, not rerun (board.py `checks_item`).
+  checks: { label: 'CHECKS', say: () => 'The candidate\'s checks gave no result to judge. The coordinator runs them again or prepares the candidate anew.' },
+  dispatch: { label: 'NOT PREPARED', say: () => 'The planned candidate was not prepared. The coordinator can prepare it again.' },
+  silent: { label: 'STOPPED SILENT', say: who => `${who} stopped without reporting.` },
+  'retired-running': { label: 'RETIRED BUT RUNNING', say: who => `${who} was retired, but its agent still runs.` },
+} as const satisfies Record<string, AttentionView>
+const attentionView = (kind: string): AttentionView | undefined =>
+  Object.hasOwn(ATTENTION_VIEWS, kind) ? ATTENTION_VIEWS[kind as keyof typeof ATTENTION_VIEWS] : undefined
+
+// An unknown kind's label: each run of `_` and `-` becomes a space, "new_kind" → "NEW KIND", "a--b" → "A B"; "plain" has none.
+// https://regex101.com/?flavor=javascript&regex=%5B_-%5D%2B&flags=g&testString=new_kind%0Aa--b%0Aplain
+const KIND_SEPARATORS = /[_-]+/g
+export const formatAttentionKind = (kind: string): string =>
+  attentionView(kind)?.label ?? String(kind || 'note').replace(KIND_SEPARATORS, ' ').toUpperCase()
+
+/** The person's sentence for an attention item; a paused run's says why it stays paused (PAUSE, from `pauseLine`). */
+export function attentionSentence(item: Readonly<AttentionItem>, pause?: string): string {
+  const view = attentionView(item.kind)
+  if (!view) return item.text
+  const said = view.say(`@${item.member}`, item.seq)
+  return item.kind === 'paused' && pause ? `${said} ${pause}` : said
+}
+
+/** What a paused run's line is keyed by: its `PauseCause`, a boundary split by whether Swarm compacts and goes on by itself. */
+export type PauseLineKey = Exclude<NonNullable<Swarm['pauseCause']>, 'boundary'> | 'boundary' | 'boundary-compact'
+export interface PauseContext { readonly accepted?: string; readonly next?: string; readonly milestone?: string }
+// Written for the person in the pane: each names what moves the run on.
+const PAUSE_LINES = {
+  'boundary-compact': ({ accepted, next }) => `Milestone ${accepted} landed. Swarm compacts this conversation, then starts milestone ${next} by itself.`,
+  boundary: ({ accepted, next }) => `Milestone ${accepted} landed. Ask the coordinator to start milestone ${next}, or type /swarm:swarm resume in a new session.`,
+  'milestone-budget': ({ milestone }) => `Milestone ${milestone} spent its token budget. Type a new budget for it in the chat; the coordinator raises it and resumes.`,
+  budget: () => 'The run spent its token budget. Press +500k & resume, or type a new total in the chat.',
+  other: () => 'Resume run continues it.',
+} as const satisfies Record<PauseLineKey, (context: PauseContext) => string>
+export const pauseLine = (key: PauseLineKey, context: PauseContext): string => PAUSE_LINES[key](context)
+
+// The pane's word for a status the roster keeps in its own: a retired member, and one there when the run closed.
+const STATUS_LABELS = { killed: 'retired', closed: 'run closed' } as const satisfies Partial<Record<MemberStatus, string>>
+export const statusLabel = (status: string): string =>
+  Object.hasOwn(STATUS_LABELS, status) ? STATUS_LABELS[status as keyof typeof STATUS_LABELS] : status
 
 const utf8Encoder = new TextEncoder()
 
@@ -516,6 +577,11 @@ const TOOL_NAME_MAX = 80
 // Any character the board's tool-name pattern does not take; each becomes "_": "Web Fetch/2" -> "Web_Fetch_2", "Read" is unchanged.
 // https://regex101.com/?flavor=javascript&regex=%5B%5EA-Za-z0-9_-%5D&flags=g&testString=Web%20Fetch%2F2%0ARead
 const NOT_TOOL_NAME = /[^A-Za-z0-9_-]/g
+
+// The last line of `read coordinator --peek`: the post its page reads through, the new posts on it and those left for
+// the next page. Matches "\npeeked through=12 new=2 remaining=0\n"; rejects "\npeeked through=12\n" and one with more after it.
+// https://regex101.com/?flavor=javascript&regex=%5Cnpeeked%20through%3D(%3F%3Cthrough%3E%5Cd%7B1%2C9%7D)%20new%3D(%3F%3Cshown%3E%5Cd%7B1%2C9%7D)%20remaining%3D(%3F%3Cremaining%3E%5Cd%7B1%2C9%7D)%5Cn%24&testString=page%0Apeeked%20through%3D12%20new%3D2%20remaining%3D0%0A
+export const PEEKED = /\npeeked through=(?<through>\d{1,9}) new=(?<shown>\d{1,9}) remaining=(?<remaining>\d{1,9})\n$/
 
 /** Format per-actor tool call counts and result bytes (`tools=Read:3:41200,Bash:1:900`), at most 12 entries, largest first. */
 export function formatToolCounts(counts: ReadonlyMap<string, readonly [number, number]>): string {

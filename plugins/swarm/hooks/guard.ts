@@ -2,7 +2,7 @@
 // as the shell runs it. Needs the engine only for the file system and git.
 import type { EngineInterface } from 'claude-code'
 
-import { ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMITTING, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, quoteEnd, RUNNERS, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
+import { ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMAND_CAP, COMMITTING, isOverlong, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, QUOTED_CHAR, QUOTED_LITERALS, guardedQuoteEnd, RUNNERS, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, suCommand, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
 import { pathCovers, type Roster } from './roster'
 
 export function normalizePath(p: string): string {
@@ -112,6 +112,7 @@ export async function blocksRelativeBoardLimit($: EngineInterface, command: stri
 }
 
 async function inspectBash($: EngineInterface, command: string, cwd: string, checkLimit?: CheckLimit): Promise<boolean> {
+  if (isOverlong(command)) return true
   const directoryAfter = (current: string | undefined, path?: string) => {
     // A path the shell expands (`$PWD`, `~`, a glob) leads where this cannot tell: it may be the checkout.
     if (path === undefined || path === '_' || /[$`~*?[{]/.test(path)) return undefined
@@ -904,11 +905,22 @@ function statementHidesBoardAction(
       boardActionHidden(words, scriptAt, actionName, expand)
     return hidden && Boolean(launches(words.map((word, i) => i === scriptAt ? file : word), file))
   }
-  if ((ambiguous || runsModule(words, 'board', expand)) && launches(words, file, script) !== undefined) return true
-  return (words.some(word => expand(word).includes(actionName)) || actionWord.test(text)) && Boolean(launches(words, file, script))
+  const named = words.some(word => expand(word).includes(actionName)) || actionWord.test(text)
+  if ((ambiguous || (runsModule(words, 'board', expand) && (named || mayHideAction(words)))) && launches(words, file, script) !== undefined) return true
+  return named && Boolean(launches(words, file, script))
 }
 
+/** Whether a word of WORDS may spell an action the reader cannot see: a `python3 -m chess.board --demo` holds none,
+ *  and was refused as approve, limit and milestone in every session (found 2026-12-10). */
+function mayHideAction(words: readonly string[]): boolean {
+  return words.some(word => SPELLED.test(word) || word.includes(UNREAD) || ARGUMENT_FEEDERS.has(word.slice(word.lastIndexOf('/') + 1)))
+}
+// Commands that give the one they run its last words from their input: the action may come from there.
+const ARGUMENT_FEEDERS: ReadonlySet<string> = new Set(['xargs', 'parallel'])
+
 function hasHiddenBoardAction(command: string, actionName: string, actionWord: RegExp): boolean {
+  // Before the quick test: a command no reader takes is refused whatever words it holds.
+  if (isOverlong(command)) return true
   if (!SHELL_META.test(command) && !command.includes(actionName) && !command.includes('board')) return false
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return true
@@ -939,33 +951,103 @@ export function hasHiddenBoardMilestone(command: string): boolean {
   return hasHiddenBoardAction(command, 'milestone', MILESTONE_WORD)
 }
 
+/**
+ * Whether a command could be a board `limit` or `milestone` call, hidden or typed out, for a guard that could not run:
+ * read loosely. The fallback takes a throw here for a call.
+ */
+export function mayLimit(command: string): boolean {
+  return hasHiddenBoardLimit(command) || hasHiddenBoardMilestone(command) || boardCalls(command).some(call => call.action === 'limit' || call.action === 'milestone')
+}
+
+// The engine's file name part as a word of its own, read off the raw text. Matches "python3 /p/board.py /r x" and
+// "python3 -m swarm.board"; rejects "python3 /p/dashboard.py" and "board-tool".
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5Cw-%5D%29board%28%3F%21%5B%5Cw-%5D%29&flags=gm&testString=python3%20%2Fp%2Fboard.py%20%2Fr%20approve%20accept%0Apython3%20-m%20swarm.board%20%2Fr%20approve%0Apython3%20%2Fp%2Fdashboard.py%20approve%0Aboard-tool
+const ENGINE_PART = /(?<![\w-])board(?![\w-])/
+// The word approve on its own, read off the raw text. Matches "board.py /r approve accept"; rejects "approved" and "--approve-all".
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5Cw-%5D%29approve%28%3F%21%5B%5Cw-%5D%29&flags=gm&testString=board.py%20%2Fr%20approve%20accept%0Aboard.py%20approved%0A--approve-all
+const APPROVE_PART = /(?<![\w-])approve(?![\w-])/
+/** Whether text no reader could read may run the board's approve: the engine's name part and the word, each a word of its own. Cannot throw. */
+export const mayNameApprove = (command: string): boolean => ENGINE_PART.test(command) && APPROVE_PART.test(command)
+// What may hide the board's approve from a reader: the words themselves, or a quote, backslash, glob character or
+// substitution that may spell them (`boar''d.py`, `appro\ve`, `$A`). Matches "echo approve" and "$X"; rejects "ls -la".
+// https://regex101.com/?flavor=javascript&regex=approve%7Cboard%7C%5B%27%22%5C%5C%24%60%2A%3F%5B%7B%5D&flags=g&testString=echo%20approve%0A%24X%0Als%20-la
+const MAY_SPELL_APPROVE = /approve|board|['"\\$`*?[{]/
+
+/** What the fallback reads a Bash command with; a test passes readers that throw. */
+export type FallbackReaders = {
+  readonly mayLimit: (command: string) => boolean
+  readonly runsVerifyChecks: (command: string) => boolean
+  readonly runsBoardApprove: (command: string) => boolean
+}
+export type FallbackDenial = 'limit' | 'checks' | 'approve' | 'overlong'
+
+/** Why a Bash command past COMMAND_CAP is refused: no reader parses it, so nothing in it can be checked. */
+export const OVERLONG_DENIAL = `Nothing ran: this command is longer than the ${COMMAND_CAP / 1024} KiB the guard reads, so it could not be checked. Write long content to a file with the Write tool and run a short command that uses the file, or split the command into shorter ones.`
+
+/**
+ * The refusal a Bash command gets when the guard that should have checked it failed. Where a run is or was driven, a
+ * reader that throws refuses, and one past COMMAND_CAP always does. A conversation with no run has no limit to set and
+ * no checks to run, so it is refused only `approve`: one read as such, or, when the reader throws, text that names the
+ * engine and approve as words; past the cap, one that may spell them (`MAY_SPELL_APPROVE`), since no reader can tell.
+ */
+const READERS: FallbackReaders = { mayLimit, runsVerifyChecks, runsBoardApprove }
+export function fallbackBashDenial(command: string, hasRun: boolean, isCoordinator: boolean, readers: FallbackReaders = READERS): FallbackDenial | undefined {
+  // Read by no reader: refused where a run is, and with none whenever it may spell approve. The quick test itself,
+  // never a reader: no reader is asked past the cap, and one a test passes may throw.
+  if (isOverlong(command)) {
+    if (hasRun) return 'overlong'
+    return runsBoardApprove(command) ? 'overlong' : undefined
+  }
+  const reads = (read: (text: string) => boolean, onThrow: boolean): boolean => {
+    try {
+      return read(command)
+    } catch {
+      return onThrow
+    }
+  }
+  if (hasRun && isCoordinator && reads(readers.mayLimit, true)) return 'limit'
+  if (hasRun && reads(readers.runsVerifyChecks, true)) return 'checks'
+  return reads(readers.runsBoardApprove, hasRun || mayNameApprove(command)) ? 'approve' : undefined
+}
+
 // Why `board.py … approve` is refused to every agent: only the user's `/swarm-approve` command runs it.
 export const APPROVE_DENIAL = "approve is the user's: they type /swarm-approve accept|close"
 export function runsBoardApprove(command: string): boolean {
-  // The command names approve or board, or holds a quote, backslash, glob character or substitution: matches "echo approve" and "$X"; rejects "ls -la".
-  // https://regex101.com/?flavor=javascript&regex=approve%7Cboard%7C%5B%27%22%5C%5C%24%60%2A%3F%5B%7B%5D&flags=g&testString=echo%20approve%0A%24X%0Als%20-la
-  if (!/approve|board|['"\\$`*?[{]/.test(command)) return false
+  if (!MAY_SPELL_APPROVE.test(command)) return false
+  // Read by no reader: any text that may spell approve is taken for it, as no reader can say otherwise (a quote-split
+  // `boar''d.py … appro''ve` names neither word as typed). Plain text past the cap is let through: spelling a word the
+  // shell cannot see takes a quote, a backslash or an expansion, or the word itself. A script it names stays unseen at
+  // any length, as it does under the cap (`bash x.sh`).
+  if (isOverlong(command)) return true
   const file = 'board.py'
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return true
   for (const { text, words, script } of statements) {
     if (boardCalls(text).some(call => call.action === 'approve')) return true
     const { at: scriptAt, ambiguous } = findScriptAt(words, file, BOARD_PY, expand)
-    if (scriptAt >= 0) {
-      const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
-      if ((expand(action).includes('approve') || SPELLED.test(action) || action.includes(UNREAD) ||
-          boardActionHidden(words, scriptAt, 'approve', expand)) &&
-          launches(words.map((word, i) => i === scriptAt ? file : word), file)) return true
-    } else if (((ambiguous || runsModule(words, 'board', expand)) && launches(words, file, script) !== undefined) ||
-        ((words.some(word => expand(word).includes('approve')) || APPROVE_WORD.test(text)) && launches(words, file, script))) {
-      return true
-    }
+    const runs = scriptAt >= 0
+      ? approveAtScript(words, scriptAt, file, expand)
+      : approveUnnamed(text, words, script, ambiguous, file, expand)
+    if (runs) return true
   }
   return false
 }
+// The script found at SCRIPT_AT: its action is approve, or may be, and the statement launches it.
+function approveAtScript(words: readonly string[], scriptAt: number, file: string, expand: (word: string) => string[]): boolean {
+  const action = words[scriptAt + BOARD_ACTION_OFFSET] ?? ''
+  return (expand(action).includes('approve') || SPELLED.test(action) || action.includes(UNREAD) ||
+      boardActionHidden(words, scriptAt, 'approve', expand)) &&
+      Boolean(launches(words.map((word, i) => i === scriptAt ? file : word), file))
+}
+// No script word found: an ambiguous one, or `-m board`, with approve named or hidden, or approve named in a launch.
+function approveUnnamed(text: string, words: readonly string[], script: string, ambiguous: boolean, file: string, expand: (word: string) => string[]): boolean {
+  const named = words.some(word => expand(word).includes('approve')) || APPROVE_WORD.test(text)
+  return ((ambiguous || (runsModule(words, 'board', expand) && (named || mayHideAction(words)))) && launches(words, file, script) !== undefined) ||
+    (named && Boolean(launches(words, file, script)))
+}
 
 // Why `verify.py … checks` is refused to every agent: the board's checks waiter alone runs it, with the token it queued.
-export const VERIFY_CHECKS_DENIAL = 'Nothing ran: verify.py checks is run by the board alone, for the checks it queued. To run checks again after a timeout or an infrastructure failure, the coordinator runs the board\'s checks action. An action this guard cannot read counts as checks: type the run, the project and the action as plain words.'
+export const VERIFY_CHECKS_DENIAL = 'Nothing ran: verify.py checks is run by the board alone, for the checks it queued. To run checks again after a timeout or an infrastructure failure, the coordinator runs the board\'s checks action. An action this guard cannot read counts as checks: type the run, the project and the action as plain words. A command that only reads or edits a file naming verify.py is not meant: use Read or Edit for it, or save the script to a file and run that file.'
 const VERIFY_SCRIPT = 'verify.py'
 // verify.py as a word of its own or a path's last part, never `test_verify.py`.
 // verify.py as a word of its own or a path's last part. Matches "verify.py", "/p/scripts/verify.py"; rejects "test_verify.py", "verify.pyc".
@@ -999,6 +1081,7 @@ const SPELLED = /[$`*?[{]/
  * or split, or one left unread. A line with fewer words, or a command that only names the file, runs no checks.
  */
 export function runsVerifyChecks(command: string): boolean {
+  if (isOverlong(command)) return true
   // The command names verify, checks or gate, or holds a quote, backslash, glob character or substitution: matches "verify.py r p gate" and "$X"; rejects "ls -la".
   // https://regex101.com/?flavor=javascript&regex=verify%7Cchecks%7Cgate%7C%5B%27%22%5C%5C%24%60%2A%3F%5B%7B%5D&flags=g&testString=verify.py%20r%20p%20gate%0A%24X%0Als%20-la
   if (!/verify|checks|gate|['"\\$`*?[{]/.test(command)) return false
@@ -1040,6 +1123,7 @@ export function runsVerifyChecks(command: string): boolean {
  * pattern, so one in the pattern, in a comment or in a later command excuses nothing.
  */
 export function waitsOnLooseMatch(command: string): boolean {
+  if (isOverlong(command)) return true
   // A command cut short while read is refused whole, whatever words it holds: `sleep` still lets it through to that.
   if (!/\b(?:sleep|while|until|for|select)\b/.test(command)) return false
   let loops = false
@@ -1182,7 +1266,9 @@ export function actsAsAnother(
       for (const [index, word] of words.entries()) {
         const values = expand(word).flatMap(value => index === atCommand && value !== word && /\s/.test(value)
           ? [shellWords(value)] : [[value]]).map(value => value.map(part => globNames(part, file) ? file : part))
-        readings = readings.flatMap(reading => values.map(value => [...reading, ...value]))
+        // One value extends each reading in place: copied per word, a long line cost the square of its words.
+        if (values.length === 1) for (const reading of readings) reading.push(...values[0]!)
+        else readings = readings.flatMap(reading => values.map(value => [...reading, ...value]))
         // ponytail: past 64 readings they are not tried one by one; refused when the command, or any value a word
         // of it may take, names the script
         if (readings.length > 64) {
@@ -1302,11 +1388,14 @@ export const UNRESOLVED_PATH = /[$`~*?[{]/
  * where the edit lands (no TARGET, no absolute CHECKOUT, or a TARGET still to be expanded); undefined when TARGET is
  * outside CHECKOUT.
  */
+/** What the coordinator does with a change of its own while a run is open: the run is the user's to end. */
+export const COORDINATOR_EDIT_INSTEAD = 'Register a worker for the change, or post it to the member that owns the file. Your own edits are refused until the run is closed.'
+
 export function coordinatorEdit(target: string, checkout: string): string | undefined {
   const rawTarget = target.trim()
   const rawCheckout = checkout.trim()
   if (!rawTarget || !rawCheckout || !rawCheckout.startsWith('/') || UNRESOLVED_PATH.test(rawTarget)) {
-    return 'Swarm: could not resolve the file path while a run is open. Register a worker for the change, or end the run first.'
+    return `Swarm: could not resolve the file path while a run is open. ${COORDINATOR_EDIT_INSTEAD}`
   }
   const normCheckout = normalizePath(rawCheckout)
   const normTarget = rawTarget.startsWith('/') ? normalizePath(rawTarget) : normalizePath(`${normCheckout}/${rawTarget}`)
@@ -1314,7 +1403,7 @@ export function coordinatorEdit(target: string, checkout: string): string | unde
     ? normTarget.startsWith('/')
     : normTarget === normCheckout || normTarget.startsWith(`${normCheckout}/`)
   if (inside) {
-    return `Swarm: the coordinator does not edit project files while a run is open (${normTarget}). Register a worker for the change, or end the run first.`
+    return `Swarm: the coordinator does not edit project files while a run is open (${normTarget}). ${COORDINATOR_EDIT_INSTEAD}`
   }
   return undefined
 }
@@ -1342,6 +1431,16 @@ const GIT_VALUED: Readonly<Record<string, readonly string[]>> = { restore: ['-s'
 const PATHSPEC_MAGIC = ':'
 // Git reads its paths from this file instead of its words.
 const PATHSPEC_FROM_FILE = '--pathspec-from-file'
+// Git's global option that reads every pathspec as the path it spells, with no glob and no magic, and the one that undoes it (the later wins).
+const LITERAL_PATHSPECS = '--literal-pathspecs'
+const NO_LITERAL_PATHSPECS = '--no-literal-pathspecs'
+// What Git matches as a glob in a pathspec even when the shell left it alone (`git rm 'a*'`), and its escape (`'a\\b'` is `ab`).
+const PATHSPEC_GLOBS: readonly string[] = ['*', '?', '[']
+const PATHSPEC_ESCAPE = '\\'
+// Git's global option that matches every pathspec in any letter case: `App/x` names `app/x`, so no word is the path it spells.
+const ICASE_PATHSPECS = '--icase-pathspecs'
+// Stands for a word no one can read: refused like an unquoted expansion.
+const UNREAD_WORD = '$'
 // GNU sed's long in-place option, with its backup suffix after "=".
 const IN_PLACE_LONG = '--in-place'
 // Stands for the edited file's name in an in-place backup suffix ("-i'bak/*'").
@@ -1357,6 +1456,8 @@ const DEV_NULL = '/dev/null'
 const DD_OUTPUT = 'of='
 // find's stand-in for the file it found.
 const FOUND = '{}'
+// The same, quoted or escaped (`'{}'`, `\{}`), as `shellWords(…, true)` gives it.
+const QUOTED_FOUND = QUOTED_CHAR + FOUND
 // The git subcommands whose operands are the files they rewrite or remove.
 const GIT_NAMES_FILES = new Set(['rm', 'mv', 'restore'])
 // The git subcommands that rewrite the whole work tree, each with the arguments under which it does: any file in the
@@ -1452,6 +1553,230 @@ const FIND_EXPRESSION = /^[-(!]/
 // A command that sets TMPDIR, so `$TMPDIR` is wherever it says. Matches "TMPDIR=/x rm a", "export TMPDIR=."; rejects "$TMPDIR/a".
 // https://regex101.com/?flavor=javascript&regex=%5CbTMPDIR%3D&flags=gm&testString=TMPDIR%3D%2Fx%20rm%20a%0Aexport%20TMPDIR%3D.%0A%24TMPDIR%2Fa
 const SETS_TMPDIR = /\bTMPDIR=/
+// Any Git variable a script names, as typed or as its words decode (a prefix, `env`, `export`, `GIT_DIR+=`, `printf -v`,
+// `read`): GIT_DIR, GIT_WORK_TREE and GIT_ICASE_PATHSPECS move or fold the paths, and GIT_CONFIG_* sets `core.worktree`
+// as `-c` does, so a git command's words are then not the paths it writes. Matches "GIT_WORK_TREE=/x git rm a",
+// "read GIT_DIR", "GIT_CONFIG_KEY_0=core.worktree"; rejects "MY_GIT_DIR=x" and "git rm a".
+// https://regex101.com/?flavor=javascript&regex=%5CbGIT_%5BA-Z0-9_%5D%2B&flags=gm&testString=GIT_WORK_TREE%3D%2Fx%20git%20rm%20a%0Aread%20GIT_DIR%0AGIT_CONFIG_KEY_0%3Dcore.worktree%0AMY_GIT_DIR%3Dx%0Agit%20rm%20a
+const GIT_ENV = /\bGIT_[A-Z0-9_]+/
+// The command whose operands a Git variable moves.
+const GIT_COMMAND = 'git'
+// A start-up file named to a shell, which it reads before the command: `bash --rcfile x`, `--init-file=x`; not `--rcfiles`.
+// https://regex101.com/?flavor=javascript&regex=--%28%3F%3Arcfile%7Cinit-file%29%28%3F%21%5B%5Cw-%5D%29&flags=gm&testString=bash%20--rcfile%20x%0Abash%20--init-file%3Dx%0Abash%20--rcfiles
+const STARTUP_FILE = /--(?:rcfile|init-file)(?![\w-])/
+// A startup-file variable set by a word: "BASH_ENV=x", "ENV=x", "BASH_ENV" (as `export` names it); rejects "MY_ENV=1"
+// and "ENVIRONMENT=x".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3ABASH_%29%3FENV%28%3F%3A%3D%7C%24%29&flags=gm&testString=BASH_ENV%3Dx%0AENV%3Dx%0ABASH_ENV%0AMY_ENV%3D1%0AENVIRONMENT%3Dx
+const STARTUP_VARIABLE = /^(?:BASH_)?ENV(?:=|$)/
+// The commands that read a file into the shell that runs them: `source x` and `. x`, which may `cd` or redefine anything.
+const SOURCE_COMMANDS: ReadonlySet<string> = new Set(['source', '.'])
+// A shell expansion in a word: matches "$cmd" and "`x`"; rejects "git rm a".
+const EXPANSION = /[$`]/
+/** Whether WORD holds an expansion or a part left unread (UNREAD). */
+const expands = (word: string): boolean => EXPANSION.test(word) || word.includes(UNREAD)
+/**
+ * Whether the part of WORD before its first `=` (all of it, when it has none) expands, so the variable it names is built
+ * when the line runs: "$G=/x", "${G}", "`n`=1"; not "GIT_DIR=/x", "x=$y" or "-v".
+ */
+const isBuiltName = (word: string): boolean => expands(word.split('=', 1)[0] ?? '')
+// The builtins that set the variables their operands name: `export $G=/x`, `declare -x "$G"`, `read $G`.
+const SETS_NAMED: ReadonlySet<string> = new Set(['export', 'declare', 'typeset', 'local', 'readonly', 'read', 'mapfile', 'readarray', 'getopts', 'let'])
+// printf's option whose value names the variable it sets.
+const PRINTF_VARIABLE = '-v'
+/**
+ * A form of statement, by its words and the index of its command, that sets a variable whose name this cannot read.
+ * A command or a wrapper's assignment named when the line runs (`$G=/x`, `env "$G=/x" git …`) is refused before this
+ * is asked (`namedWhenRun`).
+ */
+type BuiltVariable = (words: readonly string[], at: number) => boolean
+const BUILT_VARIABLES: readonly BuiltVariable[] = [
+  (words, at) => SETS_NAMED.has(words[at] ?? '') && words.slice(at + 1).some(word => !word.startsWith('-') && isBuiltName(word)),
+  // `printf -v "$G" …` and `printf -v$G …`.
+  (words, at) => words[at] === 'printf' && words.some((word, k) => k > at &&
+    (word === PRINTF_VARIABLE ? isBuiltName(words[k + 1] ?? '') : word.startsWith(PRINTF_VARIABLE) && isBuiltName(word.slice(PRINTF_VARIABLE.length)))),
+]
+/**
+ * Whether SCRIPT has the shell read a file this cannot see, which may set any variable, a Git one included, `cd`, or
+ * redefine a command: `source x` and `. x` at a command's place, as typed or as its words decode (`"sou"rce x`), a
+ * BASH_ENV or ENV file, or a start-up file named to a shell. A `.` operand of another command (`find . -delete`) is none.
+ */
+function readsUnseenFile(script: string): boolean {
+  return scanShell(script).some(stmt => {
+    const words = withoutRedirects(shellWords(unwrap(stmt.text, true).text)).words
+    const at = executableIndex(words)
+    const name = baseName(words[at] ?? '')
+    if (SOURCE_COMMANDS.has(name)) return true
+    // A BASH_ENV or ENV the line sets: before the command (`BASH_ENV=x bash`, `env ENV=x sh`) or by a builtin (`export`).
+    if (words.some((word, k) => (k < at || SETS_NAMED.has(name)) && STARTUP_VARIABLE.test(word))) return true
+    return SHELLS.test(name) && words.slice(at + 1).some(word => STARTUP_FILE.test(word))
+  })
+}/**
+ * Whether SCRIPT may change the environment in a way no word of it names: a variable set under a built name, or a file
+ * read that may set any. Read off the text as typed and as its words decode (`"sou"rce x`).
+ */
+function hidesEnvironment(script: string): boolean {
+  if (readsUnseenFile(script)) return true
+  return scanShell(script).some(stmt => {
+    const words = withoutRedirects(shellWords(unwrap(stmt.text, true).text)).words
+    const at = executableIndex(words)
+    return BUILT_VARIABLES.some(form => form(words, at))
+  })
+}
+/**
+ * Whether the command WORDS run at AT, or a variable a wrapper before it sets, is named only when the line runs: the
+ * command word holds an expansion or an unread part (`$X a`, `"${X}" a`, `$(echo rm) a`, a backquote), or a word before
+ * it assigns under a built name (`env "$X=1" git rm a`, which `env` takes as an assignment once expanded). Its value may
+ * be anything (`X=$(pwd) make` and `rm "$F"` are not meant).
+ */
+function namedWhenRun(words: readonly string[], at: number): boolean {
+  if (words.slice(0, at + 1).some((word, k) => (k === at ? expands(word) : word.includes('=') && isBuiltName(word)))) return true
+  const rest = words.slice(at + 1)
+  const name = baseName(words[at])
+  // git's subcommand and each command find runs are command words too: `git $X a`, `find . -exec "$X" {} +`.
+  if (name === GIT_COMMAND) return expands(rest[gitSubcommandIndex(rest)] ?? '')
+  return name === FIND_COMMAND && findCommands(rest).some(run => namedWhenRun(run, executableIndex(run)))
+}
+// The command whose `-exec` and its like run a command of their own.
+const FIND_COMMAND = 'find'
+/** The index in git's words REST (its name taken off) of its subcommand: the first word past its global options. */
+function gitSubcommandIndex(rest: readonly string[]): number {
+  let at = 0
+  for (; at < rest.length && rest[at]!.startsWith('-'); at++) if (GIT_GLOBAL_VALUED.has(rest[at]!)) at++
+  return at
+}
+// The commands that read their operands as a script of their own, parsed again when they run: `eval`, and `watch`,
+// which hands them to `sh -c`.
+const RESCANS: ReadonlySet<string> = new Set(['eval', 'watch'])
+// flock's option whose value is a script it hands to `sh -c`: "-c", "-nc", "--command", "--command=x"; not "-n" or "--close".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5B%5E-%5D%2Ac%7C--command%28%3F%3A%3D%7C%24%29%29&flags=gm&testString=-c%0A-nc%0A--command%0A--command%3Dx%0A-n%0A--close
+const FLOCK_COMMAND = /^(?:-[^-]*c|--command(?:=|$))/
+// env's option whose value it splits into the command it runs: "-S", "-iS", "--split-string", "--split-string=x"; not "-i".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5B%5E-%5D%2AS%7C--split-string%28%3F%3A%3D%7C%24%29%29&flags=gm&testString=-S%0A-iS%0A--split-string%0A--split-string%3Dx%0A-i
+const ENV_SPLIT = /^(?:-[^-]*S|--split-string(?:=|$))/
+/**
+ * Whether the statement WORDS (its redirections taken off, its here-string FED) hands a script to a shell that parses it
+ * again: `eval`, `watch`, a shell's `-c` or here-string, `flock -c`, `env -S`. An expansion typed in such a statement
+ * becomes script text, so it may name any command.
+ */
+function handsOnScript(words: readonly string[], at: number, fed: string | undefined): boolean {
+  const name = baseName(words[at])
+  const rest = words.slice(at + 1)
+  if (RESCANS.has(name)) return true
+  // A wrapper's own script option, read on every word after it: the wrapper may stand before AT or be the command.
+  const wrapperScript = (wrapper: string, option: RegExp): boolean =>
+    words.some((word, k) => k <= at && baseName(word) === wrapper && words.slice(k + 1).some(after => option.test(after)))
+  if (wrapperScript('flock', FLOCK_COMMAND) || wrapperScript('env', ENV_SPLIT)) return true
+  if (name === SU_COMMAND) return suCommand(rest) !== undefined
+  if (!SHELLS.test(name)) return false
+  const launch = shellLaunch(rest)
+  return launch.code !== undefined || (launch.stdin && fed !== undefined)
+}
+// The command that hands its `-c` script to the target user's shell.
+const SU_COMMAND = 'su'
+/**
+ * Whether the statement WORDS, whose command is at AT, is a shell reading its input from a heredoc (STMT's `docs`)
+ * whose body the shell expands: `bash <<EOF` with `rm $F` in it. A quoted heredoc (`<<'EOF'`) is literal, read as a script.
+ */
+function expandsHeredocScript(stmt: Statement, words: readonly string[], at: number, fed: string | undefined): boolean {
+  if (!stmt.docExpands || fed !== undefined || !SHELLS.test(baseName(words[at]))) return false
+  return shellLaunch(words.slice(at + 1)).stdin
+}
+// Multi-call binaries, whose first operand names the command they run: `busybox rm x`.
+const MULTICALL: ReadonlySet<string> = new Set(['busybox', 'toybox'])
+/** Whether WORDS, whose command is at AT, run a multi-call binary's command, which no reader here takes apart. */
+const runsMulticall = (words: readonly string[], at: number): boolean =>
+  MULTICALL.has(baseName(words[at])) && words.slice(at + 1).some(word => !word.startsWith('-'))
+// A git setting that defines an alias, which may run any command (`!rm x`), and its name: "alias.x=…" → "x",
+// "Alias.X=…" → "X"; rejects "core.editor=vi".
+// https://regex101.com/?flavor=javascript&regex=%5Ealias%5C.%28%5B%5E%3D%5D%2B%29&flags=gim&testString=alias.x%3D!rm%20x%0AAlias.X%3Dy%0Acore.editor%3Dvi
+const GIT_ALIAS = /^alias\.([^=]+)/i
+/**
+ * Whether git's words WORDS (its command at AT) run an alias the line itself defines with `-c` or `--config-env`
+ * before the subcommand (`git -c alias.x='!rm a' x`). One defined and not run (`git -c alias.p=… status`) is no call.
+ */
+function runsGitAlias(words: readonly string[], at: number): boolean {
+  if (baseName(words[at]) !== GIT_COMMAND) return false
+  const rest = words.slice(at + 1)
+  const end = gitSubcommandIndex(rest)
+  const settings = rest.slice(0, end).flatMap((word, k) => {
+    if (word === '-c' || word === CONFIG_ENV) return [rest[k + 1] ?? '']
+    return word.startsWith(`${CONFIG_ENV}=`) ? [word.slice(CONFIG_ENV.length + 1)] : []
+  })
+  const subcommand = (rest[end] ?? '').toLowerCase()
+  return settings.some(setting => GIT_ALIAS.exec(setting)?.[1]?.toLowerCase() === subcommand)
+}
+/**
+ * Why a statement's command is read nowhere: `expanded`, its name is built when the line runs (`runsUnnamed`);
+ * `defined`, it gives a later command a body (`definesCommand`).
+ */
+export type UnnamedCommand = 'expanded' | 'defined'
+/**
+ * Whether one statement runs a command this cannot name before the line runs (`namedWhenRun`), or hands a script
+ * built from an expansion to a shell (`handsOnScript`: `bash -c "$CMD"`, `eval "rm $F"`, not `bash -c 'rm "$1"'`).
+ * Decided before its write targets are read: such a command may be any command, writing anything.
+ */
+function runsUnnamed(stmt: Statement, words: readonly string[], fed: string | undefined): boolean {
+  const at = executableIndex(words)
+  return namedWhenRun(words, at) || (handsOnScript(words, at, fed) && expandingSigns(stmt.text, EXPANDING).size > 0) ||
+    expandsHeredocScript(stmt, words, at, fed)
+}
+// A function's head as its first word: "f()", "f(){", "f()(", "a.b-c()"; rejects "f", "()" and "x=f()".
+// https://regex101.com/?flavor=javascript&regex=%5E%5B%5E%3D%28%29%5D%2B%5C%28%5C%29&flags=gm&testString=f%28%29%0Af%28%29%7B%0Af%28%29%28%0Aa.b-c%28%29%0Af%0A%28%29%0Ax%3Df%28%29
+const FUNCTION_NAME_HEAD = /^[^=()]+\(\)/
+// The pair of words that follows a function's name when a space parts them: "()", "(){".
+const FUNCTION_PARENS = '()'
+// A function's head at the start of its unwrapped text, with the space after it: "f() ", "f () ", "function f ",
+// "function f() "; rejects "f a", "x=f() " and "echo f()".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Afunction%5Cs%2B%5B%5E%5Cs%28%29%7B%7D%3B%26%7C%3C%3E%5D%2B%28%3F%3A%5Cs%2A%5C%28%5Cs%2A%5C%29%29%3F%7C%5B%5E%5Cs%3D%28%29%7B%7D%3B%26%7C%3C%3E%5D%2B%5Cs%2A%5C%28%5Cs%2A%5C%29%29%5Cs%2A&flags=gm&testString=f%28%29%20%7B%20rm%20a%0Af%20%28%29%20%28%20rm%20a%20%29%0Afunction%20f%20%7B%20rm%20a%0Afunction%20f%28%29%20%7B%20rm%20a%0Af%20a%0Ax%3Df%28%29%20%7B%0Aecho%20f%28%29
+const FUNCTION_DEFINITION = /^(?:function\s+[^\s(){};&|<>]+(?:\s*\(\s*\))?|[^\s=(){};&|<>]+\s*\(\s*\))\s*/
+// What opens a function's body after its head: a brace group or a subshell.
+const FUNCTION_BODY = /^[{(]/
+/**
+ * Whether WORDS, whose command is at AT, define a shell function: "f()", "f(){", "function f", or "f ()" when the
+ * statement's TEXT (unwrapped, as typed) is a definition head with a body after it. `grep "()" a.ts` and `echo "()"`
+ * hold `()` as an operand only, quoted, and are no definition.
+ */
+function definesFunction(words: readonly string[], at: number, text: string): boolean {
+  if (words[at] === 'function' || FUNCTION_NAME_HEAD.test(words[at] ?? '')) return true
+  if (!words[at + 1]?.startsWith(FUNCTION_PARENS)) return false
+  const head = FUNCTION_DEFINITION.exec(text)
+  return head !== null && FUNCTION_BODY.test(text.slice(head[0].length))
+}
+// The variables through which Bash takes a function or an alias from its environment or a plain assignment:
+// "BASH_FUNC_f%%=() { … }", "BASH_ALIASES[r]=rm"; rejects "MY_BASH_ALIASES" and "BASH_ENV".
+// https://regex101.com/?flavor=javascript&regex=%5CbBASH_%28%3F%3AFUNC_%7CALIASES%5Cb%29&flags=gm&testString=BASH_FUNC_f%25%25%3D%28%29%20%7B%20rm%20a%3B%20%7D%0ABASH_ALIASES%5Br%5D%3Drm%0AMY_BASH_ALIASES%0ABASH_ENV
+const DEFINES_BY_VARIABLE = /\bBASH_(?:FUNC_|ALIASES\b)/
+// enable's option that loads a builtin from a shared object, which may take any command's name: "-f", "-nf"; not "-n".
+// https://regex101.com/?flavor=javascript&regex=%5E-%5Ba-zA-Z%5D%2Af&flags=gm&testString=-f%0A-nf%0A-n
+const LOADS_BUILTIN = /^-[a-zA-Z]*f/
+/**
+ * Whether one statement's WORDS (TEXT as typed) give a later command a meaning this reads nowhere: an alias, which
+ * stands for any words before the ones typed after it (`alias r=rm` then `r ../x`), a function or an alias set through
+ * Bash's variables (`BASH_FUNC_f%%=…`, `BASH_ALIASES[r]=…`), or a builtin loaded from a file (`enable -f`).
+ */
+function definesCommand(text: string, words: readonly string[]): boolean {
+  if (DEFINES_BY_VARIABLE.test(text) || DEFINES_BY_VARIABLE.test(words.join(' '))) return true
+  const at = executableIndex(words)
+  const rest = words.slice(at + 1)
+  if (words[at] === 'alias') return rest.some(word => word.includes('='))
+  return words[at] === 'enable' && rest.some(word => LOADS_BUILTIN.test(word))
+}
+// The trap actions that run no script: reset ("-") and ignore ("").
+const TRAP_NO_SCRIPT: ReadonlySet<string> = new Set(['-', ''])
+/** The script a `trap` statement's WORDS (unmarked, its command at AT) sets, or undefined for one that sets none. */
+function trapScript(words: readonly string[], at: number): string | undefined {
+  if (words[at] !== 'trap') return undefined
+  const rest = words.slice(at + 1)
+  const first = rest.findIndex(word => !word.startsWith('-') || word === '-' || word === END_OF_OPTIONS)
+  const action = rest[first] === END_OF_OPTIONS ? rest[first + 1] : rest[first]
+  return action === undefined || TRAP_NO_SCRIPT.has(action) ? undefined : action
+}
+// The setting that moves Git's work tree, as `-c` or `--config-env` gives it (a key in any case). Matches "core.worktree=/x",
+// "core.workTree=/x"; rejects "core.editor=vi".
+// https://regex101.com/?flavor=javascript&regex=%5Ecore%5C.worktree%3D&flags=gm&testString=core.worktree%3D%2Fx%0Acore.workTree%3D%2Fx%0Acore.editor%3Dvi
+const GIT_WORKTREE_SETTING = /^core\.worktree=/i
+// git's option that gives a setting by the name of the variable holding its value: `--config-env=core.worktree=VAR`.
+const CONFIG_ENV = '--config-env'
 // The length of the `$TMPDIR` or `${TMPDIR}` that opens WORD at AT; 0 for any other `$` form.
 const tmpDirLength = (word: string, at: number): number => TMPDIR_HEAD.exec(word.slice(at))?.[0].length ?? 0
 export const TMPDIR_NAME = 'TMPDIR'
@@ -1471,8 +1796,10 @@ function quotesTmpDir(text: string): boolean {
   return false
 }
 
-/** Where TEXT holds a `$` the shell expands: one outside single quotes and not escaped. */
-function expandingSigns(text: string): Set<number> {
+// The characters that open an expansion: a `$` and a backquote.
+const EXPANDING = '$`'
+/** Where TEXT holds one of SIGNS (a `$` by default) the shell expands: one outside single quotes and not escaped. */
+function expandingSigns(text: string, signs = '$'): Set<number> {
   const expanding = new Set<number>()
   let quote = ''
   for (let i = 0; i < text.length; i++) {
@@ -1480,18 +1807,29 @@ function expandingSigns(text: string): Set<number> {
     if (quote === "'") {
       if (ch === "'") quote = ''
     } else if (ch === '\\') i++
-    else if (ch === '$') expanding.add(i)
+    else if (signs.includes(ch)) expanding.add(i)
     else if (ch === '"') quote = quote ? '' : '"'
     else if (ch === "'" && !quote) quote = "'"
   }
   return expanding
 }
 
-/** A word `shellWords` already unquoted, as a path: `$TMPDIR` at its head stands for the temporary folder, and any other expansion is unread. */
+/**
+ * A word `shellWords(…, true)` already unquoted, as a path: `$TMPDIR` at its head stands for the temporary folder, a
+ * glob, brace or tilde behind a QUOTED_CHAR was quoted and is itself, and any other expansion, or a QUOTED_CHAR before
+ * anything else, is unread. The marks come off here and nowhere else.
+ */
 function literalWord(word: string, quotedTmpDir: boolean): { value: string; unreadable: boolean } {
   const head = tmpDirLength(word, 0)
-  const value = head ? TEMP_DIR + word.slice(head) : word
-  return { value, unreadable: (head > 0 && quotedTmpDir) || SHELL_EXPANSION.test(value) }
+  let value = head ? TEMP_DIR : ''
+  for (let i = head; i < word.length; i++) {
+    const ch = word[i]!
+    const quoted = ch === QUOTED_CHAR ? word[++i] : undefined
+    if (quoted !== undefined && QUOTED_LITERALS.includes(quoted)) value += quoted
+    else if (ch === QUOTED_CHAR || SHELL_EXPANSION.test(ch)) return { value, unreadable: true }
+    else value += ch
+  }
+  return { value, unreadable: head > 0 && quotedTmpDir }
 }
 
 /** At most MAX_FOLDERS folders, else the one unknown folder. */
@@ -1582,7 +1920,7 @@ function afterQuoted(text: string, i: number): number {
     return nl < 0 ? text.length : nl + 1
   }
   if (ch === '\\') return i + 1 < text.length ? i + 2 : -1
-  if (ch === '"') return endPlusOne(quoteEnd(text, i))
+  if (ch === '"') return endPlusOne(guardedQuoteEnd(text, i))
   if (ch === '$' && text[i + 1] === "'") return endPlusOne(ansiQuoteEnd(text, i + 1))
   if (ch === "'") return endPlusOne(text.indexOf("'", i + 1))
   return i
@@ -1650,6 +1988,11 @@ function resolveBashTarget(word: string, dirs: ReadonlySet<string | undefined>, 
   return { paths: folders.map(dir => `${dir}/${cleaned}`), unreadable: false }
 }
 
+// An assignment Bash takes before a command where `assignment` reads none: `+=` or an array element. Matches "X+=1",
+// "A[0]=1" (and "X=1", which `scanPrefixes` skips first); rejects "rm" and "=x".
+// https://regex101.com/?flavor=javascript&regex=%5E%5BA-Za-z_%5D%5Cw%2A%28%3F%3A%5C%5B%5B%5E%5C%5D%5D%2A%5C%5D%29%3F%5C%2B%3F%3D&flags=gm&testString=X%2B%3D1%0AA%5B0%5D%3D1%0AX%3D1%0Arm%0A%3Dx
+const LATER_ASSIGNMENT = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/
+
 /**
  * The files a command's words write, or `unreadable` when a write command takes them from its input (`xargs rm`).
  * Only the commands listed here are read: an interpreter or a tool that writes on its own (`python3 -c`, `git checkout`)
@@ -1657,6 +2000,8 @@ function resolveBashTarget(word: string, dirs: ReadonlySet<string | undefined>, 
  */
 function commandWriteOperands(words: readonly string[]): { operands: string[]; unreadable: boolean } {
   const at = executableIndex(words)
+  // `X+=1 rm -r src` removes src: Bash runs the word after such an assignment, which `scanPrefixes` reads as the command.
+  if (words.length > at + 1 && LATER_ASSIGNMENT.test(words[at] ?? '')) return { operands: [], unreadable: true }
   const cmd = words[at] === undefined ? undefined : baseName(words[at])
   if (cmd !== undefined && RUNNERS.has(cmd) && !PREFIXES.has(cmd)) return { operands: [], unreadable: true }
   const found = cmd === undefined ? undefined : writeOperands(cmd, words.slice(at + 1))
@@ -1819,16 +2164,35 @@ function inPlaceSuffix(word: string, isSed = false): string | undefined {
  * Where the backup of FILE goes for SUFFIX: the name with SUFFIX after it, or, when SUFFIX holds `*`, SUFFIX with each
  * `*` replaced by the file's name. sed puts its base name there, perl the name as given; both read in either folder.
  */
-function backupsOf(file: string, suffix: string): string[] {
+function backupsOf(file: string, given: string): string[] {
+  // A quoted `*` is still sed's and perl's own.
+  const suffix = given.split(QUOTED_CHAR + BACKUP_NAME).join(BACKUP_NAME)
   if (!suffix.includes(BACKUP_NAME)) return [file + suffix]
   const base = baseName(file)
   const named = suffix.split(BACKUP_NAME).join(base)
   return [named, file.slice(0, file.length - base.length) + named, suffix.split(BACKUP_NAME).join(file)]
 }
 
-/** Whether FILES are not the paths git writes: another repository or work tree, a pathspec file, or pathspec magic. */
-function gitPathsUnread(isElsewhere: boolean, args: readonly string[], files: readonly string[]): boolean {
-  return isElsewhere || args.some(w => w.startsWith(PATHSPEC_FROM_FILE)) || files.some(f => f.startsWith(PATHSPEC_MAGIC))
+/**
+ * Whether PATH has a `..` after a name: Git folds it off the name as written, while the guard resolves the name first, so
+ * through a link (`src/link -> ../safe/deep`) `src/link/../other` is `src/other` to Git and `safe/other` to the guard.
+ * Read part by part, so `src/link//../x` and `src/link/./../x` are caught too. Leading `..` parts climb from the shell's
+ * own folder, already resolved, and read the same both ways: "../x" is no climb after a name, "a..b/c" none at all.
+ */
+function climbsAfterName(path: string): boolean {
+  const parts = path.split('/').filter(part => part !== '' && part !== '.')
+  const firstName = parts.findIndex(part => part !== '..')
+  return firstName >= 0 && parts.indexOf('..', firstName) > firstName
+}
+
+/**
+ * Whether FILES are not the paths git writes: another repository or work tree, a pathspec file, pathspec magic, which
+ * `--literal-pathspecs` (ISLITERAL) turns off (`:notes` then names the file `:notes`), or a `..` after a name, which
+ * Git folds as written and the guard after following links.
+ */
+function gitPathsUnread(isElsewhere: boolean, isLiteral: boolean, args: readonly string[], files: readonly string[]): boolean {
+  return isElsewhere || args.some(w => w.startsWith(PATHSPEC_FROM_FILE)) || (!isLiteral && files.some(f => f.startsWith(PATHSPEC_MAGIC))) ||
+    files.some(climbsAfterName)
 }
 
 const GIT_GLOBAL_VALUED = new Set([
@@ -1842,10 +2206,14 @@ const GIT_GLOBAL_VALUED = new Set([
 function gitFiles(rest: readonly string[]): string[] | undefined {
   let at = 0
   let isElsewhere = false
+  let isLiteral = false
   for (; at < rest.length && rest[at]!.startsWith('-'); at++) {
     const tok = rest[at]!
-    if (GIT_ELSEWHERE.test(tok)) isElsewhere = true
+    const setting = tok.startsWith(`${CONFIG_ENV}=`) ? tok.slice(CONFIG_ENV.length + 1) : rest[at + 1] ?? ''
+    const movesTree = (tok === '-c' || tok.startsWith(CONFIG_ENV)) && GIT_WORKTREE_SETTING.test(setting)
+    if (GIT_ELSEWHERE.test(tok) || tok === ICASE_PATHSPECS || movesTree) isElsewhere = true
     if (GIT_GLOBAL_VALUED.has(tok)) at++
+    if (tok === LITERAL_PATHSPECS || tok === NO_LITERAL_PATHSPECS) isLiteral = tok === LITERAL_PATHSPECS
   }
   const sub = rest[at]
   const args = rest.slice(at + 1)
@@ -1853,26 +2221,49 @@ function gitFiles(rest: readonly string[]): string[] | undefined {
   let files: string[] | undefined
   if (sub !== undefined && GIT_NAMES_FILES.has(sub)) files = dashes >= 0 ? args.slice(dashes + 1) : splitOptions(args, GIT_VALUED[sub]).operands
   else if (sub === 'checkout' && dashes >= 0) files = args.slice(dashes + 1)
-  else if (sub !== undefined && GIT_WHOLE_TREE[sub]?.(args)) files = ['$']
+  else if (sub !== undefined && GIT_WHOLE_TREE[sub]?.(args)) files = [UNREAD_WORD]
   // Without `--` a word may be a branch or a file, and Git decides by what exists: each is read as a file it rewrites.
   // A branch is switched to with `git switch`, or made with an option that takes no file.
   else if (sub === 'checkout' && !args.some(w => CHECKOUT_MAKES_BRANCH.has(w))) files = args.filter(w => !w.startsWith('-'))
-  // In another repository or work tree, or named by a pathspec file or magic, the paths are not these words:
-  // `$` stands for a word no one can read.
-  return files && gitPathsUnread(isElsewhere, args, files) ? ['$'] : files
+  // In another repository or work tree, matched in any case, or named by a pathspec file or magic, the paths are not
+  // these words. A quoted glob is still Git's own, save in `mv`, which takes its paths as written: it names the folder it may match in.
+  if (!files || gitPathsUnread(isElsewhere, isLiteral, args, files)) return files && [UNREAD_WORD]
+  return isLiteral || sub === 'mv' ? files : files.map(pathspecFolder)
 }
 
+/**
+ * What a pathspec WORD (marked by `shellWords(…, true)`) may touch: the word itself when it holds no glob or escape;
+ * else the folder before its first `*`, `?`, `[` or `\`, which holds every path Git can match with it, since Git
+ * compares that part as written and its glob crosses `/` only after it (`app/[id]/page.tsx` and `app/[id]` → `app`,
+ * `src/*.ts` → `src`, `a\b` → `.`, the folder the command runs in). UNREAD_WORD when what follows that part may leave
+ * the folder: a `..`, which Git folds before it matches (`app/[id]/../../x/*` reaches `x`), or a shell expansion.
+ */
+function pathspecFolder(word: string): string {
+  const starts = [PATHSPEC_ESCAPE, ...PATHSPEC_GLOBS.map(glob => QUOTED_CHAR + glob)].map(mark => word.indexOf(mark)).filter(at => at >= 0)
+  if (!starts.length) return word
+  const cut = word.lastIndexOf('/', Math.min(...starts))
+  const after = literalWord(word.slice(cut + 1), false)
+  const isBounded = !after.unreadable && !after.value.includes(TEMP_DIR) && !after.value.split('/').includes('..')
+  if (!isBounded) return UNREAD_WORD
+  return cut < 0 ? '.' : word.slice(0, cut) || '/'
+}
+
+/** The commands find's words REST run: each `-exec` (and its like) to its `;`, or to `+` after `{}`. */
+function findCommands(rest: readonly string[]): string[][] {
+  return rest.flatMap((w, j) => {
+    if (!FIND_RUNS.test(w)) return []
+    const end = rest.findIndex((x, k) => k > j && (x === ';' || (x === '+' && (rest[k - 1] === FOUND || rest[k - 1] === QUOTED_FOUND))))
+    return [rest.slice(j + 1, end < 0 ? rest.length : end)]
+  })
+}
 /** The folders `find` starts from when `-delete`, or `-exec` of a command that writes, changes what lies under them. */
 function findRoots(rest: readonly string[]): string[] | undefined {
-  // What `-exec` runs: its words up to `;`, or to `+` after `{}`. A command left unnamed may write.
-  // The operands it writes, or undefined when it writes none.
-  const written = (j: number): string[] | undefined => {
-    const end = rest.findIndex((w, k) => k > j && (w === ';' || (w === '+' && rest[k - 1] === FOUND)))
-    const words = rest.slice(j + 1, end < 0 ? rest.length : end)
+  // The operands a command find runs writes, or undefined when it writes none. A command left unnamed may write.
+  const written = (words: readonly string[]): string[] | undefined => {
     const at = executableIndex(words)
     return words[at] === undefined ? [] : writeOperands(baseName(words[at]), words.slice(at + 1))
   }
-  const runs = rest.flatMap((w, j) => (FIND_RUNS.test(w) ? [written(j)] : [])).filter(ops => ops !== undefined)
+  const runs = findCommands(rest).map(written).filter(ops => ops !== undefined)
   if (!runs.length && !rest.includes('-delete')) return undefined
   const first = rest.findIndex(w => FIND_EXPRESSION.test(w))
   const roots = rest.slice(0, first < 0 ? rest.length : first)
@@ -1909,7 +2300,7 @@ function writeOperands(cmd: string, rest: readonly string[]): string[] | undefin
 function plainCd(stmt: Statement, tmpDir: string): string | undefined {
   // In a pipeline `cd` runs in a subshell and moves nothing.
   if (stmt.next === '|' || stmt.inner?.length || stmt.unread) return undefined
-  const words = withoutRedirects(shellWords(stmt.text)).words
+  const words = withoutRedirects(shellWords(stmt.text, true)).words
   if (words.length !== 2 || words[0] !== 'cd' || !stmt.text.startsWith('cd') || words[1]!.startsWith('-')) return undefined
   // `shellWords` took the quotes off already: the word is not decoded a second time.
   const read = literalWord(words[1]!, quotesTmpDir(stmt.text))
@@ -1949,14 +2340,21 @@ function changesDir(stmt: Statement): boolean {
  * `..` and symlink segments are kept, so the caller resolves real paths before it checks `.swarm/` and `paths=`.
  * `unreadable`: a target is no literal path, or is relative to a folder this cannot follow. Only `cd <literal>`
  * statements that lead the command are followed, each to the folder it names and, where it may have failed, to the
- * one before it; any other change of folder leaves every relative target unreadable. `$TMPDIR` at the head of a word
- * is TMP_DIR (the hooks' own TMPDIR, which every Bash child inherits; '' when unset, as Bash expands it).
+ * one before it; any other change of folder leaves every relative target unreadable, as does a statement of the line
+ * that has the shell read a file this cannot see (`source x`, `BASH_ENV=x`), which may `cd`, redefine the command or
+ * write anywhere. `$TMPDIR` at the head of a word is TMP_DIR (the hooks' own TMPDIR, which every Bash child inherits;
+ * '' when unset, as Bash expands it).
  * `trees`, when any: the targets written as a whole folder (`rm -r`, `mv`, `chmod -R`, `find -delete`, `git rm`), whose claimed files inside are written too.
  * `folders`, when any: the targets that are only where a copy lands (`cp a dest`): one that is a folder is not written, the file in it is.
  * `names`, when any: the targets whose own name is removed (`rm link`), so a link there is not followed.
  * Neither holds a target the command also writes in any other way.
+ * `byGit`: a git command writes some of the targets, so a Git variable the shell inherits would move them.
+ * `unnamed`: a statement runs a command named only when the line runs (`expanded`: `$X a`, `env "$X=1" git rm a`,
+ * `bash -c "$CMD"`) or gives a later command a body this reads nowhere (`defined`: a function, an alias, a trap), so the
+ * line is `unreadable` before any target is read; the first such statement's kind, which the caller's refusal names.
  */
-export function bashWriteTargets(command: string, cwd: string, tmpDir = ''): { targets: string[]; unreadable: boolean; trees?: string[]; folders?: string[]; names?: string[] } {
+export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
+  { targets: string[]; unreadable: boolean; trees?: string[]; folders?: string[]; names?: string[]; byGit?: true; unnamed?: UnnamedCommand } {
   const scripts = scriptsRun(command)
   const top = scanShell(command)
   const led = leadingFolders(top, cwd, tmpDir)
@@ -1973,19 +2371,32 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''): { t
   nested.forEach(stmt => found.push(statementWrites(stmt, isLost ? NOWHERE : led.everywhere, tmpDir)))
   const targets = [...new Set(found.flatMap(f => f.targets))]
   const trees = [...new Set(found.flatMap(f => f.trees))]
-  // A command that sets TMPDIR writes wherever it says.
-  const unreadable = scripts.includes(UNREAD) || SETS_TMPDIR.test(command) || found.some(f => f.unreadable)
+  // A command that sets TMPDIR writes wherever it says; a git command's operands, wherever a Git variable named in any
+  // script of the line moves them (`eval` and quotes decoded: `"GIT"_DIR`), or one a builtin sets under a name built
+  // when it runs (`export $G=/x`), or by a file it reads. Anywhere in the line, not only before the git: stricter, and
+  // no order to get wrong. Only git reads them: another command's targets stay known.
+  const byGit = found.some(f => f.byGit)
+  const movesGitPaths = byGit && scripts.some(script => GIT_ENV.test(script) || GIT_ENV.test(shellWords(script).join(' ')) || hidesEnvironment(script))
+  // A file the shell reads may `cd`, redefine a command or write anywhere, and a line that only reads one names no target
+  // to warn it by: `source ./cleanup.sh` is refused on its own, with no other write in it to be read beside.
+  const readsFile = scripts.some(readsUnseenFile)
+  const unreadable = scripts.includes(UNREAD) || SETS_TMPDIR.test(command) || found.some(f => f.unreadable) || movesGitPaths || readsFile
   const firm = new Set(found.flatMap(f => f.firm))
   const only = (paths: readonly string[]): string[] => [...new Set(paths)].filter(path => !firm.has(path))
   const folders = only(found.flatMap(f => f.folders))
   const names = only(found.flatMap(f => f.names))
-  return { targets, unreadable, ...(trees.length ? { trees } : {}), ...(folders.length ? { folders } : {}), ...(names.length ? { names } : {}) }
+  const unnamed = found.find(f => f.unnamed)?.unnamed
+  return {
+    targets, unreadable, ...(trees.length ? { trees } : {}), ...(folders.length ? { folders } : {}), ...(names.length ? { names } : {}),
+    ...(byGit ? { byGit } : {}), ...(unnamed ? { unnamed } : {}),
+  }
 }
 
 type Folders = ReadonlySet<string | undefined>
 /**
  * What one piece of a command writes: its targets, those of them written as whole folders, those that are only a
- * copy's destination folder or a removed name, those written in any other way (FIRM), and whether one could not be read.
+ * copy's destination folder or a removed name, those written in any other way (FIRM), whether one could not be read,
+ * and whether a command that names git wrote some of its operands (BYGIT: a Git variable moves them).
  */
 interface Written {
   readonly targets: readonly string[]
@@ -1994,6 +2405,9 @@ interface Written {
   readonly names: readonly string[]
   readonly firm: readonly string[]
   readonly unreadable: boolean
+  readonly byGit: boolean
+  // A command this cannot name before the line runs, or a body it reads nowhere: unreadable, whatever it writes.
+  readonly unnamed?: UnnamedCommand
 }
 // The one unknown folder: every relative target read from it is unreadable.
 const NOWHERE: Folders = new Set([undefined])
@@ -2012,19 +2426,32 @@ function wordsWrite(words: readonly string[], dirs: Folders, tmpDir: string, dec
     names: pathsOf(mark => mark === NAME || mark === MOVED),
     firm: pathsOf(mark => mark === '' || mark === TREE),
     unreadable: read.some(r => r.unreadable),
+    byGit: false,
   }
 }
 
-const NOTHING_READ: Written = { targets: [], trees: [], folders: [], names: [], firm: [], unreadable: true }
+const NOTHING_READ: Written = { targets: [], trees: [], folders: [], names: [], firm: [], unreadable: true, byGit: false }
+const UNNAMED: Readonly<Record<UnnamedCommand, Written>> = { expanded: { ...NOTHING_READ, unnamed: 'expanded' }, defined: { ...NOTHING_READ, unnamed: 'defined' } }
 
 /** What one statement writes from DIRS: its redirections, then the operands of its command. */
 function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Written {
   if (stmt.unread) return NOTHING_READ
+  const { words, fed } = withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text, true))
+  if (runsUnnamed(stmt, words, fed)) return UNNAMED.expanded
+  if (definesCommand(stmt.text, words)) return UNNAMED.defined
+  const at = executableIndex(words)
+  if (runsGitAlias(words, at)) return UNNAMED.defined
+  // A function's body runs where its call does, which only a later statement of this line can be: read it here.
+  if (definesFunction(words, at, closesAfter(unwrap(stmt.text, true).text).text.trimStart())) return functionBodyWrites(stmt, dirs, tmpDir)
+  const trap = trapScript(withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text)).words, at)
+  // A redirect beside the registration (`trap ':' EXIT > log`) truncates its file as the trap is set, before the action runs.
+  if (trap !== undefined) return withStatementRedirects(trapWrites(trap, tmpDir), stmt, dirs, tmpDir)
+  if (runsMulticall(words, at)) return NOTHING_READ
   const redir = scanRedirectTargets(stmt.text)
   if (redir.unreadable) return NOTHING_READ
   const redirected = wordsWrite(redir.targets, dirs, tmpDir)
   if (boardCalls(stmt.text).length && !hasOutputRedirect(stmt.text)) return redirected
-  const found = commandWriteOperands(withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text)).words)
+  const found = commandWriteOperands(words)
   const operands = wordsWrite(found.operands, dirs, tmpDir, { quotedTmpDir: quotesTmpDir(stmt.text) })
   return {
     targets: [...redirected.targets, ...operands.targets],
@@ -2033,6 +2460,48 @@ function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Writte
     names: [...redirected.names, ...operands.names],
     firm: [...redirected.firm, ...operands.firm],
     unreadable: redirected.unreadable || operands.unreadable || found.unreadable,
+    // git's operands are read off these same decoded words, so no git that writes one escapes a word named git (`g\it`, `find -exec git`).
+    byGit: Boolean(operands.targets.length) && words.some(word => baseName(word) === GIT_COMMAND),
+  }
+}
+
+/** What the body of the function STMT defines writes from DIRS; unreadable when its head cannot be told from it. */
+function functionBodyWrites(stmt: Statement, dirs: Folders, tmpDir: string): Written {
+  const text = closesAfter(unwrap(stmt.text, true).text).text.trimStart()
+  const head = FUNCTION_DEFINITION.exec(text)
+  return head ? statementWrites({ ...stmt, text: text.slice(head[0].length) }, dirs, tmpDir) : UNNAMED.defined
+}
+
+/**
+ * BODY's writes for STMT beside its own redirections, read from DIRS: a trap's registration redirect writes its file
+ * where the statement runs, the action's own targets later. A body this cannot name writes anywhere already.
+ */
+function withStatementRedirects(body: Written, stmt: Statement, dirs: Folders, tmpDir: string): Written {
+  const redir = scanRedirectTargets(stmt.text)
+  const redirected = wordsWrite(redir.targets, dirs, tmpDir)
+  return {
+    targets: [...body.targets, ...redirected.targets],
+    trees: [...body.trees, ...redirected.trees],
+    folders: [...body.folders, ...redirected.folders],
+    names: [...body.names, ...redirected.names],
+    firm: [...body.firm, ...redirected.firm],
+    unreadable: body.unreadable || redir.unreadable || redirected.unreadable,
+    byGit: body.byGit || redirected.byGit,
+    ...(body.unnamed ? { unnamed: body.unnamed } : {}),
+  }
+}
+
+/**
+ * What a trap's SCRIPT writes when it runs: at the shell's exit or a signal, wherever the shell then stands, so a
+ * relative target is read from no known folder.
+ */
+function trapWrites(script: string, tmpDir: string): Written {
+  const read = bashWriteTargets(script, '', tmpDir)
+  const loose = new Set([...read.folders ?? [], ...read.names ?? []])
+  return {
+    targets: read.targets, trees: read.trees ?? [], folders: read.folders ?? [], names: read.names ?? [],
+    firm: read.targets.filter(target => !loose.has(target)),
+    unreadable: read.unreadable, byGit: Boolean(read.byGit), ...(read.unnamed ? { unnamed: read.unnamed } : {}),
   }
 }
 

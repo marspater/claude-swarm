@@ -155,19 +155,14 @@ const statusTokens = {
 
 export type StatusToken = keyof typeof statusTokens
 
+// The colour of each status that has one of its own; any other (`idle`, `not in session`, `not started`, a closed run's)
+// is drawn inactive: the coordinator between turns and a member this session lists no agent of are not waiting on anything.
+const STATUS_KEYS = {
+  working: 'working', waiting: 'waiting', coordinating: 'coordinating', paused: 'paused', failed: 'failed', stopped: 'stopped', unreachable: 'unreachable',
+} as const satisfies Partial<Record<string, StatusToken>>
+
 export function statusKey(status: string): StatusToken {
-  if (
-    status === 'working' ||
-    status === 'waiting' ||
-    status === 'coordinating' ||
-    status === 'paused' ||
-    status === 'failed' ||
-    status === 'stopped' ||
-    status === 'unreachable'
-  ) {
-    return status
-  }
-  return 'inactive'
+  return Object.hasOwn(STATUS_KEYS, status) ? STATUS_KEYS[status as keyof typeof STATUS_KEYS] : 'inactive'
 }
 
 export function statusInk(status: string) {

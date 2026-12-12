@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Check for board.py: python3 test_board.py"""
+from __future__ import annotations  # CI runs Python 3.8: annotations such as dict[str, str] stay unevaluated
+
 import sys
 
 sys.dont_write_bytecode = True  # a test run leaves no __pycache__ in the plugin folder
@@ -15,7 +17,9 @@ import signal
 import stat
 import subprocess
 import tempfile
+import threading
 import time
+import typing
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
@@ -23,6 +27,9 @@ from unittest import mock
 BOARD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skills", "swarm", "scripts", "board.py")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import engine  # noqa: E402
+
+if typing.TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def saved(d):
@@ -39,6 +46,22 @@ def board_events(d):
     """The run's debug log, events.jsonl, as a list of its entries."""
     with open(os.path.join(d, "events.jsonl"), encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
+
+
+def git_env() -> dict[str, str]:
+    """The environment without GIT_*, except the hermetic config a test runner may set, which stays."""
+    return {key: value for key, value in os.environ.items()
+            if not key.startswith("GIT_") or key in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")}
+
+
+def reading_stdin(proc: subprocess.Popen, seconds: float = 30) -> None:
+    """Return once PROC reads its stdin: a write larger than any pipe holds ends only as the reader takes it. The padding
+    is blank lines, which the board strips from a post or a report."""
+    writer = threading.Thread(target=lambda: (proc.stdin.write("\n" * (2 << 20)), proc.stdin.flush()), daemon=True)
+    writer.start()
+    writer.join(seconds)
+    assert not writer.is_alive(), "the command never read its stdin"
+    assert proc.poll() is None, proc.communicate()
 
 
 def run(d, *args, stdin=None, ok=True):
@@ -621,7 +644,11 @@ def scenario():
         run(edge, "ready", "probe", stdin="cause found")
         with open(os.path.join(edge, "board.jsonl"), encoding="utf-8") as f:
             finding = len(f.readlines())
-        run(edge, "confirm", "probe", str(finding))
+        # the finding's number alone names its investigator; a number that is no finding is refused
+        code, _, err = engine.board(edge, "confirm", "1")
+        assert code, err
+        assert "confirm takes the number of an investigator's FINDING post" in err, err
+        run(edge, "confirm", str(finding))
         with open(os.path.join(edge, "board.jsonl"), encoding="utf-8") as f:
             assert "v" not in json.loads(f.readlines()[-1])["to"]
         # a board whose sequence is a JSON true is refused, not read as post 1
@@ -961,16 +988,84 @@ class BoardScenario(unittest.TestCase):
         scenario()
 
 
+class SlowGit:
+    """A run in PROJECT whose `ready` and `sync` see a git that stops at its trial merge or merge until the test lets it
+    go: `slowly` starts such a command and returns once git waits, `finish` lets git go on and waits for the command."""
+
+    HOLD = 20  # seconds the shim waits for its release before it fails, so a board locked while git works fails, not hangs
+
+    def __init__(self, root: str, project: str, commit: Callable[[str, str, str, str], str],
+                 reap_later: Callable[..., None]) -> None:
+        """REAP_LATER is the test's addCleanup: each slow command is reaped when the test ends, however it ends."""
+        self.project, self.commit, self.reap_later = project, commit, reap_later
+        shim = os.path.join(root, "shim")
+        self.mark, self.release = os.path.join(root, "mark"), os.path.join(root, "release")
+        os.makedirs(shim)
+        with open(os.path.join(shim, "git"), "w") as f:
+            f.write('#!/bin/sh\ncase " $* " in *" merge-tree "*|*" merge --no-autostash "*)\n'
+                    '  touch "%s"; n=0\n'
+                    '  while [ ! -f "%s" ]; do n=$((n+1)); [ $n -gt %d ] && { echo "slow git: never released" >&2; exit 1; }; '
+                    'sleep 0.05; done;;\nesac\nexec "%s" "$@"\n' % (self.mark, self.release, self.HOLD * 20, shutil.which("git")))
+        os.chmod(os.path.join(shim, "git"), 0o700)
+        self.env = dict(os.environ, PATH=shim + os.pathsep + os.environ["PATH"])
+        self.d = run(os.path.join(project, ".swarm", "reg"), "init", "Slow git").strip()
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", "-C", self.project, *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    def slowly(self, *args: str, cwd: "str | None" = None) -> subprocess.Popen:
+        for path in (self.mark, self.release):
+            if os.path.exists(path):
+                os.unlink(path)
+        started = subprocess.Popen([sys.executable, BOARD, *engine.asking([self.d, *args])], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env, cwd=cwd)
+        self.reap_later(self.reap, started)  # before anything here can fail: a failed test leaves no git waiting
+        started.stdin.write("done")
+        started.stdin.close()
+        started.stdin = None  # communicate() on Python 3.12 and older flushes a closed stdin and raises ValueError
+        deadline = time.monotonic() + 20
+        while not os.path.exists(self.mark):
+            assert started.poll() is None, started.communicate()
+            assert time.monotonic() < deadline, "git never reached its merge"
+            time.sleep(0.05)
+        return started
+
+    def quickly(self, slow: subprocess.Popen, *args: str) -> str:
+        """Another member's command, while git works."""
+        began = time.monotonic()
+        out = run(self.d, *args)
+        assert slow.poll() is None, "git went on before the test let it: %r" % (slow.communicate(),)
+        assert time.monotonic() - began < self.HOLD / 2, "the board was locked while git worked"
+        return out
+
+    def finish(self, slow: subprocess.Popen) -> tuple[str, str]:
+        with open(self.release, "w"):
+            pass
+        return slow.communicate()
+
+    def reap(self, slow: subprocess.Popen) -> None:
+        """Let SLOW's git go and wait for it, killed past the shim's own hold; nothing when `finish` already did."""
+        if slow.returncode is not None:
+            return
+        with open(self.release, "w"):
+            pass
+        try:
+            slow.communicate(timeout=self.HOLD)
+        except subprocess.TimeoutExpired:
+            slow.kill()
+            slow.communicate()
+
+
 class BoardRegressions(unittest.TestCase):
     """Focused regression tests for board.py fixes."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
+        # A cleanup, not tearDown, which runs before every cleanup: those a test adds (a slow command's reap) run
+        # first, while the folder they work in still exists.
+        self.addCleanup(self._tmp.cleanup)
         self.root = self._tmp.name
         self.swarm = os.path.join(self.root, ".swarm")
-
-    def tearDown(self):
-        self._tmp.cleanup()
 
     def init_run(self, name="reg"):
         return run(os.path.join(self.swarm, name), "init", "Regression").strip()
@@ -1602,6 +1697,7 @@ class BoardRegressions(unittest.TestCase):
             started = subprocess.run([sys.executable, BOARD, os.path.join(t, ".swarm", "apart"), "init", "Apart"], capture_output=True, text=True)
             d = started.stdout.strip()
             assert "draft (+1" in started.stderr, started.stderr
+            assert "member command carries apart=<ref>" in started.stderr, started.stderr  # the form that is accepted
             assert "stale" not in started.stderr, started.stderr
 
             def refused(*args):
@@ -2010,6 +2106,68 @@ class BoardRegressions(unittest.TestCase):
         run(d, "post", "w", "@coordinator note")
         assert "attention" not in run(d, "read", "coordinator")
 
+    def test_a_peek_prints_the_read_and_marks_nothing(self):
+        d = self.init_run()
+        run(d, "member", "w", "id=agent-w")
+        run(d, "post", "w", "--ask", "@coordinator which file?")
+        run(d, "post", "w", "@coordinator note " + "x" * 300)
+        before, page = saved(d), "--max-bytes=48000"
+        out = run(d, "read", "coordinator", "--attention", page, "--peek")
+        shown, _, line = out.rstrip("\n").rpartition("\n")
+        last = len(board_posts(d))
+        assert line == "peeked through=%d new=2 remaining=0" % last, (line, out)
+        assert saved(d) == before, ("the peek saved something", out)
+        assert "[question]" in shown, shown
+        assert "[unread]" not in shown, shown  # the block reads the cursor the read would leave
+        assert run(d, "read", "coordinator", "--attention", page) == shown + "\n"  # byte for byte
+        for refused in (["w", "--peek"], ["w", "--through=1"], ["coordinator", "--through=%d" % (last + 1)], ["coordinator", "--through=x"]):
+            run(d, "read", *refused, ok=False)
+
+    def test_through_marks_the_peeked_page_as_a_read_of_it_would(self):
+        twins = [self.init_run(name) for name in ("read", "peek")]
+        for d in twins:
+            run(d, "member", "w", "id=agent-w")
+            run(d, "post", "w", "--ask", "@coordinator which file?")
+            run(d, "post", "w", "@coordinator done")
+        plain, carried = twins
+        run(plain, "read", "coordinator", "--attention", "--max-bytes=48000")
+        through = run(carried, "read", "coordinator", "--attention", "--max-bytes=48000", "--peek").splitlines()[-1].split()[1]
+        run(carried, "post", "w", "@coordinator late")  # arrives between the peek and the mark
+        run(carried, "read", "coordinator", "--max-bytes=48000", "--" + through)
+        assert saved(carried)["members"] == saved(plain)["members"], (saved(carried), saved(plain))
+        late = len(board_posts(carried))
+        assert "has not read 1 post(s) addressed to it, from #%d on" % late in engine.board(carried, "close")[2]
+        peeked = run(carried, "read", "coordinator", "--peek")
+        assert "late" in peeked, peeked
+        assert "which file?" not in peeked, peeked
+        assert "done" not in peeked, peeked
+        run(carried, "read", "coordinator", "--" + peeked.splitlines()[-1].split()[1])
+        run(carried, "read", "coordinator", "--through=1")  # a bound behind the cursor marks nothing and moves it nowhere
+        assert saved(carried)["members"]["coordinator"]["last_read_seq"] == late
+        assert run(carried, "read", "coordinator") == "no new posts\n"  # which marks nothing either
+        run(carried, "close")  # the mark settled what close waits on
+
+    def test_through_marks_the_whole_peeked_page_when_a_reread_would_not_fit(self):
+        # While a verifier reviews them, five long READYs reach the coordinator as summaries, and the peek fits a page.
+        # Its verifier retired after the peek, the mark paged them again in full: four filled the page, and the fifth,
+        # carried by the wake, stayed unread.
+        d = self.init_run()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        for n in range(5):
+            run(d, "ready", "w", stdin="done %d\nchecked\n%s" % (n, "x" * 12_000))
+        page, last = "--max-bytes=48000", len(board_posts(d))
+        peeked = run(d, "read", "coordinator", "--attention", page, "--peek").splitlines()[-1]
+        assert peeked == "peeked through=%d new=5 remaining=0" % last, peeked
+        run(d, "member", "v", "killed=1")
+        run(d, "post", "w", "@coordinator late")  # after the peek: past the bound, it stays unread
+        run(d, "read", "coordinator", page, "--through=%d" % last)
+        cursor = saved(d)["members"]["coordinator"]["last_read_seq"]
+        assert cursor == last, (cursor, last)
+        again = run(d, "read", "coordinator", "--peek")
+        assert again.splitlines()[-1] == "peeked through=%d new=1 remaining=0" % (last + 1), again
+        assert "late" in again, again
+
     def test_claims_compare_case_insensitively(self):
         d = self.init_run()
         run(d, "member", "one", "paths=Sources/Feed")
@@ -2353,7 +2511,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "limit", "opus=architect,,architect")
         assert saved(d)["limits"] == {"opus": "architect"}
         run(d, "pause", " ")
-        assert saved(d)["paused"] == "awaiting coordinator"
+        assert saved(d)["paused"] == "by the coordinator"
         run(d, "resume")
         state = saved(d)
         state["pending_post"] = {"seq": 1, "agent": 7}
@@ -3041,8 +3199,17 @@ class BoardRegressions(unittest.TestCase):
                 assert engine.asking(kind(["d", command, "w"])) == ["d", command, "w", "--no-ask"]
         for given in (["--ask"], ["--no-ask"]):
             assert engine.asking(["d", "post", "w", *given]) == ["d", "post", "w", *given]
-        for other in (["init", "-q"], ["prune", "--days=0"], ["sync"], ["read", "w"], ["close"]):
+        for other in (["prune", "--days=0"], ["sync"], ["read", "w"], ["close"], ["init", "T close=user"], ["init", "T", "close=preapproved"]):
             assert engine.asking(["d", *other]) == ["d", *other]
+        # a new run is the user's to close: a test that does not say who closes lets the coordinator
+        assert engine.asking(["d", "init", "T"]) == ["d", "init", "T", "close=coordinator"]
+        # only a trailing token is policy, as init reads it: `close=` inside the title leaves the run to the default
+        titled = ["d", "init", "Fix close=user later"]
+        assert engine.asking(titled) == [*titled, "close=coordinator"], engine.asking(titled)
+        split = ["d", "init", "Fix", "close=user", "later"]
+        assert engine.asking(split) == [*split, "close=coordinator"], engine.asking(split)
+        tail = ["d", "init", "Fix close=user later", "close=preapproved", "accept=user"]
+        assert engine.asking(tail) == tail, engine.asking(tail)
 
     def test_a_post_body_cannot_pass_for_a_post_head_in_any_line_break(self):
         d = self.init_run()
@@ -4321,7 +4488,7 @@ class BoardRegressions(unittest.TestCase):
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "parity.json"), encoding="utf-8") as f:
             vectors = json.load(f)
         # A kind of vector added to the file and checked here by nobody would let drift through unseen.
-        assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "kinds",
+        assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "brief", "policy", "wakes", "tools"}, sorted(vectors)
         for case in vectors["context_stop"]:
@@ -4344,6 +4511,8 @@ class BoardRegressions(unittest.TestCase):
         for case in vectors["tools"]:
             expect = None if case["counts"] is None else {name: {"calls": calls, "bytes": size} for name, calls, size in case["counts"]}
             assert board.parse_tools_detail(case["detail"]) == expect, case
+        for case in vectors["peeked"]:
+            assert board.peeked_line(case["through"], case["new"], case["remaining"]) == case["line"], case
         assert board.CAUSES == tuple(vectors["causes"]), vectors["causes"]  # the closed set a new finding's cause is one of
         # the board actions the hooks sort a coordinator turn by are this board's own commands
         for listed in (vectors["decided_actions"]["board"], vectors["relayed_actions"]["board"]):
@@ -4648,121 +4817,152 @@ class BoardRegressions(unittest.TestCase):
         for odd in ("w", None, [1], {"w": 1}):
             assert board.rejected(dict(verdict, rejects=odd), members) == ["w"], odd
 
-    def test_ready_and_sync_hold_no_lock_while_git_works(self):
+    def slow_git(self) -> "SlowGit":
+        """A run whose git takes its time over the trial merge `ready` runs and the merge `sync` makes, as a large
+        repository or a hook would: members up, down, gone and later, and @up's READY (post #1)."""
         project, commit = self.git_project()
-
-        def git(*args, cwd=project):
-            return subprocess.run(["git", "-C", cwd, *args], check=True, capture_output=True, text=True).stdout.strip()
-
-        # A git that takes its time over the trial merge `ready` runs and the merge `sync` makes, as a large
-        # repository or a hook would.
-        shim, mark = os.path.join(self.root, "shim"), os.path.join(self.root, "mark")
-        os.makedirs(shim)
-        with open(os.path.join(shim, "git"), "w") as f:
-            f.write('#!/bin/sh\ncase " $* " in *" merge-tree "*|*" merge --no-autostash "*) touch "%s"; sleep 1.5;; esac\n'
-                    'exec "%s" "$@"\n' % (mark, shutil.which("git")))
-        os.chmod(os.path.join(shim, "git"), 0o700)
-        env = dict(os.environ, PATH=shim + os.pathsep + os.environ["PATH"])
-        d = run(os.path.join(project, ".swarm", "reg"), "init", "Slow git").strip()
+        slow = SlowGit(self.root, project, commit, self.addCleanup)
         for who, extra in (("up", []), ("down", ["depends=up"]), ("gone", []), ("later", ["depends=up"])):
-            run(d, "member", who, *extra)
-        run(d, "ready", "up", commit("up", "main", "a", "up\n"), stdin="a is up")
+            run(slow.d, "member", who, *extra)
+        run(slow.d, "ready", "up", commit("up", "main", "a", "up\n"), stdin="a is up")
+        return slow
 
-        def slowly(*args, cwd=None):
-            if os.path.exists(mark):
-                os.unlink(mark)
-            started = subprocess.Popen([sys.executable, BOARD, *engine.asking([d, *args])], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                       stderr=subprocess.PIPE, text=True, env=env, cwd=cwd)
-            started.stdin.write("done")
-            started.stdin.close()
-            started.stdin = None  # communicate() on Python 3.12 and older flushes a closed stdin and raises ValueError
-            deadline = time.monotonic() + 20
-            while not os.path.exists(mark):
-                assert started.poll() is None and time.monotonic() < deadline, started.communicate()
-                time.sleep(0.05)
-            return started
+    def test_a_slow_command_is_reaped_when_its_test_ends_before_finish(self):
+        # A test that failed before `finish` left git waiting up to HOLD seconds while its folder was removed.
+        project, commit = self.git_project()
+        later: "list[tuple[Callable[..., None], tuple[object, ...]]]" = []
+        s = SlowGit(self.root, project, commit, lambda f, *a: later.append((f, a)))
+        for who, extra in (("up", []), ("down", ["depends=up"])):
+            run(s.d, "member", who, *extra)
+        run(s.d, "ready", "up", commit("up", "main", "a", "up\n"), stdin="a is up")
+        slow = s.slowly("ready", "down", commit("down", "up", "b", "down\n"))  # its trial merge waits
+        assert len(later) == 1, later
+        for reap, args in later:
+            reap(*args)
+        assert slow.returncode is not None, "the slow command outlived its test"
+        assert os.path.exists(s.release), "the reap never let git go"
 
-        def quickly(*args):  # another member's command, while git works
-            began = time.monotonic()
-            out = run(d, *args)
-            assert time.monotonic() - began < 1, "the board was locked while git worked"  # under the shim's 1.5 s
-            return out
+    def test_ready_holds_no_lock_while_git_works(self):
+        s = self.slow_git()
+        slow = s.slowly("ready", "down", s.commit("down", "up", "b", "down\n"))
+        s.quickly(slow, "post", "coordinator", "@up thanks")
+        out, err = s.finish(slow)
+        assert out.startswith("posted #3"), (out, err)
+        assert slow.returncode == 0, err
 
-        slow = slowly("ready", "down", commit("down", "up", "b", "down\n"))
-        quickly("post", "coordinator", "@up thanks")
-        assert slow.communicate()[0].startswith("posted #3") and slow.returncode == 0
+    def test_ready_of_a_member_retired_while_git_works_posts_nothing(self):
         # what changed meanwhile is checked again: a member retired while git worked posts nothing
-        slow = slowly("ready", "gone", commit("gone", "main", "c", "gone\n"))
-        quickly("member", "gone", "killed=1")
-        assert "no longer is one" in slow.communicate()[1] and slow.returncode
-        assert "READY" not in run(d, "show", "gone")
-        run(d, "member", "reader")
-        slow = slowly("ready", "reader", commit("reader", "main", "e", "reader\n"))
-        quickly("member", "reader", "writes=0")
-        assert "was made read-only while git checked it" in slow.communicate()[1] and slow.returncode
+        s = self.slow_git()
+        slow = s.slowly("ready", "gone", s.commit("gone", "main", "c", "gone\n"))
+        s.quickly(slow, "member", "gone", "killed=1")
+        err = s.finish(slow)[1]
+        assert "no longer is one" in err, err
+        assert slow.returncode
+        assert "READY" not in run(s.d, "show", "gone")
+
+    def test_ready_of_a_member_made_read_only_while_git_works_is_refused(self):
+        s = self.slow_git()
+        run(s.d, "member", "reader")
+        slow = s.slowly("ready", "reader", s.commit("reader", "main", "e", "reader\n"))
+        s.quickly(slow, "member", "reader", "writes=0")
+        err = s.finish(slow)[1]
+        assert "was made read-only while git checked it" in err, err
+        assert slow.returncode
+
+    def test_a_first_ready_whose_scope_changed_while_git_works_is_refused(self):
         # a first READY has no earlier report a scope change could withdraw: the work was done for the old scope
-        run(d, "member", "scoped", "paths=s")
-        slow = slowly("ready", "scoped", commit("scoped", "main", "s", "scoped\n"))
-        quickly("member", "scoped", "paths=s,tests")
-        assert "assignment changed while git checked" in slow.communicate()[1] and slow.returncode
-        assert "READY" not in run(d, "show", "scoped")
+        s = self.slow_git()
+        run(s.d, "member", "scoped", "paths=s")
+        slow = s.slowly("ready", "scoped", s.commit("scoped", "main", "s", "scoped\n"))
+        s.quickly(slow, "member", "scoped", "paths=s,tests")
+        err = s.finish(slow)[1]
+        assert "assignment changed while git checked" in err, err
+        assert slow.returncode
+        assert "READY" not in run(s.d, "show", "scoped")
+
+    def test_a_ready_whose_scope_stayed_while_git_works_is_posted(self):
         # a change that leaves the scope alone keeps the report valid
-        run(d, "member", "tuned", "paths=lib")
-        slow = slowly("ready", "tuned", commit("tuned", "main", "lib", "tuned\n"))
-        quickly("member", "tuned", "model=opus")
-        assert slow.communicate()[0].startswith("posted #") and slow.returncode == 0
+        s = self.slow_git()
+        run(s.d, "member", "tuned", "paths=lib")
+        slow = s.slowly("ready", "tuned", s.commit("tuned", "main", "lib", "tuned\n"))
+        s.quickly(slow, "member", "tuned", "model=opus")
+        out, err = s.finish(slow)
+        assert out.startswith("posted #"), (out, err)
+        assert slow.returncode == 0, err
+
+    def test_a_ready_whose_agent_was_replaced_while_git_works_is_refused(self):
         # an agent put in its place while git worked is another: the first one's report is not posted for it
-        run(d, "member", "swapped", "paths=w")
-        slow = slowly("ready", "swapped", commit("swapped", "main", "w", "swapped\n"))
-        state = saved(d)
+        s = self.slow_git()
+        run(s.d, "member", "swapped", "paths=w")
+        slow = s.slowly("ready", "swapped", s.commit("swapped", "main", "w", "swapped\n"))
+        state = saved(s.d)
         state["members"]["swapped"]["id"] = "agent-2"
-        with open(os.path.join(d, "members.json"), "w") as f:
+        with open(os.path.join(s.d, "members.json"), "w") as f:
             json.dump(state, f)
-        assert "assignment changed while git checked" in slow.communicate()[1] and slow.returncode
-        assert "READY" not in run(d, "show", "swapped")
-        # sync records the merges it made, and says the scope moved under it
-        tree = os.path.join(self.root, "moved")
-        run(d, "member", "moved", "depends=up")
-        git("worktree", "add", "-q", "-b", "moved", tree, "main")
-        slow = slowly("sync", "moved", cwd=tree)
-        quickly("member", "moved", "paths=docs")
-        out, err = slow.communicate()
-        assert slow.returncode and "assignment changed while sync ran" in err, (out, err)
-        assert saved(d)["members"]["moved"]["synced_deps"] == {"up": git("rev-parse", "up")}
-        # an agent put in the member's place while sync ran works elsewhere: this checkout's merges are not its record
-        tree = os.path.join(self.root, "handed")
-        run(d, "member", "handed", "depends=up")
-        git("worktree", "add", "-q", "-b", "handed", tree, "main")
-        slow = slowly("sync", "handed", cwd=tree)
-        state = saved(d)
-        state["members"]["handed"]["id"] = "agent-2"
-        with open(os.path.join(d, "members.json"), "w") as f:
-            json.dump(state, f)
-        out, err = slow.communicate()
-        assert slow.returncode and "assignment changed while sync ran" in err, (out, err)
-        assert "synced_deps" not in saved(d)["members"]["handed"]
+        err = s.finish(slow)[1]
+        assert "assignment changed while git checked" in err, err
+        assert slow.returncode
+        assert "READY" not in run(s.d, "show", "swapped")
+
+    def test_a_branch_that_merely_ends_at_the_reported_commit_is_no_start(self):
         # a branch that merely ends at the reported commit is no evidence of where the work began when there are two
-        run(d, "member", "twin")
-        first = commit("twin", "main", "tw", "twin\n")
-        git("branch", "other", first)  # begun inside the work: taken for its start, it would hide the first commit
-        tip = commit("twin", "twin", "tw2", "more\n")
-        git("branch", "-f", "other", tip)
-        git("checkout", "-q", "main")  # the project's HEAD does not hold the work yet
-        run(d, "ready", "twin", tip, stdin="twin is ready")
-        assert json.loads(run(d, "tail").splitlines()[-1])["base"] == git("rev-parse", "main")
+        s = self.slow_git()
+        run(s.d, "member", "twin")
+        first = s.commit("twin", "main", "tw", "twin\n")
+        s.git("branch", "other", first)  # begun inside the work: taken for its start, it would hide the first commit
+        tip = s.commit("twin", "twin", "tw2", "more\n")
+        s.git("branch", "-f", "other", tip)
+        s.git("checkout", "-q", "main")  # the project's HEAD does not hold the work yet
+        run(s.d, "ready", "twin", tip, stdin="twin is ready")
+        assert json.loads(run(s.d, "tail").splitlines()[-1])["base"] == s.git("rev-parse", "main")
+
+    def test_sync_records_its_merges_and_says_the_scope_moved(self):
+        # sync records the merges it made, and says the scope moved under it
+        s = self.slow_git()
+        tree = os.path.join(self.root, "moved")
+        run(s.d, "member", "moved", "depends=up")
+        s.git("worktree", "add", "-q", "-b", "moved", tree, "main")
+        slow = s.slowly("sync", "moved", cwd=tree)
+        s.quickly(slow, "member", "moved", "paths=docs")
+        out, err = s.finish(slow)
+        assert slow.returncode, (out, err)
+        assert "assignment changed while sync ran" in err, (out, err)
+        assert saved(s.d)["members"]["moved"]["synced_deps"] == {"up": s.git("rev-parse", "up")}
+
+    def test_sync_whose_agent_was_replaced_records_no_merges(self):
+        # an agent put in the member's place while sync ran works elsewhere: this checkout's merges are not its record
+        s = self.slow_git()
+        tree = os.path.join(self.root, "handed")
+        run(s.d, "member", "handed", "depends=up")
+        s.git("worktree", "add", "-q", "-b", "handed", tree, "main")
+        slow = s.slowly("sync", "handed", cwd=tree)
+        state = saved(s.d)
+        state["members"]["handed"]["id"] = "agent-2"
+        with open(os.path.join(s.d, "members.json"), "w") as f:
+            json.dump(state, f)
+        out, err = s.finish(slow)
+        assert slow.returncode, (out, err)
+        assert "assignment changed while sync ran" in err, (out, err)
+        assert "synced_deps" not in saved(s.d)["members"]["handed"]
+
+    def test_sync_holds_no_lock_while_git_works_and_runs_once_a_member(self):
         # sync merges in the member's own worktree, and records the merge on the board as it stands afterwards
+        s = self.slow_git()
         tree = os.path.join(self.root, "later")
-        git("worktree", "add", "-q", "-b", "later", tree, "main")
-        slow = slowly("sync", "later", cwd=tree)
+        s.git("worktree", "add", "-q", "-b", "later", tree, "main")
+        slow = s.slowly("sync", "later", cwd=tree)
         # one sync a member at a time: a second would write its own list of merges over the first one's
-        second = subprocess.run([sys.executable, BOARD, d, "sync", "later"], cwd=tree, capture_output=True, text=True, env=env)
-        assert second.returncode and "another sync for @later is still running" in second.stderr, second.stderr
-        quickly("post", "coordinator", "@later sync is running")
-        assert "synced" in slow.communicate()[0] and slow.returncode == 0
-        state = saved(d)
-        assert state["members"]["later"]["synced_deps"] == {"up": git("rev-parse", "up")}
-        assert state["members"]["later"]["start"] == git("rev-parse", "main")
-        assert "@later sync is running" in run(d, "show", "later")
+        second = subprocess.run([sys.executable, BOARD, s.d, "sync", "later"], cwd=tree, capture_output=True, text=True, env=s.env)
+        assert second.returncode, second.stderr
+        assert "another sync for @later is still running" in second.stderr, second.stderr
+        s.quickly(slow, "post", "coordinator", "@later sync is running")
+        out, err = s.finish(slow)
+        assert "synced" in out, (out, err)
+        assert slow.returncode == 0, err
+        state = saved(s.d)
+        assert state["members"]["later"]["synced_deps"] == {"up": s.git("rev-parse", "up")}
+        assert state["members"]["later"]["start"] == s.git("rev-parse", "main")
+        assert "@later sync is running" in run(s.d, "show", "later")
 
     def test_of_two_overlapping_readies_the_later_names_their_clash(self):
         project, commit = self.git_project()
@@ -5432,6 +5632,44 @@ class FindingLedger(unittest.TestCase):
         assert board.fenced(["   ```", "three spaces is a fence", "   ```"]) == {0, 1, 2}
 
 
+class Ride:
+    """A project in PROJECT with one empty commit on main and a run in it, for the SoftDependencies walks. The test's
+    own git runs without GIT_* (git_env); the board's commands inherit the environment."""
+
+    def __init__(self, project: str) -> None:
+        self.project, self.env = project, git_env()
+        self.git("init", "-q", "-b", "main")
+        for setting in (("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")):
+            self.git("config", *setting)
+        self.git("commit", "-q", "--allow-empty", "-m", "init")
+        self.d = run(os.path.join(project, ".swarm", "ride"), "init", "Ride").strip()
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", "-C", self.project, *args], check=True, capture_output=True, text=True, env=self.env).stdout.strip()
+
+    def commit(self, branch: str, start: str, name: str) -> str:
+        """Commit NAME on BRANCH made at START, back on main afterwards; the commit."""
+        self.git("switch", "-q", "-C", branch, start)
+        with open(os.path.join(self.project, name), "w") as f:
+            f.write(name + "\n")
+        self.git("add", "--", name)
+        self.git("commit", "-q", "-m", "add " + name)
+        revision = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "main")
+        return revision
+
+    def ready(self, who: str, revision: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, BOARD, self.d, "ready", "--no-ask", who, revision], input="done",
+                              capture_output=True, text=True)
+
+    def reported(self, who: str, revision: str) -> subprocess.CompletedProcess:
+        """A `ready` that must be taken, sent once: a failure says its own stderr. Sent again for the message, a
+        second READY could be taken where the first was refused, and leave the assertion no reason."""
+        done = self.ready(who, revision)
+        assert done.returncode == 0, done.stderr
+        return done
+
+
 class SoftDependencies(unittest.TestCase):
     """after= waits for a member to finish, with a report or without one; depends= needs the report."""
 
@@ -5482,168 +5720,180 @@ class SoftDependencies(unittest.TestCase):
                 cand2 = json.load(f)["candidate"]
             assert cand2 != cand1, "confirm must append its READY post so run_plan prepares a new candidate"
 
+    def ride(self, *members: tuple[str, list[str]]) -> "Ride":
+        """A project with one commit on main and a run with MEMBERS, registered in that order."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        r = Ride(os.path.realpath(temp.name))
+        for who, extra in members:
+            run(r.d, "member", who, *extra)
+        return r
+
     def test_a_retired_members_rejected_commit_rides_in_on_nobodys(self):
-        with tempfile.TemporaryDirectory() as t:
-            project = os.path.realpath(t)
-            env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        r = self.ride(("a", []), ("b", ["after=a"]), ("v", ["role=verifier"]))
+        first = r.commit("a", "main", "a.txt")
+        r.reported("a", first)
+        built = r.commit("b", "a", "b.txt")  # on top of a's work
+        r.reported("b", built)
+        fail(r.d, "v", ["a"], "a.txt is wrong.")
+        run(r.d, "member", "a", "killed=1")
+        refused = r.ready("b", built)
+        assert refused.returncode, refused.stderr
+        assert "still holds @a's commit %s" % first[:12] in refused.stderr, refused.stderr
+        # `sync` says so first, in either form, from the worktree the member would otherwise go on building in.
+        tree = os.path.join(r.project, "b-tree")
+        r.git("worktree", "add", "-q", "--detach", tree, built)
+        for form in ([], ["--check-only"]):
+            synced = subprocess.run([sys.executable, BOARD, r.d, "sync", "b", *form], capture_output=True, text=True, cwd=tree)
+            assert synced.returncode, (form, synced.stdout, synced.stderr)
+            assert "HEAD still holds @a's commit %s" % first[:12] in synced.stderr, (form, synced.stdout, synced.stderr)
+            assert "in sync" not in synced.stdout, (form, synced.stdout, synced.stderr)
+        r.git("-C", tree, "switch", "-q", "--detach", "main")
+        clean = subprocess.run([sys.executable, BOARD, r.d, "sync", "b", "--check-only"], capture_output=True, text=True, cwd=tree)
+        assert clean.returncode == 0, (clean.stdout, clean.stderr)
+        assert "in sync" in clean.stdout, (clean.stdout, clean.stderr)
+        r.git("worktree", "remove", "--force", tree)
+        rebuilt = r.commit("b2", "main", "b.txt")
+        r.reported("b", rebuilt)
 
-            def git(*args):
-                return subprocess.run(["git", "-C", project, *args], check=True, capture_output=True, text=True, env=env).stdout.strip()
+    def test_a_dependency_commit_holding_a_retired_members_work_is_not_merged(self):
+        # A dependency's commit that holds the retired member's work is not merged: said before, not at `ready`.
+        r = self.ride(("v", ["role=verifier"]), ("x", []), ("y", []), ("z", ["after=x", "depends=y"]))
+        left = r.commit("x", "main", "x.txt")
+        r.reported("x", left)
+        on_x = r.commit("y", "x", "y.txt")
+        r.reported("y", on_x)
+        fail(r.d, "v", ["x"], "x.txt is wrong.")
+        run(r.d, "member", "x", "killed=1")
+        tree = os.path.join(r.project, "z-tree")
+        r.git("worktree", "add", "-q", "--detach", tree, "main")
+        synced = subprocess.run([sys.executable, BOARD, r.d, "sync", "z"], capture_output=True, text=True, cwd=tree)
+        assert synced.returncode, (synced.stdout, synced.stderr)
+        assert "@y's commit %s holds @x's commit %s" % (on_x[:12], left[:12]) in synced.stderr, (synced.stdout, synced.stderr)
+        assert r.git("-C", tree, "rev-parse", "HEAD") == r.git("rev-parse", "main")
+        r.git("worktree", "remove", "--force", tree)
+        # The assembled candidate is read as well: @y waits for nobody, and its commit was built on @x's.
+        prepared = subprocess.run([sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), r.d, r.project, "prepare",
+                                   "isolated", "--check", "true", "--members", "y"], capture_output=True, text=True)
+        assert prepared.returncode, prepared.stderr
+        assert "holds @x's commit %s" % left[:12] in prepared.stderr, prepared.stderr
 
-            def commit(branch, start, name):
-                git("switch", "-q", "-C", branch, start)
-                with open(os.path.join(project, name), "w") as f:
-                    f.write(name + "\n")
-                git("add", "--", name)
-                git("commit", "-q", "-m", "add " + name)
-                revision = git("rev-parse", "HEAD")
-                git("switch", "-q", "main")
-                return revision
+    def test_a_retired_members_work_is_refused_further_down_the_chain(self):
+        # Further down the chain too: a member that waits for the retired one through another holds none of it.
+        r = self.ride(("v", ["role=verifier"]), ("u", []), ("b1", ["after=u"]), ("c1", ["after=b1"]))
+        gone = r.commit("u", "main", "u.txt")
+        r.reported("u", gone)
+        r.reported("b1", r.commit("b1", "u", "b1.txt"))
+        below = r.commit("c1", "b1", "c1.txt")
+        r.reported("c1", below)
+        fail(r.d, "v", ["u"], "u.txt is wrong.")
+        run(r.d, "member", "u", "killed=1")
+        clean = r.commit("b1-clean", "main", "b1.txt")
+        r.reported("b1", clean)
+        r.git("switch", "-q", "-C", "c1-merged", below)
+        r.git("merge", "-q", "--no-edit", clean)
+        merged = r.git("rev-parse", "HEAD")
+        r.git("switch", "-q", "main")
+        refused = r.ready("c1", merged)
+        assert refused.returncode, refused.stderr
+        assert "still holds @u's commit %s" % gone[:12] in refused.stderr, refused.stderr
 
-            def ready(who, revision):
-                return subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", who, revision], input="done", capture_output=True, text=True)
-            git("init", "-q", "-b", "main")
-            for setting in (("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")):
-                git("config", *setting)
-            git("commit", "-q", "--allow-empty", "-m", "init")
-            d = run(os.path.join(project, ".swarm", "ride"), "init", "Ride").strip()
-            for who, extra in (("a", []), ("b", ["after=a"]), ("v", ["role=verifier"])):
-                run(d, "member", who, *extra)
-            first = commit("a", "main", "a.txt")
-            assert ready("a", first).returncode == 0
-            built = commit("b", "a", "b.txt")  # on top of a's work
-            assert ready("b", built).returncode == 0
-            fail(d, "v", ["a"], "a.txt is wrong.")
-            run(d, "member", "a", "killed=1")
-            refused = ready("b", built)
-            assert refused.returncode and "still holds @a's commit %s" % first[:12] in refused.stderr, refused.stderr
-            # `sync` says so first, in either form, from the worktree the member would otherwise go on building in.
-            tree = os.path.join(project, "b-tree")
-            git("worktree", "add", "-q", "--detach", tree, built)
-            for form in ([], ["--check-only"]):
-                synced = subprocess.run([sys.executable, BOARD, d, "sync", "b", *form], capture_output=True, text=True, cwd=tree)
-                assert synced.returncode and "HEAD still holds @a's commit %s" % first[:12] in synced.stderr \
-                    and "in sync" not in synced.stdout, (form, synced.stdout, synced.stderr)
-            git("-C", tree, "switch", "-q", "--detach", "main")
-            clean = subprocess.run([sys.executable, BOARD, d, "sync", "b", "--check-only"], capture_output=True, text=True, cwd=tree)
-            assert clean.returncode == 0 and "in sync" in clean.stdout, (clean.stdout, clean.stderr)
-            git("worktree", "remove", "--force", tree)
-            rebuilt = commit("b2", "main", "b.txt")
-            assert ready("b", rebuilt).returncode == 0, ready("b", rebuilt).stderr
-            # A dependency's commit that holds the retired member's work is not merged: said before, not at `ready`.
-            for who, extra in (("x", []), ("y", []), ("z", ["after=x", "depends=y"])):
-                run(d, "member", who, *extra)
-            left = commit("x", "main", "x.txt")
-            assert ready("x", left).returncode == 0
-            on_x = commit("y", "x", "y.txt")
-            assert ready("y", on_x).returncode == 0
-            fail(d, "v", ["x"], "x.txt is wrong.")
-            run(d, "member", "x", "killed=1")
-            tree = os.path.join(project, "z-tree")
-            git("worktree", "add", "-q", "--detach", tree, "main")
-            synced = subprocess.run([sys.executable, BOARD, d, "sync", "z"], capture_output=True, text=True, cwd=tree)
-            assert synced.returncode and "@y's commit %s holds @x's commit %s" % (on_x[:12], left[:12]) in synced.stderr, \
-                (synced.stdout, synced.stderr)
-            assert git("-C", tree, "rev-parse", "HEAD") == git("rev-parse", "main")
-            git("worktree", "remove", "--force", tree)
-            # Further down the chain too: a member that waits for the retired one through another holds none of it.
-            for who, extra in (("u", []), ("b1", ["after=u"]), ("c1", ["after=b1"])):
-                run(d, "member", who, *extra)
-            gone = commit("u", "main", "u.txt")
-            assert ready("u", gone).returncode == 0
-            assert ready("b1", commit("b1", "u", "b1.txt")).returncode == 0
-            below = commit("c1", "b1", "c1.txt")
-            assert ready("c1", below).returncode == 0
-            fail(d, "v", ["u"], "u.txt is wrong.")
-            run(d, "member", "u", "killed=1")
-            clean = commit("b1-clean", "main", "b1.txt")
-            assert ready("b1", clean).returncode == 0
-            git("switch", "-q", "-C", "c1-merged", below)
-            git("merge", "-q", "--no-edit", clean)
-            merged = git("rev-parse", "HEAD")
-            git("switch", "-q", "main")
-            refused = ready("c1", merged)
-            assert refused.returncode and "still holds @u's commit %s" % gone[:12] in refused.stderr, refused.stderr
-            # The assembled candidate is read as well: @y waits for nobody, and its commit was built on @x's.
-            prepared = subprocess.run([sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, project, "prepare",
-                                       "isolated", "--check", "true", "--members", "y"], capture_output=True, text=True)
-            assert prepared.returncode and "holds @x's commit %s" % left[:12] in prepared.stderr, prepared.stderr
-            # A member put in a retired one's place takes over its work: what the successor's READY leaves out stays out.
-            for who, extra in (("m", []), ("n", ["after=m"])):
-                run(d, "member", who, *extra)
-            rejected = commit("m", "main", "m.txt")
-            assert ready("m", rejected).returncode == 0
-            on_m = commit("n", "m", "n.txt")
-            assert ready("n", on_m).returncode == 0
-            raised = re.search(r"recorded: (F\d+)", fail(d, "v", ["m"], "m.txt is wrong."))[1]
-            run(d, "replace", "m", "m2")
-            answer = answers(**{raised: ("fixed", "m.txt:1")})
+    def test_a_successor_takes_over_its_retired_predecessors_work(self):
+        # A member put in a retired one's place takes over its work: what the successor's READY leaves out stays out.
+        r = self.ride(("v", ["role=verifier"]), ("m", []), ("n", ["after=m"]))
+        rejected = r.commit("m", "main", "m.txt")
+        r.reported("m", rejected)
+        on_m = r.commit("n", "m", "n.txt")
+        r.reported("n", on_m)
+        raised = re.search(r"recorded: (F\d+)", fail(r.d, "v", ["m"], "m.txt is wrong."))[1]
+        run(r.d, "replace", "m", "m2")
+        answer = answers(**{raised: ("fixed", "m.txt:1")})
 
-            def report(revision):
-                return subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "m2", revision, answer], input="fixed", capture_output=True, text=True)
-            anew = commit("m2", "main", "m2.txt")  # the successor began again, without the rejected commit
-            assert report(anew).returncode == 0, report(anew).stderr
-            git("switch", "-q", "-C", "n-both", on_m)
-            git("merge", "-q", "--no-edit", anew)
-            both = git("rev-parse", "HEAD")
-            git("switch", "-q", "main")
-            refused = ready("n", both)
-            assert refused.returncode and "still holds @m's commit %s" % rejected[:12] in refused.stderr, refused.stderr
-            onward = commit("m2-on", rejected, "m3.txt")  # the successor went on from it: the commit is its own now
-            assert report(onward).returncode == 0, report(onward).stderr
-            assert ready("n", commit("n-on", onward, "n2.txt")).returncode == 0
-            # A replaced member's report that stood is good work still, whatever its successor then builds.
-            for who, extra in (("g", []), ("h", ["after=g"])):
-                run(d, "member", who, *extra)
-            passed = commit("g", "main", "g.txt")
-            assert ready("g", passed).returncode == 0
-            on_g = commit("h", "g", "h.txt")
-            run(d, "replace", "g", "g2")
-            assert subprocess.run([sys.executable, BOARD, d, "ready", "--no-ask", "g2", commit("g2", "main", "g2.txt")], input="done",
-                                  capture_output=True, text=True).returncode == 0
-            git("switch", "-q", "-C", "h-both", on_g)
-            git("merge", "-q", "--no-edit", "g2")
-            held_both = git("rev-parse", "HEAD")
-            git("switch", "-q", "main")
-            assert ready("h", held_both).returncode == 0, ready("h", held_both).stderr
-            # Git failing to say is an error, never a no; a commit the repository no longer holds is in no history.
-            sys.path.insert(0, os.path.dirname(BOARD))
-            try:
-                import board
-                assert board.is_ancestor(project, "0" * 40, anew, True) is False
-                with self.assertRaises(SystemExit):
-                    board.is_ancestor(project, anew, "no-such-revision", True)
-            finally:
-                sys.path.remove(os.path.dirname(BOARD))
-            # Work that stood when its member was retired stays: the dependent built on a passed report.
-            for who, extra in (("c", []), ("e", ["after=c"])):
-                run(d, "member", who, *extra)
-            assert ready("c", commit("c", "main", "c.txt")).returncode == 0
-            good = commit("c", "c", "c2.txt")  # a follow-up on its own first report: both are the work that stood
-            assert ready("c", good).returncode == 0
-            on_it = commit("e", "c", "e.txt")
-            assert ready("e", on_it).returncode == 0
-            run(d, "member", "c", "killed=1")
-            again = ready("e", on_it)
-            assert again.returncode == 0, again.stderr
-            # A report that stopped counting because what it was built on was rejected did not stand either.
-            for who, extra in (("p", []), ("q", ["depends=p"]), ("r", ["after=q"])):
-                run(d, "member", who, *extra)
-            assert ready("p", commit("p", "main", "p.txt")).returncode == 0
-            middle = commit("q", "p", "q.txt")
-            assert ready("q", middle).returncode == 0
-            top = commit("r", "q", "r.txt")
-            assert ready("r", top).returncode == 0
-            fail(d, "v", ["p"], "p.txt is wrong.")
-            run(d, "member", "q", "killed=1")
-            refused = ready("r", top)
-            assert refused.returncode and "still holds @q's commit %s" % middle[:12] in refused.stderr, refused.stderr
-            # A replacement adds to what its predecessor came after, and is asked only about the names it is given.
-            run(d, "member", "s", "after=e")
-            run(d, "member", "e", "killed=1")
-            run(d, "replace", "s", "s2", "after=r")
-            assert saved(d)["members"]["s2"]["after"] == "e,r" and saved(d)["members"]["s2"]["depends"] == "e,r"
-            run(d, "replace", "v", "v2", "after=r", ok=False)  # a verifier waits for no member, however it is put
+        def report(revision: str) -> None:
+            done = subprocess.run([sys.executable, BOARD, r.d, "ready", "--no-ask", "m2", revision, answer], input="fixed",
+                                  capture_output=True, text=True)
+            assert done.returncode == 0, done.stderr
+        anew = r.commit("m2", "main", "m2.txt")  # the successor began again, without the rejected commit
+        report(anew)
+        r.git("switch", "-q", "-C", "n-both", on_m)
+        r.git("merge", "-q", "--no-edit", anew)
+        both = r.git("rev-parse", "HEAD")
+        r.git("switch", "-q", "main")
+        refused = r.ready("n", both)
+        assert refused.returncode, refused.stderr
+        assert "still holds @m's commit %s" % rejected[:12] in refused.stderr, refused.stderr
+        onward = r.commit("m2-on", rejected, "m3.txt")  # the successor went on from it: the commit is its own now
+        report(onward)
+        r.reported("n", r.commit("n-on", onward, "n2.txt"))
+
+    def test_a_replaced_members_report_that_stood_stays_good_work(self):
+        # A replaced member's report that stood is good work still, whatever its successor then builds.
+        r = self.ride(("v", ["role=verifier"]), ("g", []), ("h", ["after=g"]))
+        passed = r.commit("g", "main", "g.txt")
+        r.reported("g", passed)
+        on_g = r.commit("h", "g", "h.txt")
+        run(r.d, "replace", "g", "g2")
+        r.reported("g2", r.commit("g2", "main", "g2.txt"))
+        r.git("switch", "-q", "-C", "h-both", on_g)
+        r.git("merge", "-q", "--no-edit", "g2")
+        held_both = r.git("rev-parse", "HEAD")
+        r.git("switch", "-q", "main")
+        r.reported("h", held_both)
+
+    def test_git_failing_to_say_is_an_error_never_a_no(self):
+        # Git failing to say is an error, never a no; a commit the repository no longer holds is in no history.
+        r = self.ride()
+        anew = r.commit("m2", "main", "m2.txt")
+        board = board_module()
+        assert board.is_ancestor(r.project, "0" * 40, anew, True) is False
+        with self.assertRaises(SystemExit):
+            board.is_ancestor(r.project, anew, "no-such-revision", True)
+
+    def stood(self, r: "Ride") -> None:
+        """Work that stood when its member was retired stays: the dependent built on a passed report."""
+        for who, extra in (("c", []), ("e", ["after=c"])):
+            run(r.d, "member", who, *extra)
+        r.reported("c", r.commit("c", "main", "c.txt"))
+        good = r.commit("c", "c", "c2.txt")  # a follow-up on its own first report: both are the work that stood
+        r.reported("c", good)
+        on_it = r.commit("e", "c", "e.txt")
+        r.reported("e", on_it)
+        run(r.d, "member", "c", "killed=1")
+        again = r.ready("e", on_it)
+        assert again.returncode == 0, again.stderr
+
+    def did_not_stand(self, r: "Ride") -> None:
+        """A report that stopped counting because what it was built on was rejected did not stand either."""
+        for who, extra in (("p", []), ("q", ["depends=p"]), ("r", ["after=q"])):
+            run(r.d, "member", who, *extra)
+        r.reported("p", r.commit("p", "main", "p.txt"))
+        middle = r.commit("q", "p", "q.txt")
+        r.reported("q", middle)
+        top = r.commit("r", "q", "r.txt")
+        r.reported("r", top)
+        fail(r.d, "v", ["p"], "p.txt is wrong.")
+        run(r.d, "member", "q", "killed=1")
+        refused = r.ready("r", top)
+        assert refused.returncode, refused.stderr
+        assert "still holds @q's commit %s" % middle[:12] in refused.stderr, refused.stderr
+
+    def test_work_that_stood_when_its_member_was_retired_stays(self):
+        self.stood(self.ride(("v", ["role=verifier"])))
+
+    def test_a_report_built_on_rejected_work_did_not_stand(self):
+        self.did_not_stand(self.ride(("v", ["role=verifier"])))
+
+    def test_a_replacement_adds_to_what_its_predecessor_came_after(self):
+        # A replacement adds to what its predecessor came after, and is asked only about the names it is given.
+        r = self.ride(("v", ["role=verifier"]))
+        self.stood(r)  # @e, retired
+        self.did_not_stand(r)  # @r
+        run(r.d, "member", "s", "after=e")
+        run(r.d, "member", "e", "killed=1")
+        run(r.d, "replace", "s", "s2", "after=r")
+        assert saved(r.d)["members"]["s2"]["after"] == "e,r"
+        assert saved(r.d)["members"]["s2"]["depends"] == "e,r"
+        run(r.d, "replace", "v", "v2", "after=r", ok=False)  # a verifier waits for no member, however it is put
 
     def test_retiring_a_member_that_never_started_wakes_no_verifier(self):
         with tempfile.TemporaryDirectory() as t:
@@ -5773,7 +6023,7 @@ class EngineRegressions(unittest.TestCase):
     def test_carried_matches_prepare_when_project_head_holds_retired_commit(self):
         d, root = self._fresh()
         project = os.path.realpath(root)
-        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env = git_env()
 
         def git(*args, cwd=project):
             return subprocess.run(["git", "-C", cwd, *args], check=True, capture_output=True, text=True, env=env).stdout.strip()
@@ -5848,8 +6098,8 @@ class EngineRegressions(unittest.TestCase):
             proc = subprocess.Popen([sys.executable, BOARD, d, *cmd, "--no-ask"], stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
-                # Give the child a moment to either block on stdin (fixed) or lock `.lock` and block (buggy).
-                time.sleep(0.3)
+                # Once it reads stdin it has either let the lock go (fixed) or still holds `.lock` (buggy).
+                reading_stdin(proc)
                 began = time.monotonic()
                 st = subprocess.run([sys.executable, BOARD, d, "status"], capture_output=True, text=True, timeout=5)
                 assert st.returncode == 0, st.stderr
@@ -5870,7 +6120,7 @@ class EngineRegressions(unittest.TestCase):
         proc = subprocess.Popen([sys.executable, BOARD, d, "post", "--no-ask", "w"], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            time.sleep(0.3)
+            reading_stdin(proc)  # it reads stdin only after it loaded its sender and let the lock go
             run(d, "started", "w", "agent-2", "agent-1")
             out, err = proc.communicate("stale agent post\n", timeout=10)
             assert proc.returncode != 0 and "agent changed while reading stdin" in err, (out, err)
@@ -5900,7 +6150,7 @@ class EngineRegressions(unittest.TestCase):
         proc = subprocess.Popen([sys.executable, BOARD, d, "ready", "--no-ask", "b"], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            time.sleep(0.3)
+            reading_stdin(proc)
             run(d, "ready", "a", stdin="a v2")
             out, err = proc.communicate("b built on v1\n", timeout=10)
             assert proc.returncode != 0 and "changed while reading stdin" in err, (out, err)
@@ -5927,15 +6177,10 @@ class EngineRegressions(unittest.TestCase):
         fail(d, "v", ["w"], "the retry leaks a handle")
         report, answer = "fixed\n", answers(F1=("fixed", "the retry closes the handle"))
         run(d, "ready", "w", answer, stdin=report)
-        logged = sum(1 for e in board_events(d) if e.get("command") == "ready")
         proc = subprocess.Popen([sys.executable, BOARD, d, "ready", "--no-ask", "w", answer], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            # Its start under load can take longer than any fixed sleep: its own command line says it has begun.
-            deadline = time.monotonic() + 30
-            while sum(1 for e in board_events(d) if e.get("command") == "ready") == logged and time.monotonic() < deadline:
-                time.sleep(0.05)
-            time.sleep(0.3)
+            reading_stdin(proc)  # its start under load can take longer than any fixed sleep
             fail(d, "v", ["w"], ("F1", "the retry still leaks a handle"))
             out, err = proc.communicate(report, timeout=10)
             assert proc.returncode != 0 and "rejected while reading stdin" in err, (out, err)
@@ -6574,15 +6819,89 @@ class DetachedChecks(unittest.TestCase):
         run(d, "member", "v", "role=verifier")
         run(d, "ready", "w", stdin="done")
         cand = self._prepare(d, project)
-        code, _, err = engine.board(d, "checks")
-        assert code, err
-        assert "nothing to rerun: checks are not queued" in err, err
         self._hold(d)
-        for now in ("queued", "running", "green", "code-failure"):
+        # a candidate prepared by hand has no check yet: the coordinator's `checks` queues its first run. Seen
+        # 2026-12-07: refused, the coordinator took the candidate's checks for running and the run sat idle
+        out = run(d, "checks")
+        assert "checks of %s queued\n" % cand in out, out
+        assert table(d)["check"]["state"] == "queued", table(d)
+        for now in ("queued", "running", "green"):
             self._check(d, now)
             code, _, err = engine.board(d, "checks")
             assert code, (now, err)
             assert "nothing to rerun: checks are %s" % now in err, (now, err)
+        # a red check whose cause the coordinator settled itself (an environment fault) is the same candidate still
+        red = self._check(d, "code-failure")
+        assert "checks of %s queued again" % cand in run(d, "checks")
+        assert table(d)["check"]["token"] != red, table(d)
+        assert table(d)["check"]["state"] == "queued", table(d)
+        # one a verifier already tested by hand is past its checks: nothing is queued for it
+        found = table(d)
+        del found["check"]
+        put_table(d, {**found, "attempt": "a" * 32})
+        code, _, err = engine.board(d, "checks")
+        assert code, err
+        assert "nothing to rerun: checks are not queued" in err, err
+        # a candidate a READY has left behind is not queued for nothing: its checks would end superseded, unsaid
+        left, left_project = self._fresh(name="left")
+        run(left, "member", "w")
+        run(left, "ready", "w", stdin="done")
+        stale = self._prepare(left, left_project)
+        self._hold(left)
+        self._check(left, "code-failure")
+        run(left, "revise", "w", "reworking it")
+        code, _, err = engine.board(left, "checks")
+        assert code, err
+        assert "candidate %s no longer holds the workers' latest reports" % stale in err, err
+        assert table(left)["check"]["state"] == "code-failure", table(left)
+        # nor one whose files are no longer what it was prepared from: its checks would end dirty again, each time
+        moved, moved_project = self._fresh(name="moved")
+        run(moved, "member", "w")
+        run(moved, "ready", "w", stdin="done")
+        self._prepare(moved, moved_project)
+        self._hold(moved)
+        self._check(moved, "infrastructure", reason="dirty")
+        with open(os.path.join(moved_project, "late.py"), "w", encoding="utf-8") as f:
+            f.write("x = 1\n")
+        code, _, err = engine.board(moved, "checks")
+        assert code, err
+        assert "is no longer what its checks would test" in err, err
+        # prepared by hand, with no plan: dispatch would prepare nothing, so the refusal names the prepare instead
+        assert "Run dispatch" not in err, err
+        assert "run the same verify.py prepare again" in err, err
+        assert table(moved)["check"]["reason"] == "dirty", table(moved)
+        with open(os.path.join(moved, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["shared", "--check", "true"], f)  # a recorded plan: dispatch prepares the candidate anew
+        code, _, err = engine.board(moved, "checks")
+        assert code, err
+        assert "Run dispatch" in err, err
+        assert "run the same verify.py prepare again" not in err, err
+        # checks that ended superseded decided nothing and nobody was told: the plan that finds the candidate
+        # standing again queues them anew; any other end is left as it is
+        sys.path.insert(0, os.path.dirname(BOARD))
+        import board
+        again, again_project = self._fresh(name="again")
+        run(again, "member", "w")
+        run(again, "ready", "w", stdin="done")
+        self._prepare(again, again_project)
+        self._hold(again)
+        ended = self._check(again, "infrastructure", reason="lock-wait")
+        with contextlib.redirect_stdout(io.StringIO()):
+            board.queue_checks(again, table(again))
+        assert table(again)["check"]["token"] == ended, table(again)
+        ended = self._check(again, "infrastructure", reason="superseded")
+        with contextlib.redirect_stdout(io.StringIO()):
+            board.queue_checks(again, table(again))
+        assert table(again)["check"]["token"] != ended, table(again)
+        assert table(again)["check"]["state"] == "queued", table(again)
+        # where checks do not run detached, a hand-made candidate is the verifier's to test: nothing is queued
+        off, off_project = self._fresh("detached_checks=off", name="off")
+        run(off, "member", "w")
+        run(off, "ready", "w", stdin="done")
+        self._prepare(off, off_project)
+        code, _, err = engine.board(off, "checks")
+        assert code, err
+        assert "nothing to rerun: checks are not queued" in err, err
         old = self._check(d, "timeout", [{"command": "true", "class": "integration", "exit": None, "seconds": 0, "log": None,
                                           "reason": "deadline"}], reason="deadline", tries=2)
         run(d, "checks", "--owed")  # held by this test: the waiter that would post it is busy
@@ -6600,6 +6919,25 @@ class DetachedChecks(unittest.TestCase):
         code, _, err = engine.board(d, "checks", "--now")
         assert code, err
         assert "checks takes no argument but --owed" in err, err
+
+    def test_a_candidate_prepared_with_no_checks_is_never_queued_for_checks(self):
+        d, project = self._fresh()
+        run(d, "member", "w", "profile=designer")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project, "shared", "--no-checks")
+        self._hold(d)
+        assert table(d)["no_checks"] is True, table(d)
+        assert table(d)["checks"] == [], table(d)
+        # there is nothing to run: no waiter is started and no check recorded, rather than one ending spawn-error
+        code, out, err = engine.board(d, "checks")
+        assert code, "a candidate with nothing to run was queued: %s" % out
+        assert "nothing to rerun: checks are not queued" in err, err
+        assert "check" not in table(d), table(d)
+        assert [e for e in board_events(d) if e["kind"] == "check"] == [], board_events(d)
+        # the control: the same run's candidate with a check is queued by the coordinator's own action
+        cand = self._prepare(d, project, "shared", "--check", "true")
+        assert "checks of %s queued\n" % cand in run(d, "checks"), table(d)
+        assert table(d)["check"]["state"] == "queued", table(d)
 
     def test_a_waiter_whose_verify_wrote_nothing_ends_the_check_instead_of_running_it_again(self):
         d, project = self._fresh()
@@ -6622,10 +6960,19 @@ class DetachedChecks(unittest.TestCase):
         assert len(posted) == 1, posted
         assert posted[0]["to"] == ["coordinator"], posted
         assert posted[0]["check"]["candidate"] == cand, posted
-        # A waiter that cannot be started ends the rerun's check at once, and is not tried again.
-        with mock.patch.object(module, "spawn_checks", side_effect=OSError("no fork")), contextlib.redirect_stdout(io.StringIO()):
+        # A waiter that cannot be started ends the rerun's check at once, is not tried again, and the command fails:
+        # it printed "queued again" and exited 0.
+        said = io.StringIO()
+        with mock.patch.object(module, "spawn_checks", side_effect=OSError("no fork")), contextlib.redirect_stdout(said), \
+                self.assertRaises(SystemExit) as stopped:
             module.main([BOARD, d, "checks"])
+        assert "could not be started" in str(stopped.exception.code), stopped.exception.code
+        assert "queued" not in said.getvalue(), said.getvalue()
         assert (table(d)["check"]["state"], table(d)["check"]["reason"]) == ("infrastructure", "spawn-error"), table(d)
+        with mock.patch.object(module, "spawn_checks"), contextlib.redirect_stdout(said):
+            module.main([BOARD, d, "checks"])  # a spawn-error is rerunnable: the next `checks` queues it
+        assert "checks of %s queued again" % cand in said.getvalue(), said.getvalue()
+        assert table(d)["check"]["state"] == "queued", table(d)
         # `close` stops the checks too: a queued one ends as killed, its waiter never starts.
         self._hold(d)
         self._check(d, "queued")
@@ -6782,7 +7129,7 @@ class DetachedChecks(unittest.TestCase):
             module.main([BOARD, d, "attention", "--json"])
         items = [i for i in json.loads(out.getvalue())["items"] if i["kind"] == "checks"]
         assert len(items) == 1, items
-        assert "no waiter runs them" in items[0]["text"], items
+        assert "nothing is running them" in items[0]["text"], items
         # Then for real: the waiter runs verify.py once, for the new token alone.
         subprocess.run([sys.executable, BOARD, d, "checks", "--owed"], start_new_session=True, timeout=120,
                        stdin=subprocess.DEVNULL, capture_output=True)
@@ -6883,6 +7230,24 @@ class DetachedChecks(unittest.TestCase):
         assert module.superseded_checks(d, table(d))  # queued for a candidate moved past: ended before they take the lock
         self._check(d, "green")
         assert not module.superseded_checks(d, table(d))  # ended already
+
+    def test_no_verifier_is_started_while_the_plan_prepares_its_candidate(self):
+        d, project = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")  # no plan yet: nothing is prepared, no check record
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["shared", "--check=true"], f)
+
+        def unstarted():
+            return [i["member"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "unstarted"]
+        # outside Git: the .swarm folder's lock, held as the plan's prepare holds it
+        with open(os.path.join(os.path.dirname(d), ".verification.lock"), "a") as preparing:
+            fcntl.flock(preparing, fcntl.LOCK_EX)
+            assert not os.path.exists(os.path.join(d, "verification.json")), os.listdir(d)  # no check record yet
+            assert "v" not in unstarted(), unstarted()
+            assert "@v" not in woken(d), woken(d)
+        assert "v" in unstarted(), unstarted()  # a prepare that ended with no check queued holds nobody
 
     def test_a_ready_that_completes_the_team_reaches_no_held_verifier_even_a_started_one(self):
         d, project = self._fresh()
@@ -7574,7 +7939,7 @@ class GateBoardTests(unittest.TestCase):
         assert saved(d)["members"]["w"]["gate"]["reason"] == "crashed"
         assert os.path.exists(os.path.join(d, "verification.json"))
 
-    def test_kill_recovery_prune_pause_supersede_and_stats(self):
+    def test_kill_during_a_gate_leaves_no_process_and_a_killed_state(self):
         # Kill during sleep gate leaves no process, free lock, killed state, no running file.
         d, project, git = self._git_project()
         run(d, "member", "w")
@@ -7593,7 +7958,9 @@ class GateBoardTests(unittest.TestCase):
         g = saved(d)["members"]["w"]["gate"]
         assert (g["state"], g["reason"]) == ("infrastructure", "killed"), g
 
-        # Recovery: fabricated running gate with no waiter -> queued with fresh token, spawn_gate called.
+    def _recovered(self) -> tuple[str, str, str]:
+        """Recovery: a fabricated running gate with no waiter is queued with a fresh token, and spawn_gate called. The
+        run, its project and the commit."""
         d2, project2, git2 = self._git_project()
         run(d2, "member", "w")
         c2 = self._commit(git2, project2, "a.py", "r1")
@@ -7612,8 +7979,14 @@ class GateBoardTests(unittest.TestCase):
         assert (rec["state"], rec["reason"]) == ("queued", "recovered")
         assert rec["token"] != "dead-tok"
         assert spawned == [(d2, "w")], spawned
+        return d2, project2, c2
 
+    def test_recovery_queues_a_running_gate_whose_waiter_is_gone(self):
+        self._recovered()
+
+    def test_prune_removes_a_dead_gate_checkout_and_keeps_a_live_one(self):
         # Prune: removes dead gate-x with ignored output, keeps live gate-live, dry-run removes nothing.
+        d2, project2, c2 = self._recovered()
         subprocess.run(["git", "-C", project2, "worktree", "add", "--detach", os.path.join(d2, "gate-x"), c2],
                        check=True, capture_output=True)
         with open(os.path.join(d2, ".gate-checkout-x"), "w") as f:  # what the gate records before it adds its checkout
@@ -7635,7 +8008,9 @@ class GateBoardTests(unittest.TestCase):
             assert os.path.isdir(os.path.join(d2, "gate-live"))
             assert not os.path.exists(os.path.join(d2, ".gate-checkout-x"))
 
+    def test_three_gate_failures_pause_and_stats_count_them_apart(self):
         # Pause after 3 gate failures (paused_by == "gate") + stats excludes gate posts from failed_verdicts.
+        module = board_module()
         d3, project3, git3 = self._git_project()
         run(d3, "member", "w")
         for n in (1, 2, 3):
@@ -7672,7 +8047,9 @@ class GateBoardTests(unittest.TestCase):
         assert st["gates"]["count"] == 3, st
         assert st["gates"]["failed"] == 3, st
 
+    def test_a_ready_with_an_open_gate_supersedes_the_running_check(self):
         # Supersede: new READY with open gate while previous candidate's check runs stops that check.
+        module = board_module()
         d4, project4, git4 = self._git_project()
         run(d4, "member", "w")
         run(d4, "member", "v", "role=verifier")
@@ -8156,6 +8533,75 @@ class M2BoardTests(unittest.TestCase):
         with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
             json.dump(roster, f)
         assert json.loads(run(d, "attention", "--json"))["quiet"] is None
+
+    def test_a_landed_run_left_open_is_not_idle_until_something_is_posted_again(self):
+        d, project, _ = self._git_project()
+        run(d, "member", "w")
+        run(d, "post", "w", "--no-ask", stdin="hello")
+        last = board_posts(d)[-1]["seq"]
+        roster = saved(d)
+        roster["accepted_seq"] = last
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        landed = {"candidate": "c1", "accepted": True, "landed": "a" * 40}
+        with open(os.path.join(d, "verification.json"), "w", encoding="utf-8") as f:
+            json.dump(landed, f)
+        # done, and open for a follow-up: it waits on the user. Seen 2026-12-07: an idle wake there cost 59k tokens
+        assert json.loads(run(d, "attention", "--json"))["quiet"] is None
+        # an item that asks nothing of anyone (one member did most of the work) keeps it awake no more than that
+        run(d, "member", "v", "role=verifier")
+        roster = saved(d)
+        roster["members"]["w"]["id"], roster["members"]["v"]["id"] = "agent-w", "agent-v"
+        key = lambda agent: hashlib.sha256(("swarm-agent:" + agent).encode()).hexdigest()  # as the hooks report usage
+        roster.setdefault("usage", {})["tokens"] = {key("agent-w"): 600000, key("agent-v"): 100000}
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        report = json.loads(run(d, "attention", "--json"))
+        assert "spend" in [item["kind"] for item in report["items"]], report["items"]
+        assert report["quiet"] is None, report
+        # accepted and not landed yet (a shared candidate before its commit) is still work owed
+        with open(os.path.join(d, "verification.json"), "w", encoding="utf-8") as f:
+            json.dump({"candidate": "c1", "accepted": True}, f)
+        assert isinstance(json.loads(run(d, "attention", "--json"))["quiet"], dict)
+        with open(os.path.join(d, "verification.json"), "w", encoding="utf-8") as f:
+            json.dump(landed, f)
+        # the follow-up: a post after the landing makes the run one that can go idle again
+        run(d, "post", "coordinator", "--no-ask", stdin="@w one more thing")
+        assert isinstance(json.loads(run(d, "attention", "--json"))["quiet"], dict)
+
+    def test_a_new_run_is_the_users_to_close(self):
+        with tempfile.TemporaryDirectory() as t:
+            made = subprocess.run([sys.executable, "-B", BOARD, os.path.join(t, ".swarm", "mine"), "init", "Mine"],
+                                  capture_output=True, text=True)
+            assert made.returncode == 0, made.stderr
+            d = made.stdout.strip().splitlines()[-1]
+            assert saved(d)["policy"]["close"] == "user", saved(d)["policy"]
+            # the coordinator's close is refused, and the run goes on: a follow-up finds the team it had
+            code, _, err = engine.board(d, "close")
+            assert code, err
+            assert "/swarm-approve close" in err, err
+            assert not saved(d).get("closed")
+            # a post that names only a retired member reaches nobody: refused, with what to do instead
+            run(d, "member", "gone")
+            run(d, "member", "gone", "killed=1")
+            code, _, err = engine.board(d, "post", "coordinator", "--no-ask", "@gone one more thing")
+            assert code, err
+            assert "@gone is retired" in err, err
+            assert "replace gone NEW" in err, err  # retired outside any milestone: its replacement can start
+            assert "Nothing was posted" in err, err
+            run(d, "post", "coordinator", "--no-ask", "gone was retired; noted")  # without @ it is a note
+            # the user's word ends the run though a member stopped at its ceiling with scope not covered: recorded as
+            # the partial end it is. Refused, it printed "approved close", closed nothing, and the approval stayed
+            # good for a later close by the coordinator (found 2026-12-10).
+            run(d, "member", "scout")
+            roster = saved(d)
+            roster["members"]["scout"]["ceiling"] = "1"
+            with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+                json.dump(roster, f)
+            out = run(d, "approve", "close")
+            assert "closed: by the user" in out, out
+            assert saved(d).get("closed") is True
+            assert saved(d)["partial"]["gaps"] == [["scout", None]], saved(d)["partial"]
 
     def test_a_ready_answers_the_coordinators_question_and_an_open_one_holds_the_ready_back(self):
         d, project, _ = self._git_project()
@@ -8867,7 +9313,13 @@ class M4BoardTests(unittest.TestCase):
         st["milestone_boundary"] = {"accepted": "a", "next": "b", "record": None, "landed": None}
         with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
             json.dump(st, f)
-        run(d, "bind", "b" * 64)  # a takeover at the boundary
+        # a stray read from another conversation is no takeover: only a resume there passes --takeover
+        code, _, err = engine.board(d, "bind", "b" * 64)
+        assert code, err
+        assert "another conversation owns this run" in err, err
+        assert saved(d)["binding"] == "a" * 64, saved(d)
+        run(d, "bind", "b" * 64, "--takeover")  # a takeover at the boundary
+        assert saved(d)["binding"] == "b" * 64, saved(d)
         code, _, err = engine.board(d, "milestone", "--next", "--binding=" + "a" * 64)
         assert code != 0, err
         assert "milestone_boundary" in saved(d)
@@ -9008,6 +9460,83 @@ class M4BoardTests(unittest.TestCase):
         run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         subprocess.run([sys.executable, verify_py, d, self.project, "accept", cand], check=True, capture_output=True)
         return cand
+
+    def test_a_follow_up_on_a_landed_run_goes_to_its_team_and_lands_as_the_next_candidate(self):
+        """Seen 2026-12-07: a run closed at its commit, and a follow-up had nothing to go on with but a new team. A
+        run now stays open: the member that owns the files reports READY again, alone, and the plan makes the next
+        candidate from the whole team's standing reports."""
+        d, git = self._git_init("detached_checks=off close=user")
+        verify_py = os.path.join(os.path.dirname(BOARD), "verify.py")
+        gate = [sys.executable, verify_py, d, self.project]
+
+        def table():
+            with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
+                return json.load(f)
+
+        def land(cand, message):
+            subprocess.run([*gate, "test", cand, "v"], check=True, capture_output=True)
+            run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+            subprocess.run([*gate, "accept", cand], check=True, capture_output=True)
+            subprocess.run([*gate, "commit", cand, "-m", message], check=True, capture_output=True)
+
+        run(d, "member", "wa", "paths=a.py")
+        run(d, "member", "wb", "paths=b.py")
+        run(d, "member", "v", "role=verifier")
+        subprocess.run([*gate, "prepare", "shared", "--check", "true", "--when-ready"], check=True, capture_output=True)
+        with open(os.path.join(self.project, "a.py"), "w") as f:
+            f.write("one\n")
+        with open(os.path.join(self.project, "b.py"), "w") as f:
+            f.write("one\n")
+        run(d, "ready", "wa", stdin="done a")
+        run(d, "ready", "wb", stdin="done b")
+        first = table()["candidate"]
+        land(first, "first")
+        assert git("log", "-1", "--format=%s") == "first"
+        # done is not closed: the coordinator cannot close it, and a landed run with nothing new is not idle
+        code, _, err = engine.board(d, "close")
+        assert code, err
+        assert "stays open" in err, err
+        assert not saved(d).get("closed")
+        run(d, "member", "v", "id=v-1")  # started, as a verifier that gave a verdict is
+        run(d, "read", "coordinator")
+        report = json.loads(run(d, "attention", "--json"))
+        assert report["quiet"] is None, report["items"]
+        # the follow-up goes to the member that owns the file; @wb is asked nothing and reports nothing
+        run(d, "post", "coordinator", "--ask", "@wa also handle the empty case")
+        with open(os.path.join(self.project, "a.py"), "w") as f:
+            f.write("two\n")
+        run(d, "ready", "wa", stdin="empty case handled")
+        kinds = [item["kind"] for item in json.loads(run(d, "attention", "--json"))["items"]]
+        assert "stale" not in kinds, kinds  # the first cycle's pass was accepted: used up, not stale
+        second = table()
+        assert second["candidate"] != first, second
+        assert not second.get("accepted"), second
+        assert second["members"] == ["wa", "wb"], second  # the whole team's standing reports, @wb's unchanged
+        land(second["candidate"], "follow-up")
+        assert git("log", "-1", "--format=%s") == "follow-up"
+        assert git("status", "--porcelain", "--", "a.py", "b.py") == ""
+        assert not saved(d).get("closed")
+        # at rest again. The board's own word of a landing (an `approval` or `milestone` post, written after the
+        # acceptance) is no follow-up; any other post is (found 2026-12-10: every landing the board made itself
+        # still cost the idle wake).
+        sys.path.insert(0, os.path.dirname(BOARD))
+        import board
+        state, posts = saved(d), board_posts(d)
+        landing = {"seq": len(posts) + 1, "agent": "coordinator", "to": ["coordinator"], "approval": {"what": "close"}}
+        assert board.resting(d, state, posts)
+        assert board.resting(d, state, [*posts, landing])
+        assert board.resting(d, state, [*posts, {**landing, "approval": None, "milestone": {"name": "m1"}}])
+        assert not board.resting(d, state, [*posts, {**landing, "approval": None}])
+        # a run at rest can be taken by a resume in another conversation, or one whose conversation is gone could
+        # never be closed; a stray read from there (no --takeover) still cannot
+        run(d, "bind", "a" * 64)
+        code, _, err = engine.board(d, "bind", "b" * 64)
+        assert code, err
+        assert "/swarm:swarm resume" in err, err
+        run(d, "bind", "b" * 64, "--takeover")
+        assert saved(d)["binding"] == "b" * 64
+        run(d, "approve", "close")
+        assert saved(d).get("closed") is True
 
     @staticmethod
     def _snapshot(d):
@@ -9334,6 +9863,21 @@ class M4BoardTests(unittest.TestCase):
         run(d, "show")
         assert saved(d)["milestones"][0]["stage"] == "accepted"
         assert not saved(d).get("closed")
+        # @w was retired with milestone a: a successor that kept a would be held for good, so nothing advises one
+        with open(os.path.join(d, "members.json"), "rb") as f:
+            before = f.read()
+        code, _, err = engine.board(d, "post", "coordinator", "--no-ask", "@w one more thing")
+        assert code, err
+        assert "register a member for it (member NAME …); a replacement would keep @w's accepted milestone" in err, err
+        assert "replace w NEW" not in err, err
+        code, _, err = engine.board(d, "member", "w", "paths=b.py")
+        assert code, err
+        assert "a replacement would keep @w's accepted milestone" in err, err
+        code, _, err = engine.board(d, "replace", "w", "w2")
+        assert code, err
+        assert "milestone a was accepted, so @w2 would keep it and never start" in err, err
+        with open(os.path.join(d, "members.json"), "rb") as f:
+            assert f.read() == before, "a refused replace changed the roster"
         run(d, "milestone", "c", "scope=c")
         c = saved(d)["milestones"][-1]
         assert c["stage"] == "started", c
@@ -9341,6 +9885,49 @@ class M4BoardTests(unittest.TestCase):
         run(d, "member", "wc")
         assert saved(d)["members"]["wc"].get("milestone") == "c"
         assert "milestone_held" not in saved(d)["members"]["wc"]
+        run(d, "replace", "w", "w2", "milestone=c")  # given an open milestone, a replacement starts
+        assert saved(d)["members"]["w2"].get("milestone") == "c", saved(d)["members"]["w2"]
+        assert "milestone_held" not in saved(d)["members"]["w2"], saved(d)["members"]["w2"]
+
+    def test_a_run_between_milestones_does_not_rest(self):
+        """After `milestone --next` the first milestone's landed candidate still stood and the only post after its
+        acceptance was the board's own start post, so the run read as at rest: no idle wake, and a resume elsewhere
+        could take a run in the middle of its next milestone. It rests once the last milestone has landed."""
+        verify_py = os.path.join(os.path.dirname(BOARD), "verify.py")
+        sys.path.insert(0, os.path.dirname(BOARD))
+        import board
+
+        def land(worker: str, n: int) -> None:
+            cand = self._land_shared(d, worker, n)
+            subprocess.run([sys.executable, verify_py, d, self.project, "accept", cand], check=True, capture_output=True)
+            subprocess.run([sys.executable, verify_py, d, self.project, "commit", cand, "-m", "land %d" % n], check=True, capture_output=True)
+            run(d, "read", "coordinator")
+
+        d, _ = self._git_init("detached_checks=off")
+        run(d, "milestone", "a", "scope=a")
+        run(d, "milestone", "b", "scope=b")
+        run(d, "member", "wa", "milestone=a")
+        run(d, "member", "v", "role=verifier")
+        run(d, "member", "v", "id=v-1")  # started: an unstarted member is an item, which keeps any run awake
+        land("wa", 1)
+        run(d, "bind", "a" * 64)
+        run(d, "milestone", "--next", "--binding=" + "a" * 64)
+        run(d, "read", "coordinator")
+        assert not board.resting(d, saved(d), board_posts(d))
+        report = json.loads(run(d, "attention", "--json"))
+        assert report["quiet"] is not None, report
+        assert report["resting"] is False, report  # the pane's "Landed" line reads this
+        code, _, err = engine.board(d, "bind", "b" * 64, "--takeover")
+        assert code, err
+        assert "another conversation owns this run" in err, err
+        run(d, "member", "wb", "milestone=b")
+        land("wb", 2)
+        assert board.resting(d, saved(d), board_posts(d))
+        report = json.loads(run(d, "attention", "--json"))
+        assert report["quiet"] is None, report
+        assert report["resting"] is True, report
+        run(d, "bind", "b" * 64, "--takeover")
+        assert saved(d)["binding"] == "b" * 64
 
     def test_account_tools_and_stats_by_role(self):
         import hashlib

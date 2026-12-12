@@ -3,17 +3,18 @@ import { expect, test } from 'claude-code/testing'
 import { keepClosingNow } from './handback'
 import type { Milestone, MilestoneBoundary, Policy, Post } from '../types'
 import { filterAdvisor } from './advisor'
-import { BOARD_CALL, CASE_PATTERN, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
+import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
-import { actsAsAnother, bashWriteTargets, capAllows, commitsInSharedCheckout, coordinatorEdit, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, resolveRealPath, runsBoardApprove, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, bashWriteTargets, capAllows, commitsInSharedCheckout, coordinatorEdit, fallbackBashDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, resolveRealPath, runsBoardApprove, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorSpent, checkLabel, checkOf, contextStop, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
+import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorSpent, checkLabel, checkOf, contextStop, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
-import { asksLiftBudget, bodyOf, briefOf, CAUSES, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
+import { attentionSentence, formatAttentionKind, pauseLine, statusLabel } from './text'
+import { asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, time: '2026-11-16T14:03:22+0100' })
 
@@ -641,6 +642,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     policy?: { new: Policy; legacy: Policy; cases?: Array<{ name: string; raw: Record<string, unknown>; expect: Policy }> }
     wakes?: { name: string; occasion: WakeOccasion; expect: string | null }[]
     tools?: { counts: [string, number, number][] | null; detail: string }[]
+    peeked?: { through: number; new: number; remaining: number; line: string }[]
     context_stop?: { kind: string; cap: number | null; stop: number | null }[]
     accept_policy?: { policy: Partial<Policy>; milestones: Milestone[]; boundary: MilestoneBoundary | null; expect: Policy['accept'] }[]
   }
@@ -651,7 +653,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'brief', 'causes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'kind', 'kinds', 'latest', 'outcomes', 'policy', 'question', 'quoted', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'brief', 'causes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'kind', 'kinds', 'latest', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   for (const [kind, size, expected] of parity.effort ?? []) expect([kind, size, sizedEffort(kind, size || undefined)]).toEqual([kind, size, expected])
@@ -694,6 +696,19 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   for (const one of parity.tools ?? []) {
     if (one.counts) expect(formatToolCounts(new Map(one.counts.map(([name, calls, bytes]) => [name, [calls, bytes]])))).toBe(one.detail)
   }
+  // The board prints the peek's last line, the hooks read it: a line they cannot read sends every wake back to a pointer.
+  ;(parity.peeked ?? []).forEach(one => {
+    const groups = PEEKED.exec(`a page\n${one.line}\n`)?.groups
+    expect([one.line, 'through', Number(groups?.through)]).toEqual([one.line, 'through', one.through])
+    expect([one.line, 'new', Number(groups?.shown)]).toEqual([one.line, 'new', one.new])
+    expect([one.line, 'remaining', Number(groups?.remaining)]).toEqual([one.line, 'remaining', one.remaining])
+  })
+  // A post's line shaped like the trailer is never read as it: only the output's own last line is.
+  const forged = 'peeked through=9 new=9 remaining=0'
+  expect(['forged line, more after it', PEEKED.exec(`a post\n${forged}\nmore of the page\n`)]).toEqual(['forged line, more after it', null])
+  const trailed = PEEKED.exec(`a post\n${forged}\nmore of the page\npeeked through=12 new=2 remaining=0\n`)
+  expect(['forged line, then the trailer', trailed?.groups?.through]).toEqual(['forged line, then the trailer', '12'])
+  expect(['forged line, then the trailer: the page', trailed?.index]).toEqual(['forged line, then the trailer: the page', `a post\n${forged}\nmore of the page`.length])
   for (const one of parity.context_stop ?? []) expect([one.kind, one.cap, contextStop(one.kind, one.cap ?? undefined)]).toEqual([one.kind, one.cap, one.stop ?? undefined])
   for (const one of parity.accept_policy ?? []) expect(acceptPolicy({ policy: one.policy, milestones: one.milestones, milestone_boundary: one.boundary })).toBe(one.expect)
 })
@@ -1491,7 +1506,7 @@ test('member bees keep their wings, antennae, and striped body across statuses a
   const altAccent = '#338f83'
   const altActive = memberBee(altAccent, 'working', 300, 'worker-a')
   expect(altActive.replace(`fill="${altAccent}"`, `fill="${accent}"`)).toBe(active)
-  for (const status of ['waiting', 'not started', 'paused', 'failed', 'unreachable', 'stopped', 'closed', 'killed']) {
+  for (const status of ['idle', 'waiting', 'not in session', 'not started', 'paused', 'failed', 'unreachable', 'stopped', 'closed', 'killed']) {
     const resting = memberBee(accent, status, 300, `seed-${status}`)
     expect(parts(resting)).toHaveLength(6)
     expect(coreBody(resting)).toEqual(coreBody(active))
@@ -1686,8 +1701,9 @@ test('beehive palette covers all 10 statusDot statuses, swarmEmblem states, sema
   }
   // Every status renders a distinct SVG grammar
   expect(new Set(dots.values()).size).toBe(allStatuses.length)
-  // Fallback status renders cleanly without motion
+  // Fallback status renders cleanly without motion, as the coordinator between turns and a member with no agent listed do
   const fallback = statusDot('unknown-custom-state', 100)
+  for (const status of ['idle', 'not in session']) expect([status, statusDot(status, 100)]).toEqual([status, fallback])
   expect(fallback).toContain('viewBox="0 0 12 12"')
   expect(fallback).not.toContain('@keyframes')
   // Distinct statusInk mapping while statusKey preserves paused/stopped/unreachable
@@ -1862,7 +1878,7 @@ test('a not-started bee keeps its pips and its antenna inside the icon at the pe
   const perk = Number(/n-perk\{.*?55%\{transform:translateY\((-?[\d.]+)px\)/.exec(peek)![1])
   expect(Math.min(...antYs) + hop + perk).toBeGreaterThanOrEqual(0)
   // pixel-perfect motion across all statuses: no blurry rotate() transforms on the pixel sprite
-  for (const status of ['working', 'coordinating', 'waiting', 'not started', 'paused', 'closed', 'killed', 'stopped', 'failed', 'unreachable']) {
+  for (const status of ['working', 'coordinating', 'idle', 'waiting', 'not in session', 'not started', 'paused', 'closed', 'killed', 'stopped', 'failed', 'unreachable']) {
     for (let i = 0; i < 12; i++) {
       expect(memberBee('#628fd2', status, 0, `px-${i}`)).not.toContain('rotate(')
     }
@@ -2136,6 +2152,42 @@ test('a command of many evals lists each script once, and a glob of many stars i
   expect(performance.now() - at).toBeLessThan(500)
 })
 
+test('the fallback refuses a command its readers cannot read where a run is driven, and only a named approve where none is', () => {
+  const thrown = (): boolean => { throw new RangeError('the parser failed') }
+  const failing: FallbackReaders = { mayLimit: thrown, runsVerifyChecks: thrown, runsBoardApprove: thrown }
+  const ENGINE_APPROVE = 'python3 /p/board.py /r approve accept'
+  const ROWS: readonly (readonly [string, string, boolean, boolean, FallbackReaders, string | undefined])[] = [
+    // in a run, a throw in any reader refuses
+    ['in run, coordinator, every reader throws', 'ls', true, true, failing, 'limit'],
+    ['in run, member, checks reader throws', 'ls', true, false, failing, 'checks'],
+    ['in run, approve reader alone throws', 'ls', true, false, { mayLimit: () => false, runsVerifyChecks: () => false, runsBoardApprove: thrown }, 'approve'],
+    // with no run, an ordinary command is never refused for a throw
+    ['no run, ordinary command, readers throw', 'git status && npm test', false, true, failing, undefined],
+    ['no run, the engine named without approve', 'python3 /p/board.py /r status', false, true, failing, undefined],
+    ['no run, approved is no approve', 'git log --grep approved -- board.py', false, true, failing, undefined],
+    ['no run, xboard.py is no engine', 'python3 /p/xboard.py /r approve', false, true, failing, undefined],
+    // ... but text that names the engine and approve as words is
+    ['no run, engine and approve named, reader throws', ENGINE_APPROVE, false, true, failing, 'approve'],
+    ['no run, -m swarm.board approve, reader throws', 'python3 -m swarm.board /r approve close', false, false, failing, 'approve'],
+    // a reader that answers decides: a literal scan never overrides it
+    ['no run, engine and approve named, reader says no', ENGINE_APPROVE, false, true, { mayLimit: thrown, runsVerifyChecks: thrown, runsBoardApprove: () => false }, undefined],
+    // past the cap no reader is asked (these would throw): refused in a run, and with none only when approve is named
+    ['in run, coordinator, over the cap', `git status ${'x'.repeat(COMMAND_CAP)}`, true, true, failing, 'overlong'],
+    ['in run, member, over the cap', `git status ${'x'.repeat(COMMAND_CAP)}`, true, false, failing, 'overlong'],
+    ['no run, ordinary command over the cap', `git status ${'x'.repeat(COMMAND_CAP)}`, false, true, failing, undefined],
+    ['no run, engine and approve named over the cap', `${ENGINE_APPROVE} ${'x'.repeat(COMMAND_CAP)}`, false, true, failing, 'overlong'],
+    // a quote-split spelling names neither word as typed: past the cap any quote, backslash or expansion is refused (found in review)
+    ['no run, quote-split approve over the cap', `python3 /p/boar''d.py /o/.swarm/r appro''ve accept; #${' '.repeat(COMMAND_CAP)}`, false, true, failing, 'overlong'],
+    ['no run, quoted text over the cap', `echo '${'x'.repeat(COMMAND_CAP)}'`, false, true, failing, 'overlong'],
+  ]
+  for (const [label, command, hasRun, isCoordinator, readers, expected] of ROWS) {
+    expect([label, fallbackBashDenial(command, hasRun, isCoordinator, readers)]).toEqual([label, expected])
+  }
+  // the default readers read a typed approve in either case
+  expect(['default readers, no run', fallbackBashDenial(ENGINE_APPROVE, false, true)]).toEqual(['default readers, no run', 'approve'])
+  expect(['default readers, ordinary', fallbackBashDenial('git status', true, true)]).toEqual(['default readers, ordinary', undefined])
+})
+
 test('a command too long to read whole is refused by every guard, and quickly', async () => {
   // Each eval word hands on every word after it: 800 of them took seconds, and a guard the host times out lets the
   // coordinator's call through. Past the budget the list ends in UNREAD and each guard refuses instead.
@@ -2150,6 +2202,70 @@ test('a command too long to read whole is refused by every guard, and quickly', 
   expect(performance.now() - at).toBeLessThan(3000)
   // Below the budget nothing changes: forty evals are read whole.
   expect(scriptsRun(`${'eval '.repeat(40)}ls`)).not.toContain(UNREAD)
+})
+
+const PLAIN_WORKER = { role: 'worker', last_read_seq: 0 } as const
+/** What every guard answers for COMMAND, each as refused (`true`, or the fallback's denial) or not. */
+async function guardAnswers(command: string): Promise<ReadonlyArray<readonly [string, unknown]>> {
+  return [
+    ['approve', runsBoardApprove(`python3 /p/board.py /r approve accept ${command}`)],
+    ['checks', runsVerifyChecks(command)],
+    ['limit', hasHiddenBoardLimit(command)],
+    ['milestone', hasHiddenBoardMilestone(command)],
+    ['loose wait', waitsOnLooseMatch(command)],
+    ['another', actsAsAnother(command, 'w', PLAIN_WORKER) !== undefined],
+    ['cap', !capAllows(command, 'w')],
+    ['writes', bashWriteTargets(command, '/project').unreadable],
+    ['commit', await commitsInSharedCheckout(mockGuardEngine(), command, '/project')],
+    ['fallback', fallbackBashDenial(command, true, true)],
+    ['scripts', scriptsRun(command).includes(UNREAD)],
+  ]
+}
+
+test('a command past the cap is refused by every guard unparsed, and quickly', async () => {
+  // 100,000 unclosed `${` took 11 to 17 s in the approve and checks readers, past the host's wait, which lets the call through.
+  const at = performance.now()
+  for (const [label, got] of await guardAnswers('${'.repeat(100_000))) expect([label, got]).toEqual([label, label === 'fallback' ? 'overlong' : true])
+  expect(['100,000 openers, every guard', performance.now() - at < 2000]).toEqual(['100,000 openers, every guard', true])
+  // One code unit past the cap is refused as it is.
+  const pastCap = `git status ${'a '.repeat(COMMAND_CAP)}`.slice(0, COMMAND_CAP + 1)
+  for (const [label, got] of await guardAnswers(pastCap)) expect([label, got]).toEqual([label, label === 'fallback' ? 'overlong' : true])
+})
+
+test('a plain command at the cap is read as before, and every guard takes it quickly', () => {
+  // `actsAsAnother` copied its readings at each word, the square of 65,000 words: 14 s at the cap.
+  const atCap = `git status ${'a '.repeat(COMMAND_CAP)}`.slice(0, COMMAND_CAP)
+  const at = performance.now()
+  for (const [label, got] of [['approve', runsBoardApprove(atCap)], ['checks', runsVerifyChecks(atCap)], ['limit', hasHiddenBoardLimit(atCap)],
+    ['loose wait', waitsOnLooseMatch(atCap)], ['another', actsAsAnother(atCap, 'w', PLAIN_WORKER) !== undefined],
+    ['cap', !capAllows(atCap, 'w')], ['writes', bashWriteTargets(atCap, '/project').unreadable], ['fallback', fallbackBashDenial(atCap, true, true) !== undefined],
+    ['scripts', scriptsRun(atCap).includes(UNREAD)]] as const) {
+    expect(['at the cap', label, got]).toEqual(['at the cap', label, false])
+  }
+  expect(['at the cap, every guard', performance.now() - at < 3000]).toEqual(['at the cap, every guard', true])
+})
+
+// Under the cap a run of openers grows with its length, not its square (a square would be four times): the fastest of
+// three runs at each size, so a busy machine moves both alike; below 50 ms the timer and JIT decide, not the reader.
+for (const opener of ['${', '$(', '$((', '"$(', '"${']) {
+  test(`a run of \`${opener}\` is read in linear time`, () => {
+    const fastest = (command: string): number => Math.min(...[1, 2, 3].map(() => {
+      const start = performance.now()
+      runsBoardApprove(command)
+      runsVerifyChecks(command)
+      return performance.now() - start
+    }))
+    const small = fastest(opener.repeat(COMMAND_CAP / 4 / opener.length))
+    const large = fastest(opener.repeat(COMMAND_CAP / 2 / opener.length))
+    expect([opener, 'linear', large < 3 * Math.max(small, 50)]).toEqual([opener, 'linear', true])
+  })
+}
+
+test('an opener whose one closer lies past a run of unclosed ones cuts the read, quickly', () => {
+  // It was rescanned per opener.
+  const cutAt = performance.now()
+  expect(['rescanned run is cut', scriptsRun(`${'$('.repeat(COMMAND_CAP / 2 - 1)})`).includes(UNREAD)]).toEqual(['rescanned run is cut', true])
+  expect(['cut quickly', performance.now() - cutAt < 2000]).toEqual(['cut quickly', true])
 })
 
 test('inert words before a command cost the guards nothing, and a board limit after them is still found', () => {
@@ -2256,7 +2372,7 @@ test('memberBee sprites stay on a crisp pixel grid with clean badge clearance an
   }
 
   // No stepped hover keyframes jump directly from -1px to +1px across the 33%/66% loop seam.
-  const statuses = ['working', 'coordinating', 'waiting', 'not started', 'paused', 'closed', 'killed', 'stopped', 'failed', 'unreachable'] as const
+  const statuses = ['working', 'coordinating', 'idle', 'waiting', 'not in session', 'not started', 'paused', 'closed', 'killed', 'stopped', 'failed', 'unreachable'] as const
   for (const status of statuses) {
     for (let i = 0; i < 8; i++) {
       const svg = memberBee('#628fd2', status, 0, `${status}-${i}`)
@@ -2583,8 +2699,40 @@ test('a candidate\'s check is kept in its own shape, and its words for the pane 
   expect(checkLabel(running, (160 + 3 * 60 + 5) * 1000)).toBe('checks running 3m')
   expect(checkLabel(running, (160 + 3600 + 120) * 1000)).toBe('checks running 1h 2m')
   expect(checkLabel({ isClosed: false, check: checkOf({ ...raw, state: 'queued', started: null }) }, 110_000)).toBe('checks queued 10s')
-  expect(checkLabel({ isClosed: false, check: checkOf({ ...raw, state: 'code-failure' }) }, 900_000)).toBe('checks code-failure')
+  expect(checkLabel({ isClosed: false, check: checkOf({ ...raw, state: 'code-failure' }) }, 900_000)).toBe('checks failed')
   expect(checkLabel({ isClosed: false, check: null }, 900_000)).toBe('')
+})
+
+test('the pane says each check state, pause cause, status and attention item in the person\'s words', () => {
+  const ended = (state: string) => checkLabel({ isClosed: false, check: checkOf({ candidate: 'c1', token: 't1', state, queued: 100 }) }, 900_000)
+  for (const [label, state, said] of [['green', 'green', 'checks passed'], ['code-failure', 'code-failure', 'checks failed'], ['timeout', 'timeout', 'checks timed out'], ['infrastructure', 'infrastructure', 'checks could not run']] as const) {
+    expect([label, ended(state)]).toEqual([label, said])
+  }
+  const milestone = (used: number) => ({ paused: 'x', paused_by: 'milestone-budget', usage: { tokens: { coordinator: used } }, milestones: [{ name: 'm1', stage: 'started', budget: 100, spent_at_start: 0 }] })
+  for (const [label, state, cause] of [
+    ['not paused', {}, undefined],
+    ['boundary', { paused: 'x', paused_by: 'milestone-boundary', limits: { budget: '10' }, usage: { tokens: { coordinator: 50 } } }, 'boundary'],
+    ['milestone over its budget', milestone(100), 'milestone-budget'],
+    ['run over its budget', { paused: 'x', paused_by: 'budget', limits: { budget: '10' }, usage: { tokens: { coordinator: 10 } } }, 'budget'],
+    ['budget pause raised past', { paused: 'x', paused_by: 'budget', limits: { budget: '100' }, usage: { tokens: { coordinator: 10 } } }, 'other'],
+    ['legacy pause, no paused_by', { paused: 'by the coordinator' }, 'other'],
+  ] as const) expect([label, pauseCause(state)]).toEqual([label, cause])
+  const member = { role: 'worker', id: 'a1' } as never
+  for (const [label, got, word] of [
+    ['coordinator between turns', statusOf('coordinator', { role: 'coordinator' } as never, []), 'idle'],
+    ['no agent listed', statusOf('worker', member, []), 'not in session'],
+    ['agent ended', statusOf('worker', member, [{ id: 'a1', status: 'completed' }] as never), 'waiting'],
+  ] as const) expect([label, got]).toEqual([label, word])
+  for (const [label, got, word] of [
+    ['idle colour', statusKey('idle'), 'inactive'], ['not in session colour', statusKey('not in session'), 'inactive'], ['waiting colour', statusKey('waiting'), 'waiting'],
+    ['retired', statusLabel('killed'), 'retired'], ['run closed', statusLabel('closed'), 'run closed'], ['others as they are', statusLabel('waiting'), 'waiting'],
+    ['known kind', formatAttentionKind('heavy'), 'CONTEXT CEILING'], ['unknown kind', formatAttentionKind('new_kind'), 'NEW KIND'],
+  ] as const) expect([label, got]).toEqual([label, word])
+  const item = (kind: string) => ({ kind, member: 'parser', seq: 4, text: 'Run retry parser, or replace it' })
+  expect(['ignored', attentionSentence(item('ignored'))]).toEqual(['ignored', '@parser was woken several times and has not read its mentions.'])
+  expect(['unknown keeps the board\'s words', attentionSentence(item('mystery'))]).toEqual(['unknown keeps the board\'s words', 'Run retry parser, or replace it'])
+  expect(['paused says why', attentionSentence(item('paused'), pauseLine('budget', {}))]).toEqual(['paused says why', 'The run is paused. The run spent its token budget. Press +500k & resume, or type a new total in the chat.'])
+  expect(['boundary compacting', pauseLine('boundary-compact', { accepted: 'm1', next: 'm2' })]).toEqual(['boundary compacting', 'Milestone m1 landed. Swarm compacts this conversation, then starts milestone m2 by itself.'])
 })
 
 test('a post\'s check and route are kept as the board wrote them, and name the wake they start', () => {
@@ -2757,7 +2905,7 @@ test('bashWriteTargets extracts repository writes and ignores caches, /tmp, $TMP
 
 /** `bashWriteTargets` without `folders` and `names`, the marks its caller alone reads: they have a test of their own. */
 function writesOf(...args: Parameters<typeof bashWriteTargets>): Pick<ReturnType<typeof bashWriteTargets>, 'targets' | 'unreadable' | 'trees'> {
-  const { folders: _folders, names: _names, ...rest } = bashWriteTargets(...args)
+  const { folders: _folders, names: _names, byGit: _byGit, unnamed: _unnamed, ...rest } = bashWriteTargets(...args)
   return rest
 }
 
@@ -2793,7 +2941,7 @@ test('bashWriteTargets marks a copy\'s destination folder and a removed name, un
   // So does GNU's long option, which BSD sed does not have: the form that writes the file alone.
   expect(read('sed --in-place -e s/a/b/ src/o.ts').targets).toEqual(['/p/src/o.ts'])
   // `checkout` without `--` cannot tell a branch from a file: every word is read as a file it rewrites.
-  expect(read('git checkout src/peer.ts')).toEqual({ targets: ['/p/src/peer.ts'], unreadable: false, trees: ['/p/src/peer.ts'] })
+  expect(read('git checkout src/peer.ts')).toEqual({ targets: ['/p/src/peer.ts'], unreadable: false, trees: ['/p/src/peer.ts'], byGit: true })
   expect(read('git checkout -q HEAD^ src').targets).toEqual(['/p/HEAD^', '/p/src'])
   // A word with `~` is no path the guard can name.
   expect(read('git checkout HEAD~1 src').unreadable).toBe(true)
@@ -2831,6 +2979,10 @@ test('bashWriteTargets reads every redirection form and the commands that write'
   expect(read('git checkout HEAD -- src/a.ts src/b.ts')).toEqual({ targets: files, unreadable: false, trees: files })
   expect(read('git restore --staged src/a.ts && git rm -q src/b.ts')).toEqual({ targets: files, unreadable: false, trees: files })
   expect(read('git -c core.pager=cat mv src/a.ts src/b.ts')).toEqual({ targets: files, unreadable: false, trees: files })
+  // Only a git command that writes marks the targets as Git's, which has the hooks read the session's Git variables.
+  expect(['git rm', bashWriteTargets('git rm src/a.ts', '/project').byGit]).toEqual(['git rm', true])
+  expect(['rm', bashWriteTargets('rm src/a.ts', '/project').byGit]).toEqual(['rm', undefined])
+  expect(['git status', bashWriteTargets('git status > out', '/project').byGit]).toEqual(['git status', undefined])
   expect(read('git checkout -b topic && git status && git log -- src/a.ts')).toEqual({ targets: [], unreadable: false })
   expect(read('git -C /elsewhere checkout -- src/a.ts')).toEqual({ targets: [], unreadable: true })
   expect(read('echo x > "$TMPDIR/a" && mkdir -p ${TMPDIR}/b')).toEqual({ targets: ['/tmp/T/a', '/tmp/T/b'], unreadable: false })
@@ -2959,6 +3111,49 @@ test('bashWriteTargets: an operand the shell already unquoted is not decoded aga
   for (const command of [`touch '$TMPDIR/x'`, 'touch \\$TMPDIR/x', 'touch "$"TMPDIR/x', `touch $'\\x24TMPDIR/x'`, 'touch $\\TMPDIR/x']) {
     expect([command, read(command).unreadable]).toEqual([command, true])
   }
+})
+
+test('bashWriteTargets: a glob, brace or tilde the shell leaves alone because it is quoted is part of the path', () => {
+  const read = (command: string) => writesOf(command, '/project')
+  // Each result property is asserted on its own, labelled with the command.
+  const expectRead = (command: string, targets: string[], trees?: string[]) => {
+    const got = read(command)
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', targets])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+    expect([command, 'trees', got.trees]).toEqual([command, 'trees', trees])
+  }
+  expectRead("touch 'app/[id]/a.tsx'", ['/project/app/[id]/a.tsx'])
+  expectRead('touch "app/[id]/a.tsx"', ['/project/app/[id]/a.tsx'])
+  expectRead('touch app/\\[id\\]/a.tsx', ['/project/app/[id]/a.tsx'])
+  expectRead('mkdir -p "app/blog/[slug]"', ['/project/app/blog/[slug]'])
+  expectRead(`sed -i '' 's/a/b/' "app/[slug]/page.tsx"`, ['/project/app/[slug]/page.tsx'])
+  expectRead("touch 'notes~'", ['/project/notes~'])
+  expectRead("cp src/a.ts 'src/b{1}.ts'", ['/project/src/b{1}.ts', '/project/src/b{1}.ts/a.ts'])
+  expectRead('rm -rf "app/[old]"', ['/project/app/[old]'], ['/project/app/[old]'])
+  expectRead("git mv 'app/[id]' 'app/[slug]'", ['/project/app/[id]', '/project/app/[slug]'], ['/project/app/[id]', '/project/app/[slug]'])
+  expectRead("cd 'app/[id]' && touch a", ['/project/app/[id]/a'])
+  expectRead("find 'app/[id]' -delete", ['/project/app/[id]'], ['/project/app/[id]'])
+  // find's `{}` reads the same quoted, so a quoted one before `+` still ends what `-exec` runs.
+  expect(read("find src -exec rm '{}' +")).toEqual(read('find src -exec rm {} +'))
+  // A quoted `*` in a backup suffix is still sed's stand-in for the file's name.
+  expect(read("sed -i'*.bak' s/a/b/ 'app/[id]/p.ts'").targets).toEqual(['/project/app/[id]/p.ts', '/project/p.ts.bak', '/project/app/[id]/p.ts.bak'])
+  // Git globs a pathspec itself, quoted or not: only `mv` and `--literal-pathspecs` take the path as written. A
+  // quoted glob elsewhere is read as the folder before it (its own test, at the end of this file).
+  expectRead("git --literal-pathspecs rm -r 'app/[id]'", ['/project/app/[id]'], ['/project/app/[id]'])
+  // Still expansions: a bare glob or tilde, `$` and a backquote inside double quotes, a glob `$'…'` decodes, a mark typed raw.
+  for (const command of ['touch app/[id]/a.tsx', 'touch "app/$X/a"', 'touch "app/$(id)/a"', 'touch "app/`id`/a"', 'touch "app/[id]"/*.tsx',
+    'touch ~/x', "touch $'[x]'", "touch $'\\u2603'", 'touch \u000e*', "touch $'\\x0e'*",
+    // A command that runs its words through a shell again expands what the first one left alone.
+    "eval touch 'app/[id]/a'", 'eval touch app/\\[id\\]/a', "watch touch 'app/[id]/a'"]) {
+    const got = read(command)
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', []])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', true])
+  }
+  // Readable is not allowed: a quoted path outside the member's claim is a target the claim check refuses.
+  expectRead("touch 'app/[id]/page.tsx'", ['/project/app/[id]/page.tsx'])
+  expect(pathCovers('app/[slug]', 'app/[id]/page.tsx')).toBe(false)
+  // Only the write-target reader asks for the marks; every other reader gets the words as before.
+  expect(shellWords("touch 'a[b]' \\{x")).toEqual(['touch', 'a[b]', '{x'])
 })
 
 test('bashWriteTargets: a $TMPDIR target is named, so the caller resolves the links under it', () => {
@@ -3105,6 +3300,30 @@ test('path-qualified xargs and xargs -I placeholder cannot bypass hidden board/v
   const said = 'python3 /p/board.py /p/.swarm/r post w xargs'
   expect([runsBoardApprove(said), hasHiddenBoardLimit(said), hasHiddenBoardMilestone(said)]).toEqual([false, false, false])
   expect(runsVerifyChecks('python3 /p/verify.py /r /p prepare shared --check xargs')).toBe(false)
+})
+
+test('found 2026-12-10: a name that only ends in the engine\'s, a file command of git or find, and a module named board with no action are no engine command', () => {
+  const worker = { role: 'worker', last_read_seq: 0 }
+  // a path part of its own names the engine; the tail of another name does not
+  expect(runsVerifyChecks('grep -n checks s/verify.py && python3 -B -m pytest tests/test_verify.py -q')).toBe(false)
+  expect(runsVerifyChecks('python3 -B -m pytest tests/test_verify.py -k checks 2>&1 | grep -n "verify.py"')).toBe(false)
+  expect(runsBoardApprove('python3 -m pytest tests/test_dashboard.py -k approve')).toBe(false)
+  expect(actsAsAnother('python3 -m pytest tests/test_board.py -q', 'parser', worker)).toBeUndefined()
+  expect(actsAsAnother("perl -pi -e 's/x/y/' src/dashboard.py", 'parser', worker)).toBeUndefined()
+  // still the engine: read through an interpreter, by its own name
+  expect(runsVerifyChecks("node -e \"require('/p/verify.py'+' checks')\"")).toBe(true)
+  expect(runsBoardApprove('python3 /p/board.py /r approve accept')).toBe(true)
+  // git's file subcommands and a find that executes nothing run no operand
+  expect(actsAsAnother('git add skills/swarm/scripts/board.py && git commit -m fix', 'parser', worker)).toBeUndefined()
+  expect(actsAsAnother('git restore skills/swarm/scripts/verify.py', 'parser', worker)).toBeUndefined()
+  expect(actsAsAnother('find . -name board.py -type f', 'parser', worker)).toBeUndefined()
+  expect(actsAsAnother('find . -name board.py -exec python3 {} /r close \\;', 'parser', worker)).toBeDefined()
+  // a module that is only named board, run with no action word and nothing that could hide one
+  expect(runsBoardApprove('python3 -m chess.board --demo')).toBe(false)
+  expect(hasHiddenBoardLimit('python3 -m chess.board --demo')).toBe(false)
+  expect(hasHiddenBoardMilestone('python3 -m src.board')).toBe(false)
+  expect(runsBoardApprove('python3 -m board /r approve accept')).toBe(true)
+  expect(runsBoardApprove('python3 -m board /r "$ACTION"')).toBe(true)
 })
 
 test('xargs and parallel launching -m board or -m verify fail closed without visible actions', () => {
@@ -3374,4 +3593,263 @@ test('CodeRabbit round 2: flock post-lock -c/--command after -- and BSD sed -Ei 
     targets: ['/project/src/owned/a'],
     unreadable: false,
   })
+})
+
+test('a turn whose only call queues the checks again is decided', () => {
+  expect(turnOutcome(['board checks'])).toBe('decided')
+})
+
+test('bashWriteTargets: a command named only when the line runs is unnamed, whatever it writes', () => {
+  // The command word, git's subcommand or a command find runs holds an expansion; a wrapper assigns under a built name;
+  // or a script built from an expansion goes to a shell that parses it again (finding 2 of the PR 28 bug hunt).
+  for (const command of ['X=rm; $X ../other/file', '$X rm /tmp/o/a.ts', '${X} a', '"$X" a', '"${X}" a', '$(echo rm) -r src', '`echo rm` x',
+    '"$PYTHON" x.py', 'sudo "$X" a', 'nohup $X a', 'timeout 5 $X a', 'xargs $X < list', 'a | $X b', '{ $X a; }', '( $X a )', 'if $X; then :; fi',
+    'x=$(${X} a)', '$X=1', 'git $X a', 'git -C /x $X a', 'find . -exec "$X" {} +', 'find . -exec git $X {} +',
+    'env "$X=1" git rm a.ts', 'X=GIT_DIR env "$X=/p/.git" git rm a.ts', 'env "$X=1" rm a', 'find . -exec env "$X=1" git rm {} +',
+    `CMD='rm x'; bash -c "$CMD"`, 'bash -c "rm $F"', 'sh -c "$1" _ x', 'xargs sh -c "$X"', 'bash <<< "$X"', 'eval "$CMD"',
+    'command eval "$X"', 'watch "rm $X"', 'flock /tmp/l -c "rm $X"', 'flock -c "rm $X" /tmp/l', 'env -S "rm $X"']) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', 'expanded'])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', true])
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', []])
+  }
+  // One unnamed statement leaves the whole line unreadable, whatever the others name.
+  const beside = bashWriteTargets('eval "$SETUP"; git rm a', '/project')
+  expect(beside.unnamed).toBe('expanded')
+  expect(beside.unreadable).toBe(true)
+  // A literal command, an expansion in an argument or an assignment's value, and a literal script stay as they were read.
+  for (const [command, targets, unreadable] of [['rm a', ['/project/a'], false], ['nice -n "$N" rm a', ['/project/a'], false],
+    ['sudo -u "$U" rm a', ['/project/a'], false], ['env -u "$V" rm a', ['/project/a'], false], ['X=1 env Y=$Z git rm a', ['/project/a'], false],
+    ['X=$(pwd) make', [], false], ['python3 x.py "$A"', [], false], ['echo $(date) > out', ['/project/out'], false],
+    ['if [ -n "$X" ]; then rm a; fi', ['/project/a'], false], ['case $X in a) rm a;; esac', ['/project/a'], false],
+    ['git commit -m "$M"', [], false], ['git -c "a=$B" status', [], false], ["eval 'rm a'", ['/project/a'], false],
+    ["bash -c 'rm \"$1\"' _ a", [], true], ["bash -c 'echo \"$1\"' _ a", [], false], ['find src -name "$N" -delete', ['/project/src'], false], ['flock /tmp/l rm a', ['/project/a'], false],
+    ['rm "$F"', [], true], ['git rm "$F"', [], true]] as const) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', unreadable])
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', targets])
+  }
+})
+
+// Bug hunt findings 4, 7 and 8 on the merged guard (2026-12-12).
+test('bashWriteTargets: a heredoc handed to a shell is its script, literal or refused when expanded', () => {
+  for (const command of ["bash <<'EOF'\nrm /tmp/o/a.ts\nEOF", 'bash <<EOF\nrm /tmp/o/a.ts\nEOF', "sh <<'EOF'\nrm /tmp/o/a.ts\nEOF",
+    "bash -s <<'EOF'\nrm /tmp/o/a.ts\nEOF", "ash <<'EOF'\nrm /tmp/o/a.ts\nEOF"]) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', ['/tmp/o/a.ts']])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+  }
+  for (const command of ['bash <<EOF\nrm $F\nEOF', 'sh <<EOF\n`echo rm` a\nEOF']) {
+    expect([command, 'unnamed', bashWriteTargets(command, '/project').unnamed]).toEqual([command, 'unnamed', 'expanded'])
+  }
+  // Controls: a quoted heredoc's `$` is the script's own, an escaped one is text, and a heredoc fed to cat is only text.
+  for (const [command, targets] of [["bash <<'EOF'\necho $X\nEOF", []], ['bash <<EOF\necho \\$X\nEOF', []],
+    ['cat <<EOF > out\n$X rm a\nEOF', ['/project/out']]] as const) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', targets])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+  }
+})
+
+test('bashWriteTargets: every shell, su -c, a multi-call binary and a git alias set on the line are read or refused', () => {
+  for (const shell of ['ash', 'mksh', 'fish', 'tcsh', 'csh', 'yash', 'rbash']) {
+    const literal = `${shell} -c 'rm /tmp/o/a.ts'`
+    expect([literal, bashWriteTargets(literal, '/project').targets]).toEqual([literal, ['/tmp/o/a.ts']])
+    const built = `${shell} -c "$CMD"`
+    expect([built, bashWriteTargets(built, '/project').unnamed]).toEqual([built, 'expanded'])
+  }
+  for (const command of ['env ash -c "$CMD"', 'su root -c "$CMD"', 'sudo su -c "$CMD"', 'su -lc "rm $F"']) {
+    expect([command, bashWriteTargets(command, '/project').unnamed]).toEqual([command, 'expanded'])
+  }
+  expect(['su literal', bashWriteTargets("su root -c 'rm /tmp/o/a.ts'", '/project').targets]).toEqual(['su literal', ['/tmp/o/a.ts']])
+  for (const command of ["git -c alias.x='!rm x' x", 'git -c Alias.X="$CMD" x', 'git --config-env=alias.x=V x']) {
+    expect([command, bashWriteTargets(command, '/project').unnamed]).toEqual([command, 'defined'])
+  }
+  const busybox = bashWriteTargets('busybox rm x', '/project')
+  expect(['busybox unreadable', busybox.unreadable]).toEqual(['busybox unreadable', true])
+  // Controls: no applet, another git setting, ssh's remote command and a word ending in sh are no shell or alias.
+  for (const command of ['busybox --list', 'git -c core.editor=vi status', 'git -c alias.p=cherry-pick status', 'ssh host ls', 'finish x', 'su -']) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+  }
+})
+
+test('bashWriteTargets: `()` as an operand is no function definition; a definition with a space before it still is', () => {
+  for (const command of ['echo "()"', 'grep "()" file.ts', 'diff "()" x', "grep '()' -r src"]) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+  }
+  for (const command of ['f () { rm /tmp/o/a.ts; }', 'f () ( rm /tmp/o/a.ts )']) {
+    expect([command, bashWriteTargets(command, '/project').targets]).toEqual([command, ['/tmp/o/a.ts']])
+  }
+})
+
+test('bashWriteTargets: a function body and a trap script are read where they run; an alias and a loaded name are unread', () => {
+  // `f() { rm ../x; }; f` named no target: the body was read as the arguments of a command named "f()".
+  for (const [command, targets] of [['f() { rm ../x; }; f', ['/project/../x']], ['function f { rm ../x; }; f', ['/project/../x']],
+    ['function f() { rm ../x; }', ['/project/../x']], ['f () ( rm ../x ); f', ['/project/../x']], ['f(){ rm a; }', ['/project/a']],
+    ['{ f() { rm ../x; }; }', ['/project/../x']], ["sh -c 'f() { rm ../x; }; f'", ['/project/../x']], ['x=$(f() { rm a; }; f)', ['/project/a']],
+    ['f() { a; rm ../x; }', ['/project/../x']], ['f() { git status; }; f', []],
+    // A trap runs wherever the shell stands at its signal: an absolute target is known, and nested scripts are read.
+    ["trap 'rm -f /tmp/x' EXIT", ['/tmp/x']], ["trap -- 'rm /tmp/a' EXIT", ['/tmp/a']], [`trap 'sh -c "rm /project/y"' EXIT`, ['/project/y']]] as const) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', targets])
+  }
+  // A relative target in a trap, an expansion in a body or a trap, and a body that takes its operands from the call.
+  for (const [command, unnamed] of [["trap 'rm ../x' EXIT", undefined], ['f() { rm "$1"; }; f a', undefined],
+    ['f() { $X a; }', 'expanded'], ['trap "$X" EXIT', 'expanded'],
+    // An alias stands for any words before those typed after it; Bash's variables and `enable -f` define names unseen.
+    ["alias r='rm ../x'", 'defined'], ['alias g=git\ng rm ../x', 'defined'], ["env 'BASH_FUNC_f%%=() { rm ../x; }' bash -c f", 'defined'],
+    ["BASH_ALIASES[r]='rm ../x'", 'defined'], ['enable -f ./x.so rm', 'defined'], ['time f() { rm a; }', 'defined']] as const) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', unnamed])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', true])
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', []])
+  }
+  // A trap that resets, ignores or lists, an alias listed, parentheses inside a word, and the words printed stay as read.
+  for (const [command, targets] of [["trap '' INT", []], ['trap - EXIT', []], ['trap -p', []], ['trap', []], ['alias', []], ['alias ll', []],
+    ["python3 -c 'print(f())'", []], ['echo "f()" > out', ['/project/out']], ['enable -n echo', []], ['echo function alias trap', []],
+    ['rm a', ['/project/a']]] as const) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', targets])
+  }
+})
+
+test('bashWriteTargets: a line that only reads a file it cannot see is unreadable on its own', () => {
+  // A sourced script may `cd`, redefine a command or write outside paths= with no other write in the line to warn by.
+  for (const command of ['source ./cleanup.sh', '. ./cleanup.sh', 'builtin source ./cleanup.sh', 'command . ./cleanup.sh',
+    "source ./cleanup.sh && echo done", "builtin source ./cleanup.sh 'a b'",
+    // A file the shell reads before the command (`BASH_ENV`, `--rcfile`) is the same kind of unknown, with no target either.
+    'BASH_ENV=./env.sh bash -c "echo hi"', 'ENV=./env.sh sh -c "echo hi"',
+    "bash --rcfile ./env.sh -c 'echo hi'", "bash --init-file=./env.sh -c 'echo hi'"]) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', true])
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
+  }
+  // A `.` operand of another command, a script run by name and a plain word stay read as before.
+  // A startup-file name only searched for or printed is no file the shell reads.
+  for (const [command, targets] of [['find . -delete', ['/project/.']], ['./run.sh', []], ['echo a . b', []], ['grep -r . src', []],
+    ["rg 'ENV=' src", []], ['echo BASH_ENV=x', []], ['grep -- --rcfile x', []], ['printenv ENV', []]] as const) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', targets])
+  }
+})
+
+test('bashWriteTargets: a trap registration redirect writes its file now, beside the action\'s own writes', () => {
+  // `trap ':' EXIT > log` truncates log as the trap is set, though the action writes nothing.
+  const board = bashWriteTargets("trap ':' EXIT > .swarm/current/board.jsonl", '/project')
+  expect(['board write', board.targets]).toEqual(['board write', ['/project/.swarm/current/board.jsonl']])
+  expect(['board write', board.unreadable]).toEqual(['board write', false])
+  // The registration redirect reads from the folder the statement runs in; the action's own writes from no known one.
+  const both = bashWriteTargets("cd src && trap 'rm /project/a' EXIT > log", '/project')
+  expect(['trap and redirect', both.targets]).toEqual(['trap and redirect', ['/project/a', '/project/src/log']])
+  expect(['trap and redirect', both.unreadable]).toEqual(['trap and redirect', false])
+  // A relative action target beside the redirect: the action runs wherever the shell stands, so the line is unreadable.
+  const loose = bashWriteTargets("trap 'rm a' EXIT > out", '/project')
+  expect(['relative action', loose.unreadable]).toEqual(['relative action', true])
+  expect(['relative action', loose.targets]).toEqual(['relative action', ['/project/out']])
+  // A redirect the guard cannot read, or a trap that sets no script, stays as the rest of the line reads it.
+  expect(['unread redirect', bashWriteTargets("trap ':' EXIT > \"$X\"", '/project').unreadable]).toEqual(['unread redirect', true])
+  for (const command of ['trap -p > /project/out', "trap '' INT > /project/out", "sh -c \"trap ':' EXIT > /project/out\"", "{ trap ':' EXIT > /project/out; }"]) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', ['/project/out']])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+  }
+})
+
+test('bashWriteTargets: a function definition keeps the redirections beside its body', () => {
+  for (const [command, targets] of [['f() { :; } > /project/out', ['/project/out']],
+    ['f() { rm /project/a; } > /project/out', ['/project/a', '/project/out']],
+    ['function f { :; } > /project/out', ['/project/out']]] as const) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', targets])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+  }
+  expect(['unread redirect', bashWriteTargets('f() { :; } > "$X"', '/project').unreadable]).toEqual(['unread redirect', true])
+})
+
+test('bashWriteTargets: a git pathspec with a quoted glob or an escape writes the folder before it, as a whole', () => {
+  // Each result property is asserted on its own, labelled with the command.
+  const expectTree = (command: string, folder: string) => {
+    const got = writesOf(command, '/project')
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', [folder]])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+    expect([command, 'trees', got.trees]).toEqual([command, 'trees', [folder]])
+  }
+  // Git compares the part before the first `*`, `?`, `[` or `\` as written; its glob crosses `/` only after it.
+  expectTree("git rm 'src/*.ts'", '/project/src')
+  expectTree("git rm -r 'app/[id]'", '/project/app')
+  expectTree("git restore 'app/[id]/page.tsx'", '/project/app')
+  expectTree("git checkout -- 'app/[slug]/x'", '/project/app')
+  expectTree('git rm app/\\[id\\]/page.tsx', '/project/app')
+  expectTree("git rm 'src/a\\b'", '/project/src')
+  // A pattern in the first part matches anywhere in the folder the command runs in.
+  expectTree("git checkout -- 'a?'", '/project/.')
+  expectTree("git rm '*.ts'", '/project/.')
+  expectTree("git rm 'a\\b'", '/project/.')
+  expectTree("git rm 'src\\/a'", '/project/.')
+  expectTree("git --literal-pathspecs --no-literal-pathspecs rm 'a*'", '/project/.')
+  expectTree("cd src && git rm '../o*'", '/project/src/..')
+  // `mv` and `--literal-pathspecs` still take the path as written.
+  expectTree("git --literal-pathspecs rm -r 'app/[id]'", '/project/app/[id]')
+  // `--literal-pathspecs` turns pathspec magic off too: a leading `:` is part of the file's name.
+  expectTree('git --literal-pathspecs rm -r :notes', '/project/:notes')
+  expectTree("git --literal-pathspecs restore -- ':notes.txt'", '/project/:notes.txt')
+  // Git folds a `..` after the glob before it matches, a shell expansion after it may hold one, and `--icase-pathspecs`
+  // matches `App` to `app`: none names a folder.
+  for (const command of ["git rm -r 'app/[id]/../../other/*'", "git rm 'src/*'$X", "git rm 'src/*'/{..,x}", 'git rm src/*.ts',
+    `git rm "$TMPDIR"'*'`, "git --icase-pathspecs rm 'App/*'", 'git --icase-pathspecs rm App/x', "git rm ':(glob)src/*'",
+    // Magic counts again once `--no-literal-pathspecs` turns literal mode off.
+    'git --literal-pathspecs --no-literal-pathspecs rm :notes',
+    // A work tree moved by a setting is another folder.
+    'git -c core.workTree=/other rm a', 'git --config-env=core.worktree=W rm a', 'git --config-env core.worktree=W rm a',
+    // Git folds a `..` after a name as written, the guard through a link there: `src/link -> ../safe/deep` (found in review).
+    "git rm -f -- 'src/link/../other*'", 'git rm -f -- src/link/../other.ts', "git rm -r 'src/link/..'"]) {
+    const got = writesOf(command, '/project')
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', []])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', true])
+  }
+  // A Git variable the line names, as typed or decoded, leaves what a git command there names unread: in a nested script,
+  // set by `+=`, `printf -v` or GIT_CONFIG_*, decoded by `eval` or quotes, or with git's own name quoted or escaped.
+  for (const command of ['GIT_WORK_TREE=/other git rm a', 'GIT_DIR=/o/.git git restore a', 'env GIT_ICASE_PATHSPECS=1 git rm App/x',
+    'export GIT_ICASE_PATHSPECS=1; git rm App/x', "GIT_DIR=/x sh -c 'git rm a'", "sh -c 'GIT_WORK_TREE=/x git rm a'",
+    'find . -exec env GIT_DIR=/x git rm {} \\;', 'GIT_DIR=/x g\\it rm a', 'GIT_DIR=/x "g"it rm a', 'eval "GI""T_DIR=/x git rm a"',
+    'GIT_DIR+=/o/.git git rm a', 'printf -v GIT_DIR /o/.git; export GIT_DIR; git rm a', 'env G\\IT_DIR=/x git rm a', 'export "GIT"_DIR=/x; git rm a',
+    `sh -c "eval 'GI''T_DIR=/x git rm a'"`,
+    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.worktree GIT_CONFIG_VALUE_0=/other git rm a',
+    // Bash runs the word after `+=` or an array element too, which no reader takes for the command: unread, so refused.
+    'X+=1 rm -r src', 'A[0]=1 rm -r src',
+    // A variable set under a name built when the line runs, or a file the shell reads first, may be a Git one.
+    'G=GIT_DIR; export $G=/o/.git; git rm a', 'declare -x "$G=/x"; git rm a', 'printf -v "$G" /x; git rm a', 'eval "$SETUP"; git rm a',
+    'source ./env.sh; git rm a', '. ./env.sh && git rm a', "BASH_ENV=./env.sh bash -c 'git rm a'",
+    "bash --rcfile ./env.sh -c 'git rm a'", "bash --init-file=./env.sh -c 'git rm a'",
+    // A sourced file may `cd` or redefine the command, so no write beside it is known, git's or another's (found in review).
+    'source ./env.sh; rm -r src', '. ./env.sh && echo x > out', "BASH_ENV=./env.sh bash -c 'rm -r src'",
+    // A `..` after a name, however the slashes and `.` parts between are spelled.
+    "git rm -f -- 'src/link//../other*'", "git rm -f -- 'src/link/./../other*'", "git rm -f -- 'src/link/.//../other*'",
+    'git rm -f -- src/link//../other.ts']) {
+    expect([command, 'unreadable', writesOf(command, '/project').unreadable]).toEqual([command, 'unreadable', true])
+  }
+  // A plain write, another setting, or a variable of another name, moves nothing; nor does a Git variable another
+  // command's words only print, or one before a git command whose only target is the shell's redirection (found 2026-12-11).
+  expectTree('git -c core.editor=vi rm -r src', '/project/src')
+  for (const [command, target] of [['rm -r src', '/project/src'], ['MY_GIT_DIR=x rm -r src', '/project/src'],
+    ["printf '%s\\n' 'GIT_DIR=/tmp/demo' > /tmp/notes", '/tmp/notes'],
+    ['GIT_DIR=/o/.git git status > out', '/project/out'], ['PATH+=:/x; rm -r src', '/project/src'],
+    // A built name or a sourced file beside a command other than git, and a `..` before any name, leave what it names known.
+    ['export $G=/x; rm -r src', '/project/src'], ['x=$y; git rm a', '/project/a'],
+    ['git rm ../a', '/project/../a']] as const) {
+    const got = writesOf(command, '/project')
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', [target]])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+  }
 })

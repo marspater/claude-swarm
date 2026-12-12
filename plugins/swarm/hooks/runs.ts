@@ -2,7 +2,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import { RUN, TRAILING_SLASHES, runsNamed } from './command'
-import { normalizePath } from './guard'
+import { normalizePath, resolveRealPath } from './guard'
 import { budgetOf, tokensUsed, type Report } from './roster'
 import { clean, clipPlain, compact, head } from './text'
 import { BOARD_READS, COMMIT_ID, PAGE, type BoardInput } from './board-tool'
@@ -51,10 +51,52 @@ export async function resolveRunDir($: EngineInterface, dir: string): Promise<st
   return normalizePath(`${cwd}/${cleanDir}`)
 }
 
+/**
+ * The project's `.swarm` folder. Under the session's root, never its cwd: a coordinator's `cd` moves the cwd, and the
+ * pane then found no run where the shell stood (seen 2026-12-07: a closed run's pane went empty before its export).
+ */
+export async function swarmRoot($: EngineInterface): Promise<string> {
+  return `${await $.session.root()}/.swarm`
+}
+
+const SWARM_FOLDER = '/.swarm/'
+
+/**
+ * Whether DIR is a run of this session's project: a roster in the folder under the project's `.swarm` that DIR names
+ * (an archived run's `archive/<name>` too), DIR being that same folder once every link in either is followed, since the
+ * folder is printed as the command spelled it. A run of the same name under another `.swarm` is not it: reading only
+ * the name bound `/tmp/.swarm/demo` whenever the project held a `demo`. A part neither path can resolve is compared as
+ * spelled, so it never makes two folders one. A run made elsewhere, such as one a plugin developer makes in a
+ * temporary folder to reproduce a bug, is not this conversation's to drive.
+ */
+export async function isProjectRun($: EngineInterface, dir: string): Promise<boolean> {
+  const at = dir.lastIndexOf(SWARM_FOLDER)
+  if (at < 0) return false
+  try {
+    const expected = `${await swarmRoot($)}/${dir.slice(at + SWARM_FOLDER.length)}`
+    const [real, realExpected] = await Promise.all([resolveRealPath($, dir), resolveRealPath($, expected)])
+    if (real !== realExpected) return false
+    await $.fs.read(`${expected}/members.json`)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Whether the roster of run DIR says it is closed. One that cannot be read is not known to be. */
+export async function isClosedRun($: EngineInterface, dir: string): Promise<boolean> {
+  try {
+    const roster: unknown = JSON.parse(await $.fs.read(`${dir}/members.json`))
+    return typeof roster === 'object' && roster !== null && 'closed' in roster && roster.closed === true
+  } catch {
+    return false
+  }
+}
+
 // True when the project's newest run exists and is not closed.
 export async function openRunHere($: EngineInterface): Promise<boolean> {
   try {
-    const root = `${await $.session.cwd()}/.swarm`
+    const root = await swarmRoot($)
     const name = (await $.fs.read(`${root}/current`)).trim()
     if (!/^[\w.-]+$/.test(name) || name === '.' || name === '..') return false
     return (JSON.parse(await $.fs.read(`${root}/${name}/members.json`)) as { closed?: boolean }).closed !== true
@@ -100,7 +142,7 @@ export const WRONG_RUN = '-'
 export async function adopt($: EngineInterface, name: string | undefined, prompt = ''): Promise<string> {
   if (!name) return ''
   try {
-    const result = await boardCommand($, `${await $.session.cwd()}/.swarm`, ['locate', await lookupKey($), name, ...runsNamed(prompt)])
+    const result = await boardCommand($, await swarmRoot($), ['locate', await lookupKey($), name, ...runsNamed(prompt)])
     if (result.exitCode === 3) return AMBIGUOUS
     if (result.exitCode === 4) return UNREGISTERED
     if (result.exitCode !== 0) return WRONG_RUN
@@ -140,7 +182,7 @@ function fieldWithin(value: unknown, limit: number): unknown {
 /** A JSON object, none of its values checked: budgetOf and tokensUsed take no value of the roster on trust. */
 const isObject = (value: unknown): value is Readonly<Record<string, unknown>> => typeof value === 'object' && value !== null && !Array.isArray(value)
 
-/** Why a raise that went through resumed nothing, from the roster as it is now: the run still over its budget, by how much, or the board's own reason. */
+/** Why a raise that went through resumed nothing, from the roster as it is now: the run still over its budget, by how much, or SAID, the reason in the person's words. */
 export async function stillPaused($: EngineInterface, dir: string, raise: readonly string[], said: string): Promise<string> {
   let state: Readonly<Record<string, unknown>> | undefined
   try {

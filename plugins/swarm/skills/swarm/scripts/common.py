@@ -26,14 +26,24 @@ def atomic_write(path, value):
             os.unlink(tmp)
 
 
-def git(path, *args, optional=False, index=None, data=None):
+class GitTimeout(ValueError):
+    """Git ran past the TIMEOUT `git` was given. A ValueError, so every caller that reads a Git failure still does;
+    raised under `optional` too, since running out of time is no answer from Git."""
+
+
+def git(path: "str | os.PathLike[str]", *args: str, optional: bool = False,
+        index: "str | os.PathLike[str] | None" = None, data: "bytes | None" = None,
+        timeout: "float | None" = None) -> "bytes | None":
     try:
         # Git translates its messages; toplevel() reads one, so they are asked for untranslated.
         env = clean_env()
         env["LC_ALL"] = "C"
         if index:  # an index of the caller's own, the repository's left as it is
             env["GIT_INDEX_FILE"] = index
-        result = subprocess.run(["git", "-C", str(path), *args], capture_output=True, env=env, input=data)
+        result = subprocess.run(["git", "-C", str(path), *args], capture_output=True, env=env, input=data,
+                                timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise GitTimeout("git %s did not end within %.1f seconds" % (" ".join(args[:3]), timeout)) from None
     except FileNotFoundError:
         if optional:
             return None
