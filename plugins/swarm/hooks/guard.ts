@@ -267,7 +267,7 @@ async function inspectBash($: EngineInterface, command: string, cwd: string, che
   // One simple command, its words read as the shell runs them (`"git" commit`, `\git commit` and `git "commit"` are
   // all a commit), run from `here`. `isChildAlready`: it runs as a process of its own, so a cd there moves nothing.
   const simple = async (input: readonly string[], here: Dirs, depth: number, isChildAlready = false, text = ''): Promise<End> => {
-    const words = [...input]
+    const words = withoutBypass(input)
     // A repository named by --git-dir, --work-tree or their variables cannot be told from the folder: refused.
     let isElsewhere = isNamedElsewhere
     let isChild = isChildAlready
@@ -819,6 +819,15 @@ function scanPrefixes(words: readonly string[]): { at: number; changesDir: boole
 
 function executableIndex(words: readonly string[]): number {
   return scanPrefixes(words).at
+}
+
+/**
+ * WORDS without a leading `rtk bypass`, which runs the command after it as itself: the wrapper rtk's hook puts on a call
+ * it rewrote, so a write behind it is that same write. Any other word after `rtk` (`rtk recall <id>`) is left alone, and
+ * so is a bare `rtk bypass` that names no command: nothing is read through either.
+ */
+function withoutBypass(words: readonly string[]): string[] {
+  return words.length > 2 && baseName(words[0]!) === 'rtk' && words[1] === 'bypass' ? words.slice(2) : words.slice()
 }
 
 /** Whether word I is an assignment before the command (`B=/p/board.py python3 …`): it names the script but never runs it. */
@@ -2598,7 +2607,10 @@ const UNNAMED: Readonly<Record<UnnamedCommand, Written>> = { expanded: { ...NOTH
 /** What one statement writes from DIRS: its redirections, then the operands of its command. */
 function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Written {
   if (stmt.unread) return NOTHING_READ
-  const { words, fed } = withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text, true))
+  const read = withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text, true))
+  // A write behind rtk's `bypass` wrapper is the same write, so its words are read past the two it came behind.
+  const words = withoutBypass(read.words)
+  const { fed } = read
   if (runsUnnamed(stmt, words, fed)) return UNNAMED.expanded
   if (definesCommand(stmt.text, words)) return UNNAMED.defined
   const at = executableIndex(words)

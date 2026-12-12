@@ -1811,6 +1811,13 @@ test('member Bash write guard: a write through a folder reaches the files claime
   expect(await bash('mkdir -p src/dest')).toBeUndefined()
   expect(await bash('rm -rf src/free')).toBeUndefined()
   expect(await bash('cp a src/dest/b')).toBeUndefined()
+  // rtk's `bypass` wrapper changes nothing: the write it wraps is read as itself and its claim still owned
+  expect(await bash('rtk bypass rm -rf src')).toContain('claimed by @o (paths=src/dest/a)')
+  expect(await bash('rtk bypass cp a src/dest/a')).toContain('claimed by @o (paths=src/dest/a)')
+  // a git write behind it is refused as the git write it is
+  expect(await bash('rtk bypass git rm -rf src/dest/a')).toContain('instead')
+  expect(await bash('rtk bypass git checkout -- .')).toContain('instead')
+  expect(await bash('rtk bypass git add src/free/a')).toBeUndefined()
 })
 
 test('isolated member relative Bash writes resolve against its worktree and symlinked /tmp writes into repo are denied', async ($, on) => {

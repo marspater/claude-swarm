@@ -812,6 +812,11 @@ test('rtk bypass hands the command after it to the readers, and any other rtk wo
   expect(actsAsAnother('rtk bypass grep -rn start_check skills/swarm/scripts/board.py', 'parser', worker)).toBeUndefined()
   // one that runs the board through it is still refused: a wrapper in the name is never guessed at
   expect(actsAsAnother('rtk bypass python3 /p/board.py /project/.swarm/demo approve accept', 'parser', worker)).toContain('checked only when')
+  // the write guard reads it too: a removal behind the wrapper removes its own target, and a read writes nothing
+  expect(bashWriteTargets('rtk bypass rm -rf src', '/project').trees).toEqual(['/project/src'])
+  expect(bashWriteTargets('rtk bypass rm -rf src', '/project').targets).toEqual(['/project/src'])
+  // no other rtk word hands anything to the write guard
+  expect(bashWriteTargets('rtk recall rm -rf src', '/project').targets).toEqual([])
 })
 
 test('a card with nothing else to say names the member\'s state, and a working one what it is doing', () => {
