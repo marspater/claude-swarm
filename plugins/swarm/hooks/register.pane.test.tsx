@@ -1,6 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import { wakeMessage } from './command'
 import { semanticIcon } from './palette'
+import { RENDER_CAUSES, type RenderCause, type RenderTally } from './render-log'
 import { BOARD, OWNED, PANE, ROSTER, demoPane, ends, gate, killCommand, nearBudget, owning, posts, toolCall, type ToolInput } from './register.fixtures'
 
 test('with no swarm the pane says how to start one', async $ => {
@@ -9,6 +10,11 @@ test('with no swarm the pane says how to start one', async $ => {
   expect(await ui.find({ type: 'Text', text: /No swarm in this project/ })).toBeDefined()
   await ui.unmount()
 })
+
+// The tally a `render` event carries, read from the line the pane wrote: a draw count and the causes it names.
+const isTally = (value: unknown): value is RenderTally =>
+  typeof value === 'object' && value !== null && 'renders' in value && typeof value.renders === 'number' &&
+  'causes' in value && typeof value.causes === 'object' && value.causes !== null
 
 test('the pane counts what it drew into the run events a second at a time, with what caused each draw', async ($, on) => {
   const { seen, answer, board } = owning(on, { board: () => BOARD, roster: () => ROSTER })
@@ -21,14 +27,27 @@ test('the pane counts what it drew into the run events a second at a time, with 
   await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
   await clock.advance(2000)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  // The draw a second after the first carries both the draws and what caused them.
+  // A poll of a run that changed draws, and a press draws: both are what the line is for.
+  await clock.advance(2400)
+  await ui.press({ key: 'tab-members' })
+  await ui.press({ key: 'hide-inactive' })
   await clock.advance(1200)
   await ui.redraw(PANE.props)
   const counted = seen.commands.filter(command => command.startsWith('event render'))
   expect(counted.length).toBeGreaterThan(0)
-  const tally = JSON.parse(counted.at(-1)!.replace(/^event render /, ''))
-  expect(tally.renders).toBeGreaterThan(0)
-  expect(Object.keys(tally.causes).length).toBeGreaterThan(0)
+  const tallies: RenderTally[] = []
+  for (const line of counted) {
+    const tally: unknown = JSON.parse(line.replace(/^event render /, ''))
+    if (!isTally(tally)) throw new Error(`a render event carries no tally: ${line}`)
+    tallies.push(tally)
+  }
+  // The causes the draws carry, summed over the seconds they were counted in: a poll that found a changed run, and the
+  // pill press, are each what the line says caused a draw.
+  const countOf = (cause: RenderCause) => tallies.reduce((sum, tally) => sum + (tally.causes[cause] ?? 0), 0)
+  expect(countOf('poll')).toBeGreaterThan(0)
+  expect(countOf('press')).toBeGreaterThan(0)
+  // Every draw is attributed to a cause the tally's own vocabulary holds, so a draw read as an unexplained one fails here.
+  for (const tally of tallies) expect(RENDER_CAUSES.reduce((sum, cause) => sum + (tally.causes[cause] ?? 0), 0)).toBe(tally.renders)
   await ui.unmount()
 })
 
