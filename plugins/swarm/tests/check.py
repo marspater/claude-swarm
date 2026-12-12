@@ -307,7 +307,7 @@ def selector():
         finally:
             globals()["TYPES_STAMP"], globals()["TYPES_TOOLS"] = held_types
     with open(os.path.join(ROOT, "../../.github/workflows/swarm-checks.yml"), encoding="utf-8") as file:
-        installed = re.findall(r"pip install ruff==(\S+)", file.read())
+        installed = re.findall(r"ruff==(\S+)", file.read())
     if installed != [RUFF, RUFF]:
         wrong.append("the workflow installs ruff %s in its two Python jobs, not %s twice" % (installed, RUFF))
     held = {name: globals()[name] for name in ("changed", "touched_tests", "ROOT")}
