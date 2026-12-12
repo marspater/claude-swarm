@@ -2232,8 +2232,8 @@ test('each model step is charged once, a spent budget stops members mid-turn and
   expect([total(), accounts().length]).toEqual([400, 1])
   await $.turn.complete({ ...done, turnId: 'm', agentId: 'a1', usage: usage(350, 1000) })
   expect([total(), accounts().length]).toEqual([450, 2])
-  // the end's first report carries the context the member last held and the model the host named, as its retries do
-  expect(accounts()[1]).toMatch(/,1300 m$/)
+  // the end's first report carries the context the member last held, the model the host named, and the end's mark
+  expect(accounts()[1]).toMatch(/,1300 m end=1$/)
   // a step the board did not answer for is sent again at a turn's end; told then that it was taken before (0), it is
   // settled, not sent again at every later end
   heard = 'no'

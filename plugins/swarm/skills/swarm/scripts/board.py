@@ -41,7 +41,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off]  prints the run folder i
        board.py DIR started NAME ID EXPECTED [isolated=0|1]  record a started agent's ID if it matches EXPECTED
        board.py DIR close [--partial=REASON]      mark the run finished; --partial ends it with a scope left unfinished at the context ceiling
        board.py DIR kill [REASON]                 end the run now, whatever its state: retire every member, close it, post SHUTDOWN
-       board.py DIR account TURN_HASH ACTOR_KEY TOKENS  record a completed turn once
+       board.py DIR account TURN_HASH ACTOR_KEY TOKENS  record a completed turn once (a turn's end report, what no step of it reported, ends with end=1)
        board.py DIR status                        members, unread counts, who mentioned whom
        board.py DIR export [--out=PATH]           write a Markdown report of the run (default DIR/summary.md; PATH stays inside the project or run) and print its path
        board.py .swarm stats [--runs=N] [--json]  one row per run, archived ones too, newest first: tokens by role and by wake, coordinator context at the first dispatch, failed verdicts, ceiling stops, compactions, refusals, elapsed time; --json adds each run's finding causes, coordinator turns (decided, relayed, noop, by wake), candidates, verifier starts, seconds from the last READY to each verdict, replaced members, widened claims, handovers, reconstruction, workers and policy; reads only, takes no lock, is no board tool
@@ -4284,23 +4284,29 @@ def model_lines(log, members, keys, ran, cell):
 
 
 def pre_run_line(log):
-    """The lines under Usage for what the coordinator spent before the run began: the charges of its first turn that
-    named no model. A turn's end bills what its steps did not report, so the planning it did before `init` opened the
-    run is exactly a charge no step of the run reported — the one the board records without a model id. Nothing when
-    its first turn reported each charge under a model, and nothing from the turns after it: those were spent inside
-    the run."""
-    spent, count = 0, 0
+    """The lines under Usage for what the coordinator spent before the run began: the charge a turn's end reports,
+    which is exactly the part of the turn no step of it reported, and so where the planning done before `init`
+    opened the run is billed. Bounded to the first turn — a later turn's end was spent inside the run — and silent
+    when that turn's end reported nothing. A record from before the hooks marked their end charge names no model for
+    it, which is how 0.6.4's Models section reads such a charge, so that is the fallback."""
+    first = []
     for entry in log:
         if entry["kind"] == "coordinator-turn":
             break  # the first turn ended: what follows is the run's own work
-        if entry["kind"] == "step" and entry.get("actor") == COORDINATOR and not entry.get("model"):
-            count += 1
-            spent += entry["charged"] if type(entry.get("charged")) is int else 0
-    if not count:
+        if entry["kind"] == "step" and entry.get("actor") == COORDINATOR:
+            first.append(entry)
+    marked = [entry for entry in first if entry.get("end")]
+    if not marked:  # a record from before the mark: the charge that named no model is the turn's end
+        marked = [entry for entry in first if not entry.get("model")]
+    spent = sum(entry["charged"] for entry in marked if type(entry.get("charged")) is int)
+    if not spent:
         return []
-    return ["Before the run: the coordinator's first turn holds %d charge(s) with no model id, %s tokens in all — the part "
-            "of that turn no step of the run reported, which is its planning before `init` opened the run. Counted once, "
-            "in the rows above." % (count, f"{spent:,}"), ""]
+    if marked[0].get("end"):
+        what = "the coordinator's first turn ended with %d charge(s) no step of the run reported" % len(marked)
+    else:
+        what = "the coordinator's first turn carries %d charge(s) with no model id" % len(marked)
+    return ["Before the run: %s, %s tokens in all — the planning it did before `init` opened the run. Counted once, "
+            "in the rows above." % (what, f"{spent:,}"), ""]
 
 
 def peeked_line(through: int, new: int, remaining: int) -> str:
@@ -4324,8 +4330,14 @@ def parse_tools_detail(raw):
     return parsed
 
 
+END_CHARGE = "end=1"  # the hooks' mark on a turn's end report: the part of the turn no step of it reported
+
+
 def account(d, args):
     tools_detail = None
+    end = bool(args) and args[-1] == END_CHARGE
+    if end:  # last, so a tools= detail before it still reads
+        args = args[:-1]
     if len(args) > 4 and args[-1].startswith("tools="):
         tools_detail = parse_tools_detail(args[-1])
         args = args[:-1]
@@ -4434,7 +4446,7 @@ def account(d, args):
         event(d, "step", actor=name, charged=int(count), **({"model": model} if model else {}), **(dict(zip(
             ("wake", "input", "cache_write", "cache_read", "output", "held"),
             (detail[1], *(int(n) if n else None for n in detail.groups()[1:])))) if detail else {}),
-            **({"tools": tools_detail} if tools_detail else {}))
+            **({"tools": tools_detail} if tools_detail else {}), **({"end": True} if end else {}))
     print(json.dumps(result))
 
 

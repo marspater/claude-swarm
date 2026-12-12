@@ -3750,6 +3750,7 @@ async function account(
   wakeAs = '',
   advisorHistory: string[] = [],
   tools = '',
+  end = false,
 ): Promise<number | false | undefined> {
   const at = typeof owner === 'string' ? owner : undefined
   const isCurrent = () => expectedEpoch === sessionEpoch && !isEnding && (at !== undefined || owner === generation)
@@ -3799,7 +3800,9 @@ async function account(
   // The model is a label on the charge: one the board would refuse is left off, never the reason the charge fails.
   const label = /^[A-Za-z0-9._:@/[\]-]{1,100}$/.test(model) ? [model] : []
   if (label.length && advisorHistory.length > 1) label.push(advisorHistory.join(','))
-  const result = await boardCommand($, dir, ['account', turn, actor, String(amount), ...(detail ? [`${wake}:${detail}`, ...label, ...(tools ? [tools] : [])] : [])])
+  // A turn's end is marked as that, so the board can say what the turn's steps did not report: the planning done
+  // before the run was bound lands there, and no step's amount names it.
+  const result = await boardCommand($, dir, ['account', turn, actor, String(amount), ...(detail ? [`${wake}:${detail}`, ...label, ...(tools ? [tools] : [])] : []), ...(end ? ['end=1'] : [])])
   if (result.exitCode !== 0 || result.stdout.trim() === '') return false
   if (expectedEpoch !== sessionEpoch || isEnding) return amount
   // The board took the charge (exit 0): an answer it printed malformed is charged in full, never retried as a failure.
@@ -6142,7 +6145,7 @@ export const register: Register = on => {
             for (const [index, amount] of [...owing.pending]) {
               if (sEpoch !== sessionEpoch || isEnding) break
               const report = index === END ? endReport(turnId, owing) : `${turnId}:${index}`
-              const accepted = await account($, turnId, report, owing.agentId, amount, under, sEpoch, withHeld(stepped.detail(owing, index), owing.agentId), stepped.model(owing, index), '', [], stepTools.get(report) ?? '').catch(() => false as const)
+              const accepted = await account($, turnId, report, owing.agentId, amount, under, sEpoch, withHeld(stepped.detail(owing, index), owing.agentId), stepped.model(owing, index), '', [], stepTools.get(report) ?? '', index === END).catch(() => false as const)
               // Taken already (0) or nothing to charge (undefined) is settled too: left owing, it is sent at every turn's end.
               if (accepted !== false) {
                 stepTools.delete(report)
@@ -6163,7 +6166,7 @@ export const register: Register = on => {
         const endModel = e.usage?.model ?? ''
         if (ended && owed > 0 && !ended.pending.has(END)) {
           stepped.held(ended, owed, endModel)
-          const taken = await account($, e.turnId, endReport(e.turnId, ended), e.agentId, owed, turnRuns.get(e.turnId) ?? at, sEpoch, withHeld(stepped.detail(ended, END), e.agentId), endModel, '', []).catch(() => false as const)
+          const taken = await account($, e.turnId, endReport(e.turnId, ended), e.agentId, owed, turnRuns.get(e.turnId) ?? at, sEpoch, withHeld(stepped.detail(ended, END), e.agentId), endModel, '', [], '', true).catch(() => false as const)
           // The ledger may have been cleared meanwhile (a new session): nothing is left to mark.
           if (sEpoch !== sessionEpoch || isEnding) return next(e)
           if (taken !== false) stepped.landed(ended, taken ?? 0, END)

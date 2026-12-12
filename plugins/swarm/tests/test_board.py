@@ -3280,22 +3280,33 @@ class BoardRegressions(unittest.TestCase):
         assert saved()["big"]["effort"] == "high"
 
     def test_export_names_the_coordinators_spend_before_the_run(self):
-        # Seen live: a coordinator's first turn billed the planning it did before `init` as a charge with no model id,
-        # and the export left the reader to add up rows to find what was spent before the run.
+        # Seen live: a coordinator's first turn billed the planning it did before `init`, and the export left the reader
+        # to add up rows to find what was spent before the run. The hooks mark that charge `end=1`, so the export reads
+        # the recorded fact rather than a missing model.
+        d = self.init_run()
+        run(d, "account", "%064x" % 1, "coordinator", "310", "user:1,200,1200,4", "claude-sonnet-5-5")
+        run(d, "account", "%064x" % 2, "coordinator", "1240", "user:10,1200,2400,12", "claude-sonnet-5-5", "end=1")
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            report = f.read()
+        assert ("Before the run: the coordinator's first turn ended with 1 charge(s) no step of the run reported, "
+                "1,240 tokens in all — the planning it did before `init` opened the run." in report), report
+        # A charge of a later turn is spent inside the run, and is no part of what came before it.
+        run(d, "event", "coordinator-turn", json.dumps({"turn": "t1", "wake": "user", "charged": 1550, "actions": []}))
+        run(d, "account", "%064x" % 3, "coordinator", "2000", "member:10,20,30,40", "end=1")
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            report = f.read()
+        assert "ended with 2 charge(s)" not in report, report
+        assert "ended with 1 charge(s) no step of the run reported, 1,240 tokens in all" in report, report
+
+    def test_a_record_before_the_mark_is_read_by_the_charge_that_named_no_model(self):
+        # A run recorded before the hooks marked their end charge: the missing model is what 0.6.4's Models reads it by.
         d = self.init_run()
         run(d, "account", "%064x" % 1, "coordinator", "310", "user:1,200,1200,4", "claude-sonnet-5-5")
         run(d, "account", "%064x" % 2, "coordinator", "1240", "user:10,1200,2400,12")
         with open(run(d, "export").strip(), encoding="utf-8") as f:
             report = f.read()
-        assert "Before the run: the coordinator's first turn holds 1 charge(s) with no model id, 1,240 tokens in all" in report, report
-        assert "the part of that turn no step of the run reported" in report, report
-        # A charge of a later turn is spent inside the run, and is no part of what came before it.
-        run(d, "event", "coordinator-turn", json.dumps({"turn": "t1", "wake": "user", "charged": 1550, "actions": []}))
-        run(d, "account", "%064x" % 3, "coordinator", "2000", "member:10,20,30,40")
-        with open(run(d, "export").strip(), encoding="utf-8") as f:
-            report = f.read()
-        assert "Before the run: the coordinator's first turn holds 2 charge(s)" not in report, report
-        assert "Before the run: the coordinator's first turn holds 1 charge(s) with no model id, 1,240 tokens in all" in report, report
+        assert ("Before the run: the coordinator's first turn carries 1 charge(s) with no model id, 1,240 tokens in all"
+                in report), report
 
     def test_a_run_whose_coordinator_named_every_model_says_nothing_about_spending_before_it(self):
         d = self.init_run()
