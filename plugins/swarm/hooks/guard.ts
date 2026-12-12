@@ -1680,16 +1680,24 @@ const MULTICALL: ReadonlySet<string> = new Set(['busybox', 'toybox'])
 /** Whether WORDS, whose command is at AT, run a multi-call binary's command, which no reader here takes apart. */
 const runsMulticall = (words: readonly string[], at: number): boolean =>
   MULTICALL.has(baseName(words[at])) && words.slice(at + 1).some(word => !word.startsWith('-'))
-// A git setting that defines an alias, which may run any command (`!rm x`): "alias.x=…", "Alias.X=…".
-// https://regex101.com/?flavor=javascript&regex=%5Ealias%5C.&flags=gim&testString=alias.x%3D!rm%20x%0AAlias.X%3Dy%0Acore.editor%3Dvi
-const GIT_ALIAS = /^alias\./i
-/** Whether git's words WORDS (its command at AT) define an alias with `-c` or `--config-env` before the subcommand. */
-function definesGitAlias(words: readonly string[], at: number): boolean {
+// A git setting that defines an alias, which may run any command (`!rm x`), and its name: "alias.x=…" → "x",
+// "Alias.X=…" → "X"; rejects "core.editor=vi".
+// https://regex101.com/?flavor=javascript&regex=%5Ealias%5C.%28%5B%5E%3D%5D%2B%29&flags=gim&testString=alias.x%3D!rm%20x%0AAlias.X%3Dy%0Acore.editor%3Dvi
+const GIT_ALIAS = /^alias\.([^=]+)/i
+/**
+ * Whether git's words WORDS (its command at AT) run an alias the line itself defines with `-c` or `--config-env`
+ * before the subcommand (`git -c alias.x='!rm a' x`). One defined and not run (`git -c alias.p=… status`) is no call.
+ */
+function runsGitAlias(words: readonly string[], at: number): boolean {
   if (baseName(words[at]) !== GIT_COMMAND) return false
   const rest = words.slice(at + 1)
   const end = gitSubcommandIndex(rest)
-  return rest.slice(0, end).some((word, k) => (word === '-c' || word === CONFIG_ENV ? GIT_ALIAS.test(rest[k + 1] ?? '')
-    : word.startsWith(`${CONFIG_ENV}=`) && GIT_ALIAS.test(word.slice(CONFIG_ENV.length + 1))))
+  const settings = rest.slice(0, end).flatMap((word, k) => {
+    if (word === '-c' || word === CONFIG_ENV) return [rest[k + 1] ?? '']
+    return word.startsWith(`${CONFIG_ENV}=`) ? [word.slice(CONFIG_ENV.length + 1)] : []
+  })
+  const subcommand = (rest[end] ?? '').toLowerCase()
+  return settings.some(setting => GIT_ALIAS.exec(setting)?.[1]?.toLowerCase() === subcommand)
 }
 /**
  * Why a statement's command is read nowhere: `expanded`, its name is built when the line runs (`runsUnnamed`);
@@ -2423,7 +2431,7 @@ function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Writte
   if (runsUnnamed(stmt, words, fed)) return UNNAMED.expanded
   if (definesCommand(stmt.text, words)) return UNNAMED.defined
   const at = executableIndex(words)
-  if (definesGitAlias(words, at)) return UNNAMED.defined
+  if (runsGitAlias(words, at)) return UNNAMED.defined
   // A function's body runs where its call does, which only a later statement of this line can be: read it here.
   if (definesFunction(words, at, closesAfter(unwrap(stmt.text, true).text).text.trimStart())) return functionBodyWrites(stmt, dirs, tmpDir)
   const trap = trapScript(withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text)).words, at)

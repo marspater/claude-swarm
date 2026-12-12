@@ -3670,7 +3670,7 @@ test('bashWriteTargets: every shell, su -c, a multi-call binary and a git alias 
   const busybox = bashWriteTargets('busybox rm x', '/project')
   expect(['busybox unreadable', busybox.unreadable]).toEqual(['busybox unreadable', true])
   // Controls: no applet, another git setting, ssh's remote command and a word ending in sh are no shell or alias.
-  for (const command of ['busybox --list', 'git -c core.editor=vi status', 'ssh host ls', 'finish x', 'su -']) {
+  for (const command of ['busybox --list', 'git -c core.editor=vi status', 'git -c alias.p=cherry-pick status', 'ssh host ls', 'finish x', 'su -']) {
     const got = bashWriteTargets(command, '/project')
     expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
     expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
