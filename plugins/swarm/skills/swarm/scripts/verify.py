@@ -27,7 +27,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import GIT_ENV_STRIP, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import COORDINATOR, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, planned, private, readiness, save, shown, unfenced, withdrawn_in, writes
+from board import COORDINATOR, FAILING, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, planned, private, readiness, route_of, save, shown, unfenced, withdrawn_in, writes
 
 RUN_CLOSED = "the run is closed"
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
@@ -2400,11 +2400,33 @@ def unjudgeable_verdicts(ran):
     return verdicts
 
 
-def changed_dependency_inputs(candidate):
-    """The files the candidate changes against its base that are dependency inputs, sorted."""
-    changed = git(candidate["worktree"], "diff", "--no-renames", "--name-only", "-z", candidate["base"], candidate["commit"])
-    return sorted({os.fsdecode(name) for name in changed.split(b"\0") if name.rsplit(b"/", 1)[-1].decode(errors="replace")
+def changed_dependency_inputs(project, candidate):
+    """The files the candidate changes against its base that are dependency inputs, sorted. An isolated candidate's
+    commits say them; a shared one holds the project's folder, which says them as it differs from its own commit."""
+    worktree, commit = candidate.get("worktree"), candidate.get("commit")
+    if worktree and commit:
+        names = git(worktree, "diff", "--no-renames", "--name-only", "-z", candidate["base"], commit).split(b"\0")
+    else:
+        names = (git(project, "diff", "--no-renames", "--name-only", "-z", candidate.get("base") or "HEAD").split(b"\0")
+                 + git(project, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0"))
+    return sorted({os.fsdecode(name) for name in names if name.rsplit(b"/", 1)[-1].decode(errors="replace")
                    in DEPENDENCY_INPUTS or DEPENDENCY_NAMES.fullmatch(name.rsplit(b"/", 1)[-1].decode(errors="replace"))})
+
+
+def base_checkout(project, candidate):
+    """(the commit a candidate's failures are measured against, how a checkout of it finds the folder its checks run
+    in). An isolated candidate names that commit as its base and its worktree holds the folder; a shared one holds the
+    project's folder itself, so the commit is the one that folder stands on."""
+    worktree = candidate.get("worktree")
+    if candidate.get("base") and worktree:
+        return candidate["base"], (lambda checkout: checkout / Path(candidate["path"]).relative_to(worktree))
+    found = repository(project)
+    if found is None:
+        raise ValueError("Git names no repository for the project")
+    base = candidate.get("base") or (git(project, "rev-parse", "--verify", "-q", "HEAD^{commit}", optional=True) or b"").decode().strip()
+    if not base:
+        raise ValueError("the project has no starting commit to measure a candidate's failures against")
+    return base, (lambda checkout: checkout / Path(candidate["path"]).relative_to(found[0]))
 
 
 def run_on_base(command, work, timeout, deadline, base_log, output_dir, on_start):
@@ -2450,6 +2472,11 @@ def base_verdict(returncode, on_base, overran, here, there, short, base_log):
     return False, why
 
 
+def base_log_of(log):
+    """Where the base's run of the check whose log is LOG prints its output: beside it, named for the base."""
+    return log.with_name(log.stem + "-base.log")
+
+
 def replay_on_base(ran, asked, verdicts, run_base, printed, short):
     """Fill VERDICTS for the ASKED checks of RAN by running each on the base (RUN_BASE) and comparing what it PRINTED."""
     diverged = None
@@ -2459,7 +2486,7 @@ def replay_on_base(ran, asked, verdicts, run_base, printed, short):
                 verdicts[index] = (False, "an earlier check ends or prints otherwise on the base, so the two runs are not "
                                           "set up alike: " + diverged)
             continue
-        base_log = log.with_name(log.stem + "-base.log")
+        base_log = base_log_of(log)
         on_base, overran = run_base(command, base_log)
         here, there = printed(log), printed(base_log)
         if on_base != returncode or here is None or here != there:
@@ -2480,11 +2507,15 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
     asked = [index for index, (_, returncode, _) in enumerate(ran) if returncode and index not in verdicts]
     if not asked:
         return verdicts
-    inputs = changed_dependency_inputs(candidate)
+    try:
+        base, folder_in = base_checkout(project, candidate)
+        inputs = changed_dependency_inputs(project, candidate)
+    except (OSError, ValueError) as error:  # no such folder on the base, no commit it stands on: no comparison
+        return {**verdicts, **dict.fromkeys(asked, (False, "the base could not be read: %s" % error))}
     if inputs:
         why = "the candidate changes %s, so the base runs with other dependencies" % ", ".join(inputs)
         return {**verdicts, **dict.fromkeys(asked, (False, why))}
-    short = candidate["base"][:12]
+    short = base[:12]
     with tempfile.TemporaryDirectory(dir=run, prefix=f"baseline-{candidate['candidate']}-") as base_dir, \
          tempfile.TemporaryDirectory(dir=run, prefix="baseline-output-") as output_dir:
         baseline = Path(base_dir)
@@ -2492,12 +2523,13 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
         work = None
         symlinks = candidate.get("symlinks") or []
         try:
-            git(project, "worktree", "add", "--detach", str(baseline), candidate["base"])
-            work = baseline / Path(candidate["path"]).relative_to(candidate["worktree"])
+            git(project, "worktree", "add", "--detach", str(baseline), base)
+            work = folder_in(baseline)
             if symlinks:
                 apply_symlinks(project, work, symlinks)
-            roots = [str(Path(candidate["worktree"])), str(Path(candidate["worktree"]).resolve()),
-                     str(baseline), str(baseline.resolve()), str(candidate_output), output_dir]
+            here = Path(candidate.get("worktree") or project)  # a shared candidate's checkout is the project's folder
+            roots = [str(here), str(here.resolve()), str(baseline), str(baseline.resolve()), str(candidate_output),
+                     output_dir]
 
             def printed(path):
                 return None if path.stat().st_size > COMPARED_BYTES else normalized_failure(path.read_bytes().decode(errors="replace"), roots)
@@ -2517,6 +2549,52 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
             if not (baseline / ".git").exists():
                 record_baseline(run, baseline.name, add=False)
     return verdicts
+
+
+# The routes a code failure takes when no worker's change explains it: the only ones where a run of the failing checks
+# on the start commit says something no other measured fact does.
+UNATTRIBUTED = ("no-owner", "unchanged-file")
+
+
+def unattributed(run, candidate, failing):
+    """The router's why for the failed FAILING results when no worker's change explains them (UNATTRIBUTED), else "".
+
+    The router's own reading, asked here because this is where the run on the start commit can be made: the router
+    itself speaks under the board's lock, which no check may hold for minutes. A roster or a range that cannot be read
+    routes as it always has, to the coordinator."""
+    try:
+        _, posts = load(run, repair=False)
+        why = route_of(run, candidate, failing, posts)[1]
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+    return why if why in UNATTRIBUTED else ""
+
+
+def same_on_start(run, project, candidate, results, timeout, deadline, output_dir, on_start=None):
+    """Mark each failed result of RESULTS that fails the same way on the start commit `failing-before`, with that
+    commit's log, or the reason it could not be judged (`start_why`).
+
+    Only a failure no worker's change explains is measured: one a worker's file names goes back to that worker as it
+    stands. The start commit is measured as `--baseline-diff` measures a candidate's base (`same_on_base`, in a
+    throwaway checkout of the commit, comparing what it printed), so this extends that path rather than making a second
+    one; the post reads the marking off the result. A candidate whose checks already failed on the starting commit, and
+    a retry of the same candidate, are not measured again: the caller passes only a check's first run."""
+    failing = [result for result in results if result.get("reason") in FAILING]
+    if not failing or any(result.get("reason") == "failing-before" for result in failing):
+        return
+    if not unattributed(run, candidate, failing):
+        return
+    positions = [index for index, result in enumerate(results) if result.get("reason") != "deadline"]
+    verdicts = same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir, on_start=on_start)
+    for at, index in enumerate(positions):
+        result = results[index]
+        if result.get("reason") not in ("exit", "signal", "cannot-run"):
+            continue
+        same, why = verdicts.get(at, (False, ""))
+        if same and result.get("log"):
+            result["reason"], result["start_log"] = "failing-before", str(base_log_of(Path(result["log"])))
+        elif why:
+            result["start_why"] = why
 
 
 COMMIT_PEEL = "^{commit}"  # a ref read as the commit it names
@@ -3812,6 +3890,11 @@ def detached_checks(run, project, identifier, token):
     verdicts = (same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir, on_start=on_start)
                 if candidate.get("baseline") else {})
     settle(results, verdicts, started_failing(run, candidate, project))
+    if not candidate.get("baseline") and candidate["check"].get("tries", 1) == 1:
+        # A failure no worker's change explains is run once on the start commit, so the board can say it was already
+        # failing rather than route it as new. Seen live: a start probe that gave up at 45 s, then a 135k-token
+        # coordinator turn spent learning what this run would have said.
+        same_on_start(run, project, candidate, results, timeout, deadline, output_dir, on_start)
     removed_by_change(results, started_runnable(run, candidate, project), candidate)
     # Before the outcome: checks that changed what they read say nothing of the work, whatever they exited.
     try:

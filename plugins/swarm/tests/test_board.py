@@ -7325,6 +7325,80 @@ class DetachedChecks(unittest.TestCase):
         subprocess.run([sys.executable, BOARD, d, "checks", "--owed"], start_new_session=True, timeout=120,
                        stdin=subprocess.DEVNULL, capture_output=True)
 
+    def test_a_failure_the_start_commit_has_too_is_said_so_and_wakes_nobody(self):
+        # Seen live: the start probe gave up at 45 s, the same check failed at 49.5 s on the candidate, and the
+        # coordinator ran it twice on the candidate and once on the base to learn what this one run says.
+        d, project, _git = self._git_project()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        fails_everywhere = "sh -c 'echo FAILED tests/test_old.py::test_a; exit 1'"
+        self._prepare(d, project, "shared", "--check", fails_everywhere)
+        self._check(d, "queued")
+        self._waiter(d)
+        routed = [p for p in board_posts(d) if p.get("route")]
+        assert len(routed) == 1, routed
+        assert routed[0]["route"] == "failing-before", routed
+        assert "they fail the same way on the start commit" in routed[0]["text"], routed[0]["text"]
+        # The log it fails there with is named, beside the candidate's own.
+        failed = table(d)["check"]["results"][0]
+        assert failed["reason"] == "failing-before", failed
+        assert failed["start_log"] == failed["log"].replace(".log", "-base.log"), failed
+        assert os.path.isfile(failed["start_log"]), failed
+        assert "the start commit fails it the same way: log" in routed[0]["text"], routed[0]["text"]
+        # Nothing is run again for it, and nothing of the base's checkout is left behind.
+        assert table(d)["check"]["tries"] == 1, table(d)["check"]
+        assert [name for name in os.listdir(d) if name.startswith("baseline-")] == [], os.listdir(d)
+        assert not os.path.exists(os.path.join(d, ".baselines.json")), os.listdir(d)
+        # A post of it wakes nobody: the coordinator reads it on its board when it next acts.
+        state = saved(d)
+        occasion = {"on": "post", "post": routed[0], "consult": False, "ceiling": False, "policy": state["policy"]}
+        assert board_module().wakes_coordinator(occasion) is None, routed[0]
+
+    def test_a_failure_only_the_candidate_has_routes_as_it_did(self):
+        d, project, _git = self._git_project()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        # A file nothing committed holds: the start commit passes the check, so the failure is the candidate's.
+        with open(os.path.join(project, "broken.flag"), "w") as f:
+            f.write("1\n")
+        self.addCleanup(os.unlink, os.path.join(project, "broken.flag"))
+        only_here = "sh -c 'test -f broken.flag && { echo FAILED a.py:1; exit 1; }'"
+        self._prepare(d, project, "shared", "--check", only_here)
+        self._check(d, "queued")
+        self._waiter(d)
+        routed = [p for p in board_posts(d) if p.get("route")]
+        assert len(routed) == 1, routed
+        assert routed[0]["route"] == "unchanged-file", routed
+        assert "no one worker's change explains it" in routed[0]["text"], routed[0]["text"]
+        assert "not the same on the start commit" in routed[0]["text"], routed[0]["text"]
+        state = saved(d)
+        occasion = {"on": "post", "post": routed[0], "consult": False, "ceiling": False, "policy": state["policy"]}
+        assert board_module().wakes_coordinator(occasion) == "route", routed[0]
+
+    def test_a_check_the_start_commit_fails_otherwise_routes_as_it_did_and_says_why(self):
+        d, project, _git = self._git_project()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        with open(os.path.join(project, "broken.flag"), "w") as f:
+            f.write("1\n")
+        self.addCleanup(os.unlink, os.path.join(project, "broken.flag"))
+        # Two failures of one exit code: the start commit's names another test, and nothing shows the two are one.
+        differs = "sh -c 'test -f broken.flag && { echo FAILED a.py:1; exit 1; }; echo FAILED b.py:2; exit 1'"
+        self._prepare(d, project, "shared", "--check", differs)
+        self._check(d, "queued")
+        self._waiter(d)
+        routed = [p for p in board_posts(d) if p.get("route")]
+        assert len(routed) == 1, routed
+        assert routed[0]["route"] == "unchanged-file", routed
+        assert "not the same on the start commit: it fails on the base" in routed[0]["text"], routed[0]["text"]
+        assert "with other output (log:" in routed[0]["text"], routed[0]["text"]
+        failed = table(d)["check"]["results"][0]
+        assert failed["reason"] == "exit" and "start_why" in failed, failed
+        assert "start_log" not in failed, failed
+
     def test_a_failure_that_failed_before_or_has_an_owner_is_not_run_again(self):
         sys.path.insert(0, os.path.dirname(BOARD))
         try:

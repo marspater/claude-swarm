@@ -4113,8 +4113,8 @@ class BaselineDiff(unittest.TestCase):
                     (proj / name).write_text(content)
                 g("add", "-A")
                 g("commit", "-q", "-m", "x")
-            return verify.changed_dependency_inputs({"worktree": str(proj), "base": g("rev-parse", "HEAD~1"),
-                                                     "commit": g("rev-parse", "HEAD")})
+            return verify.changed_dependency_inputs(proj, {"worktree": str(proj), "base": g("rev-parse", "HEAD~1"),
+                                                           "commit": g("rev-parse", "HEAD")})
 
     def test_the_base_is_asked_only_after_every_check_ran_here(self):
         # The replay of an earlier check on the base writes the marker again: a later check here must not read that.

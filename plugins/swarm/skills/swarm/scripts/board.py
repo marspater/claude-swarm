@@ -684,6 +684,9 @@ LIVE_CHECK = ("queued", "running")
 GATE_PASSED = "green"
 RERUNNABLE = ("timeout", "infrastructure")
 FAILING = ("exit", "signal", "output-limit", "failing-before")  # a result that is a code failure, as verify.py records it
+# A route whose post the coordinator reads when it next acts, and is not woken for: the failure is the start commit's,
+# not the candidate's, so a turn spent on it decides nothing (seen live: 135k tokens to learn that).
+NO_WAKE_ROUTES = ("failing-before",)
 UNPOSTED = ("killed", "superseded")  # ends the board itself caused: whoever caused them knows
 NO_RECOVERY = {"checks", "event", "account", "stats", "tail", "plan"}
 STOP_WAIT_S, STOP_POLL_S = 5, 0.1
@@ -1137,6 +1140,8 @@ def post_wake(occasion, policy):
     if post.get("milestone"):
         return "milestone"
     if post.get("check"):
+        if post.get("route") in NO_WAKE_ROUTES:
+            return None
         return "route" if post.get("route") else "check"
     if post.get("ask") is True:
         return None if post.get("granted") is True else "unread"
@@ -1839,7 +1844,8 @@ def rerun_no_owner(d, table, posts):
     return True
 
 
-ROUTE_WHY = {"no-owner": "the logs name no file a worker changed, or the check failed before any work",
+ROUTE_WHY = {"failing-before": "the start commit fails the check in the same way",
+             "no-owner": "the logs name no file a worker changed, or the check failed before any work",
              "unchanged-file": "the logs name only files no worker changed",
              "many-owners": "the files the logs name were changed by more than one worker",
              "owner-stopped": "the worker hit its context ceiling and was stopped"}
@@ -5907,9 +5913,20 @@ def main(argv):
                 return " (log unreadable)"  # said, so a missing pointer is not read as a log with no failing line
             return " (lines %s)" % ", ".join(str(n) for n, _ in hits) if hits else ""
 
+        def start_note(entry):
+            """What a failed check's run on the start commit said: the log it fails there too with, or why it could not
+            be judged there."""
+            if entry.get("start_log"):
+                return " (the start commit fails it the same way: log %s)" % entry["start_log"]
+            if entry.get("start_why"):
+                return " (not the same on the start commit: %s)" % entry["start_why"]
+            return ""
+
         def route_post(table, mark):
             """A code failure, sent to the one worker whose change the logs name, else to the coordinator."""
             failing = [one for one in table["check"].get("results") or [] if isinstance(one, dict) and one.get("reason") in FAILING]
+            if failing and all(one.get("start_log") for one in failing):
+                return start_post(table, mark, failing)
             owner, why, files = route_of(d, table, failing, posts)
             owner = owner and successor(owner, members)
             if owner and owner in members and not members[owner].get("killed"):
@@ -5923,9 +5940,23 @@ def main(argv):
             text = "@coordinator The checks of candidate %s failed%s, and no one worker's change explains it (%s): %s.\n%s\n" \
                    "Give it to the worker it belongs to, or settle it yourself." % (
                        mark["candidate"], twice, why, ROUTE_WHY[why],
-                       "\n".join(result_line(one) + failure_note(one) for one in failing))
+                       "\n".join(result_line(one) + failure_note(one) + start_note(one) for one in failing))
             post = post_message(COORDINATOR, text, [COORDINATOR], told=False, check=mark, route=why)
             event(d, "route", candidate=mark["candidate"], finding=None, to=COORDINATOR, why=why, token=mark["token"])
+            return post
+
+        def start_post(table, mark, failing):
+            """A code failure the start commit has too: no worker is given it and the coordinator is not woken for it,
+            the post waiting on its board with the others it reads when it next acts."""
+            twice = " twice" if (table["check"].get("tries") or 1) > 1 else ""
+            text = ("@coordinator The checks of candidate %s failed%s, and they fail the same way on the start commit "
+                    "%s: nothing this candidate holds causes them, and no worker's change explains them either. Nothing "
+                    "to fix in this candidate: the commit the run started from fails them (logs beside each).\n%s" % (
+                        mark["candidate"], twice, str(table.get("base") or "")[:12],
+                        "\n".join(result_line(one) + failure_note(one) + start_note(one) for one in failing)))
+            post = post_message(COORDINATOR, text, [COORDINATOR], told=False, check=mark, route="failing-before")
+            event(d, "route", candidate=mark["candidate"], finding=None, to=COORDINATOR, why="failing-before",
+                  token=mark["token"])
             return post
 
         def owner_post(table, mark, failing, owner, files):

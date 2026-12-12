@@ -156,11 +156,15 @@ export type WakeOccasion =
 
 type PostOccasion = Extract<WakeOccasion, { on: 'post' }>
 
+// A route whose post the coordinator reads when it next acts and is not woken for: the failure is the start commit's,
+// not the candidate's (board.py's NO_WAKE_ROUTES).
+const NO_WAKE_ROUTES = new Set(['failing-before'])
+
 // The rules a post's own flags settle, in board.py's order; undefined when none of them does.
 function flaggedWake(post: PostOccasion['post']): string | null | undefined {
   if (post.approval) return 'approval'
   if (post.milestone) return 'milestone'
-  if (post.check) return post.route ? 'route' : 'check'
+  if (post.check) return post.route && !NO_WAKE_ROUTES.has(post.route) ? 'route' : post.route ? null : 'check'
   if (post.ask === true) return post.granted === true ? null : 'unread'
   if (post.ask === undefined || post.notice) return 'unread'
   return undefined
