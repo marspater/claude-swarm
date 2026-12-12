@@ -2621,6 +2621,39 @@ test('a /swarm:swarm resume whose bind the board refuses arms no takeover for a 
   expect(['later bind takes over', binds()[1]?.includes('--takeover')]).toEqual(['later bind takes over', false])
 })
 
+// Bug hunt 2026-12-12: the request was a flag, so a resume of the run this conversation already drove licensed the next
+// bind of any other run, a resting one, to take it over.
+test('a resume of the run this conversation already drives takes no other run over', async ($, on) => {
+  const MINE = '/project/.swarm/mine-20261201-101010'
+  const RESTING = '/project/.swarm/resting-20261202-101010'
+  const NEXT = '/project/.swarm/next-20261203-101010'
+  const { seen, answer, board } = owning(on, { board: () => '', roster: () => '{}' })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [] }))
+  on('tool.call', () => ({ result: {} }))
+  on('command.run', () => ({ text: '' }))
+  mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  const binds = () => seen.commands.filter(command => command.startsWith('bind'))
+  const read = (dir: string) => toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${dir}" read coordinator` })
+  const resume = (args: string) => $.command.run({ command: 'swarm:swarm', args, origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 80 } })
+  await read(MINE)
+  expect(['own run bind', binds().length]).toEqual(['own run bind', 1])
+  // The resume names the run this conversation drives: reading it binds nothing, and leaves no licence behind.
+  await resume('resume mine-20261201-101010')
+  await read(MINE)
+  expect(['own run read binds nothing', binds().length]).toEqual(['own run read binds nothing', 1])
+  // The next run read is another's: the resting run is bound without a takeover, which the board would have allowed.
+  await read(RESTING)
+  expect(['other run bind', binds().length]).toEqual(['other run bind', 2])
+  expect(['other run takes over', binds()[1]?.includes('--takeover')]).toEqual(['other run takes over', false])
+  // An allowed control: a resume naming the run about to be read still takes that run over.
+  await resume('resume next-20261203-101010')
+  await read(NEXT)
+  expect(['named run bind', binds().length]).toEqual(['named run bind', 3])
+  expect(['named run takes over', binds()[2]?.includes('--takeover')]).toEqual(['named run takes over', true])
+})
+
 test('/swarm-kill with no run driven from this conversation answers so and runs nothing', async ($, on) => {
   const { seen, answer, board } = owning(on, { board: () => '', roster: () => '{}' })
   on('process.run', (_, e) => answer(board(e)))

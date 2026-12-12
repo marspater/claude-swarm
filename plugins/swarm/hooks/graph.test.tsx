@@ -1,8 +1,9 @@
 import { expect, test } from 'claude-code/testing'
 import type { Post, Swarm } from '../types'
-import { SVG_LIMIT, drawGraph, edgesOf, graphHeight, graphSvg, graphWidth, isBroadcast, labelPx, orderOuterMembers, visibleMembers } from './graph'
+import { SVG_LIMIT, drawGraph, edgesOf, graphHeight, graphSvg, graphWidth, isBroadcast, labelPx, labelWidth, orderOuterMembers, visibleMembers } from './graph'
 import { hexDivider, memberHex, sectionHex, semanticIcon, statusDot, swarmEmblem } from './palette'
 import { hiveArt } from './hive'
+import { statusLabel } from './text'
 
 test('the graph counts posts the pane no longer keeps', async () => {
   const posts: Post[] = Array.from({ length: 10 }, (_, index) => ({
@@ -825,10 +826,10 @@ test('Bug 9 & Bug 10: closed renders inline on Row 2 right-aligned, legendHeight
   const [, vw = 0, vh = 0] = /viewBox="0 0 (\d+) (\d+)"/.exec(gClosed.svg!)?.map(Number) ?? []
   const stageH = vh - gClosed.legendHeight
   const row2Y = stageH + 14 + 21
-  // 'closed' is right-aligned on Row 2 (y = row + 21) and excluded from Row 3 (y = row + 42)
-  expect(gClosed.svg).toContain(`<text x="${(vw - 16).toFixed(1)}" y="${row2Y}" dy=".35em" text-anchor="end">closed</text>`)
+  // 'run closed' is right-aligned on Row 2 (y = row + 21) and excluded from Row 3 (y = row + 42)
+  expect(gClosed.svg).toContain(`<text x="${(vw - 16).toFixed(1)}" y="${row2Y}" dy=".35em" text-anchor="end">run closed</text>`)
   expect(gClosed.svg).toContain(`<g transform="translate(0 ${row2Y})">`)
-  expect(gClosed.svg).not.toContain(`y="${stageH + 14 + 42}" dy=".35em">closed</text>`)
+  expect(gClosed.svg).not.toContain(`y="${stageH + 14 + 42}" dy=".35em">run closed</text>`)
   // graphHeight(columns, members, legendHeight) matches actual viewBox aspect ratio
   expect(Math.abs(graphHeight(60, closedOnlyMembers, gClosed.legendHeight) - 60 * 8.77 * vh / vw)).toBeLessThan(1)
   expect(graphHeight(60, closedOnlyMembers, 50)).toBeLessThan(graphHeight(60, closedOnlyMembers, 68))
@@ -841,7 +842,7 @@ test('Bug 9 & Bug 10: closed renders inline on Row 2 right-aligned, legendHeight
   expect(gMixed.key).toContain('Statuses: run closed, retired')
   const [, mVw = 0, mVh = 0] = /viewBox="0 0 (\d+) (\d+)"/.exec(gMixed.svg!)?.map(Number) ?? []
   const mStageH = mVh - gMixed.legendHeight
-  expect(gMixed.svg).toContain(`<text x="${(mVw - 16).toFixed(1)}" y="${mStageH + 35}" dy=".35em" text-anchor="end">closed</text>`)
+  expect(gMixed.svg).toContain(`<text x="${(mVw - 16).toFixed(1)}" y="${mStageH + 35}" dy=".35em" text-anchor="end">run closed</text>`)
   expect(gMixed.svg).toContain(`y="${mStageH + 56}" dy=".35em">retired</text>`)
   expect(Math.abs(graphHeight(60, mixedMembers, gMixed.legendHeight) - 60 * 8.77 * mVh / mVw)).toBeLessThan(1)
 
@@ -853,6 +854,24 @@ test('Bug 9 & Bug 10: closed renders inline on Row 2 right-aligned, legendHeight
     expect(svg).toContain('dur="2.6s"')
     expect(svg).toContain('svg[data-mode=dark]')
   }
+})
+
+// Bug hunt 2026-12-12: the key's own entry for a closed run said "closed", the roster's word, while every other place
+// the pane names that status says "run closed", and its glyph stood where that longer word now starts.
+test('the key\'s closed entry says what statusLabel says, and its glyph stands clear of the word', () => {
+  const members = teamOf(['coordinator', 'parser', 'verifier'], 'closed')
+  const swarm: Swarm = { title: 'ClosedOnly', dir: '/r', isClosed: true, attention: [], budget: 0, tokens: {}, posts: [], members }
+  const drawn = drawGraph(swarm, 1, new Set(), false, true, true, 0, false)
+  const [, vw = 0, vh = 0] = /viewBox="0 0 (\d+) (\d+)"/.exec(drawn.svg!)?.map(Number) ?? []
+  const rowY = vh - drawn.legendHeight + 14 + 21
+  const label = statusLabel('closed')
+  expect(['the pane\'s word for a closed run', label]).toEqual(['the pane\'s word for a closed run', 'run closed'])
+  expect(drawn.svg).toContain(`y="${rowY}" dy=".35em" text-anchor="end">${label}</text>`)
+  // The glyph's hexagon reaches 3.4 either side of its centre: the word starts labelWidth before the key's right edge.
+  const glyph = /<g transform="translate\(0 [\d.]+\)"><path class="presence closed" d="M([\d.]+) -3\.4/.exec(drawn.svg ?? '')
+  expect(['the closed glyph drawn', glyph?.[1] !== undefined]).toEqual(['the closed glyph drawn', true])
+  const gap = vw - 16 - labelWidth(label) - (Number(glyph?.[1]) + 3.4)
+  expect(['px between the closed glyph and its word', gap > 4]).toEqual(['px between the closed glyph and its word', true])
 })
 
 test('wide-panel graphBox scales up to MAX_GRAPH_SCALE (1.2) via graphWidth, graphHeight, and labelPx', () => {

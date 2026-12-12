@@ -269,6 +269,9 @@ const n1 = (value: number) => value.toFixed(1)
 // Approximate 12px system-ui advances, so legend items wrap where their text really ends.
 const GLYPH_ADVANCES = [['iltrfj., ', 4], ['mw', 8.6]] as const
 const DEFAULT_ADVANCE = 6.6
+/** How wide a legend label is drawn at the 12px system-ui the key uses, so its glyph stands clear of it. */
+export const labelWidth = (text: string): number =>
+  [...text].reduce((w, ch) => w + (GLYPH_ADVANCES.find(([glyphs]) => glyphs.includes(ch))?.[1] ?? DEFAULT_ADVANCE), 0)
 // Line width grows with the count and stays readable for one mention and for fifty.
 const weightOf = (count: number) => Math.min(4.6, 1.3 + 0.75 * Math.log2(Math.max(1, count)))
 
@@ -793,8 +796,6 @@ export function drawGraph(
   let rowY = row + 42
   let statusRows = rowStatuses.length > 0 ? 1 : 0
   const statusLegendParts: string[] = []
-  const labelWidth = (text: string): number =>
-    [...text].reduce((w, ch) => w + (GLYPH_ADVANCES.find(([glyphs]) => glyphs.includes(ch))?.[1] ?? DEFAULT_ADVANCE), 0)
   for (const st of rowStatuses) {
     const itemW = 14 + labelWidth(statusLabel(st))
     if (lx > 16 && lx + itemW > width - 12) {
@@ -808,9 +809,12 @@ export function drawGraph(
     )
     lx += itemW + 14
   }
+  // Its own entry, right-aligned on the @all row: the pane's word for the status, as every other entry's is, and its
+  // glyph 8.5 left of where that word starts.
+  const closedLabel = statusLabel('closed')
   const inlineClosed = live && nodeStatuses.has('closed')
-    ? `<g transform="translate(0 ${row + 21})">${statusGlyph('closed', width - 16 - 46, false, 0)}</g>` +
-      `<text x="${n1(width - 16)}" y="${row + 21}" dy=".35em" text-anchor="end">closed</text>`
+    ? `<g transform="translate(0 ${row + 21})">${statusGlyph('closed', width - 16 - labelWidth(closedLabel) - 8.5, false, 0)}</g>` +
+      `<text x="${n1(width - 16)}" y="${row + 21}" dy=".35em" text-anchor="end">${esc(closedLabel)}</text>`
     : ''
   const legendHeight = statusRows === 0 ? 50 : LEGEND + (statusRows - 1) * 18
   const legend =

@@ -3,7 +3,7 @@ import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolCallResult } from 'claude-code'
 
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
-import { COMMITTING, COORDINATOR_READ, RUN, boardCalls, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, runsHeldInit, shellQuote } from './command'
+import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, runsHeldInit, shellQuote } from './command'
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, capAllows, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
@@ -663,11 +663,18 @@ let owedSeqs: number[] = []
 let isOwedRoutine = false
 let bgWarnedRun = ''
 let sawSwarmCommand = false
-// The user's last /swarm:swarm here was a resume: the one thing that lets the next bind take a run over (`--takeover`).
-let isResumeAsked = false
+/** The run a typed `/swarm:swarm resume` named, and none (`''`) when it named one not. */
+type ResumeAsked = { readonly run: string }
+// The user's last /swarm:swarm here was a resume, and the run it named: the one thing that lets a bind of that run
+// take it over (`--takeover`).
+let resumeAsked: ResumeAsked | undefined
 // A resume's arguments: "resume", or "resume" and a run. Matches "resume", " resume demo-1"; rejects "resumes", "fix resume".
 // https://regex101.com/?flavor=javascript&regex=%5E%5Cs*resume(%3F%3A%5Cs%7C%24)&flags=gm&testString=resume%0A%20resume%20demo-1%0Aresumes%0Afix%20resume
 const RESUME_ARGS = /^\s*resume(?:\s|$)/
+/** The run a resume's arguments name, as typed after it: `resume` alone names none (`''`), and quotes are not its name. */
+function resumedRunName(args: string): string {
+  return args.replace(RESUME_ARGS, '').trim().replace(/^(['"])([^'"]*)\1$/, '$2')
+}
 let pluginBoardScript = ''
 let activeCoordinatorTurnId: string | undefined
 let lastReport: { dir: string; report: Report } | undefined
@@ -1567,12 +1574,13 @@ async function bindOnce($: EngineInterface, dir: string): Promise<boolean> {
   try {
     const sEpoch = sessionEpoch
     const canonical = await resolveRunDir($, dir)
-    // `--takeover` only once, after the user typed /swarm:swarm resume here: the board then lets it take a run that
-    // waits at a milestone boundary or rests. A stray read from another session took one, and was compacted for it;
-    // so did a second /swarm:swarm conversation whose coordinator only read the first one's resting run.
+    // `--takeover` only after the user typed /swarm:swarm resume here, and only for the run that resume named (one that
+    // named no run takes the first bind it sees): the board then lets it take a run that waits at a milestone boundary
+    // or rests. A stray read from another session took one, and was compacted for it; so did a second /swarm:swarm
+    // conversation whose coordinator only read the first one's resting run, or read it after resuming a run it drove.
     // Spent by the attempt, not by its success: a refused resume left it armed, and a later bind of any run took one.
-    const isTakeover = isResumeAsked && sEpoch === sessionEpoch
-    if (isTakeover) isResumeAsked = false
+    const isTakeover = resumeAsked !== undefined && sEpoch === sessionEpoch && await takesOver($, resumeAsked, canonical)
+    if (isTakeover) resumeAsked = undefined
     const saved = await boardCommand($, canonical, ['bind', await lookupKey($), ...(isTakeover ? ['--takeover'] : [])])
     if (saved.exitCode !== 0) return false
     // The session ended while the board answered (/clear): the run is the old conversation's, not this one's.
@@ -1585,6 +1593,33 @@ async function bindOnce($: EngineInterface, dir: string): Promise<boolean> {
   } catch {
     return false
   }
+}
+
+/**
+ * Whether the typed resume ASKED licenses this bind of CANONICAL to take its run over: one that named no run licenses
+ * the first bind it sees, as it always did, and one that named a run only that run's bind. A bind of another run is not
+ * the resume's, so the request waits for its own run (`settleResume` clears it once that run is this one's already).
+ */
+async function takesOver($: EngineInterface, asked: ResumeAsked, canonical: string): Promise<boolean> {
+  return asked.run === '' || await resumedDir($, asked.run) === canonical
+}
+
+/**
+ * The folder a resume's RUN names: a run name under the project's `.swarm`, as the skill spells it (`resume demo-1`), or
+ * a path, resolved as a bind's is. A run spelled otherwise than the bound folder resolves to never matches, so the
+ * takeover is refused and the board answers as it would without one.
+ */
+async function resumedDir($: EngineInterface, named: string): Promise<string> {
+  const name = named.replace(TRAILING_SLASHES, '')
+  if (name.startsWith('/') || name.includes('/')) return resolveRunDir($, name)
+  return `${await swarmRoot($)}/${name}`
+}
+
+/** Clears a typed resume once the run it named is this conversation's already: a takeover of it would take nothing. */
+async function settleResume($: EngineInterface, dir: string): Promise<void> {
+  const asked = resumeAsked
+  if (asked === undefined || asked.run === '') return
+  if (await resumedDir($, asked.run) === dir) resumeAsked = undefined
 }
 
 async function agentRun(
@@ -3209,7 +3244,10 @@ function compacted($: EngineInterface, owed: OwedCompaction, route: Route, skip:
   // One that stood clears an earlier failure that may pass: a later one is asked once more again.
   if (skip === undefined && compactionRetry?.epoch === owed.epoch) compactionRetry = undefined
   // Only a kill's compaction ends the run's hold on the conversation: one made mid-run keeps coordinating.
-  if (skip === undefined && owed.epoch === sessionEpoch && owed.instructions === undefined) sawSwarmCommand = isResumeAsked = false
+  if (skip === undefined && owed.epoch === sessionEpoch && owed.instructions === undefined) {
+    sawSwarmCommand = false
+    resumeAsked = undefined
+  }
   const tagged = owed.milestone ? { milestone: owed.milestone.next } : {}
   logCompaction($, owed.run, skip === undefined ? { stage: Stage.done, route, ...tagged } : { stage: Stage.skipped, route, why: skip, ...tagged })
   if (owed.milestone) return milestoneCompacted($, owed, owed.milestone, skip)
@@ -3845,6 +3883,9 @@ async function boardCallRan<R extends ToolCallResult>($: EngineInterface, agentI
   if (!RUN.test(rawDir)) return result
   const dir = await resolveRunDir($, rawDir)
   const owned = await read($, run)
+  // A resume of the run this conversation drives already binds nothing, so its request is settled here: no later bind
+  // of another run may carry it.
+  if (dir === owned) await settleResume($, dir)
   if (isCoordinator && isReadCoord && dir !== owned && await keepsOwnedRun($, owned, dir)) return result
   const binds = isCoordinator && claimsRun(c, isReadCoord, owned) && dir !== owned
   // Nor a run outside this session's project: a run made by hand in a temporary folder made a session that only
@@ -4660,7 +4701,8 @@ export const register: Register = on => {
     // A load the last session started is not this one's, even for the same run.
     boardNavigation++
     diffAsked++
-    sawSwarmCommand = isResumeAsked = false
+    sawSwarmCommand = false
+    resumeAsked = undefined
     pluginBoardScript = normalizePath(`${$.plugin.root}/skills/swarm/scripts/board.py`)
     forgetKills()
     talk = browsed = undefined
@@ -5986,7 +6028,8 @@ export const register: Register = on => {
     // A load the last session started is not this one's, even for the same run.
     boardNavigation++
     diffAsked++
-    sawSwarmCommand = isResumeAsked = false
+    sawSwarmCommand = false
+    resumeAsked = undefined
     talk = browsed = undefined
     isCoordinatorBusy = false
     activeCoordinatorTurnId = undefined
@@ -6175,7 +6218,8 @@ export const register: Register = on => {
     if (/^(?:swarm:)?swarm$/.test(e.command)) {
       sawSwarmCommand = true
       // Only the command's own arguments say resume: the skill started any other way never takes a run over.
-      isResumeAsked = RESUME_ARGS.test(e.args ?? '')
+      const args = e.args ?? ''
+      resumeAsked = RESUME_ARGS.test(args) ? { run: resumedRunName(args) } : undefined
       killedRun = ''
       if (!owedCompaction?.milestone) owedCompaction = undefined
     }
