@@ -39,7 +39,13 @@ export const runsNamed = (prompt: string) => {
  * without them and without arithmetic, when it has any. `unread`: a substitution in it never closes, so what it runs
  * is not in `inner`.
  */
-export type Statement = { text: string; piped: boolean; next: '&&' | '||' | ';' | ';;' | ';&' | '|' | '&' | ''; inner?: string[]; plain?: string; unread?: true }
+export type Statement = {
+  text: string; piped: boolean; next: '&&' | '||' | ';' | ';;' | ';&' | '|' | '&' | ''; inner?: string[]; plain?: string; unread?: true
+  /** The bodies of the heredocs it reads, which a shell reading its input runs as its script. */
+  docs?: string[]
+  /** Whether a heredoc body it reads is unquoted and holds a `$` or backquote the shell expands. */
+  docExpands?: true
+}
 
 /**
  * The longest command any reader here takes, in UTF-16 code units (`String.length`, the unit the host's string is
@@ -303,6 +309,9 @@ const heredocsEnd = (command: string, pos: number, pending: Heredoc[], inParen =
   return pos
 }
 
+// A `$` or backquote an unquoted heredoc expands: one no backslash escapes. Matches "rm $F", "a `b`"; rejects "rm \\$F" and "rm a".
+// https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5C%5C%29%5B%24%60%5D&flags=gm&testString=rm%20%24F%0Aa%20%60b%60%0Arm%20%5C%24F%0Arm%20a
+const HEREDOC_EXPANDS = /(?<!\\)[$`]/
 /** The `$(…)` and backtick bodies in the text of an unquoted heredoc, where nothing but a backslash quotes. */
 const heredocSubstitutions = (body: string): string[] => {
   const found: string[] = []
@@ -689,6 +698,9 @@ function statementsOf(command: string): Statement[] {
           // The shell runs what an unquoted heredoc's body substitutes: it belongs to the statement that reads it.
           const ran = heredoc.quoted ? [] : heredocSubstitutions(text)
           if (ran.length > 0) (owner.inner ??= []).push(...ran)
+          // A shell that reads its input runs the body as its script (`bash <<'EOF'`): kept for the readers.
+          ;(owner.docs ??= []).push(text)
+          if (!heredoc.quoted && HEREDOC_EXPANDS.test(text)) owner.docExpands = true
         }
         start = i + 1
       }
@@ -1121,7 +1133,20 @@ export function withoutRedirects(words: readonly string[]): { words: string[]; f
   return fed === undefined ? { words: kept } : { words: kept, fed }
 }
 
-export const SHELLS = /^(?:ba|da|k|z)?sh$/
+// The shells that run a `-c` script, a script file or their input: sh, bash, rbash, dash, ash, ksh, mksh, pdksh, lksh,
+// oksh, zsh, yash, posh, csh, tcsh, fish. Rejects "ssh", "push" and "finish".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Ar%3Fba%7Cd%3Fa%7C%28%3F%3Amk%7Cpdk%7Clk%7Cok%7Ck%29%7Cz%7Cya%7Cpo%7Ct%3Fc%7Cfi%29%3Fsh%24&flags=gm&testString=sh%0Abash%0Arbash%0Adash%0Aash%0Aksh%0Amksh%0Azsh%0Ayash%0Atcsh%0Acsh%0Afish%0Assh%0Apush%0Afinish
+export const SHELLS = /^(?:r?ba|d?a|(?:mk|pdk|lk|ok|k)|z|ya|po|t?c|fi)?sh$/
+/** The script `su`'s words after its name hand to a shell (`-c x`, `-lc x`, `--command=x`), or undefined. */
+export function suCommand(args: readonly string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i]!
+    if (word === '--') return undefined
+    if (word.startsWith('--command=')) return word.slice('--command='.length)
+    if (word === '--command' || /^-[a-z]*c$/.test(word)) return args[i + 1] ?? ''
+  }
+  return undefined
+}
 /**
  * What a shell's words after its name run: the program `-c` gives (`code`, with the operands after it, which the
  * program may run as `$1`), a script file, or its input (`stdin`). `-o`, `-O` and `--rcfile` take a value, so
@@ -1223,7 +1248,7 @@ function listScripts(command: string): string[] {
         if (budget < 0) return
         const name = word.replace(/^.*\//, '')
         const isShell = SHELLS.test(name)
-        if (!isShell && name !== 'eval' && name !== 'watch' && name !== 'flock') return
+        if (!isShell && name !== 'eval' && name !== 'watch' && name !== 'flock' && name !== 'su') return
         // The words after a launcher, copied only for a launcher and charged to the budget: copied for every word,
         // thirty thousand inert words made hundreds of millions of entries the budget never saw.
         budget -= words.length - k
@@ -1234,6 +1259,11 @@ function listScripts(command: string): string[] {
           // The program, and the operands after it, which it may run as `$1`.
           if (shell.code !== undefined) for (const code of [shell.code, ...shell.operands]) walk(code, depth + 1)
           else if (shell.stdin && shell.fed !== undefined) walk(shell.fed, depth + 1)
+          // A heredoc it reads is its script, whatever its quoting: an unquoted one's expansions are refused apart.
+          else if (shell.stdin) for (const doc of statement.docs ?? []) walk(doc, depth + 1)
+        } else if (name === 'su') {
+          const script = suCommand(after)
+          if (script !== undefined) walk(script, depth + 1)
         } else if (name === 'eval') walk(after.join(' '), depth + 1)
         else if (name === 'watch') walk(watchCommand(after), depth + 1)
         else if (name === 'flock') {

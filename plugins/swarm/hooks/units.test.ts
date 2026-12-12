@@ -3623,12 +3623,68 @@ test('bashWriteTargets: a command named only when the line runs is unnamed, what
     ['X=$(pwd) make', [], false], ['python3 x.py "$A"', [], false], ['echo $(date) > out', ['/project/out'], false],
     ['if [ -n "$X" ]; then rm a; fi', ['/project/a'], false], ['case $X in a) rm a;; esac', ['/project/a'], false],
     ['git commit -m "$M"', [], false], ['git -c "a=$B" status', [], false], ["eval 'rm a'", ['/project/a'], false],
-    ["bash -c 'rm \"$1\"' _ a", [], true], ['find src -name "$N" -delete', ['/project/src'], false], ['flock /tmp/l rm a', ['/project/a'], false],
+    ["bash -c 'rm \"$1\"' _ a", [], true], ["bash -c 'echo \"$1\"' _ a", [], false], ['find src -name "$N" -delete', ['/project/src'], false], ['flock /tmp/l rm a', ['/project/a'], false],
     ['rm "$F"', [], true], ['git rm "$F"', [], true]] as const) {
     const got = bashWriteTargets(command, '/project')
     expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
     expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', unreadable])
     expect([command, 'targets', got.targets]).toEqual([command, 'targets', targets])
+  }
+})
+
+// Bug hunt findings 4, 7 and 8 on the merged guard (2026-12-12).
+test('bashWriteTargets: a heredoc handed to a shell is its script, literal or refused when expanded', () => {
+  for (const command of ["bash <<'EOF'\nrm /tmp/o/a.ts\nEOF", 'bash <<EOF\nrm /tmp/o/a.ts\nEOF', "sh <<'EOF'\nrm /tmp/o/a.ts\nEOF",
+    "bash -s <<'EOF'\nrm /tmp/o/a.ts\nEOF", "ash <<'EOF'\nrm /tmp/o/a.ts\nEOF"]) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', ['/tmp/o/a.ts']])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+  }
+  for (const command of ['bash <<EOF\nrm $F\nEOF', 'sh <<EOF\n`echo rm` a\nEOF']) {
+    expect([command, 'unnamed', bashWriteTargets(command, '/project').unnamed]).toEqual([command, 'unnamed', 'expanded'])
+  }
+  // Controls: a quoted heredoc's `$` is the script's own, an escaped one is text, and a heredoc fed to cat is only text.
+  for (const [command, targets] of [["bash <<'EOF'\necho $X\nEOF", []], ['bash <<EOF\necho \\$X\nEOF', []],
+    ['cat <<EOF > out\n$X rm a\nEOF', ['/project/out']]] as const) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', targets])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+  }
+})
+
+test('bashWriteTargets: every shell, su -c, a multi-call binary and a git alias set on the line are read or refused', () => {
+  for (const shell of ['ash', 'mksh', 'fish', 'tcsh', 'csh', 'yash', 'rbash']) {
+    const literal = `${shell} -c 'rm /tmp/o/a.ts'`
+    expect([literal, bashWriteTargets(literal, '/project').targets]).toEqual([literal, ['/tmp/o/a.ts']])
+    const built = `${shell} -c "$CMD"`
+    expect([built, bashWriteTargets(built, '/project').unnamed]).toEqual([built, 'expanded'])
+  }
+  for (const command of ['env ash -c "$CMD"', 'su root -c "$CMD"', 'sudo su -c "$CMD"', 'su -lc "rm $F"']) {
+    expect([command, bashWriteTargets(command, '/project').unnamed]).toEqual([command, 'expanded'])
+  }
+  expect(['su literal', bashWriteTargets("su root -c 'rm /tmp/o/a.ts'", '/project').targets]).toEqual(['su literal', ['/tmp/o/a.ts']])
+  for (const command of ["git -c alias.x='!rm x' x", 'git -c Alias.X="$CMD" x', 'git --config-env=alias.x=V x']) {
+    expect([command, bashWriteTargets(command, '/project').unnamed]).toEqual([command, 'defined'])
+  }
+  const busybox = bashWriteTargets('busybox rm x', '/project')
+  expect(['busybox unreadable', busybox.unreadable]).toEqual(['busybox unreadable', true])
+  // Controls: no applet, another git setting, ssh's remote command and a word ending in sh are no shell or alias.
+  for (const command of ['busybox --list', 'git -c core.editor=vi status', 'ssh host ls', 'finish x', 'su -']) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+  }
+})
+
+test('bashWriteTargets: `()` as an operand is no function definition; a definition with a space before it still is', () => {
+  for (const command of ['echo "()"', 'grep "()" file.ts', 'diff "()" x', "grep '()' -r src"]) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+  }
+  for (const command of ['f () { rm /tmp/o/a.ts; }', 'f () ( rm /tmp/o/a.ts )']) {
+    expect([command, bashWriteTargets(command, '/project').targets]).toEqual([command, ['/tmp/o/a.ts']])
   }
 })
 

@@ -2,7 +2,7 @@
 // as the shell runs it. Needs the engine only for the file system and git.
 import type { EngineInterface } from 'claude-code'
 
-import { ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMAND_CAP, COMMITTING, isOverlong, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, QUOTED_CHAR, QUOTED_LITERALS, guardedQuoteEnd, RUNNERS, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, STARTUP_ENV, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
+import { ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMAND_CAP, COMMITTING, isOverlong, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, QUOTED_CHAR, QUOTED_LITERALS, guardedQuoteEnd, RUNNERS, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, suCommand, STARTUP_ENV, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
 import { pathCovers, type Roster } from './roster'
 
 export function normalizePath(p: string): string {
@@ -1660,9 +1660,36 @@ function handsOnScript(words: readonly string[], at: number, fed: string | undef
   const wrapperScript = (wrapper: string, option: RegExp): boolean =>
     words.some((word, k) => k <= at && baseName(word) === wrapper && words.slice(k + 1).some(after => option.test(after)))
   if (wrapperScript('flock', FLOCK_COMMAND) || wrapperScript('env', ENV_SPLIT)) return true
+  if (name === SU_COMMAND) return suCommand(rest) !== undefined
   if (!SHELLS.test(name)) return false
   const launch = shellLaunch(rest)
   return launch.code !== undefined || (launch.stdin && fed !== undefined)
+}
+// The command that hands its `-c` script to the target user's shell.
+const SU_COMMAND = 'su'
+/**
+ * Whether the statement WORDS, whose command is at AT, is a shell reading its input from a heredoc (STMT's `docs`)
+ * whose body the shell expands: `bash <<EOF` with `rm $F` in it. A quoted heredoc (`<<'EOF'`) is literal, read as a script.
+ */
+function expandsHeredocScript(stmt: Statement, words: readonly string[], at: number, fed: string | undefined): boolean {
+  if (!stmt.docExpands || fed !== undefined || !SHELLS.test(baseName(words[at]))) return false
+  return shellLaunch(words.slice(at + 1)).stdin
+}
+// Multi-call binaries, whose first operand names the command they run: `busybox rm x`.
+const MULTICALL: ReadonlySet<string> = new Set(['busybox', 'toybox'])
+/** Whether WORDS, whose command is at AT, run a multi-call binary's command, which no reader here takes apart. */
+const runsMulticall = (words: readonly string[], at: number): boolean =>
+  MULTICALL.has(baseName(words[at])) && words.slice(at + 1).some(word => !word.startsWith('-'))
+// A git setting that defines an alias, which may run any command (`!rm x`): "alias.x=…", "Alias.X=…".
+// https://regex101.com/?flavor=javascript&regex=%5Ealias%5C.&flags=gim&testString=alias.x%3D!rm%20x%0AAlias.X%3Dy%0Acore.editor%3Dvi
+const GIT_ALIAS = /^alias\./i
+/** Whether git's words WORDS (its command at AT) define an alias with `-c` or `--config-env` before the subcommand. */
+function definesGitAlias(words: readonly string[], at: number): boolean {
+  if (baseName(words[at]) !== GIT_COMMAND) return false
+  const rest = words.slice(at + 1)
+  const end = gitSubcommandIndex(rest)
+  return rest.slice(0, end).some((word, k) => (word === '-c' || word === CONFIG_ENV ? GIT_ALIAS.test(rest[k + 1] ?? '')
+    : word.startsWith(`${CONFIG_ENV}=`) && GIT_ALIAS.test(word.slice(CONFIG_ENV.length + 1))))
 }
 /**
  * Why a statement's command is read nowhere: `expanded`, its name is built when the line runs (`runsUnnamed`);
@@ -1676,7 +1703,8 @@ export type UnnamedCommand = 'expanded' | 'defined'
  */
 function runsUnnamed(stmt: Statement, words: readonly string[], fed: string | undefined): boolean {
   const at = executableIndex(words)
-  return namedWhenRun(words, at) || (handsOnScript(words, at, fed) && expandingSigns(stmt.text, EXPANDING).size > 0)
+  return namedWhenRun(words, at) || (handsOnScript(words, at, fed) && expandingSigns(stmt.text, EXPANDING).size > 0) ||
+    expandsHeredocScript(stmt, words, at, fed)
 }
 // A function's head as its first word: "f()", "f(){", "f()(", "a.b-c()"; rejects "f", "()" and "x=f()".
 // https://regex101.com/?flavor=javascript&regex=%5E%5B%5E%3D%28%29%5D%2B%5C%28%5C%29&flags=gm&testString=f%28%29%0Af%28%29%7B%0Af%28%29%28%0Aa.b-c%28%29%0Af%0A%28%29%0Ax%3Df%28%29
@@ -1687,9 +1715,19 @@ const FUNCTION_PARENS = '()'
 // "function f() "; rejects "f a", "x=f() " and "echo f()".
 // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Afunction%5Cs%2B%5B%5E%5Cs%28%29%7B%7D%3B%26%7C%3C%3E%5D%2B%28%3F%3A%5Cs%2A%5C%28%5Cs%2A%5C%29%29%3F%7C%5B%5E%5Cs%3D%28%29%7B%7D%3B%26%7C%3C%3E%5D%2B%5Cs%2A%5C%28%5Cs%2A%5C%29%29%5Cs%2A&flags=gm&testString=f%28%29%20%7B%20rm%20a%0Af%20%28%29%20%28%20rm%20a%20%29%0Afunction%20f%20%7B%20rm%20a%0Afunction%20f%28%29%20%7B%20rm%20a%0Af%20a%0Ax%3Df%28%29%20%7B%0Aecho%20f%28%29
 const FUNCTION_DEFINITION = /^(?:function\s+[^\s(){};&|<>]+(?:\s*\(\s*\))?|[^\s=(){};&|<>]+\s*\(\s*\))\s*/
-/** Whether WORDS, whose command is at AT, define a shell function: "f()", "f(){", "f ()", "function f". */
-const definesFunction = (words: readonly string[], at: number): boolean =>
-  words[at] === 'function' || FUNCTION_NAME_HEAD.test(words[at] ?? '') || Boolean(words[at + 1]?.startsWith(FUNCTION_PARENS))
+// What opens a function's body after its head: a brace group or a subshell.
+const FUNCTION_BODY = /^[{(]/
+/**
+ * Whether WORDS, whose command is at AT, define a shell function: "f()", "f(){", "function f", or "f ()" when the
+ * statement's TEXT (unwrapped, as typed) is a definition head with a body after it. `grep "()" a.ts` and `echo "()"`
+ * hold `()` as an operand only, quoted, and are no definition.
+ */
+function definesFunction(words: readonly string[], at: number, text: string): boolean {
+  if (words[at] === 'function' || FUNCTION_NAME_HEAD.test(words[at] ?? '')) return true
+  if (!words[at + 1]?.startsWith(FUNCTION_PARENS)) return false
+  const head = FUNCTION_DEFINITION.exec(text)
+  return head !== null && FUNCTION_BODY.test(text.slice(head[0].length))
+}
 // The variables through which Bash takes a function or an alias from its environment or a plain assignment:
 // "BASH_FUNC_f%%=() { … }", "BASH_ALIASES[r]=rm"; rejects "MY_BASH_ALIASES" and "BASH_ENV".
 // https://regex101.com/?flavor=javascript&regex=%5CbBASH_%28%3F%3AFUNC_%7CALIASES%5Cb%29&flags=gm&testString=BASH_FUNC_f%25%25%3D%28%29%20%7B%20rm%20a%3B%20%7D%0ABASH_ALIASES%5Br%5D%3Drm%0AMY_BASH_ALIASES%0ABASH_ENV
@@ -2385,10 +2423,12 @@ function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Writte
   if (runsUnnamed(stmt, words, fed)) return UNNAMED.expanded
   if (definesCommand(stmt.text, words)) return UNNAMED.defined
   const at = executableIndex(words)
+  if (definesGitAlias(words, at)) return UNNAMED.defined
   // A function's body runs where its call does, which only a later statement of this line can be: read it here.
-  if (definesFunction(words, at)) return functionBodyWrites(stmt, dirs, tmpDir)
+  if (definesFunction(words, at, closesAfter(unwrap(stmt.text, true).text).text.trimStart())) return functionBodyWrites(stmt, dirs, tmpDir)
   const trap = trapScript(withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text)).words, at)
   if (trap !== undefined) return trapWrites(trap, tmpDir)
+  if (runsMulticall(words, at)) return NOTHING_READ
   const redir = scanRedirectTargets(stmt.text)
   if (redir.unreadable) return NOTHING_READ
   const redirected = wordsWrite(redir.targets, dirs, tmpDir)
