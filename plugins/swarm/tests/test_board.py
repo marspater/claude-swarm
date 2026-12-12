@@ -8319,6 +8319,23 @@ class GateBoardTests(unittest.TestCase):
         assert retired == ["m1"]
         assert st3["members"]["m1"]["gate"]["state"] == "infrastructure"
 
+    def test_gate_file_refuses_a_member_name_that_would_leave_the_run_folder(self):
+        d, _project, _git = self._git_project()
+        module = board_module()
+        for bad in ("../victim", "a/b", "..", "", "sub/../victim"):
+            with self.assertRaisesRegex(ValueError, "does not name a gate file"):
+                module.gate_file(d, module.GATE_RUNNING_PREFIX, bad, module.JSON_EXT)
+        # A roster naming a path reaches no gate file, and nothing outside the run is opened or removed for it.
+        victim = os.path.join(os.path.dirname(d), "victim.json")
+        with open(victim, "w", encoding="utf-8") as f:
+            json.dump({"token": "tok", "member": "../victim"}, f)
+        roster = {"members": {"../victim": {"gate": {"state": "running", "token": "tok"}}}}
+        with self.assertRaisesRegex(ValueError, "does not name a gate file"):
+            module.stop_gate(d, roster, "../victim", "killed")
+        self.assertTrue(os.path.exists(victim))
+        with open(victim, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"token": "tok", "member": "../victim"})
+
     def test_gate_verify_died_running_kills_its_command(self):
         d, project, git = self._git_project()
         self._queued_gate(d, project, git)

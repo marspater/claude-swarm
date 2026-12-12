@@ -7712,6 +7712,39 @@ class M4VerifyTests(unittest.TestCase):
             prev_rec.pop("symlink_digest", None)
             self.assertFalse(verify.unchanged_since(proj_l, "isolated", prev_rec, prev_rec, prev_rec["commit"], {}))
 
+    def test_symlink_fingerprint_refuses_a_recorded_name_that_names_a_path_out_of_the_project(self):
+        """A name read back from a run's records is one folder name in the project: a path is refused, never followed,
+        so no fingerprint ever answers for a folder the run does not hold."""
+        sys.path.insert(0, str(SCRIPTS))
+        import verify  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as temp:
+            proj, outside = Path(temp) / "proj", Path(temp) / "outside"
+            (proj / "node_modules").mkdir(parents=True)
+            outside.mkdir()
+            (outside / "secret.txt").write_text("secret\n")
+            one = verify.symlink_digest(["node_modules"], proj)
+            self.assertEqual(verify.symlink_digest(["node_modules"], proj), one)
+            for escaped in ("../outside", str(outside), "node_modules/../outside"):
+                with self.assertRaisesRegex(ValueError, "is not one folder name"):
+                    verify.symlink_digest([escaped], proj)
+
+    def test_the_fingerprint_answers_nothing_about_a_path_outside_the_folder_it_walks(self):
+        """One answer covers a path that is missing and one that lies outside the walked folder, so no failure kind
+        and no folder the run does not hold can be told apart."""
+        sys.path.insert(0, str(SCRIPTS))
+        import verify  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as temp:
+            dep, outside = Path(temp) / "dep", Path(temp) / "outside"
+            dep.mkdir()
+            outside.mkdir()
+            (dep / "f.txt").write_text("x\n")
+            (outside / "f.txt").write_text("x\n")
+            self.assertIsNotNone(verify._stat_follow(dep / "f.txt", dep))
+            self.assertIsNone(verify._stat_follow(outside / "f.txt", dep))
+            self.assertIsNone(verify._stat_follow(dep / "missing.txt", dep))
+
 
 if __name__ == "__main__":
     unittest.main()
