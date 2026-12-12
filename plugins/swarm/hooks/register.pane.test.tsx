@@ -31,6 +31,29 @@ test('the pane counts what it drew into the run events a second at a time, with 
   await ui.unmount()
 })
 
+test('a card with nothing else to say names its state: what a working member is doing, and where a retired one ended', async ($, on) => {
+  const members = {
+    coordinator: { role: 'coordinator', last_read_seq: 0 },
+    parser: { role: 'worker', id: 'a1', last_read_seq: 0 },
+    old: { killed: '1', why: 'milestone m1 accepted', retired_at: 3, last_read_seq: 0 },
+  }
+  const { answer, board } = owning(on, { board: () => BOARD, roster: () => JSON.stringify({ title: 'Demo', members }) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await toolCall($, { tool: 'Read', file_path: '/project/a.ts', agentId: 'a1' })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-members' })
+  // The worker's last call was a read; the retired member keeps the post count and the reason the roster recorded.
+  expect(await ui.find({ type: 'Text', text: /^reading code$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^retired after #3 \(milestone m1 accepted\)$/ })).toBeDefined()
+  await ui.unmount()
+})
+
 test('the pane draws the board, the members and the graph', async ($, on) => {
   // Nothing sits beneath the plugin: each hook here stands for the engine.
   on('command.register', () => ({ value: { command: 'swarm-board' } }))

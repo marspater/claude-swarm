@@ -482,6 +482,9 @@ export type Roster = Record<
     checks_held?: string
     id?: string
     killed?: string
+    /** Why it was retired, and the post count the roster had at that moment (`board.py` writes both). */
+    why?: string
+    retired_at?: number
     /** The members whose READY it waits for, comma-separated. */
     depends?: string
     after?: string
@@ -869,6 +872,9 @@ export function parse(
       ...(member.checks_held === '1' ? { checks_held: '1' as const } : {}),
       ...(isZombie ? { isZombie: true as const } : {}),
       ...(Array.isArray(member.spent_as) ? { spentAs: member.spent_as.filter((key): key is string => typeof key === 'string') } : {}),
+      ...(positive(member.retired_at) > 0 ? { retiredAt: Number(member.retired_at) } : {}),
+      ...(typeof member.why === 'string' && member.why.trim() !== '' ? { why: clean(member.why) } : {}),
+      ...(positive(member.last_nudged_seq) > 0 ? { lastNudged: Number(member.last_nudged_seq) } : {}),
       // The board counts over its whole journal; the posts read here are only the newest of a long board.
       unread: report?.unread ? countIn(report.unread, name) : counts(name).unread,
       posts: report?.sent ? countIn(report.sent, name) : counts(name).sent,

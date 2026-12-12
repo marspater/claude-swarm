@@ -190,6 +190,11 @@ export type Member = {
   isZombie?: boolean
   /** The usage keys of the addresses it ran under before its current one: its spend is theirs and its current key's. */
   spentAs?: string[]
+  /** The post count the roster had when it was retired (`retired_at`), and why it was retired. */
+  retiredAt?: number
+  why?: string
+  /** The post that last woke it (`last_nudged_seq`): the card says what it was woken for. */
+  lastNudged?: number
   unread: number
   posts: number
 }

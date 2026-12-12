@@ -1,7 +1,7 @@
 import type { EngineInterface } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 import { keepClosingNow } from './handback'
-import type { Milestone, MilestoneBoundary, Policy, Post } from '../types'
+import type { MemberStatus, Milestone, MilestoneBoundary, Policy, Post } from '../types'
 import { filterAdvisor } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
@@ -13,7 +13,7 @@ import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicato
 import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorSpent, checkLabel, checkOf, contextStop, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
-import { attentionSentence, formatAttentionKind, pauseLine, statusLabel } from './text'
+import { attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, STATUS_LINES } from './text'
 import { asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, time: '2026-11-16T14:03:22+0100' })
@@ -812,6 +812,24 @@ test('rtk bypass hands the command after it to the readers, and any other rtk wo
   expect(actsAsAnother('rtk bypass grep -rn start_check skills/swarm/scripts/board.py', 'parser', worker)).toBeUndefined()
   // one that runs the board through it is still refused: a wrapper in the name is never guessed at
   expect(actsAsAnother('rtk bypass python3 /p/board.py /project/.swarm/demo approve accept', 'parser', worker)).toContain('checked only when')
+})
+
+test('a card with nothing else to say names the member\'s state, and a working one what it is doing', () => {
+  // Every state the roster gives a member has a line: the row under "owns …" is never blank.
+  const statuses: MemberStatus[] = ['coordinating', 'idle', 'working', 'waiting', 'not in session', 'not started', 'failed', 'stopped', 'unreachable', 'killed', 'closed']
+  for (const status of statuses) expect([status, statusLine(status)]).toEqual([status, STATUS_LINES[status]])
+  // A working member says what its last tool call was doing, and the post that woke it.
+  for (const [mood, words] of Object.entries(MOOD_LINES)) expect([mood, statusLine('working', { mood })]).toEqual([mood, words])
+  expect(statusLine('working')).toBe('working')
+  expect(statusLine('working', { mood: 'sleep' })).toBe('working')
+  expect(statusLine('working', { mood: 'verify', nudged: 38 })).toBe('running checks · since #38')
+  // A retired member says where its work ended and why, as the roster kept them.
+  expect(statusLine('killed')).toBe('retired')
+  expect(statusLine('killed', { retiredAt: 12 })).toBe('retired')
+  expect(statusLine('killed', { why: 'milestone m1 accepted' })).toBe('retired (milestone m1 accepted)')
+  expect(statusLine('killed', { retiredAt: 12, why: 'milestone m1 accepted' })).toBe('retired after #12 (milestone m1 accepted)')
+  // A state this does not know says nothing rather than something wrong.
+  expect(statusLine('something else')).toBe('')
 })
 
 test('F23: a question mark before a long run of blanks is read in linear time', () => {

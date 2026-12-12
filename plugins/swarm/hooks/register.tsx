@@ -8,7 +8,7 @@ import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME,
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
-import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, type PauseContext, type PauseLineKey } from './text'
+import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
@@ -7525,6 +7525,15 @@ export const register: Register = on => {
         const planLine = isCoordinator ? `owns the run · ${counted(shown.members.filter(other => other.role !== 'coordinator').length, 'member')}` : plan
         const own = isCoordinator && !member.detail && !shown.isClosed ? coordinatorStatus(shown, isDriven) : undefined
         const detail = own?.detail ?? member.detail
+        // The state's own words where the roster has none (never written back into `member.detail`): the row under
+        // "owns …" is never blank. The mood is the one the member's last tool call set, read at this redraw.
+        const fallbackDetail = detail === '' ? statusLine(effectiveStatus, {
+          mood: moods.get(isCoordinator ? 'coordinator' : member.id ?? ''),
+          nudged: member.lastNudged,
+          retiredAt: member.retiredAt,
+          why: member.why,
+        }) : ''
+        const shownDetail = detail || fallbackDetail
 
         // The coordinator's conversation is this session's main one, and only for a run it drives or drove.
         const canOpenTalk = member.role === 'coordinator' ? hasMainTalk : member.id !== undefined && member.status !== 'killed'
@@ -7568,13 +7577,13 @@ export const register: Register = on => {
         // Rich surfaces render an exact 2-line context block (padded with non-breaking space when fewer)
         // and place detail/verdict aligned opposite the action pills in the footer so every card border shares
         // the exact same compact height as @coordinator across all window widths.
-        const detailInBody = Boolean(detail) && showCoordinatorUnavailable
-        const showFooterDetail = HeaderArt !== undefined && Boolean(detail) && !detailInBody
+        const detailInBody = Boolean(shownDetail) && showCoordinatorUnavailable
+        const showFooterDetail = HeaderArt !== undefined && Boolean(shownDetail) && !detailInBody
         const handoverFile = typeof member.handover === 'number' && member.handover > 0
           ? `${shown.dir}/handovers/${member.name}-${member.handover}.json`
           : undefined
         const contextRows: { key: string; text: string; color?: typeof detailColor; dim?: boolean; tabular?: boolean }[] = []
-        if (detailInBody) contextRows.push({ key: 'detail', text: detail, color: detailColor, dim: member.status === 'closed' && detailColor === undefined })
+        if (detailInBody) contextRows.push({ key: 'detail', text: shownDetail, color: detailColor, dim: member.status === 'closed' && detailColor === undefined })
         if (member.status !== 'killed' && planLine) contextRows.push({ key: 'plan', text: planLine, dim: true })
         if (last !== undefined) contextRows.push({ key: 'last', text: `#${last.seq}${summaryLines ? `  ${summaryLines}` : ''}`, dim: true, tabular: true })
         const bodyLimit = handoverFile ? 1 : 2
@@ -7584,10 +7593,10 @@ export const register: Register = on => {
         const footerStatus = showFooterDetail ? (
           <Box key={`detail-${member.name}`} flexDirection="row" alignItems="center" columnGap="xs" flexShrink={1} minWidth={0}>
             <Box flexShrink={0}>
-              <HeaderArt source={semanticIcon(detailIcon)} alt={detail} width={12} height={12} />
+              <HeaderArt source={semanticIcon(detailIcon)} alt={shownDetail} width={12} height={12} />
             </Box>
             <Text size="caption" weight="semibold" color={detailColor} dimColor={member.status === 'closed' && detailColor === undefined} wrap="truncate-end">
-              {detail}
+              {shownDetail}
             </Text>
           </Box>
         ) : showCoordinatorUnavailable ? (
@@ -7654,6 +7663,7 @@ export const register: Register = on => {
                 {`#${last.seq}${summaryLines ? `  ${summaryLines}` : ''}`}
               </Text>
             )}
+            {!HeaderArt && fallbackDetail !== '' && <Text size="caption" dimColor wrap="truncate-end">{fallbackDetail}</Text>}
             {!HeaderArt && handoverFile && (
               <Box flexDirection="row" columnGap="xs" alignItems="center">
                 <Link href={`file://${encodeURI(handoverFile)}`} label={`handover ${member.handover}`} />
