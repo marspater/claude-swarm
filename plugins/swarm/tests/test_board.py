@@ -3333,7 +3333,7 @@ class BoardRegressions(unittest.TestCase):
                      "## Compaction", "Peak coordinator context: 180,000 tokens.", "failed: stopped for this session (route: command)",
                      "The conversation was never compacted; 1 attempt(s) failed.",
                      "## Refusals", "| @w | Bash | 2 | no commits here |", "| @w | Agent | 1 | limit |",
-                     "charge not reported by the host", "1 call(s) carry no usage"):
+                     "charge not reported by the host", "1 call(s) by @w carry no usage"):
             assert part in report, (part, report)
         assert report.index("| @w | Bash | 2 |") < report.index("| @w | Agent | 1 |")
         assert "`refused`" not in report and "`wake`" in report, report
@@ -3345,6 +3345,35 @@ class BoardRegressions(unittest.TestCase):
         run(d, "event", "compaction", json.dumps({"stage": "done"}))
         with open(run(d, "export").strip(), encoding="utf-8") as f:
             assert "The conversation was compacted (1 done); 1 attempt(s) failed." in f.read()
+
+    def test_an_advisor_on_the_members_own_model_says_why_it_carries_no_charge(self):
+        # Seen live: an Opus member's 109-second Opus advisor call exported as "0 | 0 | charge not reported by the
+        # host", which blamed the host for a merge it cannot undo — the host keys its usage by model id, so a call on
+        # the member's own model shares that model's one entry with the member's own tokens.
+        d = self.init_run()
+        run(d, "member", "w", "id=agent-w")
+        key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
+        run(d, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-5")
+        run(d, "event", "advisor", json.dumps({"member": "w", "model": "claude-opus-5-5", "seconds": 108.6,
+                                               "usage": "not reported"}))
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            report = f.read()
+        assert "| @w | 1 | 109 | 0 | claude-opus-5-5 | - | - | counted in its own model's total |" in report, report
+        assert "- 1 call(s) by @w carry no charge of their own: the advisor answered on claude-opus-5-5, the model" in report, report
+        assert "the advisorModel setting" in report, report
+        assert "charge not reported by the host" not in report, report
+        # A host that reported no per-agent usage is another reason, and the words name that one, not the merge.
+        other = self.init_run("elsewhere")
+        run(other, "member", "w", "id=agent-w")
+        run(other, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-5")
+        run(other, "event", "advisor", json.dumps({"member": "w", "model": "claude-fable-5-2", "seconds": 41,
+                                                   "usage": "not reported"}))
+        with open(run(other, "export").strip(), encoding="utf-8") as f:
+            text = f.read()
+        assert "| @w | 1 | 41 | 0 | claude-fable-5-2 | - | - | charge not reported by the host |" in text, text
+        assert "the host reported none for them" in text, text
+        assert "Claude Code 2.1.334" in text, text
+        assert "counted in its own model's total" not in text, text
 
     def test_stats_lists_every_run_read_only_and_survives_an_unreadable_one(self):
         runs = [self.init_run("a")]
