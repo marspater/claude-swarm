@@ -634,6 +634,8 @@ PROTECTED_ROOT_FILES = {
 CHECKS_WAITER, CHECKS_RUNNING = ".checks-waiter", ".checks-running.json"
 GATE_WAITER_PREFIX, GATE_RUNNING_PREFIX, JSON_EXT = ".gate-waiter-", ".gate-running-", ".json"
 LIVE_CHECK = ("queued", "running")
+# The state a gate that passed ends in: what lets its worker's commit into a candidate.
+GATE_PASSED = "green"
 RERUNNABLE = ("timeout", "infrastructure")
 FAILING = ("exit", "signal", "output-limit", "failing-before")  # a result that is a code failure, as verify.py records it
 UNPOSTED = ("killed", "superseded")  # ends the board itself caused: whoever caused them knows
@@ -1219,8 +1221,11 @@ def gated_ready(d, state, member, revision):
     return gate_on(state) and bool(revision) and member.get("isolated") != "0" and plan_has_gates(d)
 
 
-def open_gates(state, posts):
-    """Members in readiness whose gate for that READY seq is still queued or running."""
+def open_gates(state, posts, live_only=False):
+    """Members in readiness whose gate for that READY seq has not passed: one still queued or running, one that found a
+    defect, and one that ended with nothing to judge (`timeout`, an infrastructure failure). Only a gate that actually
+    passed lets a commit into a candidate; the others wait for a new READY, which is a new gate. LIVE_ONLY is the pane's
+    list of gates still running, which is what it draws."""
     if not gate_on(state):
         return []
     members = state.get("members") or {}
@@ -1228,9 +1233,31 @@ def open_gates(state, posts):
     waiting = []
     for name, info in ready.items():
         gate_rec = (members.get(name) or {}).get("gate")
-        if isinstance(gate_rec, dict) and gate_rec.get("seq") == info.get("seq") and gate_rec.get("state") in LIVE_CHECK:
+        if not isinstance(gate_rec, dict) or gate_rec.get("seq") != info.get("seq"):
+            continue
+        current = gate_rec.get("state")
+        if current in LIVE_CHECK if live_only else current != GATE_PASSED:
             waiting.append(name)
     return waiting
+
+
+def gate_item(d, state, posts):
+    """attention's `gate` item: a gate that ended with nothing to judge, so its commit is in no candidate and the
+    member was told nothing it could act on. It stands until the member reports READY again (a new gate) or the run
+    closes; a gate that found a defect speaks through its NOT PASSED post and its findings instead."""
+    if d is None or not gate_on(state) or state.get("closed"):
+        return None
+    members = state.get("members") or {}
+    for name, info in readiness(members, posts).items():
+        gate_rec = (members.get(name) or {}).get("gate")
+        if not isinstance(gate_rec, dict) or gate_rec.get("seq") != info.get("seq") or gate_rec.get("state") not in RERUNNABLE:
+            continue
+        why = gate_rec.get("reason") or gate_rec.get("state")
+        return {"kind": "gate", "member": name, "seq": info.get("seq"),
+                "text": "@%s's gate on its READY ended %s: not a rejection of anyone's work, and its commit is in no "
+                        "candidate. Have it report READY again once the gate can run, or tell the user it cannot"
+                        % (name, why)}
+    return None
 
 
 def table_of(d):
@@ -3578,6 +3605,8 @@ def attention(state, posts, d=None):
                                       "Have them agree who changes what" % (name, peer, clash["seq"], ", ".join(clash["files"]))})
     if (checks := checks_item(d, state)):
         items.append(checks)
+    if (gate := gate_item(d, state, posts)):
+        items.append(gate)
     owed = state.get("owed_dispatch")
     if isinstance(owed, dict) and (owed.get("failed") or (d is not None and not waiter_running(d))):
         items.append({"kind": "dispatch", "member": COORDINATOR, "seq": 0,
@@ -3607,7 +3636,7 @@ def attention(state, posts, d=None):
     gates = [] if closed or not gate_on(state) else [
         {"member": name, "seq": g["seq"], "commit": g["commit"], "state": g["state"],
          "token": g["token"], "queued": g.get("queued"), "started": g.get("started")}
-        for name in open_gates(state, posts) for g in [members[name]["gate"]]]
+        for name in open_gates(state, posts, live_only=True) for g in [members[name]["gate"]]]
     policy = policy_of(state)
     rta = None if closed or d is None else ready_to_accept(d)
     coord_seen = (members.get(COORDINATOR) or {}).get("last_read_seq", 0)
@@ -5695,14 +5724,23 @@ def main(argv):
             for idx, r in enumerate(failing):
                 fid = "F%d" % (next_num + idx)
                 why = "exit %s" % r.get("exit") if r.get("reason") == "exit" else r.get("reason")
-                evidence = "%s gate `%s`: %s in %ss; log %s%s" % (
-                    r.get("class"), r.get("command"), why, r.get("seconds"), r.get("log"), failure_note(r))
+                # A command that already failed on the starting commit names that log too: it is the evidence.
+                start = r.get("start_log") if r.get("reason") == "failing-before" else None
+                baseline = " (the starting commit fails it too: log %s)" % start if start else ""
+                evidence = "%s gate `%s`: %s in %ss%s; log %s%s" % (
+                    r.get("class"), r.get("command"), why, r.get("seconds"), baseline, r.get("log"), failure_note(r))
                 cause = r.get("class") if r.get("class") in CAUSES else "compile"
                 raised.append({"id": fid, "evidence": evidence, "cause": cause, "revision": gate_rec.get("commit")})
                 lines.append("- %s: %s" % (fid, evidence))
             fids = [entry["id"] for entry in raised]
-            text = "NOT PASSED @%s: the gate on your READY #%s (commit %s) failed\n%s\nFix it, commit, and report READY again answering %s in answers." % (
-                name, gate_rec.get("seq"), str(gate_rec.get("commit") or "")[:12], "\n".join(lines), ", ".join(fids))
+            # A gate that fails on the commit the READY started from lands nothing whatever the member changes: the
+            # run cannot pass it, and only the coordinator (or the user) decides what happens to it.
+            baseline = [r for r in failing if r.get("reason") == "failing-before"]
+            fix = "Fix it, commit, and report READY again answering %s in answers." % ", ".join(fids)
+            land = ("%s %s on the commit your READY started from, so this READY cannot land whatever you change: tell the "
+                    "user." % (", ".join(fids), "fails" if len(baseline) == 1 else "fail"))
+            text = "NOT PASSED @%s: the gate on your READY #%s (commit %s) failed\n%s\n%s" % (
+                name, gate_rec.get("seq"), str(gate_rec.get("commit") or "")[:12], "\n".join(lines), land if baseline else fix)
             gate_mark = {"member": name, "seq": gate_rec.get("seq"), "commit": gate_rec.get("commit"),
                          "token": gate_rec.get("token"), "state": gate_rec.get("state")}
             fields = {"outcome": "fail", "rejects": [name], "findings": fids, "raised": raised,
@@ -5726,6 +5764,17 @@ def main(argv):
             post = post_message(COORDINATOR, text, to, save_roster=bool(stuck), told=False, **fields)
             posts.append(post)
 
+        def gate_unknown_post(name, gate_rec):
+            """The engine's notice of NAME's gate that ended with nothing to judge: not a rejection of anyone's work, and
+            the commit it gated is in no candidate. Addressed to the coordinator; NAME hears it too."""
+            why = gate_rec.get("reason") or gate_rec.get("state")
+            text = ("The gate on @%s's READY #%s (commit %s) ended %s: not a rejection of anyone's work, and the commit "
+                    "is in no candidate until a gate of it passes. Have @%s report READY again once the gate can run, or "
+                    "tell the user it cannot" % (name, gate_rec.get("seq"), str(gate_rec.get("commit") or "")[:12], why, name))
+            gate_mark = {"member": name, "seq": gate_rec.get("seq"), "commit": gate_rec.get("commit"),
+                         "token": gate_rec.get("token"), "state": gate_rec.get("state")}
+            posts.append(post_message(COORDINATOR, text, [COORDINATOR, name], told=False, gate=gate_mark))
+
         def publish_gate(name, token):
             """NAME's ended gate TOKEN, once: its NOT PASSED post, or the pass-through to the plan, then `published` on
             it. A waiter that dies first leaves it unpublished, and recovery starts one that publishes it."""
@@ -5736,11 +5785,20 @@ def main(argv):
             if (entry and not entry.get("killed") and isinstance(latest, dict) and latest.get("kind") == "ready"
                     and latest.get("seq") == gate_rec.get("seq")):
                 failing = [r for r in (gate_rec.get("results") or []) if isinstance(r, dict)
-                           and r.get("reason") in ("exit", "signal", "output-limit")] if gate_rec.get("state") == "code-failure" else []
-                if not failing:
+                       and r.get("reason") in FAILING] if gate_rec.get("state") == "code-failure" else []
+                told = any(isinstance(p.get("gate"), dict) and p["gate"].get("token") == token for p in posts)
+                # Only a gate that passed lets this worker's commit into a candidate. One that found a defect is that
+                # worker's NOT PASSED, and one that ended with nothing to judge (a timeout, a checkout that could not be
+                # made) is announced as that: it used to run the plan as if it had passed, and nobody heard of it.
+                current = gate_rec.get("state")
+                if current == GATE_PASSED:
                     run_plan(name)  # lets the lock go: state is read again below
-                elif not any(isinstance(p.get("gate"), dict) and p["gate"].get("token") == token for p in posts):
+                elif current in LIVE_CHECK:
+                    pass  # not ended: its waiter, or the recovery that started one, finishes it
+                elif failing and not told:
                     gate_failure_post(name, gate_rec, failing)
+                elif not told:
+                    gate_unknown_post(name, gate_rec)
             entry = state["members"].get(name)
             gate_rec = entry.get("gate") if isinstance(entry, dict) else None
             if isinstance(gate_rec, dict) and gate_rec.get("token") == token:
@@ -6809,8 +6867,11 @@ def main(argv):
             at = recovered.get("seq") if isinstance(recovered, dict) else None
             if type(at) is int and 1 <= at <= len(posts) and posts[at - 1]["agent"] == sender:
                 del state["recovered_post"]
+                # Saved here, not only on the path below: a plain post never saves the roster, and a record left in it
+                # outlives the post that ended the wait. Typed again later, the same words are then taken for the
+                # recovered post and print its number while nothing is posted.
+                save(d, state)
                 if recovered.get("from") == submitted:
-                    save(d, state)
                     print("posted #%d -> %s" % (at, " ".join("@" + t for t in posts[at - 1]["to"]) or "nobody"))
                     return
             # A report typed as a post records no readiness: verification would wait for it forever.

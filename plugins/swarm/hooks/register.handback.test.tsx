@@ -3302,6 +3302,33 @@ test('a wake carries the unread posts and marks them read once its prompt is tak
   expect(order.filter(step => step.includes('--through='))).toEqual(['read coordinator --max-bytes=48000 --through=2', 'read coordinator --max-bytes=48000 --through=5'])
 })
 
+// The host's audit: a dropped notice restored four of its six told markers, so neither the unread-mention wake nor a
+// relay was ever asked for again, and `owesRunCompaction` kept answering "a wake waits to be relayed".
+test('a notice the host drops is asked for again once the pause is over, with no new post to carry it', async ($, on) => {
+  const { seen, clock, list } = await carriedRun($, on)
+  const notices = () => seen.prompts.filter(prompt => prompt.includes('Unread board mentions'))
+  const relays = () => seen.prompts.filter(prompt => prompt.includes('Delivering board mentions'))
+  seen.isDropped = true
+  await clock.advance(2000)
+  await clock.advance(12_000)
+  expect(['dropped', notices().length]).toEqual(['dropped', 1])
+  // Nothing new is posted: only the mark the drop restores can carry the same posts again, and not at once.
+  for (let i = 0; i < 5; i++) await clock.advance(5000)
+  expect(['paused', notices().length]).toEqual(['paused', 1])
+  seen.isDropped = false
+  for (let i = 0; i < 10; i++) await clock.advance(5000)
+  expect(['asked again', notices().length]).toEqual(['asked again', 2])
+  expect(notices()[1]).toContain('which parser file?')
+  // A relay, dropped the same way, is owed again too: a mention for a specialist whose agent ended has one sender.
+  seen.isDropped = true
+  list.push({ agent: 'inv2', to: ['inv1'], text: '@inv1 which parser file did you mean?' })
+  for (let i = 0; i < 4; i++) await clock.advance(5000)
+  expect(['relay dropped', relays().length]).toEqual(['relay dropped', 1])
+  seen.isDropped = false
+  for (let i = 0; i < 14; i++) await clock.advance(5000)
+  expect(['relay asked again', relays().length]).toEqual(['relay asked again', 2])
+})
+
 // Review 0.4.13: the notice said the posts were marked read before the mark ran, and a mark the board did not save
 // left the coordinator told to skip a read the board still owed; so did one after an earlier call had been told of the
 // same posts, whose hint the failed mark restored.

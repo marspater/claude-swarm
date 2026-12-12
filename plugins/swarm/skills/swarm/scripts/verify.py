@@ -201,6 +201,13 @@ def _walked_files(root, nested):
 
 
 DEP_SKIP_DIRS = {".cache", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+# The version of the --symlink dependency fingerprint, written into each record. Version 1 hashed a file's relative
+# path, mode, size and mtime; version 2 adds its inode and ctime, neither of which a tool restores the way it restores an
+# mtime, so a same-size edit with its mtime put back is seen. Content is never hashed, so an edit made in place, with
+# its mtime and ctime both restored by something that can (a debugger, a filesystem-level write), is still invisible:
+# this is a metadata fingerprint, never an integrity receipt.
+DEP_DIGEST_VERSION = 2
+DEP_DIGEST_MARKER = "v2:"
 
 
 def _read_link_target(path):
@@ -249,8 +256,18 @@ def _swarm_dir_keys(base):
     return keys
 
 
-def _hash_dep_entry(update, entry, rel_prefix, subdirs, visited, root, skip_keys=()):
-    """Hash one directory entry's metadata (relative path, mode, size, mtime — not content or ctime) and queue subdirs."""
+def _dep_file_metadata(st, version):
+    """The metadata a dependency file's fingerprint holds for STAT_RESULT ST at fingerprint VERSION: its mode, size and
+    mtime, then from version 2 its inode and ctime, which no user tool restores the way it restores an mtime."""
+    found = st.st_mode.to_bytes(4, "big") + st.st_size.to_bytes(8, "big") + st.st_mtime_ns.to_bytes(8, "big", signed=True)
+    if version < 2:
+        return found
+    return found + st.st_ino.to_bytes(8, "big") + st.st_ctime_ns.to_bytes(8, "big", signed=True)
+
+
+def _hash_dep_entry(update, entry, rel_prefix, subdirs, visited, root, skip_keys=(), version=DEP_DIGEST_VERSION):
+    """Hash one directory entry's metadata (relative path, mode, size, mtime and, from version 2, inode and ctime — never
+    content) and queue subdirs."""
     name_bytes = os.fsencode(entry.name)
     rel = name_bytes if not rel_prefix else rel_prefix + b"/" + name_bytes
     try:
@@ -267,19 +284,17 @@ def _hash_dep_entry(update, entry, rel_prefix, subdirs, visited, root, skip_keys
         elif stat.S_ISDIR(target_st.st_mode):
             _queue_subdir(entry.path, entry.name, rel, target_st, subdirs, visited)
         elif stat.S_ISREG(target_st.st_mode):
-            update(b"lf\0" + target_st.st_mode.to_bytes(4, "big") + target_st.st_size.to_bytes(8, "big")
-                   + target_st.st_mtime_ns.to_bytes(8, "big", signed=True))
+            update(b"lf\0" + _dep_file_metadata(target_st, version))
         return
     if stat.S_ISDIR(mode):
         if entry.name not in DEP_SKIP_DIRS and (st.st_dev, st.st_ino) not in skip_keys:
             update(b"d\0" + rel + b"\0" + mode.to_bytes(4, "big"))
             _queue_subdir(entry.path, entry.name, rel, st, subdirs, visited)
         return
-    update(b"f\0" + rel + b"\0" + mode.to_bytes(4, "big") + st.st_size.to_bytes(8, "big")
-           + st.st_mtime_ns.to_bytes(8, "big", signed=True))
+    update(b"f\0" + rel + b"\0" + _dep_file_metadata(st, version))
 
 
-def _hash_dep_dir(update, root_dir, skip_keys=()):
+def _hash_dep_dir(update, root_dir, skip_keys=(), version=DEP_DIGEST_VERSION):
     """Fast metadata fingerprint of a --symlink dependency directory, skipping ephemeral cache subdirs."""
     # ROOT_DIR is `link_at`'s answer: one folder name inside the run's project, canonicalised. Whether it is still
     # there is what the fingerprint records, never a fact about a folder the run does not hold.
@@ -306,13 +321,14 @@ def _hash_dep_dir(update, root_dir, skip_keys=()):
             continue
         subdirs = []
         for entry in items:
-            _hash_dep_entry(update, entry, rel_prefix, subdirs, visited, root, skip_keys)
+            _hash_dep_entry(update, entry, rel_prefix, subdirs, visited, root, skip_keys, version)
         stack.extend(reversed(subdirs))
 
 
-def symlink_digest(symlinks, link_from):
-    """Fast metadata-based fingerprint (path, mode, size, mtime — not content or ctime) of --symlink dependency
-    directories under LINK_FROM; not a cryptographic integrity check."""
+def symlink_digest(symlinks, link_from, version=DEP_DIGEST_VERSION):
+    """Fast metadata-based fingerprint (path, mode, size, mtime and, from version 2, inode and ctime — never content) of
+    --symlink dependency directories under LINK_FROM; not a cryptographic integrity check. A record written before the
+    inode and ctime were kept holds version 1's digest, and `symlink_digest_changed` compares it with version 1."""
     if not symlinks or not link_from:
         return None
     digest = hashlib.sha256()
@@ -325,8 +341,8 @@ def symlink_digest(symlinks, link_from):
         if path is None:
             raise ValueError("--symlink %r is not one folder name in %s" % (name, link_from))
         digest.update(b"symlink-dep\0" + os.fsencode(name) + b"\0")
-        _hash_dep_dir(digest.update, path, skip_keys)
-    return digest.hexdigest()
+        _hash_dep_dir(digest.update, path, skip_keys, version)
+    return (DEP_DIGEST_MARKER if version >= DEP_DIGEST_VERSION else "") + digest.hexdigest()
 
 
 def symlink_digest_changed(candidate):
@@ -335,7 +351,10 @@ def symlink_digest_changed(candidate):
     recorded = candidate.get("symlink_digest")
     if not symlinks or recorded is None:
         return False
-    return symlink_digest(symlinks, candidate.get("project")) != recorded
+    # A record from before the digest carried an inode and a ctime holds that version's answer: it still answers for the
+    # fields it measured, until the next `prepare` writes the current version.
+    version = DEP_DIGEST_VERSION if str(recorded).startswith(DEP_DIGEST_MARKER) else 1
+    return symlink_digest(symlinks, candidate.get("project"), version) != recorded
 
 
 def _links_left(project, rel_prefix, names, link_from):
@@ -1385,9 +1404,21 @@ def check_current(run, candidate, *, allow_closed=False):
         raise ValueError("the project moved off the accepted commit")
     # No link is left to skip: the project holds what was tested, and no checkout of it still has them.
     if source_digest(project, pointers=candidate["mode"] == "isolated") != candidate["digest"]:
-        raise ValueError("source files changed after acceptance")
+        landed_files_stand(candidate)
     if symlink_digest_changed(candidate):
         raise ValueError("symlinked dependencies changed after acceptance")
+
+
+def landed_files_stand(candidate):
+    """Refuse unless a shared candidate whose own commit is HEAD still describes what it tested: the retry of an
+    `accept` or a `commit` after the landing, which moved HEAD past the commit the candidate was prepared on. The
+    fingerprint holds HEAD, so the as-of-commit digest is the one that answers for a landed candidate."""
+    landed, project = candidate.get("landed"), Path(candidate["project"])
+    before = git(project, "rev-parse", "--verify", "-q", landed + "^", optional=True) if landed else None
+    if (candidate["mode"] == "shared" and landed and git(project, "rev-parse", "HEAD").decode().strip() == landed
+            and source_digest(project, head=before or b"unborn") == candidate["digest"]):
+        return
+    raise ValueError("source files changed after acceptance")
 
 
 def same_plan(plan, candidate):
@@ -1414,20 +1445,13 @@ def same_plan(plan, candidate):
 
 def stands(run, candidate):
     """Whether an accepted candidate still describes the reports and the files: as it was accepted, or as its own commit
-    landed them. The fingerprint holds HEAD, so the commit `commit` made is told apart from a change by its id."""
+    landed them. `check_current` holds both readings in one branch, so a retry of `accept` or of `commit` and this
+    question cannot answer differently."""
     try:
         check_current(run, candidate, allow_closed=True)
         return True
     except ValueError:
-        landed, project = candidate.get("landed"), Path(candidate["project"])
-        if candidate["mode"] != "shared" or not landed:
-            return False
-        recorded = inputs(run, "shared", allow_closed=True, among=candidate.get("members"))
-        # Every file read again, as of the commit the landing was made on: Git's status passes over an entry marked
-        # assume-unchanged or skip-worktree, so a clean status is no proof the files are the ones that landed.
-        before = git(project, "rev-parse", "--verify", "-q", landed + "^", optional=True) or b"unborn"
-        return (candidate["inputs"] == recorded and git(project, "rev-parse", "HEAD").decode().strip() == landed
-                and source_digest(project, head=before) == candidate["digest"])
+        return False
 
 
 def is_active_verifier(run, verifier):
@@ -2795,7 +2819,9 @@ def settle_left(store: "dict[str, Any]", project: Path, root: Path) -> None:
     for command, run in unread:  # note_left writes to store["left"]: the commands are taken off it first
         note_left(store, project, root, command, run)
     for run, commands in sorted(store["pending"].items()):
-        for command in commands:
+        # minus_pending takes each command out of this very list: walked as it changes, a second marker for one run was
+        # never settled, and its leftovers kept refusing shared candidates.
+        for command in list(commands):
             note_left(store, project, root, command, run)  # an unread folder keeps it: note_left records it so
             minus_pending(store, run, command)
 
@@ -4447,7 +4473,7 @@ def commit(run, project, identifier, message):
                 raise ValueError("staging left %s apart from the index, so the commit would not hold the verified files; "
                                  "prepare and test a new candidate" % ", ".join(left[:5]))
             if source_digest(project) != candidate["digest"]:
-                raise ValueError("source files changed after acceptance")
+                landed_files_stand(candidate)
             if tree == (git(root, "rev-parse", "-q", "--verify", "HEAD^{tree}", optional=True) or b"").decode().strip():
                 publish_index(root, live, original, private, parent, ref, None, lock_owner(run))
                 print("Nothing to commit: HEAD already holds the verified files")

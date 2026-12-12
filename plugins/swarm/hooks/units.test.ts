@@ -5,7 +5,7 @@ import type { Milestone, MilestoneBoundary, Policy, Post } from '../types'
 import { filterAdvisor } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
-import { actsAsAnother, bashWriteTargets, capAllows, commitsInSharedCheckout, coordinatorEdit, fallbackBashDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, resolveRealPath, runsBoardApprove, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, fallbackBashDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
@@ -723,6 +723,13 @@ test('capAllows permits only plain git land/inspect and safe own-member board ca
   expect(capAllows('git -c a=b status', 'w', dir)).toBe(false)
   expect(capAllows('git commit -m "$(x)"', 'w', dir)).toBe(false)
   expect(capAllows('git status > out.txt', 'w', dir)).toBe(false)
+  // A redirect to /dev/null writes no file, as the write-target reader reads it: the land/inspect allowance keeps working.
+  expect(capAllows('git commit -m "m" 2>/dev/null', 'w', dir)).toBe(true)
+  expect(capAllows('git status >/dev/null 2>&1', 'w', dir)).toBe(true)
+  expect(capAllows('git commit -m "m" &>/dev/null', 'w', dir)).toBe(true)
+  expect(capAllows('git commit -m "m" 2>>/dev/null', 'w', dir)).toBe(true)
+  expect(capAllows('git commit -m "m" 2>/dev/nullx', 'w', dir)).toBe(false)
+  expect(capAllows('git commit -m "m" 2>err', 'w', dir)).toBe(false)
   expect(capAllows(`python3 /p/board.py ${dir} handover other`, 'w', dir, pinned)).toBe(false)
   expect(capAllows(`python3 /p/board.py ${dir} handover w`, 'w', dir, pinned)).toBe(true)
   // the caller's check pins the script and the action: any other board.py, or none given, is refused
@@ -2866,6 +2873,75 @@ test('coordinatorEdit refuses paths inside the project or unresolvable paths and
   expect(coordinatorEdit('$HOME/a.ts', '/project')).toContain('could not resolve')
 })
 
+test('coordinatorBashWrite refuses writes inside the checkout and allows paths outside it', () => {
+  expect(coordinatorBashWrite('/project/src/a.ts', '/project')).toContain('Register a worker')
+  expect(coordinatorBashWrite('/project/src/../../project/a.ts', '/project')).toContain('Register a worker')
+  expect(coordinatorBashWrite('/project/.swarm/run/notes.md', '/project')).toContain('Register a worker')
+  expect(coordinatorBashWrite('/project', '/project')).toContain('Register a worker')
+  // A cache name is no permission on its own: the caller asks Git whether the folder tracks a file at all.
+  expect(coordinatorBashWrite('/project/node_modules/pkg/a.js', '/project')).toContain('Register a worker')
+  expect(coordinatorBashWrite('/project/.swarm/build/members.json', '/project')).toContain('Register a worker')
+  expect(coordinatorBashWrite('/project/src/dist/a.js', '/project')).toContain('Register a worker')
+  expect(coordinatorBashWrite('/tmp/brief.txt', '/project')).toBeUndefined()
+  expect(coordinatorBashWrite('/project-other/a.ts', '/project')).toBeUndefined()
+  // What cannot be resolved is refused, never taken as outside.
+  expect(coordinatorBashWrite('', '/project')).toContain('could not resolve')
+  expect(coordinatorBashWrite('src/a.ts', '/project')).toContain('could not resolve')
+  expect(coordinatorBashWrite('/project/a.ts', '')).toContain('could not tell')
+})
+
+test('cacheFolderOf names the cache folder a write lies in, and never one a run owns', () => {
+  expect(['dist below src', cacheFolderOf('/project/src/dist/a.js', '/project')]).toEqual(['dist below src', '/project/src/dist'])
+  expect(['the folder itself', cacheFolderOf('/project/node_modules', '/project')]).toEqual(['the folder itself', '/project/node_modules'])
+  expect(['a checkout at /', cacheFolderOf('/dist/a.js', '/')]).toEqual(['a checkout at /', '/dist'])
+  expect(['no cache name', cacheFolderOf('/project/src/a.ts', '/project')]).toEqual(['no cache name', undefined])
+  // A run's own folder is no build output, whatever a folder inside it is called.
+  expect(['under .swarm', cacheFolderOf('/project/.swarm/build/members.json', '/project')]).toEqual(['under .swarm', undefined])
+  expect(['a run folder named build', cacheFolderOf('/project/.swarm/runs/build/x.json', '/project')]).toEqual(['a run folder named build', undefined])
+  expect(['outside the checkout', cacheFolderOf('/tmp/x/dist/a.js', '/project')]).toEqual(['outside the checkout', undefined])
+  expect(['the checkout itself', cacheFolderOf('/project', '/project')]).toEqual(['the checkout itself', undefined])
+})
+
+test('runsInlineProgram reads the interpreters whose program names files the command line cannot show', () => {
+  for (const command of [`python3 -c 'open("src/a.ts", "w")'`, 'python3 -B -c x', 'python3.11 -c x', 'node -e x', 'node --eval=x',
+    'perl -e x', 'ruby -e x', 'php -r x', "bash -c \"python3 -c 'x'\"", 'deno eval x', 'bun -e x', 'osascript -e x']) {
+    expect([command, runsInlineProgram(command)]).toEqual([command, true])
+  }
+  // An option's value is no script: \`-c\` is still read past it, whatever the interpreter calls the option.
+  for (const command of [`python3 -W ignore -c 'open("src/a.ts", "w").write("x")'`, 'python3 -X dev -c x', 'python3 -W ignore -X dev -c x',
+    'python3 --check-hash-based-pycs always -c x', 'node -r ./setup.js -e x', 'node --require ./setup.js --eval x', 'ruby -I lib -e x']) {
+    expect([command, runsInlineProgram(command)]).toEqual([command, true])
+  }
+  for (const command of ['python3 tests/check.py', 'python3 -m unittest tests.test_board', 'python3 script.py -c x', 'python3 --version',
+    'python3 -W ignore script.py -c x', 'node -r ./setup.js script.js -e x', 'python3 -- -c x', 'bun test', 'ls -la', 'echo python3 -c x']) {
+    expect([command, runsInlineProgram(command)]).toEqual([command, false])
+  }
+})
+
+test('runsCommit reads the git commands that make a commit, and the ones that make none', () => {
+  for (const command of ['git commit -m x', 'git add a.ts && git commit -m x', 'git -c core.editor=vi commit -m x', 'git merge b',
+    'git cherry-pick abc', 'git -C /project pull', 'git-commit -m x', 'git merge --no-commit b']) {
+    expect([command, runsCommit(command)]).toEqual([command, true])
+  }
+  for (const command of ['git status', 'git log --oneline --grep=merge', 'git diff', 'git add a.ts', "echo 'git commit -m x'",
+    'python3 -c x']) {
+    expect([command, runsCommit(command)]).toEqual([command, false])
+  }
+})
+
+test('mayWriteBash reads a command that may write as the fallback must', () => {
+  for (const command of ['echo x > src/a.ts', 'tee out.txt', 'git add src/a.ts', 'rm -rf build', 'sort -o out.txt in.txt',
+    `python3 -c 'open("a", "w")'`, 'find . -delete',
+    // A path before the name is the same command, and the fallback reads it as one.
+    '/bin/rm /project/src/a.ts', 'echo x | /usr/bin/tee /project/src/a.ts', './node_modules/.bin/rm -rf src']) {
+    expect([command, mayWriteBash(command)]).toEqual([command, true])
+  }
+  for (const command of ['ls', 'git status', 'git diff --stat', 'pytest -q', 'cat a.txt']) {
+    // git is read as a writer whoever runs it: the fallback has no reader to tell `git status` from `git commit`.
+    expect([command, mayWriteBash(command)]).toEqual([command, command.startsWith('git ')])
+  }
+})
+
 test('formatToolCounts sorts largest bytes first and caps at 12 entries', () => {
   const counts = new Map<string, [number, number]>([
     ['Bash', [1, 900]],
@@ -2889,7 +2965,7 @@ test('bashWriteTargets extracts repository writes and ignores caches, /tmp, $TMP
   expect(writesOf('cd src && tee -a other.ts < /dev/null', '/project')).toEqual({ targets: ['/project/src/other.ts'], unreadable: false })
   expect(writesOf('cp /tmp/a.txt src/b.ts', '/project')).toEqual({ targets: ['/project/src/b.ts', '/project/src/b.ts/a.txt'], unreadable: false })
   expect(writesOf('sed -i "" "s/a/b/" src/c.ts', '/project')).toEqual({ targets: ['/project/src/c.ts'], unreadable: false })
-  expect(writesOf('echo x > $UNKNOWN/file.ts', '/project')).toEqual({ targets: [], unreadable: true })
+  expect(writesOf('echo x > $UNKNOWN/file.ts', '/project')).toEqual({ targets: [], unreadable: true, hiddenWrite: true })
   expect(writesOf('echo x>src/other.ts', '/project')).toEqual({ targets: ['/project/src/other.ts'], unreadable: false })
   expect(writesOf("echo x > .s'warm'/r/members.json", '/project')).toEqual({ targets: ['/project/.swarm/r/members.json'], unreadable: false })
   expect(writesOf('mv src/bob/b.ts src/alice/b.ts', '/project')).toEqual({
@@ -2984,7 +3060,7 @@ test('bashWriteTargets reads every redirection form and the commands that write'
   expect(['rm', bashWriteTargets('rm src/a.ts', '/project').byGit]).toEqual(['rm', undefined])
   expect(['git status', bashWriteTargets('git status > out', '/project').byGit]).toEqual(['git status', undefined])
   expect(read('git checkout -b topic && git status && git log -- src/a.ts')).toEqual({ targets: [], unreadable: false })
-  expect(read('git -C /elsewhere checkout -- src/a.ts')).toEqual({ targets: [], unreadable: true })
+  expect(read('git -C /elsewhere checkout -- src/a.ts')).toEqual({ targets: [], unreadable: true, hiddenWrite: true })
   expect(read('echo x > "$TMPDIR/a" && mkdir -p ${TMPDIR}/b')).toEqual({ targets: ['/tmp/T/a', '/tmp/T/b'], unreadable: false })
   expect(read('echo x > $TMPDIR/../a').unreadable).toBe(true)
   // Only `$TMPDIR` and `${TMPDIR}` stand for the temporary folder: `${TMPDIR/pat/repl}` and the like expand to anything.
@@ -3080,7 +3156,7 @@ test('bashWriteTargets: a leading cd takes `..` off the folder as written, befor
   const read = (command: string) => writesOf(command, '/project')
   expect(read('cd /project/link/.. && touch src/x')).toEqual({ targets: ['/project/src/x'], unreadable: false })
   expect(read('cd src/link/../gen/. && rm a.ts')).toEqual({ targets: ['/project/src/gen/a.ts'], unreadable: false })
-  expect(read('cd /.. && touch x')).toEqual({ targets: [], unreadable: true })
+  expect(read('cd /.. && touch x')).toEqual({ targets: [], unreadable: true, hiddenWrite: true })
   // A direct operand keeps its `..`: the caller resolves it on the real files.
   expect(read('touch link/../x')).toEqual({ targets: ['/project/link/../x'], unreadable: false })
 })
@@ -3164,7 +3240,7 @@ test('bashWriteTargets: a $TMPDIR target is named, so the caller resolves the li
 
 test('bashWriteTargets: past a few folders a leading cd sequence leaves the folder unknown', () => {
   const read = (command: string) => writesOf(command, '/project')
-  expect(read(`${'cd a; '.repeat(12)}touch x`)).toEqual({ targets: [], unreadable: true })
+  expect(read(`${'cd a; '.repeat(12)}touch x`)).toEqual({ targets: [], unreadable: true, hiddenWrite: true })
   expect(read('cd a; cd b; touch x').targets).toEqual(['/project/x', '/project/a/x', '/project/b/x', '/project/a/b/x'])
   expect(read(`${'cd a && '.repeat(12)}touch x`)).toEqual({ targets: [`/project${'/a'.repeat(12)}/x`], unreadable: false })
 })
@@ -3188,7 +3264,7 @@ test('bashWriteTargets follows only leading literal cd statements and reads any 
     '( true; cd /tmp && true ); echo x > src/o.ts', 'true; cd /tmp && echo x > src/o.ts', 'pushd /tmp && echo x > src/o.ts',
     'command cd /tmp && rm src/o.ts', 'cd - && rm o.ts', 'cd "$D" && rm o.ts', 'cd && rm o.ts', 'f(){ cd /tmp; }; f; rm src/o.ts',
     `eval "cd /tmp"; rm src/o.ts`, `bash -c 'cd /tmp && rm o.ts'`, 'env -C /tmp rm o.ts', 'cd /tmp | cat; rm src/o.ts']) {
-    expect([command, read(command)]).toEqual([command, { targets: [], unreadable: true }])
+    expect([command, read(command)]).toEqual([command, { targets: [], unreadable: true, hiddenWrite: true }])
   }
   // An absolute target needs no folder.
   expect(read('(cd sub && make) > /tmp/log; rm /project/src/o.ts')).toEqual({ targets: ['/tmp/log', '/project/src/o.ts'], unreadable: false })
@@ -3651,6 +3727,28 @@ test('bashWriteTargets: a heredoc handed to a shell is its script, literal or re
     expect([command, 'targets', got.targets]).toEqual([command, 'targets', targets])
     expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
   }
+})
+
+test('bashWriteTargets: fish -C and --init-command carry an inline script, as bash -c does', () => {
+  for (const command of ["fish -C 'rm /tmp/o/a.ts'", "fish --init-command='rm /tmp/o/a.ts'", "fish -C 'rm /tmp/o/a.ts' x"]) {
+    expect([command, bashWriteTargets(command, '/project').targets]).toEqual([command, ['/tmp/o/a.ts']])
+  }
+  for (const command of ['fish -C "$CMD"', "fish --init-command=\"$CMD\""]) {
+    expect([command, bashWriteTargets(command, '/project').unnamed]).toEqual([command, 'expanded'])
+  }
+  // Its script is read from a long option that carries it, and the operands after it stay the program's own.
+  expect(['--command=x', shellLaunch(shellWords('--command=x y'), 'fish').code]).toEqual(['--command=x', 'x'])
+  expect(['--command=x operands', shellLaunch(shellWords('--command=x y'), 'fish').operands]).toEqual(['--command=x operands', ['y']])
+  // A shell under no key of the table reads its script from an option this cannot name: unread, never a script file.
+  expect(['unknown shell', shellLaunch(shellWords("-c 'rm x'"), 'nushell').code]).toEqual(['unknown shell', UNREAD])
+})
+
+test('bashWriteTargets: unlink and mkfifo name the entry they remove or make', () => {
+  expect(bashWriteTargets('unlink a.txt', '/project').targets).toEqual(['/project/a.txt'])
+  expect(bashWriteTargets('unlink link', '/project').names).toEqual(['/project/link'])
+  expect(bashWriteTargets('mkfifo pipe1', '/project').targets).toEqual(['/project/pipe1'])
+  expect(bashWriteTargets('mkfifo -m 600 pipe1', '/project').targets).toEqual(['/project/pipe1'])
+  expect(bashWriteTargets('/bin/unlink a.txt && mkfifo pipe1', '/project').targets).toEqual(['/project/a.txt', '/project/pipe1'])
 })
 
 test('bashWriteTargets: every shell, su -c, a multi-call binary and a git alias set on the line are read or refused', () => {

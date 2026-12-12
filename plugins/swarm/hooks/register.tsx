@@ -3,8 +3,8 @@ import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolCallResult } from 'claude-code'
 
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
-import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, runsHeldInit, shellQuote } from './command'
-import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, capAllows, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, runsBoardApprove, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
+import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
+import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
@@ -716,6 +716,11 @@ const BUDGET_CLOSE = { user: 'they do with /swarm-approve close', coordinator: '
 const IDLE_CLOSE = { user: ' Closing is the user\'s (/swarm-approve close).', coordinator: '', preapproved: '' } as const satisfies Record<Policy['close'], string>
 // A submitted notice is held until the turn it starts: a poll before that turn.start would submit a second beside it.
 const NOTICE_HOLD_MS = 10_000
+// How long a notice the host dropped waits before it is submitted again: the session was stopped or refuses prompts, and
+// one the user stopped is theirs to restart. The marks `untell` restored make it owed until then.
+const DROP_RETRY_MS = 60_000
+// The newest post a dropped notice carried: its pause holds those posts, and a post newer than them is news to send.
+let noticeDroppedThrough = 0
 let noticeHold = 0
 // The holds of member hand-backs and task notifications taken since the coordinator's last turn started.
 const noticeHolds = new Set<{ until: number; base: number }>()
@@ -839,7 +844,7 @@ function resetMonitoring(): void {
   boardStat = undefined
   snapshot = undefined
   lastReport = undefined
-  attentionRetry = noticeFailures = noticeRetry = 0
+  attentionRetry = noticeFailures = noticeRetry = noticeDroppedThrough = 0
   owed = NONE
   shownPosts.through = 0
   shownPosts.posts.clear()
@@ -1370,6 +1375,16 @@ async function isCacheWrite($: EngineInterface, scope: Scope, target: WriteTarge
   return isUntracked($, place.realCwd, folder)
 }
 
+/**
+ * Whether a write the guard names, REAL, is a command's cache or build output the coordinator may make: a folder of that
+ * name inside its checkout in which Git tracks no file at all, as a member's cache write is read, and never a run's own
+ * `.swarm/` folder, whose files the board writes and no build does.
+ */
+async function isCacheOutput($: EngineInterface, real: string, realCheckout: string): Promise<boolean> {
+  const folder = cacheFolderOf(real, realCheckout)
+  return folder !== undefined && await isUntracked($, realCheckout, folder)
+}
+
 /** What the roster refuses of a write at SCOPE, a path inside the repository, or undefined. */
 function repositoryRefusal(who: Writer, scope: Scope, target: WriteTarget, isCache: boolean): string | undefined {
   const { rel, isOutside, foreign } = scope
@@ -1394,11 +1409,13 @@ function repositoryRefusal(who: Writer, scope: Scope, target: WriteTarget, isCac
  * Where a write to ABS lands. A name that is removed (`rm link`) is the entry itself in its folder: a link there is
  * taken away, not followed. `.`, `..` and a name that ends in `/` are followed like any path.
  */
-async function resolveWritten($: EngineInterface, abs: string, isName: boolean): Promise<string> {
+async function resolveWritten($: EngineInterface, abs: string, isName: boolean, isStrict = false): Promise<string> {
   const cut = abs.lastIndexOf('/')
   const name = abs.slice(cut + 1)
-  if (!isName || !name || name === '.' || name === '..') return resolveRealPath($, abs)
-  const folder = await resolveRealPath($, abs.slice(0, cut) || '/')
+  if (!isName || !name || name === '.' || name === '..') return resolveRealPath($, abs, isStrict)
+  const folder = await resolveRealPath($, abs.slice(0, cut) || '/', isStrict)
+  // A folder the guard cannot read is no place to stand: the target stays unknown, and the caller refuses it.
+  if (folder === '') return ''
   return folder === '/' ? `/${name}` : `${folder}/${name}`
 }
 
@@ -1454,6 +1471,80 @@ async function isolatedShellCwd($: EngineInterface, cwd: string, agent: string):
   const main = UNDER_WORKTREE.exec(root)?.[1] ?? root
   const worktree = `${main}/${WORKTREES_DIR}/agent-${agent}`
   return inRepository ? `${worktree}/${inRepository}` : worktree
+}
+
+/**
+ * Whether AGENT_ID belongs to a Swarm run by any identity this can read without that run's roster: a run kept for it
+ * here, a member address saved for it, or its own `swarm:` profile. An agent list that failed answers from what this
+ * conversation knows of members: one whose call cannot be placed at all is no stranger, and a conversation that never
+ * had a member has nothing to guard.
+ */
+async function looksLikeMember($: EngineInterface, agentId: string): Promise<boolean> {
+  if (agentRuns.has(agentId) || teammates.has(agentId)) return true
+  if (strangers.has(agentId)) return false
+  const agents = await $.agent.list().catch(() => undefined)
+  if (agents === undefined) return agentRuns.size > 0 || teammates.size > 0
+  const agent = agents.find(one => one.id === agentId)
+  return agent !== undefined && SWARM_AGENTS.has(agent.type)
+}
+
+/**
+ * What the coordinator's own Bash command is refused for while its run is open: a change inside the checkout, a file
+ * the guard cannot place, a command that hides what it runs, or a program typed into an interpreter. The board's and
+ * the verifier's own commands, read-only ones, and writes outside the checkout or into a cache folder pass.
+ */
+async function coordinatorBash($: EngineInterface, command: string, checkout: string, isInit = false): Promise<string | undefined> {
+  let tmpDir: string | undefined = ''
+  if (command.includes(TMPDIR_NAME)) {
+    try {
+      tmpDir = await $.env.get('TMPDIR')
+    } catch {
+      return `Swarm: the coordinator ran a Bash command that writes under $TMPDIR, and the guard could not read where that is. Write to a literal path. ${COORDINATOR_EDIT_INSTEAD}`
+    }
+  }
+  const cwd = (await $.session.cwd().catch(() => '')) || checkout
+  const writes = bashWriteTargets(command, cwd, tmpDir ?? '')
+  // An init through a variable of the line holds the board script, which this reader cannot spell: it writes a run, not
+  // a project file, and it is read here for what it is. Nothing else the line hides is excused by it: a script it reads,
+  // a target it cannot name, or a Git variable stays refused, and an init merely printed beside one excuses none of it.
+  const isBoardInit = isInit && writes.unreadable && !writes.targets.length && !writes.hiddenWrite
+  if (writes.unnamed && !isBoardInit) {
+    return `Swarm: the coordinator's Bash command defines, or hides, the command it runs (\`alias\`, \`eval\`, \`bash -c "$X"\`), so the files it writes cannot be read. Nothing in it ran. Type the commands themselves. ${COORDINATOR_EDIT_INSTEAD}`
+  }
+  if (writes.unreadable && !isBoardInit) {
+    return `Swarm: the coordinator's Bash command writes a file the guard cannot name: a path with a variable, a glob, \`~\` or a substitution, one relative to a folder it cannot follow, a file the shell reads (\`source x\`), or a git command that takes the whole work tree. Nothing in it ran. ${COORDINATOR_EDIT_INSTEAD}`
+  }
+  // A commit is a change to the checkout's history whatever it names, and the landing is `verify.py commit`'s.
+  if (runsCommit(command)) {
+    return `Swarm: the coordinator does not commit while a run is open: a shared candidate lands through \`verify.py commit\`. ${COORDINATOR_EDIT_INSTEAD}`
+  }
+  if (runsInlineProgram(command)) {
+    return `Swarm: the coordinator does not run an interpreter's inline program while a run is open, as the files it writes are named only inside it. Put the program in a file outside the project, or read what it would write with a read-only command. ${COORDINATOR_EDIT_INSTEAD}`
+  }
+  if (writes.byGit) {
+    let variable: string | undefined
+    try {
+      variable = await inheritedGitVariable($)
+    } catch {
+      return `Swarm: the coordinator ran a git command that writes files, and the guard could not read the session's Git variables, which may move where it writes. ${COORDINATOR_EDIT_INSTEAD}`
+    }
+    if (variable) {
+      return `Swarm: the coordinator ran a git command that writes files while this session's environment sets ${variable}, which moves the repository or the paths Git writes. ${COORDINATOR_EDIT_INSTEAD}`
+    }
+  }
+  const realCheckout = checkout ? await resolveRealPath($, normalizePath(checkout), true) : ''
+  const removed = new Set(writes.names ?? [])
+  for (const raw of writes.targets) {
+    const abs = raw.startsWith('/') ? raw : `${cwd}/${raw}`
+    // A link that cannot be followed may lead anywhere, into the checkout among other places: refused as unknown. A name
+    // that is removed (`unlink link`, `rm link`) is the entry itself: following it would check what it points to.
+    const real = removed.has(raw) ? await resolveWritten($, abs, true, true) : await resolveRealPath($, abs, true)
+    const denied = coordinatorBashWrite(real, realCheckout)
+    if (!denied) continue
+    if (await isCacheOutput($, real, realCheckout)) continue
+    return denied
+  }
+  return undefined
 }
 
 /**
@@ -2330,7 +2421,10 @@ async function refresh($: EngineInterface): Promise<void> {
     relayRun = dir
     const keyToRelay = relayKey(dir)
     if (keyToRelay === '') relayHinted = relayPrompted = ''
-    if (isCoordinatorBusy || now < noticeRetry || now < noticeHold) return
+    // A pause left by a dropped notice holds the posts it carried, never one that came after them; any other pause
+    // (a prompt the host refused) holds every notice.
+    const isDroppedPause = noticeDroppedThrough !== 0 && owed.last <= noticeDroppedThrough
+    if (isCoordinatorBusy || (now < noticeRetry && (noticeDroppedThrough === 0 || isDroppedPause)) || now < noticeHold) return
     const notices: string[] = []
     const askRelay = keyToRelay !== '' && keyToRelay !== relayPrompted
     const answerThrough = owed.last > prompted && (askRelay || now - owed.since >= (isOwedRoutine ? ROUTINE_GRACE_MS : MENTION_GRACE_MS)) ? owed.last : 0
@@ -2414,10 +2508,13 @@ async function refresh($: EngineInterface): Promise<void> {
       ].filter(Boolean).join(',')
       const wake = { member: 'coordinator', trigger: wakeNext, source }
       wakeSource = source
-      // A wake that woke nobody: what it marked told is owed again.
+      // A wake that woke nobody: what it marked told is owed again, the marks that gate asking for it again included
+      // (`relayPrompted`, `prompted`): left set, no later poll submits that relay or that unread-mention wake.
       const untell = (): void => {
         noticeHold = 0
         wakeNext = wakeSource = ''
+        if (askRelay && relayPrompted === keyToRelay) relayPrompted = ''
+        if (answerThrough && prompted === answerThrough) prompted = 0
         if (askRelay && relayHinted === keyToRelay) relayHinted = told.relayHinted
         if (answerThrough && hinted === answerThrough) hinted = told.hinted
         if (askSpawn && spawnTold === spawnKey) spawnTold = prevSpawnTold
@@ -2436,10 +2533,12 @@ async function refresh($: EngineInterface): Promise<void> {
           // the board did not save leaves them unread there, so the coordinator's next call is told to read them.
           if (!result.drop && carried) void markCarried($, dir, carried.through, unmarked)
           if (epoch !== generation) return
-          noticeFailures = noticeRetry = 0
+          noticeFailures = noticeRetry = noticeDroppedThrough = 0
           // An explicit drop can mean the user stopped the session. Leave the notice on the board.
           if (result.drop) {
             untell()
+            noticeRetry = now + DROP_RETRY_MS
+            noticeDroppedThrough = Math.max(noticeDroppedThrough, answerThrough)
             $.ui.toast('Swarm was unable to notify the coordinator. Check the board for pending work.')
           }
         }).catch(() => {
@@ -2451,8 +2550,6 @@ async function refresh($: EngineInterface): Promise<void> {
             return
           }
           noticeRetry = now + noticeFailures * 5000
-          if (askRelay && relayPrompted === keyToRelay) relayPrompted = ''
-          if (answerThrough && prompted === answerThrough) prompted = 0
         })
     } else if (!pending && (owesCompact || await owesRunCompaction($, dir))) {
       // No turn is running to end: asked for now.
@@ -3647,6 +3744,7 @@ function uncheckedMemberCall(agentId: string, e: { readonly agentId?: string; re
 }
 
 const COORDINATOR_EDIT_UNCHECKED = `Swarm could not check this edit against the open run, so it was refused. ${COORDINATOR_EDIT_INSTEAD}`
+const COORDINATOR_BASH_UNCHECKED = `Swarm could not check this command against the open run, so it was refused. ${COORDINATOR_EDIT_INSTEAD}`
 
 const FALLBACK_DENIALS: Readonly<Record<FallbackDenial, string>> = { limit: BUDGET_NEEDS_PLAIN_ARGS, checks: VERIFY_CHECKS_DENIAL, approve: APPROVE_DENIAL, overlong: OVERLONG_DENIAL }
 
@@ -3660,8 +3758,13 @@ function toolCallFallbackDeny(
     if (denial) return { deny: FALLBACK_DENIALS[denial] }
   }
   const isEditTool = e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit'
-  if (e.agentId === undefined && isEditTool && ownedPath && !(ownedRoster?.dir === ownedPath && ownedRoster.closed)) {
+  const isOpen = (dir: string) => Boolean(dir) && !(ownedRoster?.dir === dir && ownedRoster.closed)
+  if (e.agentId === undefined && isEditTool && isOpen(ownedPath)) {
     return { deny: COORDINATOR_EDIT_UNCHECKED }
+  }
+  // No reader ran: a command that may write is refused while a run is open, as none can tell which file it writes.
+  if (e.agentId === undefined && e.tool === 'Bash' && isOpen(ownedPath) && mayWriteBash(String(e.command))) {
+    return { deny: COORDINATOR_BASH_UNCHECKED }
   }
   if (e.agentId === undefined) return undefined
   const denied = uncheckedMemberCall(e.agentId, e)
@@ -4895,6 +4998,8 @@ export const register: Register = on => {
         }
       }
       const isCoordinatorEdit = e.agentId === undefined && (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit')
+      // A Bash command of the coordinator's own is a change of its own, a background one included: read for writes.
+      const isCoordinatorBash = e.agentId === undefined && e.tool === 'Bash'
       const isCoordinatorBg = e.agentId === undefined && (e.tool === 'Monitor' || (e.tool === 'Bash' && e.run_in_background === true))
       const isMemberGuard = e.agentId !== undefined && (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit' || e.tool === 'Bash')
       let bgWarning: string | undefined
@@ -4923,6 +5028,19 @@ export const register: Register = on => {
             if (denied) return { deny: denied }
           }
         }
+        if (isCoordinatorBash) {
+          // The run the conversation drives, or drove until its close: its members' agents may still run, and a closed
+          // run's files are its own to put right.
+          const activeDir = await read($, run)
+          const isOpen = Boolean(activeDir) && !(ownedRoster?.dir === activeDir && ownedRoster.closed)
+          if (isOpen) {
+            const checkout = activeDir.includes('/.swarm/')
+              ? activeDir.slice(0, activeDir.lastIndexOf('/.swarm/'))
+              : await $.session.cwd().catch(() => '')
+            const denied = await coordinatorBash($, command, checkout, submitsInit(command, calls))
+            if (denied) return { deny: denied }
+          }
+        }
         if (isCoordinatorBg || isMemberGuard) {
           // The ownership this call is checked under: a roster read for a run that lost it meanwhile is not published.
           const owner = generation
@@ -4937,9 +5055,12 @@ export const register: Register = on => {
           if (activeDir && (!ownedRoster || ownedRoster.dir !== activeDir)) {
             await syncOwnedState($, activeDir, undefined, undefined, owner).catch(() => undefined)
           }
-          // A member this module placed in the run, whose roster cannot be read: its name, paths and own board commands
-          // cannot be checked, so nothing passes. The board tool is not guarded here and stays its way to report.
-          if (activeDir && e.agentId !== undefined && agentRuns.get(e.agentId) === activeDir && !(ownedRoster?.dir === activeDir && ownedRoster.members)) {
+          // A member whose run cannot be resolved, or whose roster cannot be read, cannot have its name, paths, claims
+          // and own board commands checked, so nothing passes: a module load that placed no member (a reload, a restart,
+          // `/clear`) is no reason to trust its Edit, Write or Bash. The board tool is not guarded here and stays its way
+          // to report.
+          const rosterReadable = Boolean(activeDir) && ownedRoster?.dir === activeDir && Boolean(ownedRoster.members)
+          if (isMemberGuard && e.agentId !== undefined && !rosterReadable && await looksLikeMember($, e.agentId)) {
             return { deny: 'Swarm could not read the run\'s roster to check this call, so it was refused. Report this sentence to the coordinator with the board tool.' }
           }
           if (activeDir && ownedRoster && ownedRoster.dir === activeDir && (e.agentId !== undefined || !ownedRoster.closed)) {
@@ -5019,9 +5140,8 @@ export const register: Register = on => {
         }
       }
       // In a substitution the folder is not printed: the script typed out, or a variable of this command that holds it.
-      const isHiddenInit = substitutions(command).some(body => /\bboard\.py\b[^\n;|&]*\sinit\s/.test(body) ||
-        runsHeldInit(`${command.replace(/\$\([\s\S]*$/, '')}\n${body}`))
-      const mayMake = e.tool === 'Bash' && e.agentId === undefined && !calls.some(c => c.action === 'init') && (isHiddenInit || runsHeldInit(command))
+      const isHiddenInit = hiddenInit(command)
+      const mayMake = e.tool === 'Bash' && e.agentId === undefined && submitsInit(command, calls)
       // The run the pointer names before the command: an init that failed inside it leaves the pointer on an older run.
       // Absent counts as a pointer read; one that could not be read leaves nothing to compare, and no run is inferred.
       const pointed = mayMake ? await pointedRun($) : undefined
@@ -6547,15 +6667,25 @@ export const register: Register = on => {
     if (current !== 'members') hideMotion(slot('members'))
     const memberOf = (name: string) => shown.members.find(member => member.name === name)
     const feedOf = async (name: string) => {
+      // As for a post opened: a tab change or another feed press meanwhile keeps what it set, and this one stops there.
+      const navigation = ++boardNavigation
+      const isCurrent = () => navigation === boardNavigation
       talk = undefined
       await stop($)  // a replay left running would keep stepping behind the Board tab
-      if ((await read($, query)) !== `@${name}`) await update($, query, () => `@${name}`)
-      if ((await read($, inspected)) !== null) await update($, inspected, () => null)
-      if (await read($, latestOnly)) await update($, latestOnly, () => false)
-      // The feed is the latest window's: an older page left open on Board may hold none of this member's posts.
-      boardNavigation++
-      if ((await read($, history)) !== null) await update($, history, () => null)
-      if ((await read($, tab)) !== 'board') await update($, tab, () => 'board')
+      if (!isCurrent()) return
+      // Each step names its value at the call: the host lists what a module reads off those calls, so no helper takes one.
+      const steps = [
+        async () => (await read($, query)) !== `@${name}` && isCurrent() && update($, query, was => isCurrent() ? `@${name}` : was),
+        async () => (await read($, inspected)) !== null && isCurrent() && update($, inspected, was => isCurrent() ? null : was),
+        async () => (await read($, latestOnly)) && isCurrent() && update($, latestOnly, was => isCurrent() ? false : was),
+        // The feed is the latest window's: an older page left open on Board may hold none of this member's posts.
+        async () => (await read($, history)) !== null && isCurrent() && update($, history, was => isCurrent() ? null : was),
+        async () => (await read($, tab)) !== 'board' && isCurrent() && update($, tab, was => isCurrent() ? 'board' : was),
+      ]
+      for (const step of steps) {
+        await step()
+        if (!isCurrent()) return
+      }
     }
     const hiding = await read($, hideInactive)
     // The rows the pane's own window shows, less the header and the tab row; the viewport only where the surface gives no window.

@@ -2396,6 +2396,47 @@ class VerifyRegressions(unittest.TestCase):
             assert "COMMITTED" in run(*gate, "commit", cand, "-m", "land after close")
             assert g("show", "HEAD:new.txt") == "newer" and g("status", "--porcelain") == ""
 
+    def test_a_retried_accept_and_commit_after_a_shared_landing_still_stand(self):
+        """The landing moves HEAD past the commit the candidate was prepared on: a retried accept or commit read that as
+        "source files changed after acceptance" and refused, while `stands` already told it apart."""
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "again", "init", "Again", "detached_checks=off")).resolve()
+            post = [sys.executable, SCRIPTS / "board.py", board]
+            gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+            run(*post, "member", "w")
+            run(*post, "member", "v", "role=verifier")
+            (proj / "file.txt").write_text("work\n")
+            run(*post, "ready", "w", text="done")
+            cand = json.loads(run(*gate, "prepare", "shared", "--check", "true"))["candidate"]
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", cand, "v").splitlines()[-1]))
+            run(*gate, "accept", cand)
+            assert "COMMITTED" in run(*gate, "commit", cand, "-m", "land")
+            landed = subprocess.check_output(["git", "-C", str(proj), "rev-parse", "HEAD"], text=True, env=NO_GIT_ENV).strip()
+            assert landed and "Already accepted %s" % cand in run(*gate, "accept", cand)
+            assert "Nothing to commit: HEAD already holds the verified files" in run(*gate, "commit", cand, "-m", "land again")
+            # A change made after the landing is still a change: the reading is of the commit it landed, not of any HEAD.
+            (proj / "file.txt").write_text("changed since\n")
+            refused = subprocess.run([*gate, "commit", cand, "-m", "land once more"], capture_output=True, text=True, env=NO_GIT_ENV)
+            assert refused.returncode != 0 and "source files changed after acceptance" in refused.stderr, refused.stderr
+
+    def test_settle_left_names_every_pending_command_of_one_run(self):
+        """minus_pending took each command out of the list being walked: a second marker for one run never settled, and
+        its leftovers kept refusing shared candidates."""
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            (proj / "junk.txt").write_text("a probe wrote this\n")
+            sys.path.insert(0, str(SCRIPTS))
+            self.addCleanup(sys.path.remove, str(SCRIPTS))
+            import verify  # noqa: E402
+            store = {"left": {}, "pending": {str(proj): ["cmd-a", "cmd-b"]}}
+            verify.settle_left(store, proj, proj)
+            assert store["pending"] == {}, store["pending"]
+            assert {entry.get("command") for entry in store["left"].values()} <= {"cmd-a", "cmd-b"}
+            assert any("junk.txt" in path for path in store["left"]), store["left"]
+
     def test_the_printed_staging_command_stages_exactly_what_was_verified(self):
         import re
         for sub in ("", "package"):
@@ -2975,9 +3016,10 @@ class VerifyRegressions(unittest.TestCase):
             assert "COMMITTED " + cand in out, out
             assert g("show", "--name-only", "--format=", "HEAD").splitlines() == ["file.txt", "new.txt"]
             assert g("status", "--porcelain") == ""
-            # a member's candidate that was never accepted, and a second commit, are refused
+            # A second commit of what landed finds HEAD already holding it: no change to what was accepted, and nothing
+            # to commit (the retry used to be refused as "source files changed after acceptance").
             again = subprocess.run(landing, shell=True, cwd=proj, capture_output=True, text=True)
-            assert again.returncode, again.stdout
+            assert again.returncode == 0 and "Nothing to commit: HEAD already holds the verified files" in again.stdout, (again.stdout, again.stderr)
 
     # A check's output goes to a log under the run folder; the verifier sees a summary and a bounded tail.
 
@@ -7728,6 +7770,42 @@ class M4VerifyTests(unittest.TestCase):
             for escaped in ("../outside", str(outside), "node_modules/../outside"):
                 with self.assertRaisesRegex(ValueError, "is not one folder name"):
                     verify.symlink_digest([escaped], proj)
+
+    def test_a_linked_file_edited_to_its_own_size_with_its_mtime_restored_is_seen(self):
+        """The fingerprint held path, mode, size and mtime: a same-size edit with the mtime put back was invisible. Its
+        ctime and inode are not restorable that way, and a record written before them still answers on what it held."""
+        sys.path.insert(0, str(SCRIPTS))
+        self.addCleanup(sys.path.remove, str(SCRIPTS))
+        import verify  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as temp:
+            proj = Path(temp) / "proj"
+            (proj / "node_modules" / "pkg").mkdir(parents=True)
+            dep = proj / "node_modules" / "pkg" / "index.js"
+            dep.write_text("aaaa\n")
+            before = verify.symlink_digest(["node_modules"], proj)
+            assert verify.symlink_digest(["node_modules"], proj) == before  # an unchanged tree is unchanged
+            legacy = verify.symlink_digest(["node_modules"], proj, 1)
+            assert legacy != before and not legacy.startswith("v2:")
+            st = dep.stat()
+            dep.write_text("bbbb\n")
+            os.utime(dep, ns=(st.st_atime_ns, st.st_mtime_ns))
+            after = dep.stat()
+            assert (after.st_size, after.st_mtime_ns) == (st.st_size, st.st_mtime_ns)
+            assert verify.symlink_digest(["node_modules"], proj) != before
+            assert verify.symlink_digest(["node_modules"], proj, 1) == legacy
+            # A record from before the inode and ctime were kept compares on the fields it measured.
+            changed = {"project": str(proj), "symlinks": ["node_modules"]}
+            assert not verify.symlink_digest_changed(dict(changed, symlink_digest=legacy))
+            assert verify.symlink_digest_changed(dict(changed, symlink_digest=before))
+            # Replacing the file with another of the same bytes and times still moves its inode, and so its digest.
+            replaced = verify.symlink_digest(["node_modules"], proj)
+            st = dep.stat()
+            other = dep.with_name("other.js")
+            other.write_text("bbbb\n")
+            os.utime(other, ns=(st.st_atime_ns, st.st_mtime_ns))
+            os.replace(other, dep)
+            assert verify.symlink_digest(["node_modules"], proj) != replaced
 
     def test_the_fingerprint_answers_nothing_about_a_path_outside_the_folder_it_walks(self):
         """One answer covers a path that is missing and one that lies outside the walked folder, so no failure kind

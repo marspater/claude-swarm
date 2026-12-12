@@ -7782,6 +7782,50 @@ class GateBoardTests(unittest.TestCase):
         assert "w1" not in ready, ready
         assert "w2" in ready, ready
 
+    def test_a_gate_that_ended_with_nothing_to_judge_lets_no_commit_through(self):
+        """A gate ending timeout, or as an infrastructure failure, fell into the same branch as a pass: the worker's
+        commit entered the candidate, no post said anything, and attention showed nothing."""
+        for state, reason in (("timeout", "timeout"), ("infrastructure", "checkout"), ("infrastructure", "dirty"),
+                              ("infrastructure", "crashed")):
+            d, project, git = self._git_project()
+            run(d, "member", "w1")
+            run(d, "member", "v", "role=verifier")
+            c1 = self._commit(git, project, "a.py", "w1 " + reason)
+            run(d, "ready", "w1", c1, stdin="done")
+            with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+                json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
+            seq1 = max(p["seq"] for p in board_posts(d) if p["agent"] == "w1")
+            token = "tok-" + reason
+            self._queue_gate(d, "w1", seq1, c1, token)
+            before = len(board_posts(d))
+            module = board_module()
+
+            def fake_verify(*_a, **kw):
+                roster = saved(d)
+                roster["members"]["w1"]["gate"].update(state=state, reason=reason, started=time.time(), finished=time.time(),
+                                                       waited=0.1, seconds=0.2)
+                with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+                    json.dump(roster, f)
+                return subprocess.CompletedProcess(kw.get("args", []), 0, "", "")
+
+            with mock.patch.object(module.subprocess, "run", side_effect=fake_verify), \
+                 mock.patch.object(module, "spawn_checks"), contextlib.redirect_stdout(io.StringIO()):
+                module.main([BOARD, d, "checks", "--gate=w1"])
+            added = board_posts(d)[before:]
+            assert [p["to"] for p in added] == [["coordinator", "w1"]], (state, reason, added)
+            assert "not a rejection" in added[0]["text"], (state, reason, added[0])
+            assert added[0]["gate"]["token"] == token, added[0]
+            assert not os.path.exists(os.path.join(d, "verification.json")), (state, reason)
+            # Its commit is in no candidate: the plan waits for a gate that has not passed.
+            assert board_module().open_gates(saved(d), board_posts(d)) == ["w1"], (state, reason)
+            # And the person sees it: an attention item names the gate and why it ended, and the pane lists no live gate.
+            report = json.loads(run(d, "attention", "--json"))
+            items = [item for item in report["items"] if item["kind"] == "gate"]
+            assert len(items) == 1, (state, reason, report["items"])
+            assert items[0]["member"] == "w1", (state, reason, report["items"])
+            assert reason in items[0]["text"], (state, reason, items[0])
+            assert report["gates"] == [], (state, reason, report["gates"])
+
     def test_candidate_held_while_gate_open_and_end_to_end(self):
         d, project, git = self._git_project()
         run(d, "member", "w1")
@@ -7915,7 +7959,9 @@ class GateBoardTests(unittest.TestCase):
         posted = [p for p in board_posts(d) if p.get("gate")]
         assert [(p["gate"]["token"], p["gate"]["commit"]) for p in posted] == [(gate["token"], c2)], posted
 
-    def test_pass_through_timeout_infra_and_failing_before(self):
+    def test_timeout_infra_and_failing_before_are_announced_and_prepare_nothing(self):
+        """A gate that ended timeout, as an infrastructure failure or as a defect it saw before the work prepared the
+        candidate as if it had passed: the worker's commit entered it and nobody heard of the gate."""
         d, project, git = self._git_project()
         run(d, "member", "w")
         run(d, "member", "v", "role=verifier")
@@ -7928,16 +7974,55 @@ class GateBoardTests(unittest.TestCase):
             {"state": "timeout", "reason": "timeout", "results": [{"command": "sleep 5", "class": "compile", "exit": None, "seconds": 1.0, "log": "/tmp/t.log", "reason": "timeout"}]},
             {"state": "infrastructure", "reason": "cannot-run", "results": [{"command": "missing", "class": "compile", "exit": 127, "seconds": 0.1, "log": "/tmp/c.log", "reason": "cannot-run"}]},
             {"state": "infrastructure", "reason": "lock-wait", "results": []},
-            {"state": "code-failure", "reason": "failing-before", "results": [{"command": "false", "class": "compile", "exit": 1, "seconds": 0.1, "log": "/tmp/f.log", "reason": "failing-before"}]},
-            {"state": "running", "reason": None, "results": []},  # verify.py ended with no outcome
         ):
             self._queue_gate(d, "w", seq1, c1, "tok-" + str(step["reason"]))
+            before = len(board_posts(d))
             calls = self._serve_gate(d, "w", step)
             assert sum("gate" in c for c in calls) == 1, calls
-            assert sum("prepare" in c for c in calls) == 1, (step["reason"], calls)  # the candidate is prepared
-            assert not [p for p in board_posts(d) if p.get("gate")], step["reason"]
-        assert saved(d)["members"]["w"]["gate"]["reason"] == "crashed"
-        assert os.path.exists(os.path.join(d, "verification.json"))
+            assert not any("prepare" in c for c in calls), (step["reason"], calls)
+            told = [p for p in board_posts(d)[before:] if p.get("gate")]
+            assert len(told) == 1, (step["reason"], told)
+            assert told[0]["to"] == ["coordinator", "w"], told
+            assert "not a rejection" in told[0]["text"], told
+            assert not os.path.exists(os.path.join(d, "verification.json")), step["reason"]
+        # A gate that found a defect is its worker's NOT PASSED, and prepares nothing either.
+        self._queue_gate(d, "w", seq1, c1, "tok-defect")
+        calls = self._serve_gate(d, "w", {"state": "code-failure", "reason": "exit", "results": [
+            {"command": "false", "class": "compile", "exit": 1, "seconds": 0.1, "log": "/tmp/f.log", "reason": "exit"}]})
+        assert not any("prepare" in c for c in calls), calls
+        defect = [p for p in board_posts(d) if p.get("gate") and p.get("rejects")]
+        assert [p["to"] for p in defect] == [["w"]], defect
+        assert not os.path.exists(os.path.join(d, "verification.json"))
+
+    def test_a_gate_failing_before_on_both_commits_is_reported_as_that_failure(self):
+        """A command that already fails on the starting commit is a known code failure, not a gate with nothing to
+        judge: its commit enters no candidate, and the worker is told what fails, where, and that it cannot land."""
+        d, project, git = self._git_project()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        c1 = self._commit(git, project, "a.py", "r1")
+        run(d, "ready", "w", c1, stdin="r1")
+        seq1 = max(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["isolated", "--check=false", "--gate=compile:false"], f)
+        self._queue_gate(d, "w", seq1, c1, "tok-before")
+        before = len(board_posts(d))
+        calls = self._serve_gate(d, "w", {"state": "code-failure", "reason": "failing-before", "results": [
+            {"command": "false", "class": "compile", "exit": 1, "seconds": 0.1, "log": "/tmp/f.log",
+             "reason": "failing-before", "start_log": "/tmp/f-start.log"}]})
+        assert not any("prepare" in c for c in calls), calls
+        told = [p for p in board_posts(d)[before:] if p.get("gate")]
+        assert len(told) == 1, told
+        assert told[0]["to"] == ["w"], told
+        assert told[0]["rejects"] == ["w"], told
+        assert "failing-before" in told[0]["text"], told
+        # The baseline failure is the evidence, and the READY cannot land whatever the worker changes.
+        assert "/tmp/f-start.log" in told[0]["text"], told
+        assert "cannot land" in told[0]["text"], told
+        assert not os.path.exists(os.path.join(d, "verification.json"))
+        # The NOT PASSED carries the finding, so the person is offered no "nothing to judge" gate item beside it.
+        report = json.loads(run(d, "attention", "--json"))
+        assert [item for item in report["items"] if item["kind"] == "gate"] == [], report["items"]
 
     def test_kill_during_a_gate_leaves_no_process_and_a_killed_state(self):
         # Kill during sleep gate leaves no process, free lock, killed state, no running file.
@@ -8007,6 +8092,36 @@ class GateBoardTests(unittest.TestCase):
             assert not os.path.exists(os.path.join(d2, "gate-x"))
             assert os.path.isdir(os.path.join(d2, "gate-live"))
             assert not os.path.exists(os.path.join(d2, ".gate-checkout-x"))
+
+    def test_a_recovered_post_the_sender_typed_past_cannot_swallow_the_same_words_later(self):
+        """The recovered record was deleted without saving the roster, and a plain post never saves it: the same words
+        typed again later printed the recovered number and posted nothing."""
+        if True:
+            d, _project, _git = self._git_project(extra="")
+            run(d, "member", "w")
+            words = "the words typed before the crash"
+            run(d, "post", "w", words)
+            seq = board_posts(d)[-1]["seq"]
+            digest = hashlib.sha256(json.dumps(["w", words]).encode()).hexdigest()
+            state = saved(d)
+            state["recovered_post"] = {"seq": seq, "from": digest}
+            with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+                json.dump(state, f)
+            # A different post from the same sender ends the wait, and the record goes with it.
+            run(d, "post", "w", "something else entirely")
+            assert "recovered_post" not in saved(d)
+            # The identical words typed again are a new post, not the recovered one printed a second time.
+            out = run(d, "post", "w", words)
+            posts = [p for p in board_posts(d) if p["text"] == words]
+            assert len(posts) == 2, posts
+            assert ("posted #%d" % posts[-1]["seq"]) in out, out
+            # The words typed straight after the record was made are still the recovered post, heard once.
+            state = dict(saved(d), recovered_post={"seq": seq, "from": digest})
+            with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+                json.dump(state, f)
+            again = run(d, "post", "w", words)
+            assert ("posted #%d" % seq) in again, again
+            assert len([p for p in board_posts(d) if p["text"] == words]) == 2, again
 
     def test_three_gate_failures_pause_and_stats_count_them_apart(self):
         # Pause after 3 gate failures (paused_by == "gate") + stats excludes gate posts from failed_verdicts.
@@ -8257,9 +8372,10 @@ class GateBoardTests(unittest.TestCase):
         assert len([p for p in board_posts(d) if p.get("gate")]) == 1
         assert saved(d)["members"]["w"]["gate"]["published"] is True
 
-    def test_gate_verify_left_queued_ends_crashed_and_passes_through(self):
+    def test_gate_verify_left_queued_ends_crashed_and_lets_no_commit_through(self):
         d, project, git = self._git_project()
         self._queued_gate(d, project, git)
+        run(d, "member", "v", "role=verifier")
         module, real_run, calls = board_module(), subprocess.run, []
 
         def wrote_nothing(argv, **kw):
@@ -8275,7 +8391,9 @@ class GateBoardTests(unittest.TestCase):
             module.main([BOARD, d, "checks", "--gate=w"])
         g = saved(d)["members"]["w"]["gate"]
         assert (g["state"], g["reason"]) == ("infrastructure", "crashed"), g
-        assert os.path.exists(os.path.join(d, "verification.json"))
+        assert not os.path.exists(os.path.join(d, "verification.json"))
+        told = [p for p in board_posts(d) if p.get("gate")]
+        assert [(p["to"], "not a rejection" in p["text"]) for p in told] == [(["coordinator", "w"], True)], told
 
     def test_stop_gate_persist_false_defers_save_in_replace_and_milestone_retire(self):
         d, project, git = self._git_project()
