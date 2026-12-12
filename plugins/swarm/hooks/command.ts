@@ -1485,9 +1485,21 @@ export function scriptIndex(statementWords: readonly string[], file: string, inp
   return how === 'script' ? at : -1
 }
 
+/** Where a statement's own command starts: `rtk bypass` runs the command that follows it, with rtk's shaping off. */
+function bypassed(words: readonly string[]): number {
+  return words.length > 2 && baseName(words[0]!) === 'rtk' && words[1] === 'bypass' ? 2 : 0
+}
+
 function launch(statementWords: readonly string[], file: string, input: string): Launch {
   const { words, fed } = withoutRedirects(statementWords)
-  const stdin = `${fed ?? ''}\n${input}`
+  // A command passed through rtk's bypass runs as itself, so the readers read past the two words it came behind, and
+  // the index stays the one a caller counting its own statement words expects.
+  const past = bypassed(words)
+  const run = launchWords(past ? words.slice(past) : words, file, `${fed ?? ''}\n${input}`)
+  return past && run.at >= 0 ? { how: run.how, at: run.at + past } : run
+}
+
+function launchWords(words: readonly string[], file: string, stdin: string): Launch {
   const first = firstCommand(words)
   if (first < 0) return NOT_RUN
   const command = baseName(words[first]!)

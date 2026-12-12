@@ -2494,6 +2494,7 @@ test('a conversation with no Swarm run is refused nothing but approve, and a run
     { tool: 'Bash', command: 'python3 /p/verify.py /r /project checks c1 --token=t1' },
     { tool: 'Bash', command: "find . -name '*.py' -exec grep -n checks {} +" },
     { tool: 'Bash', command: 'git add skills/swarm/scripts/board.py && git commit -m fix' },
+    { tool: 'Bash', command: 'rtk bypass grep -n start_check skills/swarm/scripts/verify.py' },
     { tool: 'Bash', command: 'sleep 30; pgrep -f build', run_in_background: true },
     { tool: 'Edit', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' },
     { tool: 'Write', file_path: '/project/src/b.ts', content: 'b' },
@@ -2505,6 +2506,8 @@ test('a conversation with no Swarm run is refused nothing but approve, and a run
   expect(refused).toEqual([])
   // approve is the user's in every conversation
   expect((await toolCall($, { tool: 'Bash', command: 'python3 /p/board.py /r approve accept' })).deny).toContain("approve is the user's")
+  // a command passed through rtk's bypass runs as itself: a read stays a read, and approve stays the user's
+  expect((await toolCall($, { tool: 'Bash', command: 'rtk bypass python3 /p/board.py /r approve accept' })).deny).toContain("approve is the user's")
   // a run made by hand in a temporary folder (a bug reproduced there) is not bound: no pane, wakes or guards follow it
   const made = await toolCall($, { tool: 'Bash', command: 'python3 /p/board.py /tmp/x/.swarm/scratch init "Scratch"' })
   expect(seen.commands.filter(command => command.startsWith('bind'))).toEqual([])
