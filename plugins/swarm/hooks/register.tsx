@@ -15,6 +15,7 @@ import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES,
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount } from './view'
 import { boardAnswer, boardCommand, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
+import { countRender, forgetRenders, noteRenderCause } from './render-log'
 import { turnActions, turnOutcome } from './turns'
 import { type Delivery, senderOf, HANDBACK_MIN, HANDBACK, unframed, HANDBACK_POST, type TurnEnd, keepClosingNow, type Mirrored, type HandBack, partsOf } from './handback'
 
@@ -2015,6 +2016,7 @@ function moodOf(full: Swarm, agents: AgentInfo[]): Mood {
 
 async function refresh($: EngineInterface): Promise<void> {
   if (isEnding) return
+  noteRenderCause('poll')
   if (isPolling) {
     isRefreshOwed = true
     return
@@ -6629,10 +6631,15 @@ export const register: Register = on => {
       routeRun = shown.dir
       routesListed = false
       routePages = 1
+      // Another run's draws are another run's count.
+      forgetRenders()
     }
     const error = await read($, loadError)
     // Read on every surface: the checks' age is drawn on the terminal too.
     const now = await $.clock.now().catch(() => 0)
+    // What this pane drew, and why, a second at a time: the recordings are read against it (one board call a second).
+    const tally = countRender(now)
+    if (tally) logEvent($, shown.dir, 'render', { ...tally })
     const checks = checkLabel(shown, now)
     const slot = (part: string) => `${e.surface}:pane:${part}`
     if (e.props.placement === 'widget') {

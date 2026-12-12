@@ -6,6 +6,7 @@ import { CLIP, counted, formatMarkdown, verdictOf } from './text'
 import { acceptPolicy } from './roster'
 import { emblemStateOf, liveIndicator, memberAccents, memberHex, progressBar, semanticIcon, swarmEmblem, verdictIconOf } from './palette'
 import { graphHeight, graphWidth } from './graph'
+import { noteRenderCause } from './render-log'
 
 export const PANE = 'swarm'
 const TITLE = 'Swarm Board'
@@ -106,8 +107,12 @@ export function pillButton(
   },
 ) {
   const { Button, Text } = $.ui.resolve(e)
+  const onPress = () => {
+    noteRenderCause('press')
+    return props.onPress()
+  }
   return (
-    <Button key={props.key} variant={props.variant ?? 'secondary'} label={props.label} onPress={props.onPress}>
+    <Button key={props.key} variant={props.variant ?? 'secondary'} label={props.label} onPress={onPress}>
       <Text size="caption" weight="medium" color={props.tone === 'caution' ? 'warning' : undefined}>{props.label}</Text>
     </Button>
   )

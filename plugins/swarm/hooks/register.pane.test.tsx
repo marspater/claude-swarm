@@ -9,6 +9,28 @@ test('with no swarm the pane says how to start one', async $ => {
   await ui.unmount()
 })
 
+test('the pane counts what it drew into the run events a second at a time, with what caused each draw', async ($, on) => {
+  const { seen, answer, board } = owning(on, { board: () => BOARD, roster: () => ROSTER })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [] }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  // A run this conversation drives is the one the pane draws, and the one its counts go to.
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // The draw a second after the first carries both the draws and what caused them.
+  await clock.advance(1200)
+  await ui.redraw(PANE.props)
+  const counted = seen.commands.filter(command => command.startsWith('event render'))
+  expect(counted.length).toBeGreaterThan(0)
+  const tally = JSON.parse(counted.at(-1)!.replace(/^event render /, ''))
+  expect(tally.renders).toBeGreaterThan(0)
+  expect(Object.keys(tally.causes).length).toBeGreaterThan(0)
+  await ui.unmount()
+})
+
 test('the pane draws the board, the members and the graph', async ($, on) => {
   // Nothing sits beneath the plugin: each hook here stands for the engine.
   on('command.register', () => ({ value: { command: 'swarm-board' } }))
