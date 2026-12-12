@@ -5430,8 +5430,10 @@ def main(argv):
                     "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "to": recipients, "ask": False, **extra}
             if post.get("kind") == "ready":
                 current = readiness(members, [*posts, post])
-                subject, named = post.get("subject", sender), targets(text, members, sender=sender)
-                # A dependent is woken by the READY that lets it start, not by each one before it; a mention always reaches.
+                subject = post.get("subject", sender)
+                # A `--no-ask` report reaches nobody it merely names: what it asks, it reaches.
+                named = targets(text, members, sender=sender) if post.get("ask") is True else []
+                # A dependent is woken by the READY that lets it start, not by each one before it; a mention it asked reaches.
                 recipients = [name for name in recipients if name in named or subject not in dependencies(members[name])
                               or not unmet(members[name], members, current)]
                 post["to"] = recipients
@@ -7741,8 +7743,10 @@ def main(argv):
                 # A member waiting on this one always hears, as does the coordinator when a finding it may confirm is withdrawn.
                 recipients = [name for name in recipients if sender in dependencies(members[name])
                               or (name == COORDINATOR and kind_of(member) == "investigator")]
-            if cmd == "revise" or (kind_of(member) != "investigator" and not is_consultant):
-                # A mention reaches whatever the report is: a `revise --ask` to @coordinator is no question to nobody.
+            if cmd == "revise" or (ask and kind_of(member) != "investigator" and not is_consultant):
+                # A mention reaches a `revise` whatever it is: a `revise --ask` to @coordinator is no question to nobody.
+                # A READY reaches whom it asks, and a `--no-ask` READY reaches nobody it merely names: a member that must
+                # act on something a report said hears it in a post of its own, so commentary never becomes work.
                 recipients.extend(name for name in targets(report if cmd == "ready" else text, members, sender=sender)
                                   if name != sender and name not in recipients)
             if ask and not recipients:

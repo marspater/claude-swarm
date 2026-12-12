@@ -1386,15 +1386,15 @@ class BoardRegressions(unittest.TestCase):
         w = saved(d2)["members"]["w"]
         assert "wake_claim" not in w and "last_nudged_seq" not in w and "told" not in w
 
-    def test_ready_targets_report_mentions_and_consultant_skips_verifier(self):
+    def test_ready_targets_reach_who_an_ask_names_and_consultant_skips_verifier(self):
         d = self.init_run()
         run(d, "member", "des", "profile=designer")
         run(d, "member", "ui")
         run(d, "member", "v", "role=verifier")
         run(d, "member", "adv", "profile=architect", "writes=0", "consult=1")
-        out_des = run(d, "ready", "des", stdin="Spec ready.\nNeeds from others: @ui wire button")
-        # the member the report names hears at once; the verifier hears when the last worker is ready
-        assert "@ui" in out_des and "@v" not in out_des
+        out_des = run(d, "ready", "des", "--ask", stdin="Spec ready.\nQuestion for @ui: wire the button?")
+        # the member the READY asks hears at once; the verifier hears when the last worker is ready
+        assert "@ui" in out_des and "@v" not in out_des, out_des
         assert "@v" in run(d, "ready", "ui", stdin="Button wired.")
         out_adv = run(d, "ready", "adv", stdin="Advice ready")
         assert "@v" not in out_adv and "@coordinator" in out_adv
@@ -1567,14 +1567,38 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "w2")
         run(d, "member", "v", "role=verifier")
         run(d, "member", "adv", "profile=architect", "writes=0", "consult=1")
-        # w1 ready mentioning @v while w2 is still working must not wake @v early
+        # a --no-ask report reaches nobody it merely names, so it wakes no verifier early and no member at all
         out_w1 = run(d, "ready", "w1", stdin="Ready for @v once @w2 finishes")
-        assert "@v" not in out_w1 and "@w2" in out_w1
+        assert "@v" not in out_w1, out_w1
+        assert "@w2" not in out_w1, out_w1
+        # what a READY does ask, it reaches
+        out_ask = run(d, "ready", "w1", "--ask", stdin="Question for @w2: does the parser keep the trailing comma?")
+        assert "@w2" in out_ask, out_ask
         # consultant ready mentioning @w2 or @v only notifies @coordinator
         out_adv = run(d, "ready", "adv", stdin="Recommendation for @w2 and @v")
         assert out_adv.splitlines()[0].endswith("-> @coordinator")
 
-    def test_rework_attributes_first_line_workers_only(self):
+    def test_a_no_ask_ready_targets_only_the_coordinator_its_dependents_and_verifiers(self):
+        d = self.init_run()
+        for name, extra in (("alpha", []), ("beta", []), ("after", ["depends=alpha"]),
+                            ("bystander", []), ("v", ["role=verifier"])):
+            run(d, "member", name, *extra)
+        # Seen live: a report said "other diffs in the tree are @app's", and @app was woken for its own commentary.
+        out = run(d, "ready", "alpha", stdin="done\nchecked\nother diffs in the tree are @bystander's")
+        assert "@bystander" not in out, out
+        assert "@after" in out, out
+        assert "@bystander" not in woken(d)
+        with open(os.path.join(d, "board.jsonl"), encoding="utf-8") as f:
+            posted = [json.loads(line) for line in f if line.strip()][-1]
+        assert posted["to"] == ["coordinator", "after"], posted["to"]
+        # every worker's report in: the verifier hears now, and a member that must act hears it in a post of its own
+        run(d, "ready", "beta", stdin="done\nchecked")
+        run(d, "ready", "bystander", stdin="done\nchecked")
+        last = run(d, "ready", "after", stdin="done\nchecked")
+        assert "@v" in last, last
+        assert "@bystander" in run(d, "post", "coordinator", "--ask", stdin="@bystander rebase on @alpha, then report")
+
+
         d = self.init_run()
         run(d, "member", "w1")
         run(d, "member", "des", "profile=designer")
@@ -1854,8 +1878,9 @@ class BoardRegressions(unittest.TestCase):
                             ("named", ["depends=alpha,beta"]), ("bystander", [])):
             run(d, "member", name, "id=agent-" + name, *extra)
         first = run(d, "ready", "alpha", stdin="done\nchecked\nalpha detail @named @bystander")
-        # a mention always reaches its member, a dependent or not
-        assert "@joiner" not in first and "@named" in first and "@bystander" in first, first
+        # a --no-ask report reaches nobody it merely names, a dependent or not
+        assert "@joiner" not in first and "@named" not in first and "@bystander" not in first, first
+        assert "@named" not in woken(d) and "@bystander" not in woken(d)
         assert "@joiner" not in woken(d)
         assert "@joiner" in run(d, "ready", "beta", stdin="done\nchecked\nbeta detail")
         assert woken(d).count("@joiner") == 1
