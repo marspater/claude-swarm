@@ -12,6 +12,7 @@ import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './moti
 import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
 import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorSpent, checkLabel, checkOf, contextStop, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
+import { sameSnapshot } from './snapshot'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
 import { attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, STATUS_LINES } from './text'
 import { asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
@@ -4034,4 +4035,16 @@ test('bashWriteTargets: a git pathspec with a quoted glob or an escape writes th
     expect([command, 'targets', got.targets]).toEqual([command, 'targets', [target]])
     expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
   }
+})
+
+test('two snapshots draw the same thing whatever order the host stored their keys in', async () => {
+  // The host reads an atom back in its shape's key order, so the same snapshot comes back in another order.
+  expect(sameSnapshot({ dir: '/run', members: [] }, { members: [], dir: '/run' })).toBe(true)
+  expect(sameSnapshot({ dir: '/run', total: 2 }, { dir: '/run' })).toBe(false)
+  expect(sameSnapshot({ dir: '/run', check: undefined }, { dir: '/run' })).toBe(true)
+  expect(sameSnapshot({ posts: [{ seq: 1 }] }, { posts: [{ seq: 1 }] })).toBe(true)
+  expect(sameSnapshot({ posts: [{ seq: 1 }] }, { posts: [{ seq: 2 }] })).toBe(false)
+  expect(sameSnapshot({ members: [{ name: 'a' }] }, { members: [{ name: 'a' }, { name: 'b' }] })).toBe(false)
+  expect(sameSnapshot({ posts: [] }, { posts: {} })).toBe(false)
+  expect(sameSnapshot({ mood: 'sleep' }, { mood: 'forage' })).toBe(false)
 })

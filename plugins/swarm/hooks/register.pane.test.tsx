@@ -51,6 +51,66 @@ test('the pane counts what it drew into the run events a second at a time, with 
   await ui.unmount()
 })
 
+test('a poll that found nothing the pane draws draws it once, and not again', async ($, on) => {
+  // Another agent of the session, no member of the run: its status moves the roster's key without moving a card.
+  const { seen, answer, board } = owning(on, { board: () => BOARD, roster: () => ROSTER })
+  on('process.run', (_, e) => answer(board(e)))
+  let status = 'running'
+  on('agent.list', () => ({ value: [{ id: 'z9', description: '@helper', type: 'general-purpose', status }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const tallies = () => seen.commands.filter(command => command.startsWith('event render'))
+    .map(command => JSON.parse(command.replace(/^event render /, '')) as { renders: number; causes: Record<string, number> })
+  // The pane is up and drawn: the next window holds one poll, which reads the same board and the same members.
+  await clock.advance(1200)
+  await ui.redraw(PANE.props)
+  const before = tallies().length
+  status = 'completed'
+  await clock.advance(2000)
+  await clock.advance(1200)
+  await ui.redraw(PANE.props)
+  const drawn = tallies().slice(before).at(-1)
+  // The poll draws nothing, so the window's only draw is the redraw that closes it. Two is this pane drawn again for a
+  // snapshot equal to the one it holds, and every draw makes the images on it anew: the board jumps under the pointer.
+  expect(drawn?.renders).toBe(1)
+  await ui.unmount()
+})
+
+test('a poll redraws the card of a member whose work moved while the run\'s own mood stood still', async ($, on) => {
+  const { answer, board } = owning(on, { board: () => BOARD, roster: () => ROSTER })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({
+    value: [
+      { id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' },
+      { id: 'a2', description: '@verifier', type: 'swarm:verifier', status: 'running' },
+    ] as never,
+  }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-members' })
+  // Both members read: the cards say so, and the run's mood is reading code too.
+  await toolCall($, { tool: 'Read', file_path: '/project/a.ts', agentId: 'a1' })
+  await toolCall($, { tool: 'Read', file_path: '/project/b.ts', agentId: 'a2' })
+  await clock.advance(2000)
+  expect(await ui.find({ type: 'Text', text: /^reading code$/ })).toBeDefined()
+  // The parser edits while the verifier reads: the run's mood is the reading one it already had, so a poll comparing
+  // nothing else would keep the parser's card on its old line.
+  await toolCall($, { tool: 'Edit', file_path: '/project/a.ts', old_string: 'a', new_string: 'b', agentId: 'a1' })
+  await toolCall($, { tool: 'Read', file_path: '/project/b.ts', agentId: 'a2' })
+  await clock.advance(2000)
+  expect(await ui.find({ type: 'Text', text: /^editing$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^reading code$/ })).toBeDefined()
+  await ui.unmount()
+})
+
 test('a card with nothing else to say names its state: what a working member is doing, and where a retired one ended', async ($, on) => {
   const members = {
     coordinator: { role: 'coordinator', last_read_seq: 0 },
@@ -327,6 +387,41 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
   expect(await ui.find({ type: 'Text', text: /Standing by/ })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: /^No outcome recorded$/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^Retired · 1$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('an image keeps the room of its slot when the drawing beneath it changes', async ($, on) => {
+  demoPane(on, () => BOARD, () => ROSTER)
+  let parserStatus = 'idle'
+  on('agent.list', () => ({
+    value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: parserStatus }] as never,
+  }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  type Row = { type: string; key?: string; props: Record<string, unknown>; children?: Row[] }
+  // The hive: an image whose drawing changes with what the run is doing, inside a slot that must not.
+  const hiveSlot = async () => (await ui.find({ key: 'hive' })) as Row | undefined
+  const asleep = await hiveSlot()
+  expect(asleep?.type).toBe('Box')
+  expect(asleep?.props.minHeight).toBeGreaterThan(0)
+  expect(asleep?.props.minWidth).toBeGreaterThan(0)
+  const sleeping = asleep?.children?.[0]
+  expect(sleeping?.type).toBe('Svg')
+  // A member working draws another hive, and the slot holds the size it was drawn at.
+  parserStatus = 'running'
+  await clock.advance(2000)
+  await ui.redraw(PANE.props)
+  const awake = await hiveSlot()
+  expect(awake?.props.minWidth).toBe(asleep?.props.minWidth)
+  expect(awake?.props.minHeight).toBe(asleep?.props.minHeight)
+  const waking = awake?.children?.[0]
+  expect(waking?.type).toBe('Svg')
+  expect(waking?.props.width).toBe(sleeping?.props.width)
+  expect(waking?.props.height).toBe(sleeping?.props.height)
+  expect(waking?.props.source).not.toBe(sleeping?.props.source)
   await ui.unmount()
 })
 
