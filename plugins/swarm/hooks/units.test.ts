@@ -3723,6 +3723,58 @@ test('bashWriteTargets: a function body and a trap script are read where they ru
   }
 })
 
+test('bashWriteTargets: a line that only reads a file it cannot see is unreadable on its own', () => {
+  // A sourced script may `cd`, redefine a command or write outside paths= with no other write in the line to warn by.
+  for (const command of ['source ./cleanup.sh', '. ./cleanup.sh', 'builtin source ./cleanup.sh', 'command . ./cleanup.sh',
+    "source ./cleanup.sh && echo done", "builtin source ./cleanup.sh 'a b'",
+    // A file the shell reads before the command (`BASH_ENV`, `--rcfile`) is the same kind of unknown, with no target either.
+    'BASH_ENV=./env.sh bash -c "echo hi"', 'ENV=./env.sh sh -c "echo hi"',
+    "bash --rcfile ./env.sh -c 'echo hi'", "bash --init-file=./env.sh -c 'echo hi'"]) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', true])
+    expect([command, 'unnamed', got.unnamed]).toEqual([command, 'unnamed', undefined])
+  }
+  // A `.` operand of another command, a script run by name and a plain word stay read as before.
+  for (const [command, targets] of [['find . -delete', ['/project/.']], ['./run.sh', []], ['echo a . b', []], ['grep -r . src', []]] as const) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', targets])
+  }
+})
+
+test('bashWriteTargets: a trap registration redirect writes its file now, beside the action\'s own writes', () => {
+  // `trap ':' EXIT > log` truncates log as the trap is set, though the action writes nothing.
+  const board = bashWriteTargets("trap ':' EXIT > .swarm/current/board.jsonl", '/project')
+  expect(['board write', board.targets]).toEqual(['board write', ['/project/.swarm/current/board.jsonl']])
+  expect(['board write', board.unreadable]).toEqual(['board write', false])
+  // The registration redirect reads from the folder the statement runs in; the action's own writes from no known one.
+  const both = bashWriteTargets("cd src && trap 'rm /project/a' EXIT > log", '/project')
+  expect(['trap and redirect', both.targets]).toEqual(['trap and redirect', ['/project/a', '/project/src/log']])
+  expect(['trap and redirect', both.unreadable]).toEqual(['trap and redirect', false])
+  // A relative action target beside the redirect: the action runs wherever the shell stands, so the line is unreadable.
+  const loose = bashWriteTargets("trap 'rm a' EXIT > out", '/project')
+  expect(['relative action', loose.unreadable]).toEqual(['relative action', true])
+  expect(['relative action', loose.targets]).toEqual(['relative action', ['/project/out']])
+  // A redirect the guard cannot read, or a trap that sets no script, stays as the rest of the line reads it.
+  expect(['unread redirect', bashWriteTargets("trap ':' EXIT > \"$X\"", '/project').unreadable]).toEqual(['unread redirect', true])
+  for (const command of ['trap -p > /project/out', "trap '' INT > /project/out", "sh -c \"trap ':' EXIT > /project/out\"", "{ trap ':' EXIT > /project/out; }"]) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', ['/project/out']])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+  }
+})
+
+test('bashWriteTargets: a function definition keeps the redirections beside its body', () => {
+  for (const [command, targets] of [['f() { :; } > /project/out', ['/project/out']],
+    ['f() { rm /project/a; } > /project/out', ['/project/a', '/project/out']],
+    ['function f { :; } > /project/out', ['/project/out']]] as const) {
+    const got = bashWriteTargets(command, '/project')
+    expect([command, 'targets', got.targets]).toEqual([command, 'targets', targets])
+    expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
+  }
+  expect(['unread redirect', bashWriteTargets('f() { :; } > "$X"', '/project').unreadable]).toEqual(['unread redirect', true])
+})
+
 test('bashWriteTargets: a git pathspec with a quoted glob or an escape writes the folder before it, as a whole', () => {
   // Each result property is asserted on its own, labelled with the command.
   const expectTree = (command: string, folder: string) => {

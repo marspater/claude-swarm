@@ -2334,8 +2334,10 @@ function changesDir(stmt: Statement): boolean {
  * `..` and symlink segments are kept, so the caller resolves real paths before it checks `.swarm/` and `paths=`.
  * `unreadable`: a target is no literal path, or is relative to a folder this cannot follow. Only `cd <literal>`
  * statements that lead the command are followed, each to the folder it names and, where it may have failed, to the
- * one before it; any other change of folder leaves every relative target unreadable. `$TMPDIR` at the head of a word
- * is TMP_DIR (the hooks' own TMPDIR, which every Bash child inherits; '' when unset, as Bash expands it).
+ * one before it; any other change of folder leaves every relative target unreadable, as does a statement of the line
+ * that has the shell read a file this cannot see (`source x`, `BASH_ENV=x`), which may `cd`, redefine the command or
+ * write anywhere. `$TMPDIR` at the head of a word is TMP_DIR (the hooks' own TMPDIR, which every Bash child inherits;
+ * '' when unset, as Bash expands it).
  * `trees`, when any: the targets written as a whole folder (`rm -r`, `mv`, `chmod -R`, `find -delete`, `git rm`), whose claimed files inside are written too.
  * `folders`, when any: the targets that are only where a copy lands (`cp a dest`): one that is a folder is not written, the file in it is.
  * `names`, when any: the targets whose own name is removed (`rm link`), so a link there is not followed.
@@ -2369,9 +2371,10 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
   // no order to get wrong. Only git reads them: another command's targets stay known.
   const byGit = found.some(f => f.byGit)
   const movesGitPaths = byGit && scripts.some(script => GIT_ENV.test(script) || GIT_ENV.test(shellWords(script).join(' ')) || hidesEnvironment(script))
-  // A file the shell reads may `cd`, or redefine the command that writes: no target named beside it is known.
-  const afterUnseenFile = targets.length > 0 && scripts.some(readsUnseenFile)
-  const unreadable = scripts.includes(UNREAD) || SETS_TMPDIR.test(command) || found.some(f => f.unreadable) || movesGitPaths || afterUnseenFile
+  // A file the shell reads may `cd`, redefine a command or write anywhere, and a line that only reads one names no target
+  // to warn it by: `source ./cleanup.sh` is refused on its own, with no other write in it to be read beside.
+  const readsFile = scripts.some(readsUnseenFile)
+  const unreadable = scripts.includes(UNREAD) || SETS_TMPDIR.test(command) || found.some(f => f.unreadable) || movesGitPaths || readsFile
   const firm = new Set(found.flatMap(f => f.firm))
   const only = (paths: readonly string[]): string[] => [...new Set(paths)].filter(path => !firm.has(path))
   const folders = only(found.flatMap(f => f.folders))
@@ -2435,7 +2438,8 @@ function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Writte
   // A function's body runs where its call does, which only a later statement of this line can be: read it here.
   if (definesFunction(words, at, closesAfter(unwrap(stmt.text, true).text).text.trimStart())) return functionBodyWrites(stmt, dirs, tmpDir)
   const trap = trapScript(withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text)).words, at)
-  if (trap !== undefined) return trapWrites(trap, tmpDir)
+  // A redirect beside the registration (`trap ':' EXIT > log`) truncates its file as the trap is set, before the action runs.
+  if (trap !== undefined) return withStatementRedirects(trapWrites(trap, tmpDir), stmt, dirs, tmpDir)
   if (runsMulticall(words, at)) return NOTHING_READ
   const redir = scanRedirectTargets(stmt.text)
   if (redir.unreadable) return NOTHING_READ
@@ -2460,6 +2464,25 @@ function functionBodyWrites(stmt: Statement, dirs: Folders, tmpDir: string): Wri
   const text = closesAfter(unwrap(stmt.text, true).text).text.trimStart()
   const head = FUNCTION_DEFINITION.exec(text)
   return head ? statementWrites({ ...stmt, text: text.slice(head[0].length) }, dirs, tmpDir) : UNNAMED.defined
+}
+
+/**
+ * BODY's writes for STMT beside its own redirections, read from DIRS: a trap's registration redirect writes its file
+ * where the statement runs, the action's own targets later. A body this cannot name writes anywhere already.
+ */
+function withStatementRedirects(body: Written, stmt: Statement, dirs: Folders, tmpDir: string): Written {
+  const redir = scanRedirectTargets(stmt.text)
+  const redirected = wordsWrite(redir.targets, dirs, tmpDir)
+  return {
+    targets: [...body.targets, ...redirected.targets],
+    trees: [...body.trees, ...redirected.trees],
+    folders: [...body.folders, ...redirected.folders],
+    names: [...body.names, ...redirected.names],
+    firm: [...body.firm, ...redirected.firm],
+    unreadable: body.unreadable || redir.unreadable || redirected.unreadable,
+    byGit: body.byGit || redirected.byGit,
+    ...(body.unnamed ? { unnamed: body.unnamed } : {}),
+  }
 }
 
 /**
