@@ -1993,7 +1993,7 @@ test('guard: a resume forgets no run driven before, a teammate is known by its a
   // the run driven now judges its own, and the coordinator is no member of any
   expect((await toolCall($, { tool: 'Bash', command: 'git status', agentId: 'bob-b' })).deny).toBeUndefined()
   expect((await toolCall($, { tool: 'Bash', command: 'git commit -m x', agentId: 'bob-b' })).deny).toContain('Shared-checkout writers')
-  expect((await toolCall($, { tool: 'Bash', command: 'git commit -m x' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', command: 'git commit -m x' })).deny).toContain('does not commit')
   // closed, then resumed: the board restores no closed run, and its members are still guarded by its roster
   stateB.closed = true
   await clock.advance(2000)
@@ -2001,6 +2001,7 @@ test('guard: a resume forgets no run driven before, a teammate is known by its a
   await resume()
   expect((await toolCall($, { tool: 'Bash', command: 'git commit -m x', agentId: 'bob-b' })).deny).toContain('Shared-checkout writers')
   expect((await toolCall($, { tool: 'Edit', file_path: '/project/README.md', old_string: 'a', new_string: 'b', agentId: 'bob-b' })).deny).toContain('may only edit')
+  // The run is closed now: its files are the coordinator's to put right again.
   expect((await toolCall($, { tool: 'Bash', command: 'git commit -m x' })).deny).toBeUndefined()
 })
 
@@ -3537,4 +3538,63 @@ test('a process scan that failed with nothing listed is reported as not made', a
   const clock = mock.clock(on)
   await settle(clock, $)
   expect((await killCommand($)).text).toContain('the process list could not be read')
+})
+
+test('coordinator Bash is read for writes while a run is open, and the workflow\'s own commands pass', async ($, on) => {
+  let closed = false
+  const { answer, board } = owning(on, {
+    board: () => '',
+    roster: () => JSON.stringify({ title: 'T', closed, members: { coordinator: { role: 'coordinator' }, w: { role: 'worker', id: 'a1', paths: 'src' } } }),
+  })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [] }))
+  mock.env(on, { TMPDIR: '/tmp/T' })
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', command })).deny ?? ''
+  // Every shape that writes a project file is refused, whatever carries the write.
+  for (const command of ['printf x >> /project/src/a.ts', 'echo x | tee /project/src/a.ts', "sed -i '' s/a/b/ /project/src/a.ts",
+    "cat > /project/src/a.ts <<'EOF'\nx\nEOF", 'git add /project/src/a.ts && git commit -q -m x', 'bash -c \'echo x > /project/src/a.ts\'',
+    'echo x > /tmp/ok.log && cp /tmp/ok.log /project/src/a.ts']) {
+    expect([command, await bash(command)]).toEqual([command, expect.stringContaining('Register a worker')])
+  }
+  expect(['inline', await bash(`python3 -c 'open("/project/src/a.ts", "w")'`)]).toEqual(['inline', expect.stringContaining('inline program')])
+  expect(['commit', await bash('git commit -am "done"')]).toEqual(['commit', expect.stringContaining('does not commit')])
+  expect(['hidden', await bash('X="echo x > /project/src/a.ts"; eval "$X"')]).toEqual(['hidden', expect.stringContaining('cannot be read')])
+  // The board's and the verifier's own commands, read-only ones, and writes outside the checkout or into a cache pass.
+  for (const command of [`python3 /p/board.py "${OWNED}" post coordinator 'note' --no-ask`, `python3 /p/verify.py "${OWNED}" /project commit c1`,
+    'python3 -B tests/check.py', 'bun test hooks/units.test.ts', 'claude plugin test .', 'git fetch', 'git status', 'git diff --stat',
+    'echo x > "$TMPDIR/out.log"', 'echo x > /project/node_modules/pkg/a.js', 'cat /project/src/a.ts']) {
+    expect([command, await bash(command)]).toEqual([command, ''])
+  }
+  // A closed run's files are its own to put right again.
+  closed = true
+  await clock.advance(2000)
+  expect(['after close', await bash('printf x >> /project/src/a.ts')]).toEqual(['after close', ''])
+})
+
+test('a member whose run or roster cannot be read is refused, not passed as an ordinary agent', async ($, on) => {
+  const failRoster = true
+  const { answer, board } = owning(on, {
+    board: () => '',
+    roster: () => {
+      if (failRoster) throw new Error('EIO')
+      return JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator' }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 } } })
+    },
+  })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [
+    { id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' },
+    { id: 'x1', description: 'a plain helper', type: 'general-purpose', status: 'running' },
+  ] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const edit = async (agentId: string) => (await toolCall($, { tool: 'Edit', agentId, file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny ?? ''
+  // This module load placed no agent (as after a reload), and the roster cannot be read: nothing about the call can be checked.
+  expect(['member', await edit('a1')]).toEqual(['member', expect.stringContaining("could not read the run's roster")])
+  const bash = await toolCall($, { tool: 'Bash', agentId: 'a1', command: 'echo x > src/a.ts' })
+  expect(['member bash', bash.deny ?? '']).toEqual(['member bash', expect.stringContaining("could not read the run's roster")])
+  expect(['ordinary agent', await edit('x1')]).toEqual(['ordinary agent', ''])
 })

@@ -5,7 +5,7 @@ import type { Milestone, MilestoneBoundary, Policy, Post } from '../types'
 import { filterAdvisor } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
-import { actsAsAnother, bashWriteTargets, capAllows, commitsInSharedCheckout, coordinatorEdit, fallbackBashDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, resolveRealPath, runsBoardApprove, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, bashWriteTargets, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, fallbackBashDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
@@ -723,6 +723,13 @@ test('capAllows permits only plain git land/inspect and safe own-member board ca
   expect(capAllows('git -c a=b status', 'w', dir)).toBe(false)
   expect(capAllows('git commit -m "$(x)"', 'w', dir)).toBe(false)
   expect(capAllows('git status > out.txt', 'w', dir)).toBe(false)
+  // A redirect to /dev/null writes no file, as the write-target reader reads it: the land/inspect allowance keeps working.
+  expect(capAllows('git commit -m "m" 2>/dev/null', 'w', dir)).toBe(true)
+  expect(capAllows('git status >/dev/null 2>&1', 'w', dir)).toBe(true)
+  expect(capAllows('git commit -m "m" &>/dev/null', 'w', dir)).toBe(true)
+  expect(capAllows('git commit -m "m" 2>>/dev/null', 'w', dir)).toBe(true)
+  expect(capAllows('git commit -m "m" 2>/dev/nullx', 'w', dir)).toBe(false)
+  expect(capAllows('git commit -m "m" 2>err', 'w', dir)).toBe(false)
   expect(capAllows(`python3 /p/board.py ${dir} handover other`, 'w', dir, pinned)).toBe(false)
   expect(capAllows(`python3 /p/board.py ${dir} handover w`, 'w', dir, pinned)).toBe(true)
   // the caller's check pins the script and the action: any other board.py, or none given, is refused
@@ -2866,6 +2873,54 @@ test('coordinatorEdit refuses paths inside the project or unresolvable paths and
   expect(coordinatorEdit('$HOME/a.ts', '/project')).toContain('could not resolve')
 })
 
+test('coordinatorBashWrite refuses writes inside the checkout and allows caches and paths outside it', () => {
+  expect(coordinatorBashWrite('/project/src/a.ts', '/project')).toContain('Register a worker')
+  expect(coordinatorBashWrite('/project/src/../../project/a.ts', '/project')).toContain('Register a worker')
+  expect(coordinatorBashWrite('/project/.swarm/run/notes.md', '/project')).toContain('Register a worker')
+  expect(coordinatorBashWrite('/project', '/project')).toContain('Register a worker')
+  expect(coordinatorBashWrite('/project/node_modules/pkg/a.js', '/project')).toBeUndefined()
+  expect(coordinatorBashWrite('/project/src/dist/a.js', '/project')).toBeUndefined()
+  expect(coordinatorBashWrite('/tmp/brief.txt', '/project')).toBeUndefined()
+  expect(coordinatorBashWrite('/project-other/a.ts', '/project')).toBeUndefined()
+  // What cannot be resolved is refused, never taken as outside.
+  expect(coordinatorBashWrite('', '/project')).toContain('could not resolve')
+  expect(coordinatorBashWrite('src/a.ts', '/project')).toContain('could not resolve')
+  expect(coordinatorBashWrite('/project/a.ts', '')).toContain('could not tell')
+})
+
+test('runsInlineProgram reads the interpreters whose program names files the command line cannot show', () => {
+  for (const command of [`python3 -c 'open("src/a.ts", "w")'`, 'python3 -B -c x', 'python3.11 -c x', 'node -e x', 'node --eval=x',
+    'perl -e x', 'ruby -e x', 'php -r x', "bash -c \"python3 -c 'x'\"", 'deno eval x', 'bun -e x', 'osascript -e x']) {
+    expect([command, runsInlineProgram(command)]).toEqual([command, true])
+  }
+  for (const command of ['python3 tests/check.py', 'python3 -m unittest tests.test_board', 'python3 script.py -c x', 'python3 --version',
+    'bun test', 'ls -la', 'echo python3 -c x']) {
+    expect([command, runsInlineProgram(command)]).toEqual([command, false])
+  }
+})
+
+test('runsCommit reads the git commands that make a commit, and the ones that make none', () => {
+  for (const command of ['git commit -m x', 'git add a.ts && git commit -m x', 'git -c core.editor=vi commit -m x', 'git merge b',
+    'git cherry-pick abc', 'git -C /project pull', 'git-commit -m x', 'git merge --no-commit b']) {
+    expect([command, runsCommit(command)]).toEqual([command, true])
+  }
+  for (const command of ['git status', 'git log --oneline --grep=merge', 'git diff', 'git add a.ts', "echo 'git commit -m x'",
+    'python3 -c x']) {
+    expect([command, runsCommit(command)]).toEqual([command, false])
+  }
+})
+
+test('mayWriteBash reads a command that may write as the fallback must', () => {
+  for (const command of ['echo x > src/a.ts', 'tee out.txt', 'git add src/a.ts', 'rm -rf build', 'sort -o out.txt in.txt',
+    `python3 -c 'open("a", "w")'`, 'find . -delete']) {
+    expect([command, mayWriteBash(command)]).toEqual([command, true])
+  }
+  for (const command of ['ls', 'git status', 'git diff --stat', 'pytest -q', 'cat a.txt']) {
+    // git is read as a writer whoever runs it: the fallback has no reader to tell `git status` from `git commit`.
+    expect([command, mayWriteBash(command)]).toEqual([command, command.startsWith('git ')])
+  }
+})
+
 test('formatToolCounts sorts largest bytes first and caps at 12 entries', () => {
   const counts = new Map<string, [number, number]>([
     ['Bash', [1, 900]],
@@ -3651,6 +3706,28 @@ test('bashWriteTargets: a heredoc handed to a shell is its script, literal or re
     expect([command, 'targets', got.targets]).toEqual([command, 'targets', targets])
     expect([command, 'unreadable', got.unreadable]).toEqual([command, 'unreadable', false])
   }
+})
+
+test('bashWriteTargets: fish -C and --init-command carry an inline script, as bash -c does', () => {
+  for (const command of ["fish -C 'rm /tmp/o/a.ts'", "fish --init-command='rm /tmp/o/a.ts'", "fish -C 'rm /tmp/o/a.ts' x"]) {
+    expect([command, bashWriteTargets(command, '/project').targets]).toEqual([command, ['/tmp/o/a.ts']])
+  }
+  for (const command of ['fish -C "$CMD"', "fish --init-command=\"$CMD\""]) {
+    expect([command, bashWriteTargets(command, '/project').unnamed]).toEqual([command, 'expanded'])
+  }
+  // Its script is read from a long option that carries it, and the operands after it stay the program's own.
+  expect(['--command=x', shellLaunch(shellWords('--command=x y'), 'fish').code]).toEqual(['--command=x', 'x'])
+  expect(['--command=x operands', shellLaunch(shellWords('--command=x y'), 'fish').operands]).toEqual(['--command=x operands', ['y']])
+  // A shell under no key of the table reads its script from an option this cannot name: unread, never a script file.
+  expect(['unknown shell', shellLaunch(shellWords("-c 'rm x'"), 'nushell').code]).toEqual(['unknown shell', UNREAD])
+})
+
+test('bashWriteTargets: unlink and mkfifo name the entry they remove or make', () => {
+  expect(bashWriteTargets('unlink a.txt', '/project').targets).toEqual(['/project/a.txt'])
+  expect(bashWriteTargets('unlink link', '/project').names).toEqual(['/project/link'])
+  expect(bashWriteTargets('mkfifo pipe1', '/project').targets).toEqual(['/project/pipe1'])
+  expect(bashWriteTargets('mkfifo -m 600 pipe1', '/project').targets).toEqual(['/project/pipe1'])
+  expect(bashWriteTargets('/bin/unlink a.txt && mkfifo pipe1', '/project').targets).toEqual(['/project/a.txt', '/project/pipe1'])
 })
 
 test('bashWriteTargets: every shell, su -c, a multi-call binary and a git alias set on the line are read or refused', () => {

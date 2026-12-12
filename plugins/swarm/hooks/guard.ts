@@ -389,7 +389,7 @@ async function inspectBash($: EngineInterface, command: string, cwd: string, che
     if (SHELLS.test(name)) {
       // `sh -c '…'` runs its program as a script of its own, with the c anywhere in a cluster (`-ec`, `-ce`), and may
       // run the operands after it as `$1`. Options that take a value (`-o pipefail`) are read with it.
-      const shell = shellLaunch(args)
+      const shell = shellLaunch(args, name)
       if (shell.code !== undefined) {
         for (const script of [shell.code, ...shell.operands]) if ((await run(script, from, depth + 1)).hit) return HIT
         return end(here)
@@ -456,7 +456,7 @@ async function inspectBash($: EngineInterface, command: string, cwd: string, che
       if (runsGit && (fromStdin || NAMES_COMMIT.test(words.slice(at).join(' ')))) return HIT
       for (let j = at + 1; j < words.length; j++) {
         if (!SHELLS.test(words[j]!.replace(/^.*\//, ''))) continue
-        const shell = shellLaunch(words.slice(j + 1))
+        const shell = shellLaunch(words.slice(j + 1), baseName(words[j]!))
         if (shell.code !== undefined) {
           for (const script of [shell.code, ...shell.operands]) if ((await run(script, UNKNOWN, depth + 1)).hit) return HIT
         } else if (shell.stdin && shell.fed !== undefined) {
@@ -1354,7 +1354,9 @@ const capGitWordAllowed = (word: string): boolean => !GIT_WRITES.test(word) && !
 
 /** One statement of a capped member's command: plain git land/inspect, or one own board call that `isSafeBoard` accepts. */
 function capStatementAllowed(stmt: Statement, name: string, authorizedDir: string | undefined, isSafeBoard: (segment: string) => boolean, cwd?: string): boolean {
-  if (stmt.unread || (stmt.inner?.length ?? 0) > 0 || stmt.piped) return false
+  // A redirect to /dev/null writes nothing, as `hasOutputRedirect` reads it (every other target was refused before this
+  // was asked), so the statement is still the one it is. A pipe hands its output to another command, which is refused.
+  if (stmt.unread || (stmt.inner?.length ?? 0) > 0 || stmt.next === '|') return false
   const words = shellWords(stmt.text)
   if (words.length === 0) return false
   if (words[0] === 'git') return CAP_GIT_SUBCOMMANDS.has(words[1] ?? '') && words.slice(2).every(capGitWordAllowed)
@@ -1408,17 +1410,105 @@ export function coordinatorEdit(target: string, checkout: string): string | unde
   return undefined
 }
 
+/**
+ * Refusal when the coordinator's Bash command writes TARGET, one real path `bashWriteTargets` read off it, while its run
+ * is open: a write that lands outside CHECKOUT passes, and so does one confined to a build or cache folder inside it,
+ * which the workflow's own commands write. TARGET is inspected after its links are followed ('' when a link could not be
+ * followed, which is refused), so no link out of a cache folder carries a write into the checkout.
+ */
+export function coordinatorBashWrite(target: string, checkout: string): string | undefined {
+  const rawCheckout = checkout.trim()
+  if (!rawCheckout.startsWith('/')) {
+    return `Swarm: could not tell where this command writes while a run is open, as the project folder is unknown (${rawCheckout || 'none'}). ${COORDINATOR_EDIT_INSTEAD}`
+  }
+  const rawTarget = target.trim()
+  if (!rawTarget || !rawTarget.startsWith('/') || UNRESOLVED_PATH.test(rawTarget)) {
+    return `Swarm: could not resolve where this command writes while a run is open (${rawTarget || 'no path'}). ${COORDINATOR_EDIT_INSTEAD}`
+  }
+  const normCheckout = normalizePath(rawCheckout)
+  const normTarget = normalizePath(rawTarget)
+  const inside = normCheckout === '/'
+    ? normTarget.startsWith('/')
+    : normTarget === normCheckout || normTarget.startsWith(`${normCheckout}/`)
+  if (!inside) return undefined
+  const rel = normCheckout === '/' ? normTarget.slice(1) : normTarget.slice(normCheckout.length + 1)
+  if (rel && isCachePath(rel)) return undefined
+  return `Swarm: the coordinator does not write project files with Bash while a run is open (${normTarget}). ${COORDINATOR_EDIT_INSTEAD}`
+}
+
+/**
+ * The option an interpreter takes an inline program on, by the name its word ends in (`python3.11` reads as python). A
+ * program named on the command line is read by `bashWriteTargets`; one typed into an interpreter names its files where no
+ * word of the command line shows them, so a guard that must see every write refuses the call instead.
+ */
+const INLINE_PROGRAMS: ReadonlyArray<readonly [RegExp, RegExp]> = [
+  [/^python[\d.]*$/, /^-[A-Za-z]*c/], [/^pypy[\d.]*$/, /^-[A-Za-z]*c/], [/^perl$/, /^-[A-Za-z]*[eE]/],
+  [/^node$/, /^(?:-[A-Za-z]*[ep]|--(?:eval|print))/], [/^bun$/, /^(?:-[A-Za-z]*e|--eval)/],
+  [/^ruby$/, /^-[A-Za-z]*e/], [/^php$/, /^-[A-Za-z]*r/], [/^osascript$/, /^-[A-Za-z]*e/],
+  [/^lua[\d.]*$/, /^-[A-Za-z]*e/], [/^deno$/, /^eval$/],
+]
+
+/**
+ * Whether COMMAND runs an interpreter's inline program (`python3 -c 'open("a","w")'`, `node -e`, `deno eval`), which may
+ * write any file its program names. Asked for the coordinator's own Bash alone: a member's writes are checked target by
+ * target, and refusing its inspection commands would cost more than a program it typed that also writes.
+ */
+export function runsInlineProgram(command: string): boolean {
+  // Every script the line runs, `bash -c 'python3 -c …'` among them: a program typed into an interpreter is found there.
+  return scriptsRun(command).some(script => script !== UNREAD && scanShell(script).some(stmt => {
+    if (stmt.unread) return false
+    const words = shellWords(unwrap(stmt.text).text)
+    const at = executableIndex(words)
+    const program = words[at] !== undefined ? baseName(words[at]!) : ''
+    const args = words.slice(at + 1)
+    // Its own options lead, then the program's first operand (`deno eval`): a `-c` after that is one of its arguments.
+    const leading: string[] = []
+    let k = 0
+    while (k < args.length && /^[-+]/.test(args[k]!)) leading.push(args[k++]!)
+    if (k < args.length) leading.push(args[k]!)
+    return INLINE_PROGRAMS.some(([name, option]) => name.test(program) && leading.some(word => option.test(word)))
+  }))
+}
+
+/**
+ * Whether COMMAND runs a git command that makes a commit (`git commit`, `git merge`, `git -c alias.x=… x`), read off its
+ * statements: a statement the reader cannot follow counts as one, as a commit it cannot see is still a commit.
+ */
+export function runsCommit(command: string): boolean {
+  return scanShell(command).some(stmt => {
+    if (stmt.unread) return true
+    const words = withoutRedirects(shellWords(unwrap(stmt.text).text)).words
+    const at = executableIndex(words)
+    const name = words[at] === undefined ? '' : baseName(words[at]!)
+    // `git-commit` names its subcommand in the word itself, and takes no global option before it.
+    if (name !== GIT_COMMAND) return name.startsWith('git-') && makesCommit(name.slice('git-'.length), words.slice(at + 1))
+    let i = at + 1
+    for (; i < words.length && words[i]!.startsWith('-'); i++) if (GIT_GLOBAL_VALUED.has(words[i]!)) i++
+    return makesCommit(words[i] ?? '', words.slice(i + 1))
+  })
+}
+
+// A command that writes a file by name, read off the text alone: the fallback's test when no reader of its own ran.
+const MAY_WRITE_WORD = /(?:^|[\s;&|(])(?:tee|sed|perl|rm|rmdir|unlink|mkfifo|mv|cp|install|ln|touch|mkdir|truncate|chmod|chown|dd|find|git|patch|sort|split|tar|rsync)(?=[\s;&|)]|$)/
+
+/** Whether COMMAND may write a file, read loosely from its text: what a guard that could not run refuses as it does. */
+export function mayWriteBash(command: string): boolean {
+  return hasOutputRedirect(command) || runsCommit(command) || runsInlineProgram(command) || MAY_WRITE_WORD.test(command)
+}
+
 const WRITE_CACHE_DIRS = new Set([
   '.pytest_cache', '__pycache__', '.mypy_cache', '.ruff_cache', '.cache',
   'node_modules', '.build', 'DerivedData', 'dist', 'build', 'target',
   '.next', '.turbo', 'coverage', '.venv', 'venv',
 ])
-const SINGLE_TARGET_CMDS = new Set(['touch', 'mkdir', 'rm', 'rmdir', 'truncate', 'tee'])
+const SINGLE_TARGET_CMDS = new Set(['touch', 'mkdir', 'rm', 'rmdir', 'truncate', 'tee', 'unlink', 'mkfifo'])
+// The commands of those whose target is the entry itself, never what it points to: `unlink link` removes the link.
+const NAMED_TARGET_CMDS = new Set(['rm', 'unlink'])
 const MODE_TARGET_CMDS = new Set(['chmod', 'chown'])
 const DEST_TARGET_CMDS = new Set(['cp', 'install', 'ln'])
 // Options of the commands above whose value is the next word, and no file to write.
 const VALUED_OPTIONS: Record<string, readonly string[]> = {
-  truncate: ['-s', '--size'], mkdir: ['-m', '--mode'], touch: ['-t', '-d', '-r', '--date', '--reference'],
+  truncate: ['-s', '--size'], mkdir: ['-m', '--mode'], touch: ['-t', '-d', '-r', '--date', '--reference'], mkfifo: ['-m', '--mode'],
   // Valued in both GNU and BSD install, or in one alone; GNU's `-S`, `-D`, `-T` are BSD flags or the reverse, so they stay operands.
   // BSD's `-M metalog` is a file it writes: `destinations` names it.
   install: ['-g', '-m', '-o', '-B', '-f', '-h', '-l', '-M', '-N', '--group', '--mode', '--owner', '--suffix', '--strip-program'],
@@ -1668,7 +1758,7 @@ function handsOnScript(words: readonly string[], at: number, fed: string | undef
   if (wrapperScript('flock', FLOCK_COMMAND) || wrapperScript('env', ENV_SPLIT)) return true
   if (name === SU_COMMAND) return suCommand(rest) !== undefined
   if (!SHELLS.test(name)) return false
-  const launch = shellLaunch(rest)
+  const launch = shellLaunch(rest, name)
   return launch.code !== undefined || (launch.stdin && fed !== undefined)
 }
 // The command that hands its `-c` script to the target user's shell.
@@ -1679,7 +1769,7 @@ const SU_COMMAND = 'su'
  */
 function expandsHeredocScript(stmt: Statement, words: readonly string[], at: number, fed: string | undefined): boolean {
   if (!stmt.docExpands || fed !== undefined || !SHELLS.test(baseName(words[at]))) return false
-  return shellLaunch(words.slice(at + 1)).stdin
+  return shellLaunch(words.slice(at + 1), baseName(words[at]!)).stdin
 }
 // Multi-call binaries, whose first operand names the command they run: `busybox rm x`.
 const MULTICALL: ReadonlySet<string> = new Set(['busybox', 'toybox'])
@@ -2275,8 +2365,8 @@ function findRoots(rest: readonly string[]): string[] | undefined {
 type Writes = (cmd: string, rest: readonly string[]) => string[] | undefined
 const singleTargets: Writes = (cmd, rest) => {
   const { operands } = splitOptions(rest, VALUED_OPTIONS[cmd])
-  if (cmd !== 'rm') return operands
-  return rest.some(w => RECURSIVE.test(w)) ? moved(operands) : operands.map(w => NAME + w)
+  if (NAMED_TARGET_CMDS.has(cmd)) return rest.some(w => RECURSIVE.test(w)) ? moved(operands) : operands.map(w => NAME + w)
+  return operands
 }
 // Every command whose written files are read off its words; a function declaration is hoisted, so `findRoots` may ask it back.
 const WRITERS: ReadonlyMap<string, Writes> = new Map<string, Writes>([

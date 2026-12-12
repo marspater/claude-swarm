@@ -1151,15 +1151,28 @@ export function suCommand(args: readonly string[]): string | undefined {
   }
   return undefined
 }
+// The options that carry a shell's own inline script: fish takes one on -C/--init-command as well as on -c/--command,
+// and every other shell in SHELLS reads its script from -c alone. A name under no key reads its script on an option
+// this cannot name, so its words are unread rather than a script file (`fish -C 'rm x'` read as a file nothing opens).
+const POSIX_CODE: readonly string[] = ['-c']
+const SHELL_CODE: ReadonlyMap<string, readonly string[]> = new Map<string, readonly string[]>([
+  ['fish', ['-c', '-C', '--command', '--init-command']],
+  ...['sh', 'bash', 'rbash', 'dash', 'ash', 'ksh', 'mksh', 'pdksh', 'lksh', 'oksh', 'zsh', 'yash', 'posh', 'csh', 'tcsh']
+    .map((name): [string, readonly string[]] => [name, POSIX_CODE]),
+])
 /**
- * What a shell's words after its name run: the program `-c` gives (`code`, with the operands after it, which the
- * program may run as `$1`), a script file, or its input (`stdin`). `-o`, `-O` and `--rcfile` take a value, so
- * `bash -o pipefail` still reads its input; a c in a value is no -c.
+ * What a shell's words after its name run: the program its own script option gives (`code`, with the operands after
+ * it, which the program may run as `$1`), a script file, or its input (`stdin`). `-o`, `-O` and `--rcfile` take a
+ * value, so `bash -o pipefail` still reads its input; a c in a value is no -c. SHELL, the name `SHELLS` matched,
+ * decides which option carries the script (`SHELL_CODE`); one it does not know reads it from nowhere this can see.
  */
-export function shellLaunch(args: readonly string[]): { code?: string; operands: string[]; file?: string; stdin: boolean; fed?: string } {
+export function shellLaunch(args: readonly string[], shell = 'sh'): { code?: string; operands: string[]; file?: string; stdin: boolean; fed?: string } {
   const { words, fed } = withoutRedirects(args)
+  const codeOptions = SHELL_CODE.get(shell)
+  if (codeOptions === undefined) return { code: UNREAD, operands: [], stdin: false, ...(fed === undefined ? {} : { fed }) }
   let i = 0
   let isCode = false
+  let attached: string | undefined
   let isStdin = false
   for (; i < words.length; i++) {
     const word = words[i]!
@@ -1169,18 +1182,26 @@ export function shellLaunch(args: readonly string[]): { code?: string; operands:
     }
     if (!/^[-+]./.test(word)) break
     if (word.startsWith('--')) {
-      if (word === '--rcfile' || word === '--init-file') i++
+      const equals = word.indexOf('=')
+      const named = equals < 0 ? word : word.slice(0, equals)
+      if (codeOptions.includes(named)) {
+        isCode = true
+        if (equals >= 0) attached = word.slice(equals + 1)
+      } else if (named === '--rcfile' || named === '--init-file') i++
       continue
     }
     for (const option of word.slice(1)) {
-      if (option === 'c' && word[0] === '-') isCode = true
+      if (codeOptions.includes(`-${option}`) && word[0] === '-') isCode = true
       else if (option === 's') isStdin = true
       else if (option === 'o' || option === 'O') i++
     }
   }
   const operands = words.slice(i)
   const extra = fed === undefined ? {} : { fed }
-  if (isCode) return { code: operands[0] ?? '', operands: operands.slice(1), stdin: false, ...extra }
+  // A long option that carries its script (`--command=x`) takes no operand after it.
+  if (isCode) return attached === undefined
+    ? { code: operands[0] ?? '', operands: operands.slice(1), stdin: false, ...extra }
+    : { code: attached, operands, stdin: false, ...extra }
   return isStdin || operands.length === 0 ? { operands, stdin: true, ...extra } : { operands, file: operands[0], stdin: false, ...extra }
 }
 
@@ -1259,7 +1280,7 @@ function listScripts(command: string): string[] {
         if (budget < 0) return
         const after = words.slice(k + 1)
         if (isShell) {
-          const shell = shellLaunch(after)
+          const shell = shellLaunch(after, name)
           // The program, and the operands after it, which it may run as `$1`.
           if (shell.code !== undefined) for (const code of [shell.code, ...shell.operands]) walk(code, depth + 1)
           else if (shell.stdin && shell.fed !== undefined) walk(shell.fed, depth + 1)
@@ -1531,7 +1552,7 @@ function interpreterLaunch(words: readonly string[], k: number, file: string, st
   const after = words.slice(k + 1)
   if (PYTHON.test(name)) return pythonLaunch(words, k, file, stdin)
   if (!isCommandAt(words, k)) return undefined
-  if (SHELLS.test(name)) return shellLaunch(after).stdin && stdin.includes(file) ? RUN_OTHER : undefined
+  if (SHELLS.test(name)) return shellLaunch(after, name).stdin && stdin.includes(file) ? RUN_OTHER : undefined
   if (!SCRIPTERS.test(name)) return undefined
   if (namesFile(after, file)) return RUN_OTHER
   return !after.some(word => !word.startsWith('-')) && namesPart(stdin, file) ? RUN_OTHER : undefined
@@ -1549,6 +1570,20 @@ export function runsHeldInit(command: string): boolean {
     // `board.py DIR ACTION`: the action is the second word after the script, so `status init` or a post saying init is no init.
     return isRun && words[at + 2] === 'init'
   })
+}
+
+/**
+ * Whether COMMAND names an init inside a substitution, where its folder is not printed: the board's script typed out
+ * there, or a variable of the line that holds it.
+ */
+export function hiddenInit(command: string): boolean {
+  return substitutions(command).some(body => /\bboard\.py\b[^\n;|&]*\sinit\s/.test(body) ||
+    runsHeldInit(`${command.replace(/\$\([\s\S]*$/, '')}\n${body}`))
+}
+
+/** Whether COMMAND may make a run: an init typed out, held in a variable of the line, or named in a substitution. */
+export function submitsInit(command: string, calls: readonly ParsedBoardCall[] = boardCalls(command)): boolean {
+  return !calls.some(call => call.action === 'init') && (runsHeldInit(command) || hiddenInit(command))
 }
 
 /** True when a shell segment contains any unquoted output redirection other than pure fd duplication (e.g. `2>&1`). */
@@ -1580,6 +1615,9 @@ export function hasOutputRedirect(text: string): boolean {
       // Allow pure fd duplication / close like `2>&1`, `>&2`, `2>&-`; reject all file-writing output redirects.
       const dup = /^>&(?:\d+|-)(?=[\s;&|)]|$)/.exec(text.slice(i))
       if (dup) { i += dup[0].length - 1; continue }
+      // `/dev/null` writes no file, as the write-target reader reads it: a capped member's `git status 2>/dev/null` runs.
+      const nulled = /^>>?\|?\s*(?:'\/dev\/null'|"\/dev\/null"|\/dev\/null)(?=[\s;&|)]|$)/.exec(text.slice(i))
+      if (nulled) { i += nulled[0].length - 1; continue }
       return true
     }
   }

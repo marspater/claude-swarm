@@ -2325,7 +2325,7 @@ test('the run is bound from its first planning command, and only a real read of 
   // a read is never told to read, however it names the run; the words in a commit message are no read, so the
   // mention is still owed, and told
   expect((await bash('python3 /p/board.py "$RUN" read coordinator')).context).toBeUndefined()
-  const committed = await bash('git commit -m "read coordinator notes"')
+  const committed = await bash('git log --oneline -n 1 --grep="read coordinator notes"')
   expect(committed.context?.join(' ')).toContain('addresses you from #1')
 
   // a turn still stepping while hundreds of others come and go is charged once, not again at its end
@@ -4017,4 +4017,24 @@ test('a retired agent whose run was archived is still refused its tools', async 
   mock.clock(on)
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
   expect((await toolCall($, { tool: 'Edit', file_path: '/project/a.ts', old_string: 'a', new_string: 'b', agentId: 'zed-1' })).deny).toBeDefined()
+})
+
+test('a member\'s Posts press does not undo a tab press the person made while it was still reading', async ($, on) => {
+  const { answer, board } = owning(on, { board: () => BOARD, roster: () => ROSTER })
+  on('process.run', (_, e) => answer(board(e)))
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' }] as never }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'tab-members' })
+  // The Posts press is still on its way to the board when the person presses Graph: its last write would take the pane
+  // back to the Board with a filter set, so it is dropped instead.
+  const feeding = ui.press({ key: 'feed-parser' })
+  await ui.press({ key: 'tab-graph' })
+  await feeding
+  expect(await ui.find({ type: 'Text', text: /@parser → @verifier/ })).toBeDefined()
+  await ui.unmount()
 })

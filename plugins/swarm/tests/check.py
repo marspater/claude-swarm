@@ -157,6 +157,22 @@ def asks_trust(screen):
     return "trust this folder" in " ".join(re.sub(rb"\x1b\[[0-9;?<>=]*[ -/]*[@-~]", b" ", screen).decode("utf-8", "replace").split())
 
 
+# Seconds a session gets to end after SIGTERM before it is killed.
+STOP_WAIT = 5
+
+
+def reaped(pid, wait):
+    """Whether PID ended within WAIT seconds, reaping it: asked again every moment, so a host that ignores SIGTERM is
+    killed rather than waited on forever."""
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def write_types(binary, host, wait=30):
     """Load the plugin once in a session of its own: Claude Code writes .claude-plugin/types for its own version when
     a session loads a plugin from a folder, and `-p` sessions do not. The session never takes a turn and never
@@ -189,7 +205,10 @@ def write_types(binary, host, wait=30):
     finally:
         os.close(fd)
         os.kill(pid, signal.SIGTERM)
-        os.waitpid(pid, 0)
+        # A host that ignores SIGTERM would hang this check with nothing said: the session is killed and reaped instead.
+        if not reaped(pid, STOP_WAIT):
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
     if types_written(host, started):
         return ""
     why = "the folder is not trusted by Claude Code" if asks_trust(shown) else "no declarations after %ds" % wait
@@ -217,10 +236,12 @@ def unparsed(folder):
     ruby = shutil.which("ruby")
     if ruby is None:
         return "ruby was not found: the workflow files could not be parsed"
-    for file in sorted(glob.glob(os.path.join(folder, "*.yml"))):
-        done = subprocess.run([ruby, "-ryaml", "-e", "YAML.safe_load(File.read(ARGV[0]))", file], capture_output=True, text=True)
-        if done.returncode != 0:
-            return "%s is not YAML: %s" % (os.path.basename(file), done.stderr.strip().split("\n")[0])
+    # Both extensions GitHub runs (`*.yaml` too): a broken one of either merges green otherwise.
+    for extension in ("*.yml", "*.yaml"):
+        for file in sorted(glob.glob(os.path.join(folder, extension))):
+            done = subprocess.run([ruby, "-ryaml", "-e", "YAML.safe_load(File.read(ARGV[0]))", file], capture_output=True, text=True)
+            if done.returncode != 0:
+                return "%s is not YAML: %s" % (os.path.basename(file), done.stderr.strip().split("\n")[0])
     return ""
 
 
@@ -472,6 +493,24 @@ def selector():
         wrong.append("--only without a value was accepted")
     if not asks_trust(b"\x1b[2GYes,\x1b[6GI\x1b[8Gtrust\x1b[14Gthis\x1b[19Gfolder"):
         wrong.append("asks_trust missed the trust prompt, whose words arrive between cursor moves")
+    # A host that ignores SIGTERM is killed rather than waited on: write_types used to wait with no bound at all.
+    with tempfile.TemporaryDirectory() as folder:
+        stubborn = os.path.join(folder, "host")
+        with open(stubborn, "w", encoding="utf-8") as file:
+            file.write("#!/bin/sh\ntrap '' TERM HUP\nsleep 30\n")
+        os.chmod(stubborn, 0o755)
+        held_types = (globals()["TYPES_STAMP"], globals()["TYPES_TOOLS"])
+        globals()["TYPES_STAMP"], globals()["TYPES_TOOLS"] = (os.path.join(folder, name) for name in ("claude-code.d.ts", "tools.d.ts"))
+        try:
+            began = time.time()
+            why_bound = write_types(stubborn, "0.0.0", wait=0.2)
+        finally:
+            globals()["TYPES_STAMP"], globals()["TYPES_TOOLS"] = held_types
+        if time.time() - began > STOP_WAIT + 5:
+            wrong.append("write_types waited %ds on a host that ignores SIGTERM, past STOP_WAIT (%ds)"
+                         % (time.time() - began, STOP_WAIT))
+        if "no declarations" not in why_bound:
+            wrong.append("write_types answered %r for a host that never wrote them" % why_bound)
     if asks_trust(b"\x1b[2Gloading the plugin"):
         wrong.append("asks_trust took a session that loads the plugin for a trust prompt")
     with tempfile.TemporaryDirectory() as folder:
@@ -506,6 +545,12 @@ def selector():
         os.remove(os.path.join(folder, "bad.yml"))
         if unparsed(folder):
             wrong.append("unparsed refused a workflow line whose value is quoted: %r" % unparsed(folder))
+        # GitHub runs *.yaml as well as *.yml: a broken one of either merges green.
+        with open(os.path.join(folder, "bad.yaml"), "w", encoding="utf-8") as file:
+            file.write("steps:\n  - run: python3 -m pip install --only-binary :all: ruff==0.17.7\n")
+        if not unparsed(folder).startswith("bad.yaml is not YAML"):
+            wrong.append("unparsed did not read a .yaml workflow: %r" % unparsed(folder))
+        os.remove(os.path.join(folder, "bad.yaml"))
     with open(os.path.join(ROOT, "../../.github/workflows/swarm-checks.yml"), encoding="utf-8") as file:
         installed = re.findall(r"ruff==([0-9.]+)", file.read())
     if installed != [RUFF, RUFF]:
