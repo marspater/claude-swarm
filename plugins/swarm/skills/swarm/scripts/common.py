@@ -13,6 +13,15 @@ def clean_env():
     return {k: v for k, v in os.environ.items() if k not in GIT_ENV_STRIP}
 
 
+def path_covers(claim, path):
+    """Whether CLAIM, a member's paths= entry, covers PATH: the twin of the hooks' `pathCovers` (roster.ts), so both
+    judge a claim alike (tests/parity.json `covers`). A folder covers everything under it; case is ignored."""
+    if claim == ".":
+        return True
+    owner, target = claim.lower(), path.lower()
+    return target == owner or target.startswith(owner + "/")
+
+
 def atomic_write(path, value):
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
     try:

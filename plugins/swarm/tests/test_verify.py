@@ -655,6 +655,51 @@ class VerifyRegressions(unittest.TestCase):
             assert results[0]["reason"] == "cannot-run", "%s names no file of the project: %s" % (needs, results[0])
             assert results[1]["reason"] == "cannot-run", "other was not runnable at the start: %s" % results[1]
 
+    def test_a_probe_is_skipped_while_a_started_writer_may_be_editing(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "edit", "init", "Edit",
+                             "detached_checks=off").strip())
+            post = [sys.executable, SCRIPTS / "board.py", board]
+            gate = [sys.executable, "-B", str(SCRIPTS / "verify.py"), str(board), str(proj)]
+            sys.path.insert(0, str(SCRIPTS))
+            import verify  # noqa: E402
+            run(*post, "member", "w", "paths=src", "id=a1")
+            # Seen live in the pr62 bug sweep: a 45 s probe ran while the woken @fix-dart edited its claimed test
+            # file, so the probe measured the member's work and every shared prepare was refused for it.
+            said = run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready")
+            assert "START CHECK not run: `true`: %s" % verify.START_BUSY in said, said
+            # The skip is no base for a comparison: once the member reports, the probe measures the folder again.
+            run(*post, "ready", "w", text="done")
+            again = run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready")
+            assert "START CHECK passes: `true`" in again, "a skip for a busy folder was kept: " + again
+
+    def test_a_claimed_file_a_member_edits_is_never_taken_for_a_probe_output(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "claim", "init", "Claim",
+                             "detached_checks=off").strip())
+            post = [sys.executable, SCRIPTS / "board.py", board]
+            gate = [sys.executable, "-B", str(SCRIPTS / "verify.py"), str(board), str(proj)]
+            sys.path.insert(0, str(SCRIPTS))
+            import verify  # noqa: E402
+            run(*post, "member", "w", "paths=src", "id=a1")
+            (proj / "src").mkdir()
+            (proj / "src" / "dart_test.txt").write_text("the member's own work\n")
+            # A probe that never ended is recorded as pending; the folder read after it names what it holds, and the
+            # member's own file is not the check's output.
+            verify.write_leftovers(proj, board, {"left": {}, "pending": {str(board): ["true"]}})
+            store = verify.read_leftovers(proj, board)
+            verify.settle_left(store, proj, proj)
+            assert "src/dart_test.txt" not in store["left"], store["left"]
+            assert store["pending"] == {}, store["pending"]
+            # And a shared prepare goes through: nothing a member holds is refused as a check's leftovers.
+            said = run(*gate, "prepare", "shared", "--check", "unit:true", "--when-ready")
+            assert "START CHECK not run: `true`" in said, said
+            assert "src/dart_test.txt" not in said, "the member's own file was named as a check's: " + said
+
     def test_a_start_measurement_is_reused_only_where_it_was_taken(self):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()

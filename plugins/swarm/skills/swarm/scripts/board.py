@@ -83,7 +83,7 @@ from collections import Counter
 
 # The late `import verify` would otherwise write __pycache__ into the plugin folder, which may be read-only.
 sys.dont_write_bytecode = True
-from common import atomic_write, clean_env, git  # noqa: E402
+from common import atomic_write, clean_env, git, path_covers  # noqa: E402
 
 # @name at a word start; an email or a path (a@b.com, pkg/@scope) is not a mention
 MENTION = re.compile(r"(?<![A-Za-z0-9_.@/])@([A-Za-z][A-Za-z0-9_-]*)")
@@ -2215,15 +2215,6 @@ def writes(entry):
     holds a claim against."""
     return (entry.get("role") == "worker" and not entry.get("killed") and entry.get("writes") != "0"
             and entry.get("consult") != "1" and kind_of(entry) not in READ_ONLY)
-
-
-def path_covers(claim, path):
-    """Whether CLAIM, a paths= entry, covers PATH: the twin of the hooks' `pathCovers` (roster.ts), so both judge
-    alike (tests/parity.json `covers`). A folder covers everything under it; case is ignored."""
-    if claim == ".":
-        return True
-    owner, target = claim.lower(), path.lower()
-    return target == owner or target.startswith(owner + "/")
 
 
 def changed_files(home, revision, base, exclude):
