@@ -916,5 +916,9 @@ const isMemberZombie = (m: Member) => m.isZombie === true || (m.status === 'kill
 export const needsMemberAttention = (m: Member) =>
   ['failed', 'unreachable', 'stopped'].includes(m.status) || isMemberBudgetPaused(m) || isMemberZombie(m)
 
+/** The members a run is done with, drawn apart from those standing by: hiding one is no reason to hide the other. */
+export const retiredOf = (members: Swarm['members']) =>
+  new Set(members.filter(m => m.status === 'killed' && !needsMemberAttention(m)).map(m => m.name))
+
 export const inactiveOf = (members: Swarm['members']) =>
-  new Set(members.filter(m => INACTIVE_STATUSES.has(m.status) && !needsMemberAttention(m)).map(m => m.name))
+  new Set(members.filter(m => INACTIVE_STATUSES.has(m.status) && m.status !== 'killed' && !needsMemberAttention(m)).map(m => m.name))

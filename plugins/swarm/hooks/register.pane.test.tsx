@@ -124,13 +124,14 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
       }
       await ui.redraw(PANE.props)
     }
-    // the removed member shows until inactive members are hidden
-    expect(await ui.find({ type: 'Text', text: /Retired/ })).toBeDefined()
-    await ui.press({ key: 'hide-inactive' })
-    expect(await ui.find({ type: 'Text', text: /Retired/ })).toBeUndefined()
-    expect(await ui.find({ type: 'Text', text: /Standing by/ })).toBeUndefined()
-    expect(await ui.find({ type: 'Button', text: 'Show inactive (4)' })).toBeDefined()
-    await ui.press({ key: 'hide-inactive' })
+    // a retired member has its own control: it hides what the inactive control leaves in view
+    expect(await ui.find({ type: 'Text', text: /Retired · 1/ })).toBeDefined()
+    await ui.press({ key: 'hide-retired' })
+    expect(await ui.find({ type: 'Text', text: /Retired · 1/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /Standing by/ })).toBeDefined()
+    expect(await ui.find({ type: 'Button', text: /^Show retired \(\d+\)$/ })).toBeDefined()
+    await ui.press({ key: 'hide-retired' })
+    expect(await ui.find({ type: 'Text', text: /Retired · 1/ })).toBeDefined()
 
     await ui.press({ key: 'tab-graph' })
     if (surface === 'terminal') {
@@ -157,13 +158,13 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
       expect(String(badge?.props.source)).toContain('animation:breath 2.4s')
       expect(String(badge?.props.source)).toContain('prefers-reduced-motion')
       expect(await ui.find({ type: 'Button', text: 'Go live' })).toBeUndefined()
-      await ui.press({ key: 'hide-inactive' })
+      // the retired member is drawn until its own control hides it
+      await ui.press({ key: 'hide-retired' })
       const focusedGraph = String((await findSvg(ui, /^Post 3 · @verifier to @parser\./))?.props.source)
       expect(focusedGraph).toContain('verifier · waiting')
-      expect(focusedGraph).not.toContain('old · killed')
-      expect(focusedGraph).not.toContain('later · not started')
-      expect(await ui.find({ type: 'Button', text: 'Show inactive (2)' })).toBeDefined()
-      await ui.press({ key: 'hide-inactive' })
+      expect(focusedGraph).not.toContain('old · retired')
+      expect(await ui.find({ type: 'Button', text: /^Show retired \(\d+\)$/ })).toBeDefined()
+      await ui.press({ key: 'hide-retired' })
       await ui.press({ key: 'replay-back' })
       expect(await findSvg(ui, /^Live activity$/)).toBeUndefined()
       expect(await ui.find({ type: 'Button', text: 'Go live' })).toBeDefined()
@@ -228,9 +229,10 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
   expect(await findSvg(ui, /^Post /).then(svg => svg?.props.alt)).toMatch(/^Post 5 · @later to @verifier\. A mention graph of /)
   expect(String((await findSvg(ui, /^Post /))?.props.source)).toContain('animateMotion')
   await clock.advance(370)
-  await ui.press({ key: 'hide-inactive' })
+  // A control that hides members redraws the graph and keeps the animation clock where it was.
+  await ui.press({ key: 'hide-retired' })
   expect(String((await findSvg(ui, /^Post /))?.props.source)).toContain('animateMotion begin="-370ms"')
-  await ui.press({ key: 'hide-inactive' })
+  await ui.press({ key: 'hide-retired' })
   await clock.advance(830)
   // Post 5 is already in unified play-loop mode (Bug 2): no play -> repeat iframe reload happens at 1200ms
   const repeating = String((await findSvg(ui, /^Post /))?.props.source)
@@ -2990,10 +2992,12 @@ test('wave 2 UI: off-tab clock, dimmed replay guards, markdown fences, hide-inac
   expect(await ui.find({ type: 'Button', key: 'replay-back' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^Live$/ })).toBeDefined()
 
-  // Hide inactive empty state in Members tab when all members are inactive
+  // Hide inactive empty state in Members tab once the retired members are hidden too: each has its own control
   await ui.press({ key: 'tab-members' })
   await ui.press({ key: 'hide-inactive' })
+  await ui.press({ key: 'hide-retired' })
   expect(await ui.find({ type: 'Text', text: /All members are inactive\./ })).toBeDefined()
+  await ui.press({ key: 'hide-retired' })
   await ui.press({ key: 'hide-inactive' })
   await ui.unmount()
 

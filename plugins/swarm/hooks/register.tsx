@@ -7,7 +7,7 @@ import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, hidden
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
-import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -89,6 +89,8 @@ const livePulse = atom({ plugin: 'swarm', key: 'livePulse' } as const, 0)
 const latestOnly = atom({ plugin: 'swarm', key: 'latestOnly' } as const, false)
 const earlier = atom({ plugin: 'swarm', key: 'earlier' } as const, 0)
 const hideInactive = atom({ plugin: 'swarm', key: 'hideInactive' } as const, false)
+// Retired members are hidden on their own: a run's history is not the same as its idle members.
+const hideRetired = atom({ plugin: 'swarm', key: 'hideRetired' } as const, false)
 // Whether the graph draws an @all post as a dashed line to each member it reached, or only counts it on its sender.
 const expandAll = atom({ plugin: 'swarm', key: 'expandAll' } as const, false)
 // The seq of the one long post shown in full; 0 for none.
@@ -6704,6 +6706,7 @@ export const register: Register = on => {
       }
     }
     const hiding = await read($, hideInactive)
+    const hidingRetired = await read($, hideRetired)
     // The rows the pane's own window shows, less the header and the tab row; the viewport only where the surface gives no window.
     const rows = Math.max(8, (e.props.scroll?.bodyRows ?? e.viewport?.rows ?? 24) - 7)
 
@@ -6728,19 +6731,24 @@ export const register: Register = on => {
     }
 
     const inactive = inactiveOf(shown.members)
+    const retired = retiredOf(shown.members)
     const memberOrder = new Map(shown.members.map((member, idx) => [member.name, idx]))
     const hueOf = (name: string) => HUES[(memberOrder.get(name) ?? -1) % HUES.length] ?? 'subtle'
+    // Both are controls wherever they are drawn, even at (0): a count is no reason to take a control away.
     const inactiveToggle = (count: number) =>
-      count === 0 && !hiding ? (
-        <Text size="caption" dimColor>No inactive members</Text>
-      ) : (
-        pillButton($, e, {
-          key: 'hide-inactive',
-          label: `${hiding ? 'Show inactive' : 'Hide inactive'} (${count})`,
-          variant: hiding ? 'primary' : 'secondary',
-          onPress: () => update($, hideInactive, isOn => !isOn),
-        })
-      )
+      pillButton($, e, {
+        key: 'hide-inactive',
+        label: `${hiding ? 'Show inactive' : 'Hide inactive'} (${count})`,
+        variant: hiding ? 'primary' : 'secondary',
+        onPress: () => update($, hideInactive, isOn => !isOn),
+      })
+    const retiredToggle = (count: number) =>
+      pillButton($, e, {
+        key: 'hide-retired',
+        label: `${hidingRetired ? 'Show retired' : 'Hide retired'} (${count})`,
+        variant: hidingRetired ? 'primary' : 'secondary',
+        onPress: () => update($, hideRetired, isOn => !isOn),
+      })
 
     // The buttons that change a run act on the one this conversation owns, while it is open: never on a run only looked at.
     const isDriven = !browsed && !shown.isClosed && (await read($, run)) === shown.dir
@@ -7483,7 +7491,7 @@ export const register: Register = on => {
         ['Active', shown.members.filter(m => !needsAttnNames.has(m.name) && ['working', 'coordinating'].includes(m.status))],
         ['Standing by', shown.members.filter(m => !needsAttnNames.has(m.name) && [IDLE, 'waiting', NOT_IN_SESSION, 'not started'].includes(m.status) && !(hiding && inactive.has(m.name)))],
         ['At close', hiding ? [] : shown.members.filter(m => !needsAttnNames.has(m.name) && m.status === 'closed')],
-        ['Retired', hiding ? [] : shown.members.filter(m => !needsAttnNames.has(m.name) && m.status === 'killed')],
+        ['Retired', hidingRetired ? [] : shown.members.filter(m => !needsAttnNames.has(m.name) && m.status === 'killed')],
         ['Other', shown.members.filter(m => !needsAttnNames.has(m.name) && !knownStatuses.has(m.status))],
       ]
       const visibleGroups = groups.filter(([, list]) => list.length > 0)
@@ -7681,8 +7689,11 @@ export const register: Register = on => {
       body = (
         <Box flexDirection="column" marginTop="sm" gap="md">
           {MilestoneLine($, e, { milestones: shown.milestones, boundary: shown.milestoneBoundary, tokensUsed: total, mode: 'list' })}
-          {shown.members.length > 0 && visibleGroups.length === 0 && (
-            <Box flexDirection="row" justifyContent="flex-end">{inactiveToggle(inactive.size)}</Box>
+          {shown.members.length > 0 && (
+            <Box flexDirection="row" justifyContent="flex-end" columnGap="xs">
+              {inactiveToggle(inactive.size)}
+              {retiredToggle(retired.size)}
+            </Box>
           )}
           {shown.members.length === 0 ? (
             <Box flexDirection="row" alignItems="center" columnGap="xs" borderStyle="round" borderColor="subtle" borderDimColor paddingX="sm" paddingY="xs" minWidth={0}>
@@ -7699,10 +7710,9 @@ export const register: Register = on => {
                   <Text dimColor>All members are inactive.</Text>
                 </Box>
               </Box>
-              {pillButton($, e, { key: 'show-inactive-empty', label: `Show inactive (${inactive.size})`, onPress: () => update($, hideInactive, () => false) })}
             </Box>
           ) : (
-            visibleGroups.map(([title, list], groupIdx) => {
+            visibleGroups.map(([title, list]) => {
               const groupTone: Record<string, StatusToken> = {
                 'Needs attention': 'failed',
                 Active: 'working',
@@ -7722,7 +7732,6 @@ export const register: Register = on => {
                       )}
                       <Text size="caption" weight="semibold" dimColor tabular>{`${title} · ${list.length}`}</Text>
                     </Box>
-                    {groupIdx === 0 && inactiveToggle(inactive.size)}
                   </Box>
                   <Box flexDirection="column" gap="sm" minWidth={0}>
                     {[...list].sort(byName).map(card)}
@@ -7775,7 +7784,11 @@ export const register: Register = on => {
         memberOf(name)?.role !== 'coordinator' && (participants === undefined || participants.has(name)) &&
         name !== post.agent && !post.to.includes(name),
       )
-      const hidden = new Set(hiding ? hideable : [])
+      const retiredHideable = [...(graphSwarm === shown ? retired : retiredOf(graphSwarm.members))].filter(name =>
+        memberOf(name)?.role !== 'coordinator' && (participants === undefined || participants.has(name)) &&
+        name !== post.agent && !post.to.includes(name),
+      )
+      const hidden = new Set([...(hiding ? hideable : []), ...(hidingRetired ? retiredHideable : [])])
       const isExpanded = await read($, expandAll)
       const hasBroadcast = shown.posts.some(isBroadcast) || Object.keys(shown.earlierEdges ?? {}).some(edge => edge.endsWith('>@all'))
       if (!isLiveVisible) hideMotion(slot('live'))
@@ -7833,6 +7846,7 @@ export const register: Register = on => {
             timelineBarWidth,
             timelineOffset,
             inactiveControl: inactiveToggle(hideable.length),
+            retiredControl: retiredToggle(retiredHideable.length),
             onSeek: seq => seek($, seq),
             onPlay: () => play($),
             onToggleExpand: () => update($, expandAll, isOn => !isOn),
@@ -7876,7 +7890,8 @@ export const register: Register = on => {
       const hasBroadcast = shown.posts.some(isBroadcast) || Object.keys(shown.earlierEdges ?? {}).some(edge => edge.endsWith('>@all'))
       // As in the diagram: the coordinator is never hidden for being idle.
       const hideable = [...inactive].filter(name => memberOf(name)?.role !== 'coordinator')
-      const hiddenSet = new Set(hiding ? hideable : [])
+      const retiredHideable = [...retired].filter(name => memberOf(name)?.role !== 'coordinator')
+      const hiddenSet = new Set([...(hiding ? hideable : []), ...(hidingRetired ? retiredHideable : [])])
       const feedMembers = shown.members.filter(member => !hiddenSet.has(member.name) && member.posts > 0)
       body = (
         <Box flexDirection="column" marginTop="sm" gap="sm" minWidth={0}>
@@ -7885,6 +7900,7 @@ export const register: Register = on => {
               ? pillButton($, e, { key: 'expand-all', label: isExpanded ? 'Collapse @all' : 'Expand @all', variant: isExpanded ? 'primary' : 'secondary', onPress: () => update($, expandAll, isOn => !isOn) })
               : disabledControl($, e, 'expand-all', 'Expand @all')}
             {inactiveToggle(hideable.length)}
+            {retiredToggle(retiredHideable.length)}
           </Box>
           {routeList(isExpanded, hiddenSet)}
           {GraphMembersStrip($, e, {
