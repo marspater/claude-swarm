@@ -80,6 +80,37 @@ test('a poll that found nothing the pane draws draws it once, and not again', as
   await ui.unmount()
 })
 
+test('a poll redraws the card of a member whose work moved while the run\'s own mood stood still', async ($, on) => {
+  const { answer, board } = owning(on, { board: () => BOARD, roster: () => ROSTER })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({
+    value: [
+      { id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' },
+      { id: 'a2', description: '@verifier', type: 'swarm:verifier', status: 'running' },
+    ] as never,
+  }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-members' })
+  // Both members read: the cards say so, and the run's mood is reading code too.
+  await toolCall($, { tool: 'Read', file_path: '/project/a.ts', agentId: 'a1' })
+  await toolCall($, { tool: 'Read', file_path: '/project/b.ts', agentId: 'a2' })
+  await clock.advance(2000)
+  expect(await ui.find({ type: 'Text', text: /^reading code$/ })).toBeDefined()
+  // The parser edits while the verifier reads: the run's mood is the reading one it already had, so a poll comparing
+  // nothing else would keep the parser's card on its old line.
+  await toolCall($, { tool: 'Edit', file_path: '/project/a.ts', old_string: 'a', new_string: 'b', agentId: 'a1' })
+  await toolCall($, { tool: 'Read', file_path: '/project/b.ts', agentId: 'a2' })
+  await clock.advance(2000)
+  expect(await ui.find({ type: 'Text', text: /^editing$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^reading code$/ })).toBeDefined()
+  await ui.unmount()
+})
+
 test('a card with nothing else to say names its state: what a working member is doing, and where a retired one ended', async ($, on) => {
   const members = {
     coordinator: { role: 'coordinator', last_read_seq: 0 },

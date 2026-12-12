@@ -252,6 +252,8 @@ let seenBoard = ''
 let seenAsked = ''
 // The checks' words as the pane last drew them: their age is read off the clock, so it changes with no snapshot to write.
 let seenLabel = ''
+// What each member was doing as the pane last drew it: a card reads its member's own mood, which the run's mood can hide.
+let seenMoods = ''
 let seenRoster = ''
 let boardStat: { dir: string; size: number; mtimeMs: number; content: string } | undefined
 let snapshot: Swarm | undefined
@@ -842,7 +844,7 @@ function resetMonitoring(): void {
   appliedRev = 0
   syncedRev = 0
   stepped.unbind()
-  seen = seenBoard = seenAsked = seenLabel = seenRoster = activity = idleTold = spawnTold = bgWarnedRun = compactionDecision = ''
+  seen = seenBoard = seenAsked = seenLabel = seenMoods = seenRoster = activity = idleTold = spawnTold = bgWarnedRun = compactionDecision = ''
   if (engineCloseTold !== closedRun) engineCloseTold = ''
   boundaryAsked = boundaryFailed = boundaryWoken = ''
   boundaryNextFailed = undefined
@@ -2004,6 +2006,13 @@ function unreadNotice($: EngineInterface, dir: string): string {
     `Read ${owed.count === 1 ? 'it' : 'them'} before anything else: python3 ${shellQuote(script)} ${shellQuote(dir)} read coordinator --attention`
 }
 
+// What each member is doing now, by the mood its last tool call set keyed by member: the run's own mood is one member's
+// of them, so a poll where one member's work moved and another's did not can leave that mood where it was, with no file
+// changed for the poll to notice.
+function memberMoods(members: readonly Member[]): string {
+  return JSON.stringify(members.map(member => [member.name, moods.get(member.role === 'coordinator' ? 'coordinator' : member.id ?? '') ?? '']))
+}
+
 function moodOf(full: Swarm, agents: AgentInfo[]): Mood {
   if (full.isClosed) return 'sleep'
   if (full.isPaused) return 'paused'
@@ -2051,7 +2060,7 @@ async function refresh($: EngineInterface): Promise<void> {
       if (!isWatched && !closedRun) {
         if (epoch !== generation) return
         if ((await read($, swarm)).dir) await update($, swarm, () => EMPTY)
-        seen = seenBoard = seenAsked = ''
+        seen = seenBoard = seenAsked = seenMoods = ''
         snapshot = undefined
         return
       }
@@ -2069,7 +2078,7 @@ async function refresh($: EngineInterface): Promise<void> {
           if (!browsed) await seek($, 0)
           await update($, swarm, () => EMPTY)
         }
-        seen = seenBoard = seenAsked = ''
+        seen = seenBoard = seenAsked = seenMoods = ''
         snapshot = undefined
         if (await read($, loadError)) await update($, loadError, () => '')
         return
@@ -2104,7 +2113,7 @@ async function refresh($: EngineInterface): Promise<void> {
         if (!browsed) await seek($, 0)
         await update($, swarm, () => EMPTY)
       }
-      seen = seenBoard = seenAsked = ''
+      seen = seenBoard = seenAsked = seenMoods = ''
       snapshot = undefined
       lastReport = undefined
       if (await read($, loadError)) await update($, loadError, () => '')
@@ -2234,6 +2243,13 @@ async function refresh($: EngineInterface): Promise<void> {
         snapshot = full
         seenAsked = asked
       }
+    }
+    // A member's tool call moves the line its card draws with nothing in the run's files changed for the poll above to
+    // see: the pane is drawn again for it, with no board read, no report asked and no snapshot written.
+    const doing = memberMoods(full?.members ?? [])
+    if (full !== undefined && doing !== seenMoods) {
+      seenMoods = doing
+      void $.ui.invalidate('ui.render')
     }
     if (owned) {
       const since = new Map<string, number>()
