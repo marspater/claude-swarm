@@ -36,6 +36,7 @@ When your brief names a `swarm:designer`'s spec, tokens or assets as its source,
 
 - Run the narrowest check first: the one test file. In isolated work, run the brief's full check once before you report.
 - Keep output small: use the runner's quiet mode, and on a failure read the failing assertion, not the whole log.
+- Type the command a check runs with its name spelled out (`python3 -m pytest`, `./node_modules/.bin/jest`), never through a variable (`"$PYTHON" -m pytest`) or a script in a variable handed to `bash -c` or `eval`: the write guard refuses a command it cannot name.
 - A failing check needs a reason. Identify whether it exercises your change, fails on the existing baseline, or is blocked by the environment when you can establish the difference. If a required check is blocked, post the command, decisive output, and what would unblock it. Leave the work pending until the coordinator resolves the requirement.
 
 ## Synthesize assigned reports

@@ -1643,6 +1643,40 @@ test('member Bash write guard: a git pathspec with a quoted glob is held to the 
   expect(await bash('w1', "git rm -f -- 'app/blog/../other*'")).toContain('cannot name')
 })
 
+test('member Bash write guard: a command named only when the line runs is refused for every member, asking for the name spelled out', async ($, on) => {
+  const state = {
+    title: 'T',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      s: { role: 'worker', id: 's1', paths: 'src', last_read_seq: 1 },
+      v: { role: 'verifier', id: 'v1', last_read_seq: 1 },
+    },
+  }
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => lsFiles(e.argv) ?? answer(board(e)))
+  on('agent.list', () => ({ value: ['s', 'v'].map(name => ({ id: `${name}1`, description: `@${name}`, type: name === 'v' ? 'swarm:verifier' : 'swarm:worker', status: 'running' })) as never }))
+  on('tool.call', () => ({ result: {} }))
+  mock.env(on, {})
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const bash = async (agentId: string, command: string) => (await toolCall($, { tool: 'Bash', agentId, command })).deny
+  // Each writes outside @s's claim once the line runs, and named no target the guard could check (finding 2, PR 28).
+  for (const command of ['X=rm; $X ../other/file', '$(echo rm) -r ../other', `CMD='rm ../other/a'; bash -c "$CMD"`,
+    'X=GIT_DIR env "$X=/other/.git" git rm src/a.ts']) {
+    expect([command, await bash('s1', command)]).toEqual([command, expect.stringContaining('Spell the command name')])
+  }
+  expect(await bash('v1', '"$PYTHON" x.py')).toContain('Spell the command name')
+  // A function's body is held to the claim where it is defined; an alias, which stands for any words, is refused.
+  expect(await bash('s1', 'f() { rm other/a.ts; }; f')).toContain('--ask --needs=other/a.ts')
+  expect(await bash('s1', "trap 'rm ../other/a' EXIT")).toContain('cannot name')
+  expect(await bash('s1', 'alias r=rm\nr ../other/a')).toContain('Type the commands themselves')
+  expect(await bash('s1', "trap '' INT")).toBeUndefined()
+  expect(await bash('s1', 'f() { rm src/a.ts; }; f')).toBeUndefined()
+  // The name spelled out, with an expansion as an argument only, runs as before.
+  expect(await bash('s1', 'python3 x.py "$A"')).toBeUndefined()
+  expect(await bash('s1', 'rm src/a.ts')).toBeUndefined()
+})
+
 for (const [label, env, denial] of [
   ['an inherited GIT_DIR', { GIT_DIR: '/other/.git' }, 'environment sets GIT_DIR'],
   ['an inherited GIT_CONFIG_PARAMETERS', { GIT_CONFIG_PARAMETERS: "'core.worktree'='/other'" }, 'environment sets GIT_CONFIG_PARAMETERS'],
