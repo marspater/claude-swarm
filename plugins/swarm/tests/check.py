@@ -44,8 +44,10 @@ RULES = (
     (r"(?:hooks|types)/|tsconfig\.json$|bunfig\.toml$|\.claude-plugin/", ("types", "units", "host", "validate")),
     (r"", ("validate",)),  # skills, agents, the README: text the plugin loads
 )
-ORDER = ("selector", "types", "units", "validate", "host", "parity", "board", "verify")
-SIDE = {"selector": "py", "types": "ts", "units": "ts", "validate": "ts", "host": "ts", "parity": "py", "board": "py", "verify": "py"}
+LINT = r"(?:\.py|ruff\.toml)$"
+RUFF = "0.17.7"
+ORDER = ("selector", "lint", "types", "units", "validate", "host", "parity", "board", "verify")
+SIDE = {"selector": "py", "lint": "py", "types": "ts", "units": "ts", "validate": "ts", "host": "ts", "parity": "py", "board": "py", "verify": "py"}
 
 
 def git(*args):
@@ -195,6 +197,15 @@ def host_drift(binary):
     return host, stale, "" if not pin or pin[1] == host else "CI validates against %s" % pin[1]
 
 
+def ruff_command():
+    """The pinned ruff: one on PATH of exactly this version, else uvx's, else None."""
+    found = shutil.which("ruff")
+    if found and RUFF in subprocess.run([found, "--version"], capture_output=True, text=True).stdout.split():
+        return [found]
+    uvx = shutil.which("uvx")
+    return [uvx, "ruff@" + RUFF] if uvx else None
+
+
 def command(args):
     started = time.time()
     done = subprocess.run(args, cwd=ROOT, capture_output=True, text=True)
@@ -295,6 +306,10 @@ def selector():
                 wrong.append("types_written took another version's declarations for the host's")
         finally:
             globals()["TYPES_STAMP"], globals()["TYPES_TOOLS"] = held_types
+    with open(os.path.join(ROOT, "../../.github/workflows/swarm-checks.yml"), encoding="utf-8") as file:
+        installed = re.findall(r"ruff==(\S+)", file.read())
+    if installed != [RUFF, RUFF]:
+        wrong.append("the workflow installs ruff %s in its two Python jobs, not %s twice" % (installed, RUFF))
     held = {name: globals()[name] for name in ("changed", "touched_tests", "ROOT")}
     try:
         # A board edit narrowed to one test does not hold the parity test: the vectors' own check still runs.
@@ -302,8 +317,19 @@ def selector():
         globals()["touched_tests"] = lambda path, base: ["tests.test_board.BoardRegressions.test_one"]
         with contextlib.redirect_stdout(io.StringIO()) as out:
             main(["--list", "--only", "py"])
-        if out.getvalue().split("\n")[1:3] != ["parity", "board: 1 tests"]:
+        if out.getvalue().split("\n")[1:4] != ["lint", "parity", "board: 1 tests"]:
             wrong.append("a narrowed board edit beside parity.json listed %r" % out.getvalue())
+        for path in ("ruff.toml", "tests/engine.py"):
+            globals()["changed"] = lambda base, path=path: [path]
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                main(["--list", "--only", "py"])
+            if "lint" not in out.getvalue().split("\n"):
+                wrong.append("%s did not pick lint: listed %r" % (path, out.getvalue()))
+        globals()["changed"] = lambda base: ["skills/swarm/SKILL.md"]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            main(["--list", "--only", "py"])
+        if "lint" in out.getvalue().split("\n"):
+            wrong.append("a text-only edit picked lint: listed %r" % out.getvalue())
         # A rename keeps its old path, and a name git would quote arrives as it is on disk.
         globals()["changed"] = held["changed"]
         with tempfile.TemporaryDirectory() as repo:
@@ -343,6 +369,8 @@ def main(argv):
         for path in paths:
             checks = next(checks for pattern, checks in RULES if re.match(pattern, path))
             picked.update(checks)
+            if re.search(LINT, path):
+                picked.add("lint")
             # A test file's own edit may name single tests; any other reason to run its module runs all of it.
             named = touched_tests(path, base) if checks in (("board",), ("verify",)) and os.path.exists(os.path.join(ROOT, path)) else None
             if named is None:
@@ -379,6 +407,12 @@ def main(argv):
             note = "%s: %s" % (" and ".join(engine), note)
         elif check == "selector":
             passed, output, took = selector()
+        elif check == "lint":
+            ruff = ruff_command()
+            if ruff is None:
+                passed, output, took = False, "ruff %s was not found: put it on PATH or install uv (uvx). This check did NOT run" % RUFF, 0.0
+            else:
+                passed, output, took = command([*ruff, "check", "--no-cache", "skills/swarm/scripts", "tests"])
         elif check == "parity":
             passed, output, took = command([sys.executable, "-B", "-m", "unittest", PARITY])
         elif check == "types":

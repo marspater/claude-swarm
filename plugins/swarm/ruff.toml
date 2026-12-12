@@ -1,0 +1,8 @@
+target-version = "py38"
+extend-exclude = [".claude-plugin"]
+
+[lint]
+select = [
+  "AIR", "FAST", "YTT", "ASYNC", "A", "DTZ", "T10", "DJ", "FIX", "FA", "INT", "LOG", "G", "PIE", "PYI", "SLOT",
+  "TID", "TD", "TC", "FLY", "NPY", "PD", "PGH", "W", "S110", "S112", "E722", "E9",
+]
