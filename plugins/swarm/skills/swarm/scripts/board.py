@@ -6299,10 +6299,17 @@ def main(argv):
                          "run it again with --raise" % (changes["budget"], "lift" if not changes["budget"] or not int(changes["budget"])
                                                         else "raise", f"{standing:,}"))
             limits = state.setdefault("limits", {})
+            freed = []
             if "budget" in changes:  # the user's figure, or none: the board allocates no more
                 state.pop("auto_budget", None)
-                for member in members.values():  # nor stops anyone at a share of a budget it no longer sets
+                for name, member in members.items():  # nor stops anyone at a share of a budget it no longer sets
                     member.pop("alloc", None)
+                    # A pause that share set lifts with it: there is no budget left for `resume NAME` to raise, and a
+                    # member left paused for a budget that is gone is a run nothing goes on with (seen in the pr62 sweep).
+                    if (name != COORDINATOR and member.get("paused", "").startswith("token budget of ")
+                            and not member_budget(state, member)):
+                        del member["paused"]
+                        freed.append(name)
             for k, v in changes.items():
                 if v == "" or (k in ("budget", "member_budget") and not int(v)):  # a budget of zero is no budget
                     limits.pop(k, None)
@@ -6326,6 +6333,9 @@ def main(argv):
                     else:
                         updated[k] = v
                 state["policy"] = updated
+            if freed:
+                print("lifted the token budget pause of %s: the raise removed the share it was based on"
+                      % " and ".join("@" + name for name in freed))
             save(d, state)
             print("limits: " + (" ".join("%s=%s" % kv for kv in state["limits"].items()) or "none"))
             if policy:
@@ -7002,8 +7012,9 @@ def main(argv):
                 # The members the brief is for: one the text only refers to runs nothing.
                 without = [name for name in briefs if kind_of(members[name]) in READ_ONLY]
                 if without:
-                    sys.exit("%s no shell (%s read and search only), so the brief cannot have %s run `%s`. Run it yourself and "
-                             "name the file its output is in, or give that step to a member with a shell. Nothing was posted"
+                    sys.exit("%s no shell (%s read and search only), so the brief cannot have %s run `%s`. Run it yourself, "
+                             "writing its output outside the project (under $TMPDIR), and name the file it is in; or give that "
+                             "step to a member with a shell. Nothing was posted"
                              % (" and ".join("@" + name for name in without) + (" has" if len(without) == 1 else " have"),
                                 ", ".join(sorted({kind_of(members[name]) + "s" for name in without})),
                                 "it" if len(without) == 1 else "them", next(part for part in order.groups() if part).strip()))

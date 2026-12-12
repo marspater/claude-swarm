@@ -4749,7 +4749,7 @@ class LandingDataLoss(unittest.TestCase):
             assert json.loads(run(*gate, "prepare", "isolated", "--check", "true", "--members", "a,b"))["partial"]
             assert json.loads(run(*gate, "prepare", "isolated", "--check", "true", "--members", "b"))["partial"]
 
-    def test_keep_standing_does_not_reuse_accepted_candidate_and_run_plan_skips_accepted(self):
+    def test_keep_standing_keeps_an_accepted_candidate_the_prepare_changed_nothing_of(self):
         with tempfile.TemporaryDirectory() as t:
             proj = Path(t).resolve()
             self._init_git(proj)
@@ -4764,25 +4764,23 @@ class LandingDataLoss(unittest.TestCase):
             line = run(*gate, "test", first["candidate"], "v").splitlines()[-1]
             run(*post, "verdict", "v", text=passing(line))
             run(*gate, "accept", first["candidate"])
-            # Accepted candidate must never be returned as standing to test again.
+            # An accepted candidate the prepare changed nothing of stays on the table: a second one would only re-run
+            # the checks it passed, so none is recorded.
             reprepared = json.loads(run(*gate, "prepare", "shared", "--check", "true", "--keep-standing"))
-            assert not reprepared.get("standing") and reprepared["candidate"] != first["candidate"], reprepared
+            assert reprepared.get("standing") and reprepared["candidate"] == first["candidate"], reprepared
             current = json.loads((board / "verification.json").read_text())
-            assert not current.get("accepted") and current["candidate"] == reprepared["candidate"]
-            # If verification.json becomes accepted while run_plan runs, dispatch must not post a test command for it.
+            assert current.get("accepted") and current["candidate"] == first["candidate"], current
+            # If verification.json is accepted while run_plan runs, dispatch must not post a test command for it.
             sys.path.insert(0, str(SCRIPTS))
             try:
                 import board as board_module
                 from unittest import mock
-                line2 = run(*gate, "test", reprepared["candidate"], "v").splitlines()[-1]
-                run(*post, "verdict", "v", text=passing(line2))
-                run(*gate, "accept", reprepared["candidate"])
                 (board / "verification-plan.json").write_text(json.dumps(["shared", "--check", "true"]))
                 real = subprocess.run
 
                 def fake_prepare(argv, *args, **kwargs):
                     if "prepare" in argv:
-                        return subprocess.CompletedProcess(argv, 0, json.dumps({"candidate": reprepared["candidate"], "standing": True}) + "\n", "")
+                        return subprocess.CompletedProcess(argv, 0, json.dumps({"candidate": first["candidate"], "standing": True}) + "\n", "")
                     return real(argv, *args, **kwargs)
                 before_posts = (board / "board.jsonl").read_text().splitlines()
                 with mock.patch.object(board_module.subprocess, "run", fake_prepare), \
@@ -4792,6 +4790,29 @@ class LandingDataLoss(unittest.TestCase):
                 assert (board / "board.jsonl").read_text().splitlines() == before_posts
             finally:
                 sys.path.remove(str(SCRIPTS))
+
+    def test_keep_standing_keeps_a_committed_candidate_the_prepare_changed_nothing_of(self):
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
+            self._init_git(proj)
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Kept", "detached_checks=off"))
+            post = [sys.executable, SCRIPTS / "board.py", board]
+            gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+            run(*post, "member", "w")
+            run(*post, "member", "v", "role=verifier")
+            (proj / "file.txt").write_text("v2\n")
+            run(*post, "ready", "w", text="done")
+            first = json.loads(run(*gate, "prepare", "shared", "--check", "true"))
+            run(*post, "verdict", "v", text=passing(run(*gate, "test", first["candidate"], "v").splitlines()[-1]))
+            run(*gate, "accept", first["candidate"])
+            assert "COMMITTED" in run(*gate, "commit", first["candidate"], "-m", "land")
+            # The landing moved the base the candidate was prepared onto: its files and reports are what stayed, so a
+            # prepare that changed nothing of them keeps it on the table and tests nothing a second time.
+            posts = (board / "board.jsonl").read_text()
+            reprepared = json.loads(run(*gate, "prepare", "shared", "--check", "true", "--keep-standing"))
+            assert reprepared.get("standing"), reprepared
+            assert reprepared["candidate"] == first["candidate"], reprepared
+            assert (board / "board.jsonl").read_text() == posts
 
     def test_a_planned_candidate_is_prepared_for_work_that_follows_a_committed_one(self):
         with tempfile.TemporaryDirectory() as t:

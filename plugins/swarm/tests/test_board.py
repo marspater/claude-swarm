@@ -3618,6 +3618,8 @@ class BoardRegressions(unittest.TestCase):
         for brief in ("@probe BRIEF\nRead `git diff` for your files first.", "@probe @w BRIEF\nSeams: start with `git diff hooks/a.ts`."):
             refused = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", "coordinator", "--brief=probe"], input=brief, capture_output=True, text=True).stderr
             assert "@probe has no shell" in refused and "git diff" in refused and "Nothing was posted" in refused, refused
+            # The coordinator runs it itself, and the file it leaves is the one it reads: not inside the project.
+            assert "writing its output outside the project (under $TMPDIR)" in refused, refused
         for brief in ("@probe BRIEF\nRun ls -la first.", "@probe BRIEF\nExecute `wc -c` on each file."):  # any command after "run"
             refused = subprocess.run([sys.executable, BOARD, d, "post", "--no-ask", "coordinator", "--brief=probe"], input=brief, capture_output=True, text=True)
             assert refused.returncode != 0 and "@probe has no shell" in refused.stderr, (brief, refused.stderr)
@@ -5168,6 +5170,18 @@ class BoardRegressions(unittest.TestCase):
             run(d, "limit", "--raise", "budget=" + figure)  # the user's figure, whichever way it moves the budget
             assert "alloc" not in saved(d)["members"]["w"], saved(d)
             assert "member_paused" not in self.account(d, "agent-w", 2_000_000)
+
+    def test_a_budget_raise_lifts_the_member_pause_its_share_had_set(self):
+        d = self.init_run("freed")
+        run(d, "member", "w")
+        run(d, "member", "w", "id=agent-w")
+        share = int(int(saved(d)["members"]["w"]["alloc"]) * board_module().MEMBER_CAP)
+        assert "member_paused" in self.account(d, "agent-w", share), saved(d)["members"]["w"]
+        assert saved(d)["members"]["w"]["paused"].startswith("token budget of"), saved(d)["members"]["w"]
+        # The raise drops every share, and with it the budget this member was stopped at: nobody is left paused for it.
+        out = run(d, "limit", "--raise", "budget=9000000")
+        assert "paused" not in saved(d)["members"]["w"], saved(d)["members"]["w"]
+        assert "lifted the token budget pause of @w" in out, out
 
     def test_a_derived_effort_stays_derived_when_a_member_starts(self):
         d = self.init_run()

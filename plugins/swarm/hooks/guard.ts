@@ -1391,7 +1391,7 @@ export const UNRESOLVED_PATH = /[$`~*?[{]/
  * outside CHECKOUT.
  */
 /** What the coordinator does with a change of its own while a run is open: the run is the user's to end. */
-export const COORDINATOR_EDIT_INSTEAD = 'Register a worker for the change, or post it to the member that owns the file. Your own edits are refused until the run is closed.'
+export const COORDINATOR_EDIT_INSTEAD = 'Register a worker for the change, or post it to the member that owns the file. Write a file of your own outside the project, under $TMPDIR. Your own edits are refused until the run is closed.'
 
 export function coordinatorEdit(target: string, checkout: string): string | undefined {
   const rawTarget = target.trim()

@@ -1644,11 +1644,23 @@ def unchanged_since(project, mode, previous, candidate, commit, recorded):
     return isinstance(previous, dict) and all(previous.get(key) == candidate[key] for key in ("digest", "exact"))
 
 
-def stands_again(previous, candidate, recorded):
-    """Whether the unchanged PREVIOUS candidate is CANDIDATE again: not accepted, with the same settings and reports."""
-    same = ("mode", "project", "base", "onto", "checks", "no_checks", "baseline", "partial")
+def same_sources(run, previous, entries):
+    """Whether an accepted PREVIOUS candidate holds the source entries ENTRIES, as its landing left them.
+
+    Its digest holds the checkout's HEAD, which the landing moved: the files, which are what a candidate is, do not."""
+    old = sources_of(run, previous)
+    return isinstance(old, dict) and bool(entries) and old == entries
+
+
+def stands_again(previous, candidate, recorded, landed=False):
+    """Whether the unchanged PREVIOUS candidate is CANDIDATE again: not accepted, or LANDED and accepted, with the same
+    settings and reports."""
+    same = ("mode", "project", "checks", "no_checks", "baseline", "partial")
+    if not landed:
+        # A landing moves the base the accepted candidate was prepared onto: its files and reports are what stayed.
+        same = same + ("base", "onto")
     return (isinstance(previous.get("candidate"), str)
-            and not previous.get("accepted")
+            and bool(previous.get("accepted")) == landed
             and all(previous.get(key) == candidate[key] for key in same)
             and classes_of(previous) == candidate["classes"]
             and previous.get("allowed", []) == candidate.get("allowed", [])
@@ -1694,12 +1706,16 @@ def settle_candidate(run, project, mode, subset, keep_standing, identifier, cand
     if current_inputs != recorded:
         raise ValueError("worker readiness changed; prepare and test a new candidate")
     previous = read_previous(run)
+    # A candidate whose files and reports are an accepted one's: the landing put them on the target already, so a
+    # second candidate would only re-run the checks it passed.
+    landed = isinstance(previous, dict) and bool(previous.get("accepted"))
     # The same files, checks and reports of the same workers as the candidate on the table: a READY that
     # changed nothing it holds (a follow-up worker's, or a second one racing the first) makes no new candidate,
     # so a pass that stands is not thrown away and the verifier is not sent to test the same thing twice.
-    unchanged = unchanged_since(project, mode, previous, candidate, commit, recorded)
+    unchanged = (same_sources(run, previous, entries) if landed
+                 else unchanged_since(project, mode, previous, candidate, commit, recorded))
     standing, comparison = None, {}
-    if keep_standing and unchanged and stands_again(previous, candidate, recorded):
+    if keep_standing and unchanged and stands_again(previous, candidate, recorded, landed):
         standing = previous
     # The candidates this one replaces, with the reports each held: a verdict on one of them that arrives
     # late is the board's to tell from a verdict on this one.
