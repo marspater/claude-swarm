@@ -968,6 +968,10 @@ const ENGINE_PART = /(?<![\w-])board(?![\w-])/
 const APPROVE_PART = /(?<![\w-])approve(?![\w-])/
 /** Whether text no reader could read may run the board's approve: the engine's name part and the word, each a word of its own. Cannot throw. */
 export const mayNameApprove = (command: string): boolean => ENGINE_PART.test(command) && APPROVE_PART.test(command)
+// What may hide the board's approve from a reader: the words themselves, or a quote, backslash, glob character or
+// substitution that may spell them (`boar''d.py`, `appro\ve`, `$A`). Matches "echo approve" and "$X"; rejects "ls -la".
+// https://regex101.com/?flavor=javascript&regex=approve%7Cboard%7C%5B%27%22%5C%5C%24%60%2A%3F%5B%7B%5D&flags=g&testString=echo%20approve%0A%24X%0Als%20-la
+const MAY_SPELL_APPROVE = /approve|board|['"\\$`*?[{]/
 
 /** What the fallback reads a Bash command with; a test passes readers that throw. */
 export type FallbackReaders = {
@@ -982,15 +986,17 @@ export const OVERLONG_DENIAL = `Nothing ran: this command is longer than the ${C
 
 /**
  * The refusal a Bash command gets when the guard that should have checked it failed. Where a run is or was driven, a
- * reader that throws refuses. A conversation with no run has no limit to set and no checks to run, so it is refused
- * only `approve`: one read as such, or, when the reader throws, text that names the engine and approve as words.
+ * reader that throws refuses, and one past COMMAND_CAP always does. A conversation with no run has no limit to set and
+ * no checks to run, so it is refused only `approve`: one read as such, or, when the reader throws, text that names the
+ * engine and approve as words; past the cap, one that may spell them (`MAY_SPELL_APPROVE`), since no reader can tell.
  */
 const READERS: FallbackReaders = { mayLimit, runsVerifyChecks, runsBoardApprove }
 export function fallbackBashDenial(command: string, hasRun: boolean, isCoordinator: boolean, readers: FallbackReaders = READERS): FallbackDenial | undefined {
-  // Read by no reader, as one that throws is: refused where a run is, and with none only when it may name approve.
+  // Read by no reader: refused where a run is, and with none whenever it may spell approve. The quick test itself,
+  // never a reader: no reader is asked past the cap, and one a test passes may throw.
   if (isOverlong(command)) {
     if (hasRun) return 'overlong'
-    return mayNameApprove(command) ? 'approve' : undefined
+    return runsBoardApprove(command) ? 'overlong' : undefined
   }
   const reads = (read: (text: string) => boolean, onThrow: boolean): boolean => {
     try {
@@ -1007,12 +1013,12 @@ export function fallbackBashDenial(command: string, hasRun: boolean, isCoordinat
 // Why `board.py … approve` is refused to every agent: only the user's `/swarm-approve` command runs it.
 export const APPROVE_DENIAL = "approve is the user's: they type /swarm-approve accept|close"
 export function runsBoardApprove(command: string): boolean {
-  // Read by no reader: approve when the text names the engine and approve as words, as for a reader that throws, so a
-  // long command in a conversation with no run is not refused for its length alone (a run refuses it before this).
-  if (isOverlong(command)) return mayNameApprove(command)
-  // The command names approve or board, or holds a quote, backslash, glob character or substitution: matches "echo approve" and "$X"; rejects "ls -la".
-  // https://regex101.com/?flavor=javascript&regex=approve%7Cboard%7C%5B%27%22%5C%5C%24%60%2A%3F%5B%7B%5D&flags=g&testString=echo%20approve%0A%24X%0Als%20-la
-  if (!/approve|board|['"\\$`*?[{]/.test(command)) return false
+  if (!MAY_SPELL_APPROVE.test(command)) return false
+  // Read by no reader: any text that may spell approve is taken for it, as no reader can say otherwise (a quote-split
+  // `boar''d.py … appro''ve` names neither word as typed). Plain text past the cap is let through: spelling a word the
+  // shell cannot see takes a quote, a backslash or an expansion, or the word itself. A script it names stays unseen at
+  // any length, as it does under the cap (`bash x.sh`).
+  if (isOverlong(command)) return true
   const file = 'board.py'
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return true
@@ -1558,9 +1564,8 @@ const GIT_COMMAND = 'git'
 // A start-up file named to a shell, which it reads before the command: `bash --rcfile x`, `--init-file=x`; not `--rcfiles`.
 // https://regex101.com/?flavor=javascript&regex=--%28%3F%3Arcfile%7Cinit-file%29%28%3F%21%5B%5Cw-%5D%29&flags=gm&testString=bash%20--rcfile%20x%0Abash%20--init-file%3Dx%0Abash%20--rcfiles
 const STARTUP_FILE = /--(?:rcfile|init-file)(?![\w-])/
-// Text that has the shell read a file this cannot see, which may set any variable, a Git one included: a sourced file
-// (`source x`, `. x`), a BASH_ENV or ENV file, or a start-up file named to a shell.
-const READS_FILE: readonly RegExp[] = [SOURCES_FILE, STARTUP_ENV, STARTUP_FILE]
+// The commands that read a file into the shell that runs them: `source x` and `. x`, which may `cd` or redefine anything.
+const SOURCE_COMMANDS: ReadonlySet<string> = new Set(['source', '.'])
 // A shell expansion in a word: matches "$cmd" and "`x`"; rejects "git rm a".
 const EXPANSION = /[$`]/
 /** Whether WORD holds an expansion or a part left unread (UNREAD). */
@@ -1587,12 +1592,24 @@ const BUILT_VARIABLES: readonly BuiltVariable[] = [
   (words, at) => words[at] === 'eval' && words.slice(at + 1).some(word => expands(word)),
 ]
 /**
+ * Whether SCRIPT has the shell read a file this cannot see, which may set any variable, a Git one included, `cd`, or
+ * redefine a command: `source x` and `. x` at a command's place, as typed or as its words decode (`"sou"rce x`), a
+ * BASH_ENV or ENV file, or a start-up file named to a shell. A `.` operand of another command (`find . -delete`) is none.
+ */
+function readsUnseenFile(script: string): boolean {
+  const decoded = shellWords(script).join(' ')
+  if (STARTUP_ENV.test(script) || STARTUP_ENV.test(decoded) || STARTUP_FILE.test(script) || STARTUP_FILE.test(decoded)) return true
+  return scanShell(script).some(stmt => {
+    const words = withoutRedirects(shellWords(unwrap(stmt.text, true).text)).words
+    return SOURCE_COMMANDS.has(baseName(words[executableIndex(words)] ?? ''))
+  })
+}
+/**
  * Whether SCRIPT may change the environment in a way no word of it names: a variable set under a built name, or a file
  * read that may set any. Read off the text as typed and as its words decode (`"sou"rce x`).
  */
 function hidesEnvironment(script: string): boolean {
-  const decoded = shellWords(script).join(' ')
-  if (READS_FILE.some(form => form.test(script) || form.test(decoded))) return true
+  if (readsUnseenFile(script)) return true
   return scanShell(script).some(stmt => {
     const words = withoutRedirects(shellWords(unwrap(stmt.text, true).text)).words
     const at = executableIndex(words)
@@ -1999,12 +2016,17 @@ function backupsOf(file: string, given: string): string[] {
   return [named, file.slice(0, file.length - base.length) + named, suffix.split(BACKUP_NAME).join(file)]
 }
 
-// A `..` after a name in a path: Git folds it off the name as written, while the guard resolves the name first, so
-// through a link (`src/link -> ../safe/deep`) `src/link/../other` is `src/other` to Git and `safe/other` to the guard.
-// A leading `..` climbs from the shell's own folder, already resolved, and reads the same both ways.
-// Matches "src/link/../other", "src/link/..", "/p/a/../b"; rejects "../x", "src/a.ts" and "a..b/c".
-// https://regex101.com/?flavor=javascript&regex=%28%3F%3A%5E%7C%5C%2F%29%28%3F%21%5C.%5C.%28%3F%3A%5C%2F%7C%24%29%29%5B%5E%2F%5D%2B%5C%2F%5C.%5C.%28%3F%3A%5C%2F%7C%24%29&flags=gm&testString=src%2Flink%2F..%2Fother%0Asrc%2Flink%2F..%0A%2Fp%2Fa%2F..%2Fb%0A..%2Fx%0Asrc%2Fa.ts%0Aa..b%2Fc
-const CLIMBS_AFTER_NAME = /(?:^|\/)(?!\.\.(?:\/|$))[^/]+\/\.\.(?:\/|$)/
+/**
+ * Whether PATH has a `..` after a name: Git folds it off the name as written, while the guard resolves the name first, so
+ * through a link (`src/link -> ../safe/deep`) `src/link/../other` is `src/other` to Git and `safe/other` to the guard.
+ * Read part by part, so `src/link//../x` and `src/link/./../x` are caught too. Leading `..` parts climb from the shell's
+ * own folder, already resolved, and read the same both ways: "../x" is no climb after a name, "a..b/c" none at all.
+ */
+function climbsAfterName(path: string): boolean {
+  const parts = path.split('/').filter(part => part !== '' && part !== '.')
+  const firstName = parts.findIndex(part => part !== '..')
+  return firstName >= 0 && parts.indexOf('..', firstName) > firstName
+}
 
 /**
  * Whether FILES are not the paths git writes: another repository or work tree, a pathspec file, pathspec magic, which
@@ -2013,7 +2035,7 @@ const CLIMBS_AFTER_NAME = /(?:^|\/)(?!\.\.(?:\/|$))[^/]+\/\.\.(?:\/|$)/
  */
 function gitPathsUnread(isElsewhere: boolean, isLiteral: boolean, args: readonly string[], files: readonly string[]): boolean {
   return isElsewhere || args.some(w => w.startsWith(PATHSPEC_FROM_FILE)) || (!isLiteral && files.some(f => f.startsWith(PATHSPEC_MAGIC))) ||
-    files.some(f => CLIMBS_AFTER_NAME.test(f))
+    files.some(climbsAfterName)
 }
 
 const GIT_GLOBAL_VALUED = new Set([
@@ -2187,7 +2209,9 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''): { t
   // reads them: another command's targets stay known.
   const byGit = found.some(f => f.byGit)
   const movesGitPaths = byGit && scripts.some(script => GIT_ENV.test(script) || GIT_ENV.test(shellWords(script).join(' ')) || hidesEnvironment(script))
-  const unreadable = scripts.includes(UNREAD) || SETS_TMPDIR.test(command) || found.some(f => f.unreadable) || movesGitPaths
+  // A file the shell reads may `cd`, or redefine the command that writes: no target named beside it is known.
+  const afterUnseenFile = targets.length > 0 && scripts.some(readsUnseenFile)
+  const unreadable = scripts.includes(UNREAD) || SETS_TMPDIR.test(command) || found.some(f => f.unreadable) || movesGitPaths || afterUnseenFile
   const firm = new Set(found.flatMap(f => f.firm))
   const only = (paths: readonly string[]): string[] => [...new Set(paths)].filter(path => !firm.has(path))
   const folders = only(found.flatMap(f => f.folders))

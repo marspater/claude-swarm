@@ -2175,7 +2175,10 @@ test('the fallback refuses a command its readers cannot read where a run is driv
     ['in run, coordinator, over the cap', `git status ${'x'.repeat(COMMAND_CAP)}`, true, true, failing, 'overlong'],
     ['in run, member, over the cap', `git status ${'x'.repeat(COMMAND_CAP)}`, true, false, failing, 'overlong'],
     ['no run, ordinary command over the cap', `git status ${'x'.repeat(COMMAND_CAP)}`, false, true, failing, undefined],
-    ['no run, engine and approve named over the cap', `${ENGINE_APPROVE} ${'x'.repeat(COMMAND_CAP)}`, false, true, failing, 'approve'],
+    ['no run, engine and approve named over the cap', `${ENGINE_APPROVE} ${'x'.repeat(COMMAND_CAP)}`, false, true, failing, 'overlong'],
+    // a quote-split spelling names neither word as typed: past the cap any quote, backslash or expansion is refused (found in review)
+    ['no run, quote-split approve over the cap', `python3 /p/boar''d.py /o/.swarm/r appro''ve accept; #${' '.repeat(COMMAND_CAP)}`, false, true, failing, 'overlong'],
+    ['no run, quoted text over the cap', `echo '${'x'.repeat(COMMAND_CAP)}'`, false, true, failing, 'overlong'],
   ]
   for (const [label, command, hasRun, isCoordinator, readers, expected] of ROWS) {
     expect([label, fallbackBashDenial(command, hasRun, isCoordinator, readers)]).toEqual([label, expected])
@@ -3650,16 +3653,22 @@ test('bashWriteTargets: a git pathspec with a quoted glob or an escape writes th
     // A variable set under a name built when the line runs, or a file the shell reads first, may be a Git one.
     'G=GIT_DIR; export $G=/o/.git; git rm a', 'declare -x "$G=/x"; git rm a', 'printf -v "$G" /x; git rm a', 'eval "$SETUP"; git rm a',
     'source ./env.sh; git rm a', '. ./env.sh && git rm a', "BASH_ENV=./env.sh bash -c 'git rm a'",
-    "bash --rcfile ./env.sh -c 'git rm a'", "bash --init-file=./env.sh -c 'git rm a'"]) {
+    "bash --rcfile ./env.sh -c 'git rm a'", "bash --init-file=./env.sh -c 'git rm a'",
+    // A sourced file may `cd` or redefine the command, so no write beside it is known, git's or another's (found in review).
+    'source ./env.sh; rm -r src', '. ./env.sh && echo x > out', "BASH_ENV=./env.sh bash -c 'rm -r src'",
+    // A `..` after a name, however the slashes and `.` parts between are spelled.
+    "git rm -f -- 'src/link//../other*'", "git rm -f -- 'src/link/./../other*'", "git rm -f -- 'src/link/.//../other*'",
+    'git rm -f -- src/link//../other.ts']) {
     expect([command, 'unreadable', writesOf(command, '/project').unreadable]).toEqual([command, 'unreadable', true])
   }
-  // Another setting, or a variable of another name, moves nothing; nor does a Git variable another command's words
-  // only print, or one before a git command whose only target is the shell's redirection (found 2026-12-11).
+  // A plain write, another setting, or a variable of another name, moves nothing; nor does a Git variable another
+  // command's words only print, or one before a git command whose only target is the shell's redirection (found 2026-12-11).
   expectTree('git -c core.editor=vi rm -r src', '/project/src')
-  for (const [command, target] of [['MY_GIT_DIR=x rm -r src', '/project/src'], ["printf '%s\\n' 'GIT_DIR=/tmp/demo' > /tmp/notes", '/tmp/notes'],
+  for (const [command, target] of [['rm -r src', '/project/src'], ['MY_GIT_DIR=x rm -r src', '/project/src'],
+    ["printf '%s\\n' 'GIT_DIR=/tmp/demo' > /tmp/notes", '/tmp/notes'],
     ['GIT_DIR=/o/.git git status > out', '/project/out'], ['PATH+=:/x; rm -r src', '/project/src'],
     // A built name or a sourced file beside a command other than git, and a `..` before any name, leave what it names known.
-    ['export $G=/x; rm -r src', '/project/src'], ['source ./env.sh; rm -r src', '/project/src'], ['x=$y; git rm a', '/project/a'],
+    ['export $G=/x; rm -r src', '/project/src'], ['x=$y; git rm a', '/project/a'],
     ['git rm ../a', '/project/../a']] as const) {
     const got = writesOf(command, '/project')
     expect([command, 'targets', got.targets]).toEqual([command, 'targets', [target]])
