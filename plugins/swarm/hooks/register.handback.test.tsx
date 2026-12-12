@@ -3052,6 +3052,42 @@ test('a turn\'s end charge names the model the host reported, and its retry name
   expect(endModels).toEqual(['claude-sonnet-5-5', 'claude-opus-5-5'])
 })
 
+test('a step charge the board lost is settled under the model its first try named, and one the host left unnamed stays so', async ($, on) => {
+  const state = { title: 'Demo swarm', usage: { tokens: {} as Record<string, number> }, members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  const settled: string[] = []
+  let lost = true
+  // Each step's first report is refused; its turn's end repeats it under the same step line, and what it names there is
+  // what the board's Models section prints.
+  on('process.run', (_, e) => {
+    if (e.argv[3] !== 'account') return answer(board(e))
+    if (lost) {
+      lost = false
+      return { value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    settled.push(String(e.argv[8] ?? ''))  // no model: the call carries no such argument, which the board reads as none
+    return answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false }))
+  })
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({ value: [] as never }))
+  let model = 'claude-opus-5-5'
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
+      usage: { model, input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
+  })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const stepThenEnd = async (turnId: string) => {
+    for await (const _ of $.turn.step({ turnId, index: 0, model, messageCount: 1 })) { /* no chunks */ }
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId, usage: { model, input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } })
+  }
+  await stepThenEnd('named')
+  // A host that named no model for the step leaves it unnamed through the retry too, so the board can still say so.
+  model = ''
+  await stepThenEnd('unnamed')
+  expect(settled).toEqual(['claude-opus-5-5', ''])
+})
+
 // A post's `ask` decides whether it needs the coordinator now: a FINDING that asks with no question mark wakes it after
 // the short grace, and one whose words hold a question but that asks nothing waits as routine. Each wake is logged.
 // A post with `ask` is a report by its `kind` alone: a plain post that only starts with FINDING wakes it as any post.

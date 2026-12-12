@@ -5969,6 +5969,7 @@ export const register: Register = on => {
         const stepKey = `${e.turnId}:${e.index}`
         const toolsArg = takeActorTools(e.agentId ?? 'coordinator')
         if (toolsArg) stepTools.set(stepKey, toolsArg)
+        stepped.named(turn, e.index, spent.model)
         // The turn's end waits for this charge. Planning steps that begin before a run is bound fall to that end.
         turn.landing = turn.landing
           .then(() => at === undefined ? undefined : account($, e.turnId, stepKey, e.agentId, delta, at, sEpoch,
@@ -6062,7 +6063,7 @@ export const register: Register = on => {
             for (const [index, amount] of [...owing.pending]) {
               if (sEpoch !== sessionEpoch || isEnding) break
               const report = index === END ? endReport(turnId, owing) : `${turnId}:${index}`
-              const accepted = await account($, turnId, report, owing.agentId, amount, under, sEpoch, withHeld(stepped.detail(owing, index), owing.agentId), index === END ? owing.endModel : '', '', [], stepTools.get(report) ?? '').catch(() => false as const)
+              const accepted = await account($, turnId, report, owing.agentId, amount, under, sEpoch, withHeld(stepped.detail(owing, index), owing.agentId), stepped.model(owing, index), '', [], stepTools.get(report) ?? '').catch(() => false as const)
               // Taken already (0) or nothing to charge (undefined) is settled too: left owing, it is sent at every turn's end.
               if (accepted !== false) {
                 stepTools.delete(report)

@@ -281,7 +281,7 @@ const weigh = (spent: Spent | undefined) => spent === undefined ? 0
 // `pending` holds unacknowledged charges by step index (END for turn totals), and `landing` waits for their step calls.
 // `raw` is what each pending report spent before weighting and `taken` what the board holds of that, so the usage
 // detail follows the charge through every retry.
-type Turn = { steps: Set<number>; sum: Spent; charged: number; endCharged: number; pending: Map<number, number>; raw: Map<number, Spent>; lent: Map<number, Spent>; unbilled: Spent; taken: Spent; landing: Promise<unknown>; agentId?: string; last: number; endModel: string }
+type Turn = { steps: Set<number>; sum: Spent; charged: number; endCharged: number; pending: Map<number, number>; raw: Map<number, Spent>; lent: Map<number, Spent>; unbilled: Spent; taken: Spent; landing: Promise<unknown>; agentId?: string; last: number; models: Map<number, string> }
 const KINDS = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens'] as const
 
 /**
@@ -311,7 +311,7 @@ export function owedOf(spent: Spent, took: Spent | undefined): { amount: number;
   return { amount: Math.max(0, weigh(spent) - weigh(took)), detail: `${rest.input_tokens},${rest.cache_creation_input_tokens},${rest.cache_read_input_tokens},${rest.output_tokens}` }
 }
 const none = (): Spent => ({ input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 })
-const fresh = (agentId: string | undefined, last: number): Turn => ({ steps: new Set(), sum: none(), charged: 0, endCharged: 0, pending: new Map(), raw: new Map(), lent: new Map(), unbilled: none(), taken: none(), landing: Promise.resolve(), agentId, last, endModel: '' })
+const fresh = (agentId: string | undefined, last: number): Turn => ({ steps: new Set(), sum: none(), charged: 0, endCharged: 0, pending: new Map(), raw: new Map(), lent: new Map(), unbilled: none(), taken: none(), landing: Promise.resolve(), agentId, last, models: new Map() })
 /**
  * What each turn's model steps have been charged so far, so its end charges only what the board did not take. A
  * running turn keeps its entry however long it runs or waits between steps, or its end would charge its steps a
@@ -424,6 +424,7 @@ export function ledger(kept = 256, graceMs = 600_000) {
       // Never sent, its own tokens go under the turn's end; what it took over from earlier turns is no turn's to find again.
       const lent = turn.lent.get(index)
       turn.lent.delete(index)
+      turn.models.delete(index)
       if (lent && amount <= 0) leave(turn.agentId, lent)
       if (raw && amount > 0) for (const kind of KINDS) turn.taken[kind] += raw[kind]
       turn.charged += amount
@@ -446,8 +447,19 @@ export function ledger(kept = 256, graceMs = 600_000) {
      * turn with it: the retry reports the same step line, which names a model only while this has one.
      */
     held(turn: Turn, amount: number, model = ''): void {
-      if (model) turn.endModel = model
+      if (model) turn.models.set(END, model)
       if (amount > 0) turn.pending.set(END, amount)
+    },
+    /**
+     * The model REPORT was spent on, kept by its index so a charge the board did not take is retried under the same
+     * step line, model and all. Left empty where the host named none: the board's line says so rather than guessing.
+     */
+    named(turn: Turn, index: number, model: string): void {
+      if (model) turn.models.set(index, model)
+    },
+    /** The model REPORT was spent on, or '' when the host named none. */
+    model(turn: Turn, index: number): string {
+      return turn.models.get(index) ?? ''
     },
     /** The ended turns with a charge the board has not taken yet, oldest first. */
     owed(): [string, Turn][] {
