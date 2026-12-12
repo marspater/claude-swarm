@@ -498,7 +498,7 @@ def selector():
         stubborn = os.path.join(folder, "host")
         with open(stubborn, "w", encoding="utf-8") as file:
             file.write("#!/bin/sh\ntrap '' TERM HUP\nsleep 30\n")
-        os.chmod(stubborn, 0o755)
+        os.chmod(stubborn, 0o700)  # the owner runs it: no other permission of this temp folder is needed
         held_types = (globals()["TYPES_STAMP"], globals()["TYPES_TOOLS"])
         globals()["TYPES_STAMP"], globals()["TYPES_TOOLS"] = (os.path.join(folder, name) for name in ("claude-code.d.ts", "tools.d.ts"))
         try:
