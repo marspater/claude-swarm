@@ -3322,7 +3322,9 @@ class BoardRegressions(unittest.TestCase):
                 ("rate-limit", {"window": "5h", "used": 90, "resetsAt": "x"}), ("api-failure", {"member": "w", "class": "overloaded"}),
                 ("compaction", {"stage": "owed", "held": 150000, "least": 120000}),
                 ("compaction", {"stage": "failed", "why": "stopped for this session", "route": "command", "held": 170000}),
-                ("advisor", {"member": "w", "model": "m", "seconds": 3, "usage": "not reported"})):
+                ("advisor", {"member": "w", "model": "m", "seconds": 3, "usage": "not reported"}),
+                # The pane's own count, one line a second while it is open: kept in the file, never in the report.
+                ("render", {"renders": 4, "causes": {"poll": 3, "press": 1}})):
             run(d, "event", kind, json.dumps(fields))
         run(d, "account", "%064x" % 1, "coordinator", "900", "user:100,700,1000,0,180000", "claude-opus-5-5")
         with open(run(d, "export").strip(), encoding="utf-8") as f:
@@ -3335,6 +3337,7 @@ class BoardRegressions(unittest.TestCase):
             assert part in report, (part, report)
         assert report.index("| @w | Bash | 2 |") < report.index("| @w | Agent | 1 |")
         assert "`refused`" not in report and "`wake`" in report, report
+        assert "`render`" not in report and "renders=" not in report, report
         quiet = self.init_run("quiet")
         with open(run(quiet, "export").strip(), encoding="utf-8") as f:
             text = f.read()

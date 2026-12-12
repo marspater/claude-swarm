@@ -8277,8 +8277,9 @@ def main(argv):
                 steps = sum(1 for entry in log if entry["kind"] == "step")
                 lines += ["## Timeline", "", "From `%s` in the run folder, which also holds %d model step(s), one a line." % (EVENTS_FILE, steps), ""]
                 for entry in log:
-                    # `refused` lines are grouped in `## Refusals`, printed whenever any exist.
-                    if entry["kind"] not in {"step", "refused"}:
+                    # `refused` lines are grouped in `## Refusals`, printed whenever any exist. `render` is the pane's
+                    # own count, one line a second, read in the file and never part of the run's story.
+                    if entry["kind"] not in {"step", "refused", "render"}:
                         rest = {key: value for key, value in entry.items() if key not in {"time", "kind"} and value not in ("", None, [])}
                         lines.append("- %s `%s` %s" % (entry["time"][11:19], entry["kind"], cell(", ".join(
                             "%s=%s" % (key, value if isinstance(value, (str, int, float)) else json.dumps(value)) for key, value in rest.items()))))
