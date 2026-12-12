@@ -1447,7 +1447,7 @@ test('a wake claim that runs out with no file changed lets the run be seen idle'
   expect(seen.prompts.some(text => text.includes('Wake attempts exhausted for @parser'))).toBe(true)
 })
 
-test('briefed members wait for the user\'s plan approval: no spawn or idle wake before any member has started', async ($, on) => {
+test('briefed members before any start: no spawn or idle wake until one has started', async ($, on) => {
   const policy = { wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '', accept: 'coordinator', close: 'coordinator' }
   const names = ['lexer', 'parser', 'checker', 'verifier']
   const members: Record<string, Record<string, unknown>> = { coordinator: { role: 'coordinator', last_read_seq: 4 } }

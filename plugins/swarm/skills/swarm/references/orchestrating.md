@@ -125,13 +125,13 @@ A member starts with nothing but its brief and the first two lines (`@name BRIEF
 
 ## Cost
 
-- Honour the user's limits: record them with `BOARD limit` before registering anyone, and show `BOARD plan` before the team starts.
+- Honour the user's limits: record them with `BOARD limit` before registering anyone, and show `BOARD plan` in the turn that starts the team: the team does not wait for the plan to be approved. Brief, start and present it in that one turn, so an answer arrives while the work moves.
 - Choose the cheapest agent type that can do the piece (`agent-types.md`).
 - A member reads in full only the posts that mention it, and the latest `READY` of each member it depends on (a verifier: of every worker). Put what a member needs in its brief, or in a post that mentions it; do not expect it to have read the rest.
 - A waiting member costs nothing. A member that polls or chats does. Briefs should make chatter unnecessary.
 - A build or test suite that only one checkout can run at a time (a shared build folder, a machine-wide lock) makes parallel workers queue while each one's cache goes cold. Give each worktree its own build output where the tool allows it (`-derivedDataPath`, `CARGO_TARGET_DIR`); in a shared checkout, brief workers not to commit (one commit follows `VERIFY accept`; bare `git commit` is refused), to run only narrow fast checks for their piece (if even a filtered test triggers the whole build, skip it and name it in `READY` for the verifier), and never to invent a build lock or queue (an isolated agent is also refused a command built around `trap`).
 - `@all` wakes everyone. Use it for a change every member must act on, such as a shared contract that moved.
-- If you need the user's decision, run `BOARD pause <reason>` (not for the approval of the plan before any member starts: that wait is no pause) so idle wakes stop calling you, and `BOARD resume` when they answer.
+- If you need the user's decision, run `BOARD pause <reason>` so idle wakes stop calling you, and `BOARD resume` when they answer. Never take that pause for the plan's approval before the team starts, and never hold a turn open for it: you brief, start and present in one turn, and the answer reaches you while the team works.
 - If the run is clearly going wrong (members undoing each other, the same defect failing verification twice), stop and tell the user rather than adding members.
 
 ## Policy and wakes
