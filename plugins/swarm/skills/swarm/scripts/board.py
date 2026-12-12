@@ -4088,21 +4088,45 @@ def refusal_lines(log, cell):
 
 DETAIL_COLUMNS = ("Steps", "Fresh input", "Cache writes", "Cache reads", "Output")
 
-# What the hooks write on an advisor call whose charge they could not read (register.tsx `advised`).
+# What the hooks write on an advisor call whose charge they could not read (register.tsx `advised`): `usage: not
+# reported` from 0.4.13 on, and the reason among these four from 0.6.4 on.
 ADVISOR_UNREPORTED = "not reported"
 # Why an advisor call was charged nothing of its own. `own`: the advisor answered on a model its member ran on itself,
 # and the host keys usage by model id, so the two share one entry and no figure of the advisor's can be told apart.
-# `host`: the host reported no per-agent usage at all, so there was nothing to read.
-ADVISOR_OWN = "own"
-ADVISOR_HOST = "host"
+# `host`: the host reported no per-agent usage at all. `advisor` and `member`: one side's model id was unknown, so no
+# entry could be read for it. `legacy`: a record from before 0.6.4, which stated no reason.
+ADVISOR_OWN, ADVISOR_HOST, ADVISOR_MODEL, ADVISOR_MEMBER, ADVISOR_LEGACY = "own", "host", "advisor", "member", "legacy"
+ADVISOR_REASONS = {
+    "same model as the member": ADVISOR_OWN,
+    "host reported none": ADVISOR_HOST,
+    "advisor model unknown": ADVISOR_MODEL,
+    "member model unknown": ADVISOR_MEMBER,
+}
+# What the Advisor row's Charged cell says when the run bears nothing for the calls: the reason of its first one, since
+# the row holds one cell and the notes below name every reason a call of that member's had.
+ADVISOR_CELLS = {
+    ADVISOR_OWN: "counted in its own model's total",
+    ADVISOR_HOST: "charge not reported by the host",
+    ADVISOR_MODEL: "advisor model unknown",
+    ADVISOR_MEMBER: "the member's own model unknown",
+    ADVISOR_LEGACY: "charge not reported by the host",
+}
 
 
 def advisor_gap(entry, ran_models):
-    """Why an advisor CALL carries no charge of its own: ADVISOR_OWN, ADVISOR_HOST, or None for a call that failed or a
-    record that states no reason (one written before the hooks asked the host, which still exports)."""
-    if entry.get("error") or entry.get("usage") != ADVISOR_UNREPORTED:
+    """Why an advisor CALL carries no charge of its own: one of ADVISOR_OWN, ADVISOR_HOST, ADVISOR_MODEL,
+    ADVISOR_MEMBER or ADVISOR_LEGACY, or None for a call that failed or a record that states nothing about a charge.
+    The reason is read where the hooks wrote one (0.6.4 on); a record from before it carries only `usage`, read the way
+    that version meant it: the advisor's model among the ones its member ran on puts both in one entry, else no figure
+    of the call's can be read."""
+    if entry.get("error"):
         return None
-    return ADVISOR_OWN if entry.get("model") in ran_models else ADVISOR_HOST
+    reason = entry.get("reason")
+    if isinstance(reason, str) and reason in ADVISOR_REASONS:
+        return ADVISOR_REASONS[reason]
+    if entry.get("usage") != ADVISOR_UNREPORTED:
+        return None
+    return ADVISOR_OWN if entry.get("model") in ran_models else ADVISOR_LEGACY
 
 
 def advisor_total(entries, *fields):
@@ -4110,21 +4134,38 @@ def advisor_total(entries, *fields):
     return sum(entry[field] for entry in entries for field in fields if type(entry.get(field)) is int)
 
 
+def advisor_note(gap, name, count, models):
+    """One reason, in words a user can act on: what the run did not charge, why, and what makes a later call charged."""
+    if gap == ADVISOR_OWN:
+        return ("- %d call(s) by @%s carry no charge of their own: the advisor answered on %s, the model @%s itself ran on, "
+                "and the host keeps both in that model's one usage entry, so the advisor's tokens cannot be billed apart. "
+                "Point the advisor at another model (the advisorModel setting) and its calls are charged."
+                % (count, name, models or "the member's own model", name))
+    if gap == ADVISOR_HOST:
+        return ("- %d call(s) by @%s carry no usage: the host reported none for them, so no figure of them can be read. "
+                "A host from Claude Code 2.1.334 on reports per-agent usage." % (count, name))
+    if gap == ADVISOR_MODEL:
+        return ("- %d call(s) by @%s carry no charge of their own: no advisor model was known for them, so the host's "
+                "usage could be read for none of the models it holds. Name it with the advisorModel setting and later "
+                "calls are charged." % (count, name))
+    if gap == ADVISOR_MEMBER:
+        return ("- %d call(s) by @%s carry no charge of their own: the model @%s itself ran on was reported for none of "
+                "their turns, so the advisor's tokens could not be told apart from the member's own. A call whose turn "
+                "names its model is charged." % (count, name, name))
+    return "- %d call(s) carry no usage: the host did not report their charge." % count
+
+
 def advisor_notes(name, calls, gaps):
-    """What an Advisor row's empty charge means, for @NAME, in words a user can act on. Nothing for a call with a
-    charge of its own or a record that states no reason."""
-    notes = []
-    own = [index for index, gap in enumerate(gaps) if gap == ADVISOR_OWN]
-    host = sum(1 for gap in gaps if gap == ADVISOR_HOST)
-    if own:
-        models = ", ".join(sorted({str(calls[index]["model"]) for index in own if calls[index].get("model")}))
-        notes.append("- %d call(s) by @%s carry no charge of their own: the advisor answered on %s, the model @%s itself "
-                     "ran on, and the host keeps both in that model's one usage entry, so the advisor's tokens cannot be "
-                     "billed apart. Point the advisor at another model (the advisorModel setting) and its calls are "
-                     "charged." % (len(own), name, models or "the member's own model", name))
-    if host:
-        notes.append("- %d call(s) by @%s carry no usage: the host reported none for them, so no figure of them can be "
-                     "read. A host from Claude Code 2.1.334 on reports per-agent usage." % (host, name))
+    """What an Advisor row's empty charge means, for @NAME, in the words a user can act on, one note a reason. Nothing
+    for a call the run was charged for or one whose record states nothing about a charge."""
+    notes, seen = [], {}
+    for gap, entry in zip(gaps, calls):
+        if gap is None:
+            continue
+        seen.setdefault(gap, []).append(entry)
+    for gap, entries in seen.items():
+        models = ", ".join(sorted({str(entry["model"]) for entry in entries if entry.get("model")}))
+        notes.append(advisor_note(gap, name, len(entries), models))
     return notes
 
 
@@ -4150,14 +4191,14 @@ def advisor_lines(log, members, ran, keys, cell):
         charged = advisor_total(mine, "charged")
         counts = ("", "") if not mine else (
             f"{advisor_total(mine, 'input', 'cache_write', 'cache_read'):,}", f"{advisor_total(mine, 'output'):,}")
+        first = next((gap for gap in gaps if gap is not None), None)
         lines.append("| %s |" % " | ".join(cell(v) for v in (
             "@" + name, len(calls), round(sum(entry["seconds"] for entry in calls
                                               if type(entry.get("seconds")) in (int, float) and math.isfinite(entry["seconds"]))),
             sum(1 for entry in calls if entry.get("error")),
             ", ".join(sorted({str(entry["model"]) for entry in calls if entry.get("model")})),
             *counts,
-            f"{charged:,}" if charged else
-            "counted in its own model's total" if ADVISOR_OWN in gaps else "charge not reported by the host")))
+            f"{charged:,}" if charged else ADVISOR_CELLS.get(first, "no charge of their own"))))
         notes += advisor_notes(name, calls, gaps)
     return lines + ["", *notes, ""] if notes else lines + [""]
 

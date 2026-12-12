@@ -3336,7 +3336,11 @@ class BoardRegressions(unittest.TestCase):
                      "## Compaction", "Peak coordinator context: 180,000 tokens.", "failed: stopped for this session (route: command)",
                      "The conversation was never compacted; 1 attempt(s) failed.",
                      "## Refusals", "| @w | Bash | 2 | no commits here |", "| @w | Agent | 1 | limit |",
-                     "charge not reported by the host", "1 call(s) by @w carry no usage", "| @w | 2 | 5 | 0 | m |"):
+                     "charge not reported by the host", "| @w | 2 | 5 | 0 | m |",
+                     # the record with no `reason` is from before 0.6.4: it keeps the sentence it always had
+                     "- 1 call(s) carry no usage: the host did not report their charge.",
+                     # and the one that says the advisor answered on the member's own model names that
+                     "- 1 call(s) by @w carry no charge of their own: the advisor answered on m"):
             assert part in report, (part, report)
         assert report.index("| @w | Bash | 2 |") < report.index("| @w | Agent | 1 |")
         assert "`refused`" not in report and "`wake`" in report, report
@@ -3365,17 +3369,38 @@ class BoardRegressions(unittest.TestCase):
         assert "- 1 call(s) by @w carry no charge of their own: the advisor answered on claude-opus-5-5, the model" in report, report
         assert "the advisorModel setting" in report, report
         assert "charge not reported by the host" not in report, report
-        # A host that reported no per-agent usage is another reason, and the words name that one, not the merge.
-        other = self.init_run("elsewhere")
-        run(other, "member", "w", "id=agent-w")
-        run(other, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-5")
-        run(other, "event", "advisor", json.dumps({"member": "w", "model": "claude-fable-5-2", "seconds": 41,
-                                                   "usage": "not reported"}))
-        with open(run(other, "export").strip(), encoding="utf-8") as f:
+        # 0.6.4 writes the reason itself: each of the four reads as its own words, and each has an action after it.
+        cases = (
+            ({"model": "m", "seconds": 41, "reason": "host reported none", "usage": "not reported"},
+             "charge not reported by the host", "the host reported none for them", "Claude Code 2.1.334"),
+            ({"model": "m", "seconds": 41, "reason": "advisor model unknown", "usage": "not reported"},
+             "advisor model unknown", "no advisor model was known for them", "advisorModel setting"),
+            ({"model": "m", "seconds": 41, "reason": "member model unknown", "usage": "not reported"},
+             "the member's own model unknown", "was reported for none of", "names its model is charged"),
+            ({"model": "claude-opus-5-5", "seconds": 41, "reason": "same model as the member"},
+             "counted in its own model's total", "the model @w itself ran on", "advisorModel setting"),
+        )
+        for index, (fields, cell, said, action) in enumerate(cases):
+            other = self.init_run("reason-%d" % index)
+            run(other, "member", "w", "id=agent-w")
+            run(other, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-5")
+            run(other, "event", "advisor", json.dumps(dict(fields, member="w")))
+            with open(run(other, "export").strip(), encoding="utf-8") as f:
+                text = f.read()
+            assert "| @w | 1 | 41 | 0 | %s | - | - | %s |" % (fields["model"], cell) in text, (fields, text)
+            assert said in text, (fields, text)
+            assert action in text, (fields, text)
+        # A record from before 0.6.4 carries `usage` alone, and what it cannot tell apart keeps the sentence it always
+        # had: the run's own events are of that age and still export.
+        old = self.init_run("before-0.6.4")
+        run(old, "member", "w", "id=agent-w")
+        run(old, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-5")
+        run(old, "event", "advisor", json.dumps({"member": "w", "model": "claude-fable-5-2", "seconds": 41,
+                                                 "usage": "not reported"}))
+        with open(run(old, "export").strip(), encoding="utf-8") as f:
             text = f.read()
         assert "| @w | 1 | 41 | 0 | claude-fable-5-2 | - | - | charge not reported by the host |" in text, text
-        assert "the host reported none for them" in text, text
-        assert "Claude Code 2.1.334" in text, text
+        assert "- 1 call(s) carry no usage: the host did not report their charge." in text, text
         assert "counted in its own model's total" not in text, text
 
     def test_a_charge_with_no_model_is_named_in_models_and_counted_once(self):
