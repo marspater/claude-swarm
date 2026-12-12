@@ -1680,6 +1680,8 @@ test('member Bash write guard: a command named only when the line runs is refuse
 for (const [label, env, denial] of [
   ['an inherited GIT_DIR', { GIT_DIR: '/other/.git' }, 'environment sets GIT_DIR'],
   ['an inherited GIT_CONFIG_PARAMETERS', { GIT_CONFIG_PARAMETERS: "'core.worktree'='/other'" }, 'environment sets GIT_CONFIG_PARAMETERS'],
+  // It only stops Git's search upward: the repository, and the file a write names, are the same ones.
+  ['an inherited GIT_CEILING_DIRECTORIES', { GIT_CEILING_DIRECTORIES: '/project' }, undefined],
   ['no Git variable', {}, undefined],
   ['an environment it cannot read', undefined, "could not read the session's Git variables"],
 ] as const) {

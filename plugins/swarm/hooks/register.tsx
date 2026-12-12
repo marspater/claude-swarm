@@ -1537,7 +1537,7 @@ async function coordinatorBash($: EngineInterface, command: string, checkout: st
       return `Swarm: the coordinator ran a git command that writes files, and the guard could not read the session's Git variables, which may move where it writes. ${COORDINATOR_EDIT_INSTEAD}`
     }
     if (variable) {
-      return `Swarm: the coordinator ran a git command that writes files while this session's environment sets ${variable}, which moves the repository or the paths Git writes. ${COORDINATOR_EDIT_INSTEAD}`
+      return `Swarm: the coordinator ran a git command that writes files while this session's environment sets ${variable}, which moves the repository, its work tree, its index or the paths Git writes. ${COORDINATOR_EDIT_INSTEAD}`
     }
   }
   const realCheckout = checkout ? await resolveRealPath($, normalizePath(checkout), true) : ''
@@ -1624,10 +1624,10 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
           return { deny: `@${memberName} ran a git command that writes files, and the guard could not read the session's Git variables, which may move where it writes. Change the files with Edit or Write instead.` }
         }
         if (variable) {
-          return { deny: `@${memberName} ran a git command that writes files while this session's environment sets ${variable}, which moves the repository or the paths Git writes, so the guard cannot tell which files it changes. Change the files with Edit or Write instead; the person can start the session without ${variable}.` }
+          return { deny: `@${memberName} ran a git command that writes files while this session's environment sets ${variable}, which moves the repository, its work tree, its index or the paths Git writes, so the guard cannot tell which files it changes. Change the files with Edit or Write instead; the person can start the session without ${variable}.` }
         }
       }
-      const refused = await refusedTarget($, { call, name: memberName, member, members, isIsolated, isShared, cwd }, writes)
+      const refused = await refusedTarget($, { call, name: memberName, member, members, isIsolated, isShared, cwd, root }, writes)
       if (refused.deny) return refused
     }
     // A commit the guard cannot read (a script, a tool that commits) still moves HEAD. A background
@@ -1639,14 +1639,16 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
 
 /**
  * The first Git variable set in the hooks' environment that moves the repository, the work tree, the index or the paths
- * a git command writes; the shell of every Bash call starts from this environment, as it does for TMPDIR. A variable the
- * shell's own profile sets is not seen here. Each name is spelled at its call, as `$.env.get` requires; a failed read throws.
+ * a git command writes; the shell of every Bash call starts from this environment, as it does for TMPDIR. A variable that
+ * only limits where Git looks upward (`GIT_CEILING_DIRECTORIES`) is not one: it finds the same repository, or none, so
+ * the files a command names stay the files it writes. A variable the shell's own profile sets is not seen here. Each name
+ * is spelled at its call, as `$.env.get` requires; a failed read throws.
  */
 async function inheritedGitVariable($: EngineInterface): Promise<string | undefined> {
   const reads: ReadonlyArray<readonly [string, Promise<string | undefined>]> = [
     ['GIT_DIR', $.env.get('GIT_DIR')], ['GIT_WORK_TREE', $.env.get('GIT_WORK_TREE')], ['GIT_INDEX_FILE', $.env.get('GIT_INDEX_FILE')],
     ['GIT_OBJECT_DIRECTORY', $.env.get('GIT_OBJECT_DIRECTORY')], ['GIT_COMMON_DIR', $.env.get('GIT_COMMON_DIR')],
-    ['GIT_NAMESPACE', $.env.get('GIT_NAMESPACE')], ['GIT_CEILING_DIRECTORIES', $.env.get('GIT_CEILING_DIRECTORIES')],
+    ['GIT_NAMESPACE', $.env.get('GIT_NAMESPACE')],
     ['GIT_LITERAL_PATHSPECS', $.env.get('GIT_LITERAL_PATHSPECS')], ['GIT_GLOB_PATHSPECS', $.env.get('GIT_GLOB_PATHSPECS')],
     ['GIT_NOGLOB_PATHSPECS', $.env.get('GIT_NOGLOB_PATHSPECS')], ['GIT_ICASE_PATHSPECS', $.env.get('GIT_ICASE_PATHSPECS')],
     // GIT_CONFIG_KEY_<n> counts only under GIT_CONFIG_COUNT, and `-c` reaches a child as GIT_CONFIG_PARAMETERS.
