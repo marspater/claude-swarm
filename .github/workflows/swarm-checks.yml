@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      - run: python3 -m pip install --only-binary :all: ruff==0.17.7
+      - run: "python3 -m pip install --only-binary ':all:' ruff==0.17.7"
       # Every board command as a real process, as a member runs it: local runs call it in-process for speed.
       - run: SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --only py
 
@@ -46,7 +46,8 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: '1.4.5'
-      - run: npm install --global @anthropic-ai/claude-code@2.1.330
+      - run: npm install --global --ignore-scripts @anthropic-ai/claude-code@2.1.330
+      - run: node "$(npm root --global)/@anthropic-ai/claude-code/install.cjs"
       - run: bun test hooks/units.test.ts hooks/graph.test.tsx
       - name: Validate the plugin and type-check its hooks
         shell: bash
@@ -79,7 +80,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - run: python3 -m pip install --only-binary :all: ruff==0.17.7
+      - run: "python3 -m pip install --only-binary ':all:' ruff==0.17.7"
       - run: SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --only py
 
   workflow:
