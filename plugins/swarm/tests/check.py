@@ -25,6 +25,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -52,8 +53,10 @@ RULES = (
     (r"(?:hooks|types)/|tsconfig\.json$|bunfig\.toml$|\.claude-plugin/", ("types", "units", "host", "validate")),
     (r"", ("validate",)),  # skills, agents, the README: text the plugin loads
 )
-ORDER = ("selector", "types", "units", "validate", "host", "parity", "board", "verify")
-SIDE = {"selector": "py", "types": "ts", "units": "ts", "validate": "ts", "host": "ts", "parity": "py", "board": "py", "verify": "py"}
+LINT = r"(?:\.py|ruff\.toml)$"
+RUFF = "0.17.7"
+ORDER = ("selector", "lint", "types", "units", "validate", "host", "parity", "board", "verify")
+SIDE = {"selector": "py", "lint": "py", "types": "ts", "units": "ts", "validate": "ts", "host": "ts", "parity": "py", "board": "py", "verify": "py"}
 
 
 def git(*args):
@@ -116,24 +119,100 @@ def claude():
     return max(copies, key=os.path.getmtime) if copies else None
 
 
+TYPES_STAMP = os.path.join(ROOT, ".claude-plugin/types/claude-code/index.d.ts")
+TYPES_TOOLS = os.path.join(ROOT, ".claude-plugin/types/claude-code-tools/index.d.ts")
+LOAD_PLUGIN = ("--plugin-dir", ".", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}')
+TSC = ("bunx", "-p", "typescript@6.0.3", "tsc", "--noEmit")
+
+
+def host_version(binary):
+    host = re.search(r"\d+\.\d+\.\d+\S*", subprocess.run([binary, "--version"], capture_output=True, text=True).stdout)
+    return host[0] if host else "unknown"
+
+
+def stamped_version():
+    """The Claude Code version that wrote .claude-plugin/types, or None when there is none."""
+    try:
+        with open(TYPES_STAMP, encoding="utf-8") as file:
+            stamp = re.match(r"// Written by Claude Code (\S+?)\.?\s*$", file.readline())
+    except OSError:
+        return None
+    return stamp[1] if stamp else None
+
+
+def types_written(host, since):
+    try:
+        return stamped_version() == host and os.path.getmtime(TYPES_TOOLS) >= since
+    except OSError:
+        return False
+
+
+def asks_trust(screen):
+    """Whether the session's screen holds Claude Code's folder trust prompt, whose words arrive between cursor moves."""
+    return "trust this folder" in " ".join(re.sub(rb"\x1b\[[0-9;?<>=]*[ -/]*[@-~]", b" ", screen).decode("utf-8", "replace").split())
+
+
+def write_types(binary, host, wait=30):
+    """Load the plugin once in a session of its own: Claude Code writes .claude-plugin/types for its own version when
+    a session loads a plugin from a folder, and `-p` sessions do not. The session never takes a turn and never
+    accepts the folder's trust prompt for anyone. '' when the declarations are the host's afterwards, else why not."""
+    import fcntl
+    import pty
+    import select
+    import signal
+    import struct
+    import termios
+    by_hand = "cd %s && claude %s, then /exit" % (ROOT, " ".join(shlex.quote(arg) for arg in LOAD_PLUGIN))
+    started = time.time()
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(ROOT)
+        os.execv(binary, [binary, *LOAD_PLUGIN])
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 160, 0, 0))
+    shown = b""
+    try:
+        while time.time() - started < wait and not types_written(host, started):
+            if select.select([fd], [], [], 0.2)[0]:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                shown += chunk
+                if asks_trust(shown):
+                    break
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+        os.kill(pid, signal.SIGTERM)
+        os.waitpid(pid, 0)
+    if types_written(host, started):
+        return ""
+    why = "the folder is not trusted by Claude Code" if asks_trust(shown) else "no declarations after %ds" % wait
+    return "could not write them (%s); run by hand: %s" % (why, by_hand)
+
+
 def host_drift(binary):
     """What the host's API was checked against that is not the host itself: '' when all of it is this binary's.
     The engine stamps the declarations it writes (`// Written by Claude Code X.`) and CI pins the one it installs;
     `tsc` against another version's declarations passes or fails for that version, not for the one that runs the plugin."""
-    host = re.search(r"\d+\.\d+\.\d+\S*", subprocess.run([binary, "--version"], capture_output=True, text=True).stdout)
-    host = host[0] if host else "unknown"
-    try:
-        with open(os.path.join(ROOT, ".claude-plugin/types/claude-code/index.d.ts"), encoding="utf-8") as file:
-            stamp = re.match(r"// Written by Claude Code (\S+?)\.?\s*$", file.readline())
-    except OSError:
-        stamp = None
+    host = host_version(binary)
+    stamp = stamped_version()
     try:
         with open(os.path.join(ROOT, "../../.github/workflows/swarm-checks.yml"), encoding="utf-8") as file:
             pin = re.search(r"@anthropic-ai/claude-code@(\S+)", file.read())
     except OSError:
         pin = None
-    stale = "" if stamp and stamp[1] == host else "the declarations in .claude-plugin/types are from Claude Code %s and the host is %s" % (stamp[1] if stamp else "no stamped version", host)
+    stale = "" if stamp == host else "the declarations in .claude-plugin/types are from Claude Code %s and the host is %s" % (stamp or "no stamped version", host)
     return host, stale, "" if not pin or pin[1] == host else "CI validates against %s" % pin[1]
+
+
+def ruff_command():
+    """The pinned ruff: one on PATH of exactly this version, else uvx's, else None."""
+    found = shutil.which("ruff")
+    if found and RUFF in subprocess.run([found, "--version"], capture_output=True, text=True).stdout.split():
+        return [found]
+    uvx = shutil.which("uvx")
+    return [uvx, "ruff@" + RUFF] if uvx else None
 
 
 def command(args, env=None):
@@ -372,6 +451,34 @@ def selector():
     # --only names a side: alone it is a mistake, not "both".
     if subprocess.run([sys.executable, "-B", os.path.abspath(__file__), "--all", "--list", "--only"], cwd=ROOT, capture_output=True).returncode == 0:
         wrong.append("--only without a value was accepted")
+    if not asks_trust(b"\x1b[2GYes,\x1b[6GI\x1b[8Gtrust\x1b[14Gthis\x1b[19Gfolder"):
+        wrong.append("asks_trust missed the trust prompt, whose words arrive between cursor moves")
+    if asks_trust(b"\x1b[2Gloading the plugin"):
+        wrong.append("asks_trust took a session that loads the plugin for a trust prompt")
+    with tempfile.TemporaryDirectory() as folder:
+        held_types = (globals()["TYPES_STAMP"], globals()["TYPES_TOOLS"])
+        globals()["TYPES_STAMP"], globals()["TYPES_TOOLS"] = (os.path.join(folder, name) for name in ("claude-code.d.ts", "tools.d.ts"))
+        try:
+            if stamped_version() is not None:
+                wrong.append("stamped_version read a stamp from no file")
+            with open(TYPES_STAMP, "w", encoding="utf-8") as file:
+                file.write("// Written by Claude Code 2.1.336.\n// Claude Code function hooks\n")
+            with open(TYPES_TOOLS, "w", encoding="utf-8"):
+                pass
+            if stamped_version() != "2.1.336":
+                wrong.append("stamped_version read %r from a stamped file" % stamped_version())
+            if not types_written("2.1.336", os.path.getmtime(TYPES_TOOLS) - 1):
+                wrong.append("types_written refused declarations of the host written after the session began")
+            if types_written("2.1.336", os.path.getmtime(TYPES_TOOLS) + 10):
+                wrong.append("types_written took declarations older than the session as its own")
+            if types_written("2.1.340", 0):
+                wrong.append("types_written took another version's declarations for the host's")
+        finally:
+            globals()["TYPES_STAMP"], globals()["TYPES_TOOLS"] = held_types
+    with open(os.path.join(ROOT, "../../.github/workflows/swarm-checks.yml"), encoding="utf-8") as file:
+        installed = re.findall(r"ruff==(\S+)", file.read())
+    if installed != [RUFF, RUFF]:
+        wrong.append("the workflow installs ruff %s in its two Python jobs, not %s twice" % (installed, RUFF))
     held = {name: globals()[name] for name in ("changed", "touched_tests", "ROOT")}
     try:
         # A board edit narrowed to one test does not hold the parity test: the vectors' own check still runs.
@@ -379,8 +486,19 @@ def selector():
         globals()["touched_tests"] = lambda path, base: ["tests.test_board.BoardRegressions.test_one"]
         with contextlib.redirect_stdout(io.StringIO()) as out:
             main(["--list", "--only", "py"])
-        if out.getvalue().split("\n")[1:3] != ["parity", "board: 1 tests"]:
+        if out.getvalue().split("\n")[1:4] != ["lint", "parity", "board: 1 tests"]:
             wrong.append("a narrowed board edit beside parity.json listed %r" % out.getvalue())
+        for path in ("ruff.toml", "tests/engine.py"):
+            globals()["changed"] = lambda base, path=path: [path]
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                main(["--list", "--only", "py"])
+            if "lint" not in out.getvalue().split("\n"):
+                wrong.append("%s did not pick lint: listed %r" % (path, out.getvalue()))
+        globals()["changed"] = lambda base: ["skills/swarm/SKILL.md"]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            main(["--list", "--only", "py"])
+        if "lint" in out.getvalue().split("\n"):
+            wrong.append("a text-only edit picked lint: listed %r" % out.getvalue())
         # A rename keeps its old path, and a name git would quote arrives as it is on disk.
         globals()["changed"] = held["changed"]
         with tempfile.TemporaryDirectory() as repo:
@@ -463,6 +581,8 @@ def main(argv):
         for path in paths:
             checks = next(checks for pattern, checks in RULES if re.match(pattern, path))
             picked.update(checks)
+            if re.search(LINT, path):
+                picked.add("lint")
             # A test file's own edit may name single tests; any other reason to run its module runs all of it.
             named = touched_tests(path, base) if checks in (("board",), ("verify",)) and os.path.exists(os.path.join(ROOT, path)) else None
             if named is None:
@@ -477,6 +597,11 @@ def main(argv):
     # that label, and `validate`, which type-checks the hooks against the declarations the binary itself carries, runs
     # with it whatever was picked.
     drift = host_drift(binary) if binary and "types" in picked else ("", "", "")
+    written = ""
+    if drift[1] and "--list" not in argv:
+        written = write_types(binary, drift[0])
+        drift = host_drift(binary)
+        written = written or "wrote .claude-plugin/types for Claude Code %s" % drift[0]
     if drift[1]:
         picked = [check for check in ORDER if check in {*picked, "validate"}]
     ids = {check: test_ids("test_" + check) if check in whole or "--all" in argv else narrowed[check] for check in picked if check in ("board", "verify")}
@@ -494,12 +619,18 @@ def main(argv):
             note = "%s: %s" % (" and ".join(engine), note)
         elif check == "selector":
             passed, output, took = selector()
+        elif check == "lint":
+            ruff = ruff_command()
+            if ruff is None:
+                passed, output, took = False, "ruff %s was not found: put it on PATH or install uv (uvx). This check did NOT run" % RUFF, 0.0
+            else:
+                passed, output, took = command([*ruff, "check", "--no-cache", "skills/swarm/scripts", "tests"])
         elif check == "parity":
             passed, output, took = command([sys.executable, "-B", "-m", "unittest", PARITY])
         elif check == "types":
-            passed, output, took = command(["bunx", "tsc", "--noEmit"])
+            passed, output, took = command(list(TSC))
             note = "; ".join(part for part in (drift[1] and "NOT the host's API: %s, so only validate checks the hooks against the host" % drift[1],
-                                               drift[2]) if part)
+                                               written, drift[2]) if part)
         elif check == "units":
             passed, output, took = command(["bun", "test", "hooks/units.test.ts", "hooks/graph.test.tsx"])
         elif binary is None:
