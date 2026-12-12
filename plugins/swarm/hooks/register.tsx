@@ -3562,17 +3562,28 @@ async function advised(
   const dir = typeof owner === 'string' ? owner : agentRuns.get(agentId)
   const member = memberOfAgent(agentId)?.[0] ?? agentId
   // The agent's own usage, one entry per model (`AgentInfo.usage` from host 2.1.334 on; the declarations this plugin is
-  // type-checked against are older, hence the cast). An advisor of the member's own family adds to the member's own
+  // type-checked against are older, hence the cast). An advisor on the member's own model id adds to the member's own
   // entry, and a host with no `usage` gives none: no figure of the advisor's can be read, and its calls say so. Seen
   // live: an Opus member's 41-second Opus advisor call was logged with no charge and no word of why.
   const agent = agents.find(one => one.id === agentId)
   const perModel = (agent as { usage?: NonNullable<Parameters<typeof advisorSpent>[0]> } | undefined)?.usage
-  const isUnreported = perModel === undefined || !model || familyOf(model) === familyOf(ownModel)
+  // Which of the reasons the advisor's tokens could not be charged apart it is, so the export prints it rather than
+  // implying the host failed: no per-model usage at all, a model one side answered on unknown, or the advisor on the
+  // member's own model id, whose entry in that usage holds the member's own tokens too.
+  const unbilled = perModel === undefined ? 'host reported none'
+    : model === '' ? 'advisor model unknown'
+    : ownModel === '' ? 'member model unknown'
+    : model === ownModel ? 'same model as the member'
+    : undefined
+  // `not reported` is the word the export counts as a call the host gave no figure for, which a merged same-model call
+  // is not: it carries the reason alone.
+  const noFigure = unbilled !== undefined && unbilled !== 'same model as the member'
   for (const use of consults) {
     logEvent($, dir, 'advisor', {
       member, model,
       ...(use.endedAt === undefined ? { error: 'the response ended before the advisor answered' } : { seconds: Math.round((use.endedAt - use.startedAt) / 100) / 10 }),
-      ...(isUnreported && { usage: 'not reported' }),
+      ...(noFigure && { usage: 'not reported' }),
+      ...(unbilled !== undefined && { reason: unbilled }),
     })
   }
   const families = advisorFamilies.get(agentId) ?? new Set<string>()

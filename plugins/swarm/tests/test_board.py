@@ -3323,6 +3323,9 @@ class BoardRegressions(unittest.TestCase):
                 ("compaction", {"stage": "owed", "held": 150000, "least": 120000}),
                 ("compaction", {"stage": "failed", "why": "stopped for this session", "route": "command", "held": 170000}),
                 ("advisor", {"member": "w", "model": "m", "seconds": 3, "usage": "not reported"}),
+                # 0.6.4 writes which reason applies; a record from before it carries none, and one that says the
+                # advisor answered on the member's own model carries no `usage` at all. Both export as they are.
+                ("advisor", {"member": "w", "model": "m", "seconds": 2, "reason": "same model as the member"}),
                 # The pane's own count, one line a second while it is open: kept in the file, never in the report.
                 ("render", {"renders": 4, "causes": {"poll": 3, "press": 1}})):
             run(d, "event", kind, json.dumps(fields))
@@ -3333,7 +3336,7 @@ class BoardRegressions(unittest.TestCase):
                      "## Compaction", "Peak coordinator context: 180,000 tokens.", "failed: stopped for this session (route: command)",
                      "The conversation was never compacted; 1 attempt(s) failed.",
                      "## Refusals", "| @w | Bash | 2 | no commits here |", "| @w | Agent | 1 | limit |",
-                     "charge not reported by the host", "1 call(s) by @w carry no usage"):
+                     "charge not reported by the host", "1 call(s) by @w carry no usage", "| @w | 2 | 5 | 0 | m |"):
             assert part in report, (part, report)
         assert report.index("| @w | Bash | 2 |") < report.index("| @w | Agent | 1 |")
         assert "`refused`" not in report and "`wake`" in report, report

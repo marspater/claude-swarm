@@ -2976,7 +2976,7 @@ for (const works of [true, false]) test(`a compaction the session's own call can
     .toEqual([3, 1, { stage: 'not-owed', why: 'compaction failed in this session' }, 1])
 })
 
-test('an advisor of the member\'s own family is logged as unreported, and a step that consulted it leaves the conversation\'s size as it was', async ($, on) => {
+test('an advisor on the member\'s own model is logged with the reason, and a step that consulted it leaves the conversation\'s size as it was', async ($, on) => {
   const state = {
     title: 'Demo swarm', usage: { tokens: {} as Record<string, number> },
     members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 } },
@@ -3015,7 +3015,7 @@ test('an advisor of the member\'s own family is logged as unreported, and a step
   consulted = true
   read = 121_000
   await step(1)
-  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-5', seconds: 1, usage: 'not reported' }])
+  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-5', seconds: 1, reason: 'same model as the member' }])
   expect(stepDetails.map(detail => detail.split(',').at(-1))).toEqual(['60004', '60004'])
   // an advisor of another family is read off the agent's own usage, and says nothing of the kind
   advisorModel = 'sonnet'
