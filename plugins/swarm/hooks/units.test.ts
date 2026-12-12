@@ -2999,7 +2999,7 @@ test('bashWriteTargets extracts repository writes and ignores caches, /tmp, $TMP
 })
 
 /** `bashWriteTargets` without `folders` and `names`, the marks its caller alone reads: they have a test of their own. */
-function writesOf(...args: Parameters<typeof bashWriteTargets>): Pick<ReturnType<typeof bashWriteTargets>, 'targets' | 'unreadable' | 'trees'> {
+function writesOf(...args: Parameters<typeof bashWriteTargets>): Pick<ReturnType<typeof bashWriteTargets>, 'targets' | 'unreadable' | 'trees' | 'heldInit'> {
   const { folders: _folders, names: _names, byGit: _byGit, unnamed: _unnamed, ...rest } = bashWriteTargets(...args)
   return rest
 }
