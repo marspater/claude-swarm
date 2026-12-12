@@ -1781,8 +1781,12 @@ test('guard: every common wrapper is read through, or refused for sure when it c
   // What only a report or a shell command that names no commit says is not read as one.
   for (const command of [
     `python3 /p/board.py ${OWNED} post alice "git diff is clean, I am done"`,
-    "trap 'rm -f /tmp/x' EXIT", '. ./env.sh && git status',
+    "trap 'rm -f /tmp/x' EXIT",
   ]) expect(await deny(command), command).toBeUndefined()
+  // A sourced file is no commit the commit guard reads, but the write guard refuses it: the file may write anything.
+  const sourced = await deny('. ./env.sh && git status')
+  expect(sourced, 'sourced: no commit refusal').not.toContain(REFUSED)
+  expect(sourced, 'sourced: refused as a file the guard cannot see').toContain('a file the shell reads that the guard cannot see')
 })
 
 test('guard: every git command that makes a commit is refused, and aliases are followed to what they run', async ($, on) => {
