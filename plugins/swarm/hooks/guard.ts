@@ -1410,11 +1410,24 @@ export function coordinatorEdit(target: string, checkout: string): string | unde
   return undefined
 }
 
+/** The folder a project's runs and their files lie in, which is never a cache: no `.swarm/` path is written by a build. */
+const SWARM_FOLDER = '.swarm'
+
+/** TARGET's segments below CHECKOUT ('' for the checkout itself), or undefined when it lies outside it. */
+function checkoutRel(target: string, checkout: string): string | undefined {
+  const normCheckout = normalizePath(checkout)
+  const normTarget = normalizePath(target)
+  if (normCheckout === '/') return normTarget.startsWith('/') ? normTarget.slice(1) : undefined
+  if (normTarget === normCheckout) return ''
+  return normTarget.startsWith(`${normCheckout}/`) ? normTarget.slice(normCheckout.length + 1) : undefined
+}
+
 /**
  * Refusal when the coordinator's Bash command writes TARGET, one real path `bashWriteTargets` read off it, while its run
- * is open: a write that lands outside CHECKOUT passes, and so does one confined to a build or cache folder inside it,
- * which the workflow's own commands write. TARGET is inspected after its links are followed ('' when a link could not be
- * followed, which is refused), so no link out of a cache folder carries a write into the checkout.
+ * is open: a write that lands outside CHECKOUT passes. One inside a build or cache folder is `cacheFolderOf`'s to allow,
+ * and only once Git is asked whether the folder tracks a file at all. TARGET is inspected after its links are followed
+ * ('' when a link could not be followed, which is refused), so no link out of a cache folder carries a write into the
+ * checkout.
  */
 export function coordinatorBashWrite(target: string, checkout: string): string | undefined {
   const rawCheckout = checkout.trim()
@@ -1425,15 +1438,25 @@ export function coordinatorBashWrite(target: string, checkout: string): string |
   if (!rawTarget || !rawTarget.startsWith('/') || UNRESOLVED_PATH.test(rawTarget)) {
     return `Swarm: could not resolve where this command writes while a run is open (${rawTarget || 'no path'}). ${COORDINATOR_EDIT_INSTEAD}`
   }
-  const normCheckout = normalizePath(rawCheckout)
-  const normTarget = normalizePath(rawTarget)
-  const inside = normCheckout === '/'
-    ? normTarget.startsWith('/')
-    : normTarget === normCheckout || normTarget.startsWith(`${normCheckout}/`)
-  if (!inside) return undefined
-  const rel = normCheckout === '/' ? normTarget.slice(1) : normTarget.slice(normCheckout.length + 1)
-  if (rel && isCachePath(rel)) return undefined
-  return `Swarm: the coordinator does not write project files with Bash while a run is open (${normTarget}). ${COORDINATOR_EDIT_INSTEAD}`
+  if (checkoutRel(rawTarget, rawCheckout) === undefined) return undefined
+  return `Swarm: the coordinator does not write project files with Bash while a run is open (${normalizePath(rawTarget)}). ${COORDINATOR_EDIT_INSTEAD}`
+}
+
+/**
+ * The outermost cache or build-output folder TARGET lies below inside CHECKOUT, or undefined when the write it names is
+ * no build output whatever its name: nothing of that kind is in its path, or a `.swarm/` folder above it, where a run's
+ * own files and its members' worktrees lie. A folder whose name is one is still only a candidate: the caller asks Git
+ * whether it tracks a file there, and a `src/dist/index.ts` a repository tracks is source.
+ */
+export function cacheFolderOf(target: string, checkout: string): string | undefined {
+  const rel = checkoutRel(target, checkout)
+  if (!rel) return undefined
+  const segments = rel.split('/')
+  const at = segments.findIndex(seg => WRITE_CACHE_DIRS.has(seg))
+  if (at < 0) return undefined
+  if (segments.slice(0, at).some(seg => seg === SWARM_FOLDER)) return undefined
+  const normCheckout = normalizePath(checkout)
+  return [normCheckout === '/' ? '' : normCheckout, ...segments.slice(0, at + 1)].join('/')
 }
 
 /**
@@ -1449,6 +1472,19 @@ const INLINE_PROGRAMS: ReadonlyArray<readonly [RegExp, RegExp]> = [
 ]
 
 /**
+ * The options that take the next word as their value, by the name an interpreter's word ends in: `python3 -W ignore -c …`
+ * passes `-c` only past the value `ignore` holds. An option left out reads its value as a script and hides a program.
+ */
+const INTERPRETER_VALUES: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
+  [/^python[\d.]*$/, ['-W', '-X', '--check-hash-based-pycs']],
+  [/^pypy[\d.]*$/, ['-W', '-X']],
+  [/^node$/, ['-r', '--require', '--loader', '--experimental-loader', '--import', '-C', '--conditions']],
+  [/^bun$/, ['-r', '--preload', '-C', '--conditions']],
+  [/^ruby$/, ['-I', '-r', '-C', '-E', '-F']],
+  [/^perl$/, ['-I', '-M', '-m', '-C']],
+]
+
+/**
  * Whether COMMAND runs an interpreter's inline program (`python3 -c 'open("a","w")'`, `node -e`, `deno eval`), which may
  * write any file its program names. Asked for the coordinator's own Bash alone: a member's writes are checked target by
  * target, and refusing its inspection commands would cost more than a program it typed that also writes.
@@ -1460,14 +1496,26 @@ export function runsInlineProgram(command: string): boolean {
     const words = shellWords(unwrap(stmt.text).text)
     const at = executableIndex(words)
     const program = words[at] !== undefined ? baseName(words[at]!) : ''
-    const args = words.slice(at + 1)
-    // Its own options lead, then the program's first operand (`deno eval`): a `-c` after that is one of its arguments.
-    const leading: string[] = []
-    let k = 0
-    while (k < args.length && /^[-+]/.test(args[k]!)) leading.push(args[k++]!)
-    if (k < args.length) leading.push(args[k]!)
-    return INLINE_PROGRAMS.some(([name, option]) => name.test(program) && leading.some(word => option.test(word)))
+    const found = INLINE_PROGRAMS.find(([name]) => name.test(program))
+    return found !== undefined && reachesInlineOption(found[1], program, words.slice(at + 1))
   }))
+}
+
+/**
+ * Whether OPTION is among the options ARGS leaves for interpreter PROGRAM, read past the values those options take
+ * (`python3 -W ignore -c …`). The first word that is no option is the program's script: a `-c` after it is the script's
+ * own argument (`python3 script.py -c x`), and so is one after `--`.
+ */
+function reachesInlineOption(option: RegExp, program: string, args: readonly string[]): boolean {
+  const valued = INTERPRETER_VALUES.find(([name]) => name.test(program))?.[1] ?? []
+  for (let k = 0; k < args.length; k++) {
+    const word = args[k]!
+    if (option.test(word)) return true
+    if (word === END_OF_OPTIONS || !/^[-+]/.test(word)) return false
+    // Its value is the next word, which is no option of its own (`-W ignore`, `-X dev`).
+    if (valued.includes(word)) k++
+  }
+  return false
 }
 
 /**
@@ -1489,7 +1537,8 @@ export function runsCommit(command: string): boolean {
 }
 
 // A command that writes a file by name, read off the text alone: the fallback's test when no reader of its own ran.
-const MAY_WRITE_WORD = /(?:^|[\s;&|(])(?:tee|sed|perl|rm|rmdir|unlink|mkfifo|mv|cp|install|ln|touch|mkdir|truncate|chmod|chown|dd|find|git|patch|sort|split|tar|rsync)(?=[\s;&|)]|$)/
+// A path before the name is the same command (`/bin/rm`), so the name is read past it.
+const MAY_WRITE_WORD = /(?:^|[\s;&|(])(?:[^\s;&|()]*\/)?(?:tee|sed|perl|rm|rmdir|unlink|mkfifo|mv|cp|install|ln|touch|mkdir|truncate|chmod|chown|dd|find|git|patch|sort|split|tar|rsync)(?=[\s;&|)]|$)/
 
 /** Whether COMMAND may write a file, read loosely from its text: what a guard that could not run refuses as it does. */
 export function mayWriteBash(command: string): boolean {
@@ -2442,9 +2491,12 @@ function changesDir(stmt: Statement): boolean {
  * `unnamed`: a statement runs a command named only when the line runs (`expanded`: `$X a`, `env "$X=1" git rm a`,
  * `bash -c "$CMD"`) or gives a later command a body this reads nowhere (`defined`: a function, an alias, a trap), so the
  * line is `unreadable` before any target is read; the first such statement's kind, which the caller's refusal names.
+ * `hiddenWrite`: the line is `unreadable` for a reason no unnamed command explains (a file the shell reads, a target read
+ * from a variable, a Git variable or a `TMPDIR` set on the line, a script it cannot read at all), so an init held in a
+ * variable of the line is no excuse for it.
  */
 export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
-  { targets: string[]; unreadable: boolean; trees?: string[]; folders?: string[]; names?: string[]; byGit?: true; unnamed?: UnnamedCommand } {
+  { targets: string[]; unreadable: boolean; trees?: string[]; folders?: string[]; names?: string[]; byGit?: true; unnamed?: UnnamedCommand; hiddenWrite?: true } {
   const scripts = scriptsRun(command)
   const top = scanShell(command)
   const led = leadingFolders(top, cwd, tmpDir)
@@ -2470,7 +2522,10 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
   // A file the shell reads may `cd`, redefine a command or write anywhere, and a line that only reads one names no target
   // to warn it by: `source ./cleanup.sh` is refused on its own, with no other write in it to be read beside.
   const readsFile = scripts.some(readsUnseenFile)
-  const unreadable = scripts.includes(UNREAD) || SETS_TMPDIR.test(command) || found.some(f => f.unreadable) || movesGitPaths || readsFile
+  // What an unnamed command does not explain: a write this cannot name for any other reason, which no init excuses.
+  const hidesWrites = scripts.includes(UNREAD) || SETS_TMPDIR.test(command) || found.some(f => f.unreadable && !f.unnamed) ||
+    movesGitPaths || readsFile
+  const unreadable = hidesWrites || found.some(f => f.unreadable)
   const firm = new Set(found.flatMap(f => f.firm))
   const only = (paths: readonly string[]): string[] => [...new Set(paths)].filter(path => !firm.has(path))
   const folders = only(found.flatMap(f => f.folders))
@@ -2478,7 +2533,7 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
   const unnamed = found.find(f => f.unnamed)?.unnamed
   return {
     targets, unreadable, ...(trees.length ? { trees } : {}), ...(folders.length ? { folders } : {}), ...(names.length ? { names } : {}),
-    ...(byGit ? { byGit } : {}), ...(unnamed ? { unnamed } : {}),
+    ...(byGit ? { byGit } : {}), ...(unnamed ? { unnamed } : {}), ...(hidesWrites ? { hiddenWrite: true as const } : {}),
   }
 }
 

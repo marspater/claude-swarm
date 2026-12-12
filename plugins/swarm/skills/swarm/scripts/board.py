@@ -5724,14 +5724,23 @@ def main(argv):
             for idx, r in enumerate(failing):
                 fid = "F%d" % (next_num + idx)
                 why = "exit %s" % r.get("exit") if r.get("reason") == "exit" else r.get("reason")
-                evidence = "%s gate `%s`: %s in %ss; log %s%s" % (
-                    r.get("class"), r.get("command"), why, r.get("seconds"), r.get("log"), failure_note(r))
+                # A command that already failed on the starting commit names that log too: it is the evidence.
+                start = r.get("start_log") if r.get("reason") == "failing-before" else None
+                baseline = " (the starting commit fails it too: log %s)" % start if start else ""
+                evidence = "%s gate `%s`: %s in %ss%s; log %s%s" % (
+                    r.get("class"), r.get("command"), why, r.get("seconds"), baseline, r.get("log"), failure_note(r))
                 cause = r.get("class") if r.get("class") in CAUSES else "compile"
                 raised.append({"id": fid, "evidence": evidence, "cause": cause, "revision": gate_rec.get("commit")})
                 lines.append("- %s: %s" % (fid, evidence))
             fids = [entry["id"] for entry in raised]
-            text = "NOT PASSED @%s: the gate on your READY #%s (commit %s) failed\n%s\nFix it, commit, and report READY again answering %s in answers." % (
-                name, gate_rec.get("seq"), str(gate_rec.get("commit") or "")[:12], "\n".join(lines), ", ".join(fids))
+            # A gate that fails on the commit the READY started from lands nothing whatever the member changes: the
+            # run cannot pass it, and only the coordinator (or the user) decides what happens to it.
+            baseline = [r for r in failing if r.get("reason") == "failing-before"]
+            fix = "Fix it, commit, and report READY again answering %s in answers." % ", ".join(fids)
+            land = ("%s %s on the commit your READY started from, so this READY cannot land whatever you change: tell the "
+                    "user." % (", ".join(fids), "fails" if len(baseline) == 1 else "fail"))
+            text = "NOT PASSED @%s: the gate on your READY #%s (commit %s) failed\n%s\n%s" % (
+                name, gate_rec.get("seq"), str(gate_rec.get("commit") or "")[:12], "\n".join(lines), land if baseline else fix)
             gate_mark = {"member": name, "seq": gate_rec.get("seq"), "commit": gate_rec.get("commit"),
                          "token": gate_rec.get("token"), "state": gate_rec.get("state")}
             fields = {"outcome": "fail", "rejects": [name], "findings": fids, "raised": raised,
@@ -5776,7 +5785,7 @@ def main(argv):
             if (entry and not entry.get("killed") and isinstance(latest, dict) and latest.get("kind") == "ready"
                     and latest.get("seq") == gate_rec.get("seq")):
                 failing = [r for r in (gate_rec.get("results") or []) if isinstance(r, dict)
-                           and r.get("reason") in ("exit", "signal", "output-limit")] if gate_rec.get("state") == "code-failure" else []
+                       and r.get("reason") in FAILING] if gate_rec.get("state") == "code-failure" else []
                 told = any(isinstance(p.get("gate"), dict) and p["gate"].get("token") == token for p in posts)
                 # Only a gate that passed lets this worker's commit into a candidate. One that found a defect is that
                 # worker's NOT PASSED, and one that ended with nothing to judge (a timeout, a checkout that could not be

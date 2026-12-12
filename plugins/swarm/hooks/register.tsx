@@ -4,7 +4,7 @@ import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolC
 
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
-import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
+import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
@@ -1375,6 +1375,16 @@ async function isCacheWrite($: EngineInterface, scope: Scope, target: WriteTarge
   return isUntracked($, place.realCwd, folder)
 }
 
+/**
+ * Whether a write the guard names, REAL, is a command's cache or build output the coordinator may make: a folder of that
+ * name inside its checkout in which Git tracks no file at all, as a member's cache write is read, and never a run's own
+ * `.swarm/` folder, whose files the board writes and no build does.
+ */
+async function isCacheOutput($: EngineInterface, real: string, realCheckout: string): Promise<boolean> {
+  const folder = cacheFolderOf(real, realCheckout)
+  return folder !== undefined && await isUntracked($, realCheckout, folder)
+}
+
 /** What the roster refuses of a write at SCOPE, a path inside the repository, or undefined. */
 function repositoryRefusal(who: Writer, scope: Scope, target: WriteTarget, isCache: boolean): string | undefined {
   const { rel, isOutside, foreign } = scope
@@ -1399,11 +1409,13 @@ function repositoryRefusal(who: Writer, scope: Scope, target: WriteTarget, isCac
  * Where a write to ABS lands. A name that is removed (`rm link`) is the entry itself in its folder: a link there is
  * taken away, not followed. `.`, `..` and a name that ends in `/` are followed like any path.
  */
-async function resolveWritten($: EngineInterface, abs: string, isName: boolean): Promise<string> {
+async function resolveWritten($: EngineInterface, abs: string, isName: boolean, isStrict = false): Promise<string> {
   const cut = abs.lastIndexOf('/')
   const name = abs.slice(cut + 1)
-  if (!isName || !name || name === '.' || name === '..') return resolveRealPath($, abs)
-  const folder = await resolveRealPath($, abs.slice(0, cut) || '/')
+  if (!isName || !name || name === '.' || name === '..') return resolveRealPath($, abs, isStrict)
+  const folder = await resolveRealPath($, abs.slice(0, cut) || '/', isStrict)
+  // A folder the guard cannot read is no place to stand: the target stays unknown, and the caller refuses it.
+  if (folder === '') return ''
   return folder === '/' ? `/${name}` : `${folder}/${name}`
 }
 
@@ -1493,8 +1505,9 @@ async function coordinatorBash($: EngineInterface, command: string, checkout: st
   const cwd = (await $.session.cwd().catch(() => '')) || checkout
   const writes = bashWriteTargets(command, cwd, tmpDir ?? '')
   // An init through a variable of the line holds the board script, which this reader cannot spell: it writes a run, not
-  // a project file, and it is read here for what it is.
-  const isBoardInit = isInit && writes.unreadable && !writes.targets.length
+  // a project file, and it is read here for what it is. Nothing else the line hides is excused by it: a script it reads,
+  // a target it cannot name, or a Git variable stays refused, and an init merely printed beside one excuses none of it.
+  const isBoardInit = isInit && writes.unreadable && !writes.targets.length && !writes.hiddenWrite
   if (writes.unnamed && !isBoardInit) {
     return `Swarm: the coordinator's Bash command defines, or hides, the command it runs (\`alias\`, \`eval\`, \`bash -c "$X"\`), so the files it writes cannot be read. Nothing in it ran. Type the commands themselves. ${COORDINATOR_EDIT_INSTEAD}`
   }
@@ -1520,12 +1533,16 @@ async function coordinatorBash($: EngineInterface, command: string, checkout: st
     }
   }
   const realCheckout = checkout ? await resolveRealPath($, normalizePath(checkout), true) : ''
+  const removed = new Set(writes.names ?? [])
   for (const raw of writes.targets) {
     const abs = raw.startsWith('/') ? raw : `${cwd}/${raw}`
-    // A link that cannot be followed may lead anywhere, into the checkout among other places: refused as unknown.
-    const real = await resolveRealPath($, abs, true)
+    // A link that cannot be followed may lead anywhere, into the checkout among other places: refused as unknown. A name
+    // that is removed (`unlink link`, `rm link`) is the entry itself: following it would check what it points to.
+    const real = removed.has(raw) ? await resolveWritten($, abs, true, true) : await resolveRealPath($, abs, true)
     const denied = coordinatorBashWrite(real, realCheckout)
-    if (denied) return denied
+    if (!denied) continue
+    if (await isCacheOutput($, real, realCheckout)) continue
+    return denied
   }
   return undefined
 }
