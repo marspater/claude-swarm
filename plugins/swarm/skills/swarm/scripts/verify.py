@@ -2903,6 +2903,22 @@ def probe_entry(probe: "dict[str, Any]", command: str, folder: Path, root: Path,
     return entry
 
 
+def folder_entry(previous: "dict[str, Any]", entry: "dict[str, Any]", base_log: "Path | None") -> "dict[str, Any]":
+    """What the project folder's record holds for a check measured as ENTRY over PREVIOUS. BASE_LOG is given for a
+    quick check run again only for its output (`start_checks`), which logged apart: one that ended is the base now,
+    its log moved over BASE_LOG; one skipped keeps the base it measured, with what it left this time, which the plan
+    reports and refuses (`wrote`). What a check left in the folder is still there: its entry stands until the folder
+    is clean again."""
+    if base_log is not None and "skipped" not in entry and entry.get("log"):
+        os.replace(entry["log"], base_log)
+        entry["log"] = str(base_log)
+    if previous.get("changed") and entry.get("edited"):
+        return previous
+    if base_log is not None and "skipped" in entry:
+        return {**previous, **({"changed": entry["changed"]} if entry.get("changed") else {})}
+    return entry
+
+
 def measure_start(probe: "dict[str, Any]", command: str, folder: Path, root: Path,
                   links: "set[bytes] | tuple[bytes, ...]" = ()) -> "dict[str, Any]":
     """COMMAND measured in FOLDER, the project's own or a throwaway checkout's under ROOT, and recorded in PROBE's
@@ -2922,17 +2938,7 @@ def measure_start(probe: "dict[str, Any]", command: str, folder: Path, root: Pat
     if context == "apart":
         record[context][command] = entry
         return entry
-    if rerun and "skipped" not in entry and entry.get("log"):  # it ended: its measurement is the base now
-        os.replace(entry["log"], log)
-        entry["log"] = str(log)
-    # What a check left in the folder is still there: its entry stands until the folder is clean again. A rerun
-    # skipped keeps the base it measured, with what it left this time, which the plan reports and refuses (`wrote`).
-    if previous.get("changed") and entry.get("edited"):
-        record[context][command] = previous
-    elif rerun and "skipped" in entry:
-        record[context][command] = {**previous, **({"changed": entry["changed"]} if entry.get("changed") else {})}
-    else:
-        record[context][command] = entry
+    record[context][command] = folder_entry(previous, entry, log if rerun else None)
     if entry.get("changed"):
         note_left(record, folder, root, command)
     return record[context][command]
