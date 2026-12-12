@@ -22,7 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable
+from typing import Any, Callable, NoReturn
 import uuid
 
 sys.dont_write_bytecode = True
@@ -2526,6 +2526,10 @@ LEFT_BLOCK = 1 << 20
 LEFT_OPEN_FLAGS = getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
 # The "left" key of a check whose folder could not be read after it (`note_left`): NUL is in no path Git names.
 LEFT_UNREAD_KEY = "\0unread\0%s"
+# What a start measurement left unresolved, and the probes running now: beside the checkout's verification lock
+# (`leftovers_path`), which every project in the checkout shares, so a run refuses what another run's probe left.
+# Read and written only with that lock held.
+LEFTOVERS_FILE = ".probe-leftovers.json"
 # The read of the folder after a full check gets at least this long, past the span when the check used it all: what a
 # check left there is asked of every plan, and a check cut short at the span's end may have left the most.
 LATE_READ_FLOOR = 5
@@ -2735,48 +2739,155 @@ def standing_left(left: "dict[str, Any]", project: Path) -> "dict[str, Any]":
     return {path: info for path, info in left.items() if left_stands(root, path, info, pending, budget)}
 
 
-def note_left(record: "dict[str, Any]", folder: Path, root: Path, command: str) -> None:
-    """Record in RECORD's "left" each file FOLDER now differs in, with what it holds, as COMMAND's output: `start_check`
-    runs nothing in an edited folder, so each is that check's. Kept across plans and commits for `probe_output_left`:
-    a later plan without COMMAND measures nothing while the folder is edited, and its shared candidate would take
-    the files as the work (found in review: a check left junk.txt, the next plan with `true` was recorded). A folder
-    Git cannot read within LEFT_READ_TIMEOUT is recorded as such (LEFT_UNREAD_KEY), never as nothing left."""
+def note_left(record: "dict[str, Any]", folder: Path, root: Path, command: str,
+              run: "Path | str | None" = None) -> None:
+    """Record in RECORD's "left" each file FOLDER now differs in, with what it holds, as COMMAND's output of RUN, the
+    run that measured it: `start_check` runs nothing in an edited folder, so each is that check's. Kept across plans
+    and commits for `probe_output_left`: a later plan without COMMAND measures nothing while the folder is edited, and
+    its shared candidate would take the files as the work (found in review: a check left junk.txt, the next plan with
+    `true` was recorded). A folder Git cannot read within LEFT_READ_TIMEOUT is recorded as such (LEFT_UNREAD_KEY),
+    never as nothing left."""
     unread = LEFT_UNREAD_KEY % command
+    by = {"command": command}
+    if run is not None:
+        by["run"] = str(run)
     try:
         names = [os.fsdecode(name) for name in pending_changes(folder, timeout=LEFT_READ_TIMEOUT)]
     except GitTimeout:
-        record["left"][unread] = {"unread": True, "command": command}
+        record["left"][unread] = {"unread": True, **by}
         return
     record["left"].pop(unread, None)  # every file the folder differs in is named now, the unknown ones among them
     budget = LeftBudget()
     for name in names:
-        record["left"][name] = {"digest": left_digest(root / name, budget), "command": command}
+        record["left"][name] = {"digest": left_digest(root / name, budget), **by}
 
 
-def settle_left(record: "dict[str, Any]", project: Path, root: Path) -> None:
-    """Keep in RECORD's "left" what still stands in PROJECT's folder (`standing_left`), and name what an unread folder
-    held (`note_left`) by the files it differs in now. A folder Git cannot read in time keeps every entry."""
+def settle_left(store: "dict[str, Any]", project: Path, root: Path) -> None:
+    """Keep in STORE's "left" what still stands in PROJECT's folder (`standing_left`), and name what an unread folder
+    held (`note_left`) or a probe that never ended left, by the files it differs in now. The entries of every run are
+    judged and pruned, whatever run recorded them: what stands is the folder's own. A folder Git cannot read in time
+    keeps every entry."""
     try:
-        record["left"] = standing_left(record["left"], project)
+        store["left"] = standing_left(store["left"], project)
     except GitTimeout:
         return
-    unread = [str(info.get("command")) for info in record["left"].values() if is_unread(info)]
-    for command in unread:  # note_left writes to record["left"]: the commands are taken off it first
-        note_left(record, project, root, command)
+    unread = [(str(info.get("command")), info.get("run")) for info in store["left"].values() if is_unread(info)]
+    for command, run in unread:  # note_left writes to store["left"]: the commands are taken off it first
+        note_left(store, project, root, command, run)
+    for run, commands in sorted(store["pending"].items()):
+        for command in commands:
+            note_left(store, project, root, command, run)  # an unread folder keeps it: note_left records it so
+            minus_pending(store, run, command)
 
 
-def probe_output_left(run: Path, project: Path) -> "dict[str, Any]":
-    """{file: its "left" entry} of what a plan's start measurement left in PROJECT's folder and that still stands
-    there as it was left (`standing_left`). GitTimeout when the folder cannot be read in time."""
+def leftovers_path(project: Path, run: Path) -> Path:
+    """The checkout's record of what a start measurement left unresolved: beside the verification lock, which every
+    project in the checkout shares (`lock_directory`), so every run in it reads and prunes the one record."""
+    return lock_directory(project, run) / LEFTOVERS_FILE
+
+
+def read_leftovers(project: Path, run: Path) -> "dict[str, Any]":
+    """{"left": {path: entry}, "pending": {run: [command]}} as the checkout's record holds it, an empty one when there
+    is none. What cannot be read is refused, never taken as nothing left. Call with the verification lock held."""
+    path = leftovers_path(project, run)
+    try:
+        found = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"left": {}, "pending": {}}
+    except (OSError, ValueError) as error:  # what it says is unknown: refused, never taken as nothing left
+        refuse_leftovers(path, error)
+    if not isinstance(found, dict):
+        refuse_leftovers(path, "it holds no record")
+    left, pending = found.get("left", {}), found.get("pending", {})
+    if not isinstance(left, dict) or not isinstance(pending, dict):
+        refuse_leftovers(path, "its entries are no record")
+    return {"left": left, "pending": pending}
+
+
+def refuse_leftovers(path: Path, error: object) -> NoReturn:
+    """Refuse a leftovers record that cannot be read: what a probe left is unknown, so no shared candidate is made."""
+    raise ValueError("%s cannot be read (%s): remove it, and plan again (prepare --when-ready) to measure the start "
+                     "anew" % (path, error)) from None
+
+
+def write_leftovers(project: Path, run: Path, store: "dict[str, Any]") -> None:
+    """Write STORE to the checkout's record (`read_leftovers`) under the verification lock the caller holds, and remove
+    the file when nothing is unresolved. A probe that never ended keeps its pending marker here (`plus_pending`)."""
+    path = leftovers_path(project, run)
+    if not store["left"] and not store["pending"]:
+        path.unlink(missing_ok=True)
+        return
+    atomic_write(path, json.dumps(store, indent=2))
+
+
+def plus_pending(store: "dict[str, Any]", run: "Path | str", command: str) -> None:
+    """Record in STORE that COMMAND's probe runs in the project folder for RUN now: one cut short (Ctrl-C, a kill)
+    leaves nothing of its own output recorded, and the marker refuses the next shared candidate until a plan reads the
+    folder and names the files (`settle_left`)."""
+    commands = store["pending"].setdefault(str(run), [])
+    if command not in commands:
+        commands.append(command)
+
+
+def minus_pending(store: "dict[str, Any]", run: "Path | str", command: str) -> None:
+    """Take COMMAND's probe of RUN out of STORE's pending markers: it ended, and the folder was read after it."""
+    commands = store["pending"].get(str(run)) or []
+    if command not in commands:
+        return
+    commands.remove(command)
+    if not commands:
+        del store["pending"][str(run)]
+
+
+def pending_entries(store: "dict[str, Any]") -> "dict[str, Any]":
+    """{LEFT_UNREAD_KEY % command: entry} of the probes STORE says never ended: what each left is unknown, as for a
+    folder Git could not read after a check (`is_unread`), and refused until a plan names the files it holds."""
+    entries = {}
+    for run, commands in sorted(store["pending"].items()):
+        for command in commands:
+            entries[LEFT_UNREAD_KEY % command] = {"unread": True, "pending": True, "command": command, "run": run}
+    return entries
+
+
+def is_pending(info: object) -> bool:
+    """Whether a "left" entry stands for a probe that never ended (`plus_pending`)."""
+    return isinstance(info, dict) and bool(info.get("pending"))
+
+
+def legacy_left(run: Path) -> "dict[str, Any]":
+    """The "left" a run's own START_FILE holds: a record from before the checkout kept them (`read_leftovers`), read
+    for a run made then and merged into the checkout's record by `start_checks`."""
     try:
         record = json.loads((run / START_FILE).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError) as error:  # what it says is unknown: refused, never taken as nothing left
-        raise ValueError("%s cannot be read (%s): remove it, and plan again (prepare --when-ready) to measure the start "
-                         "anew" % (run / START_FILE, error)) from None
+    except (OSError, ValueError) as error:
+        refuse_leftovers(run / START_FILE, error)
     left = record.get("left") if isinstance(record, dict) else None
-    return standing_left(left, project) if isinstance(left, dict) else {}
+    return left if isinstance(left, dict) else {}
+
+
+def migrate_left(record: "dict[str, Any]", store: "dict[str, Any]", run: Path) -> None:
+    """Move what RECORD's own "left" holds into STORE, named for the run that left it, and take it out of RECORD: the
+    checkout's record is what every plan prunes, so an entry read back from here would hold a file that was put right."""
+    left = record.pop("left", None)
+    if not isinstance(left, dict):
+        return
+    for path, info in left.items():
+        entry = dict(info) if isinstance(info, dict) else info
+        if isinstance(entry, dict):
+            entry.setdefault("run", str(run))
+            store["left"].setdefault(path, entry)
+
+
+def probe_output_left(run: Path, project: Path) -> "dict[str, Any]":
+    """{file: its "left" entry} of what a plan's start measurement left in PROJECT's folder and that still stands
+    there as it was left (`standing_left`): the checkout's record of every run's (a probe that never ended among them
+    as unknown), and the run's own record from before the checkout kept one. GitTimeout when the folder cannot be read
+    in time."""
+    store = read_leftovers(project, run)
+    left = {**legacy_left(run), **store["left"], **pending_entries(store)}
+    return standing_left(left, project) if left else {}
 
 
 def left_by(info: object) -> str:
@@ -2786,8 +2897,8 @@ def left_by(info: object) -> str:
 
 def refuse_probe_output(run: Path, project: Path, mode: str) -> None:
     """Refuse a shared candidate while a plan's start measurement left files in the folder (`probe_output_left`), or
-    while what it left is unknown: the candidate would take them as the work, and its commit would land them. Nothing
-    is removed: the files are the user's to put right."""
+    while what it left is unknown: a probe that never ended, or a folder unread after one. The candidate would take
+    them as the work, and its commit would land them. Nothing is removed: the files are the user's to put right."""
     if mode == "isolated":
         return
     try:
@@ -2797,6 +2908,13 @@ def refuse_probe_output(run: Path, project: Path, mode: str) -> None:
             "the project folder could not be read within %d seconds, so whether what a check run when the plan was "
             "made left there still stands is unknown, and a shared candidate would take it as the work: prepare again "
             "once Git answers in time" % LEFT_READ_TIMEOUT) from None
+    interrupted = sorted({left_by(info) for info in left.values() if is_pending(info)})
+    if interrupted:
+        raise ValueError(
+            "a check run when the plan was made was cut short (`%s`), so whether it left files in the project folder is "
+            "unknown, and a shared candidate would take them as the work: plan again (prepare --when-ready), which reads "
+            "the folder anew and names the files it holds, then put right those the check left"
+            % " and ".join("`%s`" % command for command in interrupted))
     unknown = sorted({left_by(info) for info in left.values() if is_unread(info)})
     if unknown:
         raise ValueError(
@@ -2922,7 +3040,9 @@ def folder_entry(previous: "dict[str, Any]", entry: "dict[str, Any]", base_log: 
 def measure_start(probe: "dict[str, Any]", command: str, folder: Path, root: Path,
                   links: "set[bytes] | tuple[bytes, ...]" = ()) -> "dict[str, Any]":
     """COMMAND measured in FOLDER, the project's own or a throwaway checkout's under ROOT, and recorded in PROBE's
-    record under that context; what it left in the folder is noted (`note_left`)."""
+    record under that context; what it left in the folder is noted (`note_left`). A probe in the project folder is
+    marked pending in the checkout's record before it starts and cleared once the folder is read after it, so one cut
+    short (`plus_pending`) leaves a refusal behind rather than an edited folder nobody accounts for."""
     context = "checks" if folder == probe["project"] else "apart"
     record = probe["record"]
     previous = record[context].get(command) or {}
@@ -2930,6 +3050,10 @@ def measure_start(probe: "dict[str, Any]", command: str, folder: Path, root: Pat
     # A quick check run again only for its output (`start_checks`) logs apart: its base's log stays as it was
     # unless the run ends, so a rerun cut short keeps the failure it measured with its own evidence (found in review).
     rerun = context == "checks" and not stale_start(record, command, probe["apart"], probe["full"])
+    marked = context == "checks"
+    if marked:
+        plus_pending(probe["leftovers"], probe["run"], command)
+        write_leftovers(probe["project"], probe["run"], probe["leftovers"])
     entry = probe_entry(probe, command, folder, root, links, log.with_name(log.stem + "-rerun.log") if rerun else log)
     entry["where"] = START_WHERE[context]
     if "skipped" in entry and command not in probe["apart"] and command not in probe["full"]:
@@ -2940,7 +3064,9 @@ def measure_start(probe: "dict[str, Any]", command: str, folder: Path, root: Pat
         return entry
     record[context][command] = folder_entry(previous, entry, log if rerun else None)
     if entry.get("changed"):
-        note_left(record, folder, root, command)
+        note_left(probe["leftovers"], folder, root, command, probe["run"])
+    minus_pending(probe["leftovers"], probe["run"], command)  # the folder was read after it, and what stands is named
+    write_leftovers(probe["project"], probe["run"], probe["leftovers"])
     return record[context][command]
 
 
@@ -2987,7 +3113,8 @@ def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | N
     (`started_failing`), since the folder may have been put right since and nothing measures it again. One that would
     run with the --symlink links is not run (LINKED_FULL), nor is a gate (LINKED_GATE).
     One run per commit, command and context, but for the quick checks of a plan with a full check to measure: they run
-    again first, into this plan's output folder, as a candidate runs them before its full checks."""
+    again first, into this plan's output folder, as a candidate runs them before its full checks.
+    What an earlier measurement left in the folder is judged here, for every run in the checkout (`read_leftovers`)."""
     head, why = start_commit(project, onto)
     path = run / START_FILE
     if why:  # nothing measured stands for the base: not recorded under it, and asked again by the next plan
@@ -2996,7 +3123,9 @@ def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | N
     record = read_start_record(path, head)
     drop_folder_entries(record, apart)
     root = (repository(project) or (project,))[0]
-    settle_left(record, project, root)
+    leftovers = read_leftovers(project, run)
+    migrate_left(record, leftovers, run)
+    settle_left(leftovers, project, root)
     logs = run / "checks"
     logs.mkdir(exist_ok=True)
     # One output folder for the candidate's checks, as `test` gives them one, and one for the gates, which run on
@@ -3004,7 +3133,8 @@ def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | N
     with tempfile.TemporaryDirectory(dir=run, prefix="start-output-") as output_dir, \
             tempfile.TemporaryDirectory(dir=run, prefix="start-output-") as gate_output:
         probe = {"project": project, "record": record, "logs": logs, "apart": apart, "full": full,
-                 "output": output_dir, "gate_output": gate_output, "deadline": [None], "quick_absent": False}
+                 "output": output_dir, "gate_output": gate_output, "deadline": [None], "quick_absent": False,
+                 "run": run, "leftovers": leftovers}
         measure = functools.partial(measure_start, probe)
         # A full check is always measured again (`stale_start`), and in a fresh output folder: the quick checks before
         # it run again too, or what they leave there is missing and a check that reads it fails at the start alone.
@@ -3016,6 +3146,7 @@ def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | N
                 measure(command, project, root)
         measured = start_apart(run, project, head, [c for c in todo if c in apart], measure, symlinks)
         record["apart"].update({command: {**entry, "where": "apart"} for command, entry in measured.items()})
+    write_leftovers(project, run, leftovers)
     atomic_write(path, json.dumps(record, indent=2))
     return {"head": head, "checks": {command: record["apart" if command in apart else "checks"][command]
                                      for command in commands}}

@@ -5761,6 +5761,15 @@ class GateChecks(unittest.TestCase):
         import verify
         return verify
 
+    def _probe(self, proj, board, record, leftovers=None, full=("build",)):
+        """The probe `start_checks` hands `measure_start`, for a test that drives one check of the folder: the
+        checkout's record of unresolved leftovers too, which `start_checks` reads there."""
+        logs = board / "checks"
+        logs.mkdir(exist_ok=True)
+        return {"project": proj, "record": record, "logs": logs, "apart": [], "full": list(full), "output": str(logs),
+                "gate_output": str(logs), "deadline": [None], "quick_absent": False, "run": board,
+                "leftovers": {"left": {}, "pending": {}} if leftovers is None else leftovers}
+
     def _project(self, *gates, name="proj"):
         proj = self.root / name
         proj.mkdir()
@@ -6288,8 +6297,11 @@ class GateChecks(unittest.TestCase):
         self.assertEqual(opened, ["a.txt", "b.txt"], "a file reached once the budget was spent was opened")
 
     def _times_out_when_bounded(self, verify: "types.ModuleType", proj: Path) -> "typing.Callable[..., bytes]":
-        """A fake `git` for PROJ: every call given a timeout runs out, any other answers as a clean folder would."""
+        """A fake `git` for PROJ: every call given a timeout runs out, any other answers as a clean folder would, and
+        the checkout's Git folder as Git does (where the verification lock and the leftovers record are)."""
         def fake_git(_path: Path, *args: str, timeout: "float | None" = None, **_kwargs: object) -> bytes:
+            if args[:2] == ("rev-parse", "--absolute-git-dir"):
+                return os.fsencode(str(proj / ".git")) + b"\n"
             if timeout is not None:
                 raise verify.GitTimeout("git ran out")
             return str(proj).encode() + b"\n" if args[:2] == ("rev-parse", "--show-toplevel") else b""
@@ -6299,11 +6311,9 @@ class GateChecks(unittest.TestCase):
         from unittest import mock
         verify = self._verify()
         proj, board = self._project()
-        logs = board / "checks"
-        logs.mkdir(exist_ok=True)
         record = {"head": "0" * 40, "checks": {}, "apart": {}, "left": {}}
-        probe = {"project": proj, "record": record, "logs": logs, "apart": [], "full": ["build"], "output": str(logs),
-                 "gate_output": str(logs), "deadline": [None], "quick_absent": False}
+        probe = self._probe(proj, board, record)
+        leftovers = probe["leftovers"]
         ran = []
 
         def fake_git(path: Path, *args: str, timeout: "float | None" = None, **kwargs: object) -> bytes:
@@ -6319,20 +6329,19 @@ class GateChecks(unittest.TestCase):
             entry = verify.measure_start(probe, "build", proj, proj)
         unread = verify.FOLDER_UNREAD.split("%d")[0]
         self.assertTrue(entry.get("changed", [""])[0].startswith(unread), "no clean folder: %s" % entry)
-        self.assertTrue(any(verify.is_unread(info) for info in record["left"].values()), "nothing left: %s" % record)
-        (board / verify.START_FILE).write_text(json.dumps(record))
+        self.assertTrue(any(verify.is_unread(info) for info in leftovers["left"].values()), "nothing left: %s" % leftovers)
         (proj / "built.txt").write_text("what the check left\n")
         with self.assertRaises(ValueError, msg="a shared candidate took what the check left as the work") as refused:
             verify.refuse_probe_output(board, proj, "shared")
         self.assertIn("is unknown", str(refused.exception), "the refusal says what is unknown")
         # The next plan, the folder read in time: what it holds is named as the check's own.
-        verify.settle_left(record, proj, proj)
-        self.assertEqual(list(record["left"]), ["built.txt"], "the files are named: %s" % record["left"])
+        verify.settle_left(leftovers, proj, proj)
+        self.assertEqual(list(leftovers["left"]), ["built.txt"], "the files are named: %s" % leftovers["left"])
         # And once the folder is clean, nothing stands.
         (proj / "built.txt").unlink()
-        record["left"] = {verify.LEFT_UNREAD_KEY % "build": {"unread": True, "command": "build"}}
-        verify.settle_left(record, proj, proj)
-        self.assertEqual(record["left"], {}, "a clean folder holds nothing the check left")
+        leftovers["left"] = {verify.LEFT_UNREAD_KEY % "build": {"unread": True, "command": "build"}}
+        verify.settle_left(leftovers, proj, proj)
+        self.assertEqual(leftovers["left"], {}, "a clean folder holds nothing the check left")
 
     def _rerun_cut_short(self, leaves: "str | None") -> "tuple[Path, dict[str, typing.Any], dict[str, typing.Any]]":
         """A quick check whose failure is cached, run again for a plan's full check and cut short, after writing LEAVES
@@ -6347,8 +6356,7 @@ class GateChecks(unittest.TestCase):
         log.write_text("old defect\n")
         cached = {"exit": 3, "log": str(log), "digest": "d", "where": verify.START_WHERE["checks"]}
         record = {"head": head, "checks": {"quick": dict(cached)}, "apart": {}, "left": {}}
-        probe = {"project": proj, "record": record, "logs": logs, "apart": [], "full": ["build"], "output": str(logs),
-                 "gate_output": str(logs), "deadline": [None], "quick_absent": False}
+        probe = self._probe(proj, board, record)
 
         def cut_short(_command: str, _project: Path, timeout: float, output: "typing.IO[bytes]",
                       **_kwargs: object) -> int:
@@ -6379,7 +6387,7 @@ class GateChecks(unittest.TestCase):
         (proj / "junk.txt").write_text("built\n")
         left = {"junk.txt": {"digest": verify.left_digest(proj / "junk.txt"), "command": "probe"}}
         (board / verify.START_FILE).write_text(json.dumps({"head": "0" * 40, "checks": {}, "left": left}))
-        record = {"left": dict(left)}
+        record = {"left": dict(left), "pending": {}}
         with mock.patch.object(verify, "git", self._times_out_when_bounded(verify, proj)):
             with self.assertRaises(ValueError, msg="a shared candidate was let through") as refused:
                 verify.refuse_probe_output(board, proj, "shared")
@@ -6388,6 +6396,71 @@ class GateChecks(unittest.TestCase):
                       "the refusal says the folder was not read in time")
         self.assertNotIn("left junk.txt", str(refused.exception), "the refusal claims the file is there")
         self.assertEqual(record["left"], left, "the next plan let go of what was left")
+
+    def test_what_a_probe_left_is_held_back_for_every_run_in_the_checkout(self):
+        verify = self._verify()
+        proj, board = self._project()
+        other = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "b", "init", "Other")).resolve()
+        measured = verify.start_checks(board, proj, ["touch junk.txt"])["checks"]
+        self.assertIn("junk.txt", measured["touch junk.txt"].get("changed", []), "the check wrote nothing: %s" % measured)
+        path = verify.leftovers_path(proj, board)
+        self.assertEqual(path, verify.leftovers_path(proj, other), "one record for the checkout")
+        self.assertEqual(path.parent, Path(os.fsdecode(verify.git(proj, "rev-parse", "--absolute-git-dir")).strip()),
+                         "the record is not in the run's own folder")
+        entry = verify.read_leftovers(proj, other)["left"]["junk.txt"]
+        self.assertEqual((entry["command"], entry["run"]), ("touch junk.txt", str(board)),
+                         "the command that left it and the run: %s" % entry)
+        self.assertEqual(entry["digest"], verify.left_digest(proj / "junk.txt"), "what it holds: %s" % entry)
+        self.assertNotIn("left", json.loads((board / verify.START_FILE).read_text()), "the run keeps its own copy")
+        # The other run's shared candidate would take it as the work: refused, and by name.
+        with self.assertRaises(ValueError, msg="another run's leftover was taken as the work") as refused:
+            verify.refuse_probe_output(other, proj, "shared")
+        self.assertIn("junk.txt (by `touch junk.txt`)", str(refused.exception), "the refusal names it")
+        # A plan of either run prunes what either left: the folder's state is the folder's, whatever run wrote it down.
+        (proj / "junk.txt").unlink()
+        settled = verify.read_leftovers(proj, other)
+        verify.settle_left(settled, proj, proj)
+        self.assertEqual(settled["left"], {}, "the other run's entry outlived its file")
+        self.assertIsNone(verify.refuse_probe_output(other, proj, "shared"), "a clean folder is refused")
+        # A record written before the checkout kept them is still read, and moved into it by the next plan.
+        (proj / "legacy.txt").write_text("old\n")
+        (other / verify.START_FILE).write_text(json.dumps(
+            {"head": "0" * 40, "checks": {},
+             "left": {"legacy.txt": {"digest": verify.left_digest(proj / "legacy.txt"), "command": "old-probe"}}}))
+        with self.assertRaises(ValueError, msg="a run's own leftover record was not read") as old:
+            verify.refuse_probe_output(other, proj, "shared")
+        self.assertIn("legacy.txt (by `old-probe`)", str(old.exception), "the old record names it")
+        verify.start_checks(other, proj, ["true"])
+        self.assertNotIn("left", json.loads((other / verify.START_FILE).read_text()), "the run keeps its own copy")
+        self.assertEqual(verify.read_leftovers(proj, other)["left"]["legacy.txt"]["run"], str(other),
+                         "moved into the checkout's record")
+
+    def test_a_probe_cut_short_refuses_a_shared_candidate_until_a_plan_names_its_files(self):
+        from unittest import mock
+        verify = self._verify()
+        proj, board = self._project()
+
+        def cut_short(_command, _cwd, _timeout, _output, **_kwargs):
+            (proj / "junk.txt").write_text("half written\n")
+            raise KeyboardInterrupt
+
+        with mock.patch.object(verify, "run_check", cut_short), \
+                self.assertRaises(KeyboardInterrupt, msg="the interrupt was swallowed"):
+            verify.start_checks(board, proj, ["touch junk.txt"])
+        with self.assertRaises(ValueError, msg="an unfinished probe's folder was taken as the work") as refused:
+            verify.refuse_probe_output(board, proj, "shared")
+        self.assertIn("was cut short", str(refused.exception), "the refusal says the probe never ended")
+        self.assertEqual(verify.read_leftovers(proj, board)["pending"], {str(board): ["touch junk.txt"]},
+                         "the probe is marked as never ended")
+        # The next plan reads the folder and names what the unfinished probe left: refused by name, marker gone.
+        verify.start_checks(board, proj, ["true"])
+        self.assertEqual(verify.read_leftovers(proj, board)["pending"], {}, "the marker outlived the plan")
+        with self.assertRaises(ValueError, msg="the file the probe left is unnamed") as named:
+            verify.refuse_probe_output(board, proj, "shared")
+        self.assertIn("junk.txt (by `touch junk.txt`)", str(named.exception), "the refusal names it")
+        # The control: once the file is put right, nothing stands and a shared candidate is let through.
+        (proj / "junk.txt").unlink()
+        self.assertIsNone(verify.refuse_probe_output(board, proj, "shared"), "a clean folder is refused")
 
     def test_failing_before_needs_the_same_exit_and_output_as_the_start(self):
         proj, board = self._project()

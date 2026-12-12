@@ -6920,6 +6920,25 @@ class DetachedChecks(unittest.TestCase):
         assert code, err
         assert "checks takes no argument but --owed" in err, err
 
+    def test_a_candidate_prepared_with_no_checks_is_never_queued_for_checks(self):
+        d, project = self._fresh()
+        run(d, "member", "w", "profile=designer")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project, "shared", "--no-checks")
+        self._hold(d)
+        assert table(d)["no_checks"] is True, table(d)
+        assert table(d)["checks"] == [], table(d)
+        # there is nothing to run: no waiter is started and no check recorded, rather than one ending spawn-error
+        code, out, err = engine.board(d, "checks")
+        assert code, "a candidate with nothing to run was queued: %s" % out
+        assert "nothing to rerun: checks are not queued" in err, err
+        assert "check" not in table(d), table(d)
+        assert [e for e in board_events(d) if e["kind"] == "check"] == [], board_events(d)
+        # the control: the same run's candidate with a check is queued by the coordinator's own action
+        cand = self._prepare(d, project, "shared", "--check", "true")
+        assert "checks of %s queued\n" % cand in run(d, "checks"), table(d)
+        assert table(d)["check"]["state"] == "queued", table(d)
+
     def test_a_waiter_whose_verify_wrote_nothing_ends_the_check_instead_of_running_it_again(self):
         d, project = self._fresh()
         run(d, "member", "w")

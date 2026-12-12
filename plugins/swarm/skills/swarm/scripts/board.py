@@ -6025,7 +6025,10 @@ def main(argv):
             # (an environment fault reads as code-failure) is the same candidate still. Seen 2026-12-07: both were
             # refused, the coordinator took a second hand-made candidate's checks for running, and the run sat idle.
             # One a verifier already tested by hand is past that: `accept` would then wait for a green it never needed.
+            # One prepared with --no-checks has nothing to run: no waiter is started for it, and no check recorded
+            # (found in review: a hand-prepared one entered queueing and ended spawn-error with nothing to run).
             unqueued = bool(table) and not table.get("accepted") and "check" not in table and bool(table.get("candidate")) \
+                and bool(table.get("checks")) and not table.get("no_checks") \
                 and not table.get("attempt") and not table.get("verified_by") and detached_for(table, state)
             if now not in (*RERUNNABLE, "code-failure") and not unqueued:
                 sys.exit("nothing to rerun: checks are %s" % now)
