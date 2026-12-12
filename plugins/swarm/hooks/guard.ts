@@ -1248,11 +1248,60 @@ function globNames(word: string, file: string): boolean {
 
 // The shell's own folder, the one path a session knows: filled in where a run folder is typed from it.
 const PWD_REF = /\$\{PWD\}|\$PWD(?![A-Za-z0-9_])/g
+// A `$PWD` part on its own, in either spelling: the one expansion a session can supply, so never what a refusal names.
+const PWD_PART = /^(?:\$\{PWD\}|\$PWD)$/
 // A part of a run folder no reading fills in: a variable, a substitution, a glob, or `~`'s home folder.
 const UNREADABLE_PART = /[$`*?[\]~]/
-/** The first part of DIR this cannot read as typed, or undefined when every part of it is literal. */
-function unreadablePart(dir: string): string | undefined {
-  return dir.split('/').find(part => UNREADABLE_PART.test(part))
+// What the shell expands where a run folder is typed: a variable or substitution outside single quotes, a backquote, an
+// unquoted glob or brace, or a `~` opening the word.
+const EXPANDS = /[$`*?[\]~]/
+// A command that rebinds the shell's own folder before `$PWD` is read: an assignment to it anywhere, or a builtin that
+// sets or unsets it. Over-read on a quoted or inert word, which is the safe way to be wrong.
+const PWD_REBINDS = /(?:^|[\s;&|(])PWD=|(?:^|[\s;&|(])(?:export|unset|readonly|declare|typeset|local)\s+(?:-\S+\s+)*PWD\b/
+/** The first part of DIR that cannot be read, or undefined when every part of it is literal. `$PWD` is the session's
+ * own folder while TRUSTED, which the caller alone knows, and a refusal names the part that stopped it rather than the
+ * whole folder typed from it. */
+function unreadablePart(dir: string, trusted: boolean): string | undefined {
+  return dir.split('/').find(part => !(trusted && PWD_PART.test(part)) && UNREADABLE_PART.test(part))
+}
+// A variable or substitution as a quoted word still expands it: its name, where it has one, else the `$` alone.
+const QUOTED_EXPANSION = /^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})/
+/**
+ * TYPED with every character the shell leaves alone taken out: what a quote or an escape holds stands for itself, so it
+ * stays here only where a double quote still expands it, and the rest is what the shell would fill in.
+ */
+function shellSyntax(typed: string): string {
+  let out = ''
+  let i = 0
+  while (i < typed.length) {
+    const ch = typed.charAt(i)
+    if (ch === '\'') {
+      const end = typed.indexOf('\'', i + 1)
+      i = end < 0 ? typed.length : end + 1
+    } else if (ch === '\\') {
+      i += 2
+    } else if (ch === '"') {
+      for (i++; i < typed.length && typed.charAt(i) !== '"'; i++) {
+        if (typed.charAt(i) === '\\') i++
+        else if (typed.charAt(i) === '$') out += QUOTED_EXPANSION.exec(typed.slice(i))?.[0] ?? '$'
+        else if (typed.charAt(i) === '`') out += typed.charAt(i)
+      }
+      i++
+    } else {
+      out += ch
+      i++
+    }
+  }
+  return out
+}
+/**
+ * The first thing a run folder TYPED names that the shell expands, or undefined when every part of it is literal. The
+ * word is read as the shell reads it: a quoted or escaped character stands for itself (`'app/[id]'`, `"[work]"`), while a
+ * variable, a substitution, an unquoted glob or a `~` stays the shell's to fill in. `$PWD` is taken out here and judged
+ * by the caller, which alone knows the session's own folder.
+ */
+function unreadableTyped(typed: string): string | undefined {
+  return shellSyntax(typed).replaceAll(PWD_REF, '').match(EXPANDS)?.[0]
 }
 
 /**
@@ -1273,7 +1322,8 @@ function unreadablePart(dir: string): string | undefined {
   const unread = (script: string) => `a ${script} command is checked only when its subcommand and name are typed plainly: no wrapper, variable or substitution in them`
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return unread('board')
-  const hasChdir = statements.some(({ text, words }) => {
+  // A `$PWD` is only the session's own folder while nothing on the line rebinds it.
+  const hasChdir = PWD_REBINDS.test(command) || statements.some(({ text, words }) => {
     // Every command the word may stand for, and a word whose variable or substitution cannot be filled in may be `cd`.
     const named = expand(words[executableIndex(words)] ?? '')
     if (named.some(name => /[$`]/.test(name) || ['cd', 'pushd', 'popd'].includes(name.replace(/^.*\//, '')))) return true
@@ -1288,15 +1338,17 @@ function unreadablePart(dir: string): string | undefined {
       // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5BA-BE-Za-hj-z%5D%2A%5BCDi%5D.%2A%7C--chdir%28%3F%3A%3D.%2A%29%3F%7C--login%29%24&flags=gm&testString=-uC%2Ftmp%0A--chdir%3D%2Ftmp%0A-u
       before.some(word => /^(?:-[A-BE-Za-hj-z]*[CDi].*|--chdir(?:=.*)?|--login)$/.test(word))
   })
-  // `$PWD` is the shell's own folder, which the session knows. After a `cd` or a wrapper's folder flag it is no
-  // longer that folder, so the word stays as typed and is refused below.
+  // `$PWD` is the shell's own folder, which the session knows. After a `cd`, a wrapper's folder flag or an assignment
+  // to `PWD` itself it is no longer that folder, so the word stays as typed and is refused below.
   const fillPwd = (rawDir: string): string => (cwd && !hasChdir ? rawDir.replaceAll(PWD_REF, () => cwd) : rawDir)
-  const resolveTargetDir = (rawDir: string | undefined): string | undefined => {
+  // TYPED is DIR as the member wrote it, quotes and all: what the shell would still expand is read off that, never off
+  // the folder it decodes to, so a run folder named `[work]` is its own name when quoted and a glob when it is not.
+  const resolveTargetDir = (rawDir: string | undefined, typedDir?: string): string | undefined => {
     if (!rawDir) return undefined
-    const filled = fillPwd(rawDir)
-    // Every other part must be literal: a run folder read through a variable, a substitution, a glob or `~` is not
+    // Every part must be literal as typed: a run folder read through a variable, a substitution, a glob or `~` is not
     // this member's run whatever it resolves to.
-    if (unreadablePart(filled)) return undefined
+    if (unreadableTyped(typedDir ?? rawDir)) return undefined
+    const filled = fillPwd(rawDir)
     // Reject parent traversal after a non-.. segment (symlink/../target can resolve differently from lexical normalization).
     if (/(?:^|\/)(?!\.\.(?:\/|$))[^/]+\/\.\.(?:\/|$)/.test(filled)) return undefined
     if (filled.startsWith('/')) return normalizePath(filled)
@@ -1307,10 +1359,11 @@ function unreadablePart(dir: string): string | undefined {
   // `$PWD/$B` is that with an unknown word in it, so the member is told which one it typed.
   const ownRunDenial = (what: string, dir: string | undefined): string => {
     const allowed = `@${name} may only access its own run, typed as its absolute path (${canonicalAuth})`
-    const part = unreadablePart(dir === undefined ? '' : fillPwd(dir))
-    if (part) {
-      return `${what} targets "${dir}", and "${part}" in it cannot be read: ${allowed}, or as $PWD/<path> from the shell's own folder`
-    }
+    // The `$PWD` form is offered only where it resolves: with no folder of its own known, or one a `cd` may have moved.
+    const pwdTrusted = Boolean(cwd) && !hasChdir
+    const hint = pwdTrusted ? ", or as $PWD/<path> from the shell's own folder" : ''
+    const part = unreadablePart(dir ?? '', pwdTrusted)
+    if (part) return `${what} targets "${dir}", and "${part}" in it cannot be read: ${allowed}${hint}`
     return `${what} targets "${dir ?? '?'}", and ${allowed}`
   }
   for (const { text, script, unread: isUnread } of statements) {
@@ -1345,7 +1398,7 @@ function unreadablePart(dir: string): string | undefined {
     // A board command typed plainly, run so that more may follow it (`python3 -i`), runs what this cannot read.
     if (call && launches(words, 'board.py', command) === 'other') return unread('board')
     if (call) {
-      if (canonicalAuth && !authorized.has(resolveTargetDir(call.dir) ?? '')) {
+      if (canonicalAuth && !authorized.has(resolveTargetDir(call.dir, call.typedDir) ?? '')) {
         return ownRunDenial(`the board's ${call.action}`, call.dir)
       }
       if (MEMBER_READS.has(call.action)) continue

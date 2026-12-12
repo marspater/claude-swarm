@@ -3390,6 +3390,14 @@ class BoardRegressions(unittest.TestCase):
             assert "| @w | 1 | 41 | 0 | %s | - | - | %s |" % (fields["model"], cell) in text, (fields, text)
             assert said in text, (fields, text)
             assert action in text, (fields, text)
+        # A saved line whose model is no string names no model of the member's: it falls to the same sentence rather
+        # than raising on the membership test and taking every later export of the run with it.
+        odd = self.init_run("odd-model")
+        run(odd, "member", "w", "id=agent-w")
+        run(odd, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-5")
+        run(odd, "event", "advisor", json.dumps({"member": "w", "model": [], "seconds": 3, "usage": "not reported"}))
+        with open(run(odd, "export").strip(), encoding="utf-8") as f:
+            assert "- 1 call(s) carry no usage: the host did not report their charge." in f.read()
         # A record from before 0.6.4 carries `usage` alone, and what it cannot tell apart keeps the sentence it always
         # had: the run's own events are of that age and still export.
         old = self.init_run("before-0.6.4")

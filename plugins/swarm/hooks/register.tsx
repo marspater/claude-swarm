@@ -3570,10 +3570,13 @@ async function advised(
   // Which of the reasons the advisor's tokens could not be charged apart it is, so the export prints it rather than
   // implying the host failed: no per-model usage at all, a model one side answered on unknown, or the advisor on the
   // member's own model id, whose entry in that usage holds the member's own tokens too.
-  const unbilled = perModel === undefined ? 'host reported none'
+  // Known ids that are the same answer the question on their own: the host holds one entry for both and no upgrade can
+  // split them, whether or not it reported the usage this time.
+  const sameModel = model !== '' && ownModel !== '' && model === ownModel
+  const unbilled = perModel === undefined ? (sameModel ? 'same model as the member' : 'host reported none')
     : model === '' ? 'advisor model unknown'
     : ownModel === '' ? 'member model unknown'
-    : model === ownModel ? 'same model as the member'
+    : sameModel ? 'same model as the member'
     : undefined
   // `not reported` is the word the export counts as a call the host gave no figure for, which a merged same-model call
   // is not: it carries the reason alone.
@@ -4685,7 +4688,8 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
     }
   })()
   // The same record a board command typed in Bash makes, so everything that follows one follows this too.
-  const call: ParsedBoardCall = { dir, action, subarg: /^@?[\w-]+$/.test(args[1] ?? '') ? args[1]!.replace(/^@/, '').toLowerCase() : undefined, rest: args.join(' '), piped: false }
+  // Its run folder is an argument, never shell text: quoted whole, so a name holding a glob keeps its own characters.
+  const call: ParsedBoardCall = { dir, typedDir: shellQuote(dir), action, subarg: /^@?[\w-]+$/.test(args[1] ?? '') ? args[1]!.replace(/^@/, '').toLowerCase() : undefined, rest: args.join(' '), piped: false }
   const increments = action === 'limit' ? incrementsAsked(options) : []
   if (!takeIncrements(increments)) return { deny: BUDGET_IS_USERS }
   // A write the board refused (an error exit) applied nothing: the user's word is kept for the retry.

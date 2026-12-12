@@ -4126,7 +4126,10 @@ def advisor_gap(entry, ran_models):
         return ADVISOR_REASONS[reason]
     if entry.get("usage") != ADVISOR_UNREPORTED:
         return None
-    return ADVISOR_OWN if entry.get("model") in ran_models else ADVISOR_LEGACY
+    # A model the record stored as anything but a string names no model of the member's: it falls to the old sentence
+    # rather than raising on the membership test, which would take every later export of the run with it.
+    model = entry.get("model")
+    return ADVISOR_OWN if isinstance(model, str) and model in ran_models else ADVISOR_LEGACY
 
 
 def advisor_total(entries, *fields):
