@@ -267,7 +267,10 @@ async function inspectBash($: EngineInterface, command: string, cwd: string, che
   // One simple command, its words read as the shell runs them (`"git" commit`, `\git commit` and `git "commit"` are
   // all a commit), run from `here`. `isChildAlready`: it runs as a process of its own, so a cd there moves nothing.
   const simple = async (input: readonly string[], here: Dirs, depth: number, isChildAlready = false, text = ''): Promise<End> => {
-    const words = withoutBypass(input)
+    const rtk = withoutRtk(input)
+    // An rtk form no reader here can place may run any of its words, a commit among them: refused as one.
+    if (rtk.unknown) return HIT
+    const words = [...rtk.words]
     // A repository named by --git-dir, --work-tree or their variables cannot be told from the folder: refused.
     let isElsewhere = isNamedElsewhere
     let isChild = isChildAlready
@@ -821,13 +824,35 @@ function executableIndex(words: readonly string[]): number {
   return scanPrefixes(words).at
 }
 
+/** A statement's words once a leading rtk is read: `words` are what runs, or `unknown` when rtk hands them to a tool of its own. */
+type RtkWords = { readonly unknown: false; readonly words: readonly string[] } | { readonly unknown: true }
+// rtk's own word before a command it runs as itself: `bypass`, and `proxy`, the deprecated alias `rtk bypass --help` names.
+const RTK_WRAPPERS = new Set(['bypass', 'proxy'])
+// rtk's own options that take no value, which stand between that word and the command.
+const RTK_VALUELESS = new Set(['--skip-env'])
+const RTK_OWN_HELP = new Set(['-h', '--help'])
+
 /**
- * WORDS without a leading `rtk bypass`, which runs the command after it as itself: the wrapper rtk's hook puts on a call
- * it rewrote, so a write behind it is that same write. Any other word after `rtk` (`rtk recall <id>`) is left alone, and
- * so is a bare `rtk bypass` that names no command: nothing is read through either.
+ * WORDS once a leading rtk is read, with what stands before it kept in place (`env FOO=1 rtk …`, `time rtk …`).
+ * `rtk bypass <command>` runs the command after it as itself — the wrapper rtk's hook puts on a call it rewrote — and
+ * so does `rtk proxy`, its deprecated alias: a write behind either is that same write, and rtk's own help runs nothing.
+ * Every other form is `unknown`: rtk hands the rest of its line to a tool of its own (`rtk err <command>`,
+ * `rtk git status`, `rtk recall <id>`), so what runs, and what that writes, cannot be read here, and a reader refuses
+ * it rather than read it as writing nothing.
  */
-function withoutBypass(words: readonly string[]): string[] {
-  return words.length > 2 && baseName(words[0]!) === 'rtk' && words[1] === 'bypass' ? words.slice(2) : words.slice()
+function withoutRtk(words: readonly string[]): RtkWords {
+  const at = executableIndex(words)
+  if (baseName(words[at] ?? '') !== 'rtk') return { unknown: false, words: [...words] }
+  const sub = words[at + 1]
+  // Bare `rtk`, and rtk's own help: no command of its runs, and no reader here knows the name `rtk`.
+  if (sub === undefined || RTK_OWN_HELP.has(sub)) return { unknown: false, words: [...words] }
+  if (!RTK_WRAPPERS.has(sub)) return { unknown: true }
+  let run = at + 2
+  while (words[run] === END_OF_OPTIONS || RTK_VALUELESS.has(words[run] ?? '')) run++
+  const command = words[run]
+  if (command === undefined || RTK_OWN_HELP.has(command)) return { unknown: false, words: [...words] }
+  // An option before the command may take it as its value (`rtk bypass -e rm`): the words it runs are not readable.
+  return command.startsWith('-') ? { unknown: true } : { unknown: false, words: [...words.slice(0, at), ...words.slice(run)] }
 }
 
 /** Whether word I is an assignment before the command (`B=/p/board.py python3 …`): it names the script but never runs it. */
@@ -1096,7 +1121,11 @@ export function runsVerifyChecks(command: string): boolean {
   if (!/verify|checks|gate|['"\\$`*?[{]/.test(command)) return false
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return true
-  return statements.some(({ words, script }) => {
+  return statements.some(({ words: given, script }) => {
+    // An rtk form no reader here can place may run the verifier among its words: refused as one.
+    const rtk = withoutRtk(given)
+    if (rtk.unknown) return true
+    const words = rtk.words
     const { at: scriptAt, ambiguous } = findScriptAt(words, VERIFY_SCRIPT, VERIFY_PY, expand)
     const launcher = runsParallel(words, expand) || hasXargs(words, expand)
     // Not a word of its own: `checks` or `gate` in a script that also names verify.py may reach it (`echo … | xargs python3`),
@@ -1502,7 +1531,10 @@ export function runsInlineProgram(command: string): boolean {
   // Every script the line runs, `bash -c 'python3 -c …'` among them: a program typed into an interpreter is found there.
   return scriptsRun(command).some(script => script !== UNREAD && scanShell(script).some(stmt => {
     if (stmt.unread) return false
-    const words = shellWords(unwrap(stmt.text).text)
+    const rtk = withoutRtk(shellWords(unwrap(stmt.text).text))
+    // An rtk form no reader here can place may run an interpreter's inline program among its words: refused as one.
+    if (rtk.unknown) return true
+    const words = rtk.words
     const at = executableIndex(words)
     const program = words[at] !== undefined ? baseName(words[at]!) : ''
     const found = INLINE_PROGRAMS.find(([name]) => name.test(program))
@@ -1534,7 +1566,10 @@ function reachesInlineOption(option: RegExp, program: string, args: readonly str
 export function runsCommit(command: string): boolean {
   return scanShell(command).some(stmt => {
     if (stmt.unread) return true
-    const words = withoutRedirects(shellWords(unwrap(stmt.text).text)).words
+    const rtk = withoutRtk(withoutRedirects(shellWords(unwrap(stmt.text).text)).words)
+    // An rtk form no reader here can place may run a commit among its words: refused as one.
+    if (rtk.unknown) return true
+    const words = rtk.words
     const at = executableIndex(words)
     const name = words[at] === undefined ? '' : baseName(words[at]!)
     // `git-commit` names its subcommand in the word itself, and takes no global option before it.
@@ -2608,8 +2643,10 @@ const UNNAMED: Readonly<Record<UnnamedCommand, Written>> = { expanded: { ...NOTH
 function statementWrites(stmt: Statement, dirs: Folders, tmpDir: string): Written {
   if (stmt.unread) return NOTHING_READ
   const read = withoutRedirects(shellWords(closesAfter(unwrap(stmt.text, true).text).text, true))
-  // A write behind rtk's `bypass` wrapper is the same write, so its words are read past the two it came behind.
-  const words = withoutBypass(read.words)
+  // A write behind rtk's wrapper is that same write; an rtk form no reader here can place may write anything.
+  const rtk = withoutRtk(read.words)
+  if (rtk.unknown) return NOTHING_READ
+  const words = [...rtk.words]
   const { fed } = read
   if (runsUnnamed(stmt, words, fed)) return UNNAMED.expanded
   if (definesCommand(stmt.text, words)) return UNNAMED.defined

@@ -792,6 +792,41 @@ test('S2: the commit guard follows escapes, case arms, env options and clustered
   }
 })
 
+test('F3: a command behind rtk reads as the command it runs, and any other rtk word is refused', async ($, on) => {
+  const state = {
+    title: 'Guard swarm',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
+      bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '0', last_read_seq: 1 },
+      cara: { role: 'worker', id: 'cara-1', paths: 'src/cara', isolated: '1', last_read_seq: 1 },
+    },
+  }
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: ['alice-1', 'bob-1', 'cara-1'].map(id => ({ id, description: `@${id}`, type: 'swarm:worker', status: 'running' })) as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await clock.advance(2000)
+  const bash = (command: string, agentId = 'alice-1') => toolCall($, { tool: 'Bash', command, agentId })
+  // the wrapper runs what follows it, so each write names its own target: an unclaimed one is refused
+  expect((await bash('rtk bypass rm -rf src')).deny).toContain('claimed by @bob')
+  // `rtk proxy` is bypass's deprecated alias (`rtk bypass --help`), and reads the same
+  expect((await bash('rtk proxy rm -rf src')).deny).toContain('claimed by @bob')
+  // a git write behind the wrapper is refused as the git write it is
+  expect((await bash('rtk bypass git rm -rf src/bob/b.ts')).deny).toContain('instead')
+  expect((await bash('rtk bypass git checkout -- .')).deny).toContain('instead')
+  // a path the member may write still passes behind the wrapper
+  expect((await bash('rtk bypass git add src/bob/b.ts')).deny).toBeUndefined()
+  // any other rtk word hands the rest of its line to a tool no reader can place: the commit it may run is refused
+  expect((await bash('rtk err git commit -m x')).deny).toContain('Shared-checkout writers')
+  // and in a worktree of its own, the write it hides is refused for what cannot be named
+  expect((await bash('rtk frobnicate rm -rf src', 'cara-1')).deny).toContain('writes a file the guard cannot name')
+  expect((await bash('rtk err rm -rf src', 'cara-1')).deny).toContain('writes a file the guard cannot name')
+})
+
 test('S3: a member name that is only "@" is refused rather than read as no name', async ($, on) => {
   const state = { title: 'Team', members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, alice: { role: 'worker', id: 'alice-1', last_read_seq: 0 } } }
   const { seen, answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })

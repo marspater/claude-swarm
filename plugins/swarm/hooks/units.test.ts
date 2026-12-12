@@ -794,7 +794,7 @@ test('a file command whose glob may name board.py runs no board command', () => 
   expect(hasHiddenBoardLimit('S=/p/board.py; uv run $S /p/.swarm/r-20260101-000000 limit budget=1')).toBe(true)
 })
 
-test('rtk bypass hands the command after it to the readers, and any other rtk word stays unknown', () => {
+test('rtk bypass hands the command after it to the readers, and any other rtk word is refused', () => {
   const words = (command: string) => shellWords(command)
   // Seen live: `rtk bypass grep … board.py …` was refused as a board command the reader could not place.
   expect(launches(words('rtk bypass grep -rn start_check skills/swarm/scripts/verify.py'), 'verify.py')).toBeUndefined()
@@ -815,7 +815,29 @@ test('rtk bypass hands the command after it to the readers, and any other rtk wo
   // the write guard reads it too: a removal behind the wrapper removes its own target, and a read writes nothing
   expect(bashWriteTargets('rtk bypass rm -rf src', '/project').trees).toEqual(['/project/src'])
   expect(bashWriteTargets('rtk bypass rm -rf src', '/project').targets).toEqual(['/project/src'])
-  // no other rtk word hands anything to the write guard
+  // `rtk proxy` is bypass's deprecated alias (`rtk bypass --help`): it runs the command it wraps the same way
+  expect(bashWriteTargets('rtk proxy rm -rf src', '/project').trees).toEqual(['/project/src'])
+  // what stands before the wrapper stays in place, and so does rtk's own valueless option
+  expect(bashWriteTargets('env T=1 rtk bypass rm -rf src', '/project').targets).toEqual(['/project/src'])
+  expect(bashWriteTargets('rtk bypass --skip-env rm -rf src', '/project').targets).toEqual(['/project/src'])
+  // every other rtk word hands its line to a tool of its own: refused, never read as writing nothing
+  for (const command of ['rtk recall 3f2a', 'rtk err rm -rf src', 'rtk git rm -rf src', 'rtk frobnicate rm -rf src']) {
+    expect([command, bashWriteTargets(command, '/project').unreadable]).toEqual([command, true])
+  }
+  // an option where the command should stand may take it as its value, so the words it runs are not readable
+  expect(bashWriteTargets('rtk bypass -e rm -rf src', '/project').unreadable).toBe(true)
+  // rtk's own help runs nothing, and neither does a wrapper that names no command
+  expect(bashWriteTargets('rtk --help', '/project').unreadable).toBe(false)
+  expect(bashWriteTargets('rtk bypass', '/project').unreadable).toBe(false)
+  // the readers that take a statement's command words read behind the wrapper as well
+  expect(runsCommit('rtk bypass git commit -m x')).toBe(true)
+  expect(runsCommit('rtk proxy git commit -m x')).toBe(true)
+  expect(runsCommit('rtk err git commit -m x')).toBe(true)
+  expect(runsInlineProgram('rtk bypass python3 -c "print(1)"')).toBe(true)
+  expect(runsInlineProgram('rtk err python3 -c "print(1)"')).toBe(true)
+  expect(runsVerifyChecks('rtk bypass python3 /p/verify.py /r /p gate')).toBe(true)
+  expect(runsVerifyChecks('rtk err python3 /p/verify.py /r /p gate')).toBe(true)
+  // an rtk form no reader can place names no target it can read
   expect(bashWriteTargets('rtk recall rm -rf src', '/project').targets).toEqual([])
 })
 
