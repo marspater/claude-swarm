@@ -1845,8 +1845,11 @@ async function deliver(
   for (const [name, member] of Object.entries(roster)) {
     if (epoch !== generation) break
     const id = member.id
-    // A member paused on its own budget or held for a future milestone is woken by nobody, as the board's own wake list has it: its turn would be refused.
-    if (member.killed || member.paused || member.milestone_held === '1' || member.role === 'coordinator') continue
+    // A member paused on its own budget, held for a future milestone or held for a candidate's checks is woken by
+    // nobody, as the board's own wake list has it: its turn would be refused, or it has nothing to act on but a
+    // candidate, which arrives with the CANDIDATE post that releases it.
+    if (member.killed || member.paused || member.milestone_held === '1' || member.checks_held === '1' ||
+        member.role === 'coordinator') continue
     const from = Math.max(member.last_read_seq, member.last_nudged_seq ?? 0)
     // `older`: what the board itself says is owed, for a mention that lies before the tail read of a large board.
     const before = older.get(name) ?? 0

@@ -516,8 +516,54 @@ def held_refusal(state, name, member):
             "`milestone --next` has run" % (name, member.get("milestone"), cur_ms))
 
 
+# The posts this process loaded, by run: `save` derives `checks_held` from them without reading board.jsonl again.
+LOADED_POSTS = {}
+
+
+def loaded_posts(d):
+    """The posts of run D as this process loaded them, with every one it appended since; [] for a run it never read."""
+    return LOADED_POSTS.get(os.path.abspath(str(d)), [])
+
+
+def actionable_candidate(table):
+    """The candidate on the table a verifier could take now: unaccepted, its detached checks green or none to run (a
+    partial candidate holds none: a verifier tests it by hand). None otherwise."""
+    if not isinstance(table, dict) or table.get("accepted"):
+        return None
+    check = check_of(table)
+    if table.get("no_checks") or not isinstance(check, dict) or check.get("state") == "green":
+        return table
+    return None
+
+
+def hold_checks(d, state):
+    """Derive member.checks_held: a verifier that waits for the detached checks is woken for a candidate and nothing
+    else (`deliver` reads the field as it reads milestone_held), so a note, a REVISE or a resume leaves it asleep.
+    Released while an unaccepted candidate waits for its verdict and this verifier has given none, and while the
+    coordinator has a question open to it."""
+    members = state.get("members") if isinstance(state.get("members"), dict) else {}
+    asked = {recipient for _, asker, recipient in unanswered(members, loaded_posts(d)) if asker == COORDINATOR}
+    table = None if state.get("closed") else table_of(d)
+    candidate = actionable_candidate(table)
+    # No candidate on the table holds nobody: a verifier with nothing to test is the coordinator's to start.
+    waiting = (holding(members, detached_for(table, state))
+               if isinstance(table, dict) and not table.get("accepted") else set())
+    changed = False
+    for name, member in members.items():
+        if not isinstance(member, dict):
+            continue
+        if name in waiting and name not in asked and not (candidate and candidate.get("verified_by") != name):
+            if member.get("checks_held") != "1":
+                member["checks_held"] = "1"
+                changed = True
+        elif member.pop("checks_held", None) is not None:
+            changed = True
+    return changed
+
+
 def save(d, state):
     hold_milestones(state)
+    hold_checks(d, state)
     allocate(state)
     atomic_write(os.path.join(d, "members.json"), json.dumps(state, indent=1))
 
@@ -1938,6 +1984,11 @@ def load(d, *, repair=True):
     for post in posts:
         if "to" not in post:
             post["to"] = [name for name in targets(post["text"], state["members"], sender=post["agent"]) if name != post["agent"]]
+    LOADED_POSTS[os.path.abspath(str(d))] = list(posts)  # a copy: `append_post` and its caller each add the post once
+    # Derived on every read, and written when it changed: the hooks' wake list and `deliver` read it, so a command that
+    # only reads (`status`, `attention`) must not leave a held verifier looking wakeable.
+    if repair and hold_checks(d, state):
+        atomic_write(os.path.join(d, "members.json"), json.dumps(state, indent=1))
     return state, posts
 
 
@@ -1953,6 +2004,9 @@ def append_post(d, post):
         f.write(json.dumps(post) + "\n")
         f.flush()
         os.fsync(f.fileno())
+    mine = LOADED_POSTS.get(os.path.abspath(str(d)))
+    if mine is not None:
+        mine.append(post)
 
 
 def dependencies(member):
@@ -2557,6 +2611,10 @@ def unread_of(name, members, posts):
 
 
 def unwoken_of(name, members, posts):
+    """The unread posts nobody has woken NAME for yet. A verifier that waits for a candidate (`checks_held`) owes none:
+    everything addressed to it is read with the candidate, and nothing else is its work."""
+    if members[name].get("checks_held") == "1":
+        return []
     return [n for n in unread_of(name, members, posts) if n > members[name].get("last_nudged_seq", 0)]
 
 
@@ -5604,6 +5662,8 @@ def main(argv):
                                         mark["candidate"], mark["state"], check.get("reason"), "\n" + lines if lines else "",
                                         again), [COORDINATOR], told=False, check=mark)
             posts.append(post)
+            if mark["state"] == "green":  # the candidate is this verifier's now: the roster says so for `deliver`
+                save(d, state)
 
         def green_post(table, mark, recipients=None, told=False):
             """The one CANDIDATE post of green checks: every verifier, and the coordinator when one of them has no agent
@@ -7076,7 +7136,9 @@ def main(argv):
                             grant_added = list(dict.fromkeys(cleaned_needs))
                             members[sender]["paths"] = ",".join(dict.fromkeys([*own_claims, *grant_added]))
                             question["granted"] = True
-            post = post_message(sender, text, recipients, save_roster=bool(stuck) or done or should_void or bool(grant_added),
+            # An asking post changes who is held: a verifier with a question open to it is woken for it.
+            post = post_message(sender, text, recipients,
+                                save_roster=bool(stuck) or done or should_void or bool(grant_added) or bool(question.get("ask")),
                                 void_rejects=verdict.get("rejects", ()) if should_void else None, **verdict, **question)
             posts.append(post)  # on disk already: the plan below reads gates and readiness from posts
             if grant_added:
@@ -7944,7 +8006,8 @@ def main(argv):
                         and (not p.get("rejects") or set(p["rejects"]) & set(candidate["inputs"])) for p in posts)
 
                 halted = [name for name, member in team_of(members).items() if member.get("id") and not member.get("paused")
-                          and member.get("milestone_held") != "1" and name not in asking and (
+                          and member.get("milestone_held") != "1" and member.get("checks_held") != "1"
+                          and name not in asking and (
                     (member.get("role") == "worker" and name not in ready and not unmet(member, members, ready)
                      and reports.get(name, {}).get("kind") != "finding" and (not unread(name) or bool(member.get("told", {}).get("ended"))))
                     or (member.get("role") == "verifier" and (bool(member.get("told", {}).get("ended"))

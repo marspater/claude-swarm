@@ -3686,3 +3686,42 @@ test('A2: a shell cd into the run folder does not move the claim base', async ($
   expect(await bash('echo x > /project/src/alice/a.ts')).toBeUndefined()
   expect(await bash('echo x > /project/src/bob/b.ts')).toContain('not "src/bob/b.ts"')
 })
+
+test('A4: deliver sends nothing to a verifier held for a candidate', async ($, on) => {
+  const policy = {
+    wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '',
+    accept: 'coordinator', close: 'coordinator', handover: 'on', context_cap: '120000',
+  }
+  const state = {
+    title: 'Held verifier',
+    policy,
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      v: { role: 'verifier', id: 'ver1', checks_held: '1', last_read_seq: 0 } as Record<string, unknown>,
+    },
+  }
+  const { answer, board } = owning(on, {
+    board: () => [{ seq: 1, time: '2026-11-16T14:03:22+0100', agent: 'coordinator', to: ['v'], text: '@v a note about the seam' }]
+      .map(post => JSON.stringify(post)).join('\n'),
+    roster: () => JSON.stringify(state),
+  })
+  on('process.run', (_, e) => answer(e.argv[3] === 'claim' ? 'a'.repeat(32)
+    : e.argv[3] === 'attention' ? JSON.stringify({ items: [], policy, quiet: null }) : board(e)))
+  on('agent.list', () => ({ value: [{ id: 'ver1', description: '@v', type: 'swarm:verifier', status: 'idle' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const sends: string[] = []
+  on('session.send', (_, e) => {
+    sends.push(e.text)
+    return { isDelivered: true }
+  })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+  for (let i = 0; i < 4; i++) await clock.advance(2000)
+  expect(sends).toEqual([])
+  // Released by its candidate, the same note reaches it.
+  delete state.members.v!.checks_held
+  await clock.advance(2000)
+  expect(sends.some(text => text.includes('read v'))).toBe(true)
+})

@@ -479,6 +479,7 @@ export type Roster = Record<
     dead_ends?: string[]
     milestone?: string
     milestone_held?: string
+    checks_held?: string
     id?: string
     killed?: string
     /** The members whose READY it waits for, comma-separated. */
@@ -865,6 +866,7 @@ export function parse(
       ...(typeof member.ceiling === 'string' ? { ceiling: member.ceiling } : {}),
       ...(typeof member.milestone === 'string' && member.milestone ? { milestone: member.milestone } : {}),
       ...(member.milestone_held === '1' ? { milestone_held: '1' as const } : {}),
+      ...(member.checks_held === '1' ? { checks_held: '1' as const } : {}),
       ...(isZombie ? { isZombie: true as const } : {}),
       ...(Array.isArray(member.spent_as) ? { spentAs: member.spent_as.filter((key): key is string => typeof key === 'string') } : {}),
       // The board counts over its whole journal; the posts read here are only the newest of a long board.

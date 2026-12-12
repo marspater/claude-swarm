@@ -184,6 +184,8 @@ export type Member = {
   milestone?: string
   /** `'1'` when the member belongs to a milestone that has not started yet. */
   milestone_held?: '1'
+  /** `'1'` when a verifier waits for a candidate's detached checks: only a candidate wakes it. */
+  checks_held?: '1'
   /** Retired on the roster, but its underlying agent is still running. */
   isZombie?: boolean
   /** The usage keys of the addresses it ran under before its current one: its spend is theirs and its current key's. */

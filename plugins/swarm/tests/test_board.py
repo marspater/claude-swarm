@@ -7213,6 +7213,38 @@ class DetachedChecks(unittest.TestCase):
         assert not [p for p in board_posts(d) if p.get("check")]  # a superseded check is no news
         run(d, "kill")
 
+    def test_a_held_verifier_is_woken_for_a_candidate_alone(self):
+        d, project = self._fresh()
+        run(d, "member", "w", "id=w1")
+        run(d, "member", "v", "role=verifier", "id=v1")
+        run(d, "ready", "w", stdin="done")
+        put_table(d, {"candidate": "c1", "path": project, "mode": "shared", "digest": "0" * 64, "detached": True})
+        self._check(d, "queued")
+        run(d, "status")  # a read: the roster is derived as it is loaded
+        assert saved(d)["members"]["v"]["checks_held"] == "1", saved(d)["members"]["v"]
+        # A note, a worker's REVISE and a resume leave it asleep: none of them is work it could do.
+        run(d, "post", "coordinator", "--no-ask", stdin="@v the seam will be yours")
+        assert "@v" not in woken(d), woken(d)
+        run(d, "revise", "w", "--no-ask", stdin="the parser needs another pass")
+        assert "@v" not in woken(d), woken(d)
+        run(d, "pause", "waiting for the user")
+        assert "@v" not in run(d, "resume"), "a held verifier was resumed"
+        items = json.loads(run(d, "attention", "--json"))["items"]
+        assert not [i for i in items if i["member"] == "v"], "a held verifier was an attention item"
+        # Green checks are the candidate it reviews: released, everything addressed to it reaches it.
+        self._check(d, "green")
+        run(d, "status")
+        assert "checks_held" not in saved(d)["members"]["v"], saved(d)["members"]["v"]
+        run(d, "revise", "w", "--no-ask", stdin="@v the numbers moved")
+        assert "@v" in woken(d), woken(d)
+        # A candidate it cannot act on yet holds it again, and a question put to it is work: the ask reaches it.
+        self._check(d, "queued")
+        run(d, "status")
+        assert saved(d)["members"]["v"]["checks_held"] == "1", saved(d)["members"]["v"]
+        run(d, "post", "coordinator", "--ask", stdin="@v which of the two seams do you want first?")
+        assert "checks_held" not in saved(d)["members"]["v"], saved(d)["members"]["v"]
+        assert "@v" in woken(d), woken(d)
+
     def test_a_busy_lock_that_is_not_this_runs_check_stops_nothing(self):
         d, project = self._fresh()
         run(d, "member", "w")
