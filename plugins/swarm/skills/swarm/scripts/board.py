@@ -4162,6 +4162,44 @@ def advisor_lines(log, members, ran, keys, cell):
     return lines + ["", *notes, ""] if notes else lines + [""]
 
 
+def model_lines(log, members, keys, ran, cell):
+    """The summary's `Models` section: which model answered, in how many reports, and the charges that named none.
+    The board records a charge without a model when the report named none, which is what a turn's end does: it bills
+    the rest of the turn that no step reported, and hands no model along with it."""
+    by_model, modeless, tokens = {}, {}, {}
+    for name, ks in keys.items():
+        for key in ks:
+            found = ran.get(key)
+            for model, count in (found.items() if isinstance(found, dict) else ()):
+                seen = by_model.setdefault(name, {})
+                seen[model] = seen.get(model, 0) + count
+    for entry in log:
+        if entry["kind"] != "step" or entry.get("model"):
+            continue
+        name = str(entry.get("actor", ""))
+        modeless[name] = modeless.get(name, 0) + 1
+        tokens[name] = tokens.get(name, 0) + (entry["charged"] if type(entry.get("charged")) is int else 0)
+    if not any(by_model.values()) and not modeless:
+        return []
+    lines = ["## Models", "", "Which model answered, by the id the API reported, and in how many reports.", "",
+             "| Member | Model | Reports |", "| --- | --- | --- |"]
+    for name in members:
+        for model, count in by_model.get(name, {}).items():
+            lines.append("| %s |" % " | ".join(cell(v) for v in ("@" + name, model, count)))
+        if name in modeless:
+            lines.append("| %s |" % " | ".join(cell(v) for v in ("@" + name, "(no model reported)", modeless[name])))
+    lines.append("")
+    for name in members:
+        if name in modeless:
+            lines.append("@%s: %d charge(s) with no model id, %s tokens in all. The board writes a charge without a model "
+                         "when the report named none, which is what a turn's end does: it bills the rest of the turn no "
+                         "step reported. Those tokens are in Usage, counted once; the counts above leave them out."
+                         % (name, modeless[name], f"{tokens.get(name, 0):,}"))
+    if modeless:
+        lines.append("")
+    return lines
+
+
 def peeked_line(through: int, new: int, remaining: int) -> str:
     """The last line of `read coordinator --peek`, which the hooks read (PEEKED in hooks/text.ts; parity `peeked`)."""
     return "peeked through=%d new=%d remaining=%d" % (through, new, remaining)
@@ -8279,18 +8317,8 @@ def main(argv):
                             "@" + name, "coordinator" if name == COORDINATOR else kind_of(member), wake,
                             *(f"{n:,}" for n in row), charged)))
                 lines.append("")
-            if any(ran.get(key) for ks in keys.values() for key in ks):
-                lines += ["## Models", "", "Which model answered, by the id the API reported, and in how many reports.", "",
-                          "| Member | Model | Reports |", "| --- | --- | --- |"]
-                for name in members:
-                    counts = {}
-                    for key in keys[name]:
-                        for model, count in ran.get(key, {}).items():
-                            counts[model] = counts.get(model, 0) + count
-                    for model, count in counts.items():
-                        lines.append("| %s |" % " | ".join(cell(v) for v in ("@" + name, model, count)))
-                lines.append("")
             log = events_of(d)
+            lines += model_lines(log, members, keys, ran, cell)
             # The advisor answers on its own model, inside a member's step: no roster row and no family limit of the
             # run's covers it unless it is counted and shown here.
             lines += advisor_lines(log, members, ran, keys, cell)
@@ -8323,10 +8351,11 @@ def main(argv):
                                                     " ".join("@" + t for t in p["to"]) or "-"), ""]
                 lines += ["> " + line if line else ">" for line in body_lines(p["text"])] + [""]
             if log:
-                # Every board command, post, wake decision and advisor call in the order it happened. Model steps are
-                # left to the file: one line each there, with what the step read, wrote and held.
+                # Every board command, post, wake decision and advisor call in the order it happened. Step charges are
+                # left to the file: one line each there, with what the step read, wrote and held. A turn's end is one of
+                # them, which is why the count is of step charges and not of model answers.
                 steps = sum(1 for entry in log if entry["kind"] == "step")
-                lines += ["## Timeline", "", "From `%s` in the run folder, which also holds %d model step(s), one a line." % (EVENTS_FILE, steps), ""]
+                lines += ["## Timeline", "", "From `%s` in the run folder, which also holds %d step charge(s), one a line." % (EVENTS_FILE, steps), ""]
                 for entry in log:
                     # `refused` lines are grouped in `## Refusals`, printed whenever any exist. `render` is the pane's
                     # own count, one line a second, read in the file and never part of the run's story.

@@ -3375,6 +3375,24 @@ class BoardRegressions(unittest.TestCase):
         assert "Claude Code 2.1.334" in text, text
         assert "counted in its own model's total" not in text, text
 
+    def test_a_charge_with_no_model_is_named_in_models_and_counted_once(self):
+        # Seen live: a 202,729-token step carried no model. It is the turn's end billing the rest of the turn that no
+        # step reported, and the Models section left those tokens out without a word about them.
+        d = self.init_run()
+        run(d, "member", "w", "id=agent-w")
+        key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
+        run(d, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-sonnet-5-5")
+        run(d, "account", "%064x" % 2, key, "550", "start:10,400,1400,0")
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            report = f.read()
+        assert "| @w | claude-sonnet-5-5 | 1 |" in report, report
+        assert "| @w | (no model reported) | 1 |" in report, report
+        assert "@w: 1 charge(s) with no model id, 550 tokens in all." in report, report
+        assert "Those tokens are in Usage, counted once; the counts above leave them out." in report, report
+        # One row in Usage for both, and the run's tokens hold them once, not twice.
+        assert "| @w | worker | start | 2 | 20 | 800 | 2,300 | 0 | 1,050 |" in report, report
+        assert saved(d)["usage"]["tokens"][key] == 1050, saved(d)["usage"]["tokens"]
+
     def test_stats_lists_every_run_read_only_and_survives_an_unreadable_one(self):
         runs = [self.init_run("a")]
         old = self.init_run("old")
@@ -3590,7 +3608,7 @@ class BoardRegressions(unittest.TestCase):
                      "## Advisor", "| @w | 3 | 198 | 1 | claude-fable-5-2 | 117,096 | 18,544 | 135,640 |",
                      "| @w | worker | advisor | 1 | 117,096 | 0 | 0 | 18,544 | 135,640 |",
                      "| @coordinator | coordinator | user | 1 | 100 | 700 | 1,000 | 0 | 900 |",
-                     "## Timeline", "`post` seq=1, sender=coordinator", "holds 3 model step(s)"):
+                     "## Timeline", "`post` seq=1, sender=coordinator", "holds 3 step charge(s)"):
             assert part in report, (part, report)
         # A row an older version began has no charge on record for its first reports: it stays an estimate.
         state = saved(d)
