@@ -15,13 +15,15 @@ import signal
 import subprocess
 import tempfile
 import time
-import types
 import typing
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "swarm" / "scripts"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import engine  # noqa: E402
+
+if typing.TYPE_CHECKING:
+    import types
 
 # A fixture's Git commands reach the temporary repository, whatever repository a hook that runs the tests is in.
 # A hermetic global config the runner sets is kept: without it the owner's own hooks and signing reach the fixtures.

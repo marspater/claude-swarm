@@ -19,14 +19,17 @@ import subprocess
 import tempfile
 import threading
 import time
+import typing
 import unittest
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 BOARD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skills", "swarm", "scripts", "board.py")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import engine  # noqa: E402
+
+if typing.TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def saved(d):

@@ -6,6 +6,8 @@ but the main one stays a real process: those tests are about two commands at onc
 process, not per thread. `SWARM_TEST_PROCESSES=1` makes every call a real process, as CI does. verify.py always is
 one: measured, its time is git's, and running it here saved nothing.
 """
+from __future__ import annotations
+
 import contextlib
 import io
 import os
@@ -13,8 +15,10 @@ import subprocess
 import sys
 import threading
 import traceback
-import types
-from typing import List, Sequence
+from typing import TYPE_CHECKING, List, Sequence
+
+if TYPE_CHECKING:
+    import types
 
 SCRIPTS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skills", "swarm", "scripts")
 BOARD = os.path.join(SCRIPTS, "board.py")
