@@ -2107,6 +2107,7 @@ test('F01 & F03: resolveRealPath resolves symlinks left-to-right before .. and a
   expect(actsAsAnother('python3 /p/board.py /repo/link/../.swarm/run-1 post alice hi', 'alice', worker, run1, '/repo')).toContain('own run')
 })
 
+
 test('a board command that names the run folder by its real path is the member\'s own run', () => {
   const run = '/tmp/p/.swarm/demo-20261116-101010', real = '/private/tmp/p/.swarm/demo-20261116-101010'
   const alice = { role: 'worker', id: 'alice-1' } as never
@@ -2631,6 +2632,12 @@ test('a coordinator turn is decided, relayed or noop by the calls that ran, neve
   expect(turnOutcome(['Agent'])).toBe('relayed')
   // a decision outweighs any relay in the same turn
   expect(turnOutcome(['board dispatch', 'board member'])).toBe('decided')
+  // writing the export acted on the run: the 14:38 turn that only turned `export` and `status` was no noop (2026-12-12)
+  expect(turnOutcome(['board export', 'board status'])).toBe('decided')
+  // closing, pruning or binding the run changes it, and so does each action the lists name
+  expect(turnOutcome(['board kill'])).toBe('decided')
+  expect(turnOutcome(['board prune'])).toBe('decided')
+  expect(turnOutcome(['board bind'])).toBe('decided')
   for (const action of DECIDED_ACTIONS.board) expect([action, turnOutcome([`board ${action}`])]).toEqual([action, 'decided'])
   for (const action of DECIDED_ACTIONS.verify) expect([action, turnOutcome([`verify ${action}`])]).toEqual([action, 'decided'])
   // a verify action is not a board action of the same name, nor a tool name a board action
