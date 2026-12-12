@@ -15,7 +15,7 @@ import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES,
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
 import { boardAnswer, boardCommand, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
-import { countRender, forgetRenders, noteRenderCause } from './render-log'
+import { countRender, forgetRenders, invalidateRender, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
 import { turnActions, turnOutcome } from './turns'
@@ -90,7 +90,7 @@ function settledStatuses($: EngineInterface, shown: Swarm, frame: string, isMovi
     const wait = Math.max(50, isMoving ? STATUS_SETTLE_MS : held.at + STATUS_SETTLE_MS - now)
     statusTimer = $.clock.after(wait, () => {
       statusTimer = undefined
-      void $.ui.invalidate('ui.render')
+      invalidateRender($, 'settle')
     })
   }
   return { ...shown, members: shown.members.map(m => held.statuses.has(m.name) ? { ...m, status: held.statuses.get(m.name)! } : m) }
@@ -333,7 +333,7 @@ let isFrosted = false
 function frost($: EngineInterface, frosted: boolean): void {
   if (isFrosted === frosted) return
   isFrosted = frosted
-  $.ui.invalidate('ui.render')
+  invalidateRender($, 'theme')
 }
 // The owned run while it is paused or over budget, and why: its members are refused their next tool call.
 // `isEstimate`: set from the pane's figures as a step crossed the budget, and lifted if the board's count says it did not.
@@ -807,7 +807,7 @@ let isReadingTalk = false
 function closeTalk($: EngineInterface): void {
   if (!talk) return
   talk = undefined
-  $.ui.invalidate('ui.render')
+  invalidateRender($, 'talk')
 }
 // Run by the poller while a conversation is open; the pane is drawn again only when its rows changed.
 async function refreshTalk($: EngineInterface): Promise<void> {
@@ -826,7 +826,7 @@ async function refreshTalk($: EngineInterface): Promise<void> {
     const next = Array.isArray(messages) ? talkRows(messages) : talk
     const changed = next.key !== talk.key
     if (changed || talk.isOver !== isOver) talk = { ...talk, ...next, isOver }
-    if (changed) $.ui.invalidate('ui.render')
+    if (changed) invalidateRender($, 'talk')
   } catch {
     // The next poll reads it again.
   } finally {
@@ -1848,7 +1848,7 @@ async function viewAgent($: EngineInterface, member: Member | undefined): Promis
   if (await isStale()) return true
   talk = { dir, name: member.name, agentId, ...talkRows(messages as readonly SessionMessage[]), more: 0 }
   await update($, tab, current => gen === browseGen && navigation === boardNavigation ? 'members' : current)
-  $.ui.invalidate('ui.render')
+  invalidateRender($, 'talk')
   return true
 }
 
@@ -2255,7 +2255,7 @@ async function refresh($: EngineInterface): Promise<void> {
         if (!sameSnapshot(previous, next)) await update($, swarm, () => next)
         else if (label !== seenLabel) {
           noteRenderCause('clock')
-          void $.ui.invalidate('ui.render')
+          invalidateRender($, 'age')
         }
         seenLabel = label
         seen = key
@@ -4268,7 +4268,7 @@ async function resetView($: EngineInterface): Promise<void> {
   await update($, history, () => null)
   await update($, earlier, () => 0)
   await update($, query, () => '')
-  $.ui.invalidate('ui.render')
+  invalidateRender($, 'browse')
 }
 
 /** Reads a run looked at through the switcher, once: a board or attention report that cannot be read is said to be so. */
@@ -4293,7 +4293,7 @@ async function reloadBrowsed($: EngineInterface): Promise<void> {
   if (dir === undefined) return
   const gen = ++browseGen
   retryingRun = gen
-  $.ui.invalidate('ui.render')
+  invalidateRender($, 'browse')
   try {
     const roster = await $.fs.read(`${dir}/members.json`)
     const next = await readRun($, dir, roster, (JSON.parse(roster) as { closed?: boolean } | null)?.closed === true)
@@ -4303,7 +4303,7 @@ async function reloadBrowsed($: EngineInterface): Promise<void> {
     if (gen === browseGen) $.ui.toast('Swarm could not read this run again.')
   } finally {
     if (retryingRun === gen) retryingRun = 0
-    $.ui.invalidate('ui.render')
+    invalidateRender($, 'browse')
   }
 }
 
@@ -4325,7 +4325,7 @@ async function learnEdges($: EngineInterface, dir: string): Promise<void> {
     // Only for the run still shown, and never over what a step through the runs learned meanwhile.
     if ((await shownSwarm($)).dir !== dir || (runEdge.dir === dir && runEdge.older !== undefined)) return
     runEdge = { dir, older, newer }
-    $.ui.invalidate('ui.render')
+    invalidateRender($, 'edges')
   } catch {
     // The row keeps its steps as controls: a press reads the list again, and says so if it finds nothing.
   }
@@ -4355,7 +4355,7 @@ async function browse($: EngineInterface, step: 1 | 0 | -1): Promise<void> {
       if (!found) {
         runEdge = { ...(runEdge.dir === shownDir ? runEdge : {}), dir: shownDir, [step > 0 ? 'older' : 'newer']: false }
         $.ui.toast(step > 0 ? 'No earlier run in this project.' : 'No later run in this project.')
-        $.ui.invalidate('ui.render')
+        invalidateRender($, 'browse')
         return
       }
       // Whether a run lies further that way is read now, so the end of the history is drawn as no control.
@@ -4372,7 +4372,7 @@ async function browse($: EngineInterface, step: 1 | 0 | -1): Promise<void> {
       }
     }
     if (!browsed) {
-      $.ui.invalidate('ui.render')
+      invalidateRender($, 'browse')
       return
     }
     browsed = undefined
@@ -4712,7 +4712,7 @@ async function showDiff($: EngineInterface, dir: string, seq: number, revision: 
   const sEpoch = sessionEpoch
   const asked = ++diffAsked
   loadingDiffSeq = seq
-  $.ui.invalidate('ui.render')
+  invalidateRender($, 'diff')
   const git = (args: string[]) => $.process.run(['git', '-C', project, ...args], { timeoutMs: 10_000 })
     .catch(error => ({ exitCode: 1, stdout: '', stderr: String(error) }))
   const shape = ['--stat', '--patch', '--no-color', '--no-ext-diff']
@@ -4756,7 +4756,7 @@ async function showDiff($: EngineInterface, dir: string, seq: number, revision: 
   } finally {
     if (asked === diffAsked) {
       loadingDiffSeq = 0
-      $.ui.invalidate('ui.render')
+      invalidateRender($, 'diff')
     }
   }
 }
@@ -4767,14 +4767,14 @@ async function exportRun($: EngineInterface, dir: string): Promise<void> {
   // Its own number: one a session change left running neither ends a newer export's "Exporting…" nor speaks for it.
   const asked = ++exportAsked
   exportingRun = asked
-  $.ui.invalidate('ui.render')
+  invalidateRender($, 'export')
   try {
     const written = await boardCommand($, dir, ['export']).catch(error => ({ exitCode: 1, stdout: '', stderr: String(error) }))
     const path = clean(written.stdout).trim().split('\n').at(-1) ?? ''
     if (exportingRun === asked) $.ui.toast(written.exitCode === 0 && path ? `Swarm wrote ${path}` : `Swarm: ${clean(written.stderr).trim() || 'the board\'s export command failed'}`)
   } finally {
     if (exportingRun === asked) exportingRun = 0
-    $.ui.invalidate('ui.render')
+    invalidateRender($, 'export')
   }
 }
 
@@ -4791,7 +4791,7 @@ function watchBand($: EngineInterface): void {
     isBandWatched = false
     const isShown = (await $.ui.panes().catch(() => [])).some(p => p.id === PANE && p.isShown && p.isPlaced)
     if (isShown) watchBand($)
-    else $.ui.invalidate('ui.render')
+    else invalidateRender($, 'band')
   })
 }
 
@@ -6457,7 +6457,7 @@ export const register: Register = on => {
     runEdge = { dir: '' }
     edgesAsked = ''
     const result = await next(e)
-    await $.ui.invalidate('ui.render')
+    invalidateRender($, 'open')
     return result
   })
   on('ui.close', { id: PANE }, async ($, e, next) => {
@@ -6468,7 +6468,7 @@ export const register: Register = on => {
     talk = undefined  // nothing reads a conversation behind a closed pane
     await stop($)
     await stopLive($)
-    await $.ui.invalidate('ui.render')
+    invalidateRender($, 'close')
     return result
   })
 
@@ -6916,7 +6916,7 @@ export const register: Register = on => {
       const page = Math.min(rows, 12)
       const visibleEdges = sorted.slice(0, page * routePages)
       const unseen = sorted.length - visibleEdges.length
-      const showPages = (pages: number) => { routePages = pages; $.ui.invalidate('ui.render') }
+      const showPages = (pages: number) => { routePages = pages; invalidateRender($, 'pages') }
       const most = [...edges.values()].reduce((max, count) => Math.max(max, count), 1)
       const maxDigits = Math.max(1, ...visibleEdges.map(([, c]) => String(c).length))
       return edges.size === 0 ? (
@@ -6981,7 +6981,7 @@ export const register: Register = on => {
             onPress: async () => {
               const navigation = ++boardNavigation
               loadingHistory = navigation
-              $.ui.invalidate('ui.render')
+              invalidateRender($, 'history')
               try {
                 const loaded = await boardCommand($, shown.dir, ['show', `--before=${before}`, '--json']).catch(() => undefined)
                 if ((await shownSwarm($)).dir !== shown.dir || navigation !== boardNavigation) return
@@ -6991,7 +6991,7 @@ export const register: Register = on => {
                 await update($, expanded, current => navigation === boardNavigation ? 0 : current)
               } finally {
                 if (loadingHistory === navigation) loadingHistory = 0
-                $.ui.invalidate('ui.render')
+                invalidateRender($, 'history')
               }
             },
           })}
@@ -7503,7 +7503,7 @@ export const register: Register = on => {
                 onPress: () => {
                   // By what it shows, not by identity: a poll since this was drawn may have put a new object in its place.
                   if (talk && talk.dir === open.dir && talk.agentId === open.agentId) talk = { ...talk, more: talk.more + 6 }
-                  $.ui.invalidate('ui.render')
+                  invalidateRender($, 'talk')
                 },
               })}
             </Box>
@@ -7921,7 +7921,7 @@ export const register: Register = on => {
           })}
           {source !== undefined && GraphRouteList($, e, {
             listed: routesListed,
-            onToggle: () => { routesListed = !routesListed; routePages = 1; $.ui.invalidate('ui.render') },
+            onToggle: () => { routesListed = !routesListed; routePages = 1; invalidateRender($, 'routes') },
             content: routeList(isExpanded, hidden, post.seq),
           })}
           {GraphMembersStrip($, e, {
@@ -8025,7 +8025,7 @@ export const register: Register = on => {
                 {pillButton($, e, {
                   key: 'title-more',
                   label: titleOpen === shown.dir ? 'Show less of the title' : 'Show the whole title',
-                  onPress: () => { titleOpen = titleOpen === shown.dir ? '' : shown.dir; $.ui.invalidate('ui.render') },
+                  onPress: () => { titleOpen = titleOpen === shown.dir ? '' : shown.dir; invalidateRender($, 'title') },
                 })}
               </Box>
             )}
