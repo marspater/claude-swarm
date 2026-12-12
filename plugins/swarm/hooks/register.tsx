@@ -1505,9 +1505,9 @@ async function coordinatorBash($: EngineInterface, command: string, checkout: st
   const cwd = (await $.session.cwd().catch(() => '')) || checkout
   const writes = bashWriteTargets(command, cwd, tmpDir ?? '')
   // An init through a variable of the line holds the board script, which this reader cannot spell: it writes a run, not
-  // a project file, and it is read here for what it is. Nothing else the line hides is excused by it: a script it reads,
-  // a target it cannot name, or a Git variable stays refused, and an init merely printed beside one excuses none of it.
-  const isBoardInit = isInit && writes.unreadable && !writes.targets.length && !writes.hiddenWrite
+  // a project file, and it is read here for what it is. Only when it is the whole of what the line hides: `heldInit` is
+  // cleared by a second such statement and by any neighbour unnamed or unreadable (`$TOOL commit -am x` beside it).
+  const isBoardInit = isInit && writes.heldInit === true && !writes.targets.length
   if (writes.unnamed && !isBoardInit) {
     return `Swarm: the coordinator's Bash command defines, or hides, the command it runs (\`alias\`, \`eval\`, \`bash -c "$X"\`), so the files it writes cannot be read. Nothing in it ran. Type the commands themselves. ${COORDINATOR_EDIT_INSTEAD}`
   }

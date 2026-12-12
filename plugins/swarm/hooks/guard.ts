@@ -2,7 +2,7 @@
 // as the shell runs it. Needs the engine only for the file system and git.
 import type { EngineInterface } from 'claude-code'
 
-import { ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMAND_CAP, COMMITTING, isOverlong, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, QUOTED_CHAR, QUOTED_LITERALS, guardedQuoteEnd, RUNNERS, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, suCommand, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
+import { ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMAND_CAP, COMMITTING, heldBoardNames, isOverlong, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, QUOTED_CHAR, QUOTED_LITERALS, guardedQuoteEnd, RUNNERS, runsHeldInitStatement, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, suCommand, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
 import { pathCovers, type Roster } from './roster'
 
 export function normalizePath(p: string): string {
@@ -2494,23 +2494,35 @@ function changesDir(stmt: Statement): boolean {
  * `hiddenWrite`: the line is `unreadable` for a reason no unnamed command explains (a file the shell reads, a target read
  * from a variable, a Git variable or a `TMPDIR` set on the line, a script it cannot read at all), so an init held in a
  * variable of the line is no excuse for it.
+ * `heldInit`: the line is `unreadable` for nothing but the one board `init` it holds in a variable of the line, which
+ * writes a run rather than a project file: exactly one such statement and the substitution it runs in, every other
+ * statement of the line named and readable. The exception excuses that invocation alone, never a neighbour.
  */
 export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
-  { targets: string[]; unreadable: boolean; trees?: string[]; folders?: string[]; names?: string[]; byGit?: true; unnamed?: UnnamedCommand; hiddenWrite?: true } {
+  { targets: string[]; unreadable: boolean; trees?: string[]; folders?: string[]; names?: string[]; byGit?: true; unnamed?: UnnamedCommand; hiddenWrite?: true; heldInit?: true } {
   const scripts = scriptsRun(command)
   const top = scanShell(command)
+  const held = heldBoardNames(command)
+  const isHeldInit = (stmt: Statement): boolean => held.length > 0 && runsHeldInitStatement(stmt, held)
+  // The statement the init runs in, and a statement that is nothing else than the substitution holding it (`R=$(… init …)`).
+  const holdsInit = (stmt: Statement): boolean => held.length > 0 && (stmt.inner ?? []).some(body => scanShell(body).some(isHeldInit))
   const led = leadingFolders(top, cwd, tmpDir)
   const rest = top.slice(led.lead)
   const nested = scripts.slice(1).filter(script => script !== UNREAD).flatMap(scanShell)
   // Fail closed: one change of folder this does not follow, and no relative target is known.
   const isLost = [...rest, ...nested].some(changesDir)
-  const found = [...led.found]
+  // Each statement with what it writes, so the one held init can be told from the neighbours it is no excuse for.
+  const pieces: { written: Written; init: boolean; holds: boolean }[] = led.found.map(written => ({ written, init: false, holds: false }))
+  const addPiece = (stmt: Statement, written: Written): void => {
+    pieces.push({ written, init: isHeldInit(stmt), holds: holdsInit(stmt) })
+  }
   let dirs = led.dirs
   for (const stmt of rest) {
-    found.push(statementWrites(stmt, isLost ? NOWHERE : dirs, tmpDir))
+    addPiece(stmt, statementWrites(stmt, isLost ? NOWHERE : dirs, tmpDir))
     if (stmt.next !== '&&' && stmt.next !== '|') dirs = capped(new Set([...dirs, ...led.failed]))
   }
-  nested.forEach(stmt => found.push(statementWrites(stmt, isLost ? NOWHERE : led.everywhere, tmpDir)))
+  nested.forEach(stmt => addPiece(stmt, statementWrites(stmt, isLost ? NOWHERE : led.everywhere, tmpDir)))
+  const found = pieces.map(piece => piece.written)
   const targets = [...new Set(found.flatMap(f => f.targets))]
   const trees = [...new Set(found.flatMap(f => f.trees))]
   // A command that sets TMPDIR writes wherever it says; a git command's operands, wherever a Git variable named in any
@@ -2531,9 +2543,14 @@ export function bashWriteTargets(command: string, cwd: string, tmpDir = ''):
   const folders = only(found.flatMap(f => f.folders))
   const names = only(found.flatMap(f => f.names))
   const unnamed = found.find(f => f.unnamed)?.unnamed
+  // One held init excuses what it hides only where it is all the line hides: a second such statement, or any neighbour
+  // unnamed or unreadable besides the substitution it runs in, is a write this cannot place beside it.
+  const heldInit = pieces.filter(piece => piece.init).length === 1 && !hidesWrites &&
+    !pieces.some(piece => !piece.init && !piece.holds && (piece.written.unreadable || piece.written.unnamed))
   return {
     targets, unreadable, ...(trees.length ? { trees } : {}), ...(folders.length ? { folders } : {}), ...(names.length ? { names } : {}),
     ...(byGit ? { byGit } : {}), ...(unnamed ? { unnamed } : {}), ...(hidesWrites ? { hiddenWrite: true as const } : {}),
+    ...(heldInit ? { heldInit: true as const } : {}),
   }
 }
 

@@ -1558,18 +1558,29 @@ function interpreterLaunch(words: readonly string[], k: number, file: string, st
   return !after.some(word => !word.startsWith('-')) && namesPart(stdin, file) ? RUN_OTHER : undefined
 }
 
+// An assignment of the board's script to a name: `S=/p/board.py`, `S="/p/scripts/board.py"`.
+const HELD_BOARD_SCRIPT = /(?:^|[\s;&|(])([A-Za-z_]\w*)=(?:"[^"\n]*board\.py[^"\n]*"|'[^'\n]*board\.py[^'\n]*'|[^\s"';&|]*board\.py)(?=[\s;&|]|$)/g
+
+/** The names COMMAND gives the board script, which a later `$NAME … init …` of the line runs. */
+export function heldBoardNames(command: string): string[] {
+  return [...command.matchAll(HELD_BOARD_SCRIPT)].map(match => match[1]!)
+}
+
+/** Whether STMT runs one of HELD, the names of the line that hold the board script, with `init` after it. */
+export function runsHeldInitStatement(stmt: Statement, held: readonly string[]): boolean {
+  const words = shellWords(unwrap(stmt.text).text)
+  const at = words.findIndex(word => held.some(name => word === `$${name}` || word === `\${${name}}`))
+  // The variable is what runs: first, or after a launcher and its options. `echo $S init` runs echo.
+  const isRun = at === 0 || (at > 0 && /^(?:\S*\/)?(?:python3?(?:\.\d+)?|uv)$/.test(words[0]!) &&
+    words.slice(1, at).every(word => word === 'run' || word.startsWith('-')))
+  // `board.py DIR ACTION`: the action is the second word after the script, so `status init` or a post saying init is no init.
+  return isRun && words[at + 2] === 'init'
+}
+
 /** Whether a statement runs a variable that holds the board script, with `init` after it: `S=…/board.py; python3 $S <run> init …`. */
 export function runsHeldInit(command: string): boolean {
-  const held = [...command.matchAll(/(?:^|[\s;&|(])([A-Za-z_]\w*)=(?:"[^"\n]*board\.py[^"\n]*"|'[^'\n]*board\.py[^'\n]*'|[^\s"';&|]*board\.py)(?=[\s;&|]|$)/g)].map(match => match[1])
-  return held.length > 0 && scanShell(command).some(({ text }) => {
-    const words = shellWords(unwrap(text).text)
-    const at = words.findIndex(word => held.some(name => word === `$${name}` || word === `\${${name}}`))
-    // The variable is what runs: first, or after a launcher and its options. `echo $S init` runs echo.
-    const isRun = at === 0 || (at > 0 && /^(?:\S*\/)?(?:python3?(?:\.\d+)?|uv)$/.test(words[0]!) &&
-      words.slice(1, at).every(word => word === 'run' || word.startsWith('-')))
-    // `board.py DIR ACTION`: the action is the second word after the script, so `status init` or a post saying init is no init.
-    return isRun && words[at + 2] === 'init'
-  })
+  const held = heldBoardNames(command)
+  return held.length > 0 && scanShell(command).some(stmt => runsHeldInitStatement(stmt, held))
 }
 
 /**

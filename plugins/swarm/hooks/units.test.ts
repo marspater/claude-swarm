@@ -2419,6 +2419,25 @@ test('a held board script starts a run only when its own action is init', () => 
     'S=/p/board.py; python3 $S /project/.swarm/next post coordinator "init"', 'S=/p/board.py; echo $S x init']) expect(runsHeldInit(command), command).toBe(false)
 })
 
+test('a held init is read as one only where it is the whole of what the line hides', () => {
+  // The lone held init, single-statement and chained: the exception is for it, and it excuses nothing else.
+  for (const command of ['R=/p/board.py; $R /project/.swarm/x init t', 'R=/p/board.py && $R /project/.swarm/x init t',
+    'R=/p/board.py\npython3 $R /project/.swarm/x init t', 'R=/p/board.py; R=$(python3 $R /project/.swarm/x init t)']) {
+    expect([command, writesOf(command, '/project').heldInit], command).toEqual([command, true])
+  }
+  // A neighbour the line names only when it runs (a commit, a hidden write, a second init) is no excuse: the held init
+  // rides it no longer.
+  for (const command of ['TOOL=git\nR=/p/board.py\n$TOOL commit -am "x"\n$R /project/.swarm/x init t',
+    'R=/p/board.py; $R /project/.swarm/x init t; $WRITE /project/src/a.ts',
+    'R=/p/board.py; $R /project/.swarm/x init t; $R /project/.swarm/y init u',
+    'R=/p/board.py; $R /project/.swarm/x init t\necho x > $OUT/ok.log']) {
+    expect([command, writesOf(command, '/project').heldInit], command).toEqual([command, undefined])
+  }
+  // No held init at all, and a line that hides nothing, are no exception either.
+  expect(writesOf('R=/p/board.py; $R /project/.swarm/x status', '/project').heldInit).toBeUndefined()
+  expect(writesOf('python3 /p/board.py /project/.swarm/x init t', '/project').heldInit).toBeUndefined()
+})
+
 test('SHELL-2: a sleep beside a process lookup is no wait unless a loop depends on the lookup', () => {
   for (const once of ['sleep 30; pgrep -u me -f xcodebuild', 'sleep 1; pgrep --uid 1000 -f xcodebuild', 'sleep 2 && pgrep -fl xcodebuild | head -1']) {
     expect(waitsOnLooseMatch(once), once).toBe(false)
