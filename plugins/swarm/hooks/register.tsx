@@ -1206,7 +1206,11 @@ const APPROVAL_FAILED = {
   close: { lead: 'the run was not closed: ', silent: 'the run was not closed, and the board gave no reason. Ask the coordinator why.' },
 } as const satisfies Record<'accept' | 'close', { lead: string; silent: string }>
 const REST_CLOSE = { user: ' · /swarm-approve close when done', coordinator: ' · ask the coordinator to close it when done', preapproved: '' } as const satisfies Record<Policy['close'], string>
-/** The member a write is checked for: its call, its roster entry, the roster, and the folder its session is in. */
+/**
+ * The member a write is checked for: its call, its roster entry, the roster, the project's folder and the folder its
+ * shell is in. Only a relative path is read from the shell's folder: a `cd` in any command moves it, and the claims
+ * are named from the project's.
+ */
 interface Writer {
   readonly call: MemberCall
   readonly name: string
@@ -1215,6 +1219,7 @@ interface Writer {
   readonly isIsolated: boolean
   readonly isShared: boolean
   readonly cwd: string
+  readonly root: string
 }
 /** One file a member writes: RAW as the call names it, VIA_BASH for a target read off a Bash command, IS_TREE for a whole folder, IS_NAME for a name that is removed. */
 interface WriteTarget { readonly raw: string; readonly viaBash?: boolean; readonly isTree?: boolean; readonly isName?: boolean }
@@ -1445,10 +1450,13 @@ async function checkMemberWritePath($: EngineInterface, who: Writer, target: Wri
   const isTree = Boolean(target.isTree)
   const normCwd = normalizePath(who.cwd)
   const realCwd = await resolveRealPath($, normCwd)
+  // The project's folder, which a shell `cd` does not move: the claims are named from it.
+  const normRoot = who.root ? normalizePath(who.root) : normCwd
+  const realRoot = normRoot === normCwd ? realCwd : await resolveRealPath($, normRoot)
   const realTarget = await resolveWritten($, target.raw.startsWith('/') ? target.raw : `${realCwd}/${target.raw}`, Boolean(target.isName))
   // A tree that holds the shell's folder holds the run folder too: `rm -rf .`, `rm -rf ..`, `rm -rf /`.
-  if (isTree && (realTarget === '/' || pathWithin(realTarget, realCwd) !== undefined)) return { deny: swarmDenial(who.member) }
-  const place = { normCwd, realCwd, realTarget }
+  if (isTree && (realTarget === '/' || pathWithin(realTarget, realCwd) !== undefined || pathWithin(realTarget, realRoot) !== undefined)) return { deny: swarmDenial(who.member) }
+  const place = { normCwd: normRoot, realCwd: realRoot, realTarget }
   const found = await locateTarget($, place, who.isIsolated)
   if (!found) return {}
   if (isTree && pathCovers(found.rel, WORKTREES_DIR)) {
@@ -1560,13 +1568,14 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
   if (call.tool === 'Edit' || call.tool === 'Write' || call.tool === 'NotebookEdit') {
     const rawTarget = call.target
     const cwd = (await $.session.cwd().catch(() => '')) || checkout
+    const root = await sessionRoot($)
     if (isIsolated && rawTarget && !pathsLogged.has(call.agentId)) {
       // Once a member: the path and the folder as the host gives them to this hook for a member in its own worktree.
       // Not known on 2026-11-26; a relative path is read from the session's folder below, and so refused.
       pathsLogged.add(call.agentId)
       logEvent($, activeDir, 'edit-path', { member: memberName, target: rawTarget.slice(0, 300), cwd })
     }
-    return checkMemberWritePath($, { call, name: memberName, member, members, isIsolated, isShared, cwd }, { raw: rawTarget })
+    return checkMemberWritePath($, { call, name: memberName, member, members, isIsolated, isShared, cwd, root }, { raw: rawTarget })
   } else if (call.tool === 'Bash') {
     if (isOverlong(command)) return { deny: OVERLONG_DENIAL }
     // init prints the folder's real path when the command named it from the shell's folder, and the members type that.
@@ -1580,6 +1589,8 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
     }
     const cwd = (await $.session.cwd().catch(() => '')) || checkout
     if (cwd) {
+      // A `cd` in any command moves the shell's folder: the claims stay named from the project's.
+      const root = await sessionRoot($)
       const shellCwd = isIsolated ? await isolatedShellCwd($, cwd, member.id ?? call.agentId) : cwd
       // `$TMPDIR` is resolved like any path: a link under it may lead into the checkout. Bash children inherit this TMPDIR.
       let tmpDir: string | undefined = ''

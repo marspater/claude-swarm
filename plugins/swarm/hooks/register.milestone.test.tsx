@@ -1939,7 +1939,8 @@ test('isolated member relative Bash writes resolve against its own worktree when
   await settle(clock, $)
   expect((await toolCall($, { tool: 'Bash', agentId: 'bob-1', command: 'touch src/bob/b.ts' })).deny).toBeUndefined()
   expect((await toolCall($, { tool: 'Bash', agentId: 'bob-1', command: 'touch src/alice/b.ts' })).deny).toContain('--ask --needs=src/alice/b.ts')
-  expect((await toolCall($, { tool: 'Bash', agentId: 'bob-1', command: 'touch /project/.claude/worktrees/lead/src/bob/b.ts' })).deny).toContain('isolated to its own worktree')
+  // The lead's worktree is read from the project now, not from the shell: it is another member's worktree.
+  expect((await toolCall($, { tool: 'Bash', agentId: 'bob-1', command: 'touch /project/.claude/worktrees/lead/src/bob/b.ts' })).deny).toContain('an isolated member edits only its own')
 })
 
 for (const [window, fireAt] of [[200_000, 150_000], [1_000_000, 180_000]] as const) {

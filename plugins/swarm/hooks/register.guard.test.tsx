@@ -3663,3 +3663,26 @@ test('a member whose run or roster cannot be read is refused, not passed as an o
   expect(['member bash', bash.deny ?? '']).toEqual(['member bash', expect.stringContaining("could not read the run's roster")])
   expect(['ordinary agent', await edit('x1')]).toEqual(['ordinary agent', ''])
 })
+
+test('A2: a shell cd into the run folder does not move the claim base', async ($, on) => {
+  const roster = JSON.stringify({ title: 'Team', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
+  } })
+  // The coordinator's own `cd .swarm/<run>` moved the shell's folder; the project's stays where the session started.
+  const { answer, board } = owning(on, {
+    board: () => '', roster: () => roster, cwd: () => OWNED, root: () => '/project',
+    exists: path => path === '/project/.git',
+  })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const edit = async (file_path: string) => (await toolCall($, { tool: 'Edit', file_path, old_string: 'a', new_string: 'b', agentId: 'alice-1' })).deny
+  expect(await edit('/project/src/alice/a.ts')).toBeUndefined()
+  expect(await edit('/project/src/bob/b.ts')).toContain('not "src/bob/b.ts"')
+  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', command, agentId: 'alice-1' })).deny
+  expect(await bash('echo x > /project/src/alice/a.ts')).toBeUndefined()
+  expect(await bash('echo x > /project/src/bob/b.ts')).toContain('not "src/bob/b.ts"')
+})
