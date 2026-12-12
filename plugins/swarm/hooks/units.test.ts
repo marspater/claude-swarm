@@ -2107,6 +2107,35 @@ test('F01 & F03: resolveRealPath resolves symlinks left-to-right before .. and a
   expect(actsAsAnother('python3 /p/board.py /repo/link/../.swarm/run-1 post alice hi', 'alice', worker, run1, '/repo')).toContain('own run')
 })
 
+test('a run folder typed from $PWD is read when the rest of it is literal, and the part that is not is named', () => {
+  const worker = { role: 'worker' as const, last_read_seq: 0 }
+  const verifier = { role: 'verifier' as const, last_read_seq: 0 }
+  const run1 = '/repo/.swarm/run-1'
+  // the shell's own folder plus a literal path is this member's own run, quoted either way
+  for (const dir of ['"$PWD/.swarm/run-1"', '"${PWD}/.swarm/run-1"', '$PWD/.swarm/run-1']) {
+    const command = `python3 /p/board.py ${dir} read alice`
+    expect([command, actsAsAnother(command, 'alice', worker, run1, '/repo')]).toEqual([command, undefined])
+  }
+  expect(actsAsAnother('python3 /p/verify.py "$PWD/.swarm/run-1" /repo test cand1 vera', 'vera', verifier, run1, '/repo')).toBeUndefined()
+  // an unknown word in it is refused, and the refusal names that word rather than the whole folder
+  const unknown = 'python3 /p/board.py "$PWD/$B" show'
+  expect(actsAsAnother(unknown, 'alice', worker, run1, '/repo')).toContain('"$B" in it cannot be read')
+  expect(actsAsAnother(unknown, 'alice', worker, run1, '/repo')).toContain('$PWD/<path> from the shell\'s own folder')
+  // a plain run folder that is not the member's own run is still refused the way it was
+  expect(actsAsAnother('python3 /p/board.py /repo/.swarm/run-2 read alice', 'alice', worker, run1, '/repo'))
+    .toBe(`the board's read targets "/repo/.swarm/run-2", and @alice may only access its own run, typed as its absolute path (${run1})`)
+  // a glob, a substitution or `~` beside $PWD is no literal path, and each is refused by its own part
+  for (const [dir, part] of [['"$PWD/.swarm/run-*"', 'run-*'], ['"$PWD/$(cat f)/x"', '$(cat f)'], ['"~/.swarm/run-1"', '~']]) {
+    const command = `python3 /p/board.py ${dir} show`
+    expect([dir, actsAsAnother(command, 'alice', worker, run1, '/repo')]).toEqual([dir, expect.stringContaining(`"${part}" in it cannot be read`)])
+  }
+  // without the session's folder, or after a `cd`, $PWD is no path this can read
+  expect(actsAsAnother('python3 /p/board.py "$PWD/.swarm/run-1" read alice', 'alice', worker, run1)).toContain('"$PWD" in it cannot be read')
+  expect(actsAsAnother('cd /other; python3 /p/board.py "$PWD/.swarm/run-1" read alice', 'alice', worker, run1, '/repo'))
+    .toContain('"$PWD" in it cannot be read')
+  // a verify command names the part too
+  expect(actsAsAnother('python3 /p/verify.py "$PWD/$B" /repo test cand1 vera', 'vera', verifier, run1, '/repo')).toContain('"$B" in it cannot be read')
+})
 
 test('a board command that names the run folder by its real path is the member\'s own run', () => {
   const run = '/tmp/p/.swarm/demo-20261116-101010', real = '/private/tmp/p/.swarm/demo-20261116-101010'

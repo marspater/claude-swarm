@@ -2264,6 +2264,9 @@ test('F03: cross-run board.py and verify.py commands are refused even when membe
   expect((await toolCall($, { tool: 'Bash', command: `${relative} iso`, agentId: 'iso-1' })).deny).toContain('own run')
   expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read iso`, agentId: 'iso-1' })).deny).toBeUndefined()
   expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${RUN2}" post alice "hi"`, agentId: 'alice-1' })).deny).toContain('own run')
+  // the same run folder typed from the shell's own folder is her own run; an unknown word in it is refused by name
+  expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "$PWD/.swarm/demo-20261116-101010" read alice`, agentId: 'alice-1' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', command: 'python3 /p/board.py "$PWD/$B" show', agentId: 'alice-1' })).deny).toContain('"$B" in it cannot be read')
   expect((await toolCall($, { tool: 'Bash', command: 'python3 /p/board.py .swarm/other-20261126-100000 read alice', agentId: 'alice-1' })).deny).toContain('own run')
   expect((await toolCall($, { tool: 'Bash', command: `python3 /p/verify.py "${RUN2}" /project test cand1 vera`, agentId: 'vera-1' })).deny).toContain('own run')
   expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" post alice "hi"`, agentId: 'alice-1' })).deny).toBeUndefined()

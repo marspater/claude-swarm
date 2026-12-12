@@ -1246,12 +1246,20 @@ function globNames(word: string, file: string): boolean {
   }
 }
 
+// The shell's own folder, the one path a session knows: filled in where a run folder is typed from it.
+const PWD_REF = /\$\{PWD\}|\$PWD(?![A-Za-z0-9_])/g
+// A part of a run folder no reading fills in: a variable, a substitution, a glob, or `~`'s home folder.
+const UNREADABLE_PART = /[$`*?[\]~]/
+/** The first part of DIR this cannot read as typed, or undefined when every part of it is literal. */
+function unreadablePart(dir: string): string | undefined {
+  return dir.split('/').find(part => UNREADABLE_PART.test(part))
+}
+
 /**
  * Why a member's Bash command acts as another or as the coordinator, or undefined. Read off every script the command
  * runs (its substitutions, `sh -c`, `eval`), through `cd …&&`, env prefixes and python's flags. A board or verify
  * command whose subcommand or name a variable, a substitution or a wrapper hides is refused, not guessed.
- */
-export function actsAsAnother(
+ */export function actsAsAnother(
   command: string,
   name: string,
   member: Roster[string],
@@ -1280,13 +1288,30 @@ export function actsAsAnother(
       // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5BA-BE-Za-hj-z%5D%2A%5BCDi%5D.%2A%7C--chdir%28%3F%3A%3D.%2A%29%3F%7C--login%29%24&flags=gm&testString=-uC%2Ftmp%0A--chdir%3D%2Ftmp%0A-u
       before.some(word => /^(?:-[A-BE-Za-hj-z]*[CDi].*|--chdir(?:=.*)?|--login)$/.test(word))
   })
+  // `$PWD` is the shell's own folder, which the session knows. After a `cd` or a wrapper's folder flag it is no
+  // longer that folder, so the word stays as typed and is refused below.
+  const fillPwd = (rawDir: string): string => (cwd && !hasChdir ? rawDir.replaceAll(PWD_REF, () => cwd) : rawDir)
   const resolveTargetDir = (rawDir: string | undefined): string | undefined => {
     if (!rawDir) return undefined
-    // Reject parent traversal after a non-`..` segment (symlink/../target can resolve differently from lexical normalization).
-    if (/(?:^|\/)(?!\.\.(?:\/|$))[^/]+\/\.\.(?:\/|$)/.test(rawDir)) return undefined
-    if (rawDir.startsWith('/')) return normalizePath(rawDir)
+    const filled = fillPwd(rawDir)
+    // Every other part must be literal: a run folder read through a variable, a substitution, a glob or `~` is not
+    // this member's run whatever it resolves to.
+    if (unreadablePart(filled)) return undefined
+    // Reject parent traversal after a non-.. segment (symlink/../target can resolve differently from lexical normalization).
+    if (/(?:^|\/)(?!\.\.(?:\/|$))[^/]+\/\.\.(?:\/|$)/.test(filled)) return undefined
+    if (filled.startsWith('/')) return normalizePath(filled)
     if (!cwd || hasChdir) return undefined
-    return normalizePath(`${cwd}/${rawDir}`)
+    return normalizePath(`${cwd}/${filled}`)
+  }
+  // The run-folder refusal, naming the part of it this could not read: `$PWD/.swarm/<run>` is one run folder, and
+  // `$PWD/$B` is that with an unknown word in it, so the member is told which one it typed.
+  const ownRunDenial = (what: string, dir: string | undefined): string => {
+    const allowed = `@${name} may only access its own run, typed as its absolute path (${canonicalAuth})`
+    const part = unreadablePart(dir === undefined ? '' : fillPwd(dir))
+    if (part) {
+      return `${what} targets "${dir}", and "${part}" in it cannot be read: ${allowed}, or as $PWD/<path> from the shell's own folder`
+    }
+    return `${what} targets "${dir ?? '?'}", and ${allowed}`
   }
   for (const { text, script, unread: isUnread } of statements) {
     // A substitution that never closes runs what this cannot list.
@@ -1321,7 +1346,7 @@ export function actsAsAnother(
     if (call && launches(words, 'board.py', command) === 'other') return unread('board')
     if (call) {
       if (canonicalAuth && !authorized.has(resolveTargetDir(call.dir) ?? '')) {
-        return `the board's ${call.action} targets "${call.dir}", and @${name} may only access its own run, typed as its absolute path (${canonicalAuth})`
+        return ownRunDenial(`the board's ${call.action}`, call.dir)
       }
       if (MEMBER_READS.has(call.action)) continue
       const own = isVerifier ? VERIFIER_OWN.has(call.action) : MEMBER_OWN.has(call.action) && !VERIFIER_ONLY.has(call.action)
@@ -1341,7 +1366,7 @@ export function actsAsAnother(
     if (action === 'checks') return VERIFY_CHECKS_DENIAL
     if (action === undefined || !['prepare', 'test', 'accept', 'commit', 'recover-index'].includes(action)) return unread('verify')
     if (canonicalAuth && !authorized.has(resolveTargetDir(verifyDir) ?? '')) {
-      return `verify.py ${action} targets "${verifyDir ?? '?'}", and @${name} may only access its own run, typed as its absolute path (${canonicalAuth})`
+      return ownRunDenial(`verify.py ${action}`, verifyDir)
     }
     // A verifier tests a candidate under its own name; preparing, accepting and committing candidates is the coordinator's.
     let tester: string | undefined
