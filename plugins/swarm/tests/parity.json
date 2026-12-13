@@ -1875,7 +1875,7 @@
   {"post": {"seq": 4, "agent": "v", "text": "ok", "outcome": "pass", "ask": false}, "expect": "VERIFIED"}
  ],
  "causes": ["compile", "unit", "integration", "seam", "hygiene", "spec-miss", "design", "review", "infra"],
- "decided_actions": {"board": ["init", "member", "limit", "replace", "confirm", "pause", "resume", "retry", "close", "post", "grant", "handover", "milestone", "checks"], "verify": ["prepare", "accept", "commit"]},
+ "decided_actions": {"board": ["init", "member", "limit", "replace", "confirm", "pause", "resume", "retry", "close", "kill", "prune", "bind", "post", "grant", "handover", "milestone", "checks", "export"], "verify": ["prepare", "accept", "commit"]},
  "relayed_actions": {"board": ["dispatch"], "tools": ["SendMessage", "Agent"]},
  "brief": [
   {"post": {"seq": 1, "agent": "coordinator", "text": "@w fix the lexer", "ask": false, "brief": "w"}, "expect": "w"},

@@ -4088,6 +4088,194 @@ def refusal_lines(log, cell):
 
 DETAIL_COLUMNS = ("Steps", "Fresh input", "Cache writes", "Cache reads", "Output")
 
+# What the hooks write on an advisor call whose charge they could not read (register.tsx `advised`): `usage: not
+# reported` from 0.4.13 on, and the reason among these four from 0.6.4 on.
+ADVISOR_UNREPORTED = "not reported"
+# Why an advisor call was charged nothing of its own. `own`: the advisor answered on a model its member ran on itself,
+# and the host keys usage by model id, so the two share one entry and no figure of the advisor's can be told apart.
+# `host`: the host reported no per-agent usage at all. `advisor` and `member`: one side's model id was unknown, so no
+# entry could be read for it. `legacy`: a record from before 0.6.4, which stated no reason.
+ADVISOR_OWN, ADVISOR_HOST, ADVISOR_MODEL, ADVISOR_MEMBER, ADVISOR_LEGACY = "own", "host", "advisor", "member", "legacy"
+ADVISOR_REASONS = {
+    "same model as the member": ADVISOR_OWN,
+    "host reported none": ADVISOR_HOST,
+    "advisor model unknown": ADVISOR_MODEL,
+    "member model unknown": ADVISOR_MEMBER,
+}
+# What the Advisor row's Charged cell says when the run bears nothing for the calls: the reason of its first one, since
+# the row holds one cell and the notes below name every reason a call of that member's had.
+ADVISOR_CELLS = {
+    ADVISOR_OWN: "counted in its own model's total",
+    ADVISOR_HOST: "charge not reported by the host",
+    ADVISOR_MODEL: "advisor model unknown",
+    ADVISOR_MEMBER: "the member's own model unknown",
+    ADVISOR_LEGACY: "charge not reported by the host",
+}
+
+
+def advisor_gap(entry, own_models):
+    """Why an advisor CALL carries no charge of its own: one of ADVISOR_OWN, ADVISOR_HOST, ADVISOR_MODEL,
+    ADVISOR_MEMBER or ADVISOR_LEGACY, or None for a call that failed or a record that states nothing about a charge.
+    The reason is read where the hooks wrote one (0.6.4 on); a record from before it carries only `usage`, read the way
+    that version meant it: the advisor's model among the ones its member itself ran on puts both in one entry, else no
+    figure of the call's can be read."""
+    if entry.get("error"):
+        return None
+    reason = entry.get("reason")
+    if isinstance(reason, str) and reason in ADVISOR_REASONS:
+        return ADVISOR_REASONS[reason]
+    if entry.get("usage") != ADVISOR_UNREPORTED:
+        return None
+    # A model the record stored as anything but a string names no model of the member's: it falls to the old sentence
+    # rather than raising on the membership test, which would take every later export of the run with it.
+    model = entry.get("model")
+    return ADVISOR_OWN if isinstance(model, str) and model in own_models else ADVISOR_LEGACY
+
+
+def advisor_own_models(own, keys):
+    """The models a member is known to have run on itself, off the roster's `ownModels`: its reports that were not the
+    advisor's, summed over a member that restarted on a new address. A record from before that field kept none, and no
+    model of a run's is evidence in it either way: its legacy calls keep the host-gap sentence rather than claim a merge
+    nothing in the run shows."""
+    return {model for key in keys for model in (own.get(key) if isinstance(own.get(key), dict) else ())}
+
+
+def advisor_total(entries, *fields):
+    """The advisor's counts as its step records hold them, each field summed over the entries that carry it."""
+    return sum(entry[field] for entry in entries for field in fields if type(entry.get(field)) is int)
+
+
+def advisor_note(gap, name, count, models):
+    """One reason, in words a user can act on: what the run did not charge, why, and what makes a later call charged."""
+    if gap == ADVISOR_OWN:
+        return ("- %d call(s) by @%s carry no charge of their own: the advisor answered on %s, the model @%s itself ran on, "
+                "and the host keeps both in that model's one usage entry, so the advisor's tokens cannot be billed apart. "
+                "Point the advisor at another model (the advisorModel setting) and its calls are charged."
+                % (count, name, models or "the member's own model", name))
+    if gap == ADVISOR_HOST:
+        return ("- %d call(s) by @%s carry no usage: the host reported none for them, so no figure of them can be read. "
+                "A host from Claude Code 2.1.334 on reports per-agent usage." % (count, name))
+    if gap == ADVISOR_MODEL:
+        return ("- %d call(s) by @%s carry no charge of their own: no advisor model was known for them, so the host's "
+                "usage could be read for none of the models it holds. Name it with the advisorModel setting and later "
+                "calls are charged." % (count, name))
+    if gap == ADVISOR_MEMBER:
+        return ("- %d call(s) by @%s carry no charge of their own: the model @%s itself ran on was reported for none of "
+                "their turns, so the advisor's tokens could not be told apart from the member's own. A call whose turn "
+                "names its model is charged." % (count, name, name))
+    return "- %d call(s) carry no usage: the host did not report their charge." % count
+
+
+def advisor_notes(name, calls, gaps):
+    """What an Advisor row's empty charge means, for @NAME, in the words a user can act on, one note a reason. Nothing
+    for a call the run was charged for or one whose record states nothing about a charge."""
+    notes, seen = [], {}
+    for gap, entry in zip(gaps, calls):
+        if gap is None:
+            continue
+        seen.setdefault(gap, []).append(entry)
+    for gap, entries in seen.items():
+        models = ", ".join(sorted({str(entry["model"]) for entry in entries if entry.get("model")}))
+        notes.append(advisor_note(gap, name, len(entries), models))
+    return notes
+
+
+def models_ran(keys, ran):
+    """How many reports each member's own models opened, off the roster's `usage.models`, summed over a member that
+    restarted on a new address."""
+    by_model = {}
+    for name, addresses in keys.items():
+        counts = by_model.setdefault(name, {})
+        for key in addresses:
+            found = ran.get(key)
+            for model, count in (found.items() if isinstance(found, dict) else ()):
+                counts[model] = counts.get(model, 0) + count
+    return by_model
+
+
+def advisor_lines(log, members, keys, cell, own_models=None):
+    """The summary's `Advisor` section: the calls, the seconds they took, and the charge the run bears for them — or,
+    where it bears none, why not."""
+    consulted = [entry for entry in log if entry["kind"] == "advisor"]
+    # The advisor's charges by member name, off the log: a member that restarted on a new address keeps them.
+    paid = [entry for entry in log if entry["kind"] == "step" and entry.get("wake") == "advisor"]
+    if not consulted and not paid:
+        return []
+    own = {name: advisor_own_models(own_models or {}, addresses) for name, addresses in keys.items()}
+    lines = ["## Advisor", "", "| Member | Calls | Seconds | Failed | Model | Input | Output | Charged |",
+             "| --- " * 8 + "|"]
+    notes = []
+    for name in members:
+        calls = [entry for entry in consulted if entry.get("member") == name]
+        mine = [entry for entry in paid if entry.get("actor") == name]
+        if not calls and not mine:
+            continue
+        gaps = [advisor_gap(entry, own.get(name, set())) for entry in calls]
+        charged = advisor_total(mine, "charged")
+        counts = ("", "") if not mine else (
+            f"{advisor_total(mine, 'input', 'cache_write', 'cache_read'):,}", f"{advisor_total(mine, 'output'):,}")
+        first = next((gap for gap in gaps if gap is not None), None)
+        lines.append("| %s |" % " | ".join(cell(v) for v in (
+            "@" + name, len(calls), round(sum(entry["seconds"] for entry in calls
+                                              if type(entry.get("seconds")) in (int, float) and math.isfinite(entry["seconds"]))),
+            sum(1 for entry in calls if entry.get("error")),
+            ", ".join(sorted({str(entry["model"]) for entry in calls if entry.get("model")})),
+            *counts,
+            f"{charged:,}" if charged else ADVISOR_CELLS.get(first, "no charge of their own"))))
+        notes += advisor_notes(name, calls, gaps)
+    return lines + ["", *notes, ""] if notes else lines + [""]
+
+
+def modeless_charges(log):
+    """The charges no report named a model for, by member, and the tokens they billed. The board writes a charge
+    without a model when the report named none, which is what a turn's end does: it bills the rest of the turn that no
+    step reported, and hands no model along with it."""
+    modeless, tokens = {}, {}
+    for entry in log:
+        if entry["kind"] != "step" or entry.get("model"):
+            continue
+        name = str(entry.get("actor", ""))
+        modeless[name] = modeless.get(name, 0) + 1
+        tokens[name] = tokens.get(name, 0) + (entry["charged"] if type(entry.get("charged")) is int else 0)
+    return modeless, tokens
+
+
+def model_rows(members, by_model, modeless, cell):
+    """The `Models` table's rows: each member's models, and its charges the log named none for."""
+    rows = []
+    for name in members:
+        for model, count in by_model.get(name, {}).items():
+            rows.append("| %s |" % " | ".join(cell(v) for v in ("@" + name, model, count)))
+        if name in modeless:
+            rows.append("| %s |" % " | ".join(cell(v) for v in ("@" + name, "(no model reported)", modeless[name])))
+    return rows
+
+
+def modeless_note(name, count, tokens):
+    """What a member's model-less charges are, under the table."""
+    return ("@%s: %d charge(s) with no model id, %s tokens in all. The board writes a charge without a model when the "
+            "report named none, which is what a turn's end does: it bills the rest of the turn no step reported. Those "
+            "tokens are in Usage, counted once; the counts above leave them out."
+            % (name, count, f"{tokens:,}"))
+
+
+def model_lines(log, members, keys, ran, cell):
+    """The summary's `Models` section: which model answered, in how many reports, and the charges that named none."""
+    by_model = models_ran(keys, ran)
+    modeless, tokens = modeless_charges(log)
+    if not any(by_model.values()) and not modeless:
+        return []
+    lines = ["## Models", "", "Which model answered, by the id the API reported, and in how many reports.", "",
+             "| Member | Model | Reports |", "| --- | --- | --- |"]
+    lines += model_rows(members, by_model, modeless, cell)
+    lines.append("")
+    for name in members:
+        if name in modeless:
+            lines.append(modeless_note(name, modeless[name], tokens.get(name, 0)))
+    if modeless:
+        lines.append("")
+    return lines
+
 
 def peeked_line(through: int, new: int, remaining: int) -> str:
     """The last line of `read coordinator --peek`, which the hooks read (PEEKED in hooks/text.ts; parity `peeked`)."""
@@ -4177,6 +4365,11 @@ def account(d, args):
                 for used in families or [model]:
                     if used not in advisors:
                         advisors.append(used)
+            else:
+                # The same count without the advisor's reports: the shared one cannot say which of a model's reports
+                # were the member's own, so a model only an advisor answered on is no evidence the member ran on it.
+                own = usage.setdefault("ownModels", {}).setdefault(actor, {})
+                own[model] = own.get(model, 0) + 1
         # Only a retried report repeats a turn, and it does so at once: the oldest entries are never asked about again.
         for old in list(turns)[:-TURNS_KEPT]:
             del turns[old]
@@ -8206,43 +8399,11 @@ def main(argv):
                             "@" + name, "coordinator" if name == COORDINATOR else kind_of(member), wake,
                             *(f"{n:,}" for n in row), charged)))
                 lines.append("")
-            if any(ran.get(key) for ks in keys.values() for key in ks):
-                lines += ["## Models", "", "Which model answered, by the id the API reported, and in how many reports.", "",
-                          "| Member | Model | Reports |", "| --- | --- | --- |"]
-                for name in members:
-                    counts = {}
-                    for key in keys[name]:
-                        for model, count in ran.get(key, {}).items():
-                            counts[model] = counts.get(model, 0) + count
-                    for model, count in counts.items():
-                        lines.append("| %s |" % " | ".join(cell(v) for v in ("@" + name, model, count)))
-                lines.append("")
             log = events_of(d)
-            consulted = [entry for entry in log if entry["kind"] == "advisor"]
-            # The advisor's charges by member name, off the log: a member that restarted on a new address keeps them.
-            paid = [entry for entry in log if entry["kind"] == "step" and entry.get("wake") == "advisor"]
-            if consulted or paid:
-                # The advisor answers on its own model, inside a member's step: no roster row and no family limit of the
-                # run's covers it unless it is counted and shown here.
-                lines += ["## Advisor", "", "| Member | Calls | Seconds | Failed | Model | Input | Output | Charged |",
-                          "| --- " * 8 + "|"]
-                for name in members:
-                    calls = [entry for entry in consulted if entry.get("member") == name]
-                    mine = [entry for entry in paid if entry.get("actor") == name]
-
-                    def advised(*fields):
-                        return sum(entry[field] for entry in mine for field in fields if type(entry.get(field)) is int)
-                    if calls or mine:
-                        lines.append("| %s |" % " | ".join(cell(v) for v in (
-                            "@" + name, len(calls), round(sum(c["seconds"] for c in calls if type(c.get("seconds")) in (int, float) and math.isfinite(c["seconds"]))),
-                            sum(1 for c in calls if c.get("error")),
-                            ", ".join(sorted({str(c["model"]) for c in calls if c.get("model")})),
-                            f"{advised('input', 'cache_write', 'cache_read'):,}", f"{advised('output'):,}",
-                            f"{advised('charged'):,}" if advised("charged") else "charge not reported by the host")))
-                unreported = sum(1 for c in consulted if c.get("usage") == "not reported")
-                if unreported:
-                    lines += ["", "%d call(s) carry no usage: the host did not report their charge." % unreported]
-                lines.append("")
+            lines += model_lines(log, members, keys, ran, cell)
+            # The advisor answers on its own model, inside a member's step: no roster row and no family limit of the
+            # run's covers it unless it is counted and shown here.
+            lines += advisor_lines(log, members, keys, cell, usage.get("ownModels", {}))
             lines += compaction_lines(log, cell) + refusal_lines(log, cell)
             lines += ["## Verification", ""]
             try:
@@ -8272,10 +8433,11 @@ def main(argv):
                                                     " ".join("@" + t for t in p["to"]) or "-"), ""]
                 lines += ["> " + line if line else ">" for line in body_lines(p["text"])] + [""]
             if log:
-                # Every board command, post, wake decision and advisor call in the order it happened. Model steps are
-                # left to the file: one line each there, with what the step read, wrote and held.
+                # Every board command, post, wake decision and advisor call in the order it happened. Step charges are
+                # left to the file: one line each there, with what the step read, wrote and held. A turn's end is one of
+                # them, which is why the count is of step charges and not of model answers.
                 steps = sum(1 for entry in log if entry["kind"] == "step")
-                lines += ["## Timeline", "", "From `%s` in the run folder, which also holds %d model step(s), one a line." % (EVENTS_FILE, steps), ""]
+                lines += ["## Timeline", "", "From `%s` in the run folder, which also holds %d step charge(s), one a line." % (EVENTS_FILE, steps), ""]
                 for entry in log:
                     # `refused` lines are grouped in `## Refusals`, printed whenever any exist. `render` is the pane's
                     # own count, one line a second, read in the file and never part of the run's story.

@@ -7,7 +7,7 @@ import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, hidden
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
-import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -3540,7 +3540,18 @@ const advisorFamilies = new Map<string, Set<string>>()
 const advisorWireModels = new Map<string, string>()
 const advisorUsers = new Set<string>()
 const advisorTaken = new Map<string, ReturnType<typeof advisorSpent>>()
-const advisorOwnModels = new Map<string, string>()
+/**
+ * Every model id an agent has been seen to run on itself, as its steps' usage named them. The host keeps one usage
+ * entry per id, so an advisor answering on any of them shares that entry with the member's own tokens: the id it runs
+ * on now is not the only one that cannot be billed apart, and a member resumed on another model keeps the earlier one.
+ */
+const advisorOwnModels = new Map<string, Set<string>>()
+function noteOwnModel(agentId: string, model: string): Set<string> {
+  const seen = advisorOwnModels.get(agentId) ?? new Set<string>()
+  if (model) seen.add(model)
+  advisorOwnModels.set(agentId, seen)
+  return seen
+}
 let advising: Promise<unknown> = Promise.resolve()
 /**
  * A member's advisor calls, put in the debug log and charged to the run. The advisor answers on its own model inside
@@ -3562,17 +3573,20 @@ async function advised(
   const dir = typeof owner === 'string' ? owner : agentRuns.get(agentId)
   const member = memberOfAgent(agentId)?.[0] ?? agentId
   // The agent's own usage, one entry per model (`AgentInfo.usage` from host 2.1.334 on; the declarations this plugin is
-  // type-checked against are older, hence the cast). An advisor of the member's own family adds to the member's own
+  // type-checked against are older, hence the cast). An advisor on the member's own model id adds to the member's own
   // entry, and a host with no `usage` gives none: no figure of the advisor's can be read, and its calls say so. Seen
   // live: an Opus member's 41-second Opus advisor call was logged with no charge and no word of why.
   const agent = agents.find(one => one.id === agentId)
   const perModel = (agent as { usage?: NonNullable<Parameters<typeof advisorSpent>[0]> } | undefined)?.usage
-  const isUnreported = perModel === undefined || !model || familyOf(model) === familyOf(ownModel)
+  // Why the advisor's tokens could not be charged apart, so the export prints it rather than implying the host failed.
+  const own = noteOwnModel(agentId, ownModel)
+  const gap = advisorGap(model, own, perModel !== undefined)
   for (const use of consults) {
     logEvent($, dir, 'advisor', {
       member, model,
       ...(use.endedAt === undefined ? { error: 'the response ended before the advisor answered' } : { seconds: Math.round((use.endedAt - use.startedAt) / 100) / 10 }),
-      ...(isUnreported && { usage: 'not reported' }),
+      ...(gap?.noFigure && { usage: 'not reported' }),
+      ...(gap !== undefined && { reason: gap.reason }),
     })
   }
   const families = advisorFamilies.get(agentId) ?? new Set<string>()
@@ -3591,7 +3605,7 @@ async function advised(
     if (expectedEpoch !== sessionEpoch || isEnding) return
     advisorTaken.set(agentId, { input_tokens: row?.[1] ?? 0, cache_creation_input_tokens: row?.[2] ?? 0, cache_read_input_tokens: row?.[3] ?? 0, output_tokens: row?.[4] ?? 0, model: '' })
   }
-  const spent = advisorSpent(perModel, families, familyOf(ownModel), familyOf)
+  const spent = advisorSpent(perModel, families, own, familyOf)
   const owed = owedOf(spent, advisorTaken.get(agentId))
   if (owed.amount <= 0) return
   const taken = await account($, turnId, `${turnId}:${index}:advisor`, agentId, owed.amount, owner, expectedEpoch, owed.detail, spent.model, 'advisor', [...families].filter(family => Object.hasOwn(LATEST, family)))
@@ -4674,7 +4688,8 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
     }
   })()
   // The same record a board command typed in Bash makes, so everything that follows one follows this too.
-  const call: ParsedBoardCall = { dir, action, subarg: /^@?[\w-]+$/.test(args[1] ?? '') ? args[1]!.replace(/^@/, '').toLowerCase() : undefined, rest: args.join(' '), piped: false }
+  // Its run folder is an argument, never shell text: quoted whole, so a name holding a glob keeps its own characters.
+  const call: ParsedBoardCall = { dir, typedDir: shellQuote(dir), action, subarg: /^@?[\w-]+$/.test(args[1] ?? '') ? args[1]!.replace(/^@/, '').toLowerCase() : undefined, rest: args.join(' '), piped: false }
   const increments = action === 'limit' ? incrementsAsked(options) : []
   if (!takeIncrements(increments)) return { deny: BUDGET_IS_USERS }
   // A write the board refused (an error exit) applied nothing: the user's word is kept for the retry.
@@ -5958,6 +5973,7 @@ export const register: Register = on => {
         const stepKey = `${e.turnId}:${e.index}`
         const toolsArg = takeActorTools(e.agentId ?? 'coordinator')
         if (toolsArg) stepTools.set(stepKey, toolsArg)
+        stepped.named(turn, e.index, spent.model)
         // The turn's end waits for this charge. Planning steps that begin before a run is bound fall to that end.
         turn.landing = turn.landing
           .then(() => at === undefined ? undefined : account($, e.turnId, stepKey, e.agentId, delta, at, sEpoch,
@@ -5982,10 +5998,12 @@ export const register: Register = on => {
           halted = { dir: snapshot.dir, why: `paused (token budget of ${compact(snapshot.budget)} spent)`, isEstimate: true }
         }
       }
+      // Every step names the id its member ran on, consulted or not: an advisor on any of them shares that id's usage
+      // entry with the member's own tokens, and a member resumed on another model keeps the earlier one.
+      if (spent?.model && e.agentId !== undefined) noteOwnModel(e.agentId, spent.model)
       if (e.agentId !== undefined && (consults.length > 0 || advisorUsers.has(e.agentId))) {
         const agentId = e.agentId
         advisorUsers.add(agentId)
-        if (spent?.model) advisorOwnModels.set(agentId, spent.model)
         // One at a time: two steps that read the same total would each charge the same tokens.
         advising = advising.then(() => advised($, e.turnId, e.index, agentId, consults, spent?.model ?? '', owner ?? rGen, sEpoch)).catch(() => undefined)
       }
@@ -6031,7 +6049,7 @@ export const register: Register = on => {
         const at = turnRuns.get(e.turnId) ?? pinnedAt
         if (e.agentId !== undefined && advisorUsers.has(e.agentId) && sEpoch === sessionEpoch && !isEnding) {
           const agentId = e.agentId
-          const ownModel = e.usage?.model ?? advisorOwnModels.get(agentId) ?? ''
+          const ownModel = e.usage?.model ?? [...(advisorOwnModels.get(agentId) ?? [])].at(-1) ?? ''
           const finalAdvised = advising.then(() =>
             advised($, e.turnId, 'end', agentId, [], ownModel, at, sEpoch),
           ).catch(() => undefined)
@@ -6051,7 +6069,7 @@ export const register: Register = on => {
             for (const [index, amount] of [...owing.pending]) {
               if (sEpoch !== sessionEpoch || isEnding) break
               const report = index === END ? endReport(turnId, owing) : `${turnId}:${index}`
-              const accepted = await account($, turnId, report, owing.agentId, amount, under, sEpoch, withHeld(stepped.detail(owing, index), owing.agentId), '', '', [], stepTools.get(report) ?? '').catch(() => false as const)
+              const accepted = await account($, turnId, report, owing.agentId, amount, under, sEpoch, withHeld(stepped.detail(owing, index), owing.agentId), stepped.model(owing, index), '', [], stepTools.get(report) ?? '').catch(() => false as const)
               // Taken already (0) or nothing to charge (undefined) is settled too: left owing, it is sent at every turn's end.
               if (accepted !== false) {
                 stepTools.delete(report)
@@ -6067,9 +6085,12 @@ export const register: Register = on => {
         if (sEpoch !== sessionEpoch || isEnding) return next(e)
         const owed = stepped.charge(e.turnId, e.usage, undefined, e.agentId)
         const ended = stepped.of(e.turnId)
+        // The model the host says answered the turn: the end's charge carries it, and so does its retry, so the board's
+        // step line names a model where the host gave one and stays model-less where it did not.
+        const endModel = e.usage?.model ?? ''
         if (ended && owed > 0 && !ended.pending.has(END)) {
-          stepped.held(ended, owed)
-          const taken = await account($, e.turnId, endReport(e.turnId, ended), e.agentId, owed, turnRuns.get(e.turnId) ?? at, sEpoch, withHeld(stepped.detail(ended, END), e.agentId)).catch(() => false as const)
+          stepped.held(ended, owed, endModel)
+          const taken = await account($, e.turnId, endReport(e.turnId, ended), e.agentId, owed, turnRuns.get(e.turnId) ?? at, sEpoch, withHeld(stepped.detail(ended, END), e.agentId), endModel, '', []).catch(() => false as const)
           // The ledger may have been cleared meanwhile (a new session): nothing is left to mark.
           if (sEpoch !== sessionEpoch || isEnding) return next(e)
           if (taken !== false) stepped.landed(ended, taken ?? 0, END)

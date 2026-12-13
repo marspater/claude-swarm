@@ -3323,6 +3323,9 @@ class BoardRegressions(unittest.TestCase):
                 ("compaction", {"stage": "owed", "held": 150000, "least": 120000}),
                 ("compaction", {"stage": "failed", "why": "stopped for this session", "route": "command", "held": 170000}),
                 ("advisor", {"member": "w", "model": "m", "seconds": 3, "usage": "not reported"}),
+                # 0.6.4 writes which reason applies; a record from before it carries none, and one that says the
+                # advisor answered on the member's own model carries no `usage` at all. Both export as they are.
+                ("advisor", {"member": "w", "model": "m", "seconds": 2, "reason": "same model as the member"}),
                 # The pane's own count, one line a second while it is open: kept in the file, never in the report.
                 ("render", {"renders": 4, "causes": {"poll": 3, "press": 1}})):
             run(d, "event", kind, json.dumps(fields))
@@ -3333,7 +3336,11 @@ class BoardRegressions(unittest.TestCase):
                      "## Compaction", "Peak coordinator context: 180,000 tokens.", "failed: stopped for this session (route: command)",
                      "The conversation was never compacted; 1 attempt(s) failed.",
                      "## Refusals", "| @w | Bash | 2 | no commits here |", "| @w | Agent | 1 | limit |",
-                     "charge not reported by the host", "1 call(s) carry no usage"):
+                     "charge not reported by the host", "| @w | 2 | 5 | 0 | m |",
+                     # the record with no `reason` is from before 0.6.4: it keeps the sentence it always had
+                     "- 1 call(s) carry no usage: the host did not report their charge.",
+                     # and the one that says the advisor answered on the member's own model names that
+                     "- 1 call(s) by @w carry no charge of their own: the advisor answered on m"):
             assert part in report, (part, report)
         assert report.index("| @w | Bash | 2 |") < report.index("| @w | Agent | 1 |")
         assert "`refused`" not in report and "`wake`" in report, report
@@ -3345,6 +3352,123 @@ class BoardRegressions(unittest.TestCase):
         run(d, "event", "compaction", json.dumps({"stage": "done"}))
         with open(run(d, "export").strip(), encoding="utf-8") as f:
             assert "The conversation was compacted (1 done); 1 attempt(s) failed." in f.read()
+
+    def test_an_advisor_on_the_members_own_model_says_why_it_carries_no_charge(self):
+        # Seen live: an Opus member's 109-second Opus advisor call exported as "0 | 0 | charge not reported by the
+        # host", which blamed the host for a merge it cannot undo — the host keys its usage by model id, so a call on
+        # the member's own model shares that model's one entry with the member's own tokens.
+        d = self.init_run()
+        run(d, "member", "w", "id=agent-w")
+        key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
+        run(d, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-5")
+        run(d, "event", "advisor", json.dumps({"member": "w", "model": "claude-opus-5-5", "seconds": 108.6,
+                                               "usage": "not reported"}))
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            report = f.read()
+        assert "| @w | 1 | 109 | 0 | claude-opus-5-5 | - | - | counted in its own model's total |" in report, report
+        assert "- 1 call(s) by @w carry no charge of their own: the advisor answered on claude-opus-5-5, the model" in report, report
+        assert "the advisorModel setting" in report, report
+        assert "charge not reported by the host" not in report, report
+        # 0.6.4 writes the reason itself: each of the four reads as its own words, and each has an action after it.
+        cases = (
+            ({"model": "m", "seconds": 41, "reason": "host reported none", "usage": "not reported"},
+             "charge not reported by the host", "the host reported none for them", "Claude Code 2.1.334"),
+            ({"model": "m", "seconds": 41, "reason": "advisor model unknown", "usage": "not reported"},
+             "advisor model unknown", "no advisor model was known for them", "advisorModel setting"),
+            ({"model": "m", "seconds": 41, "reason": "member model unknown", "usage": "not reported"},
+             "the member's own model unknown", "was reported for none of", "names its model is charged"),
+            ({"model": "claude-opus-5-5", "seconds": 41, "reason": "same model as the member"},
+             "counted in its own model's total", "the model @w itself ran on", "advisorModel setting"),
+        )
+        for index, (fields, cell, said, action) in enumerate(cases):
+            other = self.init_run("reason-%d" % index)
+            run(other, "member", "w", "id=agent-w")
+            run(other, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-5")
+            run(other, "event", "advisor", json.dumps(dict(fields, member="w")))
+            with open(run(other, "export").strip(), encoding="utf-8") as f:
+                text = f.read()
+            assert "| @w | 1 | 41 | 0 | %s | - | - | %s |" % (fields["model"], cell) in text, (fields, text)
+            assert said in text, (fields, text)
+            assert action in text, (fields, text)
+        # A saved line whose model is no string names no model of the member's: it falls to the same sentence rather
+        # than raising on the membership test and taking every later export of the run with it.
+        odd = self.init_run("odd-model")
+        run(odd, "member", "w", "id=agent-w")
+        run(odd, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-5")
+        run(odd, "event", "advisor", json.dumps({"member": "w", "model": [], "seconds": 3, "usage": "not reported"}))
+        with open(run(odd, "export").strip(), encoding="utf-8") as f:
+            assert "- 1 call(s) carry no usage: the host did not report their charge." in f.read()
+        # A record from before 0.6.4 carries `usage` alone, and what it cannot tell apart keeps the sentence it always
+        # had: the run's own events are of that age and still export.
+        old = self.init_run("before-0.6.4")
+        run(old, "member", "w", "id=agent-w")
+        run(old, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-5")
+        run(old, "event", "advisor", json.dumps({"member": "w", "model": "claude-fable-5-2", "seconds": 41,
+                                                 "usage": "not reported"}))
+        with open(run(old, "export").strip(), encoding="utf-8") as f:
+            text = f.read()
+        assert "| @w | 1 | 41 | 0 | claude-fable-5-2 | - | - | charge not reported by the host |" in text, text
+        assert "- 1 call(s) carry no usage: the host did not report their charge." in text, text
+        assert "counted in its own model's total" not in text, text
+        # A legacy call's model is only that evidence where the member itself ran on it: `usage.models` counts advisor
+        # reports too, and one that named the advisor's model alone showed the same-model sentence for a call the
+        # member never made on that model.
+        apart = self.init_run("legacy-advisor-only")
+        run(apart, "member", "w", "id=agent-w")
+        run(apart, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-sonnet-5-5")
+        run(apart, "account", "%064x" % 2, key, "400", "advisor:10,1,0,0", "claude-opus-5-5")
+        run(apart, "event", "advisor", json.dumps({"member": "w", "model": "claude-opus-5-5", "seconds": 4,
+                                                   "usage": "not reported"}))
+        with open(run(apart, "export").strip(), encoding="utf-8") as f:
+            text = f.read()
+        assert "| @w | 1 | 4 | 0 | claude-opus-5-5 | 11 | 0 | 400 |" in text, text
+        assert "- 1 call(s) carry no usage: the host did not report their charge." in text, text
+        assert "the model @w itself ran on" not in text, text
+        # The same record with the member's own report on that model beside the advisor's is the evidence it needs.
+        shared = self.init_run("legacy-own-model")
+        run(shared, "member", "w", "id=agent-w")
+        run(shared, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-5")
+        run(shared, "account", "%064x" % 2, key, "400", "advisor:10,1,0,0", "claude-opus-5-5")
+        run(shared, "event", "advisor", json.dumps({"member": "w", "model": "claude-opus-5-5", "seconds": 4,
+                                                    "usage": "not reported"}))
+        with open(run(shared, "export").strip(), encoding="utf-8") as f:
+            text = f.read()
+        assert "- 1 call(s) by @w carry no charge of their own: the advisor answered on claude-opus-5-5" in text, text
+        assert "the model @w itself ran on" in text, text
+        # A record with no `ownModels` at all is one from before that field: nothing in it says which reports were the
+        # member's own, so even a call on the member's own model keeps the host-gap sentence.
+        stale = self.init_run("legacy-no-own-models")
+        run(stale, "member", "w", "id=agent-w")
+        run(stale, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-5")
+        run(stale, "event", "advisor", json.dumps({"member": "w", "model": "claude-opus-5-5", "seconds": 41,
+                                                   "usage": "not reported"}))
+        with open(os.path.join(stale, "members.json"), encoding="utf-8") as f:
+            saved = json.load(f)
+        saved["usage"].pop("ownModels", None)
+        with open(os.path.join(stale, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(saved, f)
+        with open(run(stale, "export").strip(), encoding="utf-8") as f:
+            text = f.read()
+        assert "| @w | 1 | 41 | 0 | claude-opus-5-5 | - | - | charge not reported by the host |" in text, text
+        assert "the model @w itself ran on" not in text, text
+
+    def test_a_charge_with_no_model_is_named_in_models_and_counted_once(self):
+        # Seen live: a 202,729-token step carried no model. It is the turn's end billing the rest of the turn that no
+        # step reported, and the Models section left those tokens out without a word about them.
+        d = self.init_run()
+        run(d, "member", "w", "id=agent-w")
+        key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
+        run(d, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-sonnet-5-5")
+        run(d, "account", "%064x" % 2, key, "550", "start:10,400,1400,0")
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            report = f.read()
+        assert "| @w | claude-sonnet-5-5 | 1 |" in report, report
+        assert "| @w | (no model reported) | 1 |" in report, report
+        assert "@w: 1 charge(s) with no model id, 550 tokens in all." in report, report
+        assert "Those tokens are in Usage, counted once; the counts above leave them out." in report, report
+        # One row in Usage for both, and the run's tokens hold them once, not twice.
+        assert "| @w | worker | start | 2 | 20 | 800 | 2,300 | 0 | 1,050 |" in report, report
+        assert saved(d)["usage"]["tokens"][key] == 1050, saved(d)["usage"]["tokens"]
 
     def test_stats_lists_every_run_read_only_and_survives_an_unreadable_one(self):
         runs = [self.init_run("a")]
@@ -3561,7 +3685,7 @@ class BoardRegressions(unittest.TestCase):
                      "## Advisor", "| @w | 3 | 198 | 1 | claude-fable-5-2 | 117,096 | 18,544 | 135,640 |",
                      "| @w | worker | advisor | 1 | 117,096 | 0 | 0 | 18,544 | 135,640 |",
                      "| @coordinator | coordinator | user | 1 | 100 | 700 | 1,000 | 0 | 900 |",
-                     "## Timeline", "`post` seq=1, sender=coordinator", "holds 3 model step(s)"):
+                     "## Timeline", "`post` seq=1, sender=coordinator", "holds 3 step charge(s)"):
             assert part in report, (part, report)
         # A row an older version began has no charge on record for its first reports: it stays an estimate.
         state = saved(d)

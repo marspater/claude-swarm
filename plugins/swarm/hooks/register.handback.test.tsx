@@ -2264,6 +2264,9 @@ test('F03: cross-run board.py and verify.py commands are refused even when membe
   expect((await toolCall($, { tool: 'Bash', command: `${relative} iso`, agentId: 'iso-1' })).deny).toContain('own run')
   expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read iso`, agentId: 'iso-1' })).deny).toBeUndefined()
   expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${RUN2}" post alice "hi"`, agentId: 'alice-1' })).deny).toContain('own run')
+  // the same run folder typed from the shell's own folder is her own run; an unknown word in it is refused by name
+  expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "$PWD/.swarm/demo-20261116-101010" read alice`, agentId: 'alice-1' })).deny).toBeUndefined()
+  expect((await toolCall($, { tool: 'Bash', command: 'python3 /p/board.py "$PWD/$B" show', agentId: 'alice-1' })).deny).toContain('"$B" in it cannot be read')
   expect((await toolCall($, { tool: 'Bash', command: 'python3 /p/board.py .swarm/other-20261126-100000 read alice', agentId: 'alice-1' })).deny).toContain('own run')
   expect((await toolCall($, { tool: 'Bash', command: `python3 /p/verify.py "${RUN2}" /project test cand1 vera`, agentId: 'vera-1' })).deny).toContain('own run')
   expect((await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" post alice "hi"`, agentId: 'alice-1' })).deny).toBeUndefined()
@@ -2973,7 +2976,7 @@ for (const works of [true, false]) test(`a compaction the session's own call can
     .toEqual([3, 1, { stage: 'not-owed', why: 'compaction failed in this session' }, 1])
 })
 
-test('an advisor of the member\'s own family is logged as unreported, and a step that consulted it leaves the conversation\'s size as it was', async ($, on) => {
+test('an advisor on the member\'s own model is logged with the reason, and a step that consulted it leaves the conversation\'s size as it was', async ($, on) => {
   const state = {
     title: 'Demo swarm', usage: { tokens: {} as Record<string, number> },
     members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 } },
@@ -3012,12 +3015,199 @@ test('an advisor of the member\'s own family is logged as unreported, and a step
   consulted = true
   read = 121_000
   await step(1)
-  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-5', seconds: 1, usage: 'not reported' }])
+  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-5', seconds: 1, reason: 'same model as the member' }])
   expect(stepDetails.map(detail => detail.split(',').at(-1))).toEqual(['60004', '60004'])
   // an advisor of another family is read off the agent's own usage, and says nothing of the kind
   advisorModel = 'sonnet'
   await step(2)
   expect(advisorLines.at(-1)).toEqual({ member: 'parser', model: 'claude-sonnet-5-5', seconds: 1 })
+})
+
+test('CR4899284427: identical ids say the same-model limitation even when the host reported no usage at all', async ($, on) => {
+  const state = {
+    title: 'Demo swarm', usage: { tokens: {} as Record<string, number> },
+    members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 } },
+  }
+  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }), roster: () => JSON.stringify(state) })
+  const advisorLines: Record<string, unknown>[] = []
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'event' && e.argv[4] === 'advisor') advisorLines.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
+    return e.argv[3] === 'account' ? answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false })) : answer(board(e))
+  })
+  on('settings.read', () => ({ value: { advisorModel: 'opus' } }))
+  // A host older than 2.1.334 reports no per-agent usage: the same model id on both sides is still the reason no
+  // program can separate the advisor's tokens, which an upgrade cannot change.
+  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  let consulted = false
+  let ownModel = 'claude-opus-5-5'
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
+      serverToolUses: consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [],
+      usage: { model: ownModel, input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
+  })
+  const clock = mock.clock(on)
+  const step = async (index: number, model: string) => {
+    ownModel = model
+    for await (const _ of $.turn.step({ turnId: 'member-turn', index, model, messageCount: 1, agentId: 'a1' })) { /* no chunks */ }
+    await clock.advance(1)
+  }
+  await settle(clock, $)
+  await step(0, 'claude-opus-5-5')
+  consulted = true
+  await step(1, 'claude-opus-5-5')
+  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-5', seconds: 1, reason: 'same model as the member' }])
+  // Resumed on another model, the advisor's earlier id is still one the member ran on: the host keeps one entry for
+  // both, and nothing an upgrade does can split it, so the same-model reason stands there too.
+  await step(2, 'claude-sonnet-5-5')
+  expect(advisorLines.at(-1)).toEqual({ member: 'parser', model: 'claude-opus-5-5', seconds: 1, reason: 'same model as the member' })
+})
+
+// A host with no per-agent usage and an advisor on a model the member never ran: nothing of the call can be read, and
+// the reason is the host's own, which an upgrade does fix.
+test('an advisor on a model the member never ran keeps the host\'s reason when it reported no usage', async ($, on) => {
+  const state = {
+    title: 'Demo swarm', usage: { tokens: {} as Record<string, number> },
+    members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a8', last_read_seq: 1 } },
+  }
+  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }), roster: () => JSON.stringify(state) })
+  const advisorLines: Record<string, unknown>[] = []
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'event' && e.argv[4] === 'advisor') advisorLines.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
+    return e.argv[3] === 'account' ? answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false })) : answer(board(e))
+  })
+  on('settings.read', () => ({ value: { advisorModel: 'opus' } }))
+  on('agent.list', () => ({ value: [{ id: 'a8', description: '@parser', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  let consulted = false
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
+      serverToolUses: consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [],
+      usage: { model: 'claude-sonnet-5-5', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
+  })
+  const clock = mock.clock(on)
+  const step = async (index: number) => {
+    for await (const _ of $.turn.step({ turnId: 'sonnet-turn', index, model: 'claude-sonnet-5-5', messageCount: 1, agentId: 'a8' })) { /* no chunks */ }
+    await clock.advance(1)
+  }
+  await settle(clock, $)
+  await step(0)
+  consulted = true
+  await step(1)
+  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-5', seconds: 1, usage: 'not reported', reason: 'host reported none' }])
+})
+
+// Seen live: a member resumed on another model keeps its earlier id's usage entry, and an advisor of that family charged
+// those member tokens a second time under the new model.
+test('an advisor is not charged the member\'s own tokens from a model id it has since left', async ($, on) => {
+  const state = {
+    title: 'Demo swarm', usage: { tokens: {} as Record<string, number> },
+    members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a9', last_read_seq: 1 } },
+  }
+  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }), roster: () => JSON.stringify(state) })
+  const advisorDetails: string[] = []
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'account' && String(e.argv[7]).startsWith('advisor:')) advisorDetails.push(String(e.argv[7]))
+    return e.argv[3] === 'account' ? answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false })) : answer(board(e))
+  })
+  on('settings.read', () => ({ value: { advisorModel: 'opus' } }))
+  // The member's own 900 is under the id it left; the advisor's 40 is under another id of that family.
+  on('agent.list', () => ({ value: [{
+    id: 'a9', description: '@parser', type: 'swarm:worker', status: 'running',
+    usage: [
+      { model: 'claude-opus-5-5', input_tokens: 900, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      { model: 'claude-opus-5-4', input_tokens: 40, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+    ],
+  }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  let ownModel = 'claude-opus-5-5'
+  let consulted = false
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
+      serverToolUses: consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [],
+      usage: { model: ownModel, input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
+  })
+  const clock = mock.clock(on)
+  const step = async (index: number, model: string) => {
+    ownModel = model
+    for await (const _ of $.turn.step({ turnId: 'moved-turn', index, model, messageCount: 1, agentId: 'a9' })) { /* no chunks */ }
+    await clock.advance(1)
+  }
+  await settle(clock, $)
+  await step(0, 'claude-opus-5-5')
+  // resumed on another model, it consults the Opus advisor: only that other id's 40 can be the advisor's
+  consulted = true
+  await step(1, 'claude-sonnet-5-5')
+  expect(advisorDetails).toEqual(['advisor:40,0,0,0'])
+})
+
+test('a turn\'s end charge names the model the host reported, and its retry names it again', async ($, on) => {
+  const state = { title: 'Demo swarm', usage: { tokens: {} as Record<string, number> }, members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  const endModels: string[] = []
+  // The turn's end is billed as one `step`: what it names here is the model the board's Models section prints.
+  let isLost = true
+  on('process.run', (_, e) => {
+    if (e.argv[3] !== 'account') return answer(board(e))
+    // Seen live: a charge whose answer never arrived is owed again, and the retry reports the same step line.
+    if (isLost) {
+      isLost = false
+      return { value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    endModels.push(String(e.argv[8] ?? ''))
+    return answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false }))
+  })
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({ value: [] as never }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const usage = (model: string, input_tokens: number) => ({ model, input_tokens, output_tokens: 3, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 })
+  await $.turn.start({ text: 'work', turnId: 'lost' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId: 'lost', usage: usage('claude-opus-5-5', 10) })
+  await $.turn.start({ text: 'work', turnId: 'next' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId: 'next', usage: usage('claude-sonnet-5-5', 5) })
+  // its own end first, then the turn the board never took, under that turn's own model
+  expect(endModels).toEqual(['claude-sonnet-5-5', 'claude-opus-5-5'])
+})
+
+test('a step charge the board lost is settled under the model its first try named, and one the host left unnamed stays so', async ($, on) => {
+  const state = { title: 'Demo swarm', usage: { tokens: {} as Record<string, number> }, members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }
+  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
+  const settled: string[] = []
+  let lost = true
+  // Each step's first report is refused; its turn's end repeats it under the same step line, and what it names there is
+  // what the board's Models section prints.
+  on('process.run', (_, e) => {
+    if (e.argv[3] !== 'account') return answer(board(e))
+    if (lost) {
+      lost = false
+      return { value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    settled.push(String(e.argv[8] ?? ''))  // no model: the call carries no such argument, which the board reads as none
+    return answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false }))
+  })
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({ value: [] as never }))
+  let ownModel = 'claude-opus-5-5'
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
+      usage: { model: ownModel, input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
+  })
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  // The step's own report names the model, and a host that reported none there leaves it unnamed: the argument the host
+  // hands the hook still holds the member's model, so only the usage can say the report named none.
+  const stepThenEnd = async (turnId: string, stepModel: string, endModel: string, endInput: number) => {
+    ownModel = stepModel
+    for await (const _ of $.turn.step({ turnId, index: 0, model: 'claude-opus-5-5', messageCount: 1 })) { /* no chunks */ }
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId, usage: { model: endModel, input_tokens: endInput, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } })
+  }
+  await stepThenEnd('named', 'claude-opus-5-5', 'claude-opus-5-5', 10)
+  // A host that named no model for the step leaves it unnamed through the retry too, though the turn's own report does
+  // name one: the step's report is refused first, so the retry is the path under test, and the end's charge beyond it.
+  lost = true
+  await stepThenEnd('unnamed', '', 'claude-sonnet-5-5', 30)
+  expect(settled).toEqual(['claude-opus-5-5', '', 'claude-sonnet-5-5'])
 })
 
 // A post's `ask` decides whether it needs the coordinator now: a FINDING that asks with no question mark wakes it after

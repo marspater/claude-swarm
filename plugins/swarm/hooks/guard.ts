@@ -1246,12 +1246,90 @@ function globNames(word: string, file: string): boolean {
   }
 }
 
+// The shell's own folder, the one path a session knows: filled in where a run folder is typed from it.
+const PWD_REF = /\$\{PWD\}|\$PWD(?![A-Za-z0-9_])/g
+// A `$PWD` part on its own, in either spelling: the one expansion a session can supply, so never what a refusal names.
+const PWD_PART = /^(?:\$\{PWD\}|\$PWD)$/
+// A part of a run folder no reading fills in: a variable, a substitution, a glob, or `~`'s home folder.
+const UNREADABLE_PART = /[$`*?[\]~]/
+// What the shell expands where a run folder is typed: a variable or substitution outside single quotes, a backquote, an
+// unquoted glob or brace, or a `~` opening the word.
+const EXPANDS = /[$`*?[\]~]/
+// A command that rebinds the shell's own folder before `$PWD` is read: an assignment to it anywhere, or a builtin that
+// sets or unsets it. Over-read on a quoted or inert word, which is the safe way to be wrong.
+const PWD_REBINDS = /(?:^|[\s;&|(])PWD=|(?:^|[\s;&|(])(?:export|unset|readonly|declare|typeset|local)\s+(?:-\S+\s+)*PWD\b/
+/** The first part of DIR that cannot be read, or undefined when every part of it is literal. `$PWD` is the session's
+ * own folder while TRUSTED, which the caller alone knows, and a refusal names the part that stopped it rather than the
+ * whole folder typed from it. */
+function unreadablePart(dir: string, trusted: boolean): string | undefined {
+  return dir.split('/').find(part => !(trusted && PWD_PART.test(part)) && UNREADABLE_PART.test(part))
+}
+// A variable or substitution as a quoted word still expands it: its name, where it has one, else the `$` alone.
+const QUOTED_EXPANSION = /^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})/
+/**
+ * What a double-quoted run TYPED holds that the shell still expands, from its opening quote at FROM, and the index past
+ * its closing quote. An escaped character and a backquote stand as written; everything else is a double quote's.
+ */
+function quotedSyntax(typed: string, from: number): { text: string; next: number } {
+  let text = ''
+  let i = from + 1
+  for (; i < typed.length && typed.charAt(i) !== '"'; i++) {
+    if (typed.charAt(i) === '\\') i++
+    else if (typed.charAt(i) === '$') text += QUOTED_EXPANSION.exec(typed.slice(i))?.[0] ?? '$'
+    else if (typed.charAt(i) === '`') text += typed.charAt(i)
+  }
+  return { text, next: i + 1 }
+}
+/**
+ * TYPED with every character the shell leaves alone taken out: what a quote or an escape holds stands for itself, so it
+ * stays here only where a double quote still expands it, and the rest is what the shell would fill in.
+ */
+function shellSyntax(typed: string): string {
+  let out = ''
+  let i = 0
+  while (i < typed.length) {
+    const ch = typed.charAt(i)
+    if (ch === '\'') {
+      const end = typed.indexOf('\'', i + 1)
+      i = end < 0 ? typed.length : end + 1
+    } else if (ch === '\\') {
+      i += 2
+    } else if (ch === '"') {
+      const quoted = quotedSyntax(typed, i)
+      out += quoted.text
+      i = quoted.next
+    } else {
+      out += ch
+      i++
+    }
+  }
+  return out
+}
+// A `$PWD`-shaped word in a run folder as typed, for counting the ones beside those the shell expands.
+const ANY_PWD = /\$\{PWD\}|\$PWD(?![A-Za-z0-9_])/g
+/**
+ * Whether any `$PWD` a word TYPED names stays literal: inside single quotes, or escaped, the shell leaves it as text,
+ * and the folder is then one named `$PWD` rather than the session's own folder. Where that is so the word is refused:
+ * filling it in would authorize a path the shell never opens.
+ */
+function literalPwd(typed: string): boolean {
+  return (typed.match(ANY_PWD)?.length ?? 0) > (shellSyntax(typed).match(PWD_REF)?.length ?? 0)
+}
+/**
+ * The first thing a run folder TYPED names that the shell expands, or undefined when every part of it is literal. The
+ * word is read as the shell reads it: a quoted or escaped character stands for itself (`'app/[id]'`, `"[work]"`), while a
+ * variable, a substitution, an unquoted glob or a `~` stays the shell's to fill in. `$PWD` is taken out here and judged
+ * by the caller, which alone knows the session's own folder.
+ */
+function unreadableTyped(typed: string): string | undefined {
+  return shellSyntax(typed).replaceAll(PWD_REF, '').match(EXPANDS)?.[0]
+}
+
 /**
  * Why a member's Bash command acts as another or as the coordinator, or undefined. Read off every script the command
  * runs (its substitutions, `sh -c`, `eval`), through `cd …&&`, env prefixes and python's flags. A board or verify
  * command whose subcommand or name a variable, a substitution or a wrapper hides is refused, not guessed.
- */
-export function actsAsAnother(
+ */export function actsAsAnother(
   command: string,
   name: string,
   member: Roster[string],
@@ -1265,7 +1343,8 @@ export function actsAsAnother(
   const unread = (script: string) => `a ${script} command is checked only when its subcommand and name are typed plainly: no wrapper, variable or substitution in them`
   const { statements, isCut, expand } = possibleCommands(command)
   if (isCut) return unread('board')
-  const hasChdir = statements.some(({ text, words }) => {
+  // A `$PWD` is only the session's own folder while nothing on the line rebinds it.
+  const hasChdir = PWD_REBINDS.test(command) || statements.some(({ text, words }) => {
     // Every command the word may stand for, and a word whose variable or substitution cannot be filled in may be `cd`.
     const named = expand(words[executableIndex(words)] ?? '')
     if (named.some(name => /[$`]/.test(name) || ['cd', 'pushd', 'popd'].includes(name.replace(/^.*\//, '')))) return true
@@ -1280,13 +1359,36 @@ export function actsAsAnother(
       // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A-%5BA-BE-Za-hj-z%5D%2A%5BCDi%5D.%2A%7C--chdir%28%3F%3A%3D.%2A%29%3F%7C--login%29%24&flags=gm&testString=-uC%2Ftmp%0A--chdir%3D%2Ftmp%0A-u
       before.some(word => /^(?:-[A-BE-Za-hj-z]*[CDi].*|--chdir(?:=.*)?|--login)$/.test(word))
   })
-  const resolveTargetDir = (rawDir: string | undefined): string | undefined => {
+  // `$PWD` is the shell's own folder, which the session knows. After a `cd`, a wrapper's folder flag or an assignment
+  // to `PWD` itself it is no longer that folder, so the word stays as typed and is refused below.
+  const fillPwd = (rawDir: string): string => (cwd && !hasChdir ? rawDir.replaceAll(PWD_REF, () => cwd) : rawDir)
+  // TYPED is DIR as the member wrote it, quotes and all: what the shell would still expand is read off that, never off
+  // the folder it decodes to, so a run folder named `[work]` is its own name when quoted and a glob when it is not.
+  const resolveTargetDir = (rawDir: string | undefined, typedDir?: string): string | undefined => {
     if (!rawDir) return undefined
-    // Reject parent traversal after a non-`..` segment (symlink/../target can resolve differently from lexical normalization).
-    if (/(?:^|\/)(?!\.\.(?:\/|$))[^/]+\/\.\.(?:\/|$)/.test(rawDir)) return undefined
-    if (rawDir.startsWith('/')) return normalizePath(rawDir)
+    // Every part must be literal as typed: a run folder read through a variable, a substitution, a glob or `~` is not
+    // this member's run whatever it resolves to.
+    if (unreadableTyped(typedDir ?? rawDir)) return undefined
+    // A `$PWD` the shell does not expand names a folder called `$PWD`: filling it in would authorize another path.
+    if (literalPwd(typedDir ?? rawDir)) return undefined
+    const filled = fillPwd(rawDir)
+    // Reject parent traversal after a non-.. segment (symlink/../target can resolve differently from lexical normalization).
+    if (/(?:^|\/)(?!\.\.(?:\/|$))[^/]+\/\.\.(?:\/|$)/.test(filled)) return undefined
+    if (filled.startsWith('/')) return normalizePath(filled)
     if (!cwd || hasChdir) return undefined
-    return normalizePath(`${cwd}/${rawDir}`)
+    return normalizePath(`${cwd}/${filled}`)
+  }
+  // The run-folder refusal, naming the part of it this could not read: `$PWD/.swarm/<run>` is one run folder, and
+  // `$PWD/$B` is that with an unknown word in it, so the member is told which one it typed.
+  const ownRunDenial = (what: string, dir: string | undefined, typedDir?: string): string => {
+    const allowed = `@${name} may only access its own run, typed as its absolute path (${canonicalAuth})`
+    // The `$PWD` form is offered only where it resolves: with no folder of its own known, one a `cd` may have moved, or
+    // a `$PWD` the shell keeps literal.
+    const pwdTrusted = Boolean(cwd) && !hasChdir && !literalPwd(typedDir ?? dir ?? '')
+    const hint = pwdTrusted ? ", or as $PWD/<path> from the shell's own folder" : ''
+    const part = unreadablePart(dir ?? '', pwdTrusted)
+    if (part) return `${what} targets "${dir}", and "${part}" in it cannot be read: ${allowed}${hint}`
+    return `${what} targets "${dir ?? '?'}", and ${allowed}`
   }
   for (const { text, script, unread: isUnread } of statements) {
     // A substitution that never closes runs what this cannot list.
@@ -1320,8 +1422,8 @@ export function actsAsAnother(
     // A board command typed plainly, run so that more may follow it (`python3 -i`), runs what this cannot read.
     if (call && launches(words, 'board.py', command) === 'other') return unread('board')
     if (call) {
-      if (canonicalAuth && !authorized.has(resolveTargetDir(call.dir) ?? '')) {
-        return `the board's ${call.action} targets "${call.dir}", and @${name} may only access its own run, typed as its absolute path (${canonicalAuth})`
+      if (canonicalAuth && !authorized.has(resolveTargetDir(call.dir, call.typedDir) ?? '')) {
+        return ownRunDenial(`the board's ${call.action}`, call.dir, call.typedDir)
       }
       if (MEMBER_READS.has(call.action)) continue
       const own = isVerifier ? VERIFIER_OWN.has(call.action) : MEMBER_OWN.has(call.action) && !VERIFIER_ONLY.has(call.action)
@@ -1337,11 +1439,15 @@ export function actsAsAnother(
     // Run some other way (python -c, a module, a program from its input), its words are not the ones it gets.
     if (verify === 'other' || at < 0) return unread('verify')
     const verifyDir = cleanWords[at + 1]
+    // The word is decoded here, where a quoted or escaped `$PWD` reads as an expanding one: refused wherever the
+    // statement keeps a `$PWD` literal, which is the only way a quoted one reaches this point.
+    const named = verifyDir !== undefined && (verifyDir.includes('$PWD') || verifyDir.includes('${PWD}'))
+    if (named && literalPwd(text)) return unread('verify')
     const action = cleanWords.slice(at + 3).find(word => !word.startsWith('-'))
     if (action === 'checks') return VERIFY_CHECKS_DENIAL
     if (action === undefined || !['prepare', 'test', 'accept', 'commit', 'recover-index'].includes(action)) return unread('verify')
     if (canonicalAuth && !authorized.has(resolveTargetDir(verifyDir) ?? '')) {
-      return `verify.py ${action} targets "${verifyDir ?? '?'}", and @${name} may only access its own run, typed as its absolute path (${canonicalAuth})`
+      return ownRunDenial(`verify.py ${action}`, verifyDir)
     }
     // A verifier tests a candidate under its own name; preparing, accepting and committing candidates is the coordinator's.
     let tester: string | undefined

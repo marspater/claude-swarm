@@ -10,7 +10,7 @@ import { BOARD_ACTIONS, MEMBER_BEE_PX, MEMBER_BEE_SIZE, hiveArt, memberBee, tool
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorSpent, checkLabel, checkOf, contextStop, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
+import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, checkLabel, checkOf, contextStop, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
@@ -1919,13 +1919,64 @@ test('a family the run keeps a member off bars a session advisor of that family,
     { model: 'claude-fable-5-2', input_tokens: 117_096, output_tokens: 18_544, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
     { model: 'claude-haiku-5-5', input_tokens: 500, output_tokens: 50 },  // a summary or a classifier call: nobody's advisor
   ]
-  const spent = advisorSpent(usage, 'fable', 'sonnet', familyOf)
+  const spent = advisorSpent(usage, 'fable', 'claude-sonnet-5-5', familyOf)
   expect(spent).toEqual({ input_tokens: 117_096, output_tokens: 18_544, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, model: 'claude-fable-5-2' })
   expect(owedOf(spent, undefined)).toEqual({ amount: 135_640, detail: '117096,0,0,18544' })
   expect(owedOf(spent, { ...spent, input_tokens: 100_000, output_tokens: 18_544 })).toEqual({ amount: 17_096, detail: '17096,0,0,0' })
   expect(owedOf(spent, spent).amount).toBe(0)
   // No advisor set, or one of the member's own family: nothing can be told apart, so nothing is charged twice.
-  expect([advisorSpent(usage, '', 'sonnet', familyOf).input_tokens, advisorSpent(usage, 'sonnet', 'sonnet', familyOf).input_tokens, advisorSpent(undefined, 'fable', 'sonnet', familyOf).input_tokens]).toEqual([0, 0, 0])
+  expect(advisorSpent(usage, '', 'claude-sonnet-5-5', familyOf).input_tokens).toBe(0)
+  expect(advisorSpent(usage, 'sonnet', 'claude-sonnet-5-5', familyOf).input_tokens).toBe(0)
+  expect(advisorSpent(undefined, 'fable', 'claude-sonnet-5-5', familyOf).input_tokens).toBe(0)
+})
+
+// Seen live (2026-12-12): @trust ran claude-opus-5-5 and its advisor answered on claude-opus-5-5, which the host's
+// per-model usage cannot tell from the member's own tokens.
+test('an advisor is charged apart by model id, not family: the same id is inseparable and another id of that family is not', () => {
+  const usage = [
+    { model: 'claude-sonnet-5-5', input_tokens: 1_000 },  // the member's own model, holding its own tokens too
+    { model: 'claude-sonnet-5', input_tokens: 400 },  // the advisor, another id of the member's own family
+    { model: 'claude-opus-5-5', input_tokens: 50 },
+  ]
+  expect(advisorSpent(usage, 'sonnet', 'claude-sonnet-5-5', familyOf)).toEqual({ input_tokens: 400, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, model: 'claude-sonnet-5' })
+  expect(advisorSpent([{ model: 'claude-opus-5-5', input_tokens: 900 }], 'opus', 'claude-opus-5-5', familyOf).input_tokens).toBe(0)
+  expect(advisorSpent(usage, 'opus', 'claude-sonnet-5-5', familyOf).input_tokens).toBe(50)
+  // a member's model the host did not report skips nothing: its own family's entries cannot be told apart
+  expect(advisorSpent(usage, 'sonnet', '', familyOf).input_tokens).toBe(1_400)
+})
+
+// Seen live (2026-12-12): an Opus member's Opus advisor was logged with no word of why, and the same ids answer that
+// question on their own whether or not the host reported the usage that time.
+test('an advisor call\'s reason is the same-model one whenever the id is one the member ran on, and the host\'s otherwise', () => {
+  const opus = new Set(['claude-opus-5-5'])
+  const moved = new Set(['claude-opus-5-5', 'claude-sonnet-5-5'])
+  expect(advisorGap('claude-opus-5-5', opus, true)).toEqual({ reason: 'same model as the member', noFigure: false })
+  // the overlapping case: no usage at all, and the ids still say what no upgrade can change
+  expect(advisorGap('claude-opus-5-5', opus, false)).toEqual({ reason: 'same model as the member', noFigure: false })
+  // a member that changed model keeps its earlier id: the advisor on that one shares the entry all the same
+  expect(advisorGap('claude-opus-5-5', moved, true)).toEqual({ reason: 'same model as the member', noFigure: false })
+  expect(advisorGap('claude-opus-5-5', new Set(['claude-sonnet-5-5']), false)).toEqual({ reason: 'host reported none', noFigure: true })
+  expect(advisorGap('', new Set(['claude-sonnet-5-5']), false)).toEqual({ reason: 'host reported none', noFigure: true })
+  expect(advisorGap('', new Set(['claude-sonnet-5-5']), true)).toEqual({ reason: 'advisor model unknown', noFigure: true })
+  expect(advisorGap('claude-opus-5-5', new Set(), true)).toEqual({ reason: 'member model unknown', noFigure: true })
+  // the figure can be read: another known id with usage reported is charged, and says nothing of the kind
+  expect(advisorGap('claude-fable-5-2', new Set(['claude-sonnet-5-5']), true)).toBeUndefined()
+  expect(advisorGap('', new Set(), true)).toEqual({ reason: 'advisor model unknown', noFigure: true })
+})
+
+// Seen live: a member resumed on another model keeps its earlier id's usage entry, and an advisor of that family
+// charged the member's own tokens a second time under the new one.
+test('advisor spend skips every id the member ran on, not only the one it runs on now', () => {
+  const usage = [
+    { model: 'claude-opus-5-5', input_tokens: 900 },  // the member's own, before it moved to sonnet
+    { model: 'claude-sonnet-5-5', input_tokens: 1_000 },  // the member's own now
+    { model: 'claude-opus-5-4', input_tokens: 40 },  // the advisor, another opus id
+  ]
+  const own = new Set(['claude-opus-5-5', 'claude-sonnet-5-5'])
+  expect(advisorSpent(usage, 'opus', own, familyOf)).toEqual({ input_tokens: 40, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, model: 'claude-opus-5-4' })
+  // the current id alone would have billed the member's earlier 900 as the advisor's
+  expect(advisorSpent(usage, 'opus', 'claude-sonnet-5-5', familyOf).input_tokens).toBe(940)
+  expect(advisorSpent(usage, 'sonnet', own, familyOf).input_tokens).toBe(0)
 })
 
 test('a not-started bee keeps its pips and its antenna inside the icon at the peak of its motion', () => {
@@ -2107,6 +2158,47 @@ test('F01 & F03: resolveRealPath resolves symlinks left-to-right before .. and a
   expect(actsAsAnother('python3 /p/board.py /repo/link/../.swarm/run-1 post alice hi', 'alice', worker, run1, '/repo')).toContain('own run')
 })
 
+test('a run folder typed from $PWD is read when the rest of it is literal, and the part that is not is named', () => {
+  const worker = { role: 'worker' as const, last_read_seq: 0 }
+  const verifier = { role: 'verifier' as const, last_read_seq: 0 }
+  const run1 = '/repo/.swarm/run-1'
+  // the shell's own folder plus a literal path is this member's own run, quoted either way
+  for (const dir of ['"$PWD/.swarm/run-1"', '"${PWD}/.swarm/run-1"', '$PWD/.swarm/run-1']) {
+    const command = `python3 /p/board.py ${dir} read alice`
+    expect([command, actsAsAnother(command, 'alice', worker, run1, '/repo')]).toEqual([command, undefined])
+  }
+  expect(actsAsAnother('python3 /p/verify.py "$PWD/.swarm/run-1" /repo test cand1 vera', 'vera', verifier, run1, '/repo')).toBeUndefined()
+  // A `$PWD` the shell leaves alone is a folder of that name, not the session's own: filling it in would authorize a
+  // path the shell never opens. Single quotes and an escape keep it literal, and a double quote still expands it.
+  expect(actsAsAnother(`python3 /p/board.py '$PWD/.swarm/run-1' read alice`, 'alice', worker, run1, '/repo'))
+    .toContain('"$PWD" in it cannot be read')
+  expect(actsAsAnother('python3 /p/board.py \\$PWD/.swarm/run-1 read alice', 'alice', worker, run1, '/repo'))
+    .toContain('"$PWD" in it cannot be read')
+  expect(actsAsAnother(`python3 /p/board.py "$PWD/.swarm/run-1" read alice`, 'alice', worker, run1, '/repo')).toBeUndefined()
+  expect(actsAsAnother(`python3 /p/board.py $PWD/.swarm/run-1 read alice`, 'alice', worker, run1, '/repo')).toBeUndefined()
+  // the verify side decodes the word before it gets here, so a literal `$PWD` in the statement refuses it
+  expect(actsAsAnother(`python3 /p/verify.py '$PWD/.swarm/run-1' /repo test cand1 vera`, 'vera', verifier, run1, '/repo')).toContain('typed plainly')
+  expect(actsAsAnother('python3 /p/verify.py \\$PWD/.swarm/run-1 /repo test cand1 vera', 'vera', verifier, run1, '/repo')).toContain('typed plainly')
+  // an unknown word in it is refused, and the refusal names that word rather than the whole folder
+  const unknown = 'python3 /p/board.py "$PWD/$B" show'
+  expect(actsAsAnother(unknown, 'alice', worker, run1, '/repo')).toContain('"$B" in it cannot be read')
+  expect(actsAsAnother(unknown, 'alice', worker, run1, '/repo')).toContain('$PWD/<path> from the shell\'s own folder')
+  // a plain run folder that is not the member's own run is still refused the way it was
+  expect(actsAsAnother('python3 /p/board.py /repo/.swarm/run-2 read alice', 'alice', worker, run1, '/repo'))
+    .toBe(`the board's read targets "/repo/.swarm/run-2", and @alice may only access its own run, typed as its absolute path (${run1})`)
+  // a glob, a substitution or `~` beside $PWD is no literal path, and each is refused by its own part
+  for (const [dir, part] of [['"$PWD/.swarm/run-*"', 'run-*'], ['"$PWD/$(cat f)/x"', '$(cat f)'], ['"~/.swarm/run-1"', '~']]) {
+    const command = `python3 /p/board.py ${dir} show`
+    expect([dir, actsAsAnother(command, 'alice', worker, run1, '/repo')]).toEqual([dir, expect.stringContaining(`"${part}" in it cannot be read`)])
+  }
+  // without the session's folder, or after a `cd`, $PWD is no path this can read
+  expect(actsAsAnother('python3 /p/board.py "$PWD/.swarm/run-1" read alice', 'alice', worker, run1)).toContain('"$PWD" in it cannot be read')
+  expect(actsAsAnother('cd /other; python3 /p/board.py "$PWD/.swarm/run-1" read alice', 'alice', worker, run1, '/repo'))
+    .toContain('"$PWD" in it cannot be read')
+  // a verify command names the part too
+  expect(actsAsAnother('python3 /p/verify.py "$PWD/$B" /repo test cand1 vera', 'vera', verifier, run1, '/repo')).toContain('"$B" in it cannot be read')
+})
+
 test('a board command that names the run folder by its real path is the member\'s own run', () => {
   const run = '/tmp/p/.swarm/demo-20261116-101010', real = '/private/tmp/p/.swarm/demo-20261116-101010'
   const alice = { role: 'worker', id: 'alice-1' } as never
@@ -2173,7 +2265,7 @@ test('advisor limits remove active and deferred declarations while preserving me
   let actual = ''
   const rewritten = filterAdvisor(original, [], 'claude-opus-5-5', undefined, undefined, model => { actual = model })
   expect(JSON.parse(rewritten).tools[1].model).toBe('claude-opus-5-5')
-  expect(advisorSpent([{ model: actual, input_tokens: 123 }], familyOf(actual), 'sonnet', familyOf).input_tokens).toBe(123)
+  expect(advisorSpent([{ model: actual, input_tokens: 123 }], familyOf(actual), 'claude-sonnet-5-5', familyOf).input_tokens).toBe(123)
   expect(filterAdvisor(original, [], 'claude-fable-5-2')).toBe(original)
   const strict = JSON.parse(filterAdvisor(original.replaceAll('claude-fable-5-2', 'claude-sonnet-5-5'), ['sonnet', 'haiku', 'opus', 'fable'], 'claude-opus-5-5', 'claude-sonnet-5-5'))
   expect(strict.tools).toEqual([read])
@@ -2631,6 +2723,12 @@ test('a coordinator turn is decided, relayed or noop by the calls that ran, neve
   expect(turnOutcome(['Agent'])).toBe('relayed')
   // a decision outweighs any relay in the same turn
   expect(turnOutcome(['board dispatch', 'board member'])).toBe('decided')
+  // writing the export acted on the run: the 14:38 turn that only turned `export` and `status` was no noop (2026-12-12)
+  expect(turnOutcome(['board export', 'board status'])).toBe('decided')
+  // closing, pruning or binding the run changes it, and so does each action the lists name
+  expect(turnOutcome(['board kill'])).toBe('decided')
+  expect(turnOutcome(['board prune'])).toBe('decided')
+  expect(turnOutcome(['board bind'])).toBe('decided')
   for (const action of DECIDED_ACTIONS.board) expect([action, turnOutcome([`board ${action}`])]).toEqual([action, 'decided'])
   for (const action of DECIDED_ACTIONS.verify) expect([action, turnOutcome([`verify ${action}`])]).toEqual([action, 'decided'])
   // a verify action is not a board action of the same name, nor a tool name a board action

@@ -1,6 +1,42 @@
 import type { McpToolInputs } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
+import { actsAsAnother } from './guard'
 import { BOARD, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, toolCall, type ToolInput } from './register.fixtures'
+
+// The run-folder guard reads the run path as the member typed it: what the shell would expand is refused by name, what a
+// quote or an escape makes literal is the folder's own name, and `$PWD` is the session's own folder only while nothing
+// on the line rebinds it.
+test('CR4899284388/4899284396/4899284404: the run-folder guard reads typed paths, not decoded ones, and a $PWD it can trust', () => {
+  const RUN = '/project/.swarm/demo-20261116-101010'
+  const alice = { role: 'worker', id: 'alice-1', last_read_seq: 1 }
+  const denyFor = (command: string, dir: string | string[], cwd?: string): string | undefined =>
+    actsAsAnother(command, 'alice', alice, dir, cwd)
+  // A $PWD the line itself rebinds is the line's, not the session's: the run folder it resolves to is another one.
+  for (const rebound of ['PWD=/other; python3 /p/board.py "$PWD/.swarm/demo-20261116-101010" show',
+                         'export PWD=/other; python3 /p/board.py "$PWD/.swarm/demo-20261116-101010" show',
+                         'PWD=/other python3 /p/board.py "$PWD/.swarm/demo-20261116-101010" show',
+                         'unset PWD; python3 /p/board.py "$PWD/.swarm/demo-20261116-101010" show']) {
+    expect([rebound, denyFor(rebound, RUN, '/project') !== undefined]).toEqual([rebound, true])
+  }
+  // The unchanged one still is, in both spellings and inside the quotes a shell needs for no other reason.
+  expect(denyFor('python3 /p/board.py "$PWD/.swarm/demo-20261116-101010" show', RUN, '/project')).toBeUndefined()
+  expect(denyFor('python3 /p/board.py ${PWD}/.swarm/demo-20261116-101010 show', RUN, '/project')).toBeUndefined()
+  // A run folder whose name holds a metacharacter is its own name when quoted, and a glob when it is not.
+  const BRACKETS = '/repo/[work]/.swarm/demo-20261116-101010'
+  expect(denyFor('python3 /p/board.py "/repo/[work]/.swarm/demo-20261116-101010" show', BRACKETS, '/repo')).toBeUndefined()
+  expect(denyFor("python3 /p/board.py '/repo/[work]/.swarm/demo-20261116-101010' show", BRACKETS, '/repo')).toBeUndefined()
+  expect(denyFor('python3 /p/board.py /repo/[work]/.swarm/demo-20261116-101010 show', BRACKETS, '/repo')).toContain('cannot be read')
+  expect(denyFor('python3 /p/board.py /repo/*/.swarm/demo-20261116-101010 show', BRACKETS, '/repo')).toContain('cannot be read')
+  // And the session's own folder is trusted, metacharacters and all: only what the member typed is read for syntax.
+  expect(denyFor('python3 /p/board.py "$PWD/.swarm/demo-20261116-101010" show', BRACKETS, '/repo/[work]')).toBeUndefined()
+  // The $PWD form is recommended only where it would resolve: with no folder known, or one a cd may have moved.
+  const unknown = denyFor('python3 /p/board.py "$B/.swarm/x" show', RUN)
+  expect([unknown?.includes('$PWD/<path>'), unknown?.includes('cannot be read')]).toEqual([false, true])
+  const moved = denyFor('cd /elsewhere && python3 /p/board.py "$B/.swarm/x" show', RUN, '/project')
+  expect([moved?.includes('$PWD/<path>'), moved?.includes('cannot be read')]).toEqual([false, true])
+  const known = denyFor('python3 /p/board.py "$B/.swarm/x" show', RUN, '/project')
+  expect(known).toContain("or as $PWD/<path> from the shell's own folder")
+})
 
 test('F5: Show earlier in a member conversation still works after a poll', async ($, on) => {
   const { answer, board } = owning(on, { board: () => BOARD, roster: () => ROSTER })

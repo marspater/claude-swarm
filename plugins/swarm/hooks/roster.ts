@@ -281,25 +281,42 @@ const weigh = (spent: Spent | undefined) => spent === undefined ? 0
 // `pending` holds unacknowledged charges by step index (END for turn totals), and `landing` waits for their step calls.
 // `raw` is what each pending report spent before weighting and `taken` what the board holds of that, so the usage
 // detail follows the charge through every retry.
-type Turn = { steps: Set<number>; sum: Spent; charged: number; endCharged: number; pending: Map<number, number>; raw: Map<number, Spent>; lent: Map<number, Spent>; unbilled: Spent; taken: Spent; landing: Promise<unknown>; agentId?: string; last: number }
+type Turn = { steps: Set<number>; sum: Spent; charged: number; endCharged: number; pending: Map<number, number>; raw: Map<number, Spent>; lent: Map<number, Spent>; unbilled: Spent; taken: Spent; landing: Promise<unknown>; agentId?: string; last: number; models: Map<number, string> }
 const KINDS = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens'] as const
 
 /**
  * What an agent's advisor has spent so far, off the agent's own per-model usage: the entries of the advisor's family.
  * A step's usage holds the member's own tokens alone, so the advisor's are charged from here, under their own name.
- * ponytail: told apart by family, so an advisor of the member's own family is not counted apart; compare model ids
- * if such a pairing is ever allowed.
+ * The host keys that usage by model id, and one of the member's own ids holds the member's tokens too: an advisor on
+ * another id is separable even within the member's own family, and one on any of those ids is not. Every id the member
+ * has run on is skipped, not only the one it runs on now: a member resumed on another model still has the earlier
+ * entry, and charging it as the advisor's would bill its own tokens twice.
+ * `ownModels` '' or empty is a model the host did not report: no entry can then be told apart, and none is skipped.
  */
-export function advisorSpent(usage: readonly (Partial<Spent> & { model: string })[] | undefined, advisorFamily: string | ReadonlySet<string>, ownFamily: string, familyOf: (model: string) => string): Spent & { model: string } {
+export function advisorSpent(usage: readonly (Partial<Spent> & { model: string })[] | undefined, advisorFamily: string | ReadonlySet<string>, ownModels: string | ReadonlySet<string>, familyOf: (model: string) => string): Spent & { model: string } {
   const total = { ...none(), model: '' }
   const families = typeof advisorFamily === 'string' ? new Set([advisorFamily]) : advisorFamily
+  const own = typeof ownModels === 'string' ? (ownModels === '' ? new Set<string>() : new Set([ownModels])) : ownModels
   for (const entry of usage ?? []) {
     const family = familyOf(entry.model)
-    if (!family || family === ownFamily || !families.has(family)) continue
+    if (!family || !families.has(family) || own.has(entry.model)) continue
     for (const kind of KINDS) total[kind] += positive(entry[kind])
     total.model = entry.model
   }
   return total
+}
+/**
+ * Why an advisor call carries no charge of its own, and whether the export counts it as a call the host gave no figure
+ * for, or undefined where the figure could be told apart. The same model id on both sides answers the question on its
+ * own: the host holds one usage entry for both and no upgrade can split it, whether or not it reported the usage this
+ * time. Otherwise a host with no `usage` gives none, and an unknown id on either side is why no entry could be read.
+ */
+export function advisorGap(model: string, ownModels: ReadonlySet<string>, hasUsage: boolean): { reason: string; noFigure: boolean } | undefined {
+  if (model !== '' && ownModels.has(model)) return { reason: 'same model as the member', noFigure: false }
+  if (!hasUsage) return { reason: 'host reported none', noFigure: true }
+  if (model === '') return { reason: 'advisor model unknown', noFigure: true }
+  if (ownModels.size === 0) return { reason: 'member model unknown', noFigure: true }
+  return undefined
 }
 /** What the board is charged for SPENT less what it already TOOK, weighed as a step is, and the raw counts of that. */
 export function owedOf(spent: Spent, took: Spent | undefined): { amount: number; detail: string } {
@@ -310,7 +327,7 @@ export function owedOf(spent: Spent, took: Spent | undefined): { amount: number;
   return { amount: Math.max(0, weigh(spent) - weigh(took)), detail: `${rest.input_tokens},${rest.cache_creation_input_tokens},${rest.cache_read_input_tokens},${rest.output_tokens}` }
 }
 const none = (): Spent => ({ input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 })
-const fresh = (agentId: string | undefined, last: number): Turn => ({ steps: new Set(), sum: none(), charged: 0, endCharged: 0, pending: new Map(), raw: new Map(), lent: new Map(), unbilled: none(), taken: none(), landing: Promise.resolve(), agentId, last })
+const fresh = (agentId: string | undefined, last: number): Turn => ({ steps: new Set(), sum: none(), charged: 0, endCharged: 0, pending: new Map(), raw: new Map(), lent: new Map(), unbilled: none(), taken: none(), landing: Promise.resolve(), agentId, last, models: new Map() })
 /**
  * What each turn's model steps have been charged so far, so its end charges only what the board did not take. A
  * running turn keeps its entry however long it runs or waits between steps, or its end would charge its steps a
@@ -423,6 +440,7 @@ export function ledger(kept = 256, graceMs = 600_000) {
       // Never sent, its own tokens go under the turn's end; what it took over from earlier turns is no turn's to find again.
       const lent = turn.lent.get(index)
       turn.lent.delete(index)
+      turn.models.delete(index)
       if (lent && amount <= 0) leave(turn.agentId, lent)
       if (raw && amount > 0) for (const kind of KINDS) turn.taken[kind] += raw[kind]
       turn.charged += amount
@@ -440,9 +458,24 @@ export function ledger(kept = 256, graceMs = 600_000) {
       const raw = turn.raw.get(index), lent = turn.lent.get(index)
       return raw ? KINDS.map(kind => raw[kind] + (lent?.[kind] ?? 0)).join(',') : ''
     },
-    /** Keep a turn's end charge pending under the same report until the board takes it. */
-    held(turn: Turn, amount: number): void {
+    /**
+     * Keep a turn's end charge pending under the same report until the board takes it, and the model that answered the
+     * turn with it: the retry reports the same step line, which names a model only while this has one.
+     */
+    held(turn: Turn, amount: number, model = ''): void {
+      if (model) turn.models.set(END, model)
       if (amount > 0) turn.pending.set(END, amount)
+    },
+    /**
+     * The model REPORT was spent on, kept by its index so a charge the board did not take is retried under the same
+     * step line, model and all. Left empty where the host named none: the board's line says so rather than guessing.
+     */
+    named(turn: Turn, index: number, model: string): void {
+      if (model) turn.models.set(index, model)
+    },
+    /** The model REPORT was spent on, or '' when the host named none. */
+    model(turn: Turn, index: number): string {
+      return turn.models.get(index) ?? ''
     },
     /** The ended turns with a charge the board has not taken yet, oldest first. */
     owed(): [string, Turn][] {

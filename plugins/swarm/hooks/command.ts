@@ -893,6 +893,8 @@ export type ParsedBoardCall = {
   dir: string
   action: string
   subarg?: string
+  /** The run folder as the member typed it, quotes and all: what tells a quoted name from one the shell expands. */
+  typedDir: string
   /** The remainder of the matched board.py segment starting at `<action>` after `<dir>`. */
   rest: string
   /** True when this segment's stdout goes to a pipe or is redirected (not `2>` or `2>&1`). */
@@ -911,15 +913,16 @@ export function boardCalls(command: string): ParsedBoardCall[] {
     const first = words.findIndex(word => !/^[A-Za-z_]\w*=/.test(word))
     if (first >= 0 && PYTHON.test(words[first]!.replace(/^.*\//, '')) &&
         pythonRuns(words.slice(first + 1), 'board.py', '', true) !== 'script') continue
-    // The run folder and the action are read as the shell hands them to python: one decoder for every quoting.
-    const rawDir = shellWords(match[1] !== undefined ? `"${match[1]}"` : match[2] !== undefined ? `'${match[2]}'` : match[3] ?? '')[0] ?? ''
-    const dir = rawDir.replace(TRAILING_SLASHES, '')
+    // The run folder and the action are read as the shell hands them to python: one decoder for every quoting. The word
+    // is kept as typed beside the folder it decodes to, so a quoted `[work]` is a name and a bare one is a glob.
+    const typedDir = match[1] !== undefined ? `"${match[1]}"` : match[2] !== undefined ? `'${match[2]}'` : match[3] ?? ''
+    const dir = (shellWords(typedDir)[0] ?? '').replace(TRAILING_SLASHES, '')
     const action = (match[4] ?? match[5] ?? match[6])!
     // From the action's name on, without a quote that closed it.
     const rest = action + segment.slice(match[0].length)
     const argument = /^[a-z]+[ \t]+(?:"@?([\w-]+)"|'@?([\w-]+)'|@?([\w-]+))(?=\s|$)/.exec(rest)
     const subarg = (argument?.[1] ?? argument?.[2] ?? argument?.[3])?.toLowerCase()
-    results.push({ dir, action, subarg, rest, piped })
+    results.push({ dir, typedDir, action, subarg, rest, piped })
   }
   return results
 }
