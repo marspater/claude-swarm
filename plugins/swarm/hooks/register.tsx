@@ -7,7 +7,7 @@ import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, hidden
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { filterAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
-import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -3567,26 +3567,14 @@ async function advised(
   // live: an Opus member's 41-second Opus advisor call was logged with no charge and no word of why.
   const agent = agents.find(one => one.id === agentId)
   const perModel = (agent as { usage?: NonNullable<Parameters<typeof advisorSpent>[0]> } | undefined)?.usage
-  // Which of the reasons the advisor's tokens could not be charged apart it is, so the export prints it rather than
-  // implying the host failed: no per-model usage at all, a model one side answered on unknown, or the advisor on the
-  // member's own model id, whose entry in that usage holds the member's own tokens too.
-  // Known ids that are the same answer the question on their own: the host holds one entry for both and no upgrade can
-  // split them, whether or not it reported the usage this time.
-  const sameModel = model !== '' && ownModel !== '' && model === ownModel
-  const unbilled = perModel === undefined ? (sameModel ? 'same model as the member' : 'host reported none')
-    : model === '' ? 'advisor model unknown'
-    : ownModel === '' ? 'member model unknown'
-    : sameModel ? 'same model as the member'
-    : undefined
-  // `not reported` is the word the export counts as a call the host gave no figure for, which a merged same-model call
-  // is not: it carries the reason alone.
-  const noFigure = unbilled !== undefined && unbilled !== 'same model as the member'
+  // Why the advisor's tokens could not be charged apart, so the export prints it rather than implying the host failed.
+  const gap = advisorGap(model, ownModel, perModel !== undefined)
   for (const use of consults) {
     logEvent($, dir, 'advisor', {
       member, model,
       ...(use.endedAt === undefined ? { error: 'the response ended before the advisor answered' } : { seconds: Math.round((use.endedAt - use.startedAt) / 100) / 10 }),
-      ...(noFigure && { usage: 'not reported' }),
-      ...(unbilled !== undefined && { reason: unbilled }),
+      ...(gap?.noFigure && { usage: 'not reported' }),
+      ...(gap !== undefined && { reason: gap.reason }),
     })
   }
   const families = advisorFamilies.get(agentId) ?? new Set<string>()

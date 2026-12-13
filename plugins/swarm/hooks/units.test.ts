@@ -10,7 +10,7 @@ import { BOARD_ACTIONS, MEMBER_BEE_PX, MEMBER_BEE_SIZE, hiveArt, memberBee, tool
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorSpent, checkLabel, checkOf, contextStop, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
+import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, checkLabel, checkOf, contextStop, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
@@ -1925,7 +1925,9 @@ test('a family the run keeps a member off bars a session advisor of that family,
   expect(owedOf(spent, { ...spent, input_tokens: 100_000, output_tokens: 18_544 })).toEqual({ amount: 17_096, detail: '17096,0,0,0' })
   expect(owedOf(spent, spent).amount).toBe(0)
   // No advisor set, or one of the member's own family: nothing can be told apart, so nothing is charged twice.
-  expect([advisorSpent(usage, '', 'claude-sonnet-5-5', familyOf).input_tokens, advisorSpent(usage, 'sonnet', 'claude-sonnet-5-5', familyOf).input_tokens, advisorSpent(undefined, 'fable', 'claude-sonnet-5-5', familyOf).input_tokens]).toEqual([0, 0, 0])
+  expect(advisorSpent(usage, '', 'claude-sonnet-5-5', familyOf).input_tokens).toBe(0)
+  expect(advisorSpent(usage, 'sonnet', 'claude-sonnet-5-5', familyOf).input_tokens).toBe(0)
+  expect(advisorSpent(undefined, 'fable', 'claude-sonnet-5-5', familyOf).input_tokens).toBe(0)
 })
 
 // Seen live (2026-12-12): @trust ran claude-opus-5-5 and its advisor answered on claude-opus-5-5, which the host's
@@ -1941,6 +1943,21 @@ test('an advisor is charged apart by model id, not family: the same id is insepa
   expect(advisorSpent(usage, 'opus', 'claude-sonnet-5-5', familyOf).input_tokens).toBe(50)
   // a member's model the host did not report skips nothing: its own family's entries cannot be told apart
   expect(advisorSpent(usage, 'sonnet', '', familyOf).input_tokens).toBe(1_400)
+})
+
+// Seen live (2026-12-12): an Opus member's Opus advisor was logged with no word of why, and the same ids answer that
+// question on their own whether or not the host reported the usage that time.
+test('an advisor call\'s reason is the same-model one whenever both ids are known and equal, and the host\'s otherwise', () => {
+  expect(advisorGap('claude-opus-5-5', 'claude-opus-5-5', true)).toEqual({ reason: 'same model as the member', noFigure: false })
+  // the overlapping case: no usage at all, and the ids still say what no upgrade can change
+  expect(advisorGap('claude-opus-5-5', 'claude-opus-5-5', false)).toEqual({ reason: 'same model as the member', noFigure: false })
+  expect(advisorGap('claude-opus-5-5', 'claude-sonnet-5-5', false)).toEqual({ reason: 'host reported none', noFigure: true })
+  expect(advisorGap('', 'claude-sonnet-5-5', false)).toEqual({ reason: 'host reported none', noFigure: true })
+  expect(advisorGap('', 'claude-sonnet-5-5', true)).toEqual({ reason: 'advisor model unknown', noFigure: true })
+  expect(advisorGap('claude-opus-5-5', '', true)).toEqual({ reason: 'member model unknown', noFigure: true })
+  // the figure can be read: another known id with usage reported is charged, and says nothing of the kind
+  expect(advisorGap('claude-fable-5-2', 'claude-sonnet-5-5', true)).toBeUndefined()
+  expect(advisorGap('', '', true)).toEqual({ reason: 'advisor model unknown', noFigure: true })
 })
 
 test('a not-started bee keeps its pips and its antenna inside the icon at the peak of its motion', () => {

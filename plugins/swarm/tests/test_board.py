@@ -3410,6 +3410,47 @@ class BoardRegressions(unittest.TestCase):
         assert "| @w | 1 | 41 | 0 | claude-fable-5-2 | - | - | charge not reported by the host |" in text, text
         assert "- 1 call(s) carry no usage: the host did not report their charge." in text, text
         assert "counted in its own model's total" not in text, text
+        # A legacy call's model is only that evidence where the member itself ran on it: `usage.models` counts advisor
+        # reports too, and one that named the advisor's model alone showed the same-model sentence for a call the
+        # member never made on that model.
+        apart = self.init_run("legacy-advisor-only")
+        run(apart, "member", "w", "id=agent-w")
+        run(apart, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-sonnet-5-5")
+        run(apart, "account", "%064x" % 2, key, "400", "advisor:10,1,0,0", "claude-opus-5-5")
+        run(apart, "event", "advisor", json.dumps({"member": "w", "model": "claude-opus-5-5", "seconds": 4,
+                                                   "usage": "not reported"}))
+        with open(run(apart, "export").strip(), encoding="utf-8") as f:
+            text = f.read()
+        assert "| @w | 1 | 4 | 0 | claude-opus-5-5 | 11 | 0 | 400 |" in text, text
+        assert "- 1 call(s) carry no usage: the host did not report their charge." in text, text
+        assert "the model @w itself ran on" not in text, text
+        # The same record with the member's own report on that model beside the advisor's is the evidence it needs.
+        shared = self.init_run("legacy-own-model")
+        run(shared, "member", "w", "id=agent-w")
+        run(shared, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-5")
+        run(shared, "account", "%064x" % 2, key, "400", "advisor:10,1,0,0", "claude-opus-5-5")
+        run(shared, "event", "advisor", json.dumps({"member": "w", "model": "claude-opus-5-5", "seconds": 4,
+                                                    "usage": "not reported"}))
+        with open(run(shared, "export").strip(), encoding="utf-8") as f:
+            text = f.read()
+        assert "- 1 call(s) by @w carry no charge of their own: the advisor answered on claude-opus-5-5" in text, text
+        assert "the model @w itself ran on" in text, text
+        # A record with no `ownModels` at all is one from before that field: nothing in it says which reports were the
+        # member's own, so even a call on the member's own model keeps the host-gap sentence.
+        stale = self.init_run("legacy-no-own-models")
+        run(stale, "member", "w", "id=agent-w")
+        run(stale, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-5")
+        run(stale, "event", "advisor", json.dumps({"member": "w", "model": "claude-opus-5-5", "seconds": 41,
+                                                   "usage": "not reported"}))
+        with open(os.path.join(stale, "members.json"), encoding="utf-8") as f:
+            saved = json.load(f)
+        saved["usage"].pop("ownModels", None)
+        with open(os.path.join(stale, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(saved, f)
+        with open(run(stale, "export").strip(), encoding="utf-8") as f:
+            text = f.read()
+        assert "| @w | 1 | 41 | 0 | claude-opus-5-5 | - | - | charge not reported by the host |" in text, text
+        assert "the model @w itself ran on" not in text, text
 
     def test_a_charge_with_no_model_is_named_in_models_and_counted_once(self):
         # Seen live: a 202,729-token step carried no model. It is the turn's end billing the rest of the turn that no

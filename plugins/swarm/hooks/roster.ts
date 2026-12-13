@@ -302,6 +302,19 @@ export function advisorSpent(usage: readonly (Partial<Spent> & { model: string }
   }
   return total
 }
+/**
+ * Why an advisor call carries no charge of its own, and whether the export counts it as a call the host gave no figure
+ * for, or undefined where the figure could be told apart. The same model id on both sides answers the question on its
+ * own: the host holds one usage entry for both and no upgrade can split it, whether or not it reported the usage this
+ * time. Otherwise a host with no `usage` gives none, and an unknown id on either side is why no entry could be read.
+ */
+export function advisorGap(model: string, ownModel: string, hasUsage: boolean): { reason: string; noFigure: boolean } | undefined {
+  if (model !== '' && ownModel !== '' && model === ownModel) return { reason: 'same model as the member', noFigure: false }
+  if (!hasUsage) return { reason: 'host reported none', noFigure: true }
+  if (model === '') return { reason: 'advisor model unknown', noFigure: true }
+  if (ownModel === '') return { reason: 'member model unknown', noFigure: true }
+  return undefined
+}
 /** What the board is charged for SPENT less what it already TOOK, weighed as a step is, and the raw counts of that. */
 export function owedOf(spent: Spent, took: Spent | undefined): { amount: number; detail: string } {
   const rest = none()
