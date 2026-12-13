@@ -3057,9 +3057,88 @@ test('CR4899284427: identical ids say the same-model limitation even when the ho
   consulted = true
   await step(1, 'claude-opus-5-5')
   expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-5', seconds: 1, reason: 'same model as the member' }])
-  // A different model with no usage keeps the host's own reason: an upgrade would let it be read after all.
+  // Resumed on another model, the advisor's earlier id is still one the member ran on: the host keeps one entry for
+  // both, and nothing an upgrade does can split it, so the same-model reason stands there too.
   await step(2, 'claude-sonnet-5-5')
-  expect(advisorLines.at(-1)).toEqual({ member: 'parser', model: 'claude-opus-5-5', seconds: 1, usage: 'not reported', reason: 'host reported none' })
+  expect(advisorLines.at(-1)).toEqual({ member: 'parser', model: 'claude-opus-5-5', seconds: 1, reason: 'same model as the member' })
+})
+
+// A host with no per-agent usage and an advisor on a model the member never ran: nothing of the call can be read, and
+// the reason is the host's own, which an upgrade does fix.
+test('an advisor on a model the member never ran keeps the host\'s reason when it reported no usage', async ($, on) => {
+  const state = {
+    title: 'Demo swarm', usage: { tokens: {} as Record<string, number> },
+    members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a8', last_read_seq: 1 } },
+  }
+  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }), roster: () => JSON.stringify(state) })
+  const advisorLines: Record<string, unknown>[] = []
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'event' && e.argv[4] === 'advisor') advisorLines.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
+    return e.argv[3] === 'account' ? answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false })) : answer(board(e))
+  })
+  on('settings.read', () => ({ value: { advisorModel: 'opus' } }))
+  on('agent.list', () => ({ value: [{ id: 'a8', description: '@parser', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  let consulted = false
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
+      serverToolUses: consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [],
+      usage: { model: 'claude-sonnet-5-5', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
+  })
+  const clock = mock.clock(on)
+  const step = async (index: number) => {
+    for await (const _ of $.turn.step({ turnId: 'sonnet-turn', index, model: 'claude-sonnet-5-5', messageCount: 1, agentId: 'a8' })) { /* no chunks */ }
+    await clock.advance(1)
+  }
+  await settle(clock, $)
+  await step(0)
+  consulted = true
+  await step(1)
+  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-5', seconds: 1, usage: 'not reported', reason: 'host reported none' }])
+})
+
+// Seen live: a member resumed on another model keeps its earlier id's usage entry, and an advisor of that family charged
+// those member tokens a second time under the new model.
+test('an advisor is not charged the member\'s own tokens from a model id it has since left', async ($, on) => {
+  const state = {
+    title: 'Demo swarm', usage: { tokens: {} as Record<string, number> },
+    members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a9', last_read_seq: 1 } },
+  }
+  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }), roster: () => JSON.stringify(state) })
+  const advisorDetails: string[] = []
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'account' && String(e.argv[7]).startsWith('advisor:')) advisorDetails.push(String(e.argv[7]))
+    return e.argv[3] === 'account' ? answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false })) : answer(board(e))
+  })
+  on('settings.read', () => ({ value: { advisorModel: 'opus' } }))
+  // The member's own 900 is under the id it left; the advisor's 40 is under another id of that family.
+  on('agent.list', () => ({ value: [{
+    id: 'a9', description: '@parser', type: 'swarm:worker', status: 'running',
+    usage: [
+      { model: 'claude-opus-5-5', input_tokens: 900, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      { model: 'claude-opus-5-4', input_tokens: 40, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+    ],
+  }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  let ownModel = 'claude-opus-5-5'
+  let consulted = false
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
+      serverToolUses: consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [],
+      usage: { model: ownModel, input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
+  })
+  const clock = mock.clock(on)
+  const step = async (index: number, model: string) => {
+    ownModel = model
+    for await (const _ of $.turn.step({ turnId: 'moved-turn', index, model, messageCount: 1, agentId: 'a9' })) { /* no chunks */ }
+    await clock.advance(1)
+  }
+  await settle(clock, $)
+  await step(0, 'claude-opus-5-5')
+  // resumed on another model, it consults the Opus advisor: only that other id's 40 can be the advisor's
+  consulted = true
+  await step(1, 'claude-sonnet-5-5')
+  expect(advisorDetails).toEqual(['advisor:40,0,0,0'])
 })
 
 test('a turn\'s end charge names the model the host reported, and its retry names it again', async ($, on) => {

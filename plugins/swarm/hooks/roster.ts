@@ -287,16 +287,19 @@ const KINDS = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_
 /**
  * What an agent's advisor has spent so far, off the agent's own per-model usage: the entries of the advisor's family.
  * A step's usage holds the member's own tokens alone, so the advisor's are charged from here, under their own name.
- * The host keys that usage by model id, so only the entry on the member's own id holds the member's tokens too: an
- * advisor on another id is separable even within the member's own family, and one on the same id is not.
- * `ownModel` '' is a model the host did not report: no entry can then be told apart, and none is skipped.
+ * The host keys that usage by model id, and one of the member's own ids holds the member's tokens too: an advisor on
+ * another id is separable even within the member's own family, and one on any of those ids is not. Every id the member
+ * has run on is skipped, not only the one it runs on now: a member resumed on another model still has the earlier
+ * entry, and charging it as the advisor's would bill its own tokens twice.
+ * `ownModels` '' or empty is a model the host did not report: no entry can then be told apart, and none is skipped.
  */
-export function advisorSpent(usage: readonly (Partial<Spent> & { model: string })[] | undefined, advisorFamily: string | ReadonlySet<string>, ownModel: string, familyOf: (model: string) => string): Spent & { model: string } {
+export function advisorSpent(usage: readonly (Partial<Spent> & { model: string })[] | undefined, advisorFamily: string | ReadonlySet<string>, ownModels: string | ReadonlySet<string>, familyOf: (model: string) => string): Spent & { model: string } {
   const total = { ...none(), model: '' }
   const families = typeof advisorFamily === 'string' ? new Set([advisorFamily]) : advisorFamily
+  const own = typeof ownModels === 'string' ? (ownModels === '' ? new Set<string>() : new Set([ownModels])) : ownModels
   for (const entry of usage ?? []) {
     const family = familyOf(entry.model)
-    if (!family || !families.has(family) || (ownModel !== '' && entry.model === ownModel)) continue
+    if (!family || !families.has(family) || own.has(entry.model)) continue
     for (const kind of KINDS) total[kind] += positive(entry[kind])
     total.model = entry.model
   }
@@ -308,11 +311,11 @@ export function advisorSpent(usage: readonly (Partial<Spent> & { model: string }
  * own: the host holds one usage entry for both and no upgrade can split it, whether or not it reported the usage this
  * time. Otherwise a host with no `usage` gives none, and an unknown id on either side is why no entry could be read.
  */
-export function advisorGap(model: string, ownModel: string, hasUsage: boolean): { reason: string; noFigure: boolean } | undefined {
-  if (model !== '' && ownModel !== '' && model === ownModel) return { reason: 'same model as the member', noFigure: false }
+export function advisorGap(model: string, ownModels: ReadonlySet<string>, hasUsage: boolean): { reason: string; noFigure: boolean } | undefined {
+  if (model !== '' && ownModels.has(model)) return { reason: 'same model as the member', noFigure: false }
   if (!hasUsage) return { reason: 'host reported none', noFigure: true }
   if (model === '') return { reason: 'advisor model unknown', noFigure: true }
-  if (ownModel === '') return { reason: 'member model unknown', noFigure: true }
+  if (ownModels.size === 0) return { reason: 'member model unknown', noFigure: true }
   return undefined
 }
 /** What the board is charged for SPENT less what it already TOOK, weighed as a step is, and the raw counts of that. */

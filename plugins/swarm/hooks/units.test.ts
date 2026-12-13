@@ -1947,17 +1947,36 @@ test('an advisor is charged apart by model id, not family: the same id is insepa
 
 // Seen live (2026-12-12): an Opus member's Opus advisor was logged with no word of why, and the same ids answer that
 // question on their own whether or not the host reported the usage that time.
-test('an advisor call\'s reason is the same-model one whenever both ids are known and equal, and the host\'s otherwise', () => {
-  expect(advisorGap('claude-opus-5-5', 'claude-opus-5-5', true)).toEqual({ reason: 'same model as the member', noFigure: false })
+test('an advisor call\'s reason is the same-model one whenever the id is one the member ran on, and the host\'s otherwise', () => {
+  const opus = new Set(['claude-opus-5-5'])
+  const moved = new Set(['claude-opus-5-5', 'claude-sonnet-5-5'])
+  expect(advisorGap('claude-opus-5-5', opus, true)).toEqual({ reason: 'same model as the member', noFigure: false })
   // the overlapping case: no usage at all, and the ids still say what no upgrade can change
-  expect(advisorGap('claude-opus-5-5', 'claude-opus-5-5', false)).toEqual({ reason: 'same model as the member', noFigure: false })
-  expect(advisorGap('claude-opus-5-5', 'claude-sonnet-5-5', false)).toEqual({ reason: 'host reported none', noFigure: true })
-  expect(advisorGap('', 'claude-sonnet-5-5', false)).toEqual({ reason: 'host reported none', noFigure: true })
-  expect(advisorGap('', 'claude-sonnet-5-5', true)).toEqual({ reason: 'advisor model unknown', noFigure: true })
-  expect(advisorGap('claude-opus-5-5', '', true)).toEqual({ reason: 'member model unknown', noFigure: true })
+  expect(advisorGap('claude-opus-5-5', opus, false)).toEqual({ reason: 'same model as the member', noFigure: false })
+  // a member that changed model keeps its earlier id: the advisor on that one shares the entry all the same
+  expect(advisorGap('claude-opus-5-5', moved, true)).toEqual({ reason: 'same model as the member', noFigure: false })
+  expect(advisorGap('claude-opus-5-5', new Set(['claude-sonnet-5-5']), false)).toEqual({ reason: 'host reported none', noFigure: true })
+  expect(advisorGap('', new Set(['claude-sonnet-5-5']), false)).toEqual({ reason: 'host reported none', noFigure: true })
+  expect(advisorGap('', new Set(['claude-sonnet-5-5']), true)).toEqual({ reason: 'advisor model unknown', noFigure: true })
+  expect(advisorGap('claude-opus-5-5', new Set(), true)).toEqual({ reason: 'member model unknown', noFigure: true })
   // the figure can be read: another known id with usage reported is charged, and says nothing of the kind
-  expect(advisorGap('claude-fable-5-2', 'claude-sonnet-5-5', true)).toBeUndefined()
-  expect(advisorGap('', '', true)).toEqual({ reason: 'advisor model unknown', noFigure: true })
+  expect(advisorGap('claude-fable-5-2', new Set(['claude-sonnet-5-5']), true)).toBeUndefined()
+  expect(advisorGap('', new Set(), true)).toEqual({ reason: 'advisor model unknown', noFigure: true })
+})
+
+// Seen live: a member resumed on another model keeps its earlier id's usage entry, and an advisor of that family
+// charged the member's own tokens a second time under the new one.
+test('advisor spend skips every id the member ran on, not only the one it runs on now', () => {
+  const usage = [
+    { model: 'claude-opus-5-5', input_tokens: 900 },  // the member's own, before it moved to sonnet
+    { model: 'claude-sonnet-5-5', input_tokens: 1_000 },  // the member's own now
+    { model: 'claude-opus-5-4', input_tokens: 40 },  // the advisor, another opus id
+  ]
+  const own = new Set(['claude-opus-5-5', 'claude-sonnet-5-5'])
+  expect(advisorSpent(usage, 'opus', own, familyOf)).toEqual({ input_tokens: 40, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, model: 'claude-opus-5-4' })
+  // the current id alone would have billed the member's earlier 900 as the advisor's
+  expect(advisorSpent(usage, 'opus', 'claude-sonnet-5-5', familyOf).input_tokens).toBe(940)
+  expect(advisorSpent(usage, 'sonnet', own, familyOf).input_tokens).toBe(0)
 })
 
 test('a not-started bee keeps its pips and its antenna inside the icon at the peak of its motion', () => {
@@ -2149,6 +2168,17 @@ test('a run folder typed from $PWD is read when the rest of it is literal, and t
     expect([command, actsAsAnother(command, 'alice', worker, run1, '/repo')]).toEqual([command, undefined])
   }
   expect(actsAsAnother('python3 /p/verify.py "$PWD/.swarm/run-1" /repo test cand1 vera', 'vera', verifier, run1, '/repo')).toBeUndefined()
+  // A `$PWD` the shell leaves alone is a folder of that name, not the session's own: filling it in would authorize a
+  // path the shell never opens. Single quotes and an escape keep it literal, and a double quote still expands it.
+  expect(actsAsAnother(`python3 /p/board.py '$PWD/.swarm/run-1' read alice`, 'alice', worker, run1, '/repo'))
+    .toContain('"$PWD" in it cannot be read')
+  expect(actsAsAnother('python3 /p/board.py \\$PWD/.swarm/run-1 read alice', 'alice', worker, run1, '/repo'))
+    .toContain('"$PWD" in it cannot be read')
+  expect(actsAsAnother(`python3 /p/board.py "$PWD/.swarm/run-1" read alice`, 'alice', worker, run1, '/repo')).toBeUndefined()
+  expect(actsAsAnother(`python3 /p/board.py $PWD/.swarm/run-1 read alice`, 'alice', worker, run1, '/repo')).toBeUndefined()
+  // the verify side decodes the word before it gets here, so a literal `$PWD` in the statement refuses it
+  expect(actsAsAnother(`python3 /p/verify.py '$PWD/.swarm/run-1' /repo test cand1 vera`, 'vera', verifier, run1, '/repo')).toContain('typed plainly')
+  expect(actsAsAnother('python3 /p/verify.py \\$PWD/.swarm/run-1 /repo test cand1 vera', 'vera', verifier, run1, '/repo')).toContain('typed plainly')
   // an unknown word in it is refused, and the refusal names that word rather than the whole folder
   const unknown = 'python3 /p/board.py "$PWD/$B" show'
   expect(actsAsAnother(unknown, 'alice', worker, run1, '/repo')).toContain('"$B" in it cannot be read')

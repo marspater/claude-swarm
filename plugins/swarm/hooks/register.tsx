@@ -3540,7 +3540,18 @@ const advisorFamilies = new Map<string, Set<string>>()
 const advisorWireModels = new Map<string, string>()
 const advisorUsers = new Set<string>()
 const advisorTaken = new Map<string, ReturnType<typeof advisorSpent>>()
-const advisorOwnModels = new Map<string, string>()
+/**
+ * Every model id an agent has been seen to run on itself, as its steps' usage named them. The host keeps one usage
+ * entry per id, so an advisor answering on any of them shares that entry with the member's own tokens: the id it runs
+ * on now is not the only one that cannot be billed apart, and a member resumed on another model keeps the earlier one.
+ */
+const advisorOwnModels = new Map<string, Set<string>>()
+function noteOwnModel(agentId: string, model: string): Set<string> {
+  const seen = advisorOwnModels.get(agentId) ?? new Set<string>()
+  if (model) seen.add(model)
+  advisorOwnModels.set(agentId, seen)
+  return seen
+}
 let advising: Promise<unknown> = Promise.resolve()
 /**
  * A member's advisor calls, put in the debug log and charged to the run. The advisor answers on its own model inside
@@ -3568,7 +3579,8 @@ async function advised(
   const agent = agents.find(one => one.id === agentId)
   const perModel = (agent as { usage?: NonNullable<Parameters<typeof advisorSpent>[0]> } | undefined)?.usage
   // Why the advisor's tokens could not be charged apart, so the export prints it rather than implying the host failed.
-  const gap = advisorGap(model, ownModel, perModel !== undefined)
+  const own = noteOwnModel(agentId, ownModel)
+  const gap = advisorGap(model, own, perModel !== undefined)
   for (const use of consults) {
     logEvent($, dir, 'advisor', {
       member, model,
@@ -3593,7 +3605,7 @@ async function advised(
     if (expectedEpoch !== sessionEpoch || isEnding) return
     advisorTaken.set(agentId, { input_tokens: row?.[1] ?? 0, cache_creation_input_tokens: row?.[2] ?? 0, cache_read_input_tokens: row?.[3] ?? 0, output_tokens: row?.[4] ?? 0, model: '' })
   }
-  const spent = advisorSpent(perModel, families, ownModel, familyOf)
+  const spent = advisorSpent(perModel, families, own, familyOf)
   const owed = owedOf(spent, advisorTaken.get(agentId))
   if (owed.amount <= 0) return
   const taken = await account($, turnId, `${turnId}:${index}:advisor`, agentId, owed.amount, owner, expectedEpoch, owed.detail, spent.model, 'advisor', [...families].filter(family => Object.hasOwn(LATEST, family)))
@@ -5986,10 +5998,12 @@ export const register: Register = on => {
           halted = { dir: snapshot.dir, why: `paused (token budget of ${compact(snapshot.budget)} spent)`, isEstimate: true }
         }
       }
+      // Every step names the id its member ran on, consulted or not: an advisor on any of them shares that id's usage
+      // entry with the member's own tokens, and a member resumed on another model keeps the earlier one.
+      if (spent?.model && e.agentId !== undefined) noteOwnModel(e.agentId, spent.model)
       if (e.agentId !== undefined && (consults.length > 0 || advisorUsers.has(e.agentId))) {
         const agentId = e.agentId
         advisorUsers.add(agentId)
-        if (spent?.model) advisorOwnModels.set(agentId, spent.model)
         // One at a time: two steps that read the same total would each charge the same tokens.
         advising = advising.then(() => advised($, e.turnId, e.index, agentId, consults, spent?.model ?? '', owner ?? rGen, sEpoch)).catch(() => undefined)
       }
@@ -6035,7 +6049,7 @@ export const register: Register = on => {
         const at = turnRuns.get(e.turnId) ?? pinnedAt
         if (e.agentId !== undefined && advisorUsers.has(e.agentId) && sEpoch === sessionEpoch && !isEnding) {
           const agentId = e.agentId
-          const ownModel = e.usage?.model ?? advisorOwnModels.get(agentId) ?? ''
+          const ownModel = e.usage?.model ?? [...(advisorOwnModels.get(agentId) ?? [])].at(-1) ?? ''
           const finalAdvised = advising.then(() =>
             advised($, e.turnId, 'end', agentId, [], ownModel, at, sEpoch),
           ).catch(() => undefined)

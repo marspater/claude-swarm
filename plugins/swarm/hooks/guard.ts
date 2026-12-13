@@ -1267,6 +1267,20 @@ function unreadablePart(dir: string, trusted: boolean): string | undefined {
 // A variable or substitution as a quoted word still expands it: its name, where it has one, else the `$` alone.
 const QUOTED_EXPANSION = /^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})/
 /**
+ * What a double-quoted run TYPED holds that the shell still expands, from its opening quote at FROM, and the index past
+ * its closing quote. An escaped character and a backquote stand as written; everything else is a double quote's.
+ */
+function quotedSyntax(typed: string, from: number): { text: string; next: number } {
+  let text = ''
+  let i = from + 1
+  for (; i < typed.length && typed.charAt(i) !== '"'; i++) {
+    if (typed.charAt(i) === '\\') i++
+    else if (typed.charAt(i) === '$') text += QUOTED_EXPANSION.exec(typed.slice(i))?.[0] ?? '$'
+    else if (typed.charAt(i) === '`') text += typed.charAt(i)
+  }
+  return { text, next: i + 1 }
+}
+/**
  * TYPED with every character the shell leaves alone taken out: what a quote or an escape holds stands for itself, so it
  * stays here only where a double quote still expands it, and the rest is what the shell would fill in.
  */
@@ -1281,18 +1295,25 @@ function shellSyntax(typed: string): string {
     } else if (ch === '\\') {
       i += 2
     } else if (ch === '"') {
-      for (i++; i < typed.length && typed.charAt(i) !== '"'; i++) {
-        if (typed.charAt(i) === '\\') i++
-        else if (typed.charAt(i) === '$') out += QUOTED_EXPANSION.exec(typed.slice(i))?.[0] ?? '$'
-        else if (typed.charAt(i) === '`') out += typed.charAt(i)
-      }
-      i++
+      const quoted = quotedSyntax(typed, i)
+      out += quoted.text
+      i = quoted.next
     } else {
       out += ch
       i++
     }
   }
   return out
+}
+// A `$PWD`-shaped word in a run folder as typed, for counting the ones beside those the shell expands.
+const ANY_PWD = /\$\{PWD\}|\$PWD(?![A-Za-z0-9_])/g
+/**
+ * Whether any `$PWD` a word TYPED names stays literal: inside single quotes, or escaped, the shell leaves it as text,
+ * and the folder is then one named `$PWD` rather than the session's own folder. Where that is so the word is refused:
+ * filling it in would authorize a path the shell never opens.
+ */
+function literalPwd(typed: string): boolean {
+  return (typed.match(ANY_PWD)?.length ?? 0) > (shellSyntax(typed).match(PWD_REF)?.length ?? 0)
 }
 /**
  * The first thing a run folder TYPED names that the shell expands, or undefined when every part of it is literal. The
@@ -1348,6 +1369,8 @@ function unreadableTyped(typed: string): string | undefined {
     // Every part must be literal as typed: a run folder read through a variable, a substitution, a glob or `~` is not
     // this member's run whatever it resolves to.
     if (unreadableTyped(typedDir ?? rawDir)) return undefined
+    // A `$PWD` the shell does not expand names a folder called `$PWD`: filling it in would authorize another path.
+    if (literalPwd(typedDir ?? rawDir)) return undefined
     const filled = fillPwd(rawDir)
     // Reject parent traversal after a non-.. segment (symlink/../target can resolve differently from lexical normalization).
     if (/(?:^|\/)(?!\.\.(?:\/|$))[^/]+\/\.\.(?:\/|$)/.test(filled)) return undefined
@@ -1357,10 +1380,11 @@ function unreadableTyped(typed: string): string | undefined {
   }
   // The run-folder refusal, naming the part of it this could not read: `$PWD/.swarm/<run>` is one run folder, and
   // `$PWD/$B` is that with an unknown word in it, so the member is told which one it typed.
-  const ownRunDenial = (what: string, dir: string | undefined): string => {
+  const ownRunDenial = (what: string, dir: string | undefined, typedDir?: string): string => {
     const allowed = `@${name} may only access its own run, typed as its absolute path (${canonicalAuth})`
-    // The `$PWD` form is offered only where it resolves: with no folder of its own known, or one a `cd` may have moved.
-    const pwdTrusted = Boolean(cwd) && !hasChdir
+    // The `$PWD` form is offered only where it resolves: with no folder of its own known, one a `cd` may have moved, or
+    // a `$PWD` the shell keeps literal.
+    const pwdTrusted = Boolean(cwd) && !hasChdir && !literalPwd(typedDir ?? dir ?? '')
     const hint = pwdTrusted ? ", or as $PWD/<path> from the shell's own folder" : ''
     const part = unreadablePart(dir ?? '', pwdTrusted)
     if (part) return `${what} targets "${dir}", and "${part}" in it cannot be read: ${allowed}${hint}`
@@ -1399,7 +1423,7 @@ function unreadableTyped(typed: string): string | undefined {
     if (call && launches(words, 'board.py', command) === 'other') return unread('board')
     if (call) {
       if (canonicalAuth && !authorized.has(resolveTargetDir(call.dir, call.typedDir) ?? '')) {
-        return ownRunDenial(`the board's ${call.action}`, call.dir)
+        return ownRunDenial(`the board's ${call.action}`, call.dir, call.typedDir)
       }
       if (MEMBER_READS.has(call.action)) continue
       const own = isVerifier ? VERIFIER_OWN.has(call.action) : MEMBER_OWN.has(call.action) && !VERIFIER_ONLY.has(call.action)
@@ -1415,6 +1439,10 @@ function unreadableTyped(typed: string): string | undefined {
     // Run some other way (python -c, a module, a program from its input), its words are not the ones it gets.
     if (verify === 'other' || at < 0) return unread('verify')
     const verifyDir = cleanWords[at + 1]
+    // The word is decoded here, where a quoted or escaped `$PWD` reads as an expanding one: refused wherever the
+    // statement keeps a `$PWD` literal, which is the only way a quoted one reaches this point.
+    const named = verifyDir !== undefined && (verifyDir.includes('$PWD') || verifyDir.includes('${PWD}'))
+    if (named && literalPwd(text)) return unread('verify')
     const action = cleanWords.slice(at + 3).find(word => !word.startsWith('-'))
     if (action === 'checks') return VERIFY_CHECKS_DENIAL
     if (action === undefined || !['prepare', 'test', 'accept', 'commit', 'recover-index'].includes(action)) return unread('verify')
