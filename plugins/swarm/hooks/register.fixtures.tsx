@@ -497,6 +497,8 @@ export function killable(on: On, members: Record<string, Record<string, unknown>
   })
   return { ...fixture, compacted }
 }
+/** The user types /swarm:swarm: what Swarm offers is there from then on. The test answers `command.run` beneath it. */
+export const swarmCommand = ($: Engine, args = '') => $.command.run({ command: 'swarm:swarm', args, origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 80 } })
 export const killCommand = ($: Engine) => $.command.run({ command: 'swarm-kill', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 80 } })
 export const handedBack = ($: Engine, id: string) => $.prompt.submit({ text: `Another Claude session sent a message:\n<agent-message from="${id}">\n[Subagent hand-back] done</agent-message>`, origin: { kind: 'peer' }, wait: false })
 export function gate() {

@@ -2,7 +2,7 @@
 
 Agent playbook for developing the Swarm Claude Code plugin. The plugin lives in `plugins/swarm`; run checks and commands from there unless noted.
 
-Read the relevant sections of `CLAUDE.md` before editing — it owns detailed host/engine edge-case gotchas (verification lock, `owed_dispatch`, `holds_commits`, `mode_drift`, `start-checks.json`) and release rules.
+Read the relevant file in `.claude/skills/swarm-internals/references/` before editing (`testing.md`, `guards.md`, `pane.md`, `engine.md`, `verify.md`) — they own the detailed host/engine edge-case gotchas (verification lock, `owed_dispatch`, `holds_commits`, `mode_drift`, `start-checks.json`). `CLAUDE.md` holds the short rules and the release steps.
 
 Use `/swarm-python` for the board, verifier, locks, persisted state, and engine tests, and `/swarm-typescript` for hooks, guards, panes, and Claude Code host integration.
 
@@ -29,10 +29,10 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
     - `graph.ts`, `hive.ts`, `palette.ts`, `motion.ts`: `@mention` graph SVG, member bee sprites, theme palette, and animation timing.
   - `types/index.d.ts`: shared TypeScript domain types (`Post`, `Member`, `Swarm`, verdicts, findings, attention).
 - **Agents & skills (`plugins/swarm/agents/`, `plugins/swarm/skills/`)**
-  - `agents/*.md`: subagent profiles (`worker`, `verifier`, `designer`, `explorer`, `investigator`, `architect`) and their `tools` / `disallowedTools` / `skills` / `model`.
+  - `agents/*.md`: subagent profiles (`worker`, `verifier`, `designer`, `explorer`, `investigator`, `architect`) and their `tools` / `disallowedTools` / `model`, with the member's whole method in the body. Hidden from the model until `/swarm:swarm` (`isInvoked` in `hooks/register.tsx`).
   - `skills/swarm/SKILL.md` + `skills/swarm/references/`: coordinator orchestration protocol.
   - `skills/plan/SKILL.md`: `/swarm:plan` preview command.
-  - Role skills (`implementing`, `verifying`, `design-craft`, `exploring`, `investigating`, `architecting`): preloaded (`user-invocable: false`).
+  - No other skills: one the model may invoke is listed in every session.
 - **Tests, contracts & manifests**
   - `tests/check.py`: change-aware check selector and runner (`RULES` maps paths to checks).
   - `tests/parity.json`: cross-language contract vectors checked by both Python and TypeScript (`targets`, `quoted`, `question`, `kind`, `actions`, `effort`, `defaults`, `edges`, `outcomes`, `rulings`, `answers`, `covers`, `context`, `latest`, `kinds`, `report`, `causes`, `decided_actions`, `relayed_actions`, `brief`, `policy`, `accept_policy`, `wakes`, `context_stop`); both sides assert the exact key set and that no block is empty.

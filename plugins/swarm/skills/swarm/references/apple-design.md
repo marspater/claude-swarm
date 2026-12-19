@@ -2,7 +2,7 @@
 
 Native first. The system's components, metrics, materials and text styles are the design system. Custom work is the exception and has to buy something specific.
 
-This file complements `design-craft` and applies only when the design target is macOS, iOS, or iPadOS. Its rules override `design-craft` where they conflict.
+This file complements the designer's design craft rules and applies only when the design target is macOS, iOS, or iPadOS. Its rules override them where they conflict.
 
 Version check before relying on details: confirm the project's deployment target, and look up anything version-sensitive in the current HIG and SDK documentation (Xcode's documentation search, if connected). Liquid Glass has been retuned in every release since 26, so treat section 5 as principles and verify API names and behaviour.
 
@@ -57,9 +57,9 @@ Version check before relying on details: confirm the project's deployment target
 - UI icons are SF Symbols first. Specify name, rendering mode (monochrome, hierarchical, palette, multicolor), variant (`.fill`, `.circle`) and scale. Size comes from the adjacent text style (`font`, `imageScale`), not from a frame.
 - Symbols are versioned. Check availability against the deployment target and supply a fallback or a custom symbol for older systems.
 - Do not use a symbol against its meaning. Symbols that depict Apple products or features cannot be repurposed (licence restriction).
-- Custom symbol: start from the SF Symbols app template of the closest existing symbol, draw to its guides (baseline, cap height, margins), supply the weights and scales interpolation needs, use flattened paths only (see booleans in `design-craft`), and annotate layers for hierarchical, palette and variable-color rendering. Validate the template in the SF Symbols app.
+- Custom symbol: start from the SF Symbols app template of the closest existing symbol, draw to its guides (baseline, cap height, margins), supply the weights and scales interpolation needs, use flattened paths only (see booleans in the design craft rules), and annotate layers for hierarchical, palette and variable-color rendering. Validate the template in the SF Symbols app.
 - Symbol animation: use built-in symbol effects and content transitions, not hand-built animation.
-- App icon: layered artwork composed in Icon Composer. Supply a 1024 canvas with layers as separate SVGs (a background plus grouped foreground layers). SVG is this skill's convention, so layers stay sharp and editable; it is not the only format Icon Composer takes. No baked mask, corner radius, shadow, gloss or blur: the system applies the shape and the glass. Simple, bold, centred shapes and few layers. Check the default, dark and mono/tinted renderings, and check small sizes.
+- App icon: layered artwork composed in Icon Composer. Supply a 1024 canvas with layers as separate SVGs (a background plus grouped foreground layers). SVG is this guide's convention, so layers stay sharp and editable; it is not the only format Icon Composer takes. No baked mask, corner radius, shadow, gloss or blur: the system applies the shape and the glass. Simple, bold, centred shapes and few layers. Check the default, dark and mono/tinted renderings, and check small sizes.
 - Icon Composer and the SF Symbols app are GUI tools. Prepare files to spec and state that in-app assembly and validation is still pending, unless you actually performed it.
 
 ## 7. Platform idiom
