@@ -4700,11 +4700,13 @@ class BoardRegressions(unittest.TestCase):
         # A kind of vector added to the file and checked here by nobody would let drift through unseen.
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
-                                "relayed_actions", "brief", "policy", "wakes", "tools"}, sorted(vectors)
+                                "relayed_actions", "brief", "policy", "wakes", "tools", "idle_complete"}, sorted(vectors)
         for case in vectors["context_stop"]:
             assert board.context_stop(case["kind"], case["cap"]) == case["stop"], case
         for case in vectors["accept_policy"]:
             assert board.accept_policy({"policy": case["policy"], "milestones": case["milestones"], "milestone_boundary": case["boundary"]}) == case["expect"], case
+        for case in vectors["idle_complete"]:  # when a run has nothing left to do and every member has said so
+            assert board.idle_complete(case["state"], case["posts"], case["items"], case["landed"]) == case["expect"], case
         for key, val in vectors["policy"]["new"].items():
             assert board.POLICY[key][1] == val, (key, val)
         for key, val in vectors["policy"]["legacy"].items():
@@ -9144,6 +9146,65 @@ class M2BoardTests(unittest.TestCase):
         # the follow-up: a post after the landing makes the run one that can go idle again
         run(d, "post", "coordinator", "--no-ask", stdin="@w one more thing")
         assert isinstance(json.loads(run(d, "attention", "--json"))["quiet"], dict)
+
+    def _settles(self, d):
+        """Whether the run is idle-complete as attention reads it, whether resting() says it rests, and its quiet."""
+        board = engine.board_module()
+        report = json.loads(run(d, "attention", "--json"))
+        state, posts = saved(d), board_posts(d)
+        landed = bool(board.landed_commit(board.table_of(d)))
+        return board.idle_complete(state, posts, report["items"], landed), board.resting(d, state, posts), report["quiet"]
+
+    def test_a_writer_free_run_whose_members_all_reported_is_idle_complete(self):
+        d, _, _ = self._git_project()
+        for who in ("ab", "cd"):
+            run(d, "member", who, "profile=investigator")
+        run(d, "ready", "ab", stdin="FINDING one")
+        run(d, "ready", "cd", stdin="FINDING two")
+        run(d, "read", "coordinator")
+        # every member's report is on the board, read, and nothing waits on one: the idle wake there asked for
+        # `board pause` alone. It is no rest in resting()'s sense, which lets another conversation take the run
+        assert self._settles(d) == (True, False, None), self._settles(d)
+        # a writer at work owes the run its piece, whatever the others have said
+        run(d, "member", "ef")
+        run(d, "ready", "ef", stdin="READY a piece of it")
+        idle, rests, quiet = self._settles(d)
+        assert (idle, rests, isinstance(quiet, dict)) == (False, False, True), (idle, rests, quiet)
+
+    def test_a_run_owed_work_or_a_report_is_not_idle_complete(self):
+        d, _, _ = self._git_project()
+        for who in ("ab", "cd"):
+            run(d, "member", who, "profile=investigator")
+        run(d, "ready", "ab", stdin="FINDING one")
+        # one of them has said nothing yet: its report is what the run waits for
+        assert self._settles(d)[:2] == (False, False), self._settles(d)
+        run(d, "ready", "cd", stdin="FINDING two")
+        run(d, "read", "coordinator")
+        assert self._settles(d)[0] is True
+        # the coordinator's later word to one of them is owed an answer: a --no-ask follow-up is no news
+        run(d, "post", "coordinator", "--no-ask", stdin="@cd one more thing")
+        assert self._settles(d)[:2] == (False, False), self._settles(d)
+        # a candidate nobody prepared is work owed too, said as an attention item rather than by its members
+        roster = saved(d)
+        roster["owed_dispatch"] = {"token": "t", "author": "coordinator"}
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        assert self._settles(d)[:2] == (False, False), self._settles(d)
+
+    def test_a_landed_run_is_not_idle_complete_though_it_may_rest(self):
+        d, _, _ = self._git_project()
+        run(d, "member", "ab", "profile=investigator")
+        run(d, "ready", "ab", stdin="FINDING one")
+        run(d, "read", "coordinator")
+        assert self._settles(d)[:2] == (True, False), self._settles(d)
+        roster = saved(d)
+        roster["accepted_seq"] = board_posts(d)[-1]["seq"]
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+        with open(os.path.join(d, "verification.json"), "w", encoding="utf-8") as f:
+            json.dump({"candidate": "c1", "accepted": True, "landed": "a" * 40}, f)
+        # landed: resting() it is, and no idle-complete run, which is the takeover bind --takeover must not gain
+        assert self._settles(d)[:2] == (False, True), self._settles(d)
 
     def test_a_new_run_is_the_users_to_close(self):
         with tempfile.TemporaryDirectory() as t:

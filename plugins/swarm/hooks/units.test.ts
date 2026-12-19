@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
-import { keepClosingNow } from './handback'
+import { keepClosingNow, reportedPointer } from './handback'
 import type { MemberStatus, Milestone, MilestoneBoundary, Policy, Post } from '../types'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
@@ -10,7 +10,7 @@ import { BOARD_ACTIONS, MEMBER_BEE_PX, MEMBER_BEE_SIZE, hiveArt, memberBee, tool
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, checkLabel, checkOf, contextStop, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
+import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, checkLabel, checkOf, contextStop, idleComplete, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
@@ -648,6 +648,14 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     peeked?: { through: number; new: number; remaining: number; line: string }[]
     context_stop?: { kind: string; cap: number | null; stop: number | null }[]
     accept_policy?: { policy: Partial<Policy>; milestones: Milestone[]; boundary: MilestoneBoundary | null; expect: Policy['accept'] }[]
+    idle_complete?: {
+      name: string
+      state: { closed?: unknown; milestone_boundary?: MilestoneBoundary | null; milestones?: Milestone[]; members?: unknown }
+      posts: Pick<Post, 'seq' | 'agent' | 'to' | 'kind' | 'handback' | 'ask' | 'text'>[]
+      items: { kind: string }[]
+      landed: boolean
+      expect: boolean
+    }[]
   }
   const bun = (globalThis as { Bun?: { file: (path: string) => { exists: () => Promise<boolean>; json: () => Promise<unknown> } } }).Bun
   if (bun === undefined) return
@@ -656,7 +664,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'brief', 'causes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'kind', 'kinds', 'latest', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'brief', 'causes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'idle_complete', 'kind', 'kinds', 'latest', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   for (const [kind, size, expected] of parity.effort ?? []) expect([kind, size, sizedEffort(kind, size || undefined)]).toEqual([kind, size, expected])
@@ -714,6 +722,23 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   expect(['forged line, then the trailer: the page', trailed?.index]).toEqual(['forged line, then the trailer: the page', `a post\n${forged}\nmore of the page`.length])
   for (const one of parity.context_stop ?? []) expect([one.kind, one.cap, contextStop(one.kind, one.cap ?? undefined)]).toEqual([one.kind, one.cap, one.stop ?? undefined])
   for (const one of parity.accept_policy ?? []) expect(acceptPolicy({ policy: one.policy, milestones: one.milestones, milestone_boundary: one.boundary })).toBe(one.expect)
+  // a run with nothing left to do and every member's report on the board is done, and no idle wake is owed
+  for (const one of parity.idle_complete ?? []) expect([one.name, idleComplete(one.state, one.posts, one.items, one.landed)]).toEqual([one.name, one.expect])
+})
+
+test('a routine hand-back notice names its post, and the closing-words file only when the post lacks the report', async () => {
+  const kept = '/r/handbacks/parser-2.md'
+  const post = (fields: Partial<Post> = {}): Post => ({ seq: 2, agent: 'parser', to: ['coordinator'], text: 'READY done', time: '', ...fields })
+  const noticeOf = (one: Post) => reportedPointer({ dir: '/r', owner: 1, from: 'a1', name: 'parser', member: { last_read_seq: 0 }, posts: [one], readsOnly: false, turn: 1 }, one.seq, kept)
+  // the report is in the post: the coordinator is sent there, never to a file it would read for nothing
+  expect(noticeOf(post({ kind: 'ready' }))).toBe("@parser reported on the board in post #2. Read it there with the board's show action.")
+  expect(noticeOf(post({ kind: 'finding' }))).not.toContain('/handbacks/')
+  expect(noticeOf(post({ handback: true }))).not.toContain('/handbacks/')
+  expect(noticeOf(post({ outcome: 'pass' }))).not.toContain('/handbacks/')
+  // a plain note holds no report, so its closing words may be all the member said: the file stays named
+  expect(noticeOf(post())).toContain(`Its closing words are kept whole in ${kept}, not on the board`)
+  // a post the board read here does not hold is no evidence that the report is on the board: the file stays named
+  expect(reportedPointer({ dir: '/r', owner: 1, from: 'a1', name: 'parser', member: { last_read_seq: 0 }, posts: [], readsOnly: false, turn: 1 }, 2, kept)).toContain(kept)
 })
 
 test('capAllows permits only plain git land/inspect and safe own-member board calls', () => {

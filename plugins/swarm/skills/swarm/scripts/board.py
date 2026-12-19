@@ -768,6 +768,10 @@ def landed_commit(candidate):
 
 # Attention items that tell of a state and ask nothing of anyone: a landed run that shows only these is at rest.
 INFORMATIONAL = ("spend", "heavy")
+# Attention items no wake can act on: those two, and the coordinator's own review of a report already on the board.
+# Nothing waits on a review, and a run whose members have all reported is woken again for one whether or not it goes
+# idle: seen 2026-12-19, three investigators' findings asked for a review and the idle wake beside them ran `board pause`.
+ASKING = INFORMATIONAL + ("review",)
 
 
 def resting(d: "str | None", state: dict, posts: "list[dict]") -> bool:
@@ -780,6 +784,33 @@ def resting(d: "str | None", state: dict, posts: "list[dict]") -> bool:
         return False
     through = state.get("accepted_seq", 0)
     return all(post.get("approval") or post.get("milestone") for post in posts if post["seq"] > through)
+
+
+def idle_complete(state: dict, posts: "list[dict]", items: "list[dict]", landed) -> bool:
+    """Whether the run has nothing left to do and every member has said so: open, unlanded, no milestone pending, no
+    attention item that asks anything of anyone, at least one active member and no writer or verifier among them, and
+    each of those a report on the board since the coordinator last addressed it. Read off those fields, never off a
+    post's words. Kept apart from resting(), whose takeover by `bind --takeover` must not follow this: a writer-free
+    run whose members all reported is still one a new conversation has no reason to take. Mirrors hooks/roster.ts
+    idleComplete."""
+    if landed or state.get("closed") or has_pending_milestones(state):
+        return False
+    if [item for item in items if item["kind"] not in ASKING]:
+        return False
+    members = state.get("members")
+    members = members if isinstance(members, dict) else {}
+    active = {name: member for name, member in members.items()
+              if name != COORDINATOR and isinstance(member, dict) and not member.get("killed")}
+    if not active or any(writes(member) for member in active.values()):
+        return False
+    if any(member.get("role") == "verifier" for member in active.values()):  # a verifier holds a piece to judge
+        return False
+    for name in active:  # a report of its own since the coordinator last asked it something
+        report = own_report(name, posts)
+        asked = max([post["seq"] for post in posts if post.get("agent") == COORDINATOR and name in post.get("to", [])] or [0])
+        if report is None or report["seq"] <= asked:
+            return False
+    return True
 
 
 def context_stop(kind, cap_val=None):
@@ -3758,7 +3789,11 @@ def attention(state, posts, d=None):
     # Its own landing posts are no follow-up (unread, they are an item), and an item that asks nothing of anyone keeps
     # no run awake: either cost the idle wake this rule removes (seen 2026-12-10, on every accept=user landing).
     rests = not [item for item in items if item["kind"] not in INFORMATIONAL] and resting(d, state, posts)
-    if (closed or state.get("paused") or rta is not None or has_claim or bool(gates) or rests
+    # A run nothing is left to do in, every member's report on the board, is done too though nothing landed: the idle
+    # wake would ask its coordinator to find work there is none of. Seen 2026-12-19: two seconds after the last
+    # investigator's report, a wake ran `board pause` and nothing else.
+    done = idle_complete(state, posts, items, bool(landed_commit(candidate)))
+    if (closed or state.get("paused") or rta is not None or has_claim or bool(gates) or rests or done
             or (d is not None and (waiter_running(d) or checks_running(d)
                                    or any(gate_waiter_running(d, n) for n, m in members.items()
                                           if n != COORDINATOR and isinstance(m, dict) and not m.get("killed"))

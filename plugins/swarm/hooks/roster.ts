@@ -209,6 +209,78 @@ export function wakesCoordinator(occasion: WakeOccasion): string | null {
   return null
 }
 
+// Attention items no wake can act on: the two that only tell of a state, and the coordinator's own review of a report
+// already on the board (board.py ASKING).
+const ASKING: ReadonlySet<string> = new Set(['spend', 'heavy', 'review'])
+// The post kinds that hold a member's report in its own words, and the heading a hand-back written before 0.4.12 is
+// known by, that board holding no `ask` field (board.py own_report).
+const REPORT_KINDS: ReadonlySet<string> = new Set(['finding', 'ready', 'revise'])
+const HANDBACK_MARK = 'HAND-BACK'
+
+/** A roster entry as `idleComplete` reads it, each field kept only in its own shape. */
+type IdleMember = { readonly role?: string; readonly profile?: string; readonly writes?: string; readonly consult?: string; readonly killed?: string }
+
+/** A post as `idleComplete` reads it. */
+type IdlePost = Pick<Post, 'seq' | 'agent' | 'to' | 'kind' | 'handback' | 'ask' | 'text'>
+
+const textOf = (value: unknown): string | undefined => typeof value === 'string' ? value : undefined
+const idleMemberOf = (value: unknown): IdleMember | undefined => isRecord(value)
+  ? { role: textOf(value.role), profile: textOf(value.profile), writes: textOf(value.writes), consult: textOf(value.consult), killed: textOf(value.killed) }
+  : undefined
+
+/** Whether MEMBER is an active writer, whose paths= keep every other member out: board.py `writes`. */
+const isWriter = (member: IdleMember): boolean =>
+  member.role === 'worker' && !member.killed && member.writes !== '0' && member.consult !== '1' &&
+  !READ_ONLY_KINDS.has(member.profile || member.role || 'worker')
+
+/** Whether STATE is at a milestone boundary, or still has a milestone started or planned: board.py has_pending_milestones. */
+const hasPendingMilestones = (state: { readonly milestone_boundary?: MilestoneBoundary | null; readonly milestones?: readonly Milestone[] }): boolean =>
+  Boolean(state.milestone_boundary) || (state.milestones ?? []).some(milestone => milestone.stage === 'started' || milestone.stage === 'planned')
+
+/** Whether POST is a member's closing words, posted on the board: its `handback` field, or its heading on a board that has no `ask`. */
+const isHandback = (post: IdlePost): boolean =>
+  post.ask === undefined ? post.text.slice(0, 80).includes(HANDBACK_MARK) : post.handback === true
+
+/** NAME's last report in its own words: its latest FINDING, READY or REVISE, else its hand-back. Mirrors board.py own_report. */
+const ownReportOf = (name: string, posts: readonly IdlePost[]): IdlePost | undefined => {
+  const mine = posts.filter(post => post.agent === name)
+  return mine.findLast(post => post.kind !== undefined && REPORT_KINDS.has(post.kind)) ?? mine.findLast(isHandback)
+}
+
+/**
+ * Whether the run has nothing left to do and every member has said so: open, unlanded, no milestone pending, no
+ * attention item that asks anything of anyone, at least one active member and no writer or verifier among them, and
+ * each of those a report on the board since the coordinator last addressed it. Read off those fields, never off a
+ * post's words. Kept apart from the board's `resting`, whose takeover by `bind --takeover` must not follow this.
+ * Mirrors board.py idle_complete.
+ */
+export function idleComplete(
+  state: {
+    readonly closed?: unknown
+    readonly milestone_boundary?: MilestoneBoundary | null
+    readonly milestones?: readonly Milestone[]
+    readonly members?: unknown
+  },
+  posts: readonly IdlePost[],
+  items: readonly Pick<AttentionItem, 'kind'>[],
+  landed: boolean,
+): boolean {
+  if (landed || Boolean(state.closed) || hasPendingMilestones(state)) return false
+  if (items.some(item => !ASKING.has(item.kind))) return false
+  const active = entriesOf(isRecord(state.members) ? state.members : undefined).flatMap(([name, raw]) => {
+    const member = name === 'coordinator' ? undefined : idleMemberOf(raw)
+    return member === undefined || member.killed ? [] : [{ name, member }]
+  })
+  if (active.length === 0 || active.some(({ member }) => isWriter(member) || member.role === 'verifier')) return false
+  // Its own report since the coordinator last asked it something: a follow-up posted after it is still owed.
+  return active.every(({ name }) => {
+    const report = ownReportOf(name, posts)
+    const asked = posts.filter(post => post.agent === 'coordinator' && post.to.includes(name))
+      .reduce((last, post) => Math.max(last, post.seq), 0)
+    return report !== undefined && report.seq > asked
+  })
+}
+
 /** Whether the run's detached checks still work (queued or running): the run is busy though no member is. */
 export const isChecking = (swarm: Pick<Swarm, 'check' | 'isClosed'>): boolean =>
   !swarm.isClosed && Boolean(swarm.check && CHECKS_WORKING.has(swarm.check.state))
