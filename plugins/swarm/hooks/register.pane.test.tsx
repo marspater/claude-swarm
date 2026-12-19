@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import { wakeMessage } from './command'
 import { semanticIcon } from './palette'
 import { INVALIDATE_SITES, RENDER_CAUSES, type RenderCause, type RenderTally } from './render-log'
-import { BOARD, OWNED, PANE, ROSTER, demoPane, ends, gate, killCommand, nearBudget, owning, posts, toolCall, type ToolInput } from './register.fixtures'
+import { BOARD, OWNED, PANE, ROSTER, demoPane, ends, gate, killCommand, nearBudget, owning, posts, swarmCommand, toolCall, type ToolInput } from './register.fixtures'
 
 test('with no swarm the pane says how to start one', async $ => {
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -616,7 +616,6 @@ test('the Swarm board and kill commands register as immediate, and the board com
     return { value: '/project' }
   })
   on('session.root', () => ({ value: '/project' }))
-  // the project has had a run: only then is the shortcut offered unasked
   on('fs.read', (_, e) => e.path === '/project/.swarm/current' ? { value: 'old-20261101-090000' } : { value: '' })
   on('fs.exists', () => ({ value: false }))
   on('prompt.submit', (_, e) => {
@@ -631,12 +630,15 @@ test('the Swarm board and kill commands register as immediate, and the board com
   })
   mock.clock(on)
 
+  on('command.run', () => ({ text: '' }))
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await swarmCommand($)
+  actions.length = 0
   const shortcut = await $.ui.mount({
     component: 'AbovePrompt', plugin: 'swarm', surface: 'desktop',
     props: { hasSurvey: false, isCollapsed: false, isWorking: true, maxRows: 3, bodyColumns: 60, scroll: { offset: 0, bodyRows: 3 }, view: {} },
   })
-  // A Desktop session has a launcher before a run is bound.
+  // Desktop has a launcher from /swarm:swarm on, before a run is bound.
   await shortcut.press({ key: 'swarm-board-shortcut' })
   expect(actions).toEqual(['open:swarm'])
   await shortcut.unmount()
@@ -653,39 +655,113 @@ test('the Swarm board and kill commands register as immediate, and the board com
 })
 
 // A session started in a subfolder finds the project's `.swarm` under its root, as the restore after /clear does.
-for (const isBound of [true, false]) {
-  test(`a session started in a subfolder ${isBound ? 'restores its run' : 'offers the shortcut of a run'} under the project's root`, async ($, on) => {
-    const { answer } = owning(on, {
-      board: () => '', roster: () => JSON.stringify({ title: 'Demo', members: { coordinator: { role: 'coordinator', last_read_seq: 0 } } }),
-      cwd: () => '/project/sub', root: () => '/project',
-      read: path => path === '/project/.swarm/current' ? 'demo-20261116-101010\n' : undefined,
-    })
-    const restores: string[] = []
-    on('process.run', (_, e) => {
-      if (e.argv[3] !== 'restore') return answer('')
-      restores.push(String(e.argv[2]))
-      return answer(isBound && e.argv[2] === '/project/.swarm' ? OWNED : '')
-    })
-    on('agent.list', () => ({ value: [] }))
-    on('ui.panes', () => ({ value: [] }))
-    const clock = mock.clock(on)
-    await $.session.start({ cwd: '/project/sub', surface: 'desktop', isInteractive: true })
-    await clock.advance(2000)
-    expect(['restored under', restores[0]]).toEqual(['restored under', '/project/.swarm'])
-    if (isBound) {
-      const status = await toolCall($, { tool: 'mcp__swarm__board', action: 'status' })
-      expect(['board tool', status.deny]).toEqual(['board tool', undefined])
-      return
-    }
-    // no run is bound: the shortcut is there because the project's pointer was read under its root
-    const band = await $.ui.mount({
-      component: 'AbovePrompt', plugin: 'swarm', surface: 'desktop',
-      props: { hasSurvey: false, isCollapsed: false, isWorking: true, maxRows: 3, bodyColumns: 60, scroll: { offset: 0, bodyRows: 3 }, view: {} },
-    })
-    expect(['shortcut', Boolean(await band.find({ key: 'swarm-board-shortcut' }))]).toEqual(['shortcut', true])
-    await band.unmount()
+test('a session started in a subfolder restores its run under the project\'s root', async ($, on) => {
+  const { answer } = owning(on, {
+    board: () => '', roster: () => JSON.stringify({ title: 'Demo', members: { coordinator: { role: 'coordinator', last_read_seq: 0 } } }),
+    cwd: () => '/project/sub', root: () => '/project',
+    read: path => path === '/project/.swarm/current' ? 'demo-20261116-101010\n' : undefined,
   })
-}
+  const restores: string[] = []
+  on('process.run', (_, e) => {
+    if (e.argv[3] !== 'restore') return answer('')
+    restores.push(String(e.argv[2]))
+    return answer(e.argv[2] === '/project/.swarm' ? OWNED : '')
+  })
+  on('agent.list', () => ({ value: [] }))
+  on('ui.panes', () => ({ value: [] }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project/sub', surface: 'desktop', isInteractive: true })
+  await clock.advance(2000)
+  expect(['restored under', restores[0]]).toEqual(['restored under', '/project/.swarm'])
+  const status = await toolCall($, { tool: 'mcp__swarm__board', action: 'status' })
+  expect(['board tool', status.deny]).toEqual(['board tool', undefined])
+})
+
+// Asked for 2026-12-17: an ordinary session listed six agents, six role skills and the board tool it never used.
+test('nothing of Swarm is offered before /swarm:swarm, and nothing after a /clear', async ($, on) => {
+  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: 'fixture-conversation' }))
+  on('session.cwd', () => ({ value: '/project' }))
+  on('session.root', () => ({ value: '/project' }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('ui.panes', () => ({ value: [] }))
+  on('fs.read', () => ({ value: '' }))
+  on('fs.exists', () => ({ value: false }))
+  on('agent.list', () => ({ value: [] }))
+  on('command.run', () => ({ text: '' }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  const relisted: string[] = []
+  on('ui.invalidate', (_, e) => {
+    relisted.push(e.event)
+    return { value: undefined }
+  })
+  on('agent.offer', () => ({ isOffered: true }))
+  on('command.describe', (_, e) => ({ description: e.description, isHidden: e.isHidden }))
+  const registered: string[] = []
+  on('tool.register', (_, spec) => {
+    registered.push(spec.name)
+    return { value: { tool: `mcp__swarm__${spec.name}` } }
+  })
+  mock.clock(on)
+  const provider = { plugin: 'swarm@swarm-local', tier: 'user' } as const
+  const offered = async () => {
+    const agents = []
+    for (const agent of ['Explore', 'swarm:worker', 'swarm:verifier', 'swarm:designer', 'swarm:explorer', 'swarm:investigator', 'swarm:architect']) {
+      if ((await $.agent.offer({ agent, description: '', source: 'plugin', provider })).isOffered) agents.push(agent)
+    }
+    const commands = []
+    for (const command of ['compact', 'swarm:swarm', 'swarm:plan', 'swarm-board', 'swarm-kill', 'swarm-approve']) {
+      if (!(await $.command.describe({ command, description: '', isHidden: false, immediate: false, provider })).isHidden) commands.push(command)
+    }
+    return { agents: agents.length, commands: commands.length }
+  }
+  const ordinary = { agents: 1, commands: 2 }
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  expect(registered).toEqual([])
+  expect(await offered()).toEqual(ordinary)
+  await swarmCommand($, 'fix the parser')
+  expect(await offered()).toEqual({ agents: 7, commands: 6 })
+  expect(registered).toEqual(['board'])
+  expect(relisted).toContain('tool.list')
+  expect(relisted).toContain('command.describe')
+  await $.session.end({ reason: 'clear', sessionId: 'fixture-conversation', resume: { id: 'fixture-conversation' } })
+  expect(await offered()).toEqual(ordinary)
+  // typed again in the cleared conversation, the tool still registered: offered again
+  await swarmCommand($, 'fix the lexer')
+  expect(await offered()).toEqual({ agents: 7, commands: 6 })
+  expect(registered).toEqual(['board', 'board'])
+})
+
+test('a /clear while the board tool is being registered leaves the cleared conversation without Swarm', async ($, on) => {
+  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: 'fixture-conversation' }))
+  on('session.cwd', () => ({ value: '/project' }))
+  on('session.root', () => ({ value: '/project' }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('ui.panes', () => ({ value: [] }))
+  on('fs.read', () => ({ value: '' }))
+  on('fs.exists', () => ({ value: false }))
+  on('agent.list', () => ({ value: [] }))
+  on('command.run', () => ({ text: '' }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  on('agent.offer', () => ({ isOffered: true }))
+  const registering = gate()
+  on('tool.register', async (_, spec) => {
+    await registering.wait()
+    return { value: { tool: `mcp__swarm__${spec.name}` } }
+  })
+  mock.clock(on)
+  const isOffered = async () => (await $.agent.offer({ agent: 'swarm:worker', description: '', source: 'plugin', provider: { plugin: 'swarm@swarm-local', tier: 'user' } })).isOffered
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  const typed = swarmCommand($, 'fix the parser')
+  await registering.held
+  await $.session.end({ reason: 'clear', sessionId: 'fixture-conversation', resume: { id: 'fixture-conversation' } })
+  registering.open()
+  await typed
+  expect(await isOffered()).toBe(false)
+})
 
 test('the shortcut paints no ground of its own over a backdrop the app frosts its panels on', async ($, on) => {
   on('command.register', (_, spec) => ({ value: { command: spec.name } }))
@@ -699,7 +775,9 @@ test('the shortcut paints no ground of its own over a backdrop the app frosts it
   on('fs.read', (_, e) => e.path === '/project/.swarm/current' ? { value: 'old-20261101-090000' } : { value: '' })
   on('fs.exists', () => ({ value: false }))
   mock.clock(on)
+  on('command.run', () => ({ text: '' }))
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await swarmCommand($)
   const props = { hasSurvey: false, isCollapsed: false, isWorking: true, maxRows: 3, bodyColumns: 60, scroll: { offset: 0, bodyRows: 3 }, view: {} }
   const painted = async () => {
     const band = await $.ui.mount({ component: 'AbovePrompt', plugin: 'swarm', surface: 'desktop', props })
@@ -737,13 +815,14 @@ test('the shortcut leads crab-buddy\'s row and Swarm\'s own row goes', async ($,
   const props = { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 3, bodyColumns: 80, scroll: { offset: 0, bodyRows: 3 }, view: {} }
   const keys = (tree: Tree): string[] => [...(tree.props?.key ? [tree.props.key] : []), ...(tree.children ?? []).flatMap(keys)]
 
-  // the project has had a run: only then is the shortcut offered unasked
   on('session.root', () => ({ value: '/project' }))
   on('fs.read', (_, e) => e.path === '/project/.swarm/current' ? { value: 'old-20261101-090000' } : { value: '' })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
   on('command.register', (_, spec) => ({ value: { command: spec.name } }))
+  on('command.run', () => ({ text: '' }))
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await swarmCommand($)
   const band = await $.ui.mount({ component: 'AbovePrompt', plugin: 'swarm', surface: 'desktop', props })
   // One row: the shortcut first on the crab's line, Swarm's own row left out.
   expect(keys(await band.drawn() as Tree)).toEqual(['swarm-board-shortcut', 'crab-band', 'crab-fill', 'crab-text', 'crab-buddy'])

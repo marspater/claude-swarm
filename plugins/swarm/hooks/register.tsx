@@ -326,8 +326,24 @@ const killConfirmed = new Set<string>()
 let isKillTurn = false
 // Counts the coordinator's turns that ended, so a kill can tell whether the turn it landed in ended during its awaits.
 let coordinatorTurnsEnded = 0
-// Whether the project held a Swarm run when the session began: only then is the board offered unasked.
-let hadRun = false
+// Whether this conversation asked for Swarm: the user typed /swarm:swarm, or it drives a run. Until then nothing of
+// Swarm is offered: no agent type, no board tool, no menu entry but /swarm:swarm, no shortcut.
+let isInvoked = false
+// Advances at every invoke, the already invoked included: a kill that began before a /swarm:swarm leaves Swarm offered.
+let invocations = 0
+// Advances at every dismiss: a registration that began before one leaves Swarm out.
+let dismissals = 0
+// The board tool's registration while it stands. Registering and disposing run one at a time (`toolSteps`), so a
+// dispose never lands on a later registration of the same name.
+// `tool` is what 2.1.330 returns; `dispose` comes with later hosts.
+type BoardRegistration = { tool?: string; dispose?: () => Promise<void> }
+let boardTool: BoardRegistration | undefined
+let toolSteps: Promise<unknown> = Promise.resolve()
+function toolStep(step: () => Promise<void>): Promise<void> {
+  const pending = toolSteps.then(step)
+  toolSteps = pending.catch(() => undefined)
+  return pending
+}
 // Whether the app frosts its panels over a backdrop some plugin's look set: the band's card is glass then.
 let isFrosted = false
 function frost($: EngineInterface, frosted: boolean): void {
@@ -666,6 +682,8 @@ const ROUTINE_GRACE_MS = 600_000
 // The swarm skill itself, with or without the plugin's prefix. Matches "swarm", "swarm:swarm"; rejects "swarm:plan", "plan".
 // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3Aswarm%3A%29%3Fswarm%24&flags=gm&testString=swarm%0Aswarm%3Aswarm%0Aswarm%3Aplan%0Aplan
 const SWARM_SKILL = /^(?:swarm:)?swarm$/
+// The commands the menu leaves out until /swarm:swarm. Matches "swarm:plan", "swarm-board"; rejects "swarm:swarm", "plan".
+const SWARM_COMMANDS = /^(?:swarm:plan|swarm-(?:board|kill|approve))$/
 // The removed flag as its own word. Matches "--native-teams", "x --native-teams y"; rejects "--native-teamsx".
 // https://regex101.com/?flavor=javascript&regex=--native-teams%5Cb&flags=gm&testString=--native-teams%0Ax%20--native-teams%20y%0A--native-teamsx
 const NATIVE_TEAMS_FLAG = /--native-teams\b/
@@ -1022,6 +1040,79 @@ function withOwnership<T>(write: () => Promise<T>): Promise<T> {
   return pending
 }
 
+/** Offers Swarm to this conversation: the board tool, its agent types and its commands. Nothing of it is there before. */
+async function invoke($: EngineInterface): Promise<void> {
+  const sEpoch = sessionEpoch
+  const dismissed = dismissals
+  invocations++
+  if (isInvoked) return
+  // A /clear or a kill while the host registered it: the conversation it was asked for has none.
+  const isStale = () => sEpoch !== sessionEpoch || isEnding || dismissed !== dismissals
+  await toolStep(async () => {
+    if (isInvoked || isStale()) return
+    const registered: BoardRegistration = await $.tool.register({
+      name: 'board',
+      description: 'Swarm board (/swarm:swarm runs only). Members: read, show, post, status (+ ready, revise; verifier: verdict). Coordinator: all actions. ' +
+        'post/revise need ask (true if its addressee must answer); ready may omit it; re=posts it answers. @mention only who must act.',
+      isDeferred: false,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { enum: ['read', 'show', 'post', 'verdict', 'ready', 'revise', 'handover', 'status', 'init', 'member', 'limit', 'grant', 'milestone', 'dispatch', 'plan', 'attention', 'confirm', 'retry', 'replace', 'pause', 'resume', 'close', 'export', 'checks'] },
+          member: { type: 'string', description: 'show: member filter.' },
+          seq: { type: 'integer', minimum: 1, description: 'Post # (show, confirm).' },
+          text: { type: 'string', maxLength: TEXT_LIMIT, description: 'Message/reason (post, ready, revise, pause, verdict); close: the reason the run ends with a scope left unfinished.' },
+          commit: { type: 'string', description: 'ready: full 40/64-char commit SHA (not HEAD).' },
+          outcome: { enum: Object.keys(OUTCOME_WORDS) },
+          candidate: { type: 'string' },
+          rejects: { type: 'array', items: { type: 'string' } },
+          findings: { type: 'array', items: { type: 'object', additionalProperties: false, properties: { id: { type: 'string' }, revision: { type: 'string' }, status: { enum: [...RULINGS] }, evidence: { type: 'string' }, cause: { enum: [...CAUSES], description: 'A new finding of a fail: what it came from (design: render/redline off the spec; review: found reading the diff).' } }, required: ['evidence'] } },
+          rulings: { type: 'object', additionalProperties: { enum: [...RULINGS] } },
+          answers: { type: 'object', additionalProperties: { type: 'object', additionalProperties: false, properties: { status: { enum: [...ANSWER_STATUSES] }, evidence: { type: 'string' } }, required: ['status', 'evidence'] } },
+          declares: { type: 'array', items: { type: 'string' } },
+          ask: { type: 'boolean' },
+          re: { type: 'array', items: { type: 'integer', minimum: 1 } },
+          uncovered: { type: 'array', items: { type: 'string' }, description: 'ready: what it left out; [] if nothing.' },
+          handback: { type: 'boolean' },
+          brief: { type: 'string', description: 'post: member(s) it briefs: a,b' },
+          title: { type: 'string', description: 'init: run title.' },
+          name: { type: 'string', description: 'init: folder name; member/retry/replace/confirm/resume: member.' },
+          newName: { type: 'string', description: 'replace: successor name.' },
+          options: { type: 'array', items: { type: 'string' }, description: 'member/limit/replace: key=value opts.' },
+          out: { type: 'string', description: 'export: output path (default: summary.md).' },
+          paths: { type: 'string', description: 'grant: paths' },
+          needs: { type: 'array', items: { type: 'string' }, description: 'post: needed paths' },
+          dead_ends: { type: 'array', maxItems: HANDOVER_DEAD_ENDS, items: { type: 'string', maxLength: HANDOVER_DEAD_END_CHARS }, description: `handover: <=${HANDOVER_DEAD_ENDS} dead ends, <=${HANDOVER_DEAD_END_CHARS} chars each` },
+        },
+        required: ['action'],
+      },
+    })
+    if (isStale()) return await registered.dispose?.()
+    boardTool = registered
+    isInvoked = true
+    relist($)
+  })
+}
+
+/** Takes Swarm out of the conversation again, after a kill or in a new one. */
+function dismiss($: EngineInterface): void {
+  dismissals++
+  // Off the session's list, not only hidden: a registered tool puts a section of its own in the system prompt.
+  const tool = boardTool
+  boardTool = undefined
+  if (tool) toolStep(async () => tool.dispose?.()).catch(() => undefined)
+  if (!isInvoked) return
+  isInvoked = false
+  relist($)
+}
+
+/** Asks the engine to list the tools and the commands anew; it asks about the agent types at each listing itself. */
+function relist($: EngineInterface): void {
+  $.ui.invalidate('tool.list')
+  $.ui.invalidate('command.describe')
+}
+
 async function own($: EngineInterface, dir: string, restoreGeneration?: number): Promise<void> {
   const sEpoch = sessionEpoch
   const valid = () => sEpoch === sessionEpoch && !isEnding
@@ -1042,13 +1133,14 @@ async function own($: EngineInterface, dir: string, restoreGeneration?: number):
       owedCompaction = undefined
       isKillTurn = false
     }
-    hadRun = true
     const owner = generation
     await update($, run, value => valid() && owner === generation ? dir : value)
     if (valid() && owner === generation) ownedPath = dir
     return owner
   })
   if (owner === undefined || !valid() || owner !== generation) return
+  // Its members need the tool however the run was made or taken back.
+  await invoke($).catch(() => undefined)
   // A resumed conversation gets the row again, since placed rows are not saved; a closed run does not.
   const rev = ++rosterRev
   const state = await $.fs.read(`${dir}/members.json`)
@@ -3205,6 +3297,7 @@ async function killRun($: EngineInterface, reason: string): Promise<{ text: stri
   const turnsEnded = coordinatorTurnsEnded
   const sEpoch = sessionEpoch
   const owner = generation
+  const invoked = invocations
   const dir = await read($, run) || closedRun
   if (!dir) return { text: 'No Swarm run is driven from this conversation, so there is nothing to kill.' }
   const result = await boardCommand($, dir, ['kill', ...(reason.trim() ? [reason.trim()] : [])])
@@ -3217,6 +3310,8 @@ async function killRun($: EngineInterface, reason: string): Promise<{ text: stri
   // Every write of kill state is this session's alone: one that began since (/clear) is left as it is. The board's
   // kill stands either way.
   const isOurs = () => sEpoch === sessionEpoch && !isEnding && (owner === generation || closedRun === dir)
+  // A /swarm:swarm typed while the kill ran is the user's newer word: Swarm stays offered and its rules stay.
+  const isLatest = () => isOurs() && invoked === invocations
   if (!isOurs()) return { text: 'The Swarm run is closed.' }
   // At once, with no await since the board answered: a tool call the coordinator makes while the diagnostics run is
   // refused, unless the turn the kill landed in has ended meanwhile.
@@ -3240,9 +3335,10 @@ async function killRun($: EngineInterface, reason: string): Promise<{ text: stri
   const killed = Object.fromEntries(members)
   // Both identities of a native teammate, as the tool guard knows them, the saved mapping of one gone from the list included.
   const retire = (agents: AgentInfo[]) => confirm(agentIdsOf(killed, agents, () => true))
-  if (isOurs()) killedRun = dir
+  if (isLatest()) killedRun = dir
   retire([])
   if (isOurs()) await released($, dir)
+  if (isLatest()) dismiss($)
   if (isOurs()) $.clock.after(0, () => void refresh($))
   const lines = [`The Swarm run is closed: ${/^killed: (\d+)/m.exec(result.stdout)?.[1] ?? members.length} member(s) retired.`]
   const live = await $.agent.list().catch((): AgentInfo[] => { unread.push('the agent list'); return [] })
@@ -3264,7 +3360,7 @@ async function killRun($: EngineInterface, reason: string): Promise<{ text: stri
   lines.push('Nothing was committed or reverted: the files are as the members left them.', isMidTurn
     ? 'The coordinator\'s turn is told to end now; then this conversation is compacted, to go on as an ordinary assistant.'
     : 'This conversation is being compacted, to go on as an ordinary assistant.')
-  if (!armed && isOurs()) compactAfterKill($)
+  if (!armed && isLatest()) compactAfterKill($)
   return { text: lines.join('\n') }
 }
 
@@ -4905,7 +5001,7 @@ export const register: Register = on => {
     await update($, loadError, () => '')
     // The project's folder, as every later restore reads it: a session may start in a subfolder of it.
     const root = await sessionRoot($)
-    hadRun = Boolean((await $.fs.read(`${root}/.swarm/current`).catch(() => '')).trim())
+    dismiss($)
     try {
       await $.command.register({
         name: 'swarm-board',
@@ -4925,44 +5021,6 @@ export const register: Register = on => {
         argumentHint: 'accept|close',
         description: "Approve this Swarm run's accept or close where its policy reserves it for you",
       })
-      await $.tool.register({
-        name: 'board',
-        description: 'Swarm board (/swarm:swarm runs only). Members: read, show, post, status (+ ready, revise; verifier: verdict). Coordinator: all actions. ' +
-          'post/revise need ask (true if its addressee must answer); ready may omit it; re=posts it answers. @mention only who must act.',
-        isDeferred: false,
-        inputSchema: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            action: { enum: ['read', 'show', 'post', 'verdict', 'ready', 'revise', 'handover', 'status', 'init', 'member', 'limit', 'grant', 'milestone', 'dispatch', 'plan', 'attention', 'confirm', 'retry', 'replace', 'pause', 'resume', 'close', 'export', 'checks'] },
-            member: { type: 'string', description: 'show: member filter.' },
-            seq: { type: 'integer', minimum: 1, description: 'Post # (show, confirm).' },
-            text: { type: 'string', maxLength: TEXT_LIMIT, description: 'Message/reason (post, ready, revise, pause, verdict); close: the reason the run ends with a scope left unfinished.' },
-            commit: { type: 'string', description: 'ready: full 40/64-char commit SHA (not HEAD).' },
-            outcome: { enum: Object.keys(OUTCOME_WORDS) },
-            candidate: { type: 'string' },
-            rejects: { type: 'array', items: { type: 'string' } },
-            findings: { type: 'array', items: { type: 'object', additionalProperties: false, properties: { id: { type: 'string' }, revision: { type: 'string' }, status: { enum: [...RULINGS] }, evidence: { type: 'string' }, cause: { enum: [...CAUSES], description: 'A new finding of a fail: what it came from (design: render/redline off the spec; review: found reading the diff).' } }, required: ['evidence'] } },
-            rulings: { type: 'object', additionalProperties: { enum: [...RULINGS] } },
-            answers: { type: 'object', additionalProperties: { type: 'object', additionalProperties: false, properties: { status: { enum: [...ANSWER_STATUSES] }, evidence: { type: 'string' } }, required: ['status', 'evidence'] } },
-            declares: { type: 'array', items: { type: 'string' } },
-            ask: { type: 'boolean' },
-            re: { type: 'array', items: { type: 'integer', minimum: 1 } },
-            uncovered: { type: 'array', items: { type: 'string' }, description: 'ready: what it left out; [] if nothing.' },
-            handback: { type: 'boolean' },
-            brief: { type: 'string', description: 'post: member(s) it briefs: a,b' },
-            title: { type: 'string', description: 'init: run title.' },
-            name: { type: 'string', description: 'init: folder name; member/retry/replace/confirm/resume: member.' },
-            newName: { type: 'string', description: 'replace: successor name.' },
-            options: { type: 'array', items: { type: 'string' }, description: 'member/limit/replace: key=value opts.' },
-            out: { type: 'string', description: 'export: output path (default: summary.md).' },
-            paths: { type: 'string', description: 'grant: paths' },
-            needs: { type: 'array', items: { type: 'string' }, description: 'post: needed paths' },
-            dead_ends: { type: 'array', maxItems: HANDOVER_DEAD_ENDS, items: { type: 'string', maxLength: HANDOVER_DEAD_END_CHARS }, description: `handover: <=${HANDOVER_DEAD_ENDS} dead ends, <=${HANDOVER_DEAD_END_CHARS} chars each` },
-          },
-          required: ['action'],
-        },
-      })
     } finally {
       await stop($).catch(() => undefined)
       await stopLive($).catch(() => undefined)
@@ -4975,6 +5033,21 @@ export const register: Register = on => {
     }
 
     return next(e)
+  })
+
+  // Hidden, and not registered on invocation with `$.agent.register`: a type registered mid-turn is listed at once but
+  // starts only from the next turn, so the turn that types /swarm:swarm could start no member (2.1.347).
+  // By name, never by provider: `provider.plugin` of an agent file is not the plugin's own name.
+  on('agent.offer', (_, e, next) => isInvoked || !SWARM_AGENTS.has(e.agent) ? next(e) : { isOffered: false })
+    .catch((_, e, next) => next.called || !SWARM_AGENTS.has(e.agent) ? next(e) : { isOffered: false })
+  // A tool once registered stays registered: after a kill or /clear it is the list that leaves it out.
+  on('tool.list', async (_, e, next) => {
+    const listed = await next(e)
+    return isInvoked || listed.value === undefined ? listed : { value: listed.value.filter(tool => tool.name !== BOARD_TOOL) }
+  })
+  on('command.describe', async (_, e, next) => {
+    const shown = await next(e)
+    return isInvoked || !SWARM_COMMANDS.test(e.command) ? shown : { ...shown, isHidden: true }
   })
 
   // The board tool has a hook of its own, as the engine asks of a registered tool. Seen live: served
@@ -6242,6 +6315,7 @@ export const register: Register = on => {
     boardNavigation++
     diffAsked++
     sawSwarmCommand = false
+    dismiss($)
     resumeAsked = undefined
     talk = browsed = undefined
     isCoordinatorBusy = false
@@ -6310,7 +6384,7 @@ export const register: Register = on => {
     return {}
   })
   // A run that was killed gives the swarm skill's text back only to a new /swarm:swarm.
-  on('skill.prompt', ($, e, next) => {
+  on('skill.prompt', async ($, e, next) => {
     if (e.pluginName !== $.plugin.name || !/^(?:swarm:)?(?:swarm|plan)$/.test(e.skill)) return next(e)
     if (SWARM_SKILL.test(e.skill) && (NATIVE_TEAMS_FLAG.test(e.text) || NATIVE_TEAMS_FLAG.test(commandArgs))) {
       commandArgs = ''
@@ -6319,7 +6393,10 @@ export const register: Register = on => {
     if (killedRun && /^(?:swarm:)?swarm$/.test(e.skill)) {
       return { text: 'The Swarm run of this conversation was ended with /swarm-kill: you are an ordinary assistant again, and run no board command and start no member unless the user starts a new run with /swarm:swarm.' }
     }
-    if (/^(?:swarm:)?swarm$/.test(e.skill)) sawSwarmCommand = true
+    if (SWARM_SKILL.test(e.skill)) {
+      sawSwarmCommand = true
+      await invoke($)
+    }
     // The command's own message holds a long task already: the skill's copy of it would be read twice at every step.
     const args = commandArgs
     commandArgs = ''
@@ -6434,6 +6511,7 @@ export const register: Register = on => {
       const args = e.args ?? ''
       resumeAsked = RESUME_ARGS.test(args) ? { run: resumedRunName(args) } : undefined
       killedRun = ''
+      await invoke($)
       if (!owedCompaction?.milestone) owedCompaction = undefined
     }
     // A plan's task sits in the conversation that may become the coordinator's, so it is saved the same way.
@@ -6495,9 +6573,8 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey || e.props.maxRows < 1) return next(e)
-    // The terminal shows the shortcut for the run this conversation drives; Desktop also where the project had a run
-    // to look at when the session began. A project Swarm never ran in shows nothing.
-    if (!(await read($, run)) && (e.surface !== 'desktop' || !hadRun)) return next(e)
+    // The terminal shows the shortcut for the run this conversation drives; Desktop from /swarm:swarm on.
+    if (!(await read($, run)) && (e.surface !== 'desktop' || !isInvoked)) return next(e)
     if (e.surface === 'desktop' && (await $.ui.panes().catch(() => [])).some(p => p.id === PANE && p.isShown && p.isPlaced)) {
       watchBand($)
       return next(e)

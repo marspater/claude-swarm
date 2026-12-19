@@ -1,7 +1,7 @@
 import type { McpToolInputs } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import { actsAsAnother } from './guard'
-import { BOARD, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, toolCall, type ToolInput } from './register.fixtures'
+import { BOARD, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, swarmCommand, toolCall, type ToolInput } from './register.fixtures'
 
 // The run-folder guard reads the run path as the member typed it: what the shell would expand is refused by name, what a
 // quote or an escape makes literal is the folder's own name, and `$PWD` is the session's own folder only while nothing
@@ -2457,7 +2457,7 @@ test('no run here: tool calls, turns and the chat are left as they are, though a
   expect(claimed.deny).toBeUndefined()
   expect(claimed.context?.join('\n')).toContain('could not be bound to this conversation')
   expect(seen.placed).toEqual([])
-  // Above the prompt the terminal draws nothing of Swarm's; the desktop keeps the button that lets the person look.
+  // Above the prompt nothing of Swarm's is drawn before /swarm:swarm, in the terminal or the desktop.
   const above = (surface: 'desktop' | 'terminal') => $.ui.mount({
     component: 'AbovePrompt', plugin: 'swarm', surface,
     props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 3, bodyColumns: 60, scroll: { offset: 0, bodyRows: 3 }, view: {} },
@@ -2466,7 +2466,7 @@ test('no run here: tool calls, turns and the chat are left as they are, though a
   expect(await terminal.find({ type: 'Button', text: /Swarm/ })).toBeUndefined()
   await terminal.unmount()
   const desktop = await above('desktop')
-  expect(await desktop.find({ type: 'Button', text: 'Swarm Board' })).toBeDefined()
+  expect(await desktop.find({ type: 'Button', text: 'Swarm Board' })).toBeUndefined()
   await desktop.unmount()
   expect(seen.opened).toEqual([])
 })
@@ -3469,6 +3469,47 @@ test('/swarm-kill refuses the agents its board named before it reads the roster'
   expect((await handedBack($, 'alice-1')).drop).toBeDefined()
   roster.open()
   await killing
+})
+
+test('/swarm:swarm after /swarm-kill offers Swarm again', async ($, on) => {
+  killable(on, { alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 } })
+  on('agent.list', () => ({ value: [] }))
+  on('agent.offer', () => ({ isOffered: true }))
+  on('command.run', () => ({ text: '' }))
+  const isOffered = async () => (await $.agent.offer({ agent: 'swarm:worker', description: '', source: 'plugin', provider: { plugin: 'swarm@swarm-local', tier: 'user' } })).isOffered
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  expect(await isOffered()).toBe(true)
+  await killCommand($)
+  expect(await isOffered()).toBe(false)
+  await swarmCommand($, 'fix the parser')
+  expect(await isOffered()).toBe(true)
+})
+
+test('a /swarm:swarm typed while a kill runs keeps Swarm offered, its skill and its conversation', async ($, on) => {
+  const roster = gate()
+  let isHeld = false
+  const { compacted } = killable(on, { alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 } }, undefined, {
+    hold: (path, state) => isHeld && state.closed === true && path.endsWith('/members.json') ? roster.wait() : undefined,
+  })
+  on('agent.list', () => ({ value: [] }))
+  on('agent.offer', () => ({ isOffered: true }))
+  on('command.run', () => ({ text: '' }))
+  on('skill.prompt', (_, e) => ({ text: e.text }))
+  const isOffered = async () => (await $.agent.offer({ agent: 'swarm:worker', description: '', source: 'plugin', provider: { plugin: 'swarm@swarm-local', tier: 'user' } })).isOffered
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  isHeld = true
+  const killing = killCommand($)
+  await roster.held
+  isHeld = false
+  await swarmCommand($, 'fix the parser')
+  roster.open()
+  await killing
+  await clock.advance(10)
+  expect(await isOffered()).toBe(true)
+  expect((await $.skill.prompt({ skill: 'swarm', text: 'FULL SKILL', pluginName: 'swarm' })).text).toBe('FULL SKILL')
+  expect(compacted).toEqual([])
 })
 
 test('a kill whose session ended while it read the roster leaves the next session alone', async ($, on) => {
