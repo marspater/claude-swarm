@@ -7,6 +7,7 @@ import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, hidden
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
+import { PHASES, inlinePhases, toldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
 import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
@@ -713,6 +714,10 @@ let sawSwarmCommand = false
 // the coordinator's next turn starts: a model swapped mid-turn dropped the prompt cache of everything before it, six
 // logged flips rewriting 645k raw tokens where four turn-start ones rewrote under 1k each.
 let turnAdvisor: string | undefined
+// The five later-phase references, read once at the skill's load, and the phases whose text a wake of this conversation
+// already carried: a phase is inlined once, on the wake that opens it, and never read again by the coordinator.
+let phaseRefs: PhaseReferences = {}
+let phaseTold: ReadonlySet<Phase> = new Set<Phase>()
 /** The run a typed `/swarm:swarm resume` named, and none (`''`) when it named one not. */
 type ResumeAsked = { readonly run: string }
 // The user's last /swarm:swarm here was a resume, and the run it named: the one thing that lets a bind of that run
@@ -882,8 +887,29 @@ async function pinnedAdvisor($: EngineInterface): Promise<string | undefined> {
   return advisorAtTurnStart(turnAdvisor, state && !state.closed ? state : undefined)
 }
 
+/**
+ * The later-phase references, read once at the skill's load: one that cannot be read leaves its phase silent rather
+ * than failing the load. They are small and fixed, so a wake of that phase carries one instead of the coordinator
+ * spending a read on it, a read its conversation then keeps for the rest of the run.
+ */
+async function loadPhaseReferences($: EngineInterface): Promise<PhaseReferences> {
+  const pairs = await Promise.all(PHASES.map(async phase =>
+    [phase, await $.fs.read(`${$.plugin.root}/skills/swarm/references/${phase}.md`).catch(() => undefined)] as const))
+  return pairs.reduce<PhaseReferences>((refs, [phase, text]) => text === undefined ? refs : { ...refs, [phase]: text }, {})
+}
+
+/** A wake's text with the reference of each phase it opens: a part left empty adds no blank paragraph. */
+const wakeBody = (...parts: string[]): string => parts.filter(part => part !== '').join('\n\n')
+
+/** A phase's reference stands told once a wake that carried it was taken, and is owed again when none was. */
+function toldPhase(inlined: PhaseInlining, isTaken: boolean): void {
+  phaseTold = toldAfter(phaseTold, inlined.opened, isTaken)
+}
+
 function resetMonitoring(): void {
   ownedPath = ''
+  // Another run's phases are its own: the reference of a phase this one has not reached is owed again.
+  phaseTold = new Set<Phase>()
   retired = new Set()
   memberPaused = new Set()
   headNoted = ''
@@ -1111,6 +1137,8 @@ async function invoke($: EngineInterface): Promise<void> {
 /** Takes Swarm out of the conversation again, after a kill or in a new one. */
 function dismiss($: EngineInterface): void {
   dismissals++
+  // A conversation that starts here owes each phase's reference again: the one it read is not in this conversation.
+  phaseTold = new Set<Phase>()
   // Off the session's list, not only hidden: a registered tool puts a section of its own in the system prompt.
   const tool = boardTool
   boardTool = undefined
@@ -2423,6 +2451,15 @@ async function refresh($: EngineInterface): Promise<void> {
       on: 'post', post, consult: state.members[post.agent]?.consult === '1', ceiling: Boolean(state.members[post.agent]?.ceiling), policy: wakePolicy,
     })
     const unread = allUnread.filter(post => wakeTriggerOf(post) !== null)
+    // What the wakes below inline a phase reference from: the board's structured fields, and never a post's wording.
+    const phaseSignal: PhaseSignal = {
+      items: full.attention, checks: full.check, gates: full.gates, boundary: state.milestone_boundary,
+      milestones: state.milestones, posts: unread, closed: state.closed === true,
+      readyToAccept: lastReport?.dir === dir ? lastReport.report.ready_to_accept : undefined,
+      resting: lastReport?.dir === dir ? lastReport.report.resting : undefined,
+    }
+    // Read once per poll: the first wake that is taken tells the phases it carries, and the rest of the poll adds none.
+    const inlined = inlinePhases(phaseSignal, phaseTold, phaseRefs)
     // Only the tail of a large board is read, and a mention older than it is in no post here: the board, which counts
     // over the whole journal, names the newest one. Seen in an audit: Attention showed the question and no prompt came.
     const tailFrom = full.posts[0]?.seq ?? 1
@@ -2473,11 +2510,15 @@ async function refresh($: EngineInterface): Promise<void> {
         wakeSource = 'close'
         const wake = { member: 'coordinator', trigger: 'approval', source: 'close' }
         void $.prompt.submit({
-          text: 'Swarm closed the run by its policy after landing its candidate. Report to the user, then end.',
+          text: wakeBody('Swarm closed the run by its policy after landing its candidate. Report to the user, then end.', inlined.text),
         }).then(result => {
+          toldPhase(inlined, !result.drop)
           if (!result.drop) logEvent($, dir, 'wake', wake)
           else closeNoticeUnsent(dir, epoch)
-        }).catch(() => closeNoticeUnsent(dir, epoch))
+        }).catch(() => {
+          toldPhase(inlined, false)
+          closeNoticeUnsent(dir, epoch)
+        })
       }
     }
     if (owned) {
@@ -2568,12 +2609,14 @@ async function refresh($: EngineInterface): Promise<void> {
             void $.prompt.submit({
               // Collapses each run of whitespace in the run title to one space, as "my   run" becomes "my run".
               // https://regex101.com/?flavor=javascript&regex=%5Cs%2B&flags=g&testString=my%20%20%20run
-              text: `Swarm: Milestone ${boundary.accepted} accepted\nRun: ${full.title.replace(/\s+/g, ' ')}\n${prefix}The run waits at the boundary; the handover record is at ${recAbs}. Tell the user, and either run milestone --next to start ${boundary.next} in this conversation, or have them start a new session and run /swarm:swarm resume.`,
+              text: wakeBody(`Swarm: Milestone ${boundary.accepted} accepted\nRun: ${full.title.replace(/\s+/g, ' ')}\n${prefix}The run waits at the boundary; the handover record is at ${recAbs}. Tell the user, and either run milestone --next to start ${boundary.next} in this conversation, or have them start a new session and run /swarm:swarm resume.`, inlined.text),
             }).then(result => {
+              toldPhase(inlined, !result.drop)
               if (!result.drop) logEvent($, dir, 'wake', wake)
               if (epoch !== generation) return
               if (result.drop) untaken()
             }).catch(() => {
+              toldPhase(inlined, false)
               if (epoch !== generation) return
               untaken()
             })
@@ -2690,6 +2733,7 @@ async function refresh($: EngineInterface): Promise<void> {
       const untell = (): void => {
         noticeHold = 0
         wakeNext = wakeSource = ''
+        toldPhase(inlined, false)
         if (askRelay && relayPrompted === keyToRelay) relayPrompted = ''
         if (answerThrough && prompted === answerThrough) prompted = 0
         if (askRelay && relayHinted === keyToRelay) relayHinted = told.relayHinted
@@ -2702,8 +2746,9 @@ async function refresh($: EngineInterface): Promise<void> {
       const unmarked = (): void => {
         if (epoch === generation && hinted === answerThrough) hinted = Math.min(told.hinted, answerThrough - 1)
       }
-      void $.prompt.submit({ text: `Swarm: ${heading}\nRun: ${full.title.replace(/\s+/g, ' ')}\n${notices.join('\n\n')}` })
+      void $.prompt.submit({ text: wakeBody(`Swarm: ${heading}\nRun: ${full.title.replace(/\s+/g, ' ')}\n${notices.join('\n\n')}`, inlined.text) })
         .then(result => {
+          toldPhase(inlined, !result.drop)
           // Logged once the prompt is taken: one dropped or refused woke nobody.
           if (!result.drop) logEvent($, dir, 'wake', wake)
           // Taken, the prompt holds the posts it carried: they are read now, and a post since the peek is not. A mark
@@ -6430,6 +6475,7 @@ export const register: Register = on => {
       // Pinned here, after the skill's own guards, and ahead of the run the turn may bind: a `bind` later in this turn
       // sets the advisor aside, and the request it changes so has already cached everything before it.
       turnAdvisor = LATEST.opus
+      phaseRefs = await loadPhaseReferences($)
       await invoke($)
     }
     // The command's own message holds a long task already: the skill's copy of it would be read twice at every step.
@@ -6546,7 +6592,10 @@ export const register: Register = on => {
       const args = e.args ?? ''
       resumeAsked = RESUME_ARGS.test(args) ? { run: resumedRunName(args) } : undefined
       // A pin for the turns whose skill really runs: the two it refuses, --native-teams and a killed run, run none.
-      if (!killedRun && !NATIVE_TEAMS_FLAG.test(args)) turnAdvisor = LATEST.opus
+      if (!killedRun && !NATIVE_TEAMS_FLAG.test(args)) {
+        turnAdvisor = LATEST.opus
+        phaseRefs = await loadPhaseReferences($)
+      }
       killedRun = ''
       await invoke($)
       if (!owedCompaction?.milestone) owedCompaction = undefined
