@@ -768,9 +768,12 @@ def landed_commit(candidate):
 
 # Attention items that tell of a state and ask nothing of anyone: a landed run that shows only these is at rest.
 INFORMATIONAL = ("spend", "heavy")
-# Attention items no wake can act on: those two, and the coordinator's own review of a report already on the board.
-# Nothing waits on a review, and a run whose members have all reported is woken again for one whether or not it goes
-# idle: seen 2026-12-19, three investigators' findings asked for a review and the idle wake beside them ran `board pause`.
+# Attention items idle_complete may see and still call a run done: those two, and the coordinator's own review of a
+# report already on the board. A review item is advisory, and `attention()` appends one for every member whose latest
+# post is a FINDING with no later post ever clearing it, so reading the plan's "no non-INFORMATIONAL item" literally
+# would leave the predicate false on the very run it was written from (2026-12-19: three investigators' findings, every
+# one reported, nothing owed, and the idle wake beside them ran `board pause`). Nothing blocks on a review, and an
+# unread report still wakes the coordinator through the `unread` item, which this does not tolerate.
 ASKING = INFORMATIONAL + ("review",)
 
 

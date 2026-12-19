@@ -209,8 +209,10 @@ export function wakesCoordinator(occasion: WakeOccasion): string | null {
   return null
 }
 
-// Attention items no wake can act on: the two that only tell of a state, and the coordinator's own review of a report
-// already on the board (board.py ASKING).
+// Attention items `idleComplete` may see and still call a run done: the two that only tell of a state, and the
+// coordinator's own review of a report already on the board (board.py ASKING). A review item is advisory, and
+// `attention()` appends one for every member whose latest post is a FINDING with no later post clearing it, so reading
+// the plan's "no non-INFORMATIONAL item" literally would leave this false on the very run it was written from.
 const ASKING: ReadonlySet<string> = new Set(['spend', 'heavy', 'review'])
 // The post kinds that hold a member's report in its own words, and the heading a hand-back written before 0.4.12 is
 // known by, that board holding no `ask` field (board.py own_report).
