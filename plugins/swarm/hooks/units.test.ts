@@ -2,7 +2,7 @@ import type { EngineInterface } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 import { keepClosingNow } from './handback'
 import type { MemberStatus, Milestone, MilestoneBoundary, Policy, Post } from '../types'
-import { filterAdvisor } from './advisor'
+import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
 import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, fallbackBashDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
@@ -4183,4 +4183,60 @@ test('a draw a site asked for carries its name, and the name costs no draw of it
   countRender(at)
   const unnamed = countRender(at + 1000)
   expect(unnamed?.why).toBeUndefined()
+})
+
+// Phase 1 of the context-bounds plan. A session with a Fable advisor had Swarm's outgoing-request hook swap it for the
+// run's Opus once the run bound, mid-turn: six logged flips rewrote 645k raw tokens where four turn-start ones rewrote
+// under 1k each. So the turn that loads the skill pins its advisor, and only a coordinator turn boundary ends it.
+test('a pinned advisor outlives the bind, a bar set mid-run and the close, and the run speaks again only without one', () => {
+  const fable = LATEST.fable
+  const opus = LATEST.opus
+  // What the turn's first request carries, before any run exists and after its close: the pin, whatever the run says.
+  expect(carriedAdvisor(opus, undefined)).toBe(opus)
+  // `fable=none` set mid-run bars the session's advisor; the pinned Opus is not that family and stays.
+  expect(carriedAdvisor(opus, { fable: 'none' })).toBe(opus)
+  // A preference set mid-run waits for the boundary too, where a swap would rewrite everything the turn had cached.
+  expect(carriedAdvisor(opus, { advisor: 'fable' })).toBe(opus)
+  // A conversation that never pinned reads the run as it always did, Fable inclusive.
+  expect(carriedAdvisor(undefined, { advisor: 'fable' })).toBe(fable)
+  expect(carriedAdvisor(undefined, { advisor: 'opus' })).toBe(opus)
+  expect(carriedAdvisor(undefined, undefined)).toBe(opus)
+})
+
+test('only a coordinator turn boundary refreshes or releases the pin: an open run speaks, a closed or unbound one lets it go', () => {
+  const fable = LATEST.fable
+  const opus = LATEST.opus
+  // An open run's own preference takes the pin's place here: a non-bar `advisor=fable` promotes, anything else stays.
+  expect(advisorAtTurnStart(opus, {})).toBe(opus)
+  expect(advisorAtTurnStart(opus, { limits: { advisor: 'fable' } })).toBe(fable)
+  expect(advisorAtTurnStart(opus, { limits: { fable: 'none' } })).toBe(opus)
+  // A run that closed while the pin was held, or a /swarm:swarm turn that bound no run, ends the pin.
+  expect(advisorAtTurnStart(opus, undefined)).toBeUndefined()
+  expect(advisorAtTurnStart(undefined, {})).toBeUndefined()
+})
+
+// The two ids the pin chooses between, and the advisor body Claude Code declares before a send: the one field the hook
+// edits. A model bump lands here as a failure of its own rather than passing with the old ids still written.
+const FABLE = 'claude-fable-5-2'
+const OPUS = 'claude-opus-5-5'
+const advised = (advisor: string) =>
+  JSON.stringify({ model: 'claude-sonnet-5-5', tools: [{ name: 'advisor', model: advisor }], messages: [{ role: 'user', content: 'go' }] })
+const advisorTool = (sent: string) => (JSON.parse(sent) as { tools?: { name?: string; model?: string }[] }).tools?.[0]
+
+test('a hard bar outranks the pinned advisor: fable=none writes it on Opus, and opus=none takes the tool away', () => {
+  expect([LATEST.fable, LATEST.opus]).toEqual([FABLE, OPUS])
+  // fable=none set mid-run bars the session's advisor; the pinned Opus is not that family and answers in its place.
+  expect(advisorTool(filterAdvisor(advised(FABLE), ['fable'], LATEST.opus))?.model).toBe(LATEST.opus)
+  // opus=none, and advisor=off which bars every family: no advisor at all. The bar is about capability, not the cache.
+  expect(advisorTool(filterAdvisor(advised(FABLE), ['opus'], LATEST.opus))).toBeUndefined()
+  expect(advisorTool(filterAdvisor(advised(FABLE), Object.keys(LATEST), LATEST.opus))).toBeUndefined()
+})
+
+test('a request the run no longer answers carries the pin and no bar, and a conversation that never pinned sends its own', () => {
+  // The closing turn: the run is closed, so no bar of its own is left to read, and the pin still carries the request.
+  expect(advisorTool(pinnedRequest(OPUS, advised(FABLE)))?.model).toBe(LATEST.opus)
+  // The same before the first bind, where there is no roster to read at all.
+  expect(pinnedRequest(OPUS, advised(FABLE))).not.toBe(advised(FABLE))
+  // Without a pin nothing is rewritten: an ordinary conversation's request goes out as the host wrote it.
+  expect(pinnedRequest(undefined, advised(FABLE))).toBe(advised(FABLE))
 })

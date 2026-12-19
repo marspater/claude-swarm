@@ -5,7 +5,7 @@ import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolC
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
-import { filterAdvisor } from './advisor'
+import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
@@ -709,6 +709,10 @@ let owedSeqs: number[] = []
 let isOwedRoutine = false
 let bgWarnedRun = ''
 let sawSwarmCommand = false
+// The advisor a /swarm:swarm turn pinned. A run's bind, a limit set mid-run and its close leave the advisor alone until
+// the coordinator's next turn starts: a model swapped mid-turn dropped the prompt cache of everything before it, six
+// logged flips rewriting 645k raw tokens where four turn-start ones rewrote under 1k each.
+let turnAdvisor: string | undefined
 /** The run a typed `/swarm:swarm resume` named, and none (`''`) when it named one not. */
 type ResumeAsked = { readonly run: string }
 // The user's last /swarm:swarm here was a resume, and the run it named: the one thing that lets a bind of that run
@@ -867,6 +871,15 @@ function dropRunPending(dir: string): void {
     const under = turnRuns.get(turnId) ?? (owing.agentId ? agentRuns.get(owing.agentId) : undefined)
     if (under === dir) owing.pending.clear()
   }
+}
+
+/** The advisor a coordinator turn starts with: the pin holds until here, and the run it served then speaks again. */
+async function pinnedAdvisor($: EngineInterface): Promise<string | undefined> {
+  const dir = ownedRoster !== undefined && !ownedRoster.closed ? ownedRoster.dir : ''
+  const state = dir
+    ? await $.fs.read(`${dir}/members.json`).then(text => JSON.parse(text) as { closed?: boolean } & BudgetState).catch(() => undefined)
+    : undefined
+  return advisorAtTurnStart(turnAdvisor, state && !state.closed ? state : undefined)
 }
 
 function resetMonitoring(): void {
@@ -5488,15 +5501,24 @@ export const register: Register = on => {
         typeof init.body !== 'string') return next(e)
     const header = Object.entries(init.headers ?? {}).find(([key]) => key.toLowerCase() === 'x-claude-code-agent-id')
     const id = header?.[1]
-    const dir: string = (id && agentRuns.get(id)) || ownedPath
-    if (!dir) return next(e)
     // The coordinator's own request with no advisor has nothing to filter: no roster read can refuse it.
     if (!id && !init.body.includes('"advisor')) return next(e)
+    const sent = init.body
+    const withBody = (body: string) => {
+      if (body === sent) return next(e)
+      const headers = Object.fromEntries(Object.entries(init.headers ?? {}).filter(([key]) => key.toLowerCase() !== 'content-length'))
+      return next({ ...e, init: { ...init, headers, body } })
+    }
+    // The advisor a /swarm:swarm turn pinned outlives the run it may have bound: the request before that bind, and the
+    // one after the run's close, carry it unchanged. Only a hard bar below, or the next turn.start, overrides it.
+    const pinned = () => pinnedRequest(id ? undefined : turnAdvisor, sent)
+    const dir: string = (id && agentRuns.get(id)) || ownedPath
+    if (!dir) return withBody(pinned())
     const epoch = sessionEpoch
     // Resolve the optional host identity before reading the policy used for this send.
     const live = id && !memberOfAgent(id) ? findAgent(await $.agent.list(), id) : undefined
     const state = JSON.parse(await $.fs.read(`${dir}/members.json`)) as BudgetState & { members: Roster; closed?: boolean }
-    if (state.closed) return next(e)
+    if (state.closed) return withBody(pinned())
     const sonnetOnly = ['haiku', 'opus', 'fable'].every(family => state.limits?.[family] === 'none')
     const sonnetCeiling = state.limits?.opus === 'none' && state.limits?.fable === 'none'
     const maxEffort = state.limits?.max_effort
@@ -5523,25 +5545,23 @@ export const register: Register = on => {
     if (epoch !== sessionEpoch || dir !== ((id && agentRuns.get(id)) || ownedPath)) {
       return { deny: 'The Swarm run changed during its model request.' }
     }
+    // A hard bar is about capability, not cache: it is read from the live roster and applies on the request after it.
     const barred = Object.keys(LATEST).filter(family => advisorBarred(state.limits, family, kind, name))
-    if (!(id && (barred.length || maxEffort)) && !init.body.includes('"advisor')) return next(e)
-    const preferred = state.limits?.advisor === 'fable' ? LATEST.fable : LATEST.opus
-    const requestedModel = id && barred.length ? (JSON.parse(init.body) as { model?: string }).model : undefined
+    if (!(id && (barred.length || maxEffort)) && !sent.includes('"advisor')) return next(e)
+    const requestedModel = id && barred.length ? (JSON.parse(sent) as { model?: string }).model : undefined
     const pinSonnet = sonnetCeiling && requestedModel && familyOf(requestedModel) !== 'sonnet' && (sonnetOnly || familyOf(requestedModel) !== 'haiku')
     if (requestedModel && barred.includes(pinSonnet ? 'sonnet' : familyOf(requestedModel))) {
       return { deny: 'This member request would use a model family barred by the run.' }
     }
-    const body = filterAdvisor(init.body, state.limits?.advisor === 'off' ? Object.keys(LATEST) : barred,
-      preferred, pinSonnet ? LATEST.sonnet : undefined, id ? maxEffort : undefined, model => {
+    // The coordinator keeps the pin its turn started with; a member and a conversation that never pinned read the run.
+    return withBody(filterAdvisor(sent, state.limits?.advisor === 'off' ? Object.keys(LATEST) : barred,
+      carriedAdvisor(id ? undefined : turnAdvisor, state.limits), pinSonnet ? LATEST.sonnet : undefined, id ? maxEffort : undefined, model => {
         if (!id) return
         advisorWireModels.set(id, model)
         const families = advisorFamilies.get(id) ?? new Set<string>()
         families.add(familyOf(model))
         advisorFamilies.set(id, families)
-      })
-    if (body === init.body) return next(e)
-    const headers = Object.fromEntries(Object.entries(init.headers ?? {}).filter(([key]) => key.toLowerCase() !== 'content-length'))
-    return next({ ...e, init: { ...init, headers, body } })
+      }))
   }).catch((_, e, next) => next.called ? next(e) : { deny: 'Swarm could not apply the run’s advisor limits to this model request.' })
 
   // A refused start is in the run's debug log, as a refused tool call is.
@@ -5989,7 +6009,15 @@ export const register: Register = on => {
   })
 
   // The coordinator is the main conversation: a stall is never called mid-turn.
-  on('turn.start', async (_, e, next) => {
+  on('turn.start', async ($, e, next) => {
+    // The advisor a /swarm:swarm turn pinned belongs to that turn: here, and here only, the run speaks again. A close
+    // calls `resetMonitoring`, which leaves the pin alone, so the turn that closes a run keeps its advisor too.
+    if (e.agentId === undefined && turnAdvisor !== undefined) {
+      const sEpoch = sessionEpoch
+      const advisor = await pinnedAdvisor($)
+      if (sEpoch !== sessionEpoch) return next(e)
+      turnAdvisor = advisor
+    }
     if (e.agentId === undefined) {
       isCoordinatorBusy = true
       activeCoordinatorTurnId = e.turnId
@@ -6318,6 +6346,7 @@ export const register: Register = on => {
     boardNavigation++
     diffAsked++
     sawSwarmCommand = false
+    turnAdvisor = undefined
     dismiss($)
     resumeAsked = undefined
     talk = browsed = undefined
@@ -6398,6 +6427,9 @@ export const register: Register = on => {
     }
     if (SWARM_SKILL.test(e.skill)) {
       sawSwarmCommand = true
+      // Pinned here, after the skill's own guards, and ahead of the run the turn may bind: a `bind` later in this turn
+      // sets the advisor aside, and the request it changes so has already cached everything before it.
+      turnAdvisor = LATEST.opus
       await invoke($)
     }
     // The command's own message holds a long task already: the skill's copy of it would be read twice at every step.
@@ -6513,6 +6545,8 @@ export const register: Register = on => {
       // Only the command's own arguments say resume: the skill started any other way never takes a run over.
       const args = e.args ?? ''
       resumeAsked = RESUME_ARGS.test(args) ? { run: resumedRunName(args) } : undefined
+      // A pin for the turns whose skill really runs: the two it refuses, --native-teams and a killed run, run none.
+      if (!killedRun && !NATIVE_TEAMS_FLAG.test(args)) turnAdvisor = LATEST.opus
       killedRun = ''
       await invoke($)
       if (!owedCompaction?.milestone) owedCompaction = undefined

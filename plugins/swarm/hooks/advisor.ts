@@ -1,6 +1,6 @@
 // Claude Code declares its server-side advisor before each Messages send. A deferred tool can also
 // be introduced or referenced later in the transcript. Only edit structured tool controls.
-import { familyOf, LATEST } from './models'
+import { advisorPreference, familyOf, LATEST } from './models'
 
 type Tool = { name?: string; type?: string; model?: string; definition?: Tool }
 type Block = { type: string; tool?: Tool; tool_name?: string; content?: string | Block[] }
@@ -83,4 +83,31 @@ export function filterAdvisor(body: string, barred: readonly string[], preferred
     changed = true
   }
   return changed ? JSON.stringify(request) : body
+}
+
+/**
+ * The advisor a coordinator request carries: the pin its turn started with, and the run's own preference without one.
+ * A limit set mid-run changes nothing here until the next turn starts, where a swapped model would rewrite the cache of
+ * everything the turn has said (six logged mid-turn flips rewrote 645k raw tokens; four turn-start ones under 1k each).
+ */
+export function carriedAdvisor(pin: string | undefined, limits: Record<string, string> | undefined): string | undefined {
+  return pin ?? advisorPreference(limits)
+}
+
+/**
+ * A coordinator request the run no longer answers — before its first bind, after its close — keeps the pin its turn
+ * started with, and no bar: a bar speaks only for a run that is open and read. A conversation that never pinned sends
+ * its body as the host wrote it.
+ */
+export function pinnedRequest(pin: string | undefined, body: string): string {
+  return pin === undefined ? body : filterAdvisor(body, [], pin)
+}
+
+/**
+ * The advisor a coordinator turn starts with, a turn boundary's decision and no other's: the pin its previous turn set
+ * holds while the run it serves is open, and lets the run's own preference take its place — a non-bar one such as
+ * `advisor=fable` promotes here, and a run that closed or never bound leaves no pin at all.
+ */
+export function advisorAtTurnStart(pin: string | undefined, run: { limits?: Record<string, string> } | undefined): string | undefined {
+  return pin === undefined || run === undefined ? undefined : advisorPreference(run.limits)
 }
