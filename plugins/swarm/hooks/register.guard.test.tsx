@@ -3110,7 +3110,7 @@ test('a hand-back dropped beside a notification that read the same clock lets on
 test('after its own report, closing words of any length are kept beside the post, a corrected figure included, and never overwritten', async ($, on) => {
   let lexer = 'running'
   const { seen, kept } = quietRun(on, 'checker', {
-    ready: { text: 'READY\nchecker verdicts (re #10): of 12 findings, 11 reproduced, 1 refuted. The tokenizer handles nested quotes.' },
+    ready: { text: 'READY\nchecker verdicts (re #10): of 12 findings, 11 reproduced, 1 refuted. The tokenizer handles nested quotes.', kind: 'ready' },
     replies: { ready: 'posted #2 -> @coordinator\n', post: 'posted #3 -> nobody\n' },
     isReadingKept: true, isBashReady: true, lexer: () => lexer,
   })
@@ -3126,18 +3126,20 @@ test('after its own report, closing words of any length are kept beside the post
   expect([postsMade(), kept[`${OWNED}/handbacks/checker-2.md`]]).toEqual([0, 'Correction: 10 reproduced, 1 refuted.'])
   // the drop starts no turn, but the coordinator's next tool call is told where the words are
   const told = await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" status` })
-  expect(told.context?.join('\n')).toContain(`Its closing words are kept whole in ${OWNED}/handbacks/checker-2.md`)
+  // that post is the report, so the notice names no file: the path cue sent a coordinator reading it for nothing
+  expect([told.context?.join('\n').includes('@checker reported on the board in post #2.'), told.context?.join('\n').includes('/handbacks/')]).toEqual([true, false])
   // with nobody else working, the coordinator gets the post's number and the file: other words take the next name,
   // the first file stays as it was
   lexer = 'completed'
   await clock.advance(2000)
   expect((await handBack('Checker done. The tokenizer handles nested quotes.')).drop).toBeUndefined()
-  expect(seen.prompts.at(-1)).toContain(`@checker reported on the board in post #2. Its closing words are kept whole in ${OWNED}/handbacks/checker-2-2.md`)
+  expect(seen.prompts.at(-1)).toContain('@checker reported on the board in post #2. Read it there with the board\'s show action.')
+  expect(seen.prompts.at(-1)).not.toContain('/handbacks/')
   expect([postsMade(), kept[`${OWNED}/handbacks/checker-2.md`], kept[`${OWNED}/handbacks/checker-2-2.md`]])
     .toEqual([0, 'Correction: 10 reproduced, 1 refuted.', 'Checker done. The tokenizer handles nested quotes.'])
   // the same words again reuse their file
   expect((await handBack('Correction: 10 reproduced, 1 refuted.')).drop).toBeUndefined()
-  expect([seen.prompts.at(-1)?.includes(`kept whole in ${OWNED}/handbacks/checker-2.md,`), Object.keys(kept).length]).toEqual([true, 2])
+  expect([kept[`${OWNED}/handbacks/checker-2.md`], Object.keys(kept).length]).toEqual(['Correction: 10 reproduced, 1 refuted.', 2])
   // the coordinator's own message starts a turn the board did not wake: its answer is no closing word of post #2
   expect((await toolCall($, { tool: 'SendMessage', to: 'a1', message: 'Which test refuted it?' })).deny).toBeUndefined()
   // it goes where any reply goes, here onto the board while a post waits unread, and never into a file

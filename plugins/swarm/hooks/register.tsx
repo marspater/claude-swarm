@@ -19,7 +19,7 @@ import { countRender, forgetRenders, invalidateRender, noteRenderCause } from '.
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
 import { turnActions, turnOutcome } from './turns'
-import { type Delivery, senderOf, HANDBACK_MIN, HANDBACK, unframed, HANDBACK_POST, type TurnEnd, keepClosingNow, type Mirrored, type HandBack, partsOf } from './handback'
+import { type Delivery, senderOf, HANDBACK_MIN, HANDBACK, unframed, HANDBACK_POST, type TurnEnd, keepClosingNow, type Mirrored, type HandBack, partsOf, reportedPointer } from './handback'
 
 // A literal here, so `validate` reads the matchers on it; the type holds it to the one view.tsx opens.
 const PANE: typeof VIEW_PANE = 'swarm'
@@ -2873,7 +2873,7 @@ async function mirrorHandback($: EngineInterface, e: Delivery, end: TurnEnd): Pr
   const asks = hasQuestion(back.report)
   const write = closingWrite(end)
   if (write && !asks) {
-    return keepHandback($, back, write.seq, true, kept => `@${end.name} reported on the board in post #${write.seq}. Its closing words are kept whole in ${kept}, not on the board: read them there only if that post leaves something open.`)
+    return keepHandback($, back, write.seq, true, kept => reportedPointer(end, write.seq, kept))
   }
   // Seen live: a member woken only to read posted "No change since my last report" as a hand-back. A turn that ran
   // board reads and nothing else has nothing new to report: its words are kept beside its newest post, never posted.
