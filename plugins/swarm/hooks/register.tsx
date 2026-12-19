@@ -335,7 +335,9 @@ let invocations = 0
 let dismissals = 0
 // The board tool's registration while it stands. Registering and disposing run one at a time (`toolSteps`), so a
 // dispose never lands on a later registration of the same name.
-let boardTool: { dispose?: () => Promise<void> } | undefined
+// `tool` is what 2.1.330 returns; `dispose` comes with later hosts.
+type BoardRegistration = { tool?: string; dispose?: () => Promise<void> }
+let boardTool: BoardRegistration | undefined
 let toolSteps: Promise<unknown> = Promise.resolve()
 function toolStep(step: () => Promise<void>): Promise<void> {
   const pending = toolSteps.then(step)
@@ -1048,7 +1050,7 @@ async function invoke($: EngineInterface): Promise<void> {
   const isStale = () => sEpoch !== sessionEpoch || isEnding || dismissed !== dismissals
   await toolStep(async () => {
     if (isInvoked || isStale()) return
-    const registered: { dispose?: () => Promise<void> } = await $.tool.register({
+    const registered: BoardRegistration = await $.tool.register({
       name: 'board',
       description: 'Swarm board (/swarm:swarm runs only). Members: read, show, post, status (+ ready, revise; verifier: verdict). Coordinator: all actions. ' +
         'post/revise need ask (true if its addressee must answer); ready may omit it; re=posts it answers. @mention only who must act.',
