@@ -109,3 +109,28 @@ export function toldAfter(told: ReadonlySet<Phase>, carried: readonly Phase[], i
   for (const phase of carried) next.add(phase)
   return next
 }
+
+/** A wake's reference and the marks it leaves: what it may carry, and the phases told once it has been handed over. */
+export type PhaseTake = { readonly inlining: PhaseInlining; readonly told: ReadonlySet<Phase> }
+
+/**
+ * What one wake takes from the phases owed, and the marks that go with it. A phase is marked told as its wake is handed
+ * to the host, not when the wake's receipt comes back: up to three wakes leave a single poll, and a poll that begins
+ * before a receipt returns read the phase as still owed and carried the same reference a second time. Taken per wake,
+ * so the second wake of a poll carries what the first did not.
+ */
+export function takePhases(signal: PhaseSignal, told: ReadonlySet<Phase>, refs: PhaseReferences): PhaseTake {
+  const inlining = inlinePhases(signal, told, refs)
+  return { inlining, told: toldAfter(told, inlining.opened, true) }
+}
+
+/**
+ * The marks after a wake the host dropped: the phases it carried are owed again, since their text reached no
+ * conversation. A drop takes back only what that wake carried.
+ */
+export function untoldAfter(told: ReadonlySet<Phase>, carried: readonly Phase[]): ReadonlySet<Phase> {
+  if (!carried.some(phase => told.has(phase))) return told
+  const next = new Set(told)
+  for (const phase of carried) next.delete(phase)
+  return next
+}

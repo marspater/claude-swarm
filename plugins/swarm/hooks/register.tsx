@@ -5,9 +5,9 @@ import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolC
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
-import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
+import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest, requestAdvisor } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
-import { PHASES, inlinePhases, toldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
+import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
 import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
@@ -20,7 +20,7 @@ import { countRender, forgetRenders, invalidateRender, noteRenderCause } from '.
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
 import { turnActions, turnOutcome } from './turns'
-import { type Delivery, senderOf, HANDBACK_MIN, HANDBACK, unframed, HANDBACK_POST, type TurnEnd, keepClosingNow, type Mirrored, type HandBack, partsOf, reportedPointer } from './handback'
+import { type Delivery, senderOf, HANDBACK_MIN, HANDBACK, unframed, HANDBACK_POST, type TurnEnd, keepClosingNow, type Mirrored, type HandBack, noteHookPost, partsOf, reportedPointer } from './handback'
 
 // A literal here, so `validate` reads the matchers on it; the type holds it to the one view.tsx opens.
 const PANE: typeof VIEW_PANE = 'swarm'
@@ -714,6 +714,15 @@ let sawSwarmCommand = false
 // the coordinator's next turn starts: a model swapped mid-turn dropped the prompt cache of everything before it, six
 // logged flips rewriting 645k raw tokens where four turn-start ones rewrote under 1k each.
 let turnAdvisor: string | undefined
+// Whether the pin's run is over, so the next coordinator turn start drops it. A flag, not a look at whether a run is
+// open now: a typed /swarm:swarm raises `command.run` and `turn.start` before the turn that may bind its run, and the
+// boundary must keep the pin it was just given.
+let advisorRelease = false
+/** The pin a /swarm:swarm command or skill load sets, which a turn that binds no run ends. */
+function pinAdvisor(): void {
+  turnAdvisor = LATEST.opus
+  advisorRelease = false
+}
 // The five later-phase references, read once at the skill's load, and the phases whose text a wake of this conversation
 // already carried: a phase is inlined once, on the wake that opens it, and never read again by the coordinator.
 let phaseRefs: PhaseReferences = {}
@@ -878,13 +887,38 @@ function dropRunPending(dir: string): void {
   }
 }
 
-/** The advisor a coordinator turn starts with: the pin holds until here, and the run it served then speaks again. */
+/**
+ * The advisor a coordinator turn starts with: the pin holds until here, and the run it served speaks again from here.
+ * Only a pin whose run is over is dropped — `advisorRelease`, set by a turn that ended with no run bound or by the run
+ * being let go — since no run open at this boundary is the ordinary state of a typed `/swarm:swarm` turn before the
+ * bind it makes. A roster that could not be read is not proof the run ended either: the pin stays, the failure is
+ * logged, and the next boundary reads it again.
+ */
 async function pinnedAdvisor($: EngineInterface): Promise<string | undefined> {
   const dir = ownedRoster !== undefined && !ownedRoster.closed ? ownedRoster.dir : ''
-  const state = dir
-    ? await $.fs.read(`${dir}/members.json`).then(text => JSON.parse(text) as { closed?: boolean } & BudgetState).catch(() => undefined)
-    : undefined
-  return advisorAtTurnStart(turnAdvisor, state && !state.closed ? state : undefined)
+  const state = dir ? await rosterLimits($, dir) : undefined
+  // A roster that could not be read is not proof the run ended: the pin stays, and the next boundary reads it again.
+  if (state === UNREAD) return turnAdvisor
+  // An open, readable run is this boundary's own word, whatever became of the pin's: a new run's preference is where its
+  // turns start, and its pin is no longer one waiting to be released.
+  if (state !== undefined && !state.closed) advisorRelease = false
+  const release = (state === undefined || state.closed) && advisorRelease
+  if (release) advisorRelease = false
+  return advisorAtTurnStart(turnAdvisor, state?.closed ? undefined : state, release)
+}
+
+/** The run's roster as a turn boundary reads it, and `UNREAD` when it could not be read: an absent run and a failed read
+ * are told apart, since only the first says nothing of whether the pin's run is over. */
+const UNREAD = Symbol('unread')
+type RunLimits = { closed?: boolean } & BudgetState
+async function rosterLimits($: EngineInterface, dir: string): Promise<RunLimits | typeof UNREAD> {
+  try {
+    return JSON.parse(await $.fs.read(`${dir}/members.json`)) as RunLimits
+  } catch (error) {
+    // How a failed read leaves the pin: the coordinator is not told, the run's debug log is.
+    logEvent($, dir, 'advisor-pin', { outcome: 'kept', why: `members.json could not be read: ${error instanceof Error ? error.message : String(error)}` })
+    return UNREAD
+  }
 }
 
 /**
@@ -895,20 +929,31 @@ async function pinnedAdvisor($: EngineInterface): Promise<string | undefined> {
 async function loadPhaseReferences($: EngineInterface): Promise<PhaseReferences> {
   const pairs = await Promise.all(PHASES.map(async phase =>
     [phase, await $.fs.read(`${$.plugin.root}/skills/swarm/references/${phase}.md`).catch(() => undefined)] as const))
-  return pairs.reduce<PhaseReferences>((refs, [phase, text]) => text === undefined ? refs : { ...refs, [phase]: text }, {})
+  // An empty file is no reference either: a wake that carries one would tell the coordinator not to read the file it
+  // left out. The five files are proved present and reported by a check of their own (`phases.test.ts`).
+  return pairs.reduce<PhaseReferences>((refs, [phase, text]) => text === undefined || text.trim() === '' ? refs : { ...refs, [phase]: text }, {})
 }
 
 /** A wake's text with the reference of each phase it opens: a part left empty adds no blank paragraph. */
 const wakeBody = (...parts: string[]): string => parts.filter(part => part !== '').join('\n\n')
 
 /**
- * A phase's reference stands told once a wake that carried it was taken, and is owed again when none was. A receipt that
- * comes back after the run it was made for has been left (a reset or a new run changed the generation meanwhile) says
- * nothing about the run now on the board: its phases were carried to another conversation's wakes.
+ * The reference of each phase this wake opens, marked told as the wake is handed over: a poll that begins before the
+ * host's receipt comes back reads the phase as owed no more, and the next wake of this poll carries what this one did
+ * not. A receipt that comes back after the run it was made for has been left (a reset or a new run changed the
+ * generation meanwhile) says nothing about the run now on the board: its phases went to another conversation's wakes.
  */
-function toldPhase(inlined: PhaseInlining, isTaken: boolean, epoch: number): void {
+function takenPhases(signal: PhaseSignal, epoch: number): PhaseInlining {
+  if (epoch !== generation) return { text: '', opened: [] }
+  const take = takePhases(signal, phaseTold, phaseRefs)
+  phaseTold = take.told
+  return take.inlining
+}
+
+/** A phase a wake the host dropped carried is owed again: its text reached no conversation. */
+function untoldPhase(inlined: PhaseInlining, epoch: number): void {
   if (epoch !== generation) return
-  phaseTold = toldAfter(phaseTold, inlined.opened, isTaken)
+  phaseTold = untoldAfter(phaseTold, inlined.opened)
 }
 
 function resetMonitoring(): void {
@@ -2463,8 +2508,8 @@ async function refresh($: EngineInterface): Promise<void> {
       readyToAccept: lastReport?.dir === dir ? lastReport.report.ready_to_accept : undefined,
       resting: lastReport?.dir === dir ? lastReport.report.resting : undefined,
     }
-    // Read once per poll: the first wake that is taken tells the phases it carries, and the rest of the poll adds none.
-    const inlined = inlinePhases(phaseSignal, phaseTold, phaseRefs)
+    // Each wake takes the phases it opens as it is handed over (takenPhases), so no two wakes of one poll carry the same
+    // reference and a poll that begins before a receipt returns carries none of what an earlier one already sent.
     // Only the tail of a large board is read, and a mention older than it is in no post here: the board, which counts
     // over the whole journal, names the newest one. Seen in an audit: Attention showed the question and no prompt came.
     const tailFrom = full.posts[0]?.seq ?? 1
@@ -2514,14 +2559,15 @@ async function refresh($: EngineInterface): Promise<void> {
         wakeNext = 'approval'
         wakeSource = 'close'
         const wake = { member: 'coordinator', trigger: 'approval', source: 'close' }
+        const inlined = takenPhases(phaseSignal, epoch)
         void $.prompt.submit({
           text: wakeBody('Swarm closed the run by its policy after landing its candidate. Report to the user, then end.', inlined.text),
         }).then(result => {
-          toldPhase(inlined, !result.drop, epoch)
+          if (result.drop) untoldPhase(inlined, epoch)
           if (!result.drop) logEvent($, dir, 'wake', wake)
           else closeNoticeUnsent(dir, epoch)
         }).catch(() => {
-          toldPhase(inlined, false, epoch)
+          untoldPhase(inlined, epoch)
           closeNoticeUnsent(dir, epoch)
         })
       }
@@ -2607,6 +2653,7 @@ async function refresh($: EngineInterface): Promise<void> {
             noticeHold = msAt + NOTICE_HOLD_MS
             wakeNext = 'milestone'
             wakeSource = boundary.accepted
+            const inlined = takenPhases(phaseSignal, epoch)
             const wake = { member: 'coordinator', trigger: 'milestone', source: boundary.accepted }
             const nextWhy = boundaryNextFailed?.record === boundary.record ? boundaryNextFailed.why : undefined
             let prefix = ''
@@ -2616,12 +2663,12 @@ async function refresh($: EngineInterface): Promise<void> {
               // https://regex101.com/?flavor=javascript&regex=%5Cs%2B&flags=g&testString=my%20%20%20run
               text: wakeBody(`Swarm: Milestone ${boundary.accepted} accepted\nRun: ${full.title.replace(/\s+/g, ' ')}\n${prefix}The run waits at the boundary; the handover record is at ${recAbs}. Tell the user, and either run milestone --next to start ${boundary.next} in this conversation, or have them start a new session and run /swarm:swarm resume.`, inlined.text),
             }).then(result => {
-              toldPhase(inlined, !result.drop, epoch)
+              if (result.drop) untoldPhase(inlined, epoch)
               if (!result.drop) logEvent($, dir, 'wake', wake)
               if (epoch !== generation) return
               if (result.drop) untaken()
             }).catch(() => {
-              toldPhase(inlined, false, epoch)
+              untoldPhase(inlined, epoch)
               if (epoch !== generation) return
               untaken()
             })
@@ -2733,12 +2780,13 @@ async function refresh($: EngineInterface): Promise<void> {
       ].filter(Boolean).join(',')
       const wake = { member: 'coordinator', trigger: wakeNext, source }
       wakeSource = source
+      const inlined = takenPhases(phaseSignal, epoch)
       // A wake that woke nobody: what it marked told is owed again, the marks that gate asking for it again included
       // (`relayPrompted`, `prompted`): left set, no later poll submits that relay or that unread-mention wake.
       const untell = (): void => {
         noticeHold = 0
         wakeNext = wakeSource = ''
-        toldPhase(inlined, false, epoch)
+        untoldPhase(inlined, epoch)
         if (askRelay && relayPrompted === keyToRelay) relayPrompted = ''
         if (answerThrough && prompted === answerThrough) prompted = 0
         if (askRelay && relayHinted === keyToRelay) relayHinted = told.relayHinted
@@ -2753,7 +2801,7 @@ async function refresh($: EngineInterface): Promise<void> {
       }
       void $.prompt.submit({ text: wakeBody(`Swarm: ${heading}\nRun: ${full.title.replace(/\s+/g, ' ')}\n${notices.join('\n\n')}`, inlined.text) })
         .then(result => {
-          toldPhase(inlined, !result.drop, epoch)
+          if (result.drop) untoldPhase(inlined, epoch)
           // Logged once the prompt is taken: one dropped or refused woke nobody.
           if (!result.drop) logEvent($, dir, 'wake', wake)
           // Taken, the prompt holds the posts it carried: they are read now, and a post since the peek is not. A mark
@@ -3002,6 +3050,9 @@ async function postParts($: EngineInterface, end: TurnEnd, report: string, asks:
       `${HANDBACK_POST}${label}: @${end.name}'s turn ended with this report in no board post, so Swarm put it here.\n${fenced(text)}`)
     const seq = POSTED.exec(posted.stdout)?.[1]
     if (posted.exitCode !== 0 || !seq) return undefined
+    // These hooks wrote it, so the closing words after it need no pointer: the board's `handback` field is on a
+    // member's own `--handback` post too, and says nothing of who wrote it.
+    noteHookPost(end.dir, Number(seq))
     seqs.push(seq)
   }
   return seqs
@@ -3053,6 +3104,8 @@ async function released($: EngineInterface, dir: string): Promise<void> {
     return owner
   })
   if (owner === undefined || epoch !== sessionEpoch || owner !== generation) return
+  // The run is let go: the pin its turns carried goes at the next coordinator turn start, never mid-turn.
+  advisorRelease = true
   // Its members are still refused by name: a retired one, a commit, an edit outside its paths.
   await syncOwnedState($, dir, undefined, undefined, owner).catch(() => undefined)
   // Every close leaves the run's report beside its board, asked for or not. Seen 2026-12-07: a run closed, its pane
@@ -5561,7 +5614,7 @@ export const register: Register = on => {
     }
     // The advisor a /swarm:swarm turn pinned outlives the run it may have bound: the request before that bind, and the
     // one after the run's close, carry it unchanged. Only a hard bar below, or the next turn.start, overrides it.
-    const pinned = () => pinnedRequest(id ? undefined : turnAdvisor, sent)
+    const pinned = () => pinnedRequest(requestAdvisor(id, turnAdvisor), sent)
     const dir: string = (id && agentRuns.get(id)) || ownedPath
     if (!dir) return withBody(pinned())
     const epoch = sessionEpoch
@@ -5605,7 +5658,7 @@ export const register: Register = on => {
     }
     // The coordinator keeps the pin its turn started with; a member and a conversation that never pinned read the run.
     return withBody(filterAdvisor(sent, state.limits?.advisor === 'off' ? Object.keys(LATEST) : barred,
-      carriedAdvisor(id ? undefined : turnAdvisor, state.limits), pinSonnet ? LATEST.sonnet : undefined, id ? maxEffort : undefined, model => {
+      carriedAdvisor(requestAdvisor(id, turnAdvisor), state.limits), pinSonnet ? LATEST.sonnet : undefined, id ? maxEffort : undefined, model => {
         if (!id) return
         advisorWireModels.set(id, model)
         const families = advisorFamilies.get(id) ?? new Set<string>()
@@ -6040,6 +6093,9 @@ export const register: Register = on => {
 
   // How a compaction the /compact command asked for ended (see `compactByCommand`); any other passes as it is.
   on('session.compact', async (_, e, next) => {
+    // The coordinator's own conversation compacted: the reference texts were part of what the summary replaced, so each
+    // phase is owed its reference again — marked told, the next wake of that phase would tell it not to read the file.
+    if (e.agentId === undefined && e.trigger !== 'precompute') phaseTold = new Set<Phase>()
     const watched = commandCompaction
     // A member compacting its own transcript meanwhile is no answer to the coordinator's command, nor is the main
     // conversation's own precompute or auto compaction. The command's runs as `manual`, or as `plugin` if the host
@@ -6288,7 +6344,13 @@ export const register: Register = on => {
             isKillTurn = false
             owedCompaction = { epoch: sessionEpoch, tries: 0, isAsked: false }
           }
-          if (sEpoch === sessionEpoch) await owesRunCompaction($, await read($, run))
+          if (sEpoch === sessionEpoch) {
+            const dir = await read($, run)
+            // A pin belongs to the turn that was given it: a coordinator turn that ends with no run bound — or with the
+            // run it had let go in it — leaves none for the next. One still bound speaks for itself at that boundary.
+            if (dir === '') advisorRelease = true
+            await owesRunCompaction($, dir)
+          }
         }
       }
       const owner = turnRuns.get(e.turnId) ?? pinnedAt
@@ -6480,13 +6542,15 @@ export const register: Register = on => {
     if (SWARM_SKILL.test(e.skill)) {
       // The conversation this load was asked for: a /clear or a kill while the references are read leaves none of it.
       const sEpoch = sessionEpoch
+      const dismissed = dismissals
       sawSwarmCommand = true
       // Pinned here, after the skill's own guards, and ahead of the run the turn may bind: a `bind` later in this turn
       // sets the advisor aside, and the request it changes so has already cached everything before it.
-      turnAdvisor = LATEST.opus
+      pinAdvisor()
       const refs = await loadPhaseReferences($)
-      // `invoke` takes the epoch when it is called, so it cannot tell a stale load from a fresh one: the check is here.
-      if (sEpoch !== sessionEpoch) return next(e)
+      // `invoke` takes the epoch when it is called, so it cannot tell a stale load from a fresh one: the check is here,
+      // and a /swarm-kill while the references were read leaves the run it killed closed and Swarm gone with it.
+      if (sEpoch !== sessionEpoch || dismissed !== dismissals) return next(e)
       phaseRefs = refs
       await invoke($)
     }
@@ -6606,10 +6670,12 @@ export const register: Register = on => {
       // A pin for the turns whose skill really runs: the two it refuses, --native-teams and a killed run, run none.
       if (!killedRun && !NATIVE_TEAMS_FLAG.test(args)) {
         const sEpoch = sessionEpoch
-        turnAdvisor = LATEST.opus
+        const dismissed = dismissals
+        pinAdvisor()
         const refs = await loadPhaseReferences($)
-        // A /clear or a kill while the references are read: none of this belongs to the conversation that replaced it.
-        if (sEpoch !== sessionEpoch) return next(e)
+        // A /clear or a kill while the references are read: none of this belongs to the conversation that replaced it,
+        // and the killed run is not revived by the load it began before (`killedRun` stays set for it).
+        if (sEpoch !== sessionEpoch || dismissed !== dismissals) return next(e)
         phaseRefs = refs
       }
       killedRun = ''

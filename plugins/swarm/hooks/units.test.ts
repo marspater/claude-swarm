@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
-import { keepClosingNow, reportedPointer } from './handback'
+import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneBoundary, Policy, Post } from '../types'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
@@ -732,8 +732,9 @@ test('a routine hand-back notice names its post first, and the closing-words fil
   const post = (fields: Partial<Post> = {}): Post => ({ seq: 2, agent: 'parser', to: ['coordinator'], text: 'READY done', time: '', ...fields })
   const noticeOf = (one: Post) => reportedPointer({ dir: '/r', owner: 1, from: 'a1', name: 'parser', member: { last_read_seq: 0 }, posts: [one], readsOnly: false, turn: 1 }, one.seq, kept)
   const boardFirst = "@parser reported on the board in post #2. Read it there with the board's show action"
-  // only a post the hooks wrote from the report holds it whole: the words kept beside it can add nothing
-  expect(noticeOf(post({ handback: true }))).toBe(`${boardFirst}.`)
+  // a member's own `--handback` post sets the board's `handback` field too, and the words after it can hold a
+  // correction: no proof that the post was the member's last word, so the file stays named
+  expect(noticeOf(post({ handback: true }))).toContain(kept)
   // a member's own READY, FINDING or verdict post can be corrected by the words after it (seen 2026-12-19: 11
   // reproduced, then "Correction: 10"): no field says it was the last word, so its file stays discoverable, after it
   expect(noticeOf(post({ kind: 'ready' }))).toContain(boardFirst)
@@ -744,6 +745,9 @@ test('a routine hand-back notice names its post first, and the closing-words fil
   expect(noticeOf(post())).toContain(kept)
   // a post the board read here does not hold is no evidence that the report is on the board: the file stays named
   expect(reportedPointer({ dir: '/r', owner: 1, from: 'a1', name: 'parser', member: { last_read_seq: 0 }, posts: [], readsOnly: false, turn: 1 }, 2, kept)).toContain(kept)
+  // only a post these hooks wrote from the report holds it whole: the words kept beside it can add nothing
+  noteHookPost('/r', 2)
+  expect(noticeOf(post({ handback: true }))).toBe(`${boardFirst}.`)
 })
 
 test('capAllows permits only plain git land/inspect and safe own-member board calls', () => {

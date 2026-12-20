@@ -138,16 +138,29 @@ export async function keepClosingNow(
 export interface Mirrored { readonly text: string; readonly quiet: boolean; readonly kept?: string; readonly reported: boolean }
 
 /**
- * Whether the member's board post at SEQ is the report itself, so the words kept beside it can hold nothing new: only a
- * post the hooks wrote from that report (`handback`), which is the one association the board's fields establish. A
- * member's own READY, FINDING or verdict post can be corrected by the words after it (seen 2026-12-19: a READY of 11
- * reproduced findings followed by "Correction: 10 reproduced, 1 refuted"), and no field says whether it was its last
- * word, so its closing words stay discoverable. Never read off the post's prose.
+ * The board posts the hooks put a member's report in, by run folder and post number: the one proof that a post holds
+ * this module's own delivery. The board's `handback` field is no proof — a member's own `post --handback` sets it too
+ * (board.py's `is_handback` names both) — and no field the board writes says who wrote the post, so the hooks record
+ * the report posts they made themselves. A record lost with a plugin reload names the kept file again, which is the
+ * safe way round: a pointer too many costs a read, a pointer missing costs the correction.
  */
-const holdsReport = (end: TurnEnd, seq: number): boolean => {
-  const post = end.posts.find(one => one.seq === seq)
-  return post !== undefined && post.handback === true  // a post the board read here does not hold is no evidence at all
+const hookPosts = new Map<string, Set<number>>()
+
+/** Records that the hooks posted a member's report as post SEQ of run DIR. */
+export function noteHookPost(dir: string, seq: number): void {
+  const seen = hookPosts.get(dir)
+  if (seen) seen.add(seq)
+  else hookPosts.set(dir, new Set([seq]))
 }
+
+/**
+ * Whether the member's board post at SEQ is the report itself, so the words kept beside it can hold nothing new: only a
+ * post these hooks wrote from that report. A member's own READY, FINDING or verdict post, or its own `--handback` one,
+ * can be corrected by the words after it (seen 2026-12-19: a READY of 11 reproduced findings followed by "Correction:
+ * 10 reproduced, 1 refuted"), and no field says whether it was its last word, so its closing words stay discoverable.
+ * Never read off the post's prose.
+ */
+const holdsReport = (end: TurnEnd, seq: number): boolean => hookPosts.get(end.dir)?.has(seq) === true
 
 /**
  * What the coordinator is told when a member ended its turn right after posting to the board, post SEQ its own: the
