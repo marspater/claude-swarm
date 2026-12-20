@@ -29,6 +29,10 @@ export const sizedEffort = (kind: string, size?: string) => {
 export const familyOf = (model: string) =>
   Object.keys(LATEST).find(name => model.toLowerCase().includes(name)) ?? model
 
+/** The advisor a run's limits ask for: Fable where the roster names one, and the newest Opus otherwise. */
+export const advisorPreference = (limits: Record<string, string> | undefined): string | undefined =>
+  limits?.advisor === 'fable' ? LATEST.fable : LATEST.opus
+
 /** The run's restriction on this advisor family, taking the member's profile and name into account. */
 export function advisorBarred(limits: Record<string, string> | undefined, advisorModel: unknown, kind: string, name: string): { family: string; allowed: string[] } | undefined {
   if (typeof advisorModel !== 'string' || advisorModel.trim() === '') return undefined

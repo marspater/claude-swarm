@@ -1,0 +1,27 @@
+# Read-only investigations
+
+The audit shape: members read and reason, nothing is written, and you are the one who decides a finding stands.
+
+## Setup
+
+Start with one or two read-only members, not one per directory, and split a sweep so no member needs 200k tokens: one member per sub-system or a few files, never a whole source tree. Register a specialist with `profile=investigator writes=0` and keep its board role `worker` so its reports and dependencies count toward readiness. Give each one a narrow question and the evidence it may use, and have the members cross-check evidence and report `READY` instead of adding a verifier. Add a member that re-checks findings, with a shell and the findings rated medium or higher, only when no investigator can run anything and a rating decides what is fixed first; it reports with a post.
+
+Budget what each member reads. `orchestrating.md` has the raw-bytes sizing rule, and a diff or log handed over whole is the usual reason a read takes a member past its ceiling: tool output carries line numbers and costs more per byte than source.
+
+## Findings
+
+A `FINDING` post needs `confirm` before its dependents run. Findings nobody waits on reach you together once the last member stops: review them in one turn, ask your open cross-questions on the board before you confirm, and send the `confirm` calls in one message.
+
+- Read the full post and compare its evidence with the investigator's brief. When it meets the completion criteria, `BOARD confirm NAME SEQ` for that exact post.
+- If essential evidence is missing, ask for it on the board and keep the assignment pending.
+- Do not re-read the repository to check a citation: what you read is read again at every wake, and the hooks refuse a third repository lookup in one turn. If a citation is not enough to judge, ask its author, or have an explorer fetch the lines.
+- An Opus investigator that cannot settle the question, whose finding fails your review twice or that says the reasoning is beyond it, escalates with `BOARD replace <old> <new> model=fable effort=medium` and `model: "fable"`, `effort: "medium"` on the successor's Agent call. The board refuses an investigator on Fable any other way.
+- `confirm` with a member that has a shell hands the finding on to it: that is no claim that you verified it.
+
+## Ceilings
+
+A read-only member's tools stop at 200k tokens, and its report is then partial: its `uncovered` field names what it did not reach. Attention lists it as `heavy`: use its report, and `replace` it for more work on its piece.
+
+## What not to read
+
+The finding posts and the briefs, not the source. A member's closing words are in the post whose number you were given; a `<run>/handbacks/<member>-<seq>.md` the notice named is worth opening only when that post leaves something open.

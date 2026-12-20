@@ -1,16 +1,17 @@
 import type { EngineInterface } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
-import { keepClosingNow } from './handback'
-import type { MemberStatus, Milestone, MilestoneBoundary, Policy, Post } from '../types'
-import { filterAdvisor } from './advisor'
+import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
+import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneBoundary, Policy, Post } from '../types'
+import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
 import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, fallbackBashDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
+import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, checkLabel, checkOf, contextStop, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
+import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, checkLabel, checkOf, contextStop, idleComplete, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
@@ -648,6 +649,14 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     peeked?: { through: number; new: number; remaining: number; line: string }[]
     context_stop?: { kind: string; cap: number | null; stop: number | null }[]
     accept_policy?: { policy: Partial<Policy>; milestones: Milestone[]; boundary: MilestoneBoundary | null; expect: Policy['accept'] }[]
+    idle_complete?: {
+      name: string
+      state: { closed?: unknown; milestone_boundary?: MilestoneBoundary | null; milestones?: Milestone[]; members?: unknown }
+      posts: Pick<Post, 'seq' | 'agent' | 'to' | 'kind' | 'handback' | 'ask' | 'text' | 're' | 'uncovered'>[]
+      items: { kind: string }[]
+      landed: boolean
+      expect: boolean
+    }[]
   }
   const bun = (globalThis as { Bun?: { file: (path: string) => { exists: () => Promise<boolean>; json: () => Promise<unknown> } } }).Bun
   if (bun === undefined) return
@@ -656,7 +665,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'brief', 'causes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'kind', 'kinds', 'latest', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'brief', 'causes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'idle_complete', 'kind', 'kinds', 'latest', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   for (const [kind, size, expected] of parity.effort ?? []) expect([kind, size, sizedEffort(kind, size || undefined)]).toEqual([kind, size, expected])
@@ -714,6 +723,31 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   expect(['forged line, then the trailer: the page', trailed?.index]).toEqual(['forged line, then the trailer: the page', `a post\n${forged}\nmore of the page`.length])
   for (const one of parity.context_stop ?? []) expect([one.kind, one.cap, contextStop(one.kind, one.cap ?? undefined)]).toEqual([one.kind, one.cap, one.stop ?? undefined])
   for (const one of parity.accept_policy ?? []) expect(acceptPolicy({ policy: one.policy, milestones: one.milestones, milestone_boundary: one.boundary })).toBe(one.expect)
+  // a run with nothing left to do and every member's report on the board is done, and no idle wake is owed
+  for (const one of parity.idle_complete ?? []) expect([one.name, idleComplete(one.state, one.posts, one.items, one.landed)]).toEqual([one.name, one.expect])
+})
+
+test('a routine hand-back notice names its post first, and the closing-words file unless the post is the report itself', async () => {
+  const kept = '/r/handbacks/parser-2.md'
+  const post = (fields: Partial<Post> = {}): Post => ({ seq: 2, agent: 'parser', to: ['coordinator'], text: 'READY done', time: '', ...fields })
+  const noticeOf = (one: Post) => reportedPointer({ dir: '/r', owner: 1, from: 'a1', name: 'parser', member: { last_read_seq: 0 }, posts: [one], readsOnly: false, turn: 1 }, one.seq, kept)
+  const boardFirst = "@parser reported on the board in post #2. Read it there with the board's show action"
+  // a member's own `--handback` post sets the board's `handback` field too, and the words after it can hold a
+  // correction: no proof that the post was the member's last word, so the file stays named
+  expect(noticeOf(post({ handback: true }))).toContain(kept)
+  // a member's own READY, FINDING or verdict post can be corrected by the words after it (seen 2026-12-19: 11
+  // reproduced, then "Correction: 10"): no field says it was the last word, so its file stays discoverable, after it
+  expect(noticeOf(post({ kind: 'ready' }))).toContain(boardFirst)
+  expect(noticeOf(post({ kind: 'ready' }))).toContain(kept)
+  expect(noticeOf(post({ kind: 'finding' }))).toContain(kept)
+  expect(noticeOf(post({ outcome: 'pass' }))).toContain(kept)
+  // a plain note holds no report, so its closing words may be all the member said: the file stays named
+  expect(noticeOf(post())).toContain(kept)
+  // a post the board read here does not hold is no evidence that the report is on the board: the file stays named
+  expect(reportedPointer({ dir: '/r', owner: 1, from: 'a1', name: 'parser', member: { last_read_seq: 0 }, posts: [], readsOnly: false, turn: 1 }, 2, kept)).toContain(kept)
+  // only a post these hooks wrote from the report holds it whole: the words kept beside it can add nothing
+  noteHookPost('/r', 2)
+  expect(noticeOf(post({ handback: true }))).toBe(`${boardFirst}.`)
 })
 
 test('capAllows permits only plain git land/inspect and safe own-member board calls', () => {
@@ -4183,4 +4217,165 @@ test('a draw a site asked for carries its name, and the name costs no draw of it
   countRender(at)
   const unnamed = countRender(at + 1000)
   expect(unnamed?.why).toBeUndefined()
+})
+
+// Phase 1 of the context-bounds plan. A session with a Fable advisor had Swarm's outgoing-request hook swap it for the
+// run's Opus once the run bound, mid-turn: six logged flips rewrote 645k raw tokens where four turn-start ones rewrote
+// under 1k each. So the turn that loads the skill pins its advisor, and only a coordinator turn boundary ends it.
+test('a pinned advisor outlives the bind, a bar set mid-run and the close, and the run speaks again only without one', () => {
+  const fable = LATEST.fable
+  const opus = LATEST.opus
+  // What the turn's first request carries, before any run exists and after its close: the pin, whatever the run says.
+  expect(carriedAdvisor(opus, undefined)).toBe(opus)
+  // `fable=none` set mid-run bars the session's advisor; the pinned Opus is not that family and stays.
+  expect(carriedAdvisor(opus, { fable: 'none' })).toBe(opus)
+  // A preference set mid-run waits for the boundary too, where a swap would rewrite everything the turn had cached.
+  expect(carriedAdvisor(opus, { advisor: 'fable' })).toBe(opus)
+  // A conversation that never pinned reads the run as it always did, Fable inclusive.
+  expect(carriedAdvisor(undefined, { advisor: 'fable' })).toBe(fable)
+  expect(carriedAdvisor(undefined, { advisor: 'opus' })).toBe(opus)
+  expect(carriedAdvisor(undefined, undefined)).toBe(opus)
+})
+
+test('only a coordinator turn boundary refreshes or releases the pin: an open run speaks, a closed or unbound one lets it go', () => {
+  const fable = LATEST.fable
+  const opus = LATEST.opus
+  // An open run's own preference takes the pin's place here: a non-bar `advisor=fable` promotes, anything else stays.
+  expect(advisorAtTurnStart(opus, {})).toBe(opus)
+  expect(advisorAtTurnStart(opus, { limits: { advisor: 'fable' } })).toBe(fable)
+  expect(advisorAtTurnStart(opus, { limits: { fable: 'none' } })).toBe(opus)
+  // A run that closed while the pin was held, or a /swarm:swarm turn that bound no run, ends the pin.
+  expect(advisorAtTurnStart(opus, undefined)).toBeUndefined()
+  expect(advisorAtTurnStart(undefined, {})).toBeUndefined()
+})
+
+// The two ids the pin chooses between, and the advisor body Claude Code declares before a send: the one field the hook
+// edits. A model bump lands here as a failure of its own rather than passing with the old ids still written.
+const FABLE = 'claude-fable-5-2'
+const OPUS = 'claude-opus-5-5'
+const advised = (advisor: string) =>
+  JSON.stringify({ model: 'claude-sonnet-5-5', tools: [{ name: 'advisor', model: advisor }], messages: [{ role: 'user', content: 'go' }] })
+const advisorTool = (sent: string) => (JSON.parse(sent) as { tools?: { name?: string; model?: string }[] }).tools?.[0]
+
+test('a hard bar outranks the pinned advisor: fable=none writes it on Opus, and opus=none takes the tool away', () => {
+  expect([LATEST.fable, LATEST.opus]).toEqual([FABLE, OPUS])
+  // fable=none set mid-run bars the session's advisor; the pinned Opus is not that family and answers in its place.
+  expect(advisorTool(filterAdvisor(advised(FABLE), ['fable'], LATEST.opus))?.model).toBe(LATEST.opus)
+  // opus=none, and advisor=off which bars every family: no advisor at all. The bar is about capability, not the cache.
+  expect(advisorTool(filterAdvisor(advised(FABLE), ['opus'], LATEST.opus))).toBeUndefined()
+  expect(advisorTool(filterAdvisor(advised(FABLE), Object.keys(LATEST), LATEST.opus))).toBeUndefined()
+})
+
+test('a request the run no longer answers carries the pin and no bar, and a conversation that never pinned sends its own', () => {
+  // The closing turn: the run is closed, so no bar of its own is left to read, and the pin still carries the request.
+  expect(advisorTool(pinnedRequest(OPUS, advised(FABLE)))?.model).toBe(LATEST.opus)
+  // The same before the first bind, where there is no roster to read at all.
+  expect(pinnedRequest(OPUS, advised(FABLE))).not.toBe(advised(FABLE))
+  // Without a pin nothing is rewritten: an ordinary conversation's request goes out as the host wrote it.
+  expect(pinnedRequest(undefined, advised(FABLE))).toBe(advised(FABLE))
+})
+
+// Phase 3b of the context-bounds plan. Each later phase's reference is inlined into the wake that opens it, once per
+// phase per conversation, so a coordinator that reaches a phase reads no file for it: the read it paid was a round trip,
+// and its copy stayed in the conversation for every later step of the run.
+const phaseSignal = (fields: Partial<PhaseSignal> = {}): PhaseSignal => ({ items: [], posts: [], closed: false, ...fields })
+const attention = (kind: string): AttentionItem => ({ kind, member: 'parser', seq: 1, text: '' })
+const reported = (fields: Partial<Post>): Post => ({ ...post('report'), ...fields })
+const BOUNDARY: MilestoneBoundary = { accepted: 'one', next: 'two', record: 'handovers/coordinator-1.json', landed: 'ab12cd' }
+const RUNNING_CHECKS: CandidateCheck = {
+  candidate: 'ab12cd', token: 'a'.repeat(32), state: 'running', queued: 1, started: 1, finished: null, reason: null, class: null, tries: 0,
+}
+
+test('each phase opens from the board’s structured fields, and a run with none of them opens nothing', () => {
+  expect(phasesOpen(phaseSignal())).toEqual([])
+  // Verification: a candidate whose checks or verdict are live, the board's own three items, and a team READY owing a prepare.
+  expect(phasesOpen(phaseSignal({ checks: RUNNING_CHECKS }))).toEqual(['verification'])
+  expect(phasesOpen(phaseSignal({ items: [attention('checks')] }))).toEqual(['verification'])
+  expect(phasesOpen(phaseSignal({ items: [attention('dispatch')] }))).toEqual(['verification'])
+  expect(phasesOpen(phaseSignal({ items: [attention('stale')] }))).toEqual(['verification'])
+  expect(phasesOpen(phaseSignal({ posts: [reported({ owes_prepare: true })] }))).toEqual(['verification'])
+  // Rework: the board's items, and the verdict or REVISE that asks for changes.
+  expect(phasesOpen(phaseSignal({ items: [attention('rework')] }))).toEqual(['rework'])
+  expect(phasesOpen(phaseSignal({ items: [attention('dispute')] }))).toEqual(['rework'])
+  expect(phasesOpen(phaseSignal({ posts: [reported({ outcome: 'fail' })] }))).toEqual(['rework'])
+  expect(phasesOpen(phaseSignal({ posts: [reported({ kind: 'revise' })] }))).toEqual(['rework'])
+  // Milestones: the boundary the run waits at, and a milestone's start.
+  expect(phasesOpen(phaseSignal({ boundary: BOUNDARY }))).toEqual(['milestones'])
+  expect(phasesOpen(phaseSignal({ posts: [reported({ milestone: { name: 'two', stage: 'started' } })] }))).toEqual(['milestones'])
+  // Finishing: a candidate that passed, an approval item, a resting run, and a closed one.
+  expect(phasesOpen(phaseSignal({ readyToAccept: 'ab12cd' }))).toEqual(['finishing'])
+  expect(phasesOpen(phaseSignal({ posts: [reported({ approval: { what: 'accept', candidate: 'ab12cd' } })] }))).toEqual(['finishing'])
+  expect(phasesOpen(phaseSignal({ resting: true }))).toEqual(['finishing'])
+  expect(phasesOpen(phaseSignal({ closed: true }))).toEqual(['finishing'])
+  // Investigations: the finding the board asks to review, and a FINDING post.
+  expect(phasesOpen(phaseSignal({ items: [attention('review')] }))).toEqual(['investigations'])
+  expect(phasesOpen(phaseSignal({ posts: [reported({ kind: 'finding' })] }))).toEqual(['investigations'])
+})
+
+test('an attention kind or post the phases do not name opens nothing, whatever its text says', () => {
+  // The words below name every phase: only the fields decide, so a prose that mentions verification is still no trigger.
+  const prose = 'verification rework milestone finishing investigation'
+  expect(phasesOpen(phaseSignal({ items: [attention('spend')], posts: [reported({ text: prose })] }))).toEqual([])
+  expect(phasesOpen(phaseSignal({ items: [attention('unstarted'), attention('loop')] }))).toEqual([])
+})
+
+test('a phase’s reference rides the first wake that opens it, and a second wake in the same phase carries it never', () => {
+  const refs: PhaseReferences = { verification: '# Verification and the candidate\n\nPrepare one candidate, once.' }
+  const signal = phaseSignal({ checks: RUNNING_CHECKS })
+  const first = inlinePhases(signal, new Set<Phase>(), refs)
+  expect(first.opened).toEqual(['verification'])
+  // The file's own text, and the name it would have been read from, so no read is owed.
+  expect(first.text).toContain('# Verification and the candidate')
+  expect(first.text).toContain('Prepare one candidate, once.')
+  expect(first.text).toContain('references/verification.md')
+  const told = toldAfter(new Set<Phase>(), first.opened, true)
+  expect(told.has('verification')).toBe(true)
+  expect(inlinePhases(signal, told, refs)).toEqual({ text: '', opened: [] })
+  // A new conversation starts clean: what an earlier one was told is not this one's memory.
+  expect(inlinePhases(signal, new Set<Phase>(), refs).opened).toEqual(['verification'])
+})
+
+test('a wake the host dropped tells nothing: the phase is owed again on the next one', () => {
+  const refs: PhaseReferences = { rework: '# Rework and disputes' }
+  const signal = phaseSignal({ items: [attention('rework')] })
+  const first = inlinePhases(signal, new Set<Phase>(), refs)
+  const told = toldAfter(new Set<Phase>(), first.opened, false)
+  expect(told.size).toBe(0)
+  expect(inlinePhases(signal, told, refs).opened).toEqual(['rework'])
+  // A drop after it was told for another wake in the same phase leaves that other mark standing.
+  const after = toldAfter(new Set<Phase>(['milestones']), ['rework'], false)
+  expect([...after]).toEqual(['milestones'])
+  // Two wakes carrying the same phase, one taken and the other dropped: the drop must not take back the receipt.
+  const both = toldAfter(toldAfter(new Set<Phase>(), ['verification'], true), ['verification'], false)
+  expect([...both]).toEqual(['verification'])
+})
+
+test('a reference that could not be read leaves its phase silent and untold, so a later load that read it still sends it', () => {
+  const refs: PhaseReferences = { rework: '# Rework and disputes' }
+  const signal = phaseSignal({ items: [attention('stale')], posts: [reported({ outcome: 'fail' })] })
+  const first = inlinePhases(signal, new Set<Phase>(), refs)
+  // Rework is readable and goes; verification's file was unreadable, so nothing of it is sent.
+  expect(first.opened).toEqual(['rework'])
+  expect(first.text).toContain('# Rework and disputes')
+  expect(first.text).not.toContain('references/verification.md')
+  const told = toldAfter(new Set<Phase>(), first.opened, true)
+  expect(told.has('verification')).toBe(false)
+  // A load that did read it sends it on the next wake of that phase alone.
+  const later = inlinePhases(signal, told, { ...refs, verification: '# Verification and the candidate' })
+  expect(later.opened).toEqual(['verification'])
+  expect(later.text).toContain('# Verification and the candidate')
+})
+
+test('a wake that opens two phases carries both references, in the order a run reaches them', () => {
+  const refs: PhaseReferences = { milestones: '# Milestones and budgets', finishing: '# Landing it, closing, and the report' }
+  const inlined = inlinePhases(phaseSignal({ boundary: BOUNDARY, readyToAccept: 'ab12cd' }), new Set<Phase>(), refs)
+  expect(inlined.opened).toEqual(['milestones', 'finishing'])
+  expect(inlined.text.indexOf('# Milestones and budgets')).toBeLessThan(inlined.text.indexOf('# Landing it'))
+  expect(inlined.text).toContain('references/milestones.md')
+  expect(inlined.text).toContain('references/finishing.md')
+})
+
+test('the five phases are the five reference files the skill ships', () => {
+  // The names the load reads, and the wake quotes: a rename here without one there makes the phase silent for good.
+  expect([...PHASES]).toEqual(['verification', 'rework', 'milestones', 'finishing', 'investigations'])
 })

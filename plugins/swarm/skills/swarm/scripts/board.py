@@ -768,6 +768,17 @@ def landed_commit(candidate):
 
 # Attention items that tell of a state and ask nothing of anyone: a landed run that shows only these is at rest.
 INFORMATIONAL = ("spend", "heavy")
+# Attention items idle_complete may see and still call a run done: those two, and the coordinator's own review of a
+# report already on the board. The name says what the set is for: these are the items that ask nothing of anyone, and a
+# review item is advisory. `attention()` appends one for every member whose latest post is a FINDING with no later post
+# ever clearing it, so reading the plan's "no non-INFORMATIONAL item" literally would leave the predicate false on the
+# very run it was written from (2026-12-19: three investigators' findings, every one reported, nothing owed, and the
+# idle wake beside them ran `board pause`). Nothing blocks on a review, and an unread report still wakes the coordinator
+# through the `unread` item, which this does not tolerate. Mirrors hooks/roster.ts ASKS_NOTHING.
+ASKS_NOTHING = INFORMATIONAL + ("review",)
+# The post kinds that hold a member's report in its own words: own_report, open_gaps and idle_complete each read a
+# member's newest statement through them. Mirrors hooks/roster.ts REPORT_KINDS.
+REPORT_KINDS = frozenset(("finding", "ready", "revise"))
 
 
 def resting(d: "str | None", state: dict, posts: "list[dict]") -> bool:
@@ -780,6 +791,71 @@ def resting(d: "str | None", state: dict, posts: "list[dict]") -> bool:
         return False
     through = state.get("accepted_seq", 0)
     return all(post.get("approval") or post.get("milestone") for post in posts if post["seq"] > through)
+
+
+def idle_complete(state: dict, posts: "list[dict]", items: "list[dict]", landed) -> bool:
+    """Whether the run has nothing left to do and every member has said so: open, unlanded, no milestone pending, no
+    attention item that asks anything of anyone, at least one active member and no writer or verifier among them, and
+    each of those a report on the board since the coordinator last addressed it. Read off those fields, never off a
+    post's words. Kept apart from resting(), whose takeover by `bind --takeover` must not follow this: a writer-free
+    run whose members all reported is still one a new conversation has no reason to take. Mirrors hooks/roster.ts
+    idleComplete, a roster entry that is no object among them: both read past an entry no action could read as a
+    member, rather than one side crashing where the other says the run is done."""
+    if landed or state.get("closed") or has_pending_milestones(state):
+        return False
+    if [item for item in items if item["kind"] not in ASKS_NOTHING]:
+        return False
+    members = state.get("members")
+    members = members if isinstance(members, dict) else {}
+    active = {name: member for name, member in members.items()
+              if name != COORDINATOR and isinstance(member, dict) and not member.get("killed")}
+    if not active or any(writes(member) for member in active.values()):
+        return False
+    if any(member.get("role") == "verifier" for member in active.values()):  # a verifier holds a piece to judge
+        return False
+    if unaddressed_gaps(members, posts):  # a scope left unfinished at the ceiling nobody has picked up
+        return False
+    for name, member in active.items():  # a report of its own since the coordinator last asked it something
+        asked = max([post["seq"] for post in posts if post.get("agent") == COORDINATOR and name in post.get("to", [])] or [0])
+        # The newest statement of its current assignment (see `assigned`) after that ask, whatever its kind: a REVISE
+        # there withdraws the work, and a hand-back after an older READY is the later word, so the order of the posts
+        # decides and never the kinds' precedence. A scope change that posts no withdrawal (there was no READY or
+        # FINDING to withdraw) leaves the old hand-back on the board, and it says nothing about the new scope.
+        said = [post for post in assigned(member, [post for post in posts if post.get("agent") == name])
+                if post["seq"] > asked and (post.get("kind") in REPORT_KINDS or is_handback(post))]
+        if not said or said[-1].get("kind") == "revise":
+            return False
+    return True
+
+
+def unaddressed_gaps(members, posts):
+    """The ceiling scopes still open that no coordinator post has answered since: [(name, its statement's number)].
+    A member that stopped at the ceiling leaving `uncovered` items, with no successor down its `replaced_by` chain that
+    covered them, keeps the run from being done until the coordinator answers that statement, by naming the member or
+    the post. An answered gap is no reason to keep a run awake: the coordinator is steering it."""
+    open_ = []
+    for name, seq in open_gaps(members, posts):
+        # A gap with a statement of its own is answered by a `re` naming it or by a post naming the member. A
+        # statement-less one has no number of its own to reply to: `answer_boundary` is only the time it must come
+        # after, and the post that boundary lands on may belong to another member, so a reply to that one answers that
+        # member and not this gap (2026-12-20: `re=[2]` cleared @ab's gap by answering @cd).
+        boundary = seq if seq is not None else answer_boundary(members[name], posts, name)
+        answered = [post for post in posts if post.get("agent") == COORDINATOR and post["seq"] > boundary
+                    and (name in post.get("to", []) or (seq is not None and seq in (post.get("re") or [])))]
+        if not answered:
+            open_.append((name, seq))
+    return open_
+
+
+def answer_boundary(member, posts, name):
+    """The number a coordinator's answer to NAME's statement-less gap must come after: NAME's newest post on MEMBER's
+    current assignment, else the change of assignment itself. A member that says nothing about the scope has no
+    statement to answer, so the word that set the scope answers nothing: the brief sits at or before the change, and
+    only a coordinator post after it is the coordinator steering this scope (2026-12-20: point 0 let the brief answer
+    the gap, and `idle_complete` then called the run done). A time bound only, never a post number to reply to: the
+    newest post at the change may be another member's."""
+    mine = assigned(member, [post for post in posts if post.get("agent") == name])
+    return max([post["seq"] for post in mine] or [assignment_start(member)])
 
 
 def context_stop(kind, cap_val=None):
@@ -2192,7 +2268,7 @@ def cyclic(members):
 def latest_reports(posts):
     latest = {}
     for post in posts:
-        if post.get("kind") in {"finding", "ready", "revise"}:
+        if post.get("kind") in REPORT_KINDS:
             latest[post.get("subject", post["agent"])] = post
     return latest
 
@@ -3758,7 +3834,11 @@ def attention(state, posts, d=None):
     # Its own landing posts are no follow-up (unread, they are an item), and an item that asks nothing of anyone keeps
     # no run awake: either cost the idle wake this rule removes (seen 2026-12-10, on every accept=user landing).
     rests = not [item for item in items if item["kind"] not in INFORMATIONAL] and resting(d, state, posts)
-    if (closed or state.get("paused") or rta is not None or has_claim or bool(gates) or rests
+    # A run nothing is left to do in, every member's report on the board, is done too though nothing landed: the idle
+    # wake would ask its coordinator to find work there is none of. Seen 2026-12-19: two seconds after the last
+    # investigator's report, a wake ran `board pause` and nothing else.
+    done = idle_complete(state, posts, items, bool(landed_commit(candidate)))
+    if (closed or state.get("paused") or rta is not None or has_claim or bool(gates) or rests or done
             or (d is not None and (waiter_running(d) or checks_running(d)
                                    or any(gate_waiter_running(d, n) for n, m in members.items()
                                           if n != COORDINATOR and isinstance(m, dict) and not m.get("killed"))
@@ -3972,18 +4052,32 @@ def heavy(name, member, posts, cap_val=None):
             and own_report(name, assigned(member, posts)) is not None)
 
 
+def assignment_start(member):
+    """The number MEMBER's assignment last changed after, or 0 for none: a whole positive number, that and no other
+    shape. A hand edit writes `3.0`, which is the board's 3 (hooks/roster.ts reads a whole number the same way);
+    anything else there is malformed and reads as no assignment at all rather than as a different boundary."""
+    start = member.get("assigned_at", 0)
+    if isinstance(start, bool):
+        return 0
+    if isinstance(start, int):
+        return start if start > 0 else 0
+    if isinstance(start, float) and start.is_integer() and start > 0:
+        return int(start)
+    return 0
+
+
 def assigned(member, posts):
     """The POSTS since MEMBER's assignment last changed: a report made for the one before covers none of the new one.
     Seen in an audit: an old report kept a member with a new scope from being woken, and let the run close."""
-    start = member.get("assigned_at", 0)
-    return [post for post in posts if post["seq"] > start] if type(start) is int and start else posts
+    start = assignment_start(member)
+    return [post for post in posts if post["seq"] > start] if start else posts
 
 
 def own_report(name, posts):
     """NAME's last report in its own words: its latest FINDING, READY or REVISE, else its hand-back, else None. A
     coordinator's confirmation is filed under the member too, but holds none of what the member covered."""
     mine = [post for post in posts if post["agent"] == name]
-    return (next((post for post in reversed(mine) if post.get("kind") in {"finding", "ready", "revise"}), None)
+    return (next((post for post in reversed(mine) if post.get("kind") in REPORT_KINDS), None)
             or next((post for post in reversed(mine) if is_handback(post)), None))
 
 
@@ -3997,20 +4091,22 @@ def open_gaps(members, posts):
         mine.setdefault(post["agent"], []).append(post)
     newest = {}
     for name, member in members.items():
+        if not isinstance(member, dict):  # a hand-edited roster: no entry to read, and it holds no scope
+            continue
         own = assigned(member, mine.get(name, []))
-        newest[name] = next((post for post in reversed(own) if post.get("kind") in {"finding", "ready", "revise"}
+        newest[name] = next((post for post in reversed(own) if post.get("kind") in REPORT_KINDS
                              or is_handback(post)), None)
 
     def covered(name):
         seen = set()
-        while name in members and name not in seen:
+        while isinstance(members.get(name), dict) and name not in seen:
             seen.add(name)
-            if (newest[name] or {}).get("uncovered") == []:
+            if (newest.get(name) or {}).get("uncovered") == []:
                 return True
             name = members[name].get("replaced_by")
         return False
-    return [(name, (newest[name] or {}).get("seq")) for name, member in members.items()
-            if member.get("ceiling") and not covered(name)]
+    return [(name, (newest.get(name) or {}).get("seq")) for name, member in members.items()
+            if isinstance(member, dict) and member.get("ceiling") and not covered(name)]
 
 
 def owes_uncovered(name, members):

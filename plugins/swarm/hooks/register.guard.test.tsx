@@ -2693,11 +2693,13 @@ test('a /swarm:swarm resume whose bind the board refuses arms no takeover for a 
   const read = (dir: string) => toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${dir}" read coordinator` })
   await $.command.run({ command: 'swarm:swarm', args: 'resume', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 80 } })
   await read(HELD)
-  expect(['refused resume binds', binds().length]).toEqual(['refused resume binds', 1])
-  expect(['refused resume takes over', binds()[0]?.includes('--takeover')]).toEqual(['refused resume takes over', true])
+  // The refused resume's own bind was the one the user asked for, and it carried the takeover.
+  expect(binds().length).toBe(1)
+  expect(binds()[0]).toContain('--takeover')
   await read(RESTING)
-  expect(['later bind', binds().length]).toEqual(['later bind', 2])
-  expect(['later bind takes over', binds()[1]?.includes('--takeover')]).toEqual(['later bind takes over', false])
+  // The bind after it is another run's, and the refusal left no licence for it.
+  expect(binds().length).toBe(2)
+  expect(binds()[1]).not.toContain('--takeover')
 })
 
 // Bug hunt 2026-12-12: the request was a flag, so a resume of the run this conversation already drove licensed the next
@@ -2717,20 +2719,20 @@ test('a resume of the run this conversation already drives takes no other run ov
   const read = (dir: string) => toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${dir}" read coordinator` })
   const resume = (args: string) => $.command.run({ command: 'swarm:swarm', args, origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 80 } })
   await read(MINE)
-  expect(['own run bind', binds().length]).toEqual(['own run bind', 1])
+  expect(binds().length).toBe(1)
   // The resume names the run this conversation drives: reading it binds nothing, and leaves no licence behind.
   await resume('resume mine-20261201-101010')
   await read(MINE)
-  expect(['own run read binds nothing', binds().length]).toEqual(['own run read binds nothing', 1])
+  expect(binds().length).toBe(1)
   // The next run read is another's: the resting run is bound without a takeover, which the board would have allowed.
   await read(RESTING)
-  expect(['other run bind', binds().length]).toEqual(['other run bind', 2])
-  expect(['other run takes over', binds()[1]?.includes('--takeover')]).toEqual(['other run takes over', false])
+  expect(binds().length).toBe(2)
+  expect(binds()[1]).not.toContain('--takeover')
   // An allowed control: a resume naming the run about to be read still takes that run over.
   await resume('resume next-20261203-101010')
   await read(NEXT)
-  expect(['named run bind', binds().length]).toEqual(['named run bind', 3])
-  expect(['named run takes over', binds()[2]?.includes('--takeover')]).toEqual(['named run takes over', true])
+  expect(binds().length).toBe(3)
+  expect(binds()[2]).toContain('--takeover')
 })
 
 test('/swarm-kill with no run driven from this conversation answers so and runs nothing', async ($, on) => {
@@ -3110,7 +3112,7 @@ test('a hand-back dropped beside a notification that read the same clock lets on
 test('after its own report, closing words of any length are kept beside the post, a corrected figure included, and never overwritten', async ($, on) => {
   let lexer = 'running'
   const { seen, kept } = quietRun(on, 'checker', {
-    ready: { text: 'READY\nchecker verdicts (re #10): of 12 findings, 11 reproduced, 1 refuted. The tokenizer handles nested quotes.' },
+    ready: { text: 'READY\nchecker verdicts (re #10): of 12 findings, 11 reproduced, 1 refuted. The tokenizer handles nested quotes.', kind: 'ready' },
     replies: { ready: 'posted #2 -> @coordinator\n', post: 'posted #3 -> nobody\n' },
     isReadingKept: true, isBashReady: true, lexer: () => lexer,
   })
@@ -3125,26 +3127,34 @@ test('after its own report, closing words of any length are kept beside the post
   expect((await handBack('Correction: 10 reproduced, 1 refuted.')).drop).toBeDefined()
   expect([postsMade(), kept[`${OWNED}/handbacks/checker-2.md`]]).toEqual([0, 'Correction: 10 reproduced, 1 refuted.'])
   // the drop starts no turn, but the coordinator's next tool call is told where the words are
-  const told = await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" status` })
-  expect(told.context?.join('\n')).toContain(`Its closing words are kept whole in ${OWNED}/handbacks/checker-2.md`)
+  const told = (await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" status` })).context?.join('\n') ?? ''
+  // the READY is no evidence that it was the member's last word, so the notice names the file too, after the post
+  expect(told).toContain('@checker reported on the board in post #2.')
+  expect(told).toContain(`${OWNED}/handbacks/checker-2.md`)
+  expect(told.indexOf('post #2.')).toBeLessThan(told.indexOf('/handbacks/'))
   // with nobody else working, the coordinator gets the post's number and the file: other words take the next name,
   // the first file stays as it was
   lexer = 'completed'
   await clock.advance(2000)
   expect((await handBack('Checker done. The tokenizer handles nested quotes.')).drop).toBeUndefined()
-  expect(seen.prompts.at(-1)).toContain(`@checker reported on the board in post #2. Its closing words are kept whole in ${OWNED}/handbacks/checker-2-2.md`)
-  expect([postsMade(), kept[`${OWNED}/handbacks/checker-2.md`], kept[`${OWNED}/handbacks/checker-2-2.md`]])
-    .toEqual([0, 'Correction: 10 reproduced, 1 refuted.', 'Checker done. The tokenizer handles nested quotes.'])
+  // the correction is in no post, so its file is named after the post the words followed
+  expect(seen.prompts.at(-1)).toContain('@checker reported on the board in post #2. Read it there with the board\'s show action; its closing words are kept whole in ')
+  expect(seen.prompts.at(-1)).toContain(`${OWNED}/handbacks/checker-2-2.md`)
+  expect(postsMade()).toBe(0)
+  expect(kept[`${OWNED}/handbacks/checker-2.md`]).toBe('Correction: 10 reproduced, 1 refuted.')
+  expect(kept[`${OWNED}/handbacks/checker-2-2.md`]).toBe('Checker done. The tokenizer handles nested quotes.')
   // the same words again reuse their file
   expect((await handBack('Correction: 10 reproduced, 1 refuted.')).drop).toBeUndefined()
-  expect([seen.prompts.at(-1)?.includes(`kept whole in ${OWNED}/handbacks/checker-2.md,`), Object.keys(kept).length]).toEqual([true, 2])
+  expect(kept[`${OWNED}/handbacks/checker-2.md`]).toBe('Correction: 10 reproduced, 1 refuted.')
+  expect(Object.keys(kept).length).toBe(2)
   // the coordinator's own message starts a turn the board did not wake: its answer is no closing word of post #2
   expect((await toolCall($, { tool: 'SendMessage', to: 'a1', message: 'Which test refuted it?' })).deny).toBeUndefined()
   // it goes where any reply goes, here onto the board while a post waits unread, and never into a file
   const before = postsMade()
   await $.turn.start({ text: '', turnId: 'reply-turn', agentId: 'a1' } as never)
   await handBack('The refuted one is parser.test.ts:41.')
-  expect([postsMade() - before, Object.keys(kept).length]).toEqual([1, 2])
+  expect(postsMade() - before).toBe(1)
+  expect(Object.keys(kept).length).toBe(2)
 })
 
 for (const hasAgent of [true, false]) test(`the last worker's READY is held while a verifier ${hasAgent ? 'with an agent reviews it' : 'with no agent yet would not'}`, async ($, on) => {
@@ -3355,7 +3365,9 @@ test('an agent returned after the run was killed is stopped and never registered
   await spawn.held
   await killCommand($)
   spawn.open()
-  expect((await starting).agentId).toBeUndefined()
+  // 2.1.353 pins the spawn's id and keeps it on an answer that omits it, so the shape of the host's answer is no
+  // evidence: the plugin owes the stop, no `started` write and the retired deny, which the assertions below hold.
+  expect((await starting).model).toBeDefined()
   expect(stopped).toEqual(['late-agent'])
   expect(seen.commands.some(command => command.startsWith('started '))).toBe(false)
   expect((await toolCall($, { tool: 'Read', file_path: '/project/src/file', agentId: 'late-agent' })).deny).toContain('retired')
@@ -3414,7 +3426,8 @@ for (const writeLanded of [false, true]) test(`a failed start acknowledgement ke
   const result = await $.agent.spawn({ tool_use_id: 'new', description: '@alice: work', prompt: 'Read your brief.',
     subagentType: 'swarm:worker', provider: { plugin: 'swarm', tier: 'core' }, parentModel: 'sonnet',
     background: true, fork: false })
-  expect(result.agentId).toBe(writeLanded ? 'new-agent' : undefined)
+  if (writeLanded) expect(result.agentId).toBe('new-agent')
+  else expect(result.model).toBe('sonnet')
   expect(stopped).toEqual(writeLanded ? [] : ['new-agent'])
 })
 

@@ -1,6 +1,6 @@
 // Claude Code declares its server-side advisor before each Messages send. A deferred tool can also
 // be introduced or referenced later in the transcript. Only edit structured tool controls.
-import { familyOf, LATEST } from './models'
+import { advisorPreference, familyOf, LATEST } from './models'
 
 type Tool = { name?: string; type?: string; model?: string; definition?: Tool }
 type Block = { type: string; tool?: Tool; tool_name?: string; content?: string | Block[] }
@@ -30,11 +30,18 @@ export function filterAdvisor(body: string, barred: readonly string[], preferred
     }
   }
   const select = (tool: Tool) => {
-    if (!preferred) return
+    // Its own name for the pin: a parameter's narrowing does not survive into a callback, and every branch below reads it.
+    const pin = preferred
+    if (!pin) return
     if (barred.includes('opus') && tool.model === LATEST.sonnet && !barred.includes('sonnet') &&
-        (preferred !== LATEST.fable || barred.includes('fable'))) return
-    // Fable escalation requires the host to have offered that exact advisor.
-    const model = preferred === LATEST.fable && tool.model !== LATEST.fable ? LATEST.opus : preferred
+        (pin !== LATEST.fable || barred.includes('fable'))) return
+    // Fable escalation requires the host to have offered that exact advisor; anything else it did not offer reads as the
+    // newest Opus. A family the run barred after the pin was set (`fable=none` on a pinned Fable) moves there too,
+    // instead of taking the tool away for the rest of the turn: the turn keeps a specialist to consult, and the bar
+    // holds — an Opus the run also bars is still removed below.
+    const opus = LATEST.opus ?? pin
+    const wanted = pin === LATEST.fable && tool.model !== LATEST.fable ? opus : pin
+    const model = barred.includes(familyOf(wanted)) ? opus : wanted
     if (model !== tool.model) {
       tool.model = model
       changed = true
@@ -83,4 +90,68 @@ export function filterAdvisor(body: string, barred: readonly string[], preferred
     changed = true
   }
   return changed ? JSON.stringify(request) : body
+}
+
+/**
+ * The advisor a coordinator request carries: the pin its turn started with, and the run's own preference without one.
+ * A limit set mid-run changes nothing here until the next turn starts, where a swapped model would rewrite the cache of
+ * everything the turn has said (six logged mid-turn flips rewrote 645k raw tokens; four turn-start ones under 1k each).
+ */
+export function carriedAdvisor(pin: string | undefined, limits: Record<string, string> | undefined): string | undefined {
+  return pin ?? advisorPreference(limits)
+}
+
+/**
+ * A coordinator request the run no longer answers — before its first bind, after its close — keeps the pin its turn
+ * started with, and no bar: a bar speaks only for a run that is open and read. A conversation that never pinned sends
+ * its body as the host wrote it.
+ */
+export function pinnedRequest(pin: string | undefined, body: string): string {
+  return pin === undefined ? body : filterAdvisor(body, [], pin)
+}
+
+/**
+ * The advisor a coordinator request carries of the pin alone: a member's limits are the roster's to speak for, and a
+ * member request reads them live, so only the coordinator's own conversation carries the pin its turn started with.
+ */
+export function requestAdvisor(agentId: string | undefined, pin: string | undefined): string | undefined {
+  return agentId === undefined ? pin : undefined
+}
+
+/**
+ * The advisor a coordinator turn starts with, a turn boundary's decision and no other's: an open run's own preference
+ * takes the pin's place here — a non-bar one such as `advisor=fable` promotes — and a pin whose run is over (`release`)
+ * leaves none, released by a turn that ended with no run bound or by the run being let go.
+ *
+ * A pin that is only unread now is kept: a typed `/swarm:swarm` raises `command.run` before its turn and `turn.start`
+ * before the first model call, so no run is open at that boundary although the turn may bind one yet, and a roster that
+ * could not be read is no proof the run ended. `release` defaults to the unconditional release the helper had before
+ * the flag existed, for a caller that has no turn history to consult.
+ */
+export function advisorAtTurnStart(
+  pin: string | undefined,
+  run: { limits?: Record<string, string> } | undefined,
+  release = true,
+): string | undefined {
+  if (pin === undefined) return undefined
+  if (run !== undefined) return advisorPreference(run.limits)
+  return release ? undefined : pin
+}
+
+/**
+ * Whether the pin generation a decision captured is still the conversation's own. `/swarm:swarm` counts one up for each
+ * pin it sets, and a kill or a /clear moves past the pins of the conversation it left; a decision taken before an await
+ * carries the number it saw, so what awaits it acts on that pin and no newer one.
+ */
+export function samePin(captured: number, current: number): boolean {
+  return captured === current
+}
+
+/**
+ * Whether a coordinator turn that ended leaves the pin for the next turn start to drop: with no run bound, and for the
+ * pin generation it captured. A `/swarm:swarm` typed while the completion read its roster has pinned again, and the
+ * turn that follows is that invocation's — its pin stays until that turn itself ends with no run bound.
+ */
+export function releasesPin(dir: string, captured: number, current: number): boolean {
+  return dir === '' && samePin(captured, current)
 }

@@ -137,6 +137,44 @@ export async function keepClosingNow(
  */
 export interface Mirrored { readonly text: string; readonly quiet: boolean; readonly kept?: string; readonly reported: boolean }
 
+/**
+ * The board posts the hooks put a member's report in, by run folder and post number: the one proof that a post holds
+ * this module's own delivery. The board's `handback` field is no proof — a member's own `post --handback` sets it too
+ * (board.py's `is_handback` names both) — and no field the board writes says who wrote the post, so the hooks record
+ * the report posts they made themselves. A record lost with a plugin reload names the kept file again, which is the
+ * safe way round: a pointer too many costs a read, a pointer missing costs the correction. The folder alone keys one
+ * run's posts, since it is never reissued: `new_run_folder` (board.py) mkdirs `<name>-<second>` and appends `x` on a
+ * collision, so a later run, a pruned one or a deleted one's folder included, is never given a path these hooks saw.
+ */
+const hookPosts = new Map<string, Set<number>>()
+
+/** Records that the hooks posted a member's report as post SEQ of run DIR. */
+export function noteHookPost(dir: string, seq: number): void {
+  const seen = hookPosts.get(dir)
+  if (seen) seen.add(seq)
+  else hookPosts.set(dir, new Set([seq]))
+}
+
+/**
+ * Whether the member's board post at SEQ is the report itself, so the words kept beside it can hold nothing new: only a
+ * post these hooks wrote from that report. A member's own READY, FINDING or verdict post, or its own `--handback` one,
+ * can be corrected by the words after it (seen 2026-12-19: a READY of 11 reproduced findings followed by "Correction:
+ * 10 reproduced, 1 refuted"), and no field says whether it was its last word, so its closing words stay discoverable.
+ * Never read off the post's prose.
+ */
+const holdsReport = (end: TurnEnd, seq: number): boolean => hookPosts.get(end.dir)?.has(seq) === true
+
+/**
+ * What the coordinator is told when a member ended its turn right after posting to the board, post SEQ its own: the
+ * post first, then the file its closing words were kept in. The board comes first because the report is usually there,
+ * and naming the file routinely sent a coordinator to read it for nothing (seen 2026-12-19: ~90k tokens of run-folder
+ * reads in one turn); the file is still named because a correction kept beside the post is in no post at all.
+ */
+export function reportedPointer(end: TurnEnd, seq: number, kept: string): string {
+  if (holdsReport(end, seq)) return `@${end.name} reported on the board in post #${seq}. Read it there with the board's show action.`
+  return `@${end.name} reported on the board in post #${seq}. Read it there with the board's show action; its closing words are kept whole in ${kept}, so open them only if that post leaves something open.`
+}
+
 /** A member's hand-back as read off the host's message: its BODY there, the REPORT without the host's frame. */
 export interface HandBack { readonly e: Delivery; readonly end: TurnEnd; readonly body: string; readonly report: string; readonly others: boolean }
 

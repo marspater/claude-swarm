@@ -128,7 +128,7 @@ export function lsFiles(argv: readonly string[], tracked: readonly string[] = []
   const exitCode = broken.includes(key) ? 128 : Number(!tracked.some(path => fold(path) === fold(key) || fold(path).startsWith(`${fold(key)}/`)))
   return { value: { exitCode, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
 }
-export const posts = (...list: { agent: string; to: string[]; text: string }[]) =>
+export const posts = (...list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[]) =>
   list.map((post, index) => JSON.stringify({ ...post, seq: index + 1, time: '2026-11-16T14:03:22+0100' })).join('\n') + '\n'
 
 // A quiet run as the hand-back tests share it: MEMBER (agent a1) has posted its READY and @lexer (a2) still works.

@@ -47,13 +47,17 @@ RULES = (
     (r"tests/test_verify\.py$", ("verify",)),
     (r"tests/parity\.json$", ("parity", "units")),
     (r"skills/swarm/scripts/.*\.py$", ("board", "verify")),
-    (r"hooks/(?:units\.test\.ts|graph\.test\.tsx)$", ("types", "units")),
+    (r"hooks/(?:units|advisor|phases|handback)\.test\.ts$|hooks/graph\.test\.tsx$", ("types", "units")),
     (r"hooks/register[\w.-]*\.test\.tsx$", ("types", "host", "validate")),  # validate type-checks test files too
     (r"hooks/register\.fixtures\.tsx$", ("types", "host", "validate")),
     (r"(?:hooks|types)/|tsconfig\.json$|bunfig\.toml$|\.claude-plugin/", ("types", "units", "host", "validate")),
     (r"(?:\.\./)*\.github/workflows/", ("selector",)),
     (r"", ("validate",)),  # skills, agents, the README: text the plugin loads
 )
+# The pure TypeScript tests, in one bun run: the host binary is not needed, and the workflow's plugin job runs the same
+# list (`selector` fails when the two drift, since a unit test the workflow never names proves nothing in CI).
+UNITS = ("hooks/units.test.ts", "hooks/graph.test.tsx", "hooks/advisor.test.ts", "hooks/phases.test.ts",
+         "hooks/handback.test.ts")
 LINT = r"(?:\.py|ruff\.toml)$"
 RUFF = "0.17.7"
 ORDER = ("selector", "lint", "types", "units", "validate", "host", "parity", "board", "verify")
@@ -128,6 +132,34 @@ TYPES_STAMP = os.path.join(ROOT, ".claude-plugin/types/claude-code/index.d.ts")
 TYPES_TOOLS = os.path.join(ROOT, ".claude-plugin/types/claude-code-tools/index.d.ts")
 LOAD_PLUGIN = ("--plugin-dir", ".", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}')
 TSC = ("bunx", "-p", "typescript@6.0.3", "tsc", "--noEmit")
+
+
+def references_missing():
+    """The later-phase references the manual promises that are absent or empty, by the phases `hooks/phases.ts` names.
+
+    A wake that opens a phase carries that phase's reference file instead of the coordinator reading it, and its intro
+    says the coordinator needs the file no more. A renamed file, or one emptied, left the wake carrying nothing while
+    the intro still told the coordinator not to read it: a silent gap, until this check. The names come from `PHASES`,
+    so a phase added here or renamed there is caught on both sides."""
+    try:
+        with open(os.path.join(ROOT, "hooks/phases.ts"), encoding="utf-8") as file:
+            source = file.read()
+    except OSError:
+        return ["hooks/phases.ts could not be read"]
+    block = re.search(r"export const PHASES = \[(.*?)\] as const", source, re.S)
+    phases = re.findall(r"'([a-z]+)'", block[1]) if block else []
+    if not phases:
+        return ["no phases could be read from hooks/phases.ts: PHASES = [...] as const"]
+    missing = []
+    for phase in phases:
+        path = os.path.join(ROOT, "skills/swarm/references/%s.md" % phase)
+        try:
+            with open(path, encoding="utf-8") as file:
+                if not file.read().strip():
+                    missing.append("references/%s.md is empty" % phase)
+        except OSError:
+            missing.append("references/%s.md is missing" % phase)
+    return missing
 
 
 def host_version(binary):
@@ -445,6 +477,9 @@ def selector():
         "tests/test_board.py": ("board",),
         "skills/swarm/scripts/verify.py": ("board", "verify"),
         "hooks/graph.test.tsx": ("types", "units"),
+        "hooks/advisor.test.ts": ("types", "units"),
+        "hooks/phases.test.ts": ("types", "units"),
+        "hooks/handback.test.ts": ("types", "units"),
         "hooks/register.test.tsx": ("types", "host", "validate"),
         "hooks/register.pane.test.tsx": ("types", "host", "validate"),
         "hooks/register.milestone.test.tsx": ("types", "host", "validate"),
@@ -465,6 +500,15 @@ def selector():
     strict_done = subprocess.run([sys.executable, "-B", os.path.abspath(__file__), "--all", "--strict", "--list"], cwd=ROOT, capture_output=True, text=True)
     if strict_done.returncode != 0 or [line.split(":")[0] for line in strict_done.stdout.split("\n") if line] != listed:
         wrong.append("--all --strict --list failed: %r%s" % (strict_done.stdout, strict_done.stderr))
+    # A unit test file the workflow's bun run does not name never runs in CI: a revert of what it proves merges green.
+    try:
+        with open(os.path.join(ROOT, "../../.github/workflows/swarm-checks.yml"), encoding="utf-8") as file:
+            bun = next((row for row in file.read().split("\n") if "bun test" in row), "")
+    except OSError:
+        bun = ""
+    unrun = [path for path in UNITS if path not in bun]
+    if unrun:
+        wrong.append("the workflow's bun test line runs no %s" % ", ".join(unrun))
     # Mixed modification + pure deletion hunk must fall back to running the whole module (None).
     orig_git = globals()["git"]
     try:
@@ -711,7 +755,7 @@ def main(argv):
             note = "; ".join(part for part in (drift[1] and "NOT the host's API: %s, so only validate checks the hooks against the host" % drift[1],
                                                written, drift[2]) if part)
         elif check == "units":
-            passed, output, took = command(["bun", "test", "hooks/units.test.ts", "hooks/graph.test.tsx"])
+            passed, output, took = command(["bun", "test", *UNITS])
         elif binary is None:
             passed, output, took = False, "claude was not found on PATH or in the desktop app: this check did NOT run", 0.0
         elif check == "host":
@@ -721,6 +765,11 @@ def main(argv):
             passed, output, took = command([binary, "plugin", "validate", "."])
             # A type error against the host's current API is printed as a warning and still exits 0 (CI runs --strict).
             passed = passed and "not type-checked" not in output.lower() and "error TS" not in output
+            # The plugin's own text: a later phase whose reference is not in the plugin opens a wake that carries nothing.
+            gaps = references_missing()
+            if gaps:
+                passed = False
+                output = (output + "\n" + "\n".join(gaps)).strip()
         failures += not passed
         print("%s %-8s %5.1fs%s" % ("ok  " if passed else "FAIL", check, took, "  " + note if note else ""), flush=True)
         if not passed:
