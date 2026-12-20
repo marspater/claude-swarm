@@ -9246,6 +9246,24 @@ class M2BoardTests(unittest.TestCase):
         self._ceiling(d2, "cd")
         assert self._settles(d2)[0] is True, self._settles(d2)
 
+    def test_a_gap_reply_point_is_read_on_the_members_current_assignment(self):
+        # 2026-12-20: the Python fallback read the member's newest post over its whole history, so a coordinator post
+        # answering a pre-assignment REVISE counted as an answer and the run fell quiet; the TypeScript mirror scoped
+        # that read to the current assignment and said otherwise. Same shape as parity 22 and 23.
+        board = engine.board_module()
+        members = {"coordinator": {"role": "coordinator"},
+                   "ab": {"role": "worker", "profile": "investigator", "ceiling": "1", "killed": "1", "assigned_at": 3},
+                   "cd": {"role": "worker", "profile": "investigator"}}
+        posts = [{"seq": 1, "agent": "ab", "to": ["coordinator"], "kind": "ready", "ask": False, "text": "READY old"},
+                 {"seq": 2, "agent": "ab", "to": ["coordinator"], "kind": "revise", "ask": False, "text": "withdrawn"},
+                 {"seq": 3, "agent": "coordinator", "to": [], "re": [2], "ask": False, "text": "noted"},
+                 {"seq": 4, "agent": "cd", "to": ["coordinator"], "kind": "finding", "text": "FINDING two"}]
+        # answering a post from before the assignment leaves the scope open
+        assert board.idle_complete({"members": members}, posts, [], False) is False
+        # naming the member answers it, though no statement of its current assignment gives a number
+        posts[2]["to"] = ["ab"]
+        assert board.idle_complete({"members": members}, posts, [], False) is True
+
     def test_the_report_after_the_coordinator_s_word_is_the_one_that_counts(self):
         d, _, _ = self._git_project()
         run(d, "member", "ab", "profile=investigator")

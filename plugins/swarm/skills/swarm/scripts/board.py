@@ -832,8 +832,10 @@ def unaddressed_gaps(members, posts):
     open_ = []
     for name, seq in open_gaps(members, posts):
         point = seq
-        if point is None:  # a hand-back closing the scope carries no number of its own: its member's last post is it
-            point = max([post["seq"] for post in posts if post.get("agent") == name] or [0])
+        if point is None:  # a hand-back closing the scope carries no number of its own: its member's last post is it,
+            # on its current assignment only: a post from before that assignment answers nothing about this scope.
+            mine = assigned(members[name], [post for post in posts if post.get("agent") == name])
+            point = max([post["seq"] for post in mine] or [0])
         answered = [post for post in posts if post.get("agent") == COORDINATOR and post["seq"] > point
                     and (name in post.get("to", []) or point in (post.get("re") or []))]
         if not answered:
