@@ -9206,6 +9206,58 @@ class M2BoardTests(unittest.TestCase):
         # landed: resting() it is, and no idle-complete run, which is the takeover bind --takeover must not gain
         assert self._settles(d)[:2] == (False, True), self._settles(d)
 
+    def _ceiling(self, d, name):
+        """NAME stopped at the context ceiling, as `account` marks it."""
+        roster = saved(d)
+        roster["members"][name]["ceiling"] = "1"
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(roster, f)
+
+    def test_a_current_revise_is_no_finished_work(self):
+        d, _, _ = self._git_project()
+        run(d, "member", "ab", "profile=investigator")
+        run(d, "ready", "ab", stdin="FINDING one")
+        run(d, "read", "coordinator")
+        assert self._settles(d)[0] is True, self._settles(d)
+        # it withdrew its readiness: the run waits for the work it is starting over on
+        run(d, "revise", "ab", "--no-ask", "not finished after all")
+        run(d, "read", "coordinator")
+        idle, _, quiet = self._settles(d)
+        assert idle is False, (idle, self._settles(d))
+        assert isinstance(quiet, dict), self._settles(d)
+
+    def test_a_scope_left_unfinished_at_the_ceiling_keeps_the_run_awake(self):
+        d, _, _ = self._git_project()
+        run(d, "member", "ab", "profile=investigator")
+        run(d, "ready", "ab", "--uncovered=[\"settings\"]", stdin="READY\nsettings left unread")
+        run(d, "read", "coordinator")
+        self._ceiling(d, "ab")
+        # its report is on the board and nothing asks anything: only the unfinished settings keep the run awake
+        assert self._settles(d)[0] is False, self._settles(d)
+        # the coordinator answers that statement without asking anything new: the run may fall quiet
+        run(d, "post", "coordinator", "--no-ask", "--re=1", "noted; the settings scope is dropped")
+        run(d, "read", "coordinator")
+        assert self._settles(d)[0] is True, self._settles(d)
+        # a scope it covered outright never blocks the quiet
+        d2, _, _ = self._git_project()
+        run(d2, "member", "cd", "profile=investigator")
+        run(d2, "ready", "cd", "--uncovered=[]", stdin="READY\nall of it read")
+        run(d2, "read", "coordinator")
+        self._ceiling(d2, "cd")
+        assert self._settles(d2)[0] is True, self._settles(d2)
+
+    def test_the_report_after_the_coordinator_s_word_is_the_one_that_counts(self):
+        d, _, _ = self._git_project()
+        run(d, "member", "ab", "profile=investigator")
+        run(d, "ready", "ab", stdin="FINDING one")
+        run(d, "read", "coordinator")
+        # the coordinator asks for more, and the hand-back that answers it is the later word: not the old FINDING
+        run(d, "post", "coordinator", "--no-ask", "@ab and the cache?")
+        run(d, "read", "ab")
+        run(d, "post", "ab", "--no-ask", "--handback", stdin="the cache is cold on start")
+        run(d, "read", "coordinator")
+        assert self._settles(d)[0] is True, self._settles(d)
+
     def test_a_new_run_is_the_users_to_close(self):
         with tempfile.TemporaryDirectory() as t:
             made = subprocess.run([sys.executable, "-B", BOARD, os.path.join(t, ".swarm", "mine"), "init", "Mine"],

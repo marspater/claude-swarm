@@ -276,9 +276,9 @@ test('spend guards: a read-only member past the context ceiling may only report,
   state.members.scout.last_read_seq = 2
   await $.prompt.submit({ text: `<agent-message from="scout-1">\n[Subagent hand-back] ${findings}</agent-message>`, origin: { kind: 'peer' }, turnId: 'c0', wait: false })
   expect(mirrored.length).toBe(3)
-  // the report is in that post, so the notice names no file a coordinator would read for nothing
-  expect(seen.prompts.at(-1)).toContain('@scout reported on the board in post #2. Read it there with the board\'s show action.')
-  expect(seen.prompts.at(-1)).not.toContain('/handbacks/')
+  // the post comes first and the kept file is still named: a member's READY is no proof it was its last word
+  expect(seen.prompts.at(-1)).toContain('@scout reported on the board in post #2. Read it there with the board\'s show action; its closing words are kept whole in ')
+  expect(seen.prompts.at(-1)).toContain(`${OWNED}/handbacks/scout-2.md`)
   expect(seen.prompts.at(-1)).not.toContain('ST1 restoreBackup')
   expect(kept[`${OWNED}/handbacks/scout-2.md`]).toBe(findings.trim())
   // woken again and closed with no write of that wake: what it says is posted, as before
@@ -308,7 +308,7 @@ test('spend guards: a read-only member past the context ceiling may only report,
     ready = `${word}\nThree findings: ST1 restoreBackup loses the edition when the tension write throws.`
     await $.prompt.submit({ text: `<agent-message from="scout-1">\n[Subagent hand-back] ${frame}  ${findings}</agent-message>`, origin: { kind: 'peer' }, turnId: 'c0', wait: false })
     expect(mirrored).toHaveLength(5)
-    expect(seen.prompts.at(-1)).toContain('@scout reported on the board in post #2. Read it there with the board\'s show action.')
+    expect(seen.prompts.at(-1)).toContain('@scout reported on the board in post #2. Read it there with the board\'s show action; its closing words are kept whole in ')
   }
   // closing words of a wake with no write of its own are posted, and `$&` in them stays as typed
   wokeScout(2)

@@ -98,12 +98,14 @@ export function inlinePhases(signal: PhaseSignal, told: ReadonlySet<Phase>, refs
   return { text: opened.map(phase => `${INTRO[phase]}\n\n${bodyOf(refs, phase)}`).join('\n\n'), opened }
 }
 
-/** The phases told after a wake came back: what it carried once the host took it, and none of it when it dropped it. */
+/**
+ * The phases told after a wake came back: what it carried once the host took it. A wake the host dropped records no
+ * receipt and takes none back: two wakes carrying the same phase, one taken and the other dropped, leave it told, and a
+ * phase neither wake was taken with stays owed.
+ */
 export function toldAfter(told: ReadonlySet<Phase>, carried: readonly Phase[], isTaken: boolean): ReadonlySet<Phase> {
+  if (!isTaken) return told
   const next = new Set(told)
-  for (const phase of carried) {
-    if (isTaken) next.add(phase)
-    else next.delete(phase)
-  }
+  for (const phase of carried) next.add(phase)
   return next
 }

@@ -775,6 +775,9 @@ INFORMATIONAL = ("spend", "heavy")
 # one reported, nothing owed, and the idle wake beside them ran `board pause`). Nothing blocks on a review, and an
 # unread report still wakes the coordinator through the `unread` item, which this does not tolerate.
 ASKING = INFORMATIONAL + ("review",)
+# The post kinds that hold a member's report in its own words (own_report), for `idle_complete`'s read of a member's
+# newest statement. Mirrors hooks/roster.ts REPORT_KINDS.
+REPORT_KINDS = frozenset(("finding", "ready", "revise"))
 
 
 def resting(d: "str | None", state: dict, posts: "list[dict]") -> bool:
@@ -808,12 +811,34 @@ def idle_complete(state: dict, posts: "list[dict]", items: "list[dict]", landed)
         return False
     if any(member.get("role") == "verifier" for member in active.values()):  # a verifier holds a piece to judge
         return False
+    if unaddressed_gaps(members, posts):  # a scope left unfinished at the ceiling nobody has picked up
+        return False
     for name in active:  # a report of its own since the coordinator last asked it something
-        report = own_report(name, posts)
         asked = max([post["seq"] for post in posts if post.get("agent") == COORDINATOR and name in post.get("to", [])] or [0])
-        if report is None or report["seq"] <= asked:
+        # The newest statement after that ask, whatever its kind: a REVISE there withdraws the work, and a hand-back
+        # after an older READY is the later word, so the order of the posts decides and never the kinds' precedence.
+        said = [post for post in posts if post.get("agent") == name and post["seq"] > asked
+                and (post.get("kind") in REPORT_KINDS or is_handback(post))]
+        if not said or said[-1].get("kind") == "revise":
             return False
     return True
+
+
+def unaddressed_gaps(members, posts):
+    """The ceiling scopes still open that no coordinator post has answered since: [(name, its statement's number)].
+    A member that stopped at the ceiling leaving `uncovered` items, with no successor down its `replaced_by` chain that
+    covered them, keeps the run from being done until the coordinator answers that statement, by naming the member or
+    the post. An answered gap is no reason to keep a run awake: the coordinator is steering it."""
+    open_ = []
+    for name, seq in open_gaps(members, posts):
+        point = seq
+        if point is None:  # a hand-back closing the scope carries no number of its own: its member's last post is it
+            point = max([post["seq"] for post in posts if post.get("agent") == name] or [0])
+        answered = [post for post in posts if post.get("agent") == COORDINATOR and post["seq"] > point
+                    and (name in post.get("to", []) or point in (post.get("re") or []))]
+        if not answered:
+            open_.append((name, seq))
+    return open_
 
 
 def context_stop(kind, cap_val=None):

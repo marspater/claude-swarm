@@ -901,8 +901,13 @@ async function loadPhaseReferences($: EngineInterface): Promise<PhaseReferences>
 /** A wake's text with the reference of each phase it opens: a part left empty adds no blank paragraph. */
 const wakeBody = (...parts: string[]): string => parts.filter(part => part !== '').join('\n\n')
 
-/** A phase's reference stands told once a wake that carried it was taken, and is owed again when none was. */
-function toldPhase(inlined: PhaseInlining, isTaken: boolean): void {
+/**
+ * A phase's reference stands told once a wake that carried it was taken, and is owed again when none was. A receipt that
+ * comes back after the run it was made for has been left (a reset or a new run changed the generation meanwhile) says
+ * nothing about the run now on the board: its phases were carried to another conversation's wakes.
+ */
+function toldPhase(inlined: PhaseInlining, isTaken: boolean, epoch: number): void {
+  if (epoch !== generation) return
   phaseTold = toldAfter(phaseTold, inlined.opened, isTaken)
 }
 
@@ -2512,11 +2517,11 @@ async function refresh($: EngineInterface): Promise<void> {
         void $.prompt.submit({
           text: wakeBody('Swarm closed the run by its policy after landing its candidate. Report to the user, then end.', inlined.text),
         }).then(result => {
-          toldPhase(inlined, !result.drop)
+          toldPhase(inlined, !result.drop, epoch)
           if (!result.drop) logEvent($, dir, 'wake', wake)
           else closeNoticeUnsent(dir, epoch)
         }).catch(() => {
-          toldPhase(inlined, false)
+          toldPhase(inlined, false, epoch)
           closeNoticeUnsent(dir, epoch)
         })
       }
@@ -2611,12 +2616,12 @@ async function refresh($: EngineInterface): Promise<void> {
               // https://regex101.com/?flavor=javascript&regex=%5Cs%2B&flags=g&testString=my%20%20%20run
               text: wakeBody(`Swarm: Milestone ${boundary.accepted} accepted\nRun: ${full.title.replace(/\s+/g, ' ')}\n${prefix}The run waits at the boundary; the handover record is at ${recAbs}. Tell the user, and either run milestone --next to start ${boundary.next} in this conversation, or have them start a new session and run /swarm:swarm resume.`, inlined.text),
             }).then(result => {
-              toldPhase(inlined, !result.drop)
+              toldPhase(inlined, !result.drop, epoch)
               if (!result.drop) logEvent($, dir, 'wake', wake)
               if (epoch !== generation) return
               if (result.drop) untaken()
             }).catch(() => {
-              toldPhase(inlined, false)
+              toldPhase(inlined, false, epoch)
               if (epoch !== generation) return
               untaken()
             })
@@ -2733,7 +2738,7 @@ async function refresh($: EngineInterface): Promise<void> {
       const untell = (): void => {
         noticeHold = 0
         wakeNext = wakeSource = ''
-        toldPhase(inlined, false)
+        toldPhase(inlined, false, epoch)
         if (askRelay && relayPrompted === keyToRelay) relayPrompted = ''
         if (answerThrough && prompted === answerThrough) prompted = 0
         if (askRelay && relayHinted === keyToRelay) relayHinted = told.relayHinted
@@ -2748,7 +2753,7 @@ async function refresh($: EngineInterface): Promise<void> {
       }
       void $.prompt.submit({ text: wakeBody(`Swarm: ${heading}\nRun: ${full.title.replace(/\s+/g, ' ')}\n${notices.join('\n\n')}`, inlined.text) })
         .then(result => {
-          toldPhase(inlined, !result.drop)
+          toldPhase(inlined, !result.drop, epoch)
           // Logged once the prompt is taken: one dropped or refused woke nobody.
           if (!result.drop) logEvent($, dir, 'wake', wake)
           // Taken, the prompt holds the posts it carried: they are read now, and a post since the peek is not. A mark
@@ -6055,6 +6060,15 @@ export const register: Register = on => {
 
   // The coordinator is the main conversation: a stall is never called mid-turn.
   on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      // Busy from the first instruction: the roster read below awaits, and a poll that ran in that window must already
+      // see the turn it would otherwise wake again.
+      isCoordinatorBusy = true
+      activeCoordinatorTurnId = e.turnId
+      noticeHold = 0
+      noticeHolds.clear()
+      coordinatorReads = 0
+    }
     // The advisor a /swarm:swarm turn pinned belongs to that turn: here, and here only, the run speaks again. A close
     // calls `resetMonitoring`, which leaves the pin alone, so the turn that closes a run keeps its advisor too.
     if (e.agentId === undefined && turnAdvisor !== undefined) {
@@ -6062,13 +6076,6 @@ export const register: Register = on => {
       const advisor = await pinnedAdvisor($)
       if (sEpoch !== sessionEpoch) return next(e)
       turnAdvisor = advisor
-    }
-    if (e.agentId === undefined) {
-      isCoordinatorBusy = true
-      activeCoordinatorTurnId = e.turnId
-      noticeHold = 0
-      noticeHolds.clear()
-      coordinatorReads = 0
     }
     if (e.agentId !== undefined) {
       boardReadsOnly.set(e.agentId, false)
@@ -6471,11 +6478,16 @@ export const register: Register = on => {
       return { text: 'The Swarm run of this conversation was ended with /swarm-kill: you are an ordinary assistant again, and run no board command and start no member unless the user starts a new run with /swarm:swarm.' }
     }
     if (SWARM_SKILL.test(e.skill)) {
+      // The conversation this load was asked for: a /clear or a kill while the references are read leaves none of it.
+      const sEpoch = sessionEpoch
       sawSwarmCommand = true
       // Pinned here, after the skill's own guards, and ahead of the run the turn may bind: a `bind` later in this turn
       // sets the advisor aside, and the request it changes so has already cached everything before it.
       turnAdvisor = LATEST.opus
-      phaseRefs = await loadPhaseReferences($)
+      const refs = await loadPhaseReferences($)
+      // `invoke` takes the epoch when it is called, so it cannot tell a stale load from a fresh one: the check is here.
+      if (sEpoch !== sessionEpoch) return next(e)
+      phaseRefs = refs
       await invoke($)
     }
     // The command's own message holds a long task already: the skill's copy of it would be read twice at every step.
@@ -6593,8 +6605,12 @@ export const register: Register = on => {
       resumeAsked = RESUME_ARGS.test(args) ? { run: resumedRunName(args) } : undefined
       // A pin for the turns whose skill really runs: the two it refuses, --native-teams and a killed run, run none.
       if (!killedRun && !NATIVE_TEAMS_FLAG.test(args)) {
+        const sEpoch = sessionEpoch
         turnAdvisor = LATEST.opus
-        phaseRefs = await loadPhaseReferences($)
+        const refs = await loadPhaseReferences($)
+        // A /clear or a kill while the references are read: none of this belongs to the conversation that replaced it.
+        if (sEpoch !== sessionEpoch) return next(e)
+        phaseRefs = refs
       }
       killedRun = ''
       await invoke($)

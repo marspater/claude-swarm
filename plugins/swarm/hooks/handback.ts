@@ -137,28 +137,27 @@ export async function keepClosingNow(
  */
 export interface Mirrored { readonly text: string; readonly quiet: boolean; readonly kept?: string; readonly reported: boolean }
 
-// The post kinds that hold a member's report in its own words (board.py own_report).
-const REPORT_POST_KINDS: ReadonlySet<string> = new Set(['finding', 'ready', 'revise'])
-
 /**
- * Whether the member's board post at SEQ holds its report in its own words: by the post's kind or a verdict's outcome,
- * or as a hand-back the board took. A plain note holds none, so the words after it may be its only report.
+ * Whether the member's board post at SEQ is the report itself, so the words kept beside it can hold nothing new: only a
+ * post the hooks wrote from that report (`handback`), which is the one association the board's fields establish. A
+ * member's own READY, FINDING or verdict post can be corrected by the words after it (seen 2026-12-19: a READY of 11
+ * reproduced findings followed by "Correction: 10 reproduced, 1 refuted"), and no field says whether it was its last
+ * word, so its closing words stay discoverable. Never read off the post's prose.
  */
 const holdsReport = (end: TurnEnd, seq: number): boolean => {
   const post = end.posts.find(one => one.seq === seq)
-  if (post === undefined) return false  // a post the board read here does not hold is no evidence that it carries the report
-  return post.handback === true || post.outcome !== undefined || (post.kind !== undefined && REPORT_POST_KINDS.has(post.kind))
+  return post !== undefined && post.handback === true  // a post the board read here does not hold is no evidence at all
 }
 
 /**
  * What the coordinator is told when a member ended its turn right after posting to the board, post SEQ its own: the
- * post, and the file its closing words were kept in only when that post does not hold the report itself. Naming the
- * file routinely sent a coordinator to read it although the report was already on the board (seen 2026-12-19: ~90k
- * tokens of run-folder reads in one turn). Read off the post's `kind` and `handback` fields, never its prose.
+ * post first, then the file its closing words were kept in. The board comes first because the report is usually there,
+ * and naming the file routinely sent a coordinator to read it for nothing (seen 2026-12-19: ~90k tokens of run-folder
+ * reads in one turn); the file is still named because a correction kept beside the post is in no post at all.
  */
 export function reportedPointer(end: TurnEnd, seq: number, kept: string): string {
   if (holdsReport(end, seq)) return `@${end.name} reported on the board in post #${seq}. Read it there with the board's show action.`
-  return `@${end.name} reported on the board in post #${seq}. Its closing words are kept whole in ${kept}, not on the board: read them there only if that post leaves something open.`
+  return `@${end.name} reported on the board in post #${seq}. Read it there with the board's show action; its closing words are kept whole in ${kept}, so open them only if that post leaves something open.`
 }
 
 /** A member's hand-back as read off the host's message: its BODY there, the REPORT without the host's frame. */

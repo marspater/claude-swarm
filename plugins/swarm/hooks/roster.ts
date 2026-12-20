@@ -220,14 +220,17 @@ const REPORT_KINDS: ReadonlySet<string> = new Set(['finding', 'ready', 'revise']
 const HANDBACK_MARK = 'HAND-BACK'
 
 /** A roster entry as `idleComplete` reads it, each field kept only in its own shape. */
-type IdleMember = { readonly role?: string; readonly profile?: string; readonly writes?: string; readonly consult?: string; readonly killed?: string }
+type IdleMember = { readonly role?: string; readonly profile?: string; readonly writes?: string; readonly consult?: string;
+  readonly killed?: string; readonly ceiling?: string; readonly replaced_by?: string; readonly assigned_at?: number }
 
 /** A post as `idleComplete` reads it. */
-type IdlePost = Pick<Post, 'seq' | 'agent' | 'to' | 'kind' | 'handback' | 'ask' | 'text'>
+type IdlePost = Pick<Post, 'seq' | 'agent' | 'to' | 'kind' | 'handback' | 'ask' | 'text' | 'uncovered' | 're'>
 
 const textOf = (value: unknown): string | undefined => typeof value === 'string' ? value : undefined
 const idleMemberOf = (value: unknown): IdleMember | undefined => isRecord(value)
-  ? { role: textOf(value.role), profile: textOf(value.profile), writes: textOf(value.writes), consult: textOf(value.consult), killed: textOf(value.killed) }
+  ? { role: textOf(value.role), profile: textOf(value.profile), writes: textOf(value.writes), consult: textOf(value.consult),
+    killed: textOf(value.killed), ceiling: textOf(value.ceiling), replaced_by: textOf(value.replaced_by),
+    assigned_at: typeof value.assigned_at === 'number' ? value.assigned_at : undefined }
   : undefined
 
 /** Whether MEMBER is an active writer, whose paths= keep every other member out: board.py `writes`. */
@@ -243,10 +246,55 @@ const hasPendingMilestones = (state: { readonly milestone_boundary?: MilestoneBo
 const isHandback = (post: IdlePost): boolean =>
   post.ask === undefined ? post.text.slice(0, 80).includes(HANDBACK_MARK) : post.handback === true
 
-/** NAME's last report in its own words: its latest FINDING, READY or REVISE, else its hand-back. Mirrors board.py own_report. */
-const ownReportOf = (name: string, posts: readonly IdlePost[]): IdlePost | undefined => {
-  const mine = posts.filter(post => post.agent === name)
-  return mine.findLast(post => post.kind !== undefined && REPORT_KINDS.has(post.kind)) ?? mine.findLast(isHandback)
+/** Whether POST holds a report or closing words of its own: the kinds own_report reads, or a hand-back. */
+const isStatement = (post: IdlePost): boolean => (post.kind !== undefined && REPORT_KINDS.has(post.kind)) || isHandback(post)
+
+/** POSTS since MEMBER's assignment last changed, as board.py assigned reads them. */
+const assignedTo = (member: IdleMember, posts: readonly IdlePost[]): readonly IdlePost[] => {
+  const start = member.assigned_at
+  return typeof start === 'number' && start > 0 ? posts.filter(post => post.seq > start) : posts
+}
+
+/** Whether a statement left nothing out: its `uncovered` field is present and empty. */
+const coversAll = (post: IdlePost | undefined): boolean => Array.isArray(post?.uncovered) && post.uncovered.length === 0
+
+/**
+ * The ceiling scopes still open that no coordinator post has answered since, as board.py unaddressed_gaps reads them: a
+ * member that stopped at the context ceiling leaving `uncovered` items, with no successor down its `replaced_by`
+ * chain that covered them, keeps the run from being done until the coordinator answers that statement, by naming the
+ * member or the post. An answered gap is no reason to keep a run awake: the coordinator is steering it.
+ */
+const hasUnaddressedGap = (members: Readonly<Record<string, IdleMember>>, posts: readonly IdlePost[]): boolean =>
+  openGapStatements(members, posts).some(({ name, point }) => !posts.some(post =>
+    post.agent === 'coordinator' && post.seq > point && (post.to.includes(name) || (post.re ?? []).includes(point))))
+
+/** Each ceiling scope nobody covered: the member, and the number of the statement it left the work at (0 for none). */
+const openGapStatements = (members: Readonly<Record<string, IdleMember>>, posts: readonly IdlePost[]): readonly { readonly name: string; readonly point: number }[] =>
+  Object.entries(members).flatMap(([name, member]) => {
+    if (!member.ceiling || coveredBy(members, posts, name)) return []
+    const newest = newestStatement(member, posts.filter(post => post.agent === name))
+    return [{ name, point: newest?.seq ?? newestPost(member, posts, name) }]
+  })
+
+/** The number of NAME's newest post, 0 when it has none: a hand-back closing a scope carries no number of its own. */
+const newestPost = (member: IdleMember, posts: readonly IdlePost[], name: string): number =>
+  assignedTo(member, posts.filter(post => post.agent === name)).reduce((last, post) => Math.max(last, post.seq), 0)
+
+/** MEMBER's newest statement on its current assignment: what says whether its scope is finished. */
+const newestStatement = (member: IdleMember, mine: readonly IdlePost[]): IdlePost | undefined =>
+  assignedTo(member, mine).findLast(isStatement)
+
+/** Whether NAME, or a successor down its `replaced_by` chain, left nothing out at the ceiling: board.py open_gaps. */
+const coveredBy = (members: Readonly<Record<string, IdleMember>>, posts: readonly IdlePost[], at: string): boolean => {
+  const seen = new Set<string>()
+  let name = at
+  while (!seen.has(name) && members[name] !== undefined) {
+    seen.add(name)
+    const member = members[name]
+    if (member !== undefined && coversAll(newestStatement(member, posts.filter(post => post.agent === name)))) return true
+    name = member?.replaced_by ?? ''
+  }
+  return false
 }
 
 /**
@@ -274,12 +322,19 @@ export function idleComplete(
     return member === undefined || member.killed ? [] : [{ name, member }]
   })
   if (active.length === 0 || active.some(({ member }) => isWriter(member) || member.role === 'verifier')) return false
-  // Its own report since the coordinator last asked it something: a follow-up posted after it is still owed.
+  // A scope left unfinished at the ceiling that nobody has picked up keeps the run from being done.
+  const roster = entriesOf(isRecord(state.members) ? state.members : undefined).flatMap(([name, raw]) => {
+    const member = idleMemberOf(raw)
+    return member === undefined ? [] : [{ name, member }]
+  })
+  if (hasUnaddressedGap(Object.fromEntries(roster.map(({ name, member }) => [name, member])), posts)) return false
+  // Its newest statement since the coordinator last asked it something: a follow-up posted after it is still owed, a
+  // REVISE there has withdrawn the work, and a hand-back after an older READY is the later word.
   return active.every(({ name }) => {
-    const report = ownReportOf(name, posts)
     const asked = posts.filter(post => post.agent === 'coordinator' && post.to.includes(name))
       .reduce((last, post) => Math.max(last, post.seq), 0)
-    return report !== undefined && report.seq > asked
+    const said = posts.filter(post => post.agent === name && post.seq > asked).filter(isStatement)
+    return said.length > 0 && said[said.length - 1]?.kind !== 'revise'
   })
 }
 

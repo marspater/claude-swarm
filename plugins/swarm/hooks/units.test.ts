@@ -727,17 +727,21 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   for (const one of parity.idle_complete ?? []) expect([one.name, idleComplete(one.state, one.posts, one.items, one.landed)]).toEqual([one.name, one.expect])
 })
 
-test('a routine hand-back notice names its post, and the closing-words file only when the post lacks the report', async () => {
+test('a routine hand-back notice names its post first, and the closing-words file unless the post is the report itself', async () => {
   const kept = '/r/handbacks/parser-2.md'
   const post = (fields: Partial<Post> = {}): Post => ({ seq: 2, agent: 'parser', to: ['coordinator'], text: 'READY done', time: '', ...fields })
   const noticeOf = (one: Post) => reportedPointer({ dir: '/r', owner: 1, from: 'a1', name: 'parser', member: { last_read_seq: 0 }, posts: [one], readsOnly: false, turn: 1 }, one.seq, kept)
-  // the report is in the post: the coordinator is sent there, never to a file it would read for nothing
-  expect(noticeOf(post({ kind: 'ready' }))).toBe("@parser reported on the board in post #2. Read it there with the board's show action.")
-  expect(noticeOf(post({ kind: 'finding' }))).not.toContain('/handbacks/')
-  expect(noticeOf(post({ handback: true }))).not.toContain('/handbacks/')
-  expect(noticeOf(post({ outcome: 'pass' }))).not.toContain('/handbacks/')
+  const boardFirst = "@parser reported on the board in post #2. Read it there with the board's show action"
+  // only a post the hooks wrote from the report holds it whole: the words kept beside it can add nothing
+  expect(noticeOf(post({ handback: true }))).toBe(`${boardFirst}.`)
+  // a member's own READY, FINDING or verdict post can be corrected by the words after it (seen 2026-12-19: 11
+  // reproduced, then "Correction: 10"): no field says it was the last word, so its file stays discoverable, after it
+  expect(noticeOf(post({ kind: 'ready' }))).toContain(boardFirst)
+  expect(noticeOf(post({ kind: 'ready' }))).toContain(kept)
+  expect(noticeOf(post({ kind: 'finding' }))).toContain(kept)
+  expect(noticeOf(post({ outcome: 'pass' }))).toContain(kept)
   // a plain note holds no report, so its closing words may be all the member said: the file stays named
-  expect(noticeOf(post())).toContain(`Its closing words are kept whole in ${kept}, not on the board`)
+  expect(noticeOf(post())).toContain(kept)
   // a post the board read here does not hold is no evidence that the report is on the board: the file stays named
   expect(reportedPointer({ dir: '/r', owner: 1, from: 'a1', name: 'parser', member: { last_read_seq: 0 }, posts: [], readsOnly: false, turn: 1 }, 2, kept)).toContain(kept)
 })
@@ -4337,6 +4341,9 @@ test('a wake the host dropped tells nothing: the phase is owed again on the next
   // A drop after it was told for another wake in the same phase leaves that other mark standing.
   const after = toldAfter(new Set<Phase>(['milestones']), ['rework'], false)
   expect([...after]).toEqual(['milestones'])
+  // Two wakes carrying the same phase, one taken and the other dropped: the drop must not take back the receipt.
+  const both = toldAfter(toldAfter(new Set<Phase>(), ['verification'], true), ['verification'], false)
+  expect([...both]).toEqual(['verification'])
 })
 
 test('a reference that could not be read leaves its phase silent and untold, so a later load that read it still sends it', () => {
