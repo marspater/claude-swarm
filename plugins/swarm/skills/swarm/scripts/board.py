@@ -41,7 +41,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off]  prints the run folder i
        board.py DIR started NAME ID EXPECTED [isolated=0|1]  record a started agent's ID if it matches EXPECTED
        board.py DIR close [--partial=REASON]      mark the run finished; --partial ends it with a scope left unfinished at the context ceiling
        board.py DIR kill [REASON]                 end the run now, whatever its state: retire every member, close it, post SHUTDOWN
-       board.py DIR account TURN_HASH ACTOR_KEY TOKENS  record a completed turn once
+       board.py DIR account TURN_HASH ACTOR_KEY TOKENS  record a completed turn once (a turn's end report, what no step of it reported, ends with end=1)
        board.py DIR status                        members, unread counts, who mentioned whom
        board.py DIR export [--out=PATH]           write a Markdown report of the run (default DIR/summary.md; PATH stays inside the project or run) and print its path
        board.py .swarm stats [--runs=N] [--json]  one row per run, archived ones too, newest first: tokens by role and by wake, coordinator context at the first dispatch, failed verdicts, ceiling stops, compactions, refusals, elapsed time; --json adds each run's finding causes, coordinator turns (decided, relayed, noop, by wake), candidates, verifier starts, seconds from the last READY to each verdict, replaced members, widened claims, handovers, reconstruction, workers and policy; reads only, takes no lock, is no board tool
@@ -684,6 +684,30 @@ LIVE_CHECK = ("queued", "running")
 GATE_PASSED = "green"
 RERUNNABLE = ("timeout", "infrastructure")
 FAILING = ("exit", "signal", "output-limit", "failing-before")  # a result that is a code failure, as verify.py records it
+# A route whose post the coordinator reads when it next acts, and is not woken for: the failure is the start commit's,
+# not the candidate's, so a turn spent on it decides nothing (seen live: 135k tokens to learn that).
+NO_WAKE_ROUTES = ("failing-before",)
+
+
+def start_note(entry):
+    """What a failed check's run on the start commit said: the log it fails there the same way with (a compared
+    failure), the log of a run that only shows the same command failing there (the start record's word), or why it
+    could not be judged there."""
+    if entry.get("start_log") and entry.get("start_same"):
+        return " (the start commit fails it the same way: log %s)" % entry["start_log"]
+    if entry.get("start_log"):
+        return " (the same command failed on the start commit: log %s)" % entry["start_log"]
+    if entry.get("start_why"):
+        return " (not the same on the start commit: %s)" % entry["start_why"]
+    return ""
+
+
+def sameness_measured(failing):
+    """Whether every failed check was compared with the start commit and failed there the same way: what lets the route
+    say so and wake nobody. A `start_log` that came from the start record (`verify.py`'s `settle`) only says the same
+    command failed there, and one command can fail on another test on each side, so it is no such evidence: that
+    failure routes as it did."""
+    return bool(failing) and all(one.get("start_same") for one in failing)
 UNPOSTED = ("killed", "superseded")  # ends the board itself caused: whoever caused them knows
 NO_RECOVERY = {"checks", "event", "account", "stats", "tail", "plan"}
 STOP_WAIT_S, STOP_POLL_S = 5, 0.1
@@ -1137,6 +1161,8 @@ def post_wake(occasion, policy):
     if post.get("milestone"):
         return "milestone"
     if post.get("check"):
+        if post.get("route") in NO_WAKE_ROUTES:
+            return None
         return "route" if post.get("route") else "check"
     if post.get("ask") is True:
         return None if post.get("granted") is True else "unread"
@@ -1839,7 +1865,8 @@ def rerun_no_owner(d, table, posts):
     return True
 
 
-ROUTE_WHY = {"no-owner": "the logs name no file a worker changed, or the check failed before any work",
+ROUTE_WHY = {"failing-before": "the start commit fails the check in the same way",
+             "no-owner": "the logs name no file a worker changed, or the check failed before any work",
              "unchanged-file": "the logs name only files no worker changed",
              "many-owners": "the files the logs name were changed by more than one worker",
              "owner-stopped": "the worker hit its context ceiling and was stopped"}
@@ -4277,6 +4304,34 @@ def model_lines(log, members, keys, ran, cell):
     return lines
 
 
+def pre_run_line(log):
+    """The lines under Usage for what the coordinator spent before the run began: the charge a turn's end reports,
+    which is exactly the part of the turn no step of it reported, and so where the planning done before `init`
+    opened the run is billed. Bounded to the first turn — a later turn's end was spent inside the run — and silent
+    when that turn's end reported nothing. A record from before the hooks marked their end charge names no model for
+    it, which is how 0.6.4's Models section reads such a charge, so that is the fallback — described as a first-turn
+    charge of unknown timing, never as planning before the run, which nothing in that record says."""
+    first = []
+    for entry in log:
+        if entry["kind"] == "coordinator-turn":
+            break  # the first turn ended: what follows is the run's own work
+        if entry["kind"] == "step" and entry.get("actor") == COORDINATOR:
+            first.append(entry)
+    marked = [entry for entry in first if entry.get("end")]
+    if not marked:  # a record from before the mark: the charge that named no model is the turn's end
+        marked = [entry for entry in first if not entry.get("model")]
+    spent = sum(entry["charged"] for entry in marked if type(entry.get("charged")) is int)
+    if not spent:
+        return []
+    if marked[0].get("end"):
+        what = "Before the run: the coordinator's first turn ended with %d charge(s) no step of the run reported" % len(marked)
+        why = "the planning it did before `init` opened the run"
+    else:  # the start record does not say when in that turn it was spent, and the wording must not either
+        what = "Coordinator's first turn: %d charge(s) with no model id" % len(marked)
+        why = "a record from before the end mark, so the charge may be planning before `init` or work inside the turn"
+    return ["%s, %s tokens in all — %s. Counted once, in the rows above." % (what, f"{spent:,}", why), ""]
+
+
 def peeked_line(through: int, new: int, remaining: int) -> str:
     """The last line of `read coordinator --peek`, which the hooks read (PEEKED in hooks/text.ts; parity `peeked`)."""
     return "peeked through=%d new=%d remaining=%d" % (through, new, remaining)
@@ -4298,8 +4353,14 @@ def parse_tools_detail(raw):
     return parsed
 
 
+END_CHARGE = "end=1"  # the hooks' mark on a turn's end report: the part of the turn no step of it reported
+
+
 def account(d, args):
     tools_detail = None
+    end = bool(args) and args[-1] == END_CHARGE
+    if end:  # last, so a tools= detail before it still reads
+        args = args[:-1]
     if len(args) > 4 and args[-1].startswith("tools="):
         tools_detail = parse_tools_detail(args[-1])
         args = args[:-1]
@@ -4408,7 +4469,7 @@ def account(d, args):
         event(d, "step", actor=name, charged=int(count), **({"model": model} if model else {}), **(dict(zip(
             ("wake", "input", "cache_write", "cache_read", "output", "held"),
             (detail[1], *(int(n) if n else None for n in detail.groups()[1:])))) if detail else {}),
-            **({"tools": tools_detail} if tools_detail else {}))
+            **({"tools": tools_detail} if tools_detail else {}), **({"end": True} if end else {}))
     print(json.dumps(result))
 
 
@@ -5392,8 +5453,10 @@ def main(argv):
                     "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "to": recipients, "ask": False, **extra}
             if post.get("kind") == "ready":
                 current = readiness(members, [*posts, post])
-                subject, named = post.get("subject", sender), targets(text, members, sender=sender)
-                # A dependent is woken by the READY that lets it start, not by each one before it; a mention always reaches.
+                subject = post.get("subject", sender)
+                # A `--no-ask` report reaches nobody it merely names: what it asks, it reaches.
+                named = targets(text, members, sender=sender) if post.get("ask") is True else []
+                # A dependent is woken by the READY that lets it start, not by each one before it; a mention it asked reaches.
                 recipients = [name for name in recipients if name in named or subject not in dependencies(members[name])
                               or not unmet(members[name], members, current)]
                 post["to"] = recipients
@@ -5910,6 +5973,8 @@ def main(argv):
         def route_post(table, mark):
             """A code failure, sent to the one worker whose change the logs name, else to the coordinator."""
             failing = [one for one in table["check"].get("results") or [] if isinstance(one, dict) and one.get("reason") in FAILING]
+            if sameness_measured(failing):
+                return start_post(table, mark, failing)
             owner, why, files = route_of(d, table, failing, posts)
             owner = owner and successor(owner, members)
             if owner and owner in members and not members[owner].get("killed"):
@@ -5923,9 +5988,23 @@ def main(argv):
             text = "@coordinator The checks of candidate %s failed%s, and no one worker's change explains it (%s): %s.\n%s\n" \
                    "Give it to the worker it belongs to, or settle it yourself." % (
                        mark["candidate"], twice, why, ROUTE_WHY[why],
-                       "\n".join(result_line(one) + failure_note(one) for one in failing))
+                       "\n".join(result_line(one) + failure_note(one) + start_note(one) for one in failing))
             post = post_message(COORDINATOR, text, [COORDINATOR], told=False, check=mark, route=why)
             event(d, "route", candidate=mark["candidate"], finding=None, to=COORDINATOR, why=why, token=mark["token"])
+            return post
+
+        def start_post(table, mark, failing):
+            """A code failure the start commit has too: no worker is given it and the coordinator is not woken for it,
+            the post waiting on its board with the others it reads when it next acts."""
+            twice = " twice" if (table["check"].get("tries") or 1) > 1 else ""
+            text = ("@coordinator The checks of candidate %s failed%s, and they fail the same way on the start commit "
+                    "%s: nothing this candidate holds causes them, and no worker's change explains them either. Nothing "
+                    "to fix in this candidate: the commit the run started from fails them (logs beside each).\n%s" % (
+                        mark["candidate"], twice, str(table.get("base") or "")[:12],
+                        "\n".join(result_line(one) + failure_note(one) + start_note(one) for one in failing)))
+            post = post_message(COORDINATOR, text, [COORDINATOR], told=False, check=mark, route="failing-before")
+            event(d, "route", candidate=mark["candidate"], finding=None, to=COORDINATOR, why="failing-before",
+                  token=mark["token"])
             return post
 
         def owner_post(table, mark, failing, owner, files):
@@ -7678,8 +7757,10 @@ def main(argv):
                 # A member waiting on this one always hears, as does the coordinator when a finding it may confirm is withdrawn.
                 recipients = [name for name in recipients if sender in dependencies(members[name])
                               or (name == COORDINATOR and kind_of(member) == "investigator")]
-            if cmd == "revise" or (kind_of(member) != "investigator" and not is_consultant):
-                # A mention reaches whatever the report is: a `revise --ask` to @coordinator is no question to nobody.
+            if cmd == "revise" or (ask and kind_of(member) != "investigator" and not is_consultant):
+                # A mention reaches a `revise` whatever it is: a `revise --ask` to @coordinator is no question to nobody.
+                # A READY reaches whom it asks, and a `--no-ask` READY reaches nobody it merely names: a member that must
+                # act on something a report said hears it in a post of its own, so commentary never becomes work.
                 recipients.extend(name for name in targets(report if cmd == "ready" else text, members, sender=sender)
                                   if name != sender and name not in recipients)
             if ask and not recipients:
@@ -8399,6 +8480,7 @@ def main(argv):
                             "@" + name, "coordinator" if name == COORDINATOR else kind_of(member), wake,
                             *(f"{n:,}" for n in row), charged)))
                 lines.append("")
+                lines += pre_run_line(events_of(d))
             log = events_of(d)
             lines += model_lines(log, members, keys, ran, cell)
             # The advisor answers on its own model, inside a member's step: no roster row and no family limit of the

@@ -1176,7 +1176,7 @@ async function initNotes($: EngineInterface): Promise<string[]> {
     notes.push(`Swarm: This conversation runs in a Git worktree of its own (${cwd}). The app can refuse a member's file edits outside that folder, and a member started with isolation: "worktree" works outside it. Before you start a writer with worktree isolation, tell the user: either the writers share this folder with owners that do not overlap, or the run is started from a conversation on the main checkout.`)
   }
   if (held >= LONG_CONVERSATION) {
-    notes.push(`Swarm: This conversation already holds about ${compact(held)} tokens, and each time you are woken during the run all of them are read again. Swarm compacts it by itself at the first idle point once every member has its own brief on the board and the context reaches the compaction threshold (at most 180,000 tokens, or 75% of the model's window), so write every brief now, from all you know: put in each one everything its member needs, because after the compaction the board is your memory. If you must wait for the user's go-ahead before the team starts, post the briefs first (a brief starts nobody) and name every question still open in that one message: the compaction comes while you wait, and its summary keeps what the message asks. Tell the user in one line that this happens.`)
+    notes.push(`Swarm: This conversation already holds about ${compact(held)} tokens, and each time you are woken during the run all of them are read again. Swarm compacts it by itself at the end of one of your turns or at an idle poll, once every member has its own brief on the board and the context reaches the compaction threshold (the smaller of 180,000 tokens and 75% of the model's window), so write every brief now, from all you know: put in each one everything its member needs, because after the compaction the board is your memory. Post the briefs first (a brief starts nobody), then start the team in that same turn and name every question still open in that turn's message: the compaction comes while the team works, and its summary keeps what the message asks. Tell the user in one line that this happens.`)
   }
   return notes
 }
@@ -3750,6 +3750,7 @@ async function account(
   wakeAs = '',
   advisorHistory: string[] = [],
   tools = '',
+  end = false,
 ): Promise<number | false | undefined> {
   const at = typeof owner === 'string' ? owner : undefined
   const isCurrent = () => expectedEpoch === sessionEpoch && !isEnding && (at !== undefined || owner === generation)
@@ -3799,7 +3800,9 @@ async function account(
   // The model is a label on the charge: one the board would refuse is left off, never the reason the charge fails.
   const label = /^[A-Za-z0-9._:@/[\]-]{1,100}$/.test(model) ? [model] : []
   if (label.length && advisorHistory.length > 1) label.push(advisorHistory.join(','))
-  const result = await boardCommand($, dir, ['account', turn, actor, String(amount), ...(detail ? [`${wake}:${detail}`, ...label, ...(tools ? [tools] : [])] : [])])
+  // A turn's end is marked as that, so the board can say what the turn's steps did not report: the planning done
+  // before the run was bound lands there, and no step's amount names it.
+  const result = await boardCommand($, dir, ['account', turn, actor, String(amount), ...(detail ? [`${wake}:${detail}`, ...label, ...(tools ? [tools] : [])] : []), ...(end ? ['end=1'] : [])])
   if (result.exitCode !== 0 || result.stdout.trim() === '') return false
   if (expectedEpoch !== sessionEpoch || isEnding) return amount
   // The board took the charge (exit 0): an answer it printed malformed is charged in full, never retried as a failure.
@@ -6142,7 +6145,7 @@ export const register: Register = on => {
             for (const [index, amount] of [...owing.pending]) {
               if (sEpoch !== sessionEpoch || isEnding) break
               const report = index === END ? endReport(turnId, owing) : `${turnId}:${index}`
-              const accepted = await account($, turnId, report, owing.agentId, amount, under, sEpoch, withHeld(stepped.detail(owing, index), owing.agentId), stepped.model(owing, index), '', [], stepTools.get(report) ?? '').catch(() => false as const)
+              const accepted = await account($, turnId, report, owing.agentId, amount, under, sEpoch, withHeld(stepped.detail(owing, index), owing.agentId), stepped.model(owing, index), '', [], stepTools.get(report) ?? '', index === END).catch(() => false as const)
               // Taken already (0) or nothing to charge (undefined) is settled too: left owing, it is sent at every turn's end.
               if (accepted !== false) {
                 stepTools.delete(report)
@@ -6163,7 +6166,7 @@ export const register: Register = on => {
         const endModel = e.usage?.model ?? ''
         if (ended && owed > 0 && !ended.pending.has(END)) {
           stepped.held(ended, owed, endModel)
-          const taken = await account($, e.turnId, endReport(e.turnId, ended), e.agentId, owed, turnRuns.get(e.turnId) ?? at, sEpoch, withHeld(stepped.detail(ended, END), e.agentId), endModel, '', []).catch(() => false as const)
+          const taken = await account($, e.turnId, endReport(e.turnId, ended), e.agentId, owed, turnRuns.get(e.turnId) ?? at, sEpoch, withHeld(stepped.detail(ended, END), e.agentId), endModel, '', [], '', true).catch(() => false as const)
           // The ledger may have been cleared meanwhile (a new session): nothing is left to mark.
           if (sEpoch !== sessionEpoch || isEnding) return next(e)
           if (taken !== false) stepped.landed(ended, taken ?? 0, END)

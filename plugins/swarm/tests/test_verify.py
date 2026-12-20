@@ -4113,8 +4113,8 @@ class BaselineDiff(unittest.TestCase):
                     (proj / name).write_text(content)
                 g("add", "-A")
                 g("commit", "-q", "-m", "x")
-            return verify.changed_dependency_inputs({"worktree": str(proj), "base": g("rev-parse", "HEAD~1"),
-                                                     "commit": g("rev-parse", "HEAD")})
+            return verify.changed_dependency_inputs(proj, {"worktree": str(proj), "base": g("rev-parse", "HEAD~1"),
+                                                           "commit": g("rev-parse", "HEAD")})
 
     def test_the_base_is_asked_only_after_every_check_ran_here(self):
         # The replay of an earlier check on the base writes the marker again: a later check here must not read that.
@@ -4170,6 +4170,27 @@ class BaselineDiff(unittest.TestCase):
             bare_one = verify.normalized_failure(bare_pytest("/tmp/head", "1.20", 7, 1), ["/tmp/head", "/tmp/base"])
             assert bare_one == verify.normalized_failure(bare_pytest("/tmp/base", "0.31", 9, -1), ["/tmp/head", "/tmp/base"])
             assert bare_one != verify.normalized_failure(bare_pytest("/tmp/base", "0.31", 9, -1).replace("assert x", "assert y"), ["/tmp/base"])
+        finally:
+            sys.path.remove(str(SCRIPTS))
+
+    def test_a_command_naming_the_project_absolutely_is_no_comparison_on_the_base(self):
+        # The base replay runs the command as written in a checkout of the base commit: an absolute path into the
+        # user's folder still points there, so the replay would run the candidate's own files and judge them with
+        # themselves. The comparison is refused instead, and the post says why.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        project = Path(temp.name).resolve()
+        typed = Path(temp.name)  # the folder as a shell on this Mac spells it, which may not be its real path
+        sys.path.insert(0, str(SCRIPTS))
+        try:
+            import verify
+            assert verify.names_project("python3 %s/check.py" % project, project)
+            assert verify.names_project("python3 %s/check.py --strict" % project, project)
+            assert verify.names_project('sh -c "xcodebuild -project %s/App.xcodeproj"' % project, project)
+            assert verify.names_project("python3 %s/check.py" % typed, typed)
+            assert not verify.names_project("python3 check.py --strict", project)
+            assert not verify.names_project("python3 %s2/check.py" % project, project)
+            assert not verify.names_project("python3 %sApp/check.py" % project, project)
         finally:
             sys.path.remove(str(SCRIPTS))
 

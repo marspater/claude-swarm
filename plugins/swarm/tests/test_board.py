@@ -1386,18 +1386,20 @@ class BoardRegressions(unittest.TestCase):
         w = saved(d2)["members"]["w"]
         assert "wake_claim" not in w and "last_nudged_seq" not in w and "told" not in w
 
-    def test_ready_targets_report_mentions_and_consultant_skips_verifier(self):
+    def test_ready_targets_reach_who_an_ask_names_and_consultant_skips_verifier(self):
         d = self.init_run()
         run(d, "member", "des", "profile=designer")
         run(d, "member", "ui")
         run(d, "member", "v", "role=verifier")
         run(d, "member", "adv", "profile=architect", "writes=0", "consult=1")
-        out_des = run(d, "ready", "des", stdin="Spec ready.\nNeeds from others: @ui wire button")
-        # the member the report names hears at once; the verifier hears when the last worker is ready
-        assert "@ui" in out_des and "@v" not in out_des
+        out_des = run(d, "ready", "des", "--ask", stdin="Spec ready.\nQuestion for @ui: wire the button?")
+        # the member the READY asks hears at once; the verifier hears when the last worker is ready
+        assert "@ui" in out_des, out_des
+        assert "@v" not in out_des, out_des
         assert "@v" in run(d, "ready", "ui", stdin="Button wired.")
         out_adv = run(d, "ready", "adv", stdin="Advice ready")
-        assert "@v" not in out_adv and "@coordinator" in out_adv
+        assert "@v" not in out_adv, out_adv
+        assert "@coordinator" in out_adv, out_adv
 
     def test_blocked_skips_ready_dep_and_flags_ignored(self):
         d = self.init_run()
@@ -1567,14 +1569,38 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "w2")
         run(d, "member", "v", "role=verifier")
         run(d, "member", "adv", "profile=architect", "writes=0", "consult=1")
-        # w1 ready mentioning @v while w2 is still working must not wake @v early
+        # a --no-ask report reaches nobody it merely names, so it wakes no verifier early and no member at all
         out_w1 = run(d, "ready", "w1", stdin="Ready for @v once @w2 finishes")
-        assert "@v" not in out_w1 and "@w2" in out_w1
+        assert "@v" not in out_w1, out_w1
+        assert "@w2" not in out_w1, out_w1
+        # what a READY does ask, it reaches
+        out_ask = run(d, "ready", "w1", "--ask", stdin="Question for @w2: does the parser keep the trailing comma?")
+        assert "@w2" in out_ask, out_ask
         # consultant ready mentioning @w2 or @v only notifies @coordinator
         out_adv = run(d, "ready", "adv", stdin="Recommendation for @w2 and @v")
         assert out_adv.splitlines()[0].endswith("-> @coordinator")
 
-    def test_rework_attributes_first_line_workers_only(self):
+    def test_a_no_ask_ready_targets_only_the_coordinator_its_dependents_and_verifiers(self):
+        d = self.init_run()
+        for name, extra in (("alpha", []), ("beta", []), ("after", ["depends=alpha"]),
+                            ("bystander", []), ("v", ["role=verifier"])):
+            run(d, "member", name, *extra)
+        # Seen live: a report said "other diffs in the tree are @app's", and @app was woken for its own commentary.
+        out = run(d, "ready", "alpha", stdin="done\nchecked\nother diffs in the tree are @bystander's")
+        assert "@bystander" not in out, out
+        assert "@after" in out, out
+        assert "@bystander" not in woken(d)
+        with open(os.path.join(d, "board.jsonl"), encoding="utf-8") as f:
+            posted = [json.loads(line) for line in f if line.strip()][-1]
+        assert posted["to"] == ["coordinator", "after"], posted["to"]
+        # every worker's report in: the verifier hears now, and a member that must act hears it in a post of its own
+        run(d, "ready", "beta", stdin="done\nchecked")
+        run(d, "ready", "bystander", stdin="done\nchecked")
+        last = run(d, "ready", "after", stdin="done\nchecked")
+        assert "@v" in last, last
+        assert "@bystander" in run(d, "post", "coordinator", "--ask", stdin="@bystander rebase on @alpha, then report")
+
+
         d = self.init_run()
         run(d, "member", "w1")
         run(d, "member", "des", "profile=designer")
@@ -1854,8 +1880,9 @@ class BoardRegressions(unittest.TestCase):
                             ("named", ["depends=alpha,beta"]), ("bystander", [])):
             run(d, "member", name, "id=agent-" + name, *extra)
         first = run(d, "ready", "alpha", stdin="done\nchecked\nalpha detail @named @bystander")
-        # a mention always reaches its member, a dependent or not
-        assert "@joiner" not in first and "@named" in first and "@bystander" in first, first
+        # a --no-ask report reaches nobody it merely names, a dependent or not
+        assert "@joiner" not in first and "@named" not in first and "@bystander" not in first, first
+        assert "@named" not in woken(d) and "@bystander" not in woken(d)
         assert "@joiner" not in woken(d)
         assert "@joiner" in run(d, "ready", "beta", stdin="done\nchecked\nbeta detail")
         assert woken(d).count("@joiner") == 1
@@ -3278,6 +3305,54 @@ class BoardRegressions(unittest.TestCase):
         assert board.allocation({"members": named})[0]["big"] == 2100000
         run(d, "member", "big", "size=s")
         assert saved()["big"]["effort"] == "high"
+
+    def test_export_names_the_coordinators_spend_before_the_run(self):
+        # Seen live: a coordinator's first turn billed the planning it did before `init`, and the export left the reader
+        # to add up rows to find what was spent before the run. The hooks mark that charge `end=1`, so the export reads
+        # the recorded fact rather than a missing model.
+        d = self.init_run()
+        run(d, "account", "%064x" % 1, "coordinator", "310", "user:1,200,1200,4", "claude-sonnet-5-5")
+        run(d, "account", "%064x" % 2, "coordinator", "1240", "user:10,1200,2400,12", "claude-sonnet-5-5", "end=1")
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            report = f.read()
+        assert ("Before the run: the coordinator's first turn ended with 1 charge(s) no step of the run reported, "
+                "1,240 tokens in all — the planning it did before `init` opened the run." in report), report
+        # A charge of a later turn is spent inside the run, and is no part of what came before it.
+        run(d, "event", "coordinator-turn", json.dumps({"turn": "t1", "wake": "user", "charged": 1550, "actions": []}))
+        run(d, "account", "%064x" % 3, "coordinator", "2000", "member:10,20,30,40", "end=1")
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            report = f.read()
+        assert "ended with 2 charge(s)" not in report, report
+        assert "ended with 1 charge(s) no step of the run reported, 1,240 tokens in all" in report, report
+
+    def test_an_end_charge_takes_a_tools_detail_with_the_mark_after_it(self):
+        # The retried end report the hooks send carries both: the tools detail, then `end=1` last.
+        d = self.init_run()
+        run(d, "account", "%064x" % 1, "coordinator", "1240", "user:10,1200,2400,12", "claude-sonnet-5-5",
+            "tools=Bash:1:30", "end=1")
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            report = f.read()
+        assert "ended with 1 charge(s) no step of the run reported, 1,240 tokens in all" in report, report
+
+    def test_a_record_before_the_mark_is_read_by_the_charge_that_named_no_model(self):
+        # A run recorded before the hooks marked their end charge: the missing model is what 0.6.4's Models reads it by.
+        d = self.init_run()
+        run(d, "account", "%064x" % 1, "coordinator", "310", "user:1,200,1200,4", "claude-sonnet-5-5")
+        run(d, "account", "%064x" % 2, "coordinator", "1240", "user:10,1200,2400,12")
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            report = f.read()
+        assert "Before the run:" not in report, report
+        assert ("Coordinator's first turn: 1 charge(s) with no model id, 1,240 tokens in all — a record from before the "
+                "end mark, so the charge may be planning before `init` or work inside the turn" in report), report
+
+    def test_a_run_whose_coordinator_named_every_model_says_nothing_about_spending_before_it(self):
+        d = self.init_run()
+        run(d, "account", "%064x" % 1, "coordinator", "310", "user:1,200,1200,4", "claude-sonnet-5-5")
+        run(d, "account", "%064x" % 2, "coordinator", "1240", "user:10,1200,2400,12", "claude-sonnet-5-5")
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            report = f.read()
+        assert "Before the run:" not in report, report
+        assert "## Usage" in report, report
 
     def test_export_writes_a_report_and_changes_nothing(self):
         d = self.init_run()
@@ -7324,6 +7399,128 @@ class DetachedChecks(unittest.TestCase):
         """Serve this run's queued checks as its waiter does, to the end."""
         subprocess.run([sys.executable, BOARD, d, "checks", "--owed"], start_new_session=True, timeout=120,
                        stdin=subprocess.DEVNULL, capture_output=True)
+
+    def test_a_failure_the_start_commit_has_too_is_said_so_and_wakes_nobody(self):
+        # Seen live: the start probe gave up at 45 s, the same check failed at 49.5 s on the candidate, and the
+        # coordinator ran it twice on the candidate and once on the base to learn what this one run says.
+        d, project, _git = self._git_project()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        fails_everywhere = "sh -c 'echo FAILED tests/test_old.py::test_a; exit 1'"
+        self._prepare(d, project, "shared", "--check", fails_everywhere)
+        self._check(d, "queued")
+        self._waiter(d)
+        routed = [p for p in board_posts(d) if p.get("route")]
+        assert len(routed) == 1, routed
+        assert routed[0]["route"] == "failing-before", routed
+        assert "they fail the same way on the start commit" in routed[0]["text"], routed[0]["text"]
+        # The log it fails there with is named, beside the candidate's own.
+        failed = table(d)["check"]["results"][0]
+        assert failed["reason"] == "failing-before", failed
+        assert failed["start_same"] is True, failed
+        assert failed["start_log"] == failed["log"].replace(".log", "-base.log"), failed
+        assert os.path.isfile(failed["start_log"]), failed
+        assert "the start commit fails it the same way: log" in routed[0]["text"], routed[0]["text"]
+        # Nothing is run again for it, and nothing of the base's checkout is left behind.
+        assert table(d)["check"]["tries"] == 1, table(d)["check"]
+        assert [name for name in os.listdir(d) if name.startswith("baseline-")] == [], os.listdir(d)
+        assert not os.path.exists(os.path.join(d, ".baselines.json")), os.listdir(d)
+        # A post of it wakes nobody: the coordinator reads it on its board when it next acts.
+        state = saved(d)
+        occasion = {"on": "post", "post": routed[0], "consult": False, "ceiling": False, "policy": state["policy"]}
+        assert board_module().wakes_coordinator(occasion) is None, routed[0]
+
+    def test_a_failure_only_the_candidate_has_routes_as_it_did(self):
+        d, project, _git = self._git_project()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        # A file nothing committed holds: the start commit passes the check, so the failure is the candidate's.
+        with open(os.path.join(project, "broken.flag"), "w") as f:
+            f.write("1\n")
+        self.addCleanup(os.unlink, os.path.join(project, "broken.flag"))
+        only_here = "sh -c 'test -f broken.flag && { echo FAILED a.py:1; exit 1; }'"
+        self._prepare(d, project, "shared", "--check", only_here)
+        self._check(d, "queued")
+        self._waiter(d)
+        routed = [p for p in board_posts(d) if p.get("route")]
+        assert len(routed) == 1, routed
+        assert routed[0]["route"] == "unchanged-file", routed
+        assert "no one worker's change explains it" in routed[0]["text"], routed[0]["text"]
+        assert "not the same on the start commit" in routed[0]["text"], routed[0]["text"]
+        state = saved(d)
+        occasion = {"on": "post", "post": routed[0], "consult": False, "ceiling": False, "policy": state["policy"]}
+        assert board_module().wakes_coordinator(occasion) == "route", routed[0]
+
+    def test_a_check_the_start_commit_fails_otherwise_routes_as_it_did_and_says_why(self):
+        d, project, _git = self._git_project()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        with open(os.path.join(project, "broken.flag"), "w") as f:
+            f.write("1\n")
+        self.addCleanup(os.unlink, os.path.join(project, "broken.flag"))
+        # Two failures of one exit code: the start commit's names another test, and nothing shows the two are one.
+        differs = "sh -c 'test -f broken.flag && { echo FAILED a.py:1; exit 1; }; echo FAILED b.py:2; exit 1'"
+        self._prepare(d, project, "shared", "--check", differs)
+        self._check(d, "queued")
+        self._waiter(d)
+        routed = [p for p in board_posts(d) if p.get("route")]
+        assert len(routed) == 1, routed
+        assert routed[0]["route"] == "unchanged-file", routed
+        assert "not the same on the start commit: it fails on the base" in routed[0]["text"], routed[0]["text"]
+        assert "with other output (log:" in routed[0]["text"], routed[0]["text"]
+        failed = table(d)["check"]["results"][0]
+        assert failed["reason"] == "exit", failed
+        assert "start_why" in failed, failed
+        assert "start_log" not in failed, failed
+
+    def test_the_start_commits_log_is_no_evidence_unless_the_two_failures_were_compared(self):
+        # verify.py's `settle` reads the start record, which knows a command's exit and never which test failed: the same
+        # command can fail on another test on each side. Only a compared failure carries `start_same`.
+        module = board_module()
+        assert module.sameness_measured([]) is False
+        assert module.sameness_measured([{"reason": "failing-before", "start_log": "/run/f-base.log"}]) is False
+        assert module.sameness_measured([{"reason": "failing-before", "start_log": "/run/f-base.log", "start_same": True}])
+        assert module.sameness_measured([{"reason": "failing-before", "start_log": "/run/f-base.log", "start_same": True},
+                                         {"reason": "exit"}]) is False
+
+    def test_a_start_log_says_how_far_the_start_commits_run_was_compared(self):
+        # `start_same` is set only by a comparison of the two runs' output; a log that the start record supplied says
+        # the command failed there and nothing about the test that failed, and the post must not say more than that.
+        module = board_module()
+        assert module.start_note({"start_log": "/run/f-base.log", "start_same": True}) == \
+            " (the start commit fails it the same way: log /run/f-base.log)"
+        assert module.start_note({"start_log": "/run/f-base.log"}) == \
+            " (the same command failed on the start commit: log /run/f-base.log)"
+        assert module.start_note({"start_why": "it passes on the base abc123"}) == \
+            " (not the same on the start commit: it passes on the base abc123)"
+        assert module.start_note({}) == ""
+
+    def test_a_check_naming_the_project_by_an_absolute_path_is_never_measured_on_the_base(self):
+        # `sh -c '... /project/a.py ...'` still names the user's folder from a checkout of the start commit: the replay
+        # would run the candidate's own files and compare them with themselves, which reads as "the same way" whatever
+        # the change did. Nothing is measured, and the coordinator hears the failure as it always did.
+        d, project, _git = self._git_project()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        absolute = "sh -c 'echo FAILED %s/a.py:1; exit 1'" % os.path.realpath(project)
+        self._prepare(d, project, "shared", "--check", absolute)
+        self._check(d, "queued")
+        self._waiter(d)
+        routed = [p for p in board_posts(d) if p.get("route")]
+        assert len(routed) == 1, routed
+        assert routed[0]["route"] != "failing-before", routed
+        assert "they fail the same way" not in routed[0]["text"], routed[0]["text"]
+        assert "by an absolute path" in routed[0]["text"], routed[0]["text"]
+        failed = table(d)["check"]["results"][0]
+        assert "start_why" in failed, failed
+        assert "start_log" not in failed, failed
+        state = saved(d)
+        occasion = {"on": "post", "post": routed[0], "consult": False, "ceiling": False, "policy": state["policy"]}
+        assert board_module().wakes_coordinator(occasion) == "route", routed[0]
 
     def test_a_failure_that_failed_before_or_has_an_owner_is_not_run_again(self):
         sys.path.insert(0, os.path.dirname(BOARD))

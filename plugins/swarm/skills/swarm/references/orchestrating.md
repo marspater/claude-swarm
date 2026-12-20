@@ -42,7 +42,7 @@ The writers are the smaller of what the table gives and what step 3 counted. A v
 - **Grow, do not start big.** Members are added while a run is open; tokens spent on a member that finds nothing are not returned. Start with the smallest row that fits and add a member only where a report names a place that needs one.
 - **Count clean slices as cost.** Seen live: a whole-app audit split into seven workers at medium effort found two small defects. Five workers changed nothing and spent 1.2M tokens between them; the one `size=s` member at low effort found a defect in 11 steps.
 - **Read-only work gets read-only members.** An audit slice goes to an explorer or an investigator, not to a worker: a worker loads the tools and the rules for editing, and most slices edit nothing. Register a worker for the slices where a finding is confirmed.
-- **Propose a size and ask.** Give the user your assessment in three or four lines (what is known, where changes land, how many groups proceed alone) and the team it leads to. Ask how many to deploy whenever the team is more than three members, any member runs above its profile's default model or effort, or your assessment could not settle between two sizes. Offer your recommendation first, then the next smaller team, each with its allocated tokens and what the smaller one gives up. Start a team of three or fewer at default models and effort without asking.
+- **Propose a size, and do not wait on the answer.** Give the user your assessment in three or four lines (what is known, where changes land, how many groups proceed alone) and the team it leads to. When the team is more than three members, or the assessment could not settle between two sizes, say so in that same message: offer your recommendation first, then the next smaller team, each with its allocated tokens and what the smaller one gives up, and start the team you recommend in that turn so the user answers while the work moves. The waits you take are the ones above: a plan the user asked to see before the team starts, and a member whose model or effort is above its profile's default, which starts after the answer while the rest start now.
 
 ## Splitting
 
@@ -125,13 +125,13 @@ A member starts with nothing but its brief and the first two lines (`@name BRIEF
 
 ## Cost
 
-- Honour the user's limits: record them with `BOARD limit` before registering anyone, and show `BOARD plan` before the team starts.
+- Honour the user's limits: record them with `BOARD limit` before registering anyone, and show `BOARD plan` in the turn that starts the team: the team does not wait for the plan to be approved. Brief, start and present it in that one turn, so an answer arrives while the work moves.
 - Choose the cheapest agent type that can do the piece (`agent-types.md`).
 - A member reads in full only the posts that mention it, and the latest `READY` of each member it depends on (a verifier: of every worker). Put what a member needs in its brief, or in a post that mentions it; do not expect it to have read the rest.
 - A waiting member costs nothing. A member that polls or chats does. Briefs should make chatter unnecessary.
 - A build or test suite that only one checkout can run at a time (a shared build folder, a machine-wide lock) makes parallel workers queue while each one's cache goes cold. Give each worktree its own build output where the tool allows it (`-derivedDataPath`, `CARGO_TARGET_DIR`); in a shared checkout, brief workers not to commit (one commit follows `VERIFY accept`; bare `git commit` is refused), to run only narrow fast checks for their piece (if even a filtered test triggers the whole build, skip it and name it in `READY` for the verifier), and never to invent a build lock or queue (an isolated agent is also refused a command built around `trap`).
 - `@all` wakes everyone. Use it for a change every member must act on, such as a shared contract that moved.
-- If you need the user's decision, run `BOARD pause <reason>` (not for the approval of the plan before any member starts: that wait is no pause) so idle wakes stop calling you, and `BOARD resume` when they answer.
+- If you need the user's decision, run `BOARD pause <reason>` so idle wakes stop calling you, and `BOARD resume` when they answer. Never take that pause for the plan's approval before the team starts, and never hold a turn open for it: you brief, start and present in one turn, and the answer reaches you while the team works.
 - If the run is clearly going wrong (members undoing each other, the same defect failing verification twice), stop and tell the user rather than adding members.
 
 ## Policy and wakes
