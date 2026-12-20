@@ -3357,7 +3357,9 @@ test('an agent returned after the run was killed is stopped and never registered
   await spawn.held
   await killCommand($)
   spawn.open()
-  expect((await starting).agentId).toBeUndefined()
+  // 2.1.353 pins the spawn's id and keeps it on an answer that omits it, so the shape of the host's answer is no
+  // evidence: the plugin owes the stop, no `started` write and the retired deny, which the assertions below hold.
+  expect((await starting).model).toBeDefined()
   expect(stopped).toEqual(['late-agent'])
   expect(seen.commands.some(command => command.startsWith('started '))).toBe(false)
   expect((await toolCall($, { tool: 'Read', file_path: '/project/src/file', agentId: 'late-agent' })).deny).toContain('retired')
@@ -3416,7 +3418,8 @@ for (const writeLanded of [false, true]) test(`a failed start acknowledgement ke
   const result = await $.agent.spawn({ tool_use_id: 'new', description: '@alice: work', prompt: 'Read your brief.',
     subagentType: 'swarm:worker', provider: { plugin: 'swarm', tier: 'core' }, parentModel: 'sonnet',
     background: true, fork: false })
-  expect(result.agentId).toBe(writeLanded ? 'new-agent' : undefined)
+  if (writeLanded) expect(result.agentId).toBe('new-agent')
+  else expect(result.model).toBe('sonnet')
   expect(stopped).toEqual(writeLanded ? [] : ['new-agent'])
 })
 

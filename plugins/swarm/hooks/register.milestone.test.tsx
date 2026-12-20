@@ -270,12 +270,15 @@ test('a member whose run is paused or spent while it starts or resumes is stoppe
   const spawn = { tool_use_id: 'start', prompt: 'Read your brief.', subagentType: 'swarm:worker', provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false }
   // the run is paused while @alice starts
   meanwhile.change = () => { state.paused = 'paused by the user' }
-  expect((await $.agent.spawn({ ...spawn, description: '@alice: parser' })).agentId).toBeUndefined()
+  // 2.1.353 pins the spawn's id and keeps it on an answer that omits it, so what is asserted here is the plugin's
+  // own effect: the agent it launched is stopped and the member is registered nowhere.
+  expect((await $.agent.spawn({ ...spawn, description: '@alice: parser' })).model).toBe('sonnet')
+  expect(state.members.alice.id).toBe('')
   expect(stopped).toEqual(['alice-1'])
   // the budget is spent while @bob resumes
   state.paused = undefined
   meanwhile.change = () => { state.usage.tokens.coordinator = 1000 }
-  expect((await $.agent.spawn({ ...spawn, tool_use_id: 'again', description: '@bob: lexer', resume: { agentId: 'bob-1' } })).agentId).toBeUndefined()
+  expect((await $.agent.spawn({ ...spawn, tool_use_id: 'again', description: '@bob: lexer', resume: { agentId: 'bob-1' } })).model).toBe('sonnet')
   expect(stopped).toEqual(['alice-1', 'bob-1'])
   // stopped, not retired: once the budget is raised, @bob works again
   state.limits.budget = '5000'
