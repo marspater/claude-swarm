@@ -9164,7 +9164,10 @@ class M2BoardTests(unittest.TestCase):
         run(d, "read", "coordinator")
         # every member's report is on the board, read, and nothing waits on one: the idle wake there asked for
         # `board pause` alone. It is no rest in resting()'s sense, which lets another conversation take the run
-        assert self._settles(d) == (True, False, None), self._settles(d)
+        idle, rests, quiet = self._settles(d)
+        assert idle is True, (idle, rests, quiet)
+        assert rests is False, (idle, rests, quiet)
+        assert quiet is None, (idle, rests, quiet)
         # a writer at work owes the run its piece, whatever the others have said
         run(d, "member", "ef")
         run(d, "ready", "ef", stdin="READY a piece of it")
@@ -9181,13 +9184,19 @@ class M2BoardTests(unittest.TestCase):
         run(d, "ready", "cd", stdin="FINDING two")
         run(d, "read", "coordinator")
         run(d, "bind", "a" * 64)
-        assert self._settles(d) == (True, False, None), self._settles(d)
+        idle, rests, quiet = self._settles(d)
+        assert idle is True, (idle, rests, quiet)
+        assert rests is False, (idle, rests, quiet)
+        assert quiet is None, (idle, rests, quiet)
         code, _, err = engine.board(d, "bind", "b" * 64, "--takeover")
         assert code, err
         assert "another conversation owns this run" in err, err
         assert saved(d)["binding"] == "a" * 64, saved(d)["binding"]
         # the refusal changed nothing: still idle-complete, still no idle wake owed
-        assert self._settles(d) == (True, False, None), self._settles(d)
+        idle, rests, quiet = self._settles(d)
+        assert idle is True, (idle, rests, quiet)
+        assert rests is False, (idle, rests, quiet)
+        assert quiet is None, (idle, rests, quiet)
 
     def test_a_run_owed_work_or_a_report_is_not_idle_complete(self):
         d, _, _ = self._git_project()
@@ -9334,6 +9343,55 @@ class M2BoardTests(unittest.TestCase):
         # a word after the change of assignment is the coordinator steering this scope, and the run may fall quiet
         posts.append({"seq": 5, "agent": "coordinator", "to": ["ab"], "ask": False, "text": "@ab drop settings"})
         assert board.unaddressed_gaps(members, posts) == []
+        assert board.idle_complete({"members": members}, posts, [], False) is True
+
+    def test_a_reply_to_another_member_answers_no_statement_less_gap(self):
+        # 2026-12-20: the reply point fell back to `assigned_at`, the number of the newest board post at the change of
+        # assignment, and that post may be another member's. A coordinator post answering that member cleared this
+        # gap too, and the run went idle-complete over a scope nobody had picked up.
+        board = engine.board_module()
+        members = {"coordinator": {"role": "coordinator"},
+                   "ab": {"role": "worker", "profile": "investigator", "ceiling": "1", "killed": "1", "assigned_at": 2},
+                   "cd": {"role": "worker", "profile": "investigator"}}
+        posts = [{"seq": 1, "agent": "ab", "to": ["coordinator"], "ask": False, "handback": True, "text": "cold"},
+                 {"seq": 2, "agent": "cd", "to": ["coordinator"], "kind": "finding", "text": "FINDING two"},
+                 {"seq": 3, "agent": "coordinator", "to": [], "re": [2], "ask": False, "text": "noted"}]
+        # the reply answers @cd's finding, and @ab's scope has no statement of its own for a reply to answer
+        assert board.unaddressed_gaps(members, posts) == [("ab", None)], board.unaddressed_gaps(members, posts)
+        assert board.idle_complete({"members": members}, posts, [], False) is False
+        # a post naming the member answers it: the only form a gap with no statement of its own has
+        posts.append({"seq": 4, "agent": "coordinator", "to": ["ab"], "ask": False, "text": "@ab drop settings"})
+        assert board.unaddressed_gaps(members, posts) == []
+        assert board.idle_complete({"members": members}, posts, [], False) is True
+        # a gap that does have a statement keeps both forms of answer: a reply to its number is an answer
+        stated = posts[:2] + [{"seq": 3, "agent": "ab", "to": ["coordinator"], "ask": False, "handback": True,
+                               "text": "the settings are read"},
+                              {"seq": 4, "agent": "coordinator", "to": [], "re": [3], "ask": False, "text": "noted"}]
+        assert board.unaddressed_gaps(members, stated) == [], board.unaddressed_gaps(members, stated)
+
+    def test_a_hand_edited_float_assignment_reads_alike_on_both_sides(self):
+        # 2026-12-20: board.py read `type(start) is int` where the hooks took any positive number, so `3.0` in a
+        # hand-edited roster was an assignment there and none here. A whole number counts on both sides now, and any
+        # other shape there is no assignment at all.
+        board = engine.board_module()
+        assert board.assignment_start({"assigned_at": 3.0}) == 3
+        assert board.assignment_start({"assigned_at": 3}) == 3
+        assert board.assigned({"assigned_at": 3.0}, [{"seq": 2}, {"seq": 4}]) == [{"seq": 4}]
+        assert board.assignment_start({"assigned_at": 2.5}) == 0
+        assert board.assigned({"assigned_at": 2.5}, [{"seq": 1}]) == [{"seq": 1}]
+        assert board.assignment_start({"assigned_at": True}) == 0
+        assert board.assignment_start({}) == 0
+        # the run the two readings disagree on: a covering report made before the assignment the float names
+        members = {"coordinator": {"role": "coordinator"},
+                   "ab": {"role": "worker", "profile": "investigator", "ceiling": "1", "assigned_at": 3.0},
+                   "cd": {"role": "worker", "profile": "investigator"}}
+        posts = [{"seq": 1, "agent": "ab", "to": ["coordinator"], "kind": "ready", "ask": False, "uncovered": [],
+                  "text": "READY old"},
+                 {"seq": 2, "agent": "cd", "to": ["coordinator"], "kind": "finding", "text": "FINDING two"}]
+        assert board.unaddressed_gaps(members, posts) == [("ab", None)], board.unaddressed_gaps(members, posts)
+        assert board.idle_complete({"members": members}, posts, [], False) is False
+        # a shape neither side can read is no assignment: the report before it counts again
+        members["ab"]["assigned_at"] = 2.5
         assert board.idle_complete({"members": members}, posts, [], False) is True
 
     def test_a_hand_edited_roster_entry_is_read_past_not_crashed_on(self):

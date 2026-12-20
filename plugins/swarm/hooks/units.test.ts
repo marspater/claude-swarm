@@ -652,7 +652,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     idle_complete?: {
       name: string
       state: { closed?: unknown; milestone_boundary?: MilestoneBoundary | null; milestones?: Milestone[]; members?: unknown }
-      posts: Pick<Post, 'seq' | 'agent' | 'to' | 'kind' | 'handback' | 'ask' | 'text'>[]
+      posts: Pick<Post, 'seq' | 'agent' | 'to' | 'kind' | 'handback' | 'ask' | 'text' | 're' | 'uncovered'>[]
       items: { kind: string }[]
       landed: boolean
       expect: boolean

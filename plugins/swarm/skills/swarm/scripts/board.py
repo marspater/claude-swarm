@@ -835,23 +835,27 @@ def unaddressed_gaps(members, posts):
     the post. An answered gap is no reason to keep a run awake: the coordinator is steering it."""
     open_ = []
     for name, seq in open_gaps(members, posts):
-        point = seq if seq is not None else answer_point(members[name], posts, name)
-        answered = [post for post in posts if post.get("agent") == COORDINATOR and post["seq"] > point
-                    and (name in post.get("to", []) or point in (post.get("re") or []))]
+        # A gap with a statement of its own is answered by a `re` naming it or by a post naming the member. A
+        # statement-less one has no number of its own to reply to: `answer_boundary` is only the time it must come
+        # after, and the post that boundary lands on may belong to another member, so a reply to that one answers that
+        # member and not this gap (2026-12-20: `re=[2]` cleared @ab's gap by answering @cd).
+        boundary = seq if seq is not None else answer_boundary(members[name], posts, name)
+        answered = [post for post in posts if post.get("agent") == COORDINATOR and post["seq"] > boundary
+                    and (name in post.get("to", []) or (seq is not None and seq in (post.get("re") or [])))]
         if not answered:
             open_.append((name, seq))
     return open_
 
 
-def answer_point(member, posts, name):
+def answer_boundary(member, posts, name):
     """The number a coordinator's answer to NAME's statement-less gap must come after: NAME's newest post on MEMBER's
     current assignment, else the change of assignment itself. A member that says nothing about the scope has no
     statement to answer, so the word that set the scope answers nothing: the brief sits at or before the change, and
     only a coordinator post after it is the coordinator steering this scope (2026-12-20: point 0 let the brief answer
-    the gap, and `idle_complete` then called the run done)."""
+    the gap, and `idle_complete` then called the run done). A time bound only, never a post number to reply to: the
+    newest post at the change may be another member's."""
     mine = assigned(member, [post for post in posts if post.get("agent") == name])
-    start = member.get("assigned_at", 0)
-    return max([post["seq"] for post in mine] or [start if type(start) is int else 0])
+    return max([post["seq"] for post in mine] or [assignment_start(member)])
 
 
 def context_stop(kind, cap_val=None):
@@ -4048,11 +4052,25 @@ def heavy(name, member, posts, cap_val=None):
             and own_report(name, assigned(member, posts)) is not None)
 
 
+def assignment_start(member):
+    """The number MEMBER's assignment last changed after, or 0 for none: a whole positive number, that and no other
+    shape. A hand edit writes `3.0`, which is the board's 3 (hooks/roster.ts reads a whole number the same way);
+    anything else there is malformed and reads as no assignment at all rather than as a different boundary."""
+    start = member.get("assigned_at", 0)
+    if isinstance(start, bool):
+        return 0
+    if isinstance(start, int):
+        return start if start > 0 else 0
+    if isinstance(start, float) and start.is_integer() and start > 0:
+        return int(start)
+    return 0
+
+
 def assigned(member, posts):
     """The POSTS since MEMBER's assignment last changed: a report made for the one before covers none of the new one.
     Seen in an audit: an old report kept a member with a new scope from being woken, and let the run close."""
-    start = member.get("assigned_at", 0)
-    return [post for post in posts if post["seq"] > start] if type(start) is int and start else posts
+    start = assignment_start(member)
+    return [post for post in posts if post["seq"] > start] if start else posts
 
 
 def own_report(name, posts):
