@@ -24,4 +24,4 @@ A read-only member's tools stop at 200k tokens, and its report is then partial: 
 
 ## What not to read
 
-The finding posts and the briefs, not the source. A member's closing words are in the post whose number you were given, and `<run>/handbacks/<member>-<seq>.md` is worth opening only when that post leaves something open.
+The finding posts and the briefs, not the source. A member's closing words are in the post whose number you were given; a `<run>/handbacks/<member>-<seq>.md` the notice named is worth opening only when that post leaves something open.

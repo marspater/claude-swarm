@@ -17,7 +17,7 @@ A run with no milestone left finishes (`finishing.md`). A run with no milestones
 1. Locate it: `<RUN>` if given (a run name resolves under `<project>/.swarm/`), otherwise `<project>/.swarm/current`.
 2. Run `BOARD read coordinator` first: that binds this session, and a takeover is allowed only from a conversation where the user typed `/swarm:swarm resume`, and only while the run waits at a boundary or rests with its last candidate landed and nothing posted since.
 3. At a boundary read the newest `<run>/handovers/coordinator-*.json` (also named in the `accepted` post) for the landed revision, the remaining scope, the open findings and the next check. A resting run has no such record: read `BOARD read coordinator`, `BOARD status` and the `accepted` post instead.
-4. Start the next milestone as above. A resting run records none: continue with its existing team, and register members only for new work.
+4. Start the next milestone as above. A resting run records none. A run that planned no milestones keeps its team: continue with it, and register a member only for an area no active member owns. A run whose milestones all landed retired each one's members as it landed (`finishing.md`), so it has nobody to post to: register a member, brief it from the last milestone's handover record or the board, and send the follow-up to that one. A post addressed only to retired members is refused, so check `BOARD plan` before you address a follow-up.
 
 ## Budget
 
