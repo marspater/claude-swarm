@@ -48,7 +48,8 @@ jobs:
           bun-version: '1.4.5'
       - run: npm install --global --ignore-scripts @anthropic-ai/claude-code@2.1.330
       - run: node "$(npm root --global)/@anthropic-ai/claude-code/install.cjs"
-      - run: bun test hooks/units.test.ts hooks/graph.test.tsx
+      # Every pure test file `tests/check.py` runs (its `UNITS`), so a revert of what they prove fails CI too.
+      - run: bun test hooks/units.test.ts hooks/graph.test.tsx hooks/advisor.test.ts hooks/phases.test.ts hooks/handback.test.ts
       - name: Validate the plugin and type-check its hooks
         shell: bash
         run: |

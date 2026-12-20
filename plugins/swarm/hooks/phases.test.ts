@@ -21,7 +21,9 @@ test('a wake marks its phase told as it is handed over, so the next wake of the 
   expect(first.inlining.text).toContain('# Verification and the candidate')
   expect([...first.told]).toEqual(['verification'])
   // The second wake of the same poll reads the marks the first left: one phase, one copy of its text.
-  expect(takePhases(opening, first.told, refs).inlining).toEqual({ text: '', opened: [] })
+  const second = takePhases(opening, first.told, refs).inlining
+  expect(second.text).toBe('')
+  expect(second.opened).toEqual([])
 })
 
 test('a poll that begins before a receipt returns carries no phase an earlier poll already sent', () => {
@@ -47,7 +49,8 @@ test('a wake the host dropped gives back only the phases it carried', () => {
 
 test('a phase whose reference could not be read is taken as owed, so a later load that read it still sends it', () => {
   const take = takePhases(signal({ items: [{ kind: 'rework', member: 'parser', seq: 1, text: '' }] }), new Set<Phase>(), {})
-  expect(take.inlining).toEqual({ text: '', opened: [] })
+  expect(take.inlining.text).toBe('')
+  expect(take.inlining.opened).toEqual([])
   expect(take.told.size).toBe(0)
 })
 

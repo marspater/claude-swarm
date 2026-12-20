@@ -5,7 +5,7 @@ import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolC
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
-import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest, requestAdvisor } from './advisor'
+import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
 import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
@@ -693,6 +693,8 @@ const HEAVY_CONVERSATION = 180_000
 const WINDOW_SHARE = 0.75
 let owed = NONE
 const KILL_DROP = 'Swarm: a member retired by /swarm-kill reported back; it was not passed on.'
+// A skill asked for while the references were read, for a conversation a /swarm-kill or a /clear replaced meanwhile.
+const STALE_LOAD = 'Swarm: this skill was asked for a conversation that is no longer here — a /swarm-kill or a /clear replaced it while its references were read. You are an ordinary assistant again: run no board command and start no member unless the user starts a new run with /swarm:swarm.'
 // A task of this many characters is saved to a file, and this much of its start stays in the conversation.
 const TASK_CHARS = 16_000
 const TASK_HEAD = 4_000
@@ -718,9 +720,19 @@ let turnAdvisor: string | undefined
 // open now: a typed /swarm:swarm raises `command.run` and `turn.start` before the turn that may bind its run, and the
 // boundary must keep the pin it was just given.
 let advisorRelease = false
-/** The pin a /swarm:swarm command or skill load sets, which a turn that binds no run ends. */
-function pinAdvisor(): void {
+// The generation of the pin: `/swarm:swarm` counts one up per pin it sets, and so does a kill or a /clear. A decision
+// taken before an await carries the number it saw, so a completion that awaited across a newer pin leaves it alone.
+let advisorPins = 0
+/** The pin a /swarm:swarm command or skill load sets, which a turn that binds no run ends; returns its generation. */
+function pinAdvisor(): number {
   turnAdvisor = LATEST.opus
+  advisorRelease = false
+  return ++advisorPins
+}
+/** Takes back a pin whose load went stale, unless a newer /swarm:swarm has pinned again since. */
+function dropPin(pin: number): void {
+  if (!samePin(pin, advisorPins)) return
+  turnAdvisor = undefined
   advisorRelease = false
 }
 // The five later-phase references, read once at the skill's load, and the phases whose text a wake of this conversation
@@ -1189,6 +1201,11 @@ function dismiss($: EngineInterface): void {
   dismissals++
   // A conversation that starts here owes each phase's reference again: the one it read is not in this conversation.
   phaseTold = new Set<Phase>()
+  // Swarm's advisor pin goes with the conversation it was given to: a kill or a /clear leaves no part of it, and the
+  // requests of the conversation that replaced it carry its own advisor alone.
+  turnAdvisor = undefined
+  advisorRelease = false
+  advisorPins++
   // Off the session's list, not only hidden: a registered tool puts a section of its own in the system prompt.
   const tool = boardTool
   boardTool = undefined
@@ -6093,18 +6110,29 @@ export const register: Register = on => {
 
   // How a compaction the /compact command asked for ended (see `compactByCommand`); any other passes as it is.
   on('session.compact', async (_, e, next) => {
+    const sEpoch = sessionEpoch
     // The coordinator's own conversation compacted: the reference texts were part of what the summary replaced, so each
     // phase is owed its reference again — marked told, the next wake of that phase would tell it not to read the file.
-    if (e.agentId === undefined && e.trigger !== 'precompute') phaseTold = new Set<Phase>()
+    // Only a compaction that happened says that: one the host skipped, or one that failed, left the references in the
+    // conversation beside their marks, and a completion another session asked for is no word on this one's marks.
+    const summarised = (result: { readonly skip?: string }): void => {
+      if (e.agentId !== undefined || e.trigger === 'precompute' || result.skip !== undefined || sEpoch !== sessionEpoch) return
+      phaseTold = new Set<Phase>()
+    }
     const watched = commandCompaction
     // A member compacting its own transcript meanwhile is no answer to the coordinator's command, nor is the main
     // conversation's own precompute or auto compaction. The command's runs as `manual`, or as `plugin` if the host
     // names the caller: which of the two a plugin-run /compact reports is not seen yet, so both settle it.
-    if (!watched || e.agentId !== undefined || e.trigger === 'auto' || e.trigger === 'precompute') return next(e)
+    if (!watched || e.agentId !== undefined || e.trigger === 'auto' || e.trigger === 'precompute') {
+      const result = await next(e)
+      summarised(result)
+      return result
+    }
     watched.started = true
     try {
       const result = await next(e)
       watched.outcome = { skip: 'skip' in result ? result.skip : undefined }
+      summarised(result)
       return result
     } catch (error) {
       watched.outcome = { error: error instanceof Error ? error.message : String(error) }
@@ -6345,10 +6373,12 @@ export const register: Register = on => {
             owedCompaction = { epoch: sessionEpoch, tries: 0, isAsked: false }
           }
           if (sEpoch === sessionEpoch) {
+            const pin = advisorPins
             const dir = await read($, run)
             // A pin belongs to the turn that was given it: a coordinator turn that ends with no run bound — or with the
-            // run it had let go in it — leaves none for the next. One still bound speaks for itself at that boundary.
-            if (dir === '') advisorRelease = true
+            // run it had let go in it — leaves none for the next. One still bound speaks for itself at that boundary,
+            // and a /swarm:swarm that pinned again while the roster was read keeps the pin that turn is working from.
+            if (releasesPin(dir, pin, advisorPins)) advisorRelease = true
             await owesRunCompaction($, dir)
           }
         }
@@ -6546,11 +6576,15 @@ export const register: Register = on => {
       sawSwarmCommand = true
       // Pinned here, after the skill's own guards, and ahead of the run the turn may bind: a `bind` later in this turn
       // sets the advisor aside, and the request it changes so has already cached everything before it.
-      pinAdvisor()
+      const pin = pinAdvisor()
       const refs = await loadPhaseReferences($)
       // `invoke` takes the epoch when it is called, so it cannot tell a stale load from a fresh one: the check is here,
-      // and a /swarm-kill while the references were read leaves the run it killed closed and Swarm gone with it.
-      if (sEpoch !== sessionEpoch || dismissed !== dismissals) return next(e)
+      // and a /swarm-kill while the references were read leaves the run it killed closed and Swarm gone with it. The
+      // skill's text is not forwarded to the conversation that replaced it, and neither is the pin this load set.
+      if (sEpoch !== sessionEpoch || dismissed !== dismissals) {
+        dropPin(pin)
+        return { text: STALE_LOAD }
+      }
       phaseRefs = refs
       await invoke($)
     }
@@ -6671,11 +6705,15 @@ export const register: Register = on => {
       if (!killedRun && !NATIVE_TEAMS_FLAG.test(args)) {
         const sEpoch = sessionEpoch
         const dismissed = dismissals
-        pinAdvisor()
+        const pin = pinAdvisor()
         const refs = await loadPhaseReferences($)
         // A /clear or a kill while the references are read: none of this belongs to the conversation that replaced it,
-        // and the killed run is not revived by the load it began before (`killedRun` stays set for it).
-        if (sEpoch !== sessionEpoch || dismissed !== dismissals) return next(e)
+        // and the killed run is not revived by the load it began before (`killedRun` stays set for it). The pin this
+        // command set goes with the load, and the command answers with the note instead of running the skill.
+        if (sEpoch !== sessionEpoch || dismissed !== dismissals) {
+          dropPin(pin)
+          return { text: STALE_LOAD }
+        }
         phaseRefs = refs
       }
       killedRun = ''

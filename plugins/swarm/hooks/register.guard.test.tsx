@@ -2693,11 +2693,13 @@ test('a /swarm:swarm resume whose bind the board refuses arms no takeover for a 
   const read = (dir: string) => toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${dir}" read coordinator` })
   await $.command.run({ command: 'swarm:swarm', args: 'resume', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 80 } })
   await read(HELD)
-  expect(['refused resume binds', binds().length]).toEqual(['refused resume binds', 1])
-  expect(['refused resume takes over', binds()[0]?.includes('--takeover')]).toEqual(['refused resume takes over', true])
+  // The refused resume's own bind was the one the user asked for, and it carried the takeover.
+  expect(binds().length).toBe(1)
+  expect(binds()[0]).toContain('--takeover')
   await read(RESTING)
-  expect(['later bind', binds().length]).toEqual(['later bind', 2])
-  expect(['later bind takes over', binds()[1]?.includes('--takeover')]).toEqual(['later bind takes over', false])
+  // The bind after it is another run's, and the refusal left no licence for it.
+  expect(binds().length).toBe(2)
+  expect(binds()[1]).not.toContain('--takeover')
 })
 
 // Bug hunt 2026-12-12: the request was a flag, so a resume of the run this conversation already drove licensed the next
@@ -2717,20 +2719,20 @@ test('a resume of the run this conversation already drives takes no other run ov
   const read = (dir: string) => toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${dir}" read coordinator` })
   const resume = (args: string) => $.command.run({ command: 'swarm:swarm', args, origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 80 } })
   await read(MINE)
-  expect(['own run bind', binds().length]).toEqual(['own run bind', 1])
+  expect(binds().length).toBe(1)
   // The resume names the run this conversation drives: reading it binds nothing, and leaves no licence behind.
   await resume('resume mine-20261201-101010')
   await read(MINE)
-  expect(['own run read binds nothing', binds().length]).toEqual(['own run read binds nothing', 1])
+  expect(binds().length).toBe(1)
   // The next run read is another's: the resting run is bound without a takeover, which the board would have allowed.
   await read(RESTING)
-  expect(['other run bind', binds().length]).toEqual(['other run bind', 2])
-  expect(['other run takes over', binds()[1]?.includes('--takeover')]).toEqual(['other run takes over', false])
+  expect(binds().length).toBe(2)
+  expect(binds()[1]).not.toContain('--takeover')
   // An allowed control: a resume naming the run about to be read still takes that run over.
   await resume('resume next-20261203-101010')
   await read(NEXT)
-  expect(['named run bind', binds().length]).toEqual(['named run bind', 3])
-  expect(['named run takes over', binds()[2]?.includes('--takeover')]).toEqual(['named run takes over', true])
+  expect(binds().length).toBe(3)
+  expect(binds()[2]).toContain('--takeover')
 })
 
 test('/swarm-kill with no run driven from this conversation answers so and runs nothing', async ($, on) => {

@@ -142,7 +142,9 @@ export interface Mirrored { readonly text: string; readonly quiet: boolean; read
  * this module's own delivery. The board's `handback` field is no proof — a member's own `post --handback` sets it too
  * (board.py's `is_handback` names both) — and no field the board writes says who wrote the post, so the hooks record
  * the report posts they made themselves. A record lost with a plugin reload names the kept file again, which is the
- * safe way round: a pointer too many costs a read, a pointer missing costs the correction.
+ * safe way round: a pointer too many costs a read, a pointer missing costs the correction. The folder alone keys one
+ * run's posts, since it is never reissued: `new_run_folder` (board.py) mkdirs `<name>-<second>` and appends `x` on a
+ * collision, so a later run, a pruned one or a deleted one's folder included, is never given a path these hooks saw.
  */
 const hookPosts = new Map<string, Set<number>>()
 

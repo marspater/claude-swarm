@@ -54,6 +54,10 @@ RULES = (
     (r"(?:\.\./)*\.github/workflows/", ("selector",)),
     (r"", ("validate",)),  # skills, agents, the README: text the plugin loads
 )
+# The pure TypeScript tests, in one bun run: the host binary is not needed, and the workflow's plugin job runs the same
+# list (`selector` fails when the two drift, since a unit test the workflow never names proves nothing in CI).
+UNITS = ("hooks/units.test.ts", "hooks/graph.test.tsx", "hooks/advisor.test.ts", "hooks/phases.test.ts",
+         "hooks/handback.test.ts")
 LINT = r"(?:\.py|ruff\.toml)$"
 RUFF = "0.17.7"
 ORDER = ("selector", "lint", "types", "units", "validate", "host", "parity", "board", "verify")
@@ -496,6 +500,15 @@ def selector():
     strict_done = subprocess.run([sys.executable, "-B", os.path.abspath(__file__), "--all", "--strict", "--list"], cwd=ROOT, capture_output=True, text=True)
     if strict_done.returncode != 0 or [line.split(":")[0] for line in strict_done.stdout.split("\n") if line] != listed:
         wrong.append("--all --strict --list failed: %r%s" % (strict_done.stdout, strict_done.stderr))
+    # A unit test file the workflow's bun run does not name never runs in CI: a revert of what it proves merges green.
+    try:
+        with open(os.path.join(ROOT, "../../.github/workflows/swarm-checks.yml"), encoding="utf-8") as file:
+            bun = next((row for row in file.read().split("\n") if "bun test" in row), "")
+    except OSError:
+        bun = ""
+    unrun = [path for path in UNITS if path not in bun]
+    if unrun:
+        wrong.append("the workflow's bun test line runs no %s" % ", ".join(unrun))
     # Mixed modification + pure deletion hunk must fall back to running the whole module (None).
     orig_git = globals()["git"]
     try:
@@ -742,8 +755,7 @@ def main(argv):
             note = "; ".join(part for part in (drift[1] and "NOT the host's API: %s, so only validate checks the hooks against the host" % drift[1],
                                                written, drift[2]) if part)
         elif check == "units":
-            passed, output, took = command(["bun", "test", "hooks/units.test.ts", "hooks/graph.test.tsx",
-                                            "hooks/advisor.test.ts", "hooks/phases.test.ts", "hooks/handback.test.ts"])
+            passed, output, took = command(["bun", "test", *UNITS])
         elif binary is None:
             passed, output, took = False, "claude was not found on PATH or in the desktop app: this check did NOT run", 0.0
         elif check == "host":

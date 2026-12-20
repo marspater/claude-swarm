@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest, requestAdvisor } from './advisor'
+import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { LATEST } from './models'
 
 // The advisor pin of Phase 1 of the context-bounds plan, as the request handler combines it: `requestAdvisor` is the one
@@ -70,4 +70,16 @@ test('fable=none after a pinned Fable moves the advisor to Opus instead of takin
   const told: string[] = []
   filterAdvisor(adviser(FABLE), ['fable'], FABLE, undefined, undefined, model => { told.push(model) })
   expect(told).toEqual([OPUS])
+})
+
+test('a completion that awaited across a newer /swarm:swarm leaves its pin alone', () => {
+  // The turn's own pin generation with no run bound: the next turn start drops it.
+  expect(releasesPin('', 4, 4)).toBe(true)
+  // A `/swarm:swarm` typed while that completion read its roster pinned again: the newer pin is that turn's to end.
+  expect(releasesPin('', 4, 5)).toBe(false)
+  // A turn that ends with a run still bound releases nothing: the run speaks for itself at the boundary.
+  expect(releasesPin('/project/.swarm/demo-20261116-101010', 4, 4)).toBe(false)
+  // The stale load's release reads the same generation: a kill, a /clear or a newer pin moved past it, and it stays.
+  expect(samePin(4, 4)).toBe(true)
+  expect(samePin(4, 5)).toBe(false)
 })

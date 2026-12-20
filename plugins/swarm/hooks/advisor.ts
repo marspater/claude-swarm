@@ -137,3 +137,21 @@ export function advisorAtTurnStart(
   if (run !== undefined) return advisorPreference(run.limits)
   return release ? undefined : pin
 }
+
+/**
+ * Whether the pin generation a decision captured is still the conversation's own. `/swarm:swarm` counts one up for each
+ * pin it sets, and a kill or a /clear moves past the pins of the conversation it left; a decision taken before an await
+ * carries the number it saw, so what awaits it acts on that pin and no newer one.
+ */
+export function samePin(captured: number, current: number): boolean {
+  return captured === current
+}
+
+/**
+ * Whether a coordinator turn that ended leaves the pin for the next turn start to drop: with no run bound, and for the
+ * pin generation it captured. A `/swarm:swarm` typed while the completion read its roster has pinned again, and the
+ * turn that follows is that invocation's — its pin stays until that turn itself ends with no run bound.
+ */
+export function releasesPin(dir: string, captured: number, current: number): boolean {
+  return dir === '' && samePin(captured, current)
+}
