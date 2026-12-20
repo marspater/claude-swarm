@@ -1394,10 +1394,12 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "adv", "profile=architect", "writes=0", "consult=1")
         out_des = run(d, "ready", "des", "--ask", stdin="Spec ready.\nQuestion for @ui: wire the button?")
         # the member the READY asks hears at once; the verifier hears when the last worker is ready
-        assert "@ui" in out_des and "@v" not in out_des, out_des
+        assert "@ui" in out_des, out_des
+        assert "@v" not in out_des, out_des
         assert "@v" in run(d, "ready", "ui", stdin="Button wired.")
         out_adv = run(d, "ready", "adv", stdin="Advice ready")
-        assert "@v" not in out_adv and "@coordinator" in out_adv
+        assert "@v" not in out_adv, out_adv
+        assert "@coordinator" in out_adv, out_adv
 
     def test_blocked_skips_ready_dep_and_flags_ignored(self):
         d = self.init_run()
@@ -3323,6 +3325,15 @@ class BoardRegressions(unittest.TestCase):
         assert "ended with 2 charge(s)" not in report, report
         assert "ended with 1 charge(s) no step of the run reported, 1,240 tokens in all" in report, report
 
+    def test_an_end_charge_takes_a_tools_detail_with_the_mark_after_it(self):
+        # The retried end report the hooks send carries both: the tools detail, then `end=1` last.
+        d = self.init_run()
+        run(d, "account", "%064x" % 1, "coordinator", "1240", "user:10,1200,2400,12", "claude-sonnet-5-5",
+            "tools=Bash:1:30", "end=1")
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            report = f.read()
+        assert "ended with 1 charge(s) no step of the run reported, 1,240 tokens in all" in report, report
+
     def test_a_record_before_the_mark_is_read_by_the_charge_that_named_no_model(self):
         # A run recorded before the hooks marked their end charge: the missing model is what 0.6.4's Models reads it by.
         d = self.init_run()
@@ -3330,8 +3341,9 @@ class BoardRegressions(unittest.TestCase):
         run(d, "account", "%064x" % 2, "coordinator", "1240", "user:10,1200,2400,12")
         with open(run(d, "export").strip(), encoding="utf-8") as f:
             report = f.read()
-        assert ("Before the run: the coordinator's first turn carries 1 charge(s) with no model id, 1,240 tokens in all"
-                in report), report
+        assert "Before the run:" not in report, report
+        assert ("Coordinator's first turn: 1 charge(s) with no model id, 1,240 tokens in all — a record from before the "
+                "end mark, so the charge may be planning before `init` or work inside the turn" in report), report
 
     def test_a_run_whose_coordinator_named_every_model_says_nothing_about_spending_before_it(self):
         d = self.init_run()
@@ -7406,6 +7418,7 @@ class DetachedChecks(unittest.TestCase):
         # The log it fails there with is named, beside the candidate's own.
         failed = table(d)["check"]["results"][0]
         assert failed["reason"] == "failing-before", failed
+        assert failed["start_same"] is True, failed
         assert failed["start_log"] == failed["log"].replace(".log", "-base.log"), failed
         assert os.path.isfile(failed["start_log"]), failed
         assert "the start commit fails it the same way: log" in routed[0]["text"], routed[0]["text"]
@@ -7459,8 +7472,55 @@ class DetachedChecks(unittest.TestCase):
         assert "not the same on the start commit: it fails on the base" in routed[0]["text"], routed[0]["text"]
         assert "with other output (log:" in routed[0]["text"], routed[0]["text"]
         failed = table(d)["check"]["results"][0]
-        assert failed["reason"] == "exit" and "start_why" in failed, failed
+        assert failed["reason"] == "exit", failed
+        assert "start_why" in failed, failed
         assert "start_log" not in failed, failed
+
+    def test_the_start_commits_log_is_no_evidence_unless_the_two_failures_were_compared(self):
+        # verify.py's `settle` reads the start record, which knows a command's exit and never which test failed: the same
+        # command can fail on another test on each side. Only a compared failure carries `start_same`.
+        module = board_module()
+        assert module.sameness_measured([]) is False
+        assert module.sameness_measured([{"reason": "failing-before", "start_log": "/run/f-base.log"}]) is False
+        assert module.sameness_measured([{"reason": "failing-before", "start_log": "/run/f-base.log", "start_same": True}])
+        assert module.sameness_measured([{"reason": "failing-before", "start_log": "/run/f-base.log", "start_same": True},
+                                         {"reason": "exit"}]) is False
+
+    def test_a_start_log_says_how_far_the_start_commits_run_was_compared(self):
+        # `start_same` is set only by a comparison of the two runs' output; a log that the start record supplied says
+        # the command failed there and nothing about the test that failed, and the post must not say more than that.
+        module = board_module()
+        assert module.start_note({"start_log": "/run/f-base.log", "start_same": True}) == \
+            " (the start commit fails it the same way: log /run/f-base.log)"
+        assert module.start_note({"start_log": "/run/f-base.log"}) == \
+            " (the same command failed on the start commit: log /run/f-base.log)"
+        assert module.start_note({"start_why": "it passes on the base abc123"}) == \
+            " (not the same on the start commit: it passes on the base abc123)"
+        assert module.start_note({}) == ""
+
+    def test_a_check_naming_the_project_by_an_absolute_path_is_never_measured_on_the_base(self):
+        # `sh -c '... /project/a.py ...'` still names the user's folder from a checkout of the start commit: the replay
+        # would run the candidate's own files and compare them with themselves, which reads as "the same way" whatever
+        # the change did. Nothing is measured, and the coordinator hears the failure as it always did.
+        d, project, _git = self._git_project()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        absolute = "sh -c 'echo FAILED %s/a.py:1; exit 1'" % os.path.realpath(project)
+        self._prepare(d, project, "shared", "--check", absolute)
+        self._check(d, "queued")
+        self._waiter(d)
+        routed = [p for p in board_posts(d) if p.get("route")]
+        assert len(routed) == 1, routed
+        assert routed[0]["route"] != "failing-before", routed
+        assert "they fail the same way" not in routed[0]["text"], routed[0]["text"]
+        assert "by an absolute path" in routed[0]["text"], routed[0]["text"]
+        failed = table(d)["check"]["results"][0]
+        assert "start_why" in failed, failed
+        assert "start_log" not in failed, failed
+        state = saved(d)
+        occasion = {"on": "post", "post": routed[0], "consult": False, "ceiling": False, "policy": state["policy"]}
+        assert board_module().wakes_coordinator(occasion) == "route", routed[0]
 
     def test_a_failure_that_failed_before_or_has_an_owner_is_not_run_again(self):
         sys.path.insert(0, os.path.dirname(BOARD))

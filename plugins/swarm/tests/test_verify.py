@@ -4173,6 +4173,27 @@ class BaselineDiff(unittest.TestCase):
         finally:
             sys.path.remove(str(SCRIPTS))
 
+    def test_a_command_naming_the_project_absolutely_is_no_comparison_on_the_base(self):
+        # The base replay runs the command as written in a checkout of the base commit: an absolute path into the
+        # user's folder still points there, so the replay would run the candidate's own files and judge them with
+        # themselves. The comparison is refused instead, and the post says why.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        project = Path(temp.name).resolve()
+        typed = Path(temp.name)  # the folder as a shell on this Mac spells it, which may not be its real path
+        sys.path.insert(0, str(SCRIPTS))
+        try:
+            import verify
+            assert verify.names_project("python3 %s/check.py" % project, project)
+            assert verify.names_project("python3 %s/check.py --strict" % project, project)
+            assert verify.names_project('sh -c "xcodebuild -project %s/App.xcodeproj"' % project, project)
+            assert verify.names_project("python3 %s/check.py" % typed, typed)
+            assert not verify.names_project("python3 check.py --strict", project)
+            assert not verify.names_project("python3 %s2/check.py" % project, project)
+            assert not verify.names_project("python3 %sApp/check.py" % project, project)
+        finally:
+            sys.path.remove(str(SCRIPTS))
+
     def test_stale_baseline_dir_does_not_block_baseline_diff_retry(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

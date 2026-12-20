@@ -2495,13 +2495,30 @@ def replay_on_base(ran, asked, verdicts, run_base, printed, short):
             verdicts[index] = base_verdict(returncode, on_base, overran, here, there, short, base_log)
 
 
+def names_project(command, project):
+    """Whether COMMAND names PROJECT's own folder by an absolute path. The base replay runs the command as written in a
+    checkout of the base commit, so such a path still points at the user's folder: the base would run the candidate's
+    files and be compared with itself. The caller refuses the comparison instead."""
+    for form in {str(project), str(Path(project).resolve())}:
+        if not form:
+            continue  # an empty form is found in every command
+        at = command.find(form)
+        while at >= 0:
+            after = at + len(form)
+            if after == len(command) or not (command[after].isalnum() or command[after] in "._-"):
+                return True
+            at = command.find(form, at + 1)
+    return False
+
+
 def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_output, on_start=None):
     """{index in RAN: (whether that failed check fails on the candidate's base in the same way, why)}. RAN is every
     check as it ended here: (command, exit code, log). The base runs them once, in order, up to the last one in
     question, so what an earlier check sets up is there on both sides. The same exit code is not enough: the candidate
     may hold the old failure and a new one, so only identical failure output is waived, and a check with unstable or
     no output stays failed. Once a check ends or prints otherwise on the base the two runs are no longer set up alike,
-    and nothing after it is waived."""
+    and nothing after it is waived. A check that names PROJECT by an absolute path is judged false outright: the replay
+    would run the candidate's own files and compare it with itself."""
     ran = ran[:next((index for index, (_, code, _) in enumerate(ran) if code is None), len(ran))]
     verdicts = unjudgeable_verdicts(ran)
     asked = [index for index, (_, returncode, _) in enumerate(ran) if returncode and index not in verdicts]
@@ -2514,6 +2531,10 @@ def same_on_base(run, project, candidate, ran, timeout, deadline, candidate_outp
         return {**verdicts, **dict.fromkeys(asked, (False, "the base could not be read: %s" % error))}
     if inputs:
         why = "the candidate changes %s, so the base runs with other dependencies" % ", ".join(inputs)
+        return {**verdicts, **dict.fromkeys(asked, (False, why))}
+    if any(names_project(ran[index][0], project) for index in asked):
+        why = ("the check names %s by an absolute path, so the base would run the candidate's own files: give it a "
+               "path relative to the folder it runs in" % project)
         return {**verdicts, **dict.fromkeys(asked, (False, why))}
     short = base[:12]
     with tempfile.TemporaryDirectory(dir=run, prefix=f"baseline-{candidate['candidate']}-") as base_dir, \
@@ -2572,7 +2593,8 @@ def unattributed(run, candidate, failing):
 
 def same_on_start(run, project, candidate, results, timeout, deadline, output_dir, on_start=None):
     """Mark each failed result of RESULTS that fails the same way on the start commit `failing-before`, with that
-    commit's log, or the reason it could not be judged (`start_why`).
+    commit's log and `start_same` (the two outputs were compared, which is what lets the route post say so and wake
+    nobody), or the reason it could not be judged (`start_why`).
 
     Only a failure no worker's change explains is measured: one a worker's file names goes back to that worker as it
     stands. The start commit is measured as `--baseline-diff` measures a candidate's base (`same_on_base`, in a
@@ -2593,6 +2615,7 @@ def same_on_start(run, project, candidate, results, timeout, deadline, output_di
         same, why = verdicts.get(at, (False, ""))
         if same and result.get("log"):
             result["reason"], result["start_log"] = "failing-before", str(base_log_of(Path(result["log"])))
+            result["start_same"] = True
         elif why:
             result["start_why"] = why
 
@@ -3755,7 +3778,11 @@ def interrupted(number, _frame):
 
 def settle(results, verdicts, before):
     """Mark each failed result the baseline waived (VERDICTS, as `same_on_base` gives them), or that failed on the
-    starting commit too (BEFORE, as `started_failing` gives it), as `test` tells them apart."""
+    starting commit too (BEFORE, as `started_failing` gives it), as `test` tells them apart.
+
+    BEFORE is read off the start record, which knows the command and its exit, never which test failed: `start_log`
+    here says the same command failed there, not that it failed the same way, so it carries no `start_same` and the
+    board's route post treats it as unmeasured (one that was compared sets `start_same` in `same_on_start`)."""
     for index, result in enumerate(results):
         if result["reason"] not in ("exit", "signal", "cannot-run"):
             continue

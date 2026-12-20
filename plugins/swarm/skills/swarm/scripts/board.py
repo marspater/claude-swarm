@@ -687,6 +687,27 @@ FAILING = ("exit", "signal", "output-limit", "failing-before")  # a result that 
 # A route whose post the coordinator reads when it next acts, and is not woken for: the failure is the start commit's,
 # not the candidate's, so a turn spent on it decides nothing (seen live: 135k tokens to learn that).
 NO_WAKE_ROUTES = ("failing-before",)
+
+
+def start_note(entry):
+    """What a failed check's run on the start commit said: the log it fails there the same way with (a compared
+    failure), the log of a run that only shows the same command failing there (the start record's word), or why it
+    could not be judged there."""
+    if entry.get("start_log") and entry.get("start_same"):
+        return " (the start commit fails it the same way: log %s)" % entry["start_log"]
+    if entry.get("start_log"):
+        return " (the same command failed on the start commit: log %s)" % entry["start_log"]
+    if entry.get("start_why"):
+        return " (not the same on the start commit: %s)" % entry["start_why"]
+    return ""
+
+
+def sameness_measured(failing):
+    """Whether every failed check was compared with the start commit and failed there the same way: what lets the route
+    say so and wake nobody. A `start_log` that came from the start record (`verify.py`'s `settle`) only says the same
+    command failed there, and one command can fail on another test on each side, so it is no such evidence: that
+    failure routes as it did."""
+    return bool(failing) and all(one.get("start_same") for one in failing)
 UNPOSTED = ("killed", "superseded")  # ends the board itself caused: whoever caused them knows
 NO_RECOVERY = {"checks", "event", "account", "stats", "tail", "plan"}
 STOP_WAIT_S, STOP_POLL_S = 5, 0.1
@@ -4288,7 +4309,8 @@ def pre_run_line(log):
     which is exactly the part of the turn no step of it reported, and so where the planning done before `init`
     opened the run is billed. Bounded to the first turn — a later turn's end was spent inside the run — and silent
     when that turn's end reported nothing. A record from before the hooks marked their end charge names no model for
-    it, which is how 0.6.4's Models section reads such a charge, so that is the fallback."""
+    it, which is how 0.6.4's Models section reads such a charge, so that is the fallback — described as a first-turn
+    charge of unknown timing, never as planning before the run, which nothing in that record says."""
     first = []
     for entry in log:
         if entry["kind"] == "coordinator-turn":
@@ -4302,11 +4324,12 @@ def pre_run_line(log):
     if not spent:
         return []
     if marked[0].get("end"):
-        what = "the coordinator's first turn ended with %d charge(s) no step of the run reported" % len(marked)
-    else:
-        what = "the coordinator's first turn carries %d charge(s) with no model id" % len(marked)
-    return ["Before the run: %s, %s tokens in all — the planning it did before `init` opened the run. Counted once, "
-            "in the rows above." % (what, f"{spent:,}"), ""]
+        what = "Before the run: the coordinator's first turn ended with %d charge(s) no step of the run reported" % len(marked)
+        why = "the planning it did before `init` opened the run"
+    else:  # the start record does not say when in that turn it was spent, and the wording must not either
+        what = "Coordinator's first turn: %d charge(s) with no model id" % len(marked)
+        why = "a record from before the end mark, so the charge may be planning before `init` or work inside the turn"
+    return ["%s, %s tokens in all — %s. Counted once, in the rows above." % (what, f"{spent:,}", why), ""]
 
 
 def peeked_line(through: int, new: int, remaining: int) -> str:
@@ -5947,19 +5970,10 @@ def main(argv):
                 return " (log unreadable)"  # said, so a missing pointer is not read as a log with no failing line
             return " (lines %s)" % ", ".join(str(n) for n, _ in hits) if hits else ""
 
-        def start_note(entry):
-            """What a failed check's run on the start commit said: the log it fails there too with, or why it could not
-            be judged there."""
-            if entry.get("start_log"):
-                return " (the start commit fails it the same way: log %s)" % entry["start_log"]
-            if entry.get("start_why"):
-                return " (not the same on the start commit: %s)" % entry["start_why"]
-            return ""
-
         def route_post(table, mark):
             """A code failure, sent to the one worker whose change the logs name, else to the coordinator."""
             failing = [one for one in table["check"].get("results") or [] if isinstance(one, dict) and one.get("reason") in FAILING]
-            if failing and all(one.get("start_log") for one in failing):
+            if sameness_measured(failing):
                 return start_post(table, mark, failing)
             owner, why, files = route_of(d, table, failing, posts)
             owner = owner and successor(owner, members)
