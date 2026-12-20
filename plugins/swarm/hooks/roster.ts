@@ -209,27 +209,34 @@ export function wakesCoordinator(occasion: WakeOccasion): string | null {
   return null
 }
 
-// Attention items `idleComplete` may see and still call a run done: the two that only tell of a state, and the
-// coordinator's own review of a report already on the board (board.py ASKING). A review item is advisory, and
-// `attention()` appends one for every member whose latest post is a FINDING with no later post clearing it, so reading
-// the plan's "no non-INFORMATIONAL item" literally would leave this false on the very run it was written from.
-const ASKING: ReadonlySet<string> = new Set(['spend', 'heavy', 'review'])
+// Attention items `idleComplete` may see and still call a run done: the items that ask nothing of anyone, which are the
+// two that only tell of a state and the coordinator's own review of a report already on the board (board.py
+// ASKS_NOTHING). A review item is advisory, and `attention()` appends one for every member whose latest post is a
+// FINDING with no later post clearing it, so reading the plan's "no non-INFORMATIONAL item" literally would leave this
+// false on the very run it was written from.
+const ASKS_NOTHING: ReadonlySet<string> = new Set(['spend', 'heavy', 'review'])
 // The post kinds that hold a member's report in its own words, and the heading a hand-back written before 0.4.12 is
-// known by, that board holding no `ask` field (board.py own_report).
+// known by, that board holding no `ask` field (board.py REPORT_KINDS, which own_report, open_gaps and idle_complete
+// all read a member's newest statement through).
 const REPORT_KINDS: ReadonlySet<string> = new Set(['finding', 'ready', 'revise'])
 const HANDBACK_MARK = 'HAND-BACK'
 
 /** A roster entry as `idleComplete` reads it, each field kept only in its own shape. */
 type IdleMember = { readonly role?: string; readonly profile?: string; readonly writes?: string; readonly consult?: string;
-  readonly killed?: string; readonly ceiling?: string; readonly replaced_by?: string; readonly assigned_at?: number }
+  readonly killed?: string | boolean | number; readonly ceiling?: string; readonly replaced_by?: string;
+  readonly assigned_at?: number }
 
 /** A post as `idleComplete` reads it. */
 type IdlePost = Pick<Post, 'seq' | 'agent' | 'to' | 'kind' | 'handback' | 'ask' | 'text' | 'uncovered' | 're'>
 
 const textOf = (value: unknown): string | undefined => typeof value === 'string' ? value : undefined
+// A roster flag as both sides read it, board.py's `not member.get(key)`: a hand-edited roster says `true` where the
+// board writes `"1"`, and either is the flag set (or, for `0` and `false`, not set).
+const flagOf = (value: unknown): string | boolean | number | undefined =>
+  typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number' ? value : undefined
 const idleMemberOf = (value: unknown): IdleMember | undefined => isRecord(value)
   ? { role: textOf(value.role), profile: textOf(value.profile), writes: textOf(value.writes), consult: textOf(value.consult),
-    killed: textOf(value.killed), ceiling: textOf(value.ceiling), replaced_by: textOf(value.replaced_by),
+    killed: flagOf(value.killed), ceiling: textOf(value.ceiling), replaced_by: textOf(value.replaced_by),
     assigned_at: typeof value.assigned_at === 'number' ? value.assigned_at : undefined }
   : undefined
 
@@ -273,12 +280,19 @@ const openGapStatements = (members: Readonly<Record<string, IdleMember>>, posts:
   Object.entries(members).flatMap(([name, member]) => {
     if (!member.ceiling || coveredBy(members, posts, name)) return []
     const newest = newestStatement(member, posts.filter(post => post.agent === name))
-    return [{ name, point: newest?.seq ?? newestPost(member, posts, name) }]
+    return [{ name, point: newest?.seq ?? answerPoint(member, posts, name) }]
   })
 
-/** The number of NAME's newest post, 0 when it has none: a hand-back closing a scope carries no number of its own. */
-const newestPost = (member: IdleMember, posts: readonly IdlePost[], name: string): number =>
-  assignedTo(member, posts.filter(post => post.agent === name)).reduce((last, post) => Math.max(last, post.seq), 0)
+/**
+ * The number a coordinator's answer to NAME's statement-less gap must come after: NAME's newest post on MEMBER's
+ * current assignment, else the change of assignment itself (board.py answer_point). A member that says nothing about
+ * the scope has no statement to answer, so the word that set the scope answers nothing either: only a coordinator post
+ * after the change is it steering this scope.
+ */
+const answerPoint = (member: IdleMember, posts: readonly IdlePost[], name: string): number => {
+  const start = typeof member.assigned_at === 'number' && member.assigned_at > 0 ? member.assigned_at : 0
+  return assignedTo(member, posts.filter(post => post.agent === name)).reduce((last, post) => Math.max(last, post.seq), start)
+}
 
 /** MEMBER's newest statement on its current assignment: what says whether its scope is finished. */
 const newestStatement = (member: IdleMember, mine: readonly IdlePost[]): IdlePost | undefined =>
@@ -316,7 +330,7 @@ export function idleComplete(
   landed: boolean,
 ): boolean {
   if (landed || Boolean(state.closed) || hasPendingMilestones(state)) return false
-  if (items.some(item => !ASKING.has(item.kind))) return false
+  if (items.some(item => !ASKS_NOTHING.has(item.kind))) return false
   const active = entriesOf(isRecord(state.members) ? state.members : undefined).flatMap(([name, raw]) => {
     const member = name === 'coordinator' ? undefined : idleMemberOf(raw)
     return member === undefined || member.killed ? [] : [{ name, member }]
@@ -328,12 +342,14 @@ export function idleComplete(
     return member === undefined ? [] : [{ name, member }]
   })
   if (hasUnaddressedGap(Object.fromEntries(roster.map(({ name, member }) => [name, member])), posts)) return false
-  // Its newest statement since the coordinator last asked it something: a follow-up posted after it is still owed, a
-  // REVISE there has withdrawn the work, and a hand-back after an older READY is the later word.
-  return active.every(({ name }) => {
+  // Its newest statement of its current assignment since the coordinator last asked it something: a follow-up posted
+  // after it is still owed, a REVISE there has withdrawn the work, and a hand-back after an older READY is the later
+  // word. An assignment change that posts no withdrawal leaves the old hand-back on the board, and it says nothing
+  // about the new scope.
+  return active.every(({ name, member }) => {
     const asked = posts.filter(post => post.agent === 'coordinator' && post.to.includes(name))
       .reduce((last, post) => Math.max(last, post.seq), 0)
-    const said = posts.filter(post => post.agent === name && post.seq > asked).filter(isStatement)
+    const said = assignedTo(member, posts.filter(post => post.agent === name && post.seq > asked)).filter(isStatement)
     return said.length > 0 && said[said.length - 1]?.kind !== 'revise'
   })
 }

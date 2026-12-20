@@ -9171,6 +9171,24 @@ class M2BoardTests(unittest.TestCase):
         idle, rests, quiet = self._settles(d)
         assert (idle, rests, isinstance(quiet, dict)) == (False, False, True), (idle, rests, quiet)
 
+    def test_an_idle_complete_run_is_no_takeover(self):
+        # `bind --takeover` follows resting() alone: an idle-complete run is one nothing is left to do in, not one a
+        # new conversation has a reason to take, and taking it must not resurrect the quiet gate that says so.
+        d, _, _ = self._git_project()
+        for who in ("ab", "cd"):
+            run(d, "member", who, "profile=investigator")
+        run(d, "ready", "ab", stdin="FINDING one")
+        run(d, "ready", "cd", stdin="FINDING two")
+        run(d, "read", "coordinator")
+        run(d, "bind", "a" * 64)
+        assert self._settles(d) == (True, False, None), self._settles(d)
+        code, _, err = engine.board(d, "bind", "b" * 64, "--takeover")
+        assert code, err
+        assert "another conversation owns this run" in err, err
+        assert saved(d)["binding"] == "a" * 64, saved(d)["binding"]
+        # the refusal changed nothing: still idle-complete, still no idle wake owed
+        assert self._settles(d) == (True, False, None), self._settles(d)
+
     def test_a_run_owed_work_or_a_report_is_not_idle_complete(self):
         d, _, _ = self._git_project()
         for who in ("ab", "cd"):
@@ -9260,8 +9278,11 @@ class M2BoardTests(unittest.TestCase):
                  {"seq": 4, "agent": "cd", "to": ["coordinator"], "kind": "finding", "text": "FINDING two"}]
         # answering a post from before the assignment leaves the scope open
         assert board.idle_complete({"members": members}, posts, [], False) is False
-        # naming the member answers it, though no statement of its current assignment gives a number
+        # the word that set the new scope is no answer either: the scope changed at seq 3, and that is the boundary
         posts[2]["to"] = ["ab"]
+        assert board.idle_complete({"members": members}, posts, [], False) is False
+        # a coordinator post after the change answers it, though no statement of its current assignment gives a number
+        posts.append({"seq": 5, "agent": "coordinator", "to": ["ab"], "ask": False, "text": "@ab that scope is dropped"})
         assert board.idle_complete({"members": members}, posts, [], False) is True
 
     def test_the_report_after_the_coordinator_s_word_is_the_one_that_counts(self):
@@ -9275,6 +9296,62 @@ class M2BoardTests(unittest.TestCase):
         run(d, "post", "ab", "--no-ask", "--handback", stdin="the cache is cold on start")
         run(d, "read", "coordinator")
         assert self._settles(d)[0] is True, self._settles(d)
+
+    def test_a_hand_back_from_an_earlier_assignment_is_no_report_of_the_new_scope(self):
+        # 2026-12-20: a new `owns=` sets `assigned_at`, and with no READY or FINDING before it to withdraw the board
+        # posts no revise, so the old hand-back stood as the member's word on a scope it had not reported on. A brief
+        # change is a change of assignment too: the same run, posted nothing, must not read as done either.
+        d, _, _ = self._git_project()
+        run(d, "member", "ab", "profile=investigator", "owns=cache")
+        run(d, "read", "ab")
+        run(d, "post", "ab", "--no-ask", "--handback", stdin="the cache is cold on start")
+        run(d, "read", "coordinator")
+        assert self._settles(d)[0] is True, self._settles(d)
+        run(d, "member", "ab", "owns=settings")
+        assert saved(d)["members"]["ab"]["assigned_at"] == len(board_posts(d)), saved(d)["members"]["ab"]
+        idle, _, quiet = self._settles(d)
+        assert idle is False, (idle, self._settles(d))
+        assert isinstance(quiet, dict), self._settles(d)  # the idle wake that notices the unreported scope
+        # a report on the new scope finishes it
+        run(d, "read", "ab")
+        run(d, "ready", "ab", stdin="READY\nthe settings are read")
+        run(d, "read", "coordinator")
+        assert self._settles(d)[0] is True, self._settles(d)
+
+    def test_a_brief_before_the_assignment_answers_no_gap(self):
+        # 2026-12-20: the reply point fell back to 0, so any coordinator post ever addressed to a ceiling-stopped
+        # member answered its gap, its own brief among them, and the idle wake that would notice never came.
+        board = engine.board_module()
+        members = {"coordinator": {"role": "coordinator"},
+                   "ab": {"role": "worker", "profile": "investigator", "ceiling": "1", "killed": "1", "assigned_at": 3},
+                   "cd": {"role": "worker", "profile": "investigator"}}
+        posts = [{"seq": 1, "agent": "ab", "to": ["coordinator"], "kind": "ready", "ask": False, "text": "READY old"},
+                 {"seq": 2, "agent": "coordinator", "to": ["ab"], "ask": False, "text": "@ab the cache is yours"},
+                 {"seq": 3, "agent": "coordinator", "to": ["ab"], "ask": False, "text": "@ab and the settings too"},
+                 {"seq": 4, "agent": "cd", "to": ["coordinator"], "kind": "finding", "text": "FINDING two"}]
+        assert board.unaddressed_gaps(members, posts) == [("ab", None)], board.unaddressed_gaps(members, posts)
+        assert board.idle_complete({"members": members}, posts, [], False) is False
+        # a word after the change of assignment is the coordinator steering this scope, and the run may fall quiet
+        posts.append({"seq": 5, "agent": "coordinator", "to": ["ab"], "ask": False, "text": "@ab drop settings"})
+        assert board.unaddressed_gaps(members, posts) == []
+        assert board.idle_complete({"members": members}, posts, [], False) is True
+
+    def test_a_hand_edited_roster_entry_is_read_past_not_crashed_on(self):
+        # 2026-12-20: an entry that is no object crashed `idle_complete` here and was read past by the hooks, so the
+        # two sides disagreed on a hand-edited roster; `killed: true`, which an editor writes, was skipped there and
+        # read as retired here. Both sides now read past an unreadable entry and take either shape of the flag.
+        board = engine.board_module()
+        reported = [{"seq": 1, "agent": "cd", "to": ["coordinator"], "kind": "finding", "text": "FINDING two"}]
+        members = {"coordinator": {"role": "coordinator"},
+                   "ab": {"role": "worker", "profile": "investigator"},
+                   "cd": {"role": "worker", "profile": "investigator"},
+                   "zz": "a hand edit, not a member"}
+        assert board.idle_complete({"members": members}, reported, [], False) is False  # ab silent, zz read past
+        assert board.unaddressed_gaps(members, reported) == []
+        members["ab"]["killed"] = True
+        assert board.idle_complete({"members": members}, reported, [], False) is True  # a retired member owes nothing
+        members["ab"]["killed"] = False  # an editor's `false`: an unretired member, and silent
+        assert board.idle_complete({"members": members}, reported, [], False) is False
 
     def test_a_new_run_is_the_users_to_close(self):
         with tempfile.TemporaryDirectory() as t:
