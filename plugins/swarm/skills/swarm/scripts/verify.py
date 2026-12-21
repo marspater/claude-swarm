@@ -1517,12 +1517,24 @@ def pass_filed(run, candidate):
     past the newest input and the newest rejection, so an obsolete pass is no reason to keep the result from the
     verifier that renews it."""
     by = candidate.get("verified_by")
-    spec = (candidate.get("candidate"), candidate.get("commit") or candidate.get("digest"))
     state, posts = load(run, repair=False)
     cutoff = verdict_cutoff(state, posts, candidate)
-    return any(p.get("outcome") == "pass" and p.get("agent") == by and p["seq"] > cutoff
-               and (p.get("candidate"), p.get("digest")) == spec
-               for p in posts)
+    return any(p["seq"] > cutoff and files_pass(p, state["members"], by, candidate) for p in posts)
+
+
+def files_pass(post, members, verifier, candidate):
+    """Whether POST is VERIFIER's verdict filing CANDIDATE's pass, as `accept` reads one: its single matcher, so a pass
+    the successor may claim is never one acceptance already has, and the other way round. A verdict action records the
+    candidate and its commit or digest; a post from before 0.4.12 carried them as `VERIFIED <id> <commit or digest>` on
+    its first line."""
+    if post.get("agent") != verifier or verdict_word(post, members) != "VERIFIED":
+        return False
+    identifier = candidate.get("candidate")
+    digest = candidate.get("commit") or candidate.get("digest")
+    if "outcome" in post:
+        return (post.get("candidate"), post.get("digest")) == (identifier, digest)
+    line = f"VERIFIED {identifier} {digest}"
+    return bool(re.search(rf"(?<!\w){re.escape(line)}(?!\w)", post["text"].split("\n")[0]))
 
 
 def verdict_cutoff(state, posts, candidate):
@@ -4853,15 +4865,7 @@ def _accept_locked(run, project, identifier):
     verifier = candidate["verified_by"]
     expected_line = f"VERIFIED {identifier} {candidate.get('commit') or candidate.get('digest')}"
     cutoff_seq = verdict_cutoff(state, posts, candidate)
-    # A verdict action's pass records the candidate and its commit or digest; an older post carried them as its line.
-    if not any(
-        p["seq"] > cutoff_seq
-        and p["agent"] == verifier
-        and verdict_word(p, state["members"]) == "VERIFIED"
-        and ((p.get("candidate"), p.get("digest")) == (identifier, candidate.get("commit") or candidate.get("digest"))
-             if "outcome" in p else re.search(rf"(?<!\w){re.escape(expected_line)}(?!\w)", p["text"].split("\n")[0]))
-        for p in posts
-    ):
+    if not any(p["seq"] > cutoff_seq and files_pass(p, state["members"], verifier, candidate) for p in posts):
         raise ValueError(f"@{verifier} has not posted {expected_line} on the board")
     guidance = None
     if candidate["mode"] == "isolated":
