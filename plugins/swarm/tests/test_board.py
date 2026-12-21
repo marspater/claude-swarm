@@ -9994,7 +9994,8 @@ class M3BoardTests(unittest.TestCase):
         run(at, "limit", "compact_at=off")
         assert saved(at)["policy"].get("compact_at") in (None, "")
         code, _, err = engine.board(at, "limit", "compact_at=1234")
-        assert code != 0 and "compact_at is a token count of 10000 to 9999999, or off" in err, err
+        assert code != 0, err
+        assert "compact_at is a token count of 10000 to 9999999, or off" in err, err
         assert board_module().policy_of({"policy": {"compact_at": "099999"}})["compact_at"] == ""
         # With records off, a replace keeps the brief as it was before them: bare findings, no record, no folder.
         d = self._init("detached_checks=off", "handover=off")

@@ -3448,8 +3448,12 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
   const pendingWhy = waiting()
   if (pendingWhy) {
     const now = await $.clock.now()
-    const from = compactionHeld?.epoch === epoch && compactionHeld.dir === dir
-      ? compactionHeld : (compactionHeld = { epoch, dir, turns: coordinatorTurnsEnded, at: now })
+    let from = compactionHeld
+    if (from?.epoch !== epoch || from.dir !== dir) {
+      const deferral = { epoch, dir, turns: coordinatorTurnsEnded, at: now }
+      compactionHeld = deferral
+      from = deferral
+    }
     if (coordinatorTurnsEnded - from.turns < COMPACTION_DEFER_TURNS && now - from.at < COMPACTION_DEFER_MS) {
       decided({ stage: Stage.notOwed, why: pendingWhy, held, least })
       return false
