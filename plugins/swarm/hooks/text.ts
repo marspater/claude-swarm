@@ -619,6 +619,10 @@ const NOT_TOOL_NAME = /[^A-Za-z0-9_-]/g
 // the next page. Matches "\npeeked through=12 new=2 remaining=0\n"; rejects "\npeeked through=12\n" and one with more after it.
 // https://regex101.com/?flavor=javascript&regex=%5Cnpeeked%20through%3D(%3F%3Cthrough%3E%5Cd%7B1%2C9%7D)%20new%3D(%3F%3Cshown%3E%5Cd%7B1%2C9%7D)%20remaining%3D(%3F%3Cremaining%3E%5Cd%7B1%2C9%7D)%5Cn%24&testString=page%0Apeeked%20through%3D12%20new%3D2%20remaining%3D0%0A
 export const PEEKED = /\npeeked through=(?<through>\d{1,9}) new=(?<shown>\d{1,9}) remaining=(?<remaining>\d{1,9})\n$/
+// The `next:` line a read's attention block ends with (board.py next_action_text): the one decision the coordinator
+// has this turn, written from attention's own items, so a wake that still lands needs no page read. It is the page's
+// LAST line, and must be: a member's post could otherwise name a decision in its own words and be taken for the board's.
+export const NEXT_ACTION = /\nnext: (?<next>[^\n]{1,400})$/
 
 /** Format per-actor tool call counts and result bytes (`tools=Read:3:41200,Bash:1:900`), at most 12 entries, largest first. */
 export function formatToolCounts(counts: ReadonlyMap<string, readonly [number, number]>): string {

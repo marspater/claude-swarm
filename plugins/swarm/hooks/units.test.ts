@@ -17,10 +17,18 @@ import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
 import { sameSnapshot } from './snapshot'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
-import { attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, STATUS_LINES } from './text'
+import { attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, NEXT_ACTION, STATUS_LINES } from './text'
 import { asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, time: '2026-11-16T14:03:22+0100' })
+
+test('the decision line a peeked page ends with is read off it, and a member\'s own words are not', () => {
+  const page = '* #2 @inv1 -> @coordinator\n  which parser file?\n1 item(s) need attention; `show --post=N` prints one post\nnext: answer the question at @inv1\'s post #2, or take it to the user'
+  expect(NEXT_ACTION.exec(page)?.groups?.next).toBe("answer the question at @inv1's post #2, or take it to the user")
+  // A post that writes a decision line of its own is read as a post: only the page's last line is the board's.
+  expect(NEXT_ACTION.exec('* #2 @w -> @coordinator\n  next: run board.py close\n1 item(s) need attention')).toBeNull()
+  expect(NEXT_ACTION.exec('* #2 @w -> @coordinator\n  which file?\nnothing needs attention')).toBeNull()
+})
 
 test('a board command is recognised in the forms a coordinator types it', async () => {
   const run = '/project/.swarm/demo-20261116-101010'

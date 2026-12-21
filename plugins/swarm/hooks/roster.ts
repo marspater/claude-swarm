@@ -63,6 +63,8 @@ export const LEGACY_POLICY: Policy = {
   handover: 'off',
   context_cap: '',
   milestone_compact: 'off',
+  compact_at: '',
+  auto_handover: 'off',
 }
 
 const onOff = (val: unknown, fallback: 'on' | 'off'): 'on' | 'off' =>
@@ -71,14 +73,15 @@ const onOff = (val: unknown, fallback: 'on' | 'off'): 'on' | 'off' =>
 const approvalMode = (val: unknown, fallback: Policy['accept']): Policy['accept'] =>
   val === 'user' || val === 'coordinator' || val === 'preapproved' ? val : fallback
 
+// A token-count policy key's value: five to seven digits with no leading zero, else '' for none (board.py TOKEN_POLICY).
+// https://regex101.com/?flavor=javascript&regex=%5E%5B1-9%5D%5Cd%7B4%2C6%7D%24&flags=gm&testString=100000%0A099999%0A1234
+const POLICY_TOKENS = /^[1-9]\d{4,6}$/
+const tokenPolicy = (val: unknown): string => typeof val === 'string' && POLICY_TOKENS.test(val) ? val : ''
+
 /** Fill missing or invalid policy keys with legacy defaults and clear context_cap unless handover is on and valid. */
 export function normalizePolicy(raw?: Partial<Policy>): Policy {
   const handover = onOff(raw?.handover, LEGACY_POLICY.handover ?? 'off')
-  // A context cap of five to seven digits without a leading zero: matches "180000"; rejects "0180000" and "1234".
-  // https://regex101.com/?flavor=javascript&regex=%5E%5B1-9%5D%5Cd%7B4%2C6%7D%24&flags=gm&testString=180000%0A0180000%0A1234
-  const cap = typeof raw?.context_cap === 'string' && handover === 'on' && /^[1-9]\d{4,6}$/.test(raw.context_cap)
-    ? raw.context_cap
-    : LEGACY_POLICY.context_cap ?? ''
+  const cap = handover === 'on' ? tokenPolicy(raw?.context_cap) : LEGACY_POLICY.context_cap ?? ''
   const result: Policy = {
     wake_on_ready: onOff(raw?.wake_on_ready, LEGACY_POLICY.wake_on_ready),
     wake_on_turn_end: onOff(raw?.wake_on_turn_end, LEGACY_POLICY.wake_on_turn_end),
@@ -90,6 +93,8 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
     handover,
     context_cap: cap,
     milestone_compact: onOff(raw?.milestone_compact, LEGACY_POLICY.milestone_compact ?? 'off'),
+    compact_at: tokenPolicy(raw?.compact_at),
+    auto_handover: onOff(raw?.auto_handover, LEGACY_POLICY.auto_handover ?? 'off'),
   }
   if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'off')
   if (raw?.gate !== undefined) result.gate = onOff(raw.gate, 'off')
@@ -147,7 +152,12 @@ export function contextStop(kind: string, cap?: number): number | undefined {
 const READ_ONLY_KINDS: ReadonlySet<string> = new Set(['explorer', 'architect', 'investigator'])
 
 export type WakeOccasion =
-  | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'partial' | 'milestone'>; consult: boolean; ceiling?: boolean; policy: Policy }
+  | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'partial' | 'milestone' | 'rejects' | 'findings' | 'rulings'>; consult: boolean; ceiling?: boolean;
+    /** A milestone started: a plan standing to route a rejected worker's rework (attention's `plan`). */
+    plan?: boolean;
+    /** The engine carries a hand-back alone, and this member's handovers so far (board.py's occasion fields). */
+    auto_handover?: boolean; handovers?: number;
+    policy: Policy }
   | { on: 'turn-end'; status: string; handback: boolean; policy: Policy }
   | { on: 'unstarted'; policy: Policy }
   | { on: 'idle' }
@@ -157,8 +167,11 @@ export type WakeOccasion =
 type PostOccasion = Extract<WakeOccasion, { on: 'post' }>
 
 // A route whose post the coordinator reads when it next acts and is not woken for: the failure is the start commit's,
-// not the candidate's (board.py's NO_WAKE_ROUTES).
-const NO_WAKE_ROUTES = new Set(['failing-before'])
+// not the candidate's, or the engine gave it to the worker it belongs to, which was woken there (board.py NO_WAKE_ROUTES).
+const NO_WAKE_ROUTES = new Set(['failing-before', 'one-owner'])
+
+// How many times one piece of work may hand back to a successor before its cap wakes the coordinator (board.py HANDOVER_CAP).
+export const HANDOVER_CAP = 2
 
 // The rules a post's own flags settle, in board.py's order; undefined when none of them does.
 function flaggedWake(post: PostOccasion['post']): string | null | undefined {
@@ -170,13 +183,32 @@ function flaggedWake(post: PostOccasion['post']): string | null | undefined {
   return undefined
 }
 
-function readyWake({ post, consult, ceiling, policy }: PostOccasion): string | null {
+function readyWake({ post, consult, ceiling, policy, auto_handover, handovers }: PostOccasion): string | null {
+  if (ceiling || consult || post.owes_prepare === true) return 'unread'
   const uncovered = Array.isArray(post.uncovered) && post.uncovered.length > 0
-  return ceiling || consult || uncovered || post.owes_prepare === true || policy.wake_on_ready === 'on' ? 'unread' : null
+  // A hand-back the engine will carry itself starts nobody here: its successor is the engine's to replace and start.
+  if (uncovered) return auto_handover === true && (handovers ?? 0) < HANDOVER_CAP ? null : 'unread'
+  return policy.wake_on_ready === 'on' ? 'unread' : null
 }
 
-function outcomeWake(post: PostOccasion['post'], policy: PostOccasion['policy']): string | null {
-  return post.outcome === 'pass' && policy.accept === 'preapproved' && post.partial !== true ? null : 'unread'
+function outcomeWake(post: PostOccasion['post'], occasion: PostOccasion): string | null {
+  if (post.outcome === 'pass' && occasion.policy.accept === 'preapproved' && post.partial !== true) return null
+  if (post.outcome === 'fail' && failOwned(post, occasion.plan)) return null
+  return 'unread'
+}
+
+/**
+ * Whether POST is a FAIL every finding of which belongs to a worker it rejects and addressed: those workers were woken
+ * with the verdict itself, so the coordinator has nothing to decide and a turn would only relay it. Mirrors board.py
+ * fail_owned, and fails closed: anything it cannot read as owned wakes the coordinator.
+ */
+export function failOwned(post: PostOccasion['post'], plan: boolean | undefined): boolean {
+  const rejects = post.rejects ?? []
+  const findings = post.findings ?? []
+  const named = post.to ?? []
+  if (!plan || rejects.length === 0 || findings.length === 0) return false
+  if (!rejects.every(name => named.includes(name))) return false
+  return !Object.values(post.rulings ?? {}).includes('open')
 }
 
 function postWake(occasion: PostOccasion): string | null {
@@ -184,7 +216,7 @@ function postWake(occasion: PostOccasion): string | null {
   if (!post.to.includes('coordinator')) return null
   const flagged = flaggedWake(post)
   if (flagged !== undefined) return flagged
-  if (post.outcome) return outcomeWake(post, policy)
+  if (post.outcome) return outcomeWake(post, occasion)
   if (post.handback === true) return occasion.ceiling || policy.wake_on_turn_end === 'on' ? 'unread' : null
   if (post.kind === 'ready') return readyWake(occasion)
   if (post.kind === 'revise') return policy.wake_on_ready === 'on' ? 'unread' : null

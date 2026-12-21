@@ -9816,6 +9816,57 @@ class M3BoardTests(unittest.TestCase):
     def _init(self, *extra):
         return run(os.path.join(self.swarm, "m3"), "init", "M3", *extra).strip()
 
+    def test_every_board_action_is_classified_for_a_coordinator_turn(self):
+        """A board action `hooks/turns.ts` does not classify is counted `noop` in every turn that runs it: named here."""
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "parity.json"), encoding="utf-8") as f:
+            vectors = json.load(f)
+        decided, relayed = set(vectors["decided_actions"]["board"]), set(vectors["relayed_actions"]["board"])
+        # What a turn reads and decides nothing on (DECIDED_ACTIONS' own comment), and the calls no coordinator turn makes:
+        # the hooks' and the pane's own bookkeeping, and a member's own report.
+        read_only = {"read", "show", "status", "plan", "attention", "tail", "wake", "locate", "restore", "agent-run"}
+        not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "ready", "revise", "verdict",
+                      "sync", "adopt", "approve"}
+        actions = set(board_module().ARG_COUNTS)
+        assert not (decided & (relayed | read_only | not_a_turn)), sorted(decided & (relayed | read_only | not_a_turn))
+        assert actions == decided | relayed | read_only | not_a_turn, sorted(actions ^ (decided | relayed | read_only | not_a_turn))
+
+    def test_next_action_names_the_one_decision_from_the_report_alone(self):
+        next_action = board_module().next_action
+        # A candidate waiting on the coordinator comes first, whatever the items say.
+        ready = {"items": [{"kind": "question", "member": "w", "seq": 4}], "ready_to_accept": "c0ffee", "quiet": None}
+        assert next_action(ready) == {"kind": "accept", "member": "coordinator", "seq": 0,
+                                      "text": "accept candidate c0ffee with verify, then report it landed"}
+        # The first item that asks somebody to move, named by its post and never one that only tells of a state.
+        items = {"items": [{"kind": "spend", "member": "w", "seq": 0},
+                           {"kind": "question", "member": "w", "seq": 4},
+                           {"kind": "blocked", "member": "x", "seq": 9}], "ready_to_accept": None, "quiet": None}
+        assert next_action(items) == {"kind": "question", "member": "w", "seq": 4,
+                                      "text": "answer the question at @w's post #4, or take it to the user"}
+        assert next_action({"items": [{"kind": "heavy", "member": "w", "seq": 0}], "ready_to_accept": None, "quiet": None})["kind"] == "none"
+        paused = next_action({"items": [{"kind": "paused", "member": "coordinator", "seq": 0}], "ready_to_accept": None, "quiet": None})
+        assert paused["text"] == "settle why the run is paused and resume it (@coordinator)", paused
+        assert next_action({"items": [{"kind": "unknown-kind", "member": "w", "seq": 0}], "ready_to_accept": None, "quiet": None})["kind"] == "unknown-kind"
+
+    def test_attention_carries_the_next_line_and_the_read_ends_with_it(self):
+        d = self._init("detached_checks=off")
+        run(d, "member", "w", "paths=a")
+        report = json.loads(run(d, "attention", "--json"))
+        assert report["next_action"]["kind"] == "none", report["next_action"]
+        run(d, "post", "w", "--ask", "@coordinator which file first?")
+        report = json.loads(run(d, "attention", "--json"))
+        assert report["next_action"]["kind"] in {"unread", "question"}, report["next_action"]
+        assert report["next_action"]["text"].startswith(("read the board from", "answer the question at")), report["next_action"]
+        run(d, "read", "coordinator")  # the ask is read: the attention block prints, then the decision line
+        after = json.loads(run(d, "attention", "--json"))["next_action"]
+        page = run(d, "read", "coordinator", "--attention").rstrip().splitlines()
+        assert page[-1] == "next: " + after["text"], page[-3:]
+        # A run whose board asks nothing of anyone names no decision, so the line is not drawn.
+        bare = self._init("detached_checks=off")
+        run(bare, "member", "w", "paths=a")
+        rest = json.loads(run(bare, "attention", "--json"))
+        assert rest["next_action"]["kind"] == "none", rest["next_action"]
+        assert not [line for line in run(bare, "read", "coordinator", "--attention").splitlines() if line.startswith("next: ")]
+
     def test_killed_member_and_ceiling_member_leave_valid_record_without_dead_ends(self):
         d = self._init("detached_checks=off")
         run(d, "member", "w")
@@ -9920,6 +9971,21 @@ class M3BoardTests(unittest.TestCase):
             assert code != 0, (arg, err)
             assert said in err, (arg, err)
         assert (saved(d)["policy"]["handover"], saved(d)["policy"]["context_cap"]) == ("on", "120000")
+        # The compaction floor is the run's to raise: a token count, or off for none, and no handover needed for it.
+        for args, said in ((("X", "compact_at=9999"), "init: compact_at is a token count of 10000 to 9999999, or off"),
+                           (("X", "compact_at=099999"), "init: compact_at is a token count of 10000 to 9999999, or off")):
+            code, _, err = engine.board(os.path.join(self.swarm, "refused-compact"), "init", *args)
+            assert code != 0, (args, err)
+            assert said in err, (args, err)
+        at = self._init("compact_at=140000", "handover=off")
+        assert saved(at)["policy"]["compact_at"] == "140000", saved(at)["policy"]
+        run(at, "limit", "compact_at=120000")
+        assert saved(at)["policy"]["compact_at"] == "120000"
+        run(at, "limit", "compact_at=off")
+        assert saved(at)["policy"].get("compact_at") in (None, "")
+        code, _, err = engine.board(at, "limit", "compact_at=1234")
+        assert code != 0 and "compact_at is a token count of 10000 to 9999999, or off" in err, err
+        assert board_module().policy_of({"policy": {"compact_at": "099999"}})["compact_at"] == ""
         # With records off, a replace keeps the brief as it was before them: bare findings, no record, no folder.
         d = self._init("detached_checks=off", "handover=off")
         run(d, "member", "w")

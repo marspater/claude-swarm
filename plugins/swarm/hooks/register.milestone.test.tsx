@@ -1955,8 +1955,8 @@ test('isolated member relative Bash writes resolve against its own worktree when
   expect((await toolCall($, { tool: 'Bash', agentId: 'bob-1', command: 'touch /project/.claude/worktrees/lead/src/bob/b.ts' })).deny).toContain('an isolated member edits only its own')
 })
 
-for (const [window, fireAt] of [[200_000, 150_000], [1_000_000, 180_000]] as const) {
-  test(`compaction threshold is min(180k, 75% of ${window})`, async ($, on) => {
+for (const [window, fireAt] of [[200_000, 100_000], [120_000, 90_000]] as const) {
+  test(`compaction threshold is min(100k, 75% of ${window})`, async ($, on) => {
     const { usage, stages } = economyRun(on)
     usage.window = window
     usage.tokens = fireAt - 1

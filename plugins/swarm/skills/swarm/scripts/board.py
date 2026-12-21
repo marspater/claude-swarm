@@ -56,7 +56,7 @@ last_read_seq,last_nudged_seq,wake_claim,told,killed,replaced_by,retired_at,stoo
 delivered,clipped}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
 `read` has shown it in full ("clipped" those it could show only in part); "ceiling" marks a read-only member whose context
-reached CONTEXT_STOP, and "why" says why a member was retired. A run's "policy" {"detached_checks": "on"|"off"} says where the plan's checks run (no policy, as before 0.5.0, is off;
+reached CONTEXT_STOP, and "why" says why a member was retired. A run's "policy" {"detached_checks": "on"|"off", "compact_at": TOKENS|"", "auto_handover": "on"|"off", ...} says where the plan's checks run (no policy, as before 0.5.0, is off),
 a candidate's "check" in verification.json is their outcome). A run's "killed" is the reason `kill` closed it, and
 "partial" {"reason","gaps":[[name,seq]]} what `close --partial` closed it with. A verdict records "outcome", "candidate",
 "rejects", "raised" [{id,evidence,revision,cause}], "rulings" {id: resolved|open}, "findings" (the ids it gave), and a fail "survived"
@@ -665,8 +665,16 @@ POLICY = {
     "handover": (("on", "off"), "on", "off"),
     "context_cap": (None, "", ""),
     "milestone_compact": (("on", "off"), "off", "off"),
+    # The context the hooks compact the coordinator's conversation at, when the model's window allows no lower one: unset
+    # reads as their own floor (hooks/register.tsx HEAVY_CONVERSATION), so a run may raise it and no run need set it.
+    "compact_at": (None, "", ""),
+    # Whether the engine itself replaces a member that hands back unfinished scope and starts its successor. Nothing does
+    # yet (0.8.0 phase 3): off here, so a READY that leaves scope uncovered still wakes the coordinator.
+    "auto_handover": (("on", "off"), "off", "off"),
 }
 CONTEXT_CAP = re.compile(r"[1-9]\d{4,6}", re.ASCII)
+# The policy keys that hold a token figure, written as the count or "" for none. Mirrors hooks/roster.ts TOKEN_POLICY.
+TOKEN_POLICY = ("context_cap", "compact_at")
 INIT_ONLY_POLICY = {"accept", "close"}
 POLICY_ARG = re.compile(r"(%s)=(\S*)" % "|".join(POLICY))
 POLICY_TAIL = re.compile(r"(?<!\S)(%s)=(\S*)\Z" % "|".join(POLICY))
@@ -685,8 +693,12 @@ GATE_PASSED = "green"
 RERUNNABLE = ("timeout", "infrastructure")
 FAILING = ("exit", "signal", "output-limit", "failing-before")  # a result that is a code failure, as verify.py records it
 # A route whose post the coordinator reads when it next acts, and is not woken for: the failure is the start commit's,
-# not the candidate's, so a turn spent on it decides nothing (seen live: 135k tokens to learn that).
-NO_WAKE_ROUTES = ("failing-before",)
+# not the candidate's, so a turn spent on it decides nothing (seen live: 135k tokens to learn that), and one the engine
+# gave to the worker it belongs to (one-owner) was already woken there, so the coordinator has no ruling to make.
+NO_WAKE_ROUTES = ("failing-before", "one-owner")
+# How many times one piece of work may hand back to a successor before its cap pauses auto-handover and wakes the
+# coordinator. Mirrors hooks/roster.ts HANDOVER_CAP.
+HANDOVER_CAP = 2
 
 
 def start_note(entry):
@@ -727,7 +739,7 @@ def policy_of(state):
 
 def policy_value(key, allowed, legacy, val):
     """Stored VAL for policy KEY when valid, else LEGACY."""
-    if key == "context_cap":
+    if key in TOKEN_POLICY:
         valid = isinstance(val, str) and CONTEXT_CAP.fullmatch(val)
     elif allowed is None:
         valid = isinstance(val, str)
@@ -1245,15 +1257,36 @@ def post_wake(occasion, policy):
     if "ask" not in post or post.get("notice"):
         return "unread"
     if post.get("outcome"):
-        return outcome_wake(post, policy)
+        return outcome_wake(post, occasion, policy)
     return kind_wake(post, occasion, policy)
 
 
-def outcome_wake(post, policy):
-    """post_wake for a verdict: a full PASS waits under preapproved accept."""
+def outcome_wake(post, occasion, policy):
+    """post_wake for a verdict: a full PASS waits under preapproved accept, and a FAIL whose defects are all its
+    rejected workers' own work, with a plan standing to route the rework, is already their wake."""
     if post.get("outcome") == "pass" and policy.get("accept") == "preapproved" and post.get("partial") is not True:
         return None
+    if post.get("outcome") == "fail" and fail_owned(post, occasion.get("plan")):
+        return None
     return "unread"
+
+
+def fail_owned(post, plan):
+    """Whether POST is a FAIL every finding of which belongs to a worker it rejects and addressed: those workers were
+    woken with the verdict itself, so the coordinator has nothing to decide and a turn would only relay it.
+
+    A plan standing matters: with no milestone to route the rework, the coordinator's own judgement is what starts it.
+    A ruling kept `open` is a worker's dispute over a defect, and an id with no new work behind it asks for a decision.
+    Fails closed: anything it cannot read as owned wakes the coordinator, as before."""
+    rejects = post.get("rejects")
+    findings = post.get("findings")
+    named = post.get("to")
+    if not plan or not isinstance(rejects, list) or not rejects or not isinstance(findings, list) or not findings:
+        return False
+    if not isinstance(named, list) or not all(name in named for name in rejects):
+        return False
+    rulings = post.get("rulings")
+    return not (isinstance(rulings, dict) and "open" in rulings.values())
 
 
 def kind_wake(post, occasion, policy):
@@ -1275,11 +1308,16 @@ def kind_wake(post, occasion, policy):
 
 
 def ready_wake(post, occasion, policy):
-    """kind_wake for a READY: it wakes when it leaves scope uncovered, owes a prepare, or is a ceiling's or a consult's."""
+    """kind_wake for a READY: it wakes when it leaves scope uncovered, owes a prepare, or is a ceiling's or a consult's.
+    A hand-back the engine will carry itself (auto-handover on, this piece under its cap) wakes nobody here."""
     uncovered = post.get("uncovered")
-    if occasion.get("ceiling") or occasion.get("consult") or (isinstance(uncovered, list) and len(uncovered) > 0) or post.get("owes_prepare") is True or policy.get("wake_on_ready") == "on":
+    if occasion.get("ceiling") or occasion.get("consult") or post.get("owes_prepare") is True:
         return "unread"
-    return None
+    if isinstance(uncovered, list) and uncovered:
+        if occasion.get("auto_handover") and (occasion.get("handovers") or 0) < HANDOVER_CAP:
+            return None
+        return "unread"
+    return "unread" if policy.get("wake_on_ready") == "on" else None
 
 
 def turn_end_wake(occasion, policy):
@@ -3815,13 +3853,19 @@ def attention(state, posts, d=None):
     coord_seen = (members.get(COORDINATOR) or {}).get("last_read_seq", 0)
     coord_wake = None
     wake_policy = dict(policy, accept=accept_policy(state))  # a started milestone may narrow accept; the report keeps the run's
+    # What a post's wake decision reads besides the post: a milestone started is a plan the rework routes through, and
+    # auto-handover is the engine carrying a hand-back alone, per piece and up to its cap.
+    plan_standing = any(isinstance(m, dict) and m.get("stage") == "started" for m in state.get("milestones") or [])
+    auto = policy.get("auto_handover") == "on" and policy.get("handover") == "on"
     for post in reversed(posts):
         if post["seq"] <= coord_seen:
             break
+        author = members.get(post.get("agent")) or {}
         trig = wakes_coordinator({
             "on": "post", "post": post,
-            "consult": (members.get(post.get("agent")) or {}).get("consult") == "1",
-            "ceiling": bool((members.get(post.get("agent")) or {}).get("ceiling")),
+            "consult": author.get("consult") == "1",
+            "ceiling": bool(author.get("ceiling")),
+            "plan": plan_standing, "auto_handover": auto, "handovers": author.get("handover") or 0,
             "policy": wake_policy})
         if trig:
             coord_wake = {"seq": post["seq"], "trigger": trig}
@@ -3851,10 +3895,13 @@ def attention(state, posts, d=None):
         check_state = check_now["state"] if isinstance(check_now, dict) else ""
         quiet = {"key": "%d:%s:%s" % (last_seq, cand_id, check_state),
                  "waiting_on": sorted({item["kind"] for item in items})}
-    return {"items": items, "members": view, "sent": sent, "unread": unread, "unread_through": through,
-            "check": check_now, "gates": gates, "policy": policy, "ready_to_accept": rta,
-            "coordinator_wake": coord_wake, "quiet": quiet, "resting": bool(rests),
-            "closed_by": state.get("closed_by")}
+    report = {"items": items, "members": view, "sent": sent, "unread": unread, "unread_through": through,
+              "check": check_now, "gates": gates, "policy": policy, "ready_to_accept": rta,
+              "coordinator_wake": coord_wake, "quiet": quiet, "resting": bool(rests),
+              "closed_by": state.get("closed_by")}
+    # The one line a wake lands as: what to do next, from the items just built (the pane and the carried page read it).
+    report["next_action"] = next_action(report)
+    return report
 
 
 ROUTES_MAX_BYTES = 1_000_000
@@ -3902,9 +3949,61 @@ def edges(posts):
             counts["%s>%s%s" % (post["agent"], name, ">all" if broadcast and name.lower() not in named else "")] += 1
     return dict(counts)
 
+# What each attention item asks the coordinator to do, in one line: what a wake lands as a decision instead of a page
+# to read. `{where}` is the post or the item the reason points at. Mirrors hooks/text.ts NEXT_ACTIONS is not needed:
+# the line is the board's, carried in `attention --json` and in the attention block a read prints.
+NEXT_ACTIONS = {
+    "paused": "settle why the run is paused and resume it ({where})",
+    "question": "answer the question at {where}, or take it to the user",
+    "unread": "read the board from {where} and act on it",
+    "review": "rule on the report at {where}",
+    "rework": "decide whether the rework at {where} goes on",
+    "dispute": "rule on the disputed finding at {where}",
+    "loop": "stop the member looping at {where}",
+    "member_paused": "resume the member {where} names, or report it",
+    "unstarted": "start the member {where} names",
+    "unreachable": "reach the member {where} names",
+    "ignored": "get the member {where} names to read its posts",
+    "blocked": "unblock the wait at {where}",
+    "stale": "have the candidate re-verified ({where} is the pass)",
+    "conflict": "have the writers agree who changes what ({where})",
+    "checks": "clear the candidate's checks, which ended with nothing to judge ({where})",
+    "gate": "have the gate's member report READY again ({where})",
+    "dispatch": "run dispatch to prepare the planned candidate",
+}
+
+
+def next_action(report):
+    """The one line saying what the coordinator does next: the candidate waiting on its acceptance, else the first item
+    that asks somebody to move (the two that only tell of a state ask nothing), else nothing.
+
+    Written from the report's structured items alone, so a wake that still lands carries a decision and not a re-read."""
+    ready = report.get("ready_to_accept")
+    if ready:
+        return {"kind": "accept", "member": COORDINATOR, "seq": 0,
+                "text": "accept candidate %s with verify, then report it landed" % ready}
+    item = next((one for one in report.get("items") or [] if one.get("kind") not in INFORMATIONAL), None)
+    if item is None:
+        return {"kind": "none", "member": COORDINATOR, "seq": 0, "text": "nothing needs you: the board is read and the run rests"}
+    seq = item.get("seq") or 0
+    who = str(item.get("member") or COORDINATOR)
+    # A post the item names is named by its writer and number; one that points at no post, by the member alone.
+    where = "@%s's post #%d" % (who, seq) if seq else "@" + who
+    return {"kind": item["kind"], "member": item.get("member"), "seq": seq,
+            "text": NEXT_ACTIONS.get(item["kind"], "settle {where}").replace("{where}", where)}
+
+
+def next_action_text(report):
+    """The `next:` line a read's attention block ends with, and nothing when no item asks anybody to move."""
+    action = report["next_action"]
+    return "" if action["kind"] == "none" else "next: " + action["text"]
+
+
 def attention_text(report):
     lines = ["[%s] %s%s" % (item["kind"], "#%d " % item["seq"] if item["seq"] else "", item["text"]) for item in report["items"]]
-    return "\n".join(lines + ["%d item(s) need attention; `show --post=N` prints one post" % len(lines) if lines else "nothing needs attention"])
+    tail = "%d item(s) need attention; `show --post=N` prints one post" % len(lines) if lines else "nothing needs attention"
+    next_line = next_action_text(report)
+    return "\n".join([*lines, tail] + ([next_line] if next_line else []))
 
 
 def budget_usage(state):
@@ -5164,11 +5263,11 @@ def init_args(args):
     while (match := POLICY_TAIL.search(title)):
         key, val = match[1], match[2]
         allowed, _new, _legacy = POLICY[key]
-        if key == "context_cap":
+        if key in TOKEN_POLICY:
             if val == "off":
                 val = ""
             elif not CONTEXT_CAP.fullmatch(val):
-                sys.exit("init: context_cap is a token count of 10000 to 9999999, or off")
+                sys.exit("init: %s is a token count of 10000 to 9999999, or off" % key)
         elif allowed is None:
             try:
                 val = clean_protected(val)
@@ -6602,11 +6701,11 @@ def main(argv):
             policy = []
             for key, val in policy_raw:
                 allowed, _new, _legacy = POLICY[key]
-                if key == "context_cap":
+                if key in TOKEN_POLICY:
                     if val == "off":
                         val = None
                     elif not CONTEXT_CAP.fullmatch(val):
-                        sys.exit("limit: context_cap is a token count of 10000 to 9999999, or off")
+                        sys.exit("limit: %s is a token count of 10000 to 9999999, or off" % key)
                 elif allowed is None:
                     try:
                         val = clean_protected(val)

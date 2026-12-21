@@ -39,6 +39,10 @@ export type Policy = {
   handover?: 'on' | 'off'
   context_cap?: string
   milestone_compact?: 'on' | 'off'
+  /** The context the hooks compact the coordinator's conversation at, when the window allows no lower one ('' = theirs). */
+  compact_at?: string
+  /** Whether the engine replaces a member that hands back unfinished scope and starts its successor (0.8.0 phase 3). */
+  auto_handover?: 'on' | 'off'
 }
 
 export type Milestone = {
@@ -96,6 +100,8 @@ export type Post = {
   subject?: string
   /** A verdict's defects, each with the id the board gave it, and its rulings on earlier ids. */
   raised?: (Pick<VerdictFinding, 'evidence' | 'revision'> & { id: string })[]
+  /** The ids a verdict raises or re-raises: the findings its rejected workers owe an answer to. */
+  findings?: string[]
   rulings?: Record<string, Ruling>
   /** A READY's answers to the open findings of its worker, and the hygiene cases it declares (`KIND: target`). */
   answers?: Record<string, FindingAnswer>
