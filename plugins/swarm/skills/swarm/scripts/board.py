@@ -44,7 +44,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off]  prints the run folder i
        board.py DIR account TURN_HASH ACTOR_KEY TOKENS  record a completed turn once (a turn's end report, what no step of it reported, ends with end=1)
        board.py DIR status                        members, unread counts, who mentioned whom
        board.py DIR export [--out=PATH]           write a Markdown report of the run (default DIR/summary.md; PATH stays inside the project or run) and print its path
-       board.py .swarm stats [--runs=N] [--json]  one row per run, archived ones too, newest first: tokens by role and by wake, coordinator context at the first dispatch, failed verdicts, ceiling stops, compactions, refusals, elapsed time; --json adds each run's finding causes, coordinator turns (decided, relayed, noop, by wake), candidates, verifier starts, seconds from the last READY to each verdict, replaced members, widened claims, handovers, reconstruction, workers and policy; reads only, takes no lock, is no board tool
+       board.py .swarm stats [--runs=N] [--json]  one row per run, archived ones too, newest first: tokens by role and by wake, coordinator context at the first dispatch, failed verdicts, ceiling stops, compactions, refusals, elapsed time, tokens per accepted milestone and rework rate, then each member's context ledger (wakes, cold wakes, peak and mean held context, the tokens cold wakes read again), the peak-context distribution a cap is set under, and the run's cold steps by the band of context they re-read; --json adds each run's finding causes, coordinator turns (decided, relayed, noop, by wake), candidates, verifier starts, seconds from the last READY to each verdict, replaced members, widened claims, handovers, reconstruction, workers and policy; reads only, takes no lock, is no board tool
        board.py .swarm prune [--days=N] [--dry-run]  remove integration checkouts no candidate needs, archive closed runs idle for N days (default 14)
        board.py DIR tail [BYTES]                  the newest whole posts of board.jsonl within BYTES (default 3000000), raw
 
@@ -53,10 +53,13 @@ run has its own folder. A run folder holds board.jsonl, one {"seq","agent","text
 per line (a coordinator's brief adds "brief", the member it is for, from 0.4.13 on; every post of 0.4.12 on
 "ask", and "re" when it answers posts; a member's closing report "handback": true), and members.json: {"title","closed","killed","binding","limits","usage","accepted_seq","pending_post","members":{name:{role,group,model,id,
 last_read_seq,last_nudged_seq,wake_claim,told,killed,replaced_by,retired_at,stood,after,budget,paused,synced_deps,start,tested,
-delivered,clipped}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
+delivered,clipped,generation,last_step_at}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
 `read` has shown it in full ("clipped" those it could show only in part); "ceiling" marks a read-only member whose context
-reached CONTEXT_STOP, and "why" says why a member was retired. A run's "policy" {"detached_checks": "on"|"off", "compact_at": TOKENS|"", ...} says where the plan's checks run (no policy, as before 0.5.0, is off),
+reached CONTEXT_STOP, and "why" says why a member was retired. "generation" is how many replacements back a member is: 0
+for one started under its own name, and one more for each `replace` that made it a successor (a roster from before 0.8.0
+has none, and reads as 0). "last_step_at" is the UTC epoch second of the member's last charged step, which tells a wake
+that found its prompt cache warm from one that found it cold. A run's "policy" {"detached_checks": "on"|"off", "compact_at": TOKENS|"", ...} says where the plan's checks run (no policy, as before 0.5.0, is off),
 a candidate's "check" in verification.json is their outcome). A run's "killed" is the reason `kill` closed it, and
 "partial" {"reason","gaps":[[name,seq]]} what `close --partial` closed it with. A verdict records "outcome", "candidate",
 "rejects", "raised" [{id,evidence,revision,cause}], "rulings" {id: resolved|open}, "findings" (the ids it gave), and a fail "survived"
@@ -113,7 +116,7 @@ SPEND_SHARE, PAIR_SHARE = 1 / 2, 3 / 4  # of the run's tokens with three or more
 # so a long stretch of honest edits stays well under it. Each step re-reads the member's conversation, some 14,000
 # charged tokens at 100,000 held, so the token count catches heavy spinning earlier too.
 LOOP_STEPS, LOOP_TOKENS = 150, 750_000
-AGENT_STATE = ("wake_claim", "last_nudged_seq", "told", "delivered", "clipped", "tested", "held")  # what one agent read, was told and holds: not its successor's
+AGENT_STATE = ("wake_claim", "last_nudged_seq", "told", "delivered", "clipped", "tested", "held", "last_step_at")  # what one agent read, was told, holds and last stepped: not its successor's
 # No run is without a bound: one made with no budget named pauses here and the user is asked. Seen live: a run nobody
 # had capped spent 7.8M tokens before the user looked. Five members on a task of a few files use about this much.
 DEFAULT_BUDGET = 3_000_000
@@ -4312,6 +4315,26 @@ def usage_keys(member):
     return {usage_key(member), *(earlier if isinstance(earlier, list) else ())}
 
 
+def member_generation(member):
+    """How many replacements back MEMBER is: 0 for one started under its own name, and for a roster from before 0.8.0
+    that has no `generation` at all (tests/parity.json `generations`). A count written as a whole float is the number
+    it names, as an assignment is; a bool, a fraction, a string or a negative is no count."""
+    generation = member.get("generation")
+    whole = type(generation) is float and generation.is_integer()
+    return int(generation) if (type(generation) is int or whole) and generation >= 0 else 0
+
+
+def charged_member(state, actor):
+    """The roster name a turn's token report was charged to: the coordinator, the member holding that usage key, or
+    the key itself when the roster holds no such member (an agent the board never registered)."""
+    if actor == COORDINATOR:
+        return COORDINATOR
+    for name, member in (state.get("members") or {}).items():
+        if name != COORDINATOR and member.get("id") and actor in usage_keys(member):
+            return name
+    return actor
+
+
 def readdressed(state, member):
     """Keeps what MEMBER spent at its address now, as it moves to another. An address that spent nothing, such as one
     recorded by mistake, is not kept: another member may own it, and its spend would count twice."""
@@ -4409,6 +4432,38 @@ TOOLS_DETAIL = re.compile(r"tools=([A-Za-z0-9_-]{1,80}:[1-9][0-9]{0,9}:[0-9]{1,1
 # once its cache has gone cold. Seen live: three investigators resumed at 290k cost about 0.9M before one tool call.
 # The hooks hold the same figure (CONTEXT_STOP) and stop such a member's tools there.
 CONTEXT_STOP = 200_000
+# How long a conversation's prompt cache stays warm with no read of it, in seconds: five minutes, the default TTL
+# (the extended one is an hour and costs more to write). A step that resumes a member after a longer gap has to read
+# its whole context again at full input price, which `stats` counts as a cold wake and prices as the reread tax.
+CACHE_TTL_SECONDS = 300
+# A step whose cache read is under this share of the context it held, and which wrote back at least the second share
+# of it, paid for the whole context again: that is a cold prompt, whatever the gap before it was (a re-read the cache
+# could not serve: a compaction, a changed prefix, a member resumed in another process).
+COLD_READ_SHARE, COLD_WRITE_SHARE = 0.1, 0.5
+# The cold steps `stats` groups by the context they re-read: bands of this many tokens, the last one open.
+COLD_BAND, COLD_BANDS = 25_000, 8
+
+
+def epoch_second(value):
+    """VALUE as a UTC epoch second, or None when it is no such figure: a whole number of at least one, written as an
+    int or as a float naming one (a hand-edited roster, tests/parity.json `cold_wakes`). A bool is no second, and
+    neither is a string, a fraction or a negative."""
+    if value is True or value is False:
+        return None
+    whole = type(value) is float and value.is_integer()
+    return int(value) if (type(value) is int or whole) and value >= 1 else None
+
+
+def cold_wake(member, now):
+    """Whether waking MEMBER at NOW found its prompt cache gone: its last charged step is further back than the
+    cache's TTL, so the whole context it holds is read again at full input price instead of out of the cache.
+
+    It reads the member record and nothing else, which is what keeps a wake from depending on the run's debug log.
+    A roster from before 0.8.0 has no `last_step_at`, and a member that never stepped has no cache of its own to
+    lose: neither is a cold wake, so the rule never claims a re-read it cannot price.
+    """
+    last = epoch_second(member.get("last_step_at"))
+    return last is not None and now - last > CACHE_TTL_SECONDS
 # How the hooks head a member's final report when they put it on the board for it (its turn ended with none there).
 HANDBACK = "HAND-BACK"
 
@@ -4865,6 +4920,21 @@ def account(d, args):
         tokens[actor] = tokens.get(actor, 0) + turns[turn]
         steps = usage.setdefault("steps", {})
         steps[actor] = steps.get(actor, 0) + 1
+        # The member's own clock, read by `stats` to tell a wake that found its prompt cache warm from one that did not.
+        stepped = state["members"].get(charged_member(state, actor))
+        now = int(time.time())
+        # A turn moves the clock only when it is the member's own step on the address it runs under now. An advisor
+        # answered in a conversation of its own, an `end=` report bills what earlier steps missed without being one,
+        # and a charge that arrives at an address the member was restarted from belongs to the agent that left: all
+        # three bill their tokens and none of them says anything about the cache this member left behind.
+        own = isinstance(stepped, dict) and not end and (actor == COORDINATOR or actor == usage_key(stepped))
+        steps_here = own and not (detail and detail[1] == "advisor")
+        # Whether this step found the cache gone, decided here off the roster field `last_step_at` alone and recorded
+        # on the step either way: the log then holds what the board decided, warm or cold, instead of a gap a later
+        # reader has to guess a TTL and a cache write from.
+        cold = steps_here and cold_wake(stepped, now)
+        if steps_here:
+            stepped["last_step_at"] = now
         if detail:
             # Kept beside the weighted count, never in place of it: budgets and pauses read `tokens` alone.
             row = usage.setdefault("detail", {}).setdefault(actor, {}).setdefault(detail[1], [0] * len(DETAIL_COLUMNS))
@@ -4936,11 +5006,12 @@ def account(d, args):
     if recorded or paused or "member_paused" in result or "milestone_paused" in result:
         save(d, state)
     if recorded:  # once the roster holds the charge: a retry after a failed save is this step's one line, not its second
-        name = next((n for n, m in state["members"].items() if n != COORDINATOR and m.get("id") and actor in usage_keys(m)), actor)
+        name = charged_member(state, actor)
         event(d, "step", actor=name, charged=int(count), **({"model": model} if model else {}), **(dict(zip(
             ("wake", "input", "cache_write", "cache_read", "output", "held"),
             (detail[1], *(int(n) if n else None for n in detail.groups()[1:])))) if detail else {}),
-            **({"tools": tools_detail} if tools_detail else {}), **({"end": True} if end else {}))
+            **({"tools": tools_detail} if tools_detail else {}), **({"cold": 1 if cold else 0} if steps_here else {}),
+            **({"end": True} if end else {}))
     print(json.dumps(result))
 
 
@@ -5032,19 +5103,33 @@ def verifier_starts_saved(posts):
     return len(red - judged - {None})
 
 
-def candidate_count(path):
-    """How many candidates the run prepared: the one in verification.json and each it records as superseded, which
-    `prepare` carries from one to the next. A standing candidate a plan kept is not counted twice."""
+def candidate_table(path):
+    """The run's verification.json as a record, or {} when it is missing, unreadable or no record at all."""
     try:
         with open(os.path.join(path, VERIFICATION_FILE), encoding="utf-8") as f:
             table = json.load(f)
     except (OSError, ValueError):
-        return 0
-    if not isinstance(table, dict):
-        return 0
+        return {}
+    return table if isinstance(table, dict) else {}
+
+
+def candidate_count(path):
+    """How many candidates the run prepared: the one in verification.json and each it records as superseded, which
+    `prepare` carries from one to the next. A standing candidate a plan kept is not counted twice."""
+    table = candidate_table(path)
     earlier = table.get("superseded") if isinstance(table.get("superseded"), list) else []
     ids = {entry.get("candidate") for entry in earlier if isinstance(entry, dict)} | {table.get("candidate")}
     return sum(1 for name in ids if isinstance(name, str))
+
+
+def accepted_units(state, path):
+    """What a run spent its tokens to produce, for `tokens_per_accepted_milestone`: the milestones it planned and had
+    accepted, or, for a run that planned none (every run before 0.7.0), its one landed candidate."""
+    milestones = state.get("milestones") if isinstance(state.get("milestones"), list) else []
+    if milestones:
+        return sum(1 for ms in milestones if isinstance(ms, dict) and ms.get("stage") == "accepted")
+    landed = bool(state.get("accepted_seq")) or candidate_table(path).get("accepted") is True
+    return 1 if landed else 0
 
 
 def verifier_starts(members):
@@ -5052,6 +5137,162 @@ def verifier_starts(members):
     (`spent_as`); a replaced verifier keeps its entry. An agent that started and spent nothing leaves no record."""
     return sum((1 if member.get("id") else 0) + len(member.get("spent_as") or [])
                for name, member in members.items() if name != COORDINATOR and kind_of(member) == "verifier")
+
+
+def member_steps(members, log):
+    """Each step of a member of MEMBERS in LOG order: its name, the step, the seconds since that member's previous
+    step (None when the log does not date them) and whether it is the member's first. An advisor's answer is its own
+    conversation rather than the member's, an `end=` report bills what earlier steps missed without being a step, and
+    an address the roster does not hold is no member of it: all three are left out. A member's first step started its
+    conversation and found no cache to lose, so it is no cold wake."""
+    previous, steps = {}, []
+    for ev in log:
+        if ev.get("kind") != "step" or ev.get("wake") == "advisor" or ev.get("end"):
+            continue
+        name = ev.get("actor")
+        if not isinstance(name, str) or name not in members:
+            continue
+        stamp = stamp_of(ev["time"]) if isinstance(ev.get("time"), str) else None
+        last = previous.get(name)
+        steps.append((name, ev, None if stamp is None or last is None else stamp - last, last is None))
+        if stamp is not None:
+            previous[name] = stamp
+    return steps
+
+
+def cold_step(ev, gap):
+    """Whether EV had to read its whole context again at full input price instead of from the prompt cache.
+
+    A step of 0.8.0 on records which wake it was (`cold`, 1 or 0), decided by `account` from the member's own
+    `last_step_at` (`cold_wake`) as it charges the step: the figure is the board's, warm or cold, never a later
+    reader's guess. Only a step from before that field existed records nothing, and is read off the counts its report
+    carries: a cache read of almost none of the context, written back whole, is a cold prompt. An older step still
+    reports no counts, so its gap from the member's own previous step is all there is to read, and one past
+    CACHE_TTL_SECONDS counts as cold.
+    """
+    held = ev.get("held")
+    if type(held) is not int or held <= 0:
+        return False
+    if ev.get("cold") is not None:
+        return ev["cold"] is True or ev["cold"] == 1
+    read, wrote = ev.get("cache_read"), ev.get("cache_write")
+    if type(read) is int and type(wrote) is int:
+        return read < held * COLD_READ_SHARE and wrote >= held * COLD_WRITE_SHARE
+    return gap is not None and gap > CACHE_TTL_SECONDS
+
+
+def band_floor(held):
+    """The low token count of the band HELD falls in. The top band is open, so every context at or above its floor
+    is in it and the bands a run reports are the same ones whatever its members held."""
+    return min(held - held % COLD_BAND, COLD_BAND * (COLD_BANDS - 1))
+
+
+def held_band(held):
+    """The band a held context falls in, labelled from its floor: "0-25K" up to the open "175K+"."""
+    low = band_floor(held)
+    return "%dK+" % (low // 1000) if low >= COLD_BAND * (COLD_BANDS - 1) else "%d-%dK" % (low // 1000, (low + COLD_BAND) // 1000)
+
+
+def context_ledger(members, log):
+    """Per member, the context it carried and what waking it again cost, from the `step` lines of the debug log.
+
+    A step is one answer the board charged, which is also one read of that member's prompt cache: it is the wake
+    counted here. A cold step (`cold_step`) paid for its whole context again; the reread tax is what that reading
+    cost, the held context of the step before it summed over the member's cold wakes. A member's first step has no
+    previous step to price, and its advisor's answers are the run's `advisor` role, not its own rows.
+    """
+    rows = {}
+    for name, ev, gap, first in member_steps(members, log):
+        row = rows.setdefault(name, {"wakes": 0, "held": [], "charged": 0, "cold_wakes": 0, "reread_tax": 0, "last": None})
+        row["wakes"] += 1
+        row["charged"] += ev["charged"] if type(ev.get("charged")) is int else 0
+        if type(ev.get("held")) is int:
+            row["held"].append(ev["held"])
+        if not first and cold_step(ev, gap):
+            row["cold_wakes"] += 1
+            row["reread_tax"] += row["last"] or 0
+        if type(ev.get("held")) is int:
+            row["last"] = ev["held"]
+    ledger = [{"member": name, "role": COORDINATOR if name == COORDINATOR else kind_of(members[name]),
+               "wakes": row["wakes"], "cold_wakes": row["cold_wakes"],
+               "peak_held": max(row["held"]) if row["held"] else None,
+               "avg_held": round(sum(row["held"]) / len(row["held"])) if row["held"] else None,
+               "charged": row["charged"], "reread_tax": row["reread_tax"]} for name, row in rows.items()]
+    ledger.sort(key=lambda one: (-one["reread_tax"], -one["charged"], one["member"]))
+    return ledger
+
+
+def cold_steps(members, log):
+    """The run's cold steps by the band of context they had to re-read: how many, what they were charged, and the
+    mean context and gap behind each band. This is where a cap pays for itself: the band whose steps are charged
+    more than capping them would cost is the one a soft threshold belongs under."""
+    rows = {}
+    for name, ev, gap, first in member_steps(members, log):
+        if first or not cold_step(ev, gap):
+            continue
+        low = band_floor(ev["held"])
+        row = rows.setdefault(low, {"steps": 0, "charged": 0, "held": 0, "gap": [], "members": set()})
+        row["steps"] += 1
+        row["charged"] += ev["charged"] if type(ev.get("charged")) is int else 0
+        row["held"] += ev["held"]
+        row["members"].add(name)
+        if gap is not None:
+            row["gap"].append(gap)
+    return [{"band": held_band(rows[low]["held"] / rows[low]["steps"]), "steps": rows[low]["steps"],
+             "charged": rows[low]["charged"], "members": len(rows[low]["members"]),
+             "held": round(rows[low]["held"] / rows[low]["steps"]),
+             "gap": round(sum(rows[low]["gap"]) / len(rows[low]["gap"])) if rows[low]["gap"] else None}
+            for low in sorted(rows)]
+
+
+# The gaps a verifier step is grouped by, for whether reusing a verifier across a rework pays: the first is inside
+# the cache's TTL, the second inside the extended one.
+REWORK_BANDS = ((CACHE_TTL_SECONDS, "under 5m"), (3600, "5-60m"), (21600, "1-6h"), (86400, "6-24h"), (None, "24h+"))
+
+
+def verifier_rework(members, log):
+    """Each verifier step by the gap since that verifier's own previous step, with what it read from the cache.
+
+    The question this answers: does a fresh verifier per candidate win? A successor pays a cold read of the whole
+    candidate and loses its predecessor's reasoning, which only pays while the verifier it replaces would itself have
+    gone cold during the rework. Steps arriving after a long gap with a `cache_read` near zero say it would have;
+    steps arriving warm say the replacement bought nothing but the lost reasoning.
+    """
+    rows = {}
+    for name, ev, gap, first in member_steps(members, log):
+        if first or gap is None or kind_of(members[name]) != "verifier":
+            continue
+        band = next(label for limit, label in REWORK_BANDS if limit is None or gap < limit)
+        row = rows.setdefault(band, {"steps": 0, "cold": 0, "read": 0, "held": 0, "charged": 0})
+        row["steps"] += 1
+        row["cold"] += 1 if cold_step(ev, gap) else 0
+        row["read"] += ev["cache_read"] if type(ev.get("cache_read")) is int else 0
+        row["held"] += ev["held"] if type(ev.get("held")) is int else 0
+        row["charged"] += ev["charged"] if type(ev.get("charged")) is int else 0
+    return [{"gap": label, "steps": rows[label]["steps"], "cold": rows[label]["cold"],
+             "cache_read": round(rows[label]["read"] / rows[label]["steps"]),
+             "held": round(rows[label]["held"] / rows[label]["steps"]),
+             "share": round(100 * rows[label]["read"] / rows[label]["held"]) if rows[label]["held"] else None,
+             "charged": rows[label]["charged"]} for limit, label in REWORK_BANDS if label in rows]
+
+
+def warm_over_ttl(members, log):
+    """Steps that sat over CACHE_TTL_SECONDS since the member's last one and whose cache answered them anyway: what a
+    rule reading the gap alone would have counted cold, so how far that rule overcounts the real re-reads."""
+    return sum(1 for name, ev, gap, first in member_steps(members, log)
+               if not first and gap is not None and gap > CACHE_TTL_SECONDS and not cold_step(ev, gap))
+
+
+def peak_held_share(ledger):
+    """How the members' peak contexts fall, for a cap to sit under: the count, the percentiles of every row that
+    held a context, and its largest."""
+    peaks = sorted(one["peak_held"] for one in ledger if one["peak_held"] is not None)
+    if not peaks:
+        return {"members": 0, "p50": None, "p75": None, "p90": None, "p99": None, "max": None}
+
+    def at(share):
+        return peaks[min(len(peaks) - 1, int(round(share * (len(peaks) - 1))))]
+    return {"members": len(peaks), "p50": at(0.5), "p75": at(0.75), "p90": at(0.9), "p99": at(0.99), "max": peaks[-1]}
 
 
 def run_stats(path):
@@ -5090,11 +5331,22 @@ def run_stats(path):
         if entry["kind"] == "step" and entry.get("actor") == COORDINATOR:
             context = entry.get("held") if type(entry.get("held")) is int else None
     seen = [stamp for stamp in map(stamp_of, [*(p["time"] for p in posts), *(e["time"] for e in log)]) if stamp is not None]
+    failed = sum(1 for p in posts if p.get("outcome") == "fail" and "check" not in p and "gate" not in p)
+    candidates, units = candidate_count(path), accepted_units(state, path)
     return {
         "status": "killed" if state.get("killed") else "partial" if isinstance(state.get("partial"), dict) else "closed" if state.get("closed") else "open",
         "tokens": total, "coordinator_share": round(100 * coordinator / total) if total else None, "roles": roles,
         "context_at_dispatch": context, "members": sum(1 for name in members if name != COORDINATOR), "posts": len(posts),
-        "failed_verdicts": sum(1 for p in posts if p.get("outcome") == "fail" and "check" not in p and "gate" not in p),
+        "failed_verdicts": failed,
+        # The tuning figures the context bounds of 0.8.0 are set from: what producing one accepted thing cost, and how
+        # much of the run was spent on candidates its verifiers sent back.
+        "context_ledger": context_ledger(members, log),
+        "cold_steps": cold_steps(members, log),
+        "warm_over_ttl": warm_over_ttl(members, log),
+        "verifier_rework": verifier_rework(members, log),
+        "accepted_units": units,
+        "tokens_per_accepted_milestone": round(total / units) if units else None,
+        "rework_rate": round(failed / candidates, 3) if candidates else None,
         "check_failures": check_failures(posts), "verifier_starts_saved": verifier_starts_saved(posts),
         # A verifier's `test` while the checks run detached: refused there, and each one a turn the policy should spare.
         "detached_reruns": sum(1 for e in log if e["kind"] == "command" and e.get("tool") == "verify"
@@ -5257,6 +5509,14 @@ def reconstruction_stats(members, log):
     return rows
 
 
+def printed(heads, rows):
+    """Print ROWS under HEADS in columns as wide as each needs: `stats` prints several tables that way."""
+    table = [list(heads), *rows]
+    widths = [max(len(line[i]) for line in table) for i in range(len(table[0]))]
+    for line in table:
+        print("  ".join(cell.ljust(width) for cell, width in zip(line, widths)).rstrip())
+
+
 def stats(root, args):
     """`stats`: a row per run of the project's .swarm folder, archived runs included, newest first. Reads only."""
     limits = [a.partition("=")[2] for a in args if re.fullmatch(r"--runs=[1-9][0-9]{0,5}", a)]
@@ -5295,28 +5555,69 @@ def stats(root, args):
                 cur["bytes"] += counts.get("bytes", 0)
     for agg in tools_by_role.values():
         agg["tools"] = dict(sorted(agg["tools"].items(), key=lambda item: (-item[1]["bytes"], -item[1]["calls"], item[0])))
+    ledgers = [one for row in rows for one in row.get("context_ledger") or []]
+    cold = {}
+    for row in rows:
+        for one in row.get("cold_steps") or []:
+            got = cold.setdefault(one["band"], {"steps": 0, "charged": 0, "held": 0, "gaps": [], "members": 0})
+            got["steps"] += one["steps"]
+            got["charged"] += one["charged"]
+            got["held"] += one["held"] * one["steps"]
+            got["members"] += one["members"]
+            if one["gap"] is not None:
+                got["gaps"].append((one["gap"], one["steps"]))
+    bands = [{"band": band, "steps": got["steps"], "charged": got["charged"], "members": got["members"],
+              "held": round(got["held"] / got["steps"]) if got["steps"] else None,
+              "gap": round(sum(gap * n for gap, n in got["gaps"]) / sum(n for _, n in got["gaps"])) if got["gaps"] else None}
+             for band, got in sorted(cold.items(), key=lambda item: int(item[0].split("-")[0].rstrip("K+")))]
     result = {"runs": rows, "wake_causes": causes, "coordinator_steps": sum(r.get("coordinator_steps", 0) for r in rows),
-              "tools_by_role": tools_by_role}
+              "tools_by_role": tools_by_role, "cold_steps": bands, "peak_held": peak_held_share(ledgers)}
     if "--json" in args:
         print(json.dumps(result, indent=1))
         return
     heads = ("run", "status", "tokens", "coord%", "coordinator", "workers", "verifier", "advisor", "ctx@dispatch", "members",
-             "posts", "failed", "ceiling", "compact ok/fail", "dropped", "refused", "elapsed")
+             "posts", "failed", "ceiling", "compact ok/fail", "dropped", "refused", "elapsed", "tok/mstone", "rework")
 
     def row_cells(row):
         if row["status"] == "unreadable":
             return [row["name"], "unreadable"] + [""] * (len(heads) - 2)
-        seconds = row["elapsed_seconds"]
+        seconds, per_unit, rework = row["elapsed_seconds"], row["tokens_per_accepted_milestone"], row["rework_rate"]
         return [row["name"], row["status"], f"{row['tokens']:,}", "-" if row["coordinator_share"] is None else str(row["coordinator_share"]),
                 *(f"{row['roles'][role]:,}" for role in ("coordinator", "workers", "verifier", "advisor")),
                 "-" if row["context_at_dispatch"] is None else f"{row['context_at_dispatch']:,}", str(row["members"]), str(row["posts"]),
                 str(row["failed_verdicts"]), str(row["ceiling_stops"]), "%d/%d" % (row["compactions_done"], row["compactions_failed"]),
                 str(row["dropped_handbacks"]), str(row["refusals"]),
-                "-" if seconds is None else "%dh%02dm" % (seconds // 3600, seconds % 3600 // 60)]
-    table = [list(heads), *map(row_cells, rows)]
-    widths = [max(len(line[i]) for line in table) for i in range(len(heads))]
-    for line in table:
-        print("  ".join(cell.ljust(width) for cell, width in zip(line, widths)).rstrip())
+                "-" if seconds is None else "%dh%02dm" % (seconds // 3600, seconds % 3600 // 60),
+                "-" if per_unit is None else f"{per_unit:,}", "-" if rework is None else "%d%%" % round(100 * rework)]
+    printed(heads, (row_cells(row) for row in rows))
+    print("\ncontext ledger (a cold wake read its whole context again: over %d s after the member's last step, or, on a"
+          " step written before the board recorded the decision, a cache read under %d%% of its context written back"
+          " whole):" % (CACHE_TTL_SECONDS, 100 * COLD_READ_SHARE))
+    named = [(row["name"], one) for row in rows for one in row.get("context_ledger") or []]
+    printed(("run", "member", "role", "wakes", "cold", "peak held", "avg held", "charged", "reread tax"),
+            ([[run, one["member"], one["role"], str(one["wakes"]), str(one["cold_wakes"]),
+               *("-" if one[key] is None else f"{one[key]:,}" for key in ("peak_held", "avg_held", "charged", "reread_tax"))]
+              for run, one in named]))
+    peaks = result["peak_held"]
+    print("\npeak held per member (n=%d): p50 %s  p75 %s  p90 %s  p99 %s  max %s"
+          % (peaks["members"], *("-" if peaks[key] is None else f"{peaks[key]:,}"
+                                  for key in ("p50", "p75", "p90", "p99", "max"))))
+    printed(("run", "member", "role", "peak held", "avg held", "wakes", "cold", "reread tax"),
+            ([[run, one["member"], one["role"], f"{one['peak_held']:,}", f"{one['avg_held']:,}"
+               if one["avg_held"] is not None else "-", str(one["wakes"]), str(one["cold_wakes"]), f"{one['reread_tax']:,}"]
+              for run, one in sorted(named, key=lambda item: -(item[1]["peak_held"] or 0))[:10]
+              if one["peak_held"] is not None]))
+    print("\ncold steps by the context they re-read (%d steps also sat over the TTL with their cache still answering,"
+          " which a gap alone would overcount):" % sum(row.get("warm_over_ttl") or 0 for row in rows))
+    printed(("band", "steps", "members", "charged", "mean held", "mean gap s"),
+            ([[one["band"], str(one["steps"]), str(one["members"]), f"{one['charged']:,}",
+               "-" if one["held"] is None else f"{one['held']:,}", "-" if one["gap"] is None else str(one["gap"])]
+              for one in bands]))
+    print("\nverifier steps by the gap before them (would the verifier a fresh one replaced have gone cold?):")
+    printed(("run", "gap", "steps", "cold", "mean cache read", "mean held", "read/held", "charged"),
+            ([[row["name"], one["gap"], str(one["steps"]), str(one["cold"]), f"{one['cache_read']:,}", f"{one['held']:,}",
+               "-" if one["share"] is None else "%d%%" % one["share"], f"{one['charged']:,}"]
+              for row in rows for one in row.get("verifier_rework") or []]))
     print("\ntokens by wake cause (steps, tokens, wake events logged):")
     for cause, got in sorted(causes.items(), key=lambda item: -item[1]["tokens"]):
         print("  %-16s %5d steps %14s tokens %5d wakes" % (cause, got["steps"], f"{got['tokens']:,}", got["wakes"]))
@@ -6743,7 +7044,7 @@ def main(argv):
             was_fable_inv = (name in members and kind_of(members[name]) == "investigator"
                              and family(model_of(members[name])) == "fable")
             created = name not in members
-            member = members.setdefault(name, {"role": "worker", "last_read_seq": len(posts)})
+            member = members.setdefault(name, {"role": "worker", "last_read_seq": len(posts), "generation": 0})
             previous = member.copy()
             changes = assignments(args[1:], MEMBER_FIELDS)
             if re.fullmatch(r"\+[0-9]{1,15}", changes.get("budget", "")):
@@ -7344,6 +7645,8 @@ def main(argv):
             entry = {key: value for key, value in members[old].items() if key in INHERITED}
             if members[old].get("sized"):  # an effort its size gave it: the successor takes its own from the size
                 entry.pop("effort", None)
+            # One more generation than the member it succeeds; a roster from before 0.8.0 has none to count from.
+            entry["generation"] = member_generation(members[old]) + 1
             given = assignments(args[2:], MEMBER_FIELDS - {"killed", "why"})
             if members[old].get("budget"):  # a cap named for the piece stays on it: the default would be a raise nobody gave
                 entry["budget"] = members[old]["budget"]
