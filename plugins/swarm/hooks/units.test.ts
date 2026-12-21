@@ -1118,6 +1118,20 @@ test('a verdict whose rulings nobody can read keeps waking the coordinator once 
   expect(failOwned({ ...kept, rulingsUnreadable: undefined }, true, true)).toBe(true)
 })
 
+test('a verdict whose raised list holds an entry nobody can read keeps waking the coordinator', () => {
+  const raw = { agent: 'v', to: ['coordinator', 'w'], ask: false, outcome: 'fail', rejects: ['w'],
+    raised: [{ id: 'F1', evidence: 'x', cause: 'unit' }, null], rulings: {} }
+  const kept = { agent: 'v', to: ['coordinator', 'w'], ask: false, ...postFields(raw) }
+  expect(kept.raised).toEqual([{ id: 'F1', evidence: 'x', cause: 'unit' }])
+  expect(kept.raisedUnreadable).toBe(true)
+  // the board refuses the whole list once one entry is unreadable, so this FAIL is nobody's but the coordinator's
+  expect(failOwned(kept, true, true)).toBe(false)
+  // the same findings in a readable list are the rejected worker's own to settle
+  const readable = { agent: 'v', to: ['coordinator', 'w'], ask: false, ...postFields({ ...raw, raised: raw.raised.slice(0, 1) }) }
+  expect(readable.raisedUnreadable).toBeUndefined()
+  expect(failOwned(readable, true, true)).toBe(true)
+})
+
 test('a post keeps the question, reply, coverage, verdict and answer fields the board recorded, each in its own shape', () => {
   const verdict = { outcome: 'fail', raised: [{ id: 'F1', evidence: 'x', revision: 'r' }, { evidence: 'no id' }], rulings: { F0: 'resolved', F9: 'maybe' } }
   expect(postFields(verdict)).toEqual({ outcome: 'fail', raised: [{ id: 'F1', evidence: 'x', revision: 'r' }], rulings: { F0: 'resolved' } })

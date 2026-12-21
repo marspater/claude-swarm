@@ -4118,9 +4118,10 @@ def attention(state, posts, d=None):
     # no run awake: either cost the idle wake this rule removes (seen 2026-12-10, on every accept=user landing).
     # A shared candidate's acceptance lands in the checkout uncommitted: `land` posted the command, and until the commit
     # is made the run is neither at rest nor quiet — the next line names the commit rather than a run asleep on it.
+    # A project that is no Git work tree has no commit to make: verify.py would refuse the one the step named.
     commit_owed = (cand_table or {}).get("candidate") if (
         isinstance(cand_table, dict) and cand_table.get("accepted") and not cand_table.get("landed")
-        and cand_table.get("mode") == "shared") else None
+        and cand_table.get("mode") == "shared" and project_is_repo(d)) else None
     rests = not commit_owed and not [item for item in items if item["kind"] not in INFORMATIONAL] and resting(d, state, posts)
     # A run nothing is left to do in, every member's report on the board, is done too though nothing landed: the idle
     # wake would ask its coordinator to find work there is none of. Seen 2026-12-19: two seconds after the last

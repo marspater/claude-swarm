@@ -158,7 +158,7 @@ export function contextStop(kind: string, cap?: number): number | undefined {
 const READ_ONLY_KINDS: ReadonlySet<string> = new Set(['explorer', 'architect', 'investigator'])
 
 export type WakeOccasion =
-  | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'partial' | 'milestone' | 'rejects' | 'findings' | 'raised' | 'rulings' | 'rulingsUnreadable' | 'mode'>; consult: boolean; ceiling?: boolean;
+  | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'partial' | 'milestone' | 'rejects' | 'findings' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode'>; consult: boolean; ceiling?: boolean;
     /** A milestone started: a plan standing to route a rejected worker's rework (attention's `plan`). */
     plan?: boolean;
     /** A member registered in this post's author's place that can take a turn, and that the post reached: who carries
@@ -229,9 +229,13 @@ export function failOwned(post: PostOccasion['post'], plan: boolean | undefined,
   const named = post.to ?? []
   if (!plan || rejects.length === 0 || raised.length === 0) return false
   if (!rejects.every(name => named.includes(name))) return false
+  // An entry no record could be read from leaves the FAIL unreadable as a whole, as the board reads it.
+  if (post.raisedUnreadable === true) return false
   // Every finding must name a cause a rejected worker's own change explains; a seam, an integration, a design or a
   // spec miss is not one worker's to settle (board.py OWN_WORK_CAUSES).
-  if (!raised.every(entry => typeof entry.cause === 'string' && OWN_WORK_CAUSES.has(entry.cause))) return false
+  // An entry that is no record is no owned finding either (board.py fail_owned's `isinstance`), and reading its
+  // `cause` would throw where the board wakes.
+  if (!raised.every(entry => isRecord(entry) && isOwnWorkCause(entry.cause))) return false
   // A verdict nobody can act on is no wake: waking the rejected worker is the whole of its arrival only when that
   // worker can take a turn (board.py fail_owned).
   if (rejectsReady !== true) return false
@@ -963,7 +967,7 @@ export function statusOf(
 const fullCommit = (id: unknown): id is string => typeof id === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id)
 const names = (list: unknown) => Array.isArray(list) ? list.filter((name): name is string => typeof name === 'string').map(clean) : undefined
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
-type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'rulings' | 'rulingsUnreadable' | 'mode' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'handback' | 'brief' | 'addressed' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'milestone'
+type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'handback' | 'brief' | 'addressed' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'milestone'
 const isOutcome = (value: unknown): value is VerdictOutcome => typeof value === 'string' && Object.hasOwn(OUTCOME_WORDS, value)
 const isPostKind = (value: unknown): value is PostKind => typeof value === 'string' && Object.hasOwn(KIND_WORDS, value)
 const isRuling = (value: unknown): value is Ruling => RULINGS.some(ruling => ruling === value)
@@ -995,7 +999,9 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
   if (typeof subject === 'string') kept.subject = clean(subject)
   if (Array.isArray(raised)) {
     // `cause` decides whether a FAIL is a rejected worker's own to settle (see failOwned), so it is kept: a known one
-    // only, since anything else would read as owned work the board never meant.
+    // only, since anything else would read as owned work the board never meant. An entry no record could be read from
+    // is kept as that fact: the board refuses the whole list once one is unreadable, and the wake must follow.
+    if (raised.some(one => !isRecord(one))) kept.raisedUnreadable = true
     kept.raised = raised.filter(isRecord).flatMap(one => typeof one.id === 'string' && typeof one.evidence === 'string'
       ? [{ id: clean(one.id), evidence: clean(one.evidence), ...(typeof one.revision === 'string' && { revision: clean(one.revision) }),
         ...(isOwnWorkCause(one.cause) && { cause: one.cause }) }] : [])

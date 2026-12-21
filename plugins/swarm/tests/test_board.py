@@ -9702,7 +9702,8 @@ class M2BoardTests(unittest.TestCase):
         d, cand = self._passed_shared("detached_checks=off accept=user")
         # Each recorded input is a [seq, revision] pair, as `prepare` writes it.
         assert table(d)["inputs"], table(d)
-        assert all(isinstance(value, list) and len(value) == 2 for value in table(d)["inputs"].values()), table(d)["inputs"]
+        assert all(isinstance(value, list) for value in table(d)["inputs"].values()), table(d)["inputs"]
+        assert all(len(value) == 2 for value in table(d)["inputs"].values()), table(d)["inputs"]
         run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
         # A rejection after the pass asks for a rework: the earlier verdict is no pass to accept on.
@@ -9848,6 +9849,18 @@ class M2BoardTests(unittest.TestCase):
         assert board_posts(d)[-1]["kind"] == "grant", out
         assert "UNREAD" not in out, out
 
+    def test_a_commit_is_owed_only_where_the_checkout_is_a_repository(self):
+        d, cand = self._passed_shared("detached_checks=off accept=user")
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        run(d, "approve", "accept")
+        assert json.loads(run(d, "attention", "--json"))["commit_owed"] == cand
+        # A project with no repository has no commit to make, so the step must not name one verify.py would refuse.
+        project = os.path.dirname(os.path.dirname(d))
+        os.rename(os.path.join(project, ".git"), os.path.join(project, ".git-off"))
+        att = json.loads(run(d, "attention", "--json"))
+        assert att["commit_owed"] is None, att
+        assert att["next_action"]["kind"] != "commit", att
+
     def test_a_preapproved_pass_of_a_shared_candidate_wakes_for_the_commit_it_owes(self):
         d, cand = self._passed_shared("detached_checks=off accept=preapproved")
         run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
@@ -9984,7 +9997,11 @@ class M3BoardTests(unittest.TestCase):
         not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "ready", "revise", "verdict",
                       "sync", "adopt", "approve"}
         actions = set(board_module().ARG_COUNTS)
-        assert not (decided & (relayed | read_only | not_a_turn)), sorted(decided & (relayed | read_only | not_a_turn))
+        groups = {"decided": decided, "relayed": relayed, "read_only": read_only, "not_a_turn": not_a_turn}
+        # Each action is exactly one of the four: an overlap between any pair is two classifications for one command.
+        shared = [(one, two, sorted(first & second)) for one, first in groups.items() for two, second in groups.items()
+                  if one < two and first & second]
+        assert shared == [], shared
         assert actions == decided | relayed | read_only | not_a_turn, sorted(actions ^ (decided | relayed | read_only | not_a_turn))
 
     def test_next_action_names_the_one_decision_from_the_report_alone(self):

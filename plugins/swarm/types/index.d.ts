@@ -98,6 +98,9 @@ export type Post = {
   subject?: string
   /** A verdict's defects, each with the id the board gave it, and its rulings on earlier ids. */
   raised?: (Pick<VerdictFinding, 'evidence' | 'revision' | 'cause'> & { id: string })[]
+  /** A `raised` list holding an entry no record could be read from: kept as evidence, since the board refuses the
+   * whole list once one entry is unreadable and the wake must not be suppressed on what is left. */
+  raisedUnreadable?: true
   /** The ids a verdict raises or re-raises: the findings its rejected workers owe an answer to. */
   findings?: string[]
   rulings?: Record<string, Ruling>
