@@ -5205,6 +5205,44 @@ def cold_steps(members, log):
             for low in sorted(rows)]
 
 
+# The gaps a verifier step is grouped by, for whether reusing a verifier across a rework pays: the first is inside
+# the cache's TTL, the second inside the extended one.
+REWORK_BANDS = ((CACHE_TTL_SECONDS, "under 5m"), (3600, "5-60m"), (21600, "1-6h"), (86400, "6-24h"), (None, "24h+"))
+
+
+def verifier_rework(members, log):
+    """Each verifier step by the gap since that verifier's own previous step, with what it read from the cache.
+
+    The question this answers: does a fresh verifier per candidate win? A successor pays a cold read of the whole
+    candidate and loses its predecessor's reasoning, which only pays while the verifier it replaces would itself have
+    gone cold during the rework. Steps arriving after a long gap with a `cache_read` near zero say it would have;
+    steps arriving warm say the replacement bought nothing but the lost reasoning.
+    """
+    rows = {}
+    for name, ev, gap, first in member_steps(members, log):
+        if first or gap is None or kind_of(members[name]) != "verifier":
+            continue
+        band = next(label for limit, label in REWORK_BANDS if limit is None or gap < limit)
+        row = rows.setdefault(band, {"steps": 0, "cold": 0, "read": 0, "held": 0, "charged": 0})
+        row["steps"] += 1
+        row["cold"] += 1 if cold_step(ev, gap) else 0
+        row["read"] += ev["cache_read"] if type(ev.get("cache_read")) is int else 0
+        row["held"] += ev["held"] if type(ev.get("held")) is int else 0
+        row["charged"] += ev["charged"] if type(ev.get("charged")) is int else 0
+    return [{"gap": label, "steps": rows[label]["steps"], "cold": rows[label]["cold"],
+             "cache_read": round(rows[label]["read"] / rows[label]["steps"]),
+             "held": round(rows[label]["held"] / rows[label]["steps"]),
+             "share": round(100 * rows[label]["read"] / rows[label]["held"]) if rows[label]["held"] else None,
+             "charged": rows[label]["charged"]} for limit, label in REWORK_BANDS if label in rows]
+
+
+def warm_over_ttl(members, log):
+    """Steps that sat over CACHE_TTL_SECONDS since the member's last one and whose cache answered them anyway: what a
+    rule reading the gap alone would have counted cold, so how far that rule overcounts the real re-reads."""
+    return sum(1 for name, ev, gap, first in member_steps(members, log)
+               if not first and gap is not None and gap > CACHE_TTL_SECONDS and not cold_step(ev, gap))
+
+
 def peak_held_share(ledger):
     """How the members' peak contexts fall, for a cap to sit under: the count, the percentiles of every row that
     held a context, and its largest."""
@@ -5264,6 +5302,8 @@ def run_stats(path):
         # much of the run was spent on candidates its verifiers sent back.
         "context_ledger": context_ledger(members, log),
         "cold_steps": cold_steps(members, log),
+        "warm_over_ttl": warm_over_ttl(members, log),
+        "verifier_rework": verifier_rework(members, log),
         "accepted_units": units,
         "tokens_per_accepted_milestone": round(total / units) if units else None,
         "rework_rate": round(failed / candidates, 3) if candidates else None,
@@ -5526,11 +5566,17 @@ def stats(root, args):
                if one["avg_held"] is not None else "-", str(one["wakes"]), str(one["cold_wakes"]), f"{one['reread_tax']:,}"]
               for run, one in sorted(named, key=lambda item: -(item[1]["peak_held"] or 0))[:10]
               if one["peak_held"] is not None]))
-    print("\ncold steps by the context they re-read:")
+    print("\ncold steps by the context they re-read (%d steps also sat over the TTL with their cache still answering,"
+          " which a gap alone would overcount):" % sum(row.get("warm_over_ttl") or 0 for row in rows))
     printed(("band", "steps", "members", "charged", "mean held", "mean gap s"),
             ([[one["band"], str(one["steps"]), str(one["members"]), f"{one['charged']:,}",
                "-" if one["held"] is None else f"{one['held']:,}", "-" if one["gap"] is None else str(one["gap"])]
               for one in bands]))
+    print("\nverifier steps by the gap before them (would the verifier a fresh one replaced have gone cold?):")
+    printed(("run", "gap", "steps", "cold", "mean cache read", "mean held", "read/held", "charged"),
+            ([[row["name"], one["gap"], str(one["steps"]), str(one["cold"]), f"{one['cache_read']:,}", f"{one['held']:,}",
+               "-" if one["share"] is None else "%d%%" % one["share"], f"{one['charged']:,}"]
+              for row in rows for one in row.get("verifier_rework") or []]))
     print("\ntokens by wake cause (steps, tokens, wake events logged):")
     for cause, got in sorted(causes.items(), key=lambda item: -item[1]["tokens"]):
         print("  %-16s %5d steps %14s tokens %5d wakes" % (cause, got["steps"], f"{got['tokens']:,}", got["wakes"]))

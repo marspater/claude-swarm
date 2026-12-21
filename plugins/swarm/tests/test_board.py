@@ -3675,9 +3675,33 @@ class BoardRegressions(unittest.TestCase):
         assert board.held_band(25_000) == "25-50K", board.held_band(25_000)
         # The top band is open, so a run that held more than it still reports the same band.
         assert board.held_band(175_000) == board.held_band(275_162) == "175K+", board.held_band(275_162)
+        # The gap alone would have counted the reused step cold: this is how far that rule overcounts.
+        assert board.warm_over_ttl(members, [reused, warm, cold]) == 1
+        assert board.warm_over_ttl(members, [reused, cold]) == 0
         assert board.peak_held_share([{"peak_held": 10}, {"peak_held": None}, {"peak_held": 30}, {"peak_held": 20}]) == {
             "members": 3, "p50": 20, "p75": 30, "p90": 30, "p99": 30, "max": 30}
         assert board.peak_held_share([]) == {"members": 0, "p50": None, "p75": None, "p90": None, "p99": None, "max": None}
+
+    def test_stats_reads_verifier_steps_by_the_gap_before_them(self):
+        sys.path.insert(0, os.path.dirname(BOARD))
+        import board  # noqa: E402
+        members = {"v": {"role": "verifier", "id": "agent-v"}, "w": {"role": "worker", "id": "agent-w"}}
+        base = 1_790_000_000
+
+        def step(actor, seconds, **fields):
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime(base + seconds))
+            return {"kind": "step", "actor": actor, "time": stamp, "charged": 1_000, **fields}
+        log = [step("v", 0, held=100_000, cache_read=0, cache_write=100_000),
+               step("v", 60, held=110_000, cache_read=105_000, cache_write=3_000),
+               step("w", 120, held=90_000, cache_read=80_000, cache_write=2_000),
+               step("v", 3_720, held=120_000, cache_read=200, cache_write=118_000)]
+        rows = board.verifier_rework(members, log)
+        # A verifier's first step has no gap behind it, and a worker's steps are not this table's.
+        assert [(one["gap"], one["steps"], one["cold"]) for one in rows] == [("under 5m", 1, 0), ("1-6h", 1, 1)], rows
+        assert (rows[0]["cache_read"], rows[0]["held"], rows[0]["share"]) == (105_000, 110_000, 95), rows[0]
+        # A step whose cache read is nothing paid for its whole context, however small the counts.
+        assert (rows[1]["cache_read"], rows[1]["share"]) == (200, 0), rows[1]
+        assert board.verifier_rework(members, log[:1]) == []
 
     def test_stats_prices_the_run_per_accepted_unit_and_its_rework(self):
         sys.path.insert(0, os.path.dirname(BOARD))
