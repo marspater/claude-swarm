@@ -6614,6 +6614,7 @@ class EngineRegressions(unittest.TestCase):
         with open(run(d, "export").strip(), encoding="utf-8") as f:
             summary = f.read()
         assert "no longer an active verifier" not in summary, summary
+        assert "passed, verified by @v" in summary, summary
 
     def test_a_pass_recorded_before_verifier_active_voids_when_its_verifier_retires(self):
         """A record written before the field existed is read the old way, as the roster has it: a verifier retired

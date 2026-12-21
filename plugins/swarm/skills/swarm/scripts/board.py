@@ -2780,11 +2780,16 @@ def claimed_pass(d, verifier, candidate):
     if isinstance(check, dict) and check.get("state") != "green":
         sys.exit("candidate %s's checks are %s: a pass needs them green for this candidate. Wait for the CANDIDATE post "
                  "that reports them green; report anything else as blocked or as a note." % (named, check.get("state")))
-    carried = bool(by) and bool(verify.pass_claims(d, candidate, verifier))
-    if by and not carried:
+    claimed = verify.pass_claims(d, candidate, verifier) if by else ""
+    if by and claimed != "heir":
+        # An orphaned pass has no verifier left to post its verdict: only running the checks here renews it, so a
+        # verdict alone never takes a result nobody re-verified.
+        if claimed == "orphan":
+            sys.exit("candidate %s's pass has no verifier left to post it: run test on it and post the pass it records"
+                     % named)
         sys.exit("candidate %s was already passed by @%s: post no verdict on it, only what your own review finds" % (named, by))
     green = isinstance(check, dict) and check.get("token") and check.get("digest") == candidate.get("digest")
-    if not (green or candidate.get("no_checks") or carried) or not verify.is_active_verifier(d, verifier):
+    if not (green or candidate.get("no_checks") or claimed == "heir") or not verify.is_active_verifier(d, verifier):
         return False
     return {**candidate, "verified_by": verifier, "verifier_active": True}
 
@@ -2864,8 +2869,10 @@ def void_pass(d, members, rejected_names=()):
     if (isinstance(candidate, dict) and candidate.get("partial") and rejected_names
             and not set(rejected_names) & held(candidate, members)):
         return
-    if isinstance(candidate, dict) and not candidate.get("accepted") and ("verified_by" in candidate or "attempt" in candidate):
+    if isinstance(candidate, dict) and not candidate.get("accepted") and (
+            "verified_by" in candidate or "verifier_active" in candidate or "attempt" in candidate):
         candidate.pop("verified_by", None)
+        candidate.pop("verifier_active", None)  # a record naming no verifier holds no flag either
         candidate.pop("attempt", None)
         atomic_write(path, json.dumps(candidate, indent=2))
 

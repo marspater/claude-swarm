@@ -1463,8 +1463,9 @@ def is_active_verifier(run, verifier):
 
 def pass_holds(run, candidate):
     """Whether CANDIDATE's recorded pass still stands: `verifier_active`, written with the pass, says the verifier was
-    on the roster when it gave the verdict, and a retirement after it voids nothing. A record written before that field
-    goes by the roster, as it did then: a verifier retired before its verdict leaves no pass."""
+    on the roster when it gave the verdict, and a retirement after it voids nothing. The field is a presence flag — both
+    writers check the roster under the lock and then write it, so it is never written False. A record written before it
+    existed goes by the roster, as it did then: a verifier retired before its verdict leaves no pass."""
     by = candidate.get("verified_by")
     if not by:
         return False
@@ -1481,8 +1482,8 @@ def pass_claims(run, candidate, verifier):
     `accept` wants that verdict post."""
     if not pass_holds(run, candidate):
         return ""
-    by, who = candidate.get("verified_by"), verifier.lstrip("@").lower()
-    if not by or by.lstrip("@").lower() == who:
+    by, who = candidate.get("verified_by"), verifier.lstrip("@").lower()  # `pass_holds` answered "" without one
+    if by.lstrip("@").lower() == who:
         return "own"
     if pass_filed(run, candidate):  # a verdict acceptance would still take filed it: nothing left to post
         return ""
@@ -3763,6 +3764,7 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
             raise ValueError("the candidate's checkout changed since it was prepared (a submodule filled in or emptied?); "
                              "prepare and test a new candidate")
         candidate.pop("verified_by", None)
+        candidate.pop("verifier_active", None)  # the last pass's: a record naming no verifier holds no flag either
         candidate.pop("waived", None)  # the last attempt's: this one says anew what it waives
         candidate["attempt"] = attempt
         save_candidate(run, candidate)
