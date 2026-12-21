@@ -182,15 +182,17 @@ type OwnWorkCause = (typeof OWN_WORK)[number]
 const OWN_WORK_CAUSES: ReadonlySet<string> = new Set(OWN_WORK)
 const isOwnWorkCause = (value: unknown): value is OwnWorkCause => typeof value === 'string' && OWN_WORK_CAUSES.has(value)
 
-// A route whose post the coordinator reads when it next acts and is not woken for: the failure is the start commit's,
-// not the candidate's, or the engine gave it to the worker it belongs to, which was woken there (board.py NO_WAKE_ROUTES).
-const NO_WAKE_ROUTES = new Set(['failing-before', 'one-owner'])
-
 // The rules a post's own flags settle, in board.py's order; undefined when none of them does.
-function flaggedWake(post: PostOccasion['post']): string | null | undefined {
+// A check the start commit fails belongs to no worker and wakes nobody. One the board routed to its owner is that
+// owner's wake only while the owner can take it (board.py post_wake reads `rejects_ready`, the rule fail_owned states
+// on the verdict side): a paused, held or exhausted owner cannot, and the coordinator takes the failure.
+function flaggedWake(post: PostOccasion['post'], rejectsReady: boolean | undefined): string | null | undefined {
   if (post.approval) return 'approval'
   if (post.milestone) return 'milestone'
-  if (post.check) return post.route && !NO_WAKE_ROUTES.has(post.route) ? 'route' : post.route ? null : 'check'
+  if (post.check) {
+    if (post.route === 'failing-before' || (post.route === 'one-owner' && rejectsReady === true)) return null
+    return post.route ? 'route' : 'check'
+  }
   if (post.ask === true) return post.granted === true ? null : 'unread'
   if (post.ask === undefined || post.notice) return 'unread'
   return undefined
@@ -238,7 +240,7 @@ export function failOwned(post: PostOccasion['post'], plan: boolean | undefined,
 function postWake(occasion: PostOccasion): string | null {
   const { post, policy } = occasion
   if (!post.to.includes('coordinator')) return null
-  const flagged = flaggedWake(post)
+  const flagged = flaggedWake(post, occasion.rejects_ready)
   if (flagged !== undefined) return flagged
   if (post.outcome) return outcomeWake(post, occasion)
   if (post.handback === true) return occasion.ceiling || policy.wake_on_turn_end === 'on' ? 'unread' : null

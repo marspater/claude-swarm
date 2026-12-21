@@ -102,6 +102,30 @@ test('compaction #2b: a host that never settles an ask is asked again, and the t
   expect(run.stages.map(line => line.why)).toContain('the host never settled the compaction it was asked for')
 })
 
+test('compaction #2c: a refusal the host gave because a turn began is no ask never settled', async ($, on) => {
+  // The host refuses only because a coordinator turn began in the meantime: that says nothing of whether it can
+  // compact here, so the ask is given back and two such races plus nothing else are no wedge.
+  const pending: (() => void)[] = []
+  const run = dietRun(on, {
+    tokens: 190_000,
+    compact: () => new Promise<void>((_, reject) => {
+      pending.push(() => reject(new Error('a turn is running')))
+    }),
+  })
+  await settle(run.clock, $)
+  expect(pending.length).toBe(1)
+  for (let race = 0; race < 2; race += 1) {
+    const refuse = pending.at(-1)
+    expect(refuse).toBeDefined()
+    await $.turn.start({ text: 'coord turn', turnId: `ct-${race}` })
+    refuse?.()
+    await run.clock.advance(10)
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId: `ct-${race}` })
+    await run.clock.advance(2000)
+  }
+  expect(run.stages.map(line => line.why)).not.toContain('the host never settled the compaction it was asked for')
+})
+
 test('compaction #3: a carried page names the one decision that is the coordinator\'s, from attention\'s next line', async ($, on) => {
   const run = dietRun(on)
   await settle(run.clock, $)

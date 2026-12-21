@@ -3680,8 +3680,10 @@ function compactOwed($: EngineInterface): void {
       // Cancelled meanwhile, by a new run or another session: nothing is owed.
       if (owedCompaction !== owed) return
       // Refused because a coordinator turn began meanwhile: the host compacts only between turns, so this says nothing
-      // of whether the session's call can compact here. Asked again at that turn's end, and not counted.
+      // of whether the session's call can compact here. Asked again at that turn's end, and not counted — its ask is
+      // given back, since two such races beside one refusal would otherwise read as three asks never settled.
       if (isCoordinatorBusy) {
+        owed.tries = Math.max(0, owed.tries - 1)
         owed.isAsked = false
         return
       }

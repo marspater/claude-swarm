@@ -1265,9 +1265,13 @@ def post_wake(occasion, policy):
     if post.get("milestone"):
         return "milestone"
     if post.get("check"):
-        if post.get("route") in NO_WAKE_ROUTES:
+        route = post.get("route")
+        # A check the start commit fails belongs to no worker: nobody is given a turn for it. One the board routed to
+        # its owner is that owner's wake only while the owner can take it, and the coordinator's otherwise — the rule
+        # the verdict side reads (`fail_owned`), which is why a paused, held or exhausted owner wakes the coordinator.
+        if route == "failing-before" or (route == "one-owner" and occasion.get("rejects_ready")):
             return None
-        return "route" if post.get("route") else "check"
+        return "route" if route else "check"
     if post.get("ask") is True:
         return None if post.get("granted") is True else "unread"
     if "ask" not in post or post.get("notice"):
@@ -3162,12 +3166,16 @@ def suppression_of(occasion, successor_now, rejects_now):
     post = occasion.get("post") or {}
     if wakes_coordinator(dict(occasion, successor=False, rejects_ready=False, post=dict(post, route=None))) is None:
         return None
+    # The route names the decision where there is one: a check the board gave to an owner is that owner's and a
+    # baseline failure is the start commit's, whatever shape the post was written in.
+    route = post.get("route")
+    if route in NO_WAKE_ROUTES:
+        return route
     if rejects_now and post.get("outcome") == "fail":
         return "owned-fail"
     if successor_now:
         return "ready-successor"
-    route = post.get("route")
-    return route if route in NO_WAKE_ROUTES else "one-owner"
+    return "one-owner"
 
 
 def run_file(d, name):

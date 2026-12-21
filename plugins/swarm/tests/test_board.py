@@ -9901,6 +9901,31 @@ class M3BoardTests(unittest.TestCase):
         exhausted = {"w": dict(members["w"], wake_claim={"seq": 1, "attempts": board.WAKE_ATTEMPTS, "until": 0})}
         assert not board.rejects_ready(post, exhausted), exhausted
 
+    def test_a_check_given_to_an_owner_wakes_the_coordinator_when_the_owner_cannot_act(self):
+        board = board_module()
+        policy = {"accept": "coordinator", "wake_on_note": "off", "wake_on_ready": "off", "wake_on_turn_end": "off"}
+        post = {"agent": "coordinator", "to": ["coordinator", "w"], "ask": False, "outcome": "fail", "rejects": ["w"],
+                "findings": ["F9"], "rulings": {}, "check": {"candidate": "c1", "token": "t", "state": "code-failure"},
+                "route": "one-owner"}
+        members = {"w": {"role": "worker", "id": "w-1", "last_read_seq": 0}}
+
+        def occasion_at(listed):
+            return {"on": "post", "post": post, "consult": False, "ceiling": False, "plan": True, "successor": False,
+                    "rejects_ready": board.rejects_ready(post, listed), "policy": policy}
+
+        # The owner can take the turn: the route is its wake and the coordinator stays asleep.
+        assert board.wakes_coordinator(occasion_at(members)) is None
+        # Paused, held for a milestone, or out of wake attempts, it cannot, and nobody else is given the check.
+        for cap in ({"paused": "budget spent"}, {"milestone_held": "1"},
+                    {"wake_claim": {"seq": 1, "attempts": board.WAKE_ATTEMPTS, "until": 0}}):
+            stuck = {"w": dict(members["w"], **cap)}
+            assert board.wakes_coordinator(occasion_at(stuck)) == "route", cap
+        # A baseline failure belongs to no worker at all, whoever could act.
+        baseline = dict(post, route="failing-before", rejects=None, outcome=None, findings=None, rulings=None)
+        assert board.wakes_coordinator(dict(occasion_at(members), post=baseline)) is None
+        # The ledger names the route and not an owned FAIL, whatever shape the post was written in.
+        assert board.suppression_of(occasion_at(members), False, True) == "one-owner"
+
     def test_a_member_wears_out_its_wake_attempts(self):
         board = board_module()
         member = {"role": "worker", "id": "w2-1", "last_read_seq": 0}
