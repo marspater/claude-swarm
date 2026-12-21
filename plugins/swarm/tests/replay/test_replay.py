@@ -12,6 +12,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 
 sys.dont_write_bytecode = True
@@ -38,6 +39,25 @@ def fixture(arm, snapshot="sha256:" + "a" * 64, output="b" * 64, tokens=1000, re
                       "tokens_per_accepted_milestone": tokens, "rework_rate": rework,
                       "reconstruction": [{"member": "w2", "predecessor": "w", "tokens": ramp, "steps": 1,
                                           "shed": shed}]}}
+
+
+def arm_folder(home, task=None, plugin=False, commit=None):
+    """An arm folder as a previous run left it: the snapshot checkout, its pin, and optionally a stamped plugin."""
+    task = task or replay.TASK
+    folder = os.path.join(home, "0.7.0")
+    os.makedirs(folder)
+    identity = replay.digest(replay.snapshot(task))
+    base = replay.make_checkout(task, os.path.join(folder, "checkout"))
+    with open(os.path.join(folder, "snapshot.json"), "w", encoding="utf-8") as handle:
+        json.dump({"commit": base, "digest": identity, "files": replay.snapshot(task)}, handle)
+    with open(os.path.join(folder, "pin.json"), "w", encoding="utf-8") as handle:
+        json.dump({"digest": identity}, handle)
+    if plugin:
+        replay.materialize(replay.REPO, "HEAD", os.path.join(folder, "plugin"))
+        came = replay.resolve(replay.REPO, "HEAD")
+        with open(os.path.join(folder, "plugin.json"), "w", encoding="utf-8") as handle:
+            json.dump({"ref": "HEAD", "commit": commit or came["commit"], "tree": came["plugin_tree"]}, handle)
+    return folder
 
 
 def home_with(records, missing=()):
@@ -96,17 +116,9 @@ class DryRun(unittest.TestCase):
         with open(os.path.join(self.home, arm, "stats.json"), encoding="utf-8") as handle:
             return json.load(handle)
 
-    def pinned_arm(self, arm="0.7.0"):
+    def pinned_arm(self):
         """An arm folder as a previous run left it: a clean snapshot checkout and the pin that run wrote."""
-        folder = os.path.join(self.home, arm)
-        os.makedirs(folder)
-        identity = replay.digest(replay.snapshot())
-        commit = replay.make_checkout(replay.TASK, os.path.join(folder, "checkout"))
-        with open(os.path.join(folder, "snapshot.json"), "w", encoding="utf-8") as handle:
-            json.dump({"commit": commit, "digest": identity, "files": replay.snapshot()}, handle)
-        with open(os.path.join(folder, "pin.json"), "w", encoding="utf-8") as handle:
-            json.dump({"digest": identity}, handle)
-        return folder
+        return arm_folder(self.home)
 
     def test_the_dry_run_records_the_four_acceptance_numbers(self):
         code, said, _ = self.arm()
@@ -159,6 +171,110 @@ class DryRun(unittest.TestCase):
         self.assertEqual(code, 2, said)
         self.assertIn("is not on PATH", said)
         self.assertFalse(os.path.exists(os.path.join(self.home, "0.7.0")))
+
+
+class Frozen(unittest.TestCase):
+    """A replacement attempt that dies must leave the arm unfinished, never passing on the figures it replaced."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="replay-home-")
+        self.home = os.path.join(self.root, "replay")
+        self.task = os.path.join(self.root, "task")
+        shutil.copytree(replay.TASK, self.task)
+        self.arm = ("run", "--arm", "0.7.0", "--ref", "HEAD", "--dry-run", "--home", self.home)
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_a_first_run_freezes_nothing(self):
+        self.assertEqual(called(*self.arm)[0], 0)
+        frozen = [name for name in os.listdir(os.path.join(self.home, "0.7.0")) if name.startswith("frozen-")]
+        self.assertEqual(frozen, [], "a first run froze something it should have kept")
+
+    def test_an_attempt_that_dies_leaves_the_arm_unfinished(self):
+        """--force replaces the whole attempt: the old figures go with the old checkout and the arm reads unfinished."""
+        folder = arm_folder(self.home, plugin=True)
+        with open(os.path.join(folder, "stats.json"), "w", encoding="utf-8") as handle:
+            json.dump(fixture("0.7.0"), handle)
+        with open(os.path.join(self.task, replay.BRIEF), "a", encoding="utf-8") as handle:
+            handle.write("\nOne more thing, because the brief changed.\n")
+        held = replay.stub_session
+
+        def dies(checkout, plugin, run):
+            raise replay.ReplayError("the session died before its figures landed")
+
+        replay.stub_session = dies
+        try:
+            code, said, _ = called(*self.arm, "--force", "--task", self.task)
+        finally:
+            replay.stub_session = held
+        self.assertEqual(code, 2, said)
+        self.assertIn("died before", said)
+        self.assertFalse(os.path.exists(os.path.join(folder, "stats.json")), "the replaced pass is still live")
+        frozen = [name for name in os.listdir(folder) if name.startswith("frozen-")]
+        self.assertEqual(len(frozen), 1, frozen)
+        self.assertTrue(os.path.exists(os.path.join(folder, frozen[0], "stats.json")), "the earlier figures were lost")
+        done = replay.report(self.home)
+        self.assertFalse(done["ok"], done["text"])
+        self.assertIn("never wrote its figures", done["text"])
+        self.assertIn("NO STATS", done["text"])
+
+    def test_a_cached_plugin_answers_only_for_its_own_commit(self):
+        """After an arm at one commit, a run that asks for another must not keep the plugin it cached."""
+        folder = arm_folder(self.home, plugin=True)
+        stamp = os.path.join(folder, "plugin.json")
+        with open(stamp, encoding="utf-8") as handle:
+            was = json.load(handle)
+        with open(stamp, "w", encoding="utf-8") as handle:
+            json.dump(dict(was, commit="0" * 40), handle)
+        code, said, _ = called(*self.arm)
+        self.assertEqual(code, 2, said)
+        self.assertIn("was built from " + "0" * 40, said)
+        self.assertIn("--force freezes the old arm", said)
+        self.assertEqual(called(*self.arm, "--force")[0], 0)
+        with open(stamp, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["commit"], was["commit"])
+
+    def test_a_rebuilt_checkout_records_the_commit_it_rebuilt(self):
+        """A fresh repository is a fresh SHA: the record must adopt it, or every diff is against a missing object."""
+        folder = arm_folder(self.home)
+        with open(os.path.join(folder, "snapshot.json"), encoding="utf-8") as handle:
+            before = json.load(handle)
+        shutil.rmtree(os.path.join(folder, "checkout"))
+        # A rebuild in the same second is byte-identical and hashes the same: the premise of this test is a fresh SHA.
+        time.sleep(1.1)
+        code, said, _ = called(*self.arm)
+        self.assertEqual(code, 0, said)
+        with open(os.path.join(folder, "snapshot.json"), encoding="utf-8") as handle:
+            kept = json.load(handle)
+        rebuilt = replay.git(os.path.join(folder, "checkout"), "rev-parse", "HEAD").strip()
+        self.assertNotEqual(rebuilt, before["commit"], "the rebuild was asked to make a different commit")
+        self.assertEqual(kept["commit"], rebuilt)
+        self.assertEqual(kept["digest"], before["digest"])
+        self.assertTrue(os.path.exists(os.path.join(folder, "stats.json")))
+
+    def test_the_brief_lands_in_the_checkout_byte_for_byte(self):
+        """The session is told to read TASK.md: it has to be there, and it has to be the brief the digest hashed."""
+        folder = arm_folder(self.home)
+        brief = os.path.join(folder, "checkout", replay.BRIEF)
+        self.assertTrue(os.path.exists(brief), "the arm was told to read a brief it never had")
+        with open(brief, "rb") as handle:
+            self.assertEqual(replay.sha256_bytes(handle.read()), replay.brief_of(replay.snapshot())["sha256"])
+        self.assertEqual(replay.git(os.path.dirname(brief), "ls-files", replay.BRIEF).strip(), replay.BRIEF)
+
+    def test_generated_bytecode_is_no_part_of_the_output(self):
+        """Bytecode carries the absolute source path, so two arms making the same fix would hash differently."""
+        folder = arm_folder(self.home)
+        checkout = os.path.join(folder, "checkout")
+        base = replay.base_of(folder)
+        first = replay.acceptance(checkout, base, {"status": "closed", "accepted_units": 1})
+        cache = os.path.join(checkout, "__pycache__")
+        os.makedirs(cache)
+        with open(os.path.join(cache, "stats.cpython-38.pyc"), "wb") as handle:
+            handle.write(b"\x00arm one lives in /some/other/folder\n")
+        again = replay.acceptance(checkout, base, {"status": "closed", "accepted_units": 1})
+        self.assertEqual(again["output_sha256"], first["output_sha256"])
+        self.assertEqual(again["files_changed"], [])
 
 
 class Report(unittest.TestCase):

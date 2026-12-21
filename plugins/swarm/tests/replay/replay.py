@@ -18,7 +18,10 @@ survive review, so this rig owns it:
 * The identity is pinned. `digest` covers the brief and every file of the starting project, byte for byte.
   It is written into `<home>/<arm>/pin.json` on the first run and into every `stats.json`; a later run whose
   digest differs from the pin refuses to start, because two arms with different digests were never the same
-  experiment.
+  experiment. The materialized plugin is stamped with the commit it came from, so a cached plugin can never
+  answer for another commit, and an attempt writes `attempt.json` until its own figures land: a replacement run
+  that dies is unfinished, never the pass it replaced. `--force` freezes the whole previous attempt under
+  `frozen-<epoch>/` rather than deleting it.
 * The figures are the engine's own. `board.py <checkout>/.swarm stats --runs=1 --json` runs the arm's own
   board, and the four acceptance numbers come out of that row, not out of this script's arithmetic.
 
@@ -63,6 +66,15 @@ BAR = ("identical verified output, tokens per accepted milestone no higher than 
        "higher than the baseline, and a positive reconstruction saving")
 ARM_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 CLAUDE = "claude"
+# What an arm's folder records about itself: the pin guards the snapshot, the plugin stamp the commit, and the attempt
+# marker the run in flight.
+PIN = "pin.json"
+PLUGIN_STAMP = "plugin.json"
+ATTEMPT = "attempt.json"
+SNAPSHOT = "snapshot.json"
+# A run generates caches that are not its output. Bytecode carries the absolute source path, so the same fix hashed
+# from two arm folders would hash differently.
+CACHES = frozenset(("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"))
 PROMPT = ("/swarm:swarm Read TASK.md and do exactly what it says. The test suite named there is the acceptance "
           "check. Leave the fix applied in the working tree when you close the run.")
 
@@ -151,9 +163,14 @@ def materialize(repo: str, ref: str, dest: str) -> str:
 
 
 def make_checkout(task: str, dest: str) -> str:
-    """The task's starting project as a fresh git repository under DEST; its first commit's sha."""
+    """The task's starting project as a fresh git repository under DEST; its first commit's sha.
+
+    The brief is copied in beside the project, byte for byte as the snapshot hashed it: the session is told to read
+    TASK.md, and a brief that only exists in the rig's own folder is a brief the arm cannot open.
+    """
     os.makedirs(dest)
     shutil.copytree(os.path.join(task, "project"), dest, dirs_exist_ok=True)
+    shutil.copyfile(os.path.join(task, BRIEF), os.path.join(dest, BRIEF))
     # A throwaway replay repo is the one place a pinned identity belongs: the arms are compared by content, and a
     # commit made with this Mac's own identity would put a real person's name on a synthetic snapshot.
     identity = ["-c", "user.name=swarm replay", "-c", "user.email=replay@swarm.invalid",
@@ -162,6 +179,11 @@ def make_checkout(task: str, dest: str) -> str:
     git(dest, *identity, "add", "-A")
     git(dest, *identity, "commit", "-qm", "replay snapshot")
     return git(dest, "rev-parse", "HEAD").strip()
+
+
+def generated(name: str) -> bool:
+    """Whether NAME is a cache a run produced rather than a file it wrote."""
+    return name.endswith((".pyc", ".pyo")) or any(part in CACHES for part in name.split("/"))
 
 
 def dirty(checkout: str) -> List[str]:
@@ -260,10 +282,11 @@ def acceptance(checkout: str, base: str, stats: Dict) -> Dict:
     if diff.returncode != 0:
         raise ReplayError("git diff against the snapshot failed: %s" % diff.stderr.decode("utf-8", "replace").strip())
     changed = [name for name in git(checkout, "diff", "--name-only", base, "--", ".", ":(exclude).swarm").splitlines()
-               if name]
-    # Untracked files are part of the work too: their contents, in one stable order, join the patch's hash.
+               if name and not generated(name)]
+    # Untracked files are part of the work too, except the caches a run leaves behind: their contents join the
+    # patch's hash, in one stable order.
     loose = [name for name in git(checkout, "ls-files", "--others", "--exclude-standard", "--", ".",
-                                  ":(exclude).swarm").splitlines() if name]
+                                  ":(exclude).swarm").splitlines() if name and not generated(name)]
     for name in loose:
         changed.append(name)
         with open(os.path.join(checkout, name), "rb") as handle:
@@ -276,9 +299,9 @@ def acceptance(checkout: str, base: str, stats: Dict) -> Dict:
 
 def pinned(arm_dir: str, identity: str, force: bool) -> bool:
     """Bind this arm to IDENTITY once, and say whether this call moved the pin. A different snapshot, brief or
-    starting project on a later run is a refusal unless FORCE, which re-pins and freezes the old checkout."""
-    path = os.path.join(arm_dir, "pin.json")
-    if os.path.exists(path) and not force:
+    starting project on a later run is a refusal unless FORCE, which re-pins."""
+    path = os.path.join(arm_dir, PIN)
+    if os.path.exists(path):
         try:
             with open(path, encoding="utf-8") as handle:
                 before = json.load(handle)
@@ -296,6 +319,48 @@ def pinned(arm_dir: str, identity: str, force: bool) -> bool:
     return True
 
 
+def cached_plugin(arm_dir: str) -> Optional[Dict]:
+    """What the arm's materialized plugin was built from, or None when the arm holds none."""
+    if not os.path.isdir(os.path.join(arm_dir, "plugin")):
+        return None
+    try:
+        with open(os.path.join(arm_dir, PLUGIN_STAMP), encoding="utf-8") as handle:
+            stamp = json.load(handle)
+    except (OSError, ValueError):
+        raise ReplayError("%s holds a plugin whose %s is missing or unreadable: nothing says which commit it is, so "
+                          "pass --force to materialize it again" % (arm_dir, PLUGIN_STAMP)) from None
+    if not isinstance(stamp, dict) or not isinstance(stamp.get("commit"), str):
+        raise ReplayError("%s names no commit: pass --force to materialize the plugin again" % PLUGIN_STAMP)
+    return stamp
+
+
+def holds_attempt(arm_dir: str) -> bool:
+    """Whether the arm holds anything besides its pin: something worth freezing before this attempt."""
+    return any(name != PIN for name in os.listdir(arm_dir))
+
+
+def freeze(arm_dir: str) -> str:
+    """Move everything an earlier attempt left, its checkout and its figures included, into frozen-<epoch>/.
+
+    The arm then holds nothing but a pin, so a replacement attempt that dies before writing its own figures cannot
+    be read as the pass it replaced.
+    """
+    frozen = os.path.join(arm_dir, "frozen-%d" % int(time.time()))
+    os.makedirs(frozen)
+    for name in sorted(os.listdir(arm_dir)):
+        if name == PIN or name.startswith("frozen-"):
+            continue
+        os.rename(os.path.join(arm_dir, name), os.path.join(frozen, name))
+    return frozen
+
+
+def write_record(arm_dir: str, commit: str, identity: str, files: Sequence[Dict[str, str]]) -> None:
+    """The arm's own account of the tree it started from: the commit its work is diffed against, and the manifest."""
+    with open(os.path.join(arm_dir, SNAPSHOT), "w", encoding="utf-8") as handle:
+        json.dump({"commit": commit, "digest": identity, "files": files}, handle, indent=1)
+        handle.write("\n")
+
+
 def prepare(arm: str, args: argparse.Namespace) -> Dict:
     """Every refusal first, then the arm's folder: its checkout, its plugin and its pin."""
     if not ARM_NAME.fullmatch(arm):
@@ -308,42 +373,62 @@ def prepare(arm: str, args: argparse.Namespace) -> Dict:
     came = resolve(args.repo, args.ref)
     identity = digest(files)
     arm_dir = os.path.join(home, arm)
-    checkout = os.path.join(arm_dir, "checkout")
     os.makedirs(arm_dir, exist_ok=True)
-    if pinned(arm_dir, identity, args.force) and os.path.isdir(checkout):
-        # A new snapshot: the old checkout keeps its work under a name nobody reads, and is never deleted.
-        os.rename(checkout, checkout + ".frozen-%d" % int(time.time()))
-        record = os.path.join(arm_dir, "snapshot.json")
-        if os.path.exists(record):
-            os.remove(record)
+    # A changed snapshot is a new experiment and a changed commit is a different arm; either one freezes what the arm
+    # did before (on --force only), so nothing it left behind can answer for this attempt.
+    repinned = pinned(arm_dir, identity, args.force)
+    cached = cached_plugin(arm_dir)
+    elsewhere = cached is not None and cached.get("commit") != came["commit"]
+    if elsewhere and not args.force:
+        raise ReplayError("the plugin this arm holds was built from %s, and this run asks for %s: --force freezes the "
+                          "old arm and materializes the new commit" % (cached.get("commit"), came["commit"]))
+    if (repinned or elsewhere) and holds_attempt(arm_dir):
+        freeze(arm_dir)
+    checkout = os.path.join(arm_dir, "checkout")
     if os.path.isdir(checkout):
         changes = dirty(checkout)
         if changes:
             raise ReplayError("%s has %d uncommitted change(s), first %r: a run that already happened is not a "
                               "snapshot to replay over" % (checkout, len(changes), changes[0].split()[-1]))
-        if not os.path.exists(os.path.join(arm_dir, "snapshot.json")):
-            raise ReplayError("%s holds a checkout with no snapshot.json: the commit its work is measured against is "
-                              "gone, so move the arm aside and run it again" % arm_dir)
-    elif os.path.exists(os.path.join(arm_dir, "snapshot.json")):
-        # The checkout went away but its snapshot record did not: rebuild the tree, keep the pin.
-        make_checkout(args.task, checkout)
+        if not os.path.exists(os.path.join(arm_dir, SNAPSHOT)):
+            raise ReplayError("%s holds a checkout with no %s: the commit its work is measured against is gone, so "
+                              "move the arm aside and run it again" % (arm_dir, SNAPSHOT))
     else:
-        with open(os.path.join(arm_dir, "snapshot.json"), "w", encoding="utf-8") as handle:
-            json.dump({"commit": make_checkout(args.task, checkout), "digest": identity, "files": files}, handle, indent=1)
+        # A rebuilt repository is a fresh SHA, so the record takes the commit this build returned: the one it held
+        # names an object the new repository does not have, and every figure is diffed against the record.
+        write_record(arm_dir, make_checkout(args.task, checkout), identity, files)
     plugin = os.path.join(arm_dir, "plugin", "plugins", "swarm")
     if not os.path.isdir(plugin):
         plugin = materialize(args.repo, args.ref, os.path.join(arm_dir, "plugin"))
+        with open(os.path.join(arm_dir, PLUGIN_STAMP), "w", encoding="utf-8") as handle:
+            json.dump({"ref": args.ref, "commit": came["commit"], "tree": came["plugin_tree"]}, handle, indent=1)
+            handle.write("\n")
     return {"home": home, "arm_dir": arm_dir, "checkout": checkout, "plugin": plugin, "files": files,
             "digest": identity, "came": came, "base": base_of(arm_dir)}
+
+
+def attempt(arm_dir: str, args: argparse.Namespace, came: Dict[str, str]) -> None:
+    """Mark the attempt in flight: an arm that never wrote figures must not be read as its last pass."""
+    with open(os.path.join(arm_dir, ATTEMPT), "w", encoding="utf-8") as handle:
+        json.dump({"ref": args.ref, "commit": came["commit"], "started_at": int(time.time())}, handle, indent=1)
+        handle.write("\n")
+
+
+def settled(arm_dir: str) -> None:
+    """The attempt's figures are written: the arm is finished, not in flight."""
+    path = os.path.join(arm_dir, ATTEMPT)
+    if os.path.exists(path):
+        os.remove(path)
 
 
 def base_of(arm_dir: str) -> str:
     """The commit this arm's work is measured against, as `prepare` recorded it."""
     try:
-        with open(os.path.join(arm_dir, "snapshot.json"), encoding="utf-8") as handle:
+        with open(os.path.join(arm_dir, SNAPSHOT), encoding="utf-8") as handle:
             return json.load(handle)["commit"]
     except (OSError, ValueError, KeyError):
-        raise ReplayError("%s holds no readable snapshot.json: move the arm aside and run it again" % arm_dir) from None
+        raise ReplayError("%s holds no readable %s: move the arm aside and run it again"
+                          % (arm_dir, SNAPSHOT)) from None
 
 
 def run_arm(args: argparse.Namespace) -> Dict:
@@ -353,6 +438,7 @@ def run_arm(args: argparse.Namespace) -> Dict:
     if not args.dry_run and not shutil.which(CLAUDE):
         raise ReplayError("%s is not on PATH: a live arm needs the host binary, a --dry-run one does not" % CLAUDE)
     held = prepare(args.arm, args)
+    attempt(held["arm_dir"], args, held["came"])
     checkout, plugin = held["checkout"], held["plugin"]
     log = os.path.join(held["arm_dir"], "run.log")
     command = []
@@ -371,6 +457,7 @@ def run_arm(args: argparse.Namespace) -> Dict:
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(record, handle, indent=1)
         handle.write("\n")
+    settled(held["arm_dir"])
     return record
 
 
@@ -396,7 +483,15 @@ def arms(home: str) -> List[Dict]:
     for name in sorted(os.listdir(home)):
         if not ARM_NAME.fullmatch(name) or not os.path.isdir(os.path.join(home, name)):
             continue
-        path = os.path.join(home, name, "stats.json")
+        folder = os.path.join(home, name)
+        path = os.path.join(folder, "stats.json")
+        mark = os.path.join(folder, ATTEMPT)
+        if os.path.exists(mark):
+            # Whatever is on disk belongs to an earlier attempt; this one never landed its own figures.
+            kept = ", and the stats.json beside it is an earlier run's" if os.path.exists(path) else ""
+            found.append({"arm": name, "missing": path,
+                          "why": "the attempt in %s never wrote its figures%s" % (mark, kept)})
+            continue
         if not os.path.exists(path):
             found.append({"arm": name, "missing": path})
             continue
@@ -461,14 +556,14 @@ def report(home: str, baseline: str = DEFAULT_BASELINE) -> Dict:
     if baseline not in by_name:
         raise ReplayError("no arm named %r under %s: the report needs the arm the others are measured against (%s)"
                           % (baseline, home, ", ".join(sorted(by_name))))
-    if "missing" in by_name[baseline]:
-        raise ReplayError("the baseline arm %r has no %s" % (baseline, by_name[baseline]["missing"]))
+    # A baseline that holds no figures is a verdict, not a crash: nothing can be measured against it, so every arm
+    # fails and the table says why.
     reference = by_name[baseline]
     rows, verdicts = [], []
     for record in found:
         if "missing" in record:
             rows.append([record["arm"], "-", "-", "-", "-", "-", "NO STATS"])
-            verdicts.append((record["arm"], False, ["no %s" % record["missing"]]))
+            verdicts.append((record["arm"], False, [record.get("why") or "no %s" % record["missing"]]))
             continue
         stats = record.get("stats") or {}
         saving = reconstruction_saving(stats.get("reconstruction") or [])
@@ -507,7 +602,8 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--ref", default="HEAD", help="the commit that supplies the plugin (default HEAD)")
     one.add_argument("--dry-run", action="store_true", help="scripted stub session: proves the rig, not the swarm")
     one.add_argument("--force", action="store_true",
-                     help="re-pin a changed digest, freezing the arm's old checkout as checkout.frozen-<epoch>")
+                     help="re-pin a changed digest or materialize a new commit, freezing the arm's old attempt "
+                          "whole under frozen-<epoch>/")
     one.add_argument("--home", default=DEFAULT_HOME, help="where arms live (default %s)" % DEFAULT_HOME)
     one.add_argument("--task", default=TASK, help="the pinned task folder (default this folder's task/)")
     one.add_argument("--repo", default=REPO, help="the checkout that holds the arms' plugin")
