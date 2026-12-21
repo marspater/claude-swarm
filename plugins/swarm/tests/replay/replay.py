@@ -70,6 +70,9 @@ ARM_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 REPLAY_IDENTITY = ("-c", "user.name=swarm replay", "-c", "user.email=replay@swarm.invalid",
                    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "-c", "init.defaultBranch=main")
 CLAUDE = "claude"
+# The two figures the bar reads off a run row, by the names the board gives them.
+FIGURES = ("tokens_per_accepted_milestone", "rework_rate")
+WORDS = {"tokens_per_accepted_milestone": "tokens per accepted milestone", "rework_rate": "rework rate"}
 # What an arm's folder records about itself: the pin guards the snapshot, the plugin stamp the commit, and the attempt
 # marker the run in flight.
 PIN = "pin.json"
@@ -193,6 +196,12 @@ def generated(name: str) -> bool:
     return name.endswith((".pyc", ".pyo")) or any(part in CACHES for part in name.split("/"))
 
 
+def cache_excludes() -> List[str]:
+    """Pathspecs that drop generated caches from a diff, for the tracked ones git would otherwise hash."""
+    return [":(exclude,glob)**/%s/**" % name for name in sorted(CACHES)] + [":(exclude,glob)**/*.pyc",
+                                                                          ":(exclude,glob)**/*.pyo"]
+
+
 def dirty(checkout: str) -> List[str]:
     """What the checkout holds beyond its snapshot commit: a rig never re-uses a tree someone else's run touched."""
     return [line for line in git(checkout, "status", "--porcelain").splitlines() if line.strip()]
@@ -285,12 +294,64 @@ def collect(checkout: str, plugin: str) -> Dict:
     return rows[0]
 
 
-def acceptance(checkout: str, base: str, stats: Dict) -> Dict:
+def run_folder(checkout: str) -> str:
+    """The run this arm made: the newest folder under its `.swarm`, or "" when it left none."""
+    root = os.path.join(checkout, ".swarm")
+    if not os.path.isdir(root):
+        return ""
+    made = sorted(name for name in os.listdir(root)
+                  if not name.startswith(".") and name != "archive" and os.path.isdir(os.path.join(root, name)))
+    return os.path.join(root, made[-1]) if made else ""
+
+
+def accepted_units(stats: Dict, folder: str) -> int:
+    """What the run produced, priced: the board's own count, or the landed candidate a board before 0.8.0 recorded.
+
+    0.7.0 emits no `accepted_units` at all, and its runs predate milestones: what it did land is in the run's own
+    `verification.json`, which is a record rather than prose, so it is read there instead of guessed.
+    """
+    units = stats.get("accepted_units")
+    if type(units) is int:
+        return units
+    try:
+        with open(os.path.join(folder, "verification.json"), encoding="utf-8") as handle:
+            table = json.load(handle)
+    except (OSError, ValueError):
+        return 0
+    return 1 if isinstance(table, dict) and table.get("accepted") is True else 0
+
+
+def figures(stats: Dict, units: int) -> Dict[str, Dict]:
+    """The two priced figures, each with where it came from: the arm's own board, or this rig on an older one.
+
+    `stats` from a board before 0.8.0 carries no `tokens_per_accepted_milestone` and no `rework_rate` (0.7.0 emits
+    neither), and the arm that most needs measuring is exactly that baseline. Its own `tokens`, `candidates` and
+    `failed_verdicts` are there, so the same two ratios the engine computes are computed here when it cannot, and the
+    report marks them as the rig's arithmetic rather than the engine's.
+    """
+    found = {}
+    for key in FIGURES:
+        if type(stats.get(key)) in (int, float):
+            found[key] = {"value": stats[key], "source": "board"}
+    if "tokens_per_accepted_milestone" not in found:
+        total = stats.get("tokens")
+        found["tokens_per_accepted_milestone"] = {
+            "value": round(total / units) if type(total) is int and units else None, "source": "rig"}
+    if "rework_rate" not in found:
+        candidates, failed = stats.get("candidates"), stats.get("failed_verdicts")
+        priced = type(candidates) is int and candidates and type(failed) is int
+        found["rework_rate"] = {"value": round(failed / candidates, 3) if priced else None, "source": "rig"}
+    return found
+
+
+def acceptance(checkout: str, base: str, stats: Dict, units: int) -> Dict:
     """What the arm produced and whether it was accepted: the patch's own hash, and the run's landed unit."""
-    diff = run(["git", "diff", "--no-color", "--no-ext-diff", base, "--", ".", ":(exclude).swarm"], cwd=checkout)
+    diff = run(["git", "diff", "--no-color", "--no-ext-diff", base, "--", ".", ":(exclude).swarm",
+                *cache_excludes()], cwd=checkout)
     if diff.returncode != 0:
         raise ReplayError("git diff against the snapshot failed: %s" % diff.stderr.decode("utf-8", "replace").strip())
-    changed = [name for name in git(checkout, "diff", "--name-only", base, "--", ".", ":(exclude).swarm").splitlines()
+    changed = [name for name in git(checkout, "diff", "--name-only", base, "--", ".", ":(exclude).swarm",
+                                    *cache_excludes()).splitlines()
                if name and not generated(name)]
     # Untracked files are part of the work too, except the caches a run leaves behind: their contents join the
     # patch's hash, in one stable order.
@@ -300,8 +361,7 @@ def acceptance(checkout: str, base: str, stats: Dict) -> Dict:
         changed.append(name)
         with open(os.path.join(checkout, name), "rb") as handle:
             diff.stdout += b"\n+++ untracked " + name.encode() + b"\n" + handle.read()
-    units = stats.get("accepted_units")
-    return {"verified": stats.get("status") == "closed" and type(units) is int and units >= 1,
+    return {"verified": stats.get("status") == "closed" and units >= 1,
             "status": stats.get("status"), "accepted_units": units,
             "output_sha256": sha256_bytes(diff.stdout), "files_changed": sorted(changed)}
 
@@ -385,7 +445,9 @@ def pinned_arm(arm_dir: str, identity: str, came: Dict[str, str], args: argparse
     if not args.force and stale:
         raise ReplayError("the plugin this arm holds was built from %s, and this run asks for %s: --force freezes the "
                           "old arm and materializes the new commit" % (cached.get("commit"), came["commit"]))
-    if (repinned or stale) and holds_attempt(arm_dir):
+    if (args.force or repinned or stale) and holds_attempt(arm_dir):
+        # --force is the operator asking for the arm to be run again, whatever moved: an unchanged digest still has a
+        # finished checkout behind it, and reusing it would refill the old figures.
         freeze(arm_dir)
 
 
@@ -485,12 +547,14 @@ def run_arm(args: argparse.Namespace) -> Dict:
     else:
         command = live_session(checkout, plugin, args, log)
     stats = collect(checkout, plugin)
+    units = accepted_units(stats, run_folder(checkout))
     record = {"arm": args.arm, "ref": args.ref, "commit": held["came"]["commit"],
               "plugin_tree": held["came"]["plugin_tree"], "dry_run": bool(args.dry_run), "model": args.model,
               "title": TITLE, "digest": held["digest"], "brief": brief_of(held["files"]),
               "snapshot": {"digest": held["digest"], "commit": held["base"], "files": held["files"]},
               "claude": command, "started_at": int(began), "elapsed_seconds": round(time.time() - began, 1),
-              "acceptance": acceptance(checkout, held["base"], stats), "stats": stats}
+              "figures": figures(stats, units),
+              "acceptance": acceptance(checkout, held["base"], stats, units), "stats": stats}
     path = os.path.join(held["arm_dir"], "stats.json")
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(record, handle, indent=1)
@@ -546,10 +610,19 @@ def arms(home: str) -> List[Dict]:
     return found
 
 
+def priced(record: Dict) -> Dict[str, Dict]:
+    """A record's two priced figures, recomputing them for a record written before they were kept."""
+    if record.get("figures"):
+        return record["figures"]
+    stats = record.get("stats") or {}
+    units = (record.get("acceptance") or {}).get("accepted_units") or 0
+    return figures(stats, units)
+
+
 def compare(arm: Dict, baseline: Dict) -> List[str]:
     """Every way ARM misses the bar BASELINE sets, in the bar's own words: [] is a pass."""
     mine, theirs = arm.get("acceptance") or {}, baseline.get("acceptance") or {}
-    mine_stats, their_stats = arm.get("stats") or {}, baseline.get("stats") or {}
+    mine_stats = arm.get("stats") or {}
     why = []
     if arm.get("digest") != baseline.get("digest"):
         why.append("a different snapshot (%s, baseline %s)" % (arm.get("digest"), baseline.get("digest")))
@@ -558,13 +631,14 @@ def compare(arm: Dict, baseline: Dict) -> List[str]:
                    % (str(mine.get("output_sha256"))[:12], str(theirs.get("output_sha256"))[:12]))
     if not mine.get("verified"):
         why.append("the run did not land a verified unit (status %s)" % (mine.get("status"),))
-    for key, word in (("tokens_per_accepted_milestone", "tokens per accepted milestone"),
-                      ("rework_rate", "rework rate")):
-        mine_value, their_value = mine_stats.get(key), their_stats.get(key)
+    mine_priced, their_priced = priced(arm), priced(baseline)
+    for key, word in WORDS.items():
+        mine_value, their_value = mine_priced[key]["value"], their_priced[key]["value"]
         if type(mine_value) not in (int, float) or type(their_value) not in (int, float):
-            why.append("%s has no figure to compare" % word)
+            why.append("%s has no figure to compare (this arm %s, baseline %s)" % (word, mine_value, their_value))
         elif mine_value > their_value:
-            why.append("%s %s is above the baseline's %s" % (word, mine_value, their_value))
+            derived = " (computed by the rig)" if "rig" in (mine_priced[key]["source"], their_priced[key]["source"]) else ""
+            why.append("%s %s is above the baseline's %s%s" % (word, mine_value, their_value, derived))
     saving = reconstruction_saving(mine_stats.get("reconstruction") or [])
     if not saving["priced"]:
         why.append("no replacement could be priced: %s row(s), %s with no ramp-up to measure"
@@ -577,6 +651,15 @@ def compare(arm: Dict, baseline: Dict) -> List[str]:
 
 def cell(value: Optional[int]) -> str:
     return "-" if value is None else "{:,}".format(value)
+
+
+def priced_cell(entry: Dict, percent: bool = False) -> str:
+    """One priced figure as the table shows it, starred when the rig computed it instead of the arm's board."""
+    value = entry.get("value")
+    if value is None:
+        return "-"
+    shown = "%d%%" % round(100 * value) if percent else cell(value)
+    return shown + ("*" if entry.get("source") == "rig" else "")
 
 
 def printed(heads: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
@@ -616,8 +699,8 @@ def report(home: str, baseline: str = DEFAULT_BASELINE) -> Dict:
             why = why + ["the arms mix scripted and live runs, which is no comparison"]
         rows.append([record["arm"], "scripted" if scripted else "live", str(record.get("commit"))[:8],
                      str((record.get("acceptance") or {}).get("output_sha256"))[:8],
-                     cell(stats.get("tokens_per_accepted_milestone")),
-                     "-" if stats.get("rework_rate") is None else "%d%%" % round(100 * stats["rework_rate"]),
+                     priced_cell(priced(record)["tokens_per_accepted_milestone"]),
+                     priced_cell(priced(record)["rework_rate"], percent=True),
                      "-" if not saving["priced"] else "%s -> %s = +%s%s"
                      % (cell(saving["shed"]), cell(saving["successor"]), cell(saving["saving"]),
                         " (%d unpriced)" % saving["unpriced"] if saving["unpriced"] else ""),
@@ -633,6 +716,11 @@ def report(home: str, baseline: str = DEFAULT_BASELINE) -> Dict:
                          else "MIXED scripted and live arms: no experiment, the table is void" if mixed
                          else "live sessions"),
              "bar: " + BAR, "", printed(heads, rows), ""]
+    derived = [(record["arm"], WORDS[key]) for record in found if "missing" not in record
+               for key in FIGURES if (priced(record).get(key) or {}).get("source") == "rig"]
+    if derived:
+        lines.append("* the rig's arithmetic, not that arm's board: " + "; ".join(
+            "%s on %s" % (word, arm) for arm, word in derived))
     failed = [(record["arm"], record["why"]) for record in verdicts if not record["ok"]]
     for name, why in failed:
         lines.append("FAIL %s: %s" % (name, "; ".join(why)))

@@ -267,12 +267,12 @@ class Frozen(unittest.TestCase):
         folder = arm_folder(self.home)
         checkout = os.path.join(folder, "checkout")
         base = replay.base_of(folder)
-        first = replay.acceptance(checkout, base, {"status": "closed", "accepted_units": 1})
+        first = replay.acceptance(checkout, base, {"status": "closed", "accepted_units": 1}, 1)
         cache = os.path.join(checkout, "__pycache__")
         os.makedirs(cache)
         with open(os.path.join(cache, "stats.cpython-38.pyc"), "wb") as handle:
             handle.write(b"\x00arm one lives in /some/other/folder\n")
-        again = replay.acceptance(checkout, base, {"status": "closed", "accepted_units": 1})
+        again = replay.acceptance(checkout, base, {"status": "closed", "accepted_units": 1}, 1)
         self.assertEqual(again["output_sha256"], first["output_sha256"])
         self.assertEqual(again["files_changed"], [])
 
@@ -356,6 +356,56 @@ class Identity(unittest.TestCase):
         self.assertIn("no longer starts from the pinned snapshot", said)
         self.assertFalse(os.path.exists(os.path.join(folder, "stats.json")))
 
+    def test_a_committed_cache_is_no_part_of_the_output(self):
+        """A session can commit the bytecode its own suite made: tracked caches must stay out of the hashed diff too."""
+        folder = arm_folder(self.home)
+        checkout = os.path.join(folder, "checkout")
+        cache = os.path.join(checkout, "__pycache__")
+        os.makedirs(cache)
+        stamp = {"status": "closed", "accepted_units": 1}
+        hashes = []
+        for junk in (b"\x00one\n", b"\x00two, from another arm folder\n"):
+            with open(os.path.join(cache, "stats.cpython-38.pyc"), "wb") as handle:
+                handle.write(junk)
+            replay.git(checkout, *replay.REPLAY_IDENTITY, "add", "-f", "__pycache__")
+            replay.git(checkout, *replay.REPLAY_IDENTITY, "commit", "-qm", "a session committed its bytecode")
+            hashes.append(replay.acceptance(checkout, replay.base_of(folder), stamp, 1)["output_sha256"])
+        self.assertEqual(hashes[0], hashes[1], "a committed cache changed the output identity")
+        self.assertEqual(replay.acceptance(checkout, replay.base_of(folder), stamp, 1)["files_changed"], [])
+
+    def test_force_reruns_an_unchanged_arm(self):
+        """--force is the operator asking for the arm again: an unchanged digest must still replace the finished run."""
+        self.assertEqual(called(*self.arm)[0], 0)
+        folder = os.path.join(self.home, "0.7.0")
+        self.assertEqual(called(*self.arm, "--force")[0], 0)
+        frozen = [name for name in os.listdir(folder) if name.startswith("frozen-")]
+        self.assertEqual(len(frozen), 1, frozen)
+        self.assertTrue(os.path.exists(os.path.join(folder, frozen[0], "stats.json")), "the previous figures were lost")
+        self.assertTrue(os.path.exists(os.path.join(folder, "stats.json")))
+
+    def test_an_arm_whose_board_prices_nothing_is_still_measured(self):
+        """0.7.0 emits neither priced figure: the rig computes them from its own row and says it did."""
+        old = {"status": "closed", "tokens": 1000, "candidates": 4, "failed_verdicts": 1}
+        self.assertEqual(replay.figures(old, 1), {
+            "tokens_per_accepted_milestone": {"value": 1000, "source": "rig"},
+            "rework_rate": {"value": 0.25, "source": "rig"}})
+        # A board that does emit them is believed over the rig.
+        priced = dict(old, tokens_per_accepted_milestone=777, rework_rate=0.5)
+        self.assertEqual(replay.figures(priced, 1)["rework_rate"], {"value": 0.5, "source": "board"})
+        # With no accepted unit there is no ratio to quote, and that is a figure of None rather than a crash.
+        self.assertIsNone(replay.figures(old, 0)["tokens_per_accepted_milestone"]["value"])
+
+    def test_a_landed_candidate_is_read_from_a_run_that_counts_no_units(self):
+        """A pre-milestone board leaves `accepted_units` out; the run's own record says whether it landed one."""
+        folder = os.path.join(self.root, "run")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "verification.json"), "w", encoding="utf-8") as handle:
+            json.dump({"candidate": "c1", "accepted": True}, handle)
+        self.assertEqual(replay.accepted_units({}, folder), 1)
+        self.assertEqual(replay.accepted_units({"accepted_units": 3}, folder), 3)
+        os.remove(os.path.join(folder, "verification.json"))
+        self.assertEqual(replay.accepted_units({}, folder), 0)
+
     def test_a_stale_cache_in_the_task_is_not_copied(self):
         """The copy skips what the snapshot skips: a stale __pycache__ would be committed and hashed as an arm's work."""
         cache = os.path.join(self.task, "project", "__pycache__")
@@ -437,6 +487,22 @@ class Report(unittest.TestCase):
         self.assertFalse(done["ok"])
         self.assertIn("THE ARMS ARE NOT COMPARABLE", done["text"])
         self.assertIn("a different snapshot", done["text"])
+        shutil.rmtree(home)
+
+    def test_a_priced_figure_the_rig_computed_is_marked_as_such(self):
+        """When the arm's board prices nothing, the table still shows the number and says who did the arithmetic."""
+        record = fixture("0.7.0")
+        del record["stats"]["tokens_per_accepted_milestone"]
+        del record["stats"]["rework_rate"]
+        # A row as 0.7.0 really emits one: its tokens, its candidates and its failed verdicts, no ratios.
+        record["stats"].update(tokens=1000, candidates=5, failed_verdicts=1)
+        home = home_with([record, fixture("full", tokens=900, rework=0.1)])
+        done = replay.report(home)
+        self.assertIn("1,000*", done["text"])
+        self.assertIn("20%*", done["text"])
+        self.assertIn("the rig's arithmetic, not that arm's board", done["text"])
+        self.assertIn("tokens per accepted milestone on 0.7.0", done["text"])
+        self.assertTrue(done["ok"], done["text"])
         shutil.rmtree(home)
 
     def test_a_scripted_report_says_it_is_scripted(self):
