@@ -65,6 +65,10 @@ SNAPSHOT_DOMAIN = b"swarm-replay-snapshot-v1\n"
 BAR = ("identical verified output, tokens per accepted milestone no higher than the baseline, rework rate no "
        "higher than the baseline, and a positive reconstruction saving")
 ARM_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+# A throwaway replay repo is the one place a pinned identity belongs: the arms are compared by content, and a commit
+# made with this Mac's own identity would put a real person's name on a synthetic snapshot.
+REPLAY_IDENTITY = ("-c", "user.name=swarm replay", "-c", "user.email=replay@swarm.invalid",
+                   "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "-c", "init.defaultBranch=main")
 CLAUDE = "claude"
 # What an arm's folder records about itself: the pin guards the snapshot, the plugin stamp the commit, and the attempt
 # marker the run in flight.
@@ -143,9 +147,13 @@ def inside(path: str, folder: str) -> bool:
 
 
 def resolve(repo: str, ref: str) -> Dict[str, str]:
-    """REF as a commit and the plugin tree it carries."""
-    return {"ref": ref, "commit": git(repo, "rev-parse", "--verify", ref + "^{commit}").strip(),
-            "plugin_tree": git(repo, "rev-parse", ref + ":plugins/swarm").strip()}
+    """REF as a commit and the plugin tree it carries, both read from that one commit.
+
+    A branch name can move between two git calls: once it is resolved, everything later — the archive and the tree
+    recorded beside the commit — comes from the resolved sha, never from the ref again.
+    """
+    commit = git(repo, "rev-parse", "--verify", ref + "^{commit}").strip()
+    return {"ref": ref, "commit": commit, "plugin_tree": git(repo, "rev-parse", commit + ":plugins/swarm").strip()}
 
 
 def materialize(repo: str, ref: str, dest: str) -> str:
@@ -169,15 +177,14 @@ def make_checkout(task: str, dest: str) -> str:
     TASK.md, and a brief that only exists in the rig's own folder is a brief the arm cannot open.
     """
     os.makedirs(dest)
-    shutil.copytree(os.path.join(task, "project"), dest, dirs_exist_ok=True)
+    # The same exclusions the snapshot hashes with: a stale __pycache__ copied in would be committed and then hashed
+    # into the output identity of every arm that fixed the same thing.
+    shutil.copytree(os.path.join(task, "project"), dest, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns(*sorted(CACHES), "*.pyc", "*.pyo", ".DS_Store"))
     shutil.copyfile(os.path.join(task, BRIEF), os.path.join(dest, BRIEF))
-    # A throwaway replay repo is the one place a pinned identity belongs: the arms are compared by content, and a
-    # commit made with this Mac's own identity would put a real person's name on a synthetic snapshot.
-    identity = ["-c", "user.name=swarm replay", "-c", "user.email=replay@swarm.invalid",
-                "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "-c", "init.defaultBranch=main"]
-    git(dest, *identity, "init", "-q")
-    git(dest, *identity, "add", "-A")
-    git(dest, *identity, "commit", "-qm", "replay snapshot")
+    git(dest, *REPLAY_IDENTITY, "init", "-q")
+    git(dest, *REPLAY_IDENTITY, "add", "-A")
+    git(dest, *REPLAY_IDENTITY, "commit", "-qm", "replay snapshot")
     return git(dest, "rev-parse", "HEAD").strip()
 
 
@@ -206,11 +213,13 @@ def board(checkout: str, plugin: str, *args: str, stdin: str = "") -> str:
 
 def seed(checkout: str, plugin: str) -> str:
     """A fresh run of the pinned task, seeded through the arm's own board: its folder."""
-    printed = board(checkout, plugin, ".swarm/replay", "init", TITLE, "close=coordinator").strip().splitlines()
-    folder = printed[-1].strip() if printed else ""
-    if not os.path.isdir(folder):
-        raise ReplayError("board.py init printed %r, which is no run folder" % folder)
-    return folder
+    printed = board(checkout, plugin, ".swarm/replay", "init", TITLE, "close=coordinator")
+    # Init prints the run folder as an absolute path; the folder is found by what it is rather than by its position, so
+    # anything else the board prints on the same stream cannot be mistaken for it.
+    for line in reversed(printed.strip().splitlines()):
+        if os.path.isdir(line.strip()):
+            return line.strip()
+    raise ReplayError("board.py init printed no run folder: %r" % printed.strip())
 
 
 def stub_session(checkout: str, plugin: str, run: str) -> None:
@@ -320,17 +329,20 @@ def pinned(arm_dir: str, identity: str, force: bool) -> bool:
 
 
 def cached_plugin(arm_dir: str) -> Optional[Dict]:
-    """What the arm's materialized plugin was built from, or None when the arm holds none."""
+    """What the arm's materialized plugin was built from.
+
+    None when the arm holds no plugin, {} when it holds one without a stamp that names a commit: the caller decides
+    whether that is a refusal or something --force may replace.
+    """
     if not os.path.isdir(os.path.join(arm_dir, "plugin")):
         return None
     try:
         with open(os.path.join(arm_dir, PLUGIN_STAMP), encoding="utf-8") as handle:
             stamp = json.load(handle)
     except (OSError, ValueError):
-        raise ReplayError("%s holds a plugin whose %s is missing or unreadable: nothing says which commit it is, so "
-                          "pass --force to materialize it again" % (arm_dir, PLUGIN_STAMP)) from None
+        return {}
     if not isinstance(stamp, dict) or not isinstance(stamp.get("commit"), str):
-        raise ReplayError("%s names no commit: pass --force to materialize the plugin again" % PLUGIN_STAMP)
+        return {}
     return stamp
 
 
@@ -378,10 +390,13 @@ def prepare(arm: str, args: argparse.Namespace) -> Dict:
     # did before (on --force only), so nothing it left behind can answer for this attempt.
     repinned = pinned(arm_dir, identity, args.force)
     cached = cached_plugin(arm_dir)
-    elsewhere = cached is not None and cached.get("commit") != came["commit"]
-    if elsewhere and not args.force:
+    if cached is not None and cached != {} and not args.force and cached.get("commit") != came["commit"]:
         raise ReplayError("the plugin this arm holds was built from %s, and this run asks for %s: --force freezes the "
                           "old arm and materializes the new commit" % (cached.get("commit"), came["commit"]))
+    if cached == {} and not args.force:
+        raise ReplayError("the plugin in %s has no %s naming its commit: nothing says what it is, so pass --force to "
+                          "freeze this attempt and materialize the commit again" % (arm_dir, PLUGIN_STAMP))
+    elsewhere = cached is not None and cached.get("commit") != came["commit"]
     if (repinned or elsewhere) and holds_attempt(arm_dir):
         freeze(arm_dir)
     checkout = os.path.join(arm_dir, "checkout")
@@ -393,13 +408,20 @@ def prepare(arm: str, args: argparse.Namespace) -> Dict:
         if not os.path.exists(os.path.join(arm_dir, SNAPSHOT)):
             raise ReplayError("%s holds a checkout with no %s: the commit its work is measured against is gone, so "
                               "move the arm aside and run it again" % (arm_dir, SNAPSHOT))
+        head = git(checkout, "rev-parse", "HEAD").strip()
+        if head != base_of(arm_dir):
+            # A clean status says nothing about commits: the starting project can be changed by one and still look
+            # untouched, and reusing that tree under the recorded digest would compare two different inputs.
+            raise ReplayError("%s is at %s and its %s records %s: this checkout no longer starts from the pinned "
+                              "snapshot, so pass --force to freeze it or move the arm aside"
+                              % (checkout, head, SNAPSHOT, base_of(arm_dir)))
     else:
         # A rebuilt repository is a fresh SHA, so the record takes the commit this build returned: the one it held
         # names an object the new repository does not have, and every figure is diffed against the record.
         write_record(arm_dir, make_checkout(args.task, checkout), identity, files)
     plugin = os.path.join(arm_dir, "plugin", "plugins", "swarm")
     if not os.path.isdir(plugin):
-        plugin = materialize(args.repo, args.ref, os.path.join(arm_dir, "plugin"))
+        plugin = materialize(args.repo, came["commit"], os.path.join(arm_dir, "plugin"))
         with open(os.path.join(arm_dir, PLUGIN_STAMP), "w", encoding="utf-8") as handle:
             json.dump({"ref": args.ref, "commit": came["commit"], "tree": came["plugin_tree"]}, handle, indent=1)
             handle.write("\n")
@@ -559,16 +581,24 @@ def report(home: str, baseline: str = DEFAULT_BASELINE) -> Dict:
     # A baseline that holds no figures is a verdict, not a crash: nothing can be measured against it, so every arm
     # fails and the table says why.
     reference = by_name[baseline]
+    # A scripted arm is a stub session, not a swarm: its figures prove the rig, and mixing the two kinds in one table
+    # would dress a stub's numbers up as evidence about a plugin.
+    staged = {bool(record.get("dry_run")) for record in found if "missing" not in record}
+    mixed = len(staged) > 1
     rows, verdicts = [], []
     for record in found:
+        scripted = bool(record.get("dry_run"))
         if "missing" in record:
-            rows.append([record["arm"], "-", "-", "-", "-", "-", "NO STATS"])
-            verdicts.append((record["arm"], False, [record.get("why") or "no %s" % record["missing"]]))
+            rows.append([record["arm"], "-", "-", "-", "-", "-", "-", "NO STATS"])
+            verdicts.append({"arm": record["arm"], "pass": False, "dry_run": scripted,
+                             "why": [record.get("why") or "no %s" % record["missing"]]})
             continue
         stats = record.get("stats") or {}
         saving = reconstruction_saving(stats.get("reconstruction") or [])
         why = compare(record, reference)
-        rows.append([record["arm"], str(record.get("commit"))[:8],
+        if mixed:
+            why = why + ["the arms mix scripted and live runs, which is no comparison"]
+        rows.append([record["arm"], "scripted" if scripted else "live", str(record.get("commit"))[:8],
                      str((record.get("acceptance") or {}).get("output_sha256"))[:8],
                      cell(stats.get("tokens_per_accepted_milestone")),
                      "-" if stats.get("rework_rate") is None else "%d%%" % round(100 * stats["rework_rate"]),
@@ -576,22 +606,24 @@ def report(home: str, baseline: str = DEFAULT_BASELINE) -> Dict:
                      % (cell(saving["shed"]), cell(saving["successor"]), cell(saving["saving"]),
                         " (%d unpriced)" % saving["unpriced"] if saving["unpriced"] else ""),
                      "PASS" if not why else "FAIL"])
-        verdicts.append((record["arm"], not why, why))
-    heads = ("arm", "commit", "output", "tokens per accepted milestone", "rework rate",
+        verdicts.append({"arm": record["arm"], "pass": not why, "dry_run": scripted, "why": why})
+    heads = ("arm", "mode", "commit", "output", "tokens per accepted milestone", "rework rate",
              "reconstruction (shed -> successor)", "verdict")
     digests = {record.get("digest") for record in found if "missing" not in record}
     lines = ["four-arm replay against %s" % baseline,
              "snapshot %s%s" % (", ".join(sorted(digests)) if digests else "none",
                                 " (identical in every arm)" if len(digests) == 1 else " (THE ARMS ARE NOT COMPARABLE)"),
+             "mode: " + ("scripted stub sessions: every figure below is the rig's, not a swarm's" if staged == {True}
+                         else "MIXED scripted and live arms: no experiment, the table is void" if mixed
+                         else "live sessions"),
              "bar: " + BAR, "", printed(heads, rows), ""]
-    failed = [(name, why) for name, ok, why in verdicts if not ok]
+    failed = [(record["arm"], record["why"]) for record in verdicts if not record["pass"]]
     for name, why in failed:
         lines.append("FAIL %s: %s" % (name, "; ".join(why)))
     if not failed:
         lines.append("PASS: every arm met the bar")
-    return {"ok": not failed, "baseline": baseline, "arms": found,
-            "verdicts": [{"arm": name, "pass": ok, "why": why} for name, ok, why in verdicts],
-            "text": "\n".join(lines)}
+    return {"ok": not failed, "baseline": baseline, "arms": found, "scripted": staged == {True}, "mixed": mixed,
+            "verdicts": verdicts, "text": "\n".join(lines)}
 
 
 def parser() -> argparse.ArgumentParser:

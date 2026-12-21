@@ -277,6 +277,96 @@ class Frozen(unittest.TestCase):
         self.assertEqual(again["files_changed"], [])
 
 
+class Identity(unittest.TestCase):
+    """What an arm is allowed to reuse, and what has to come from the commit it says it ran."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="replay-home-")
+        self.home = os.path.join(self.root, "replay")
+        self.task = os.path.join(self.root, "task")
+        shutil.copytree(replay.TASK, self.task)
+        self.arm = ("run", "--arm", "0.7.0", "--ref", "HEAD", "--dry-run", "--home", self.home)
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_the_seeded_run_folder_is_found_by_what_it_is(self):
+        """Init prints an absolute run folder; anything else the board prints on stdout must not be read as it."""
+        folder = os.path.join(self.root, "run-folder")
+        os.makedirs(folder)
+        held = replay.board
+        replay.board = lambda *a, **k: "%s\nnote: something the board decided to say\n" % folder
+        try:
+            self.assertEqual(replay.seed(self.home, self.home), folder)
+        finally:
+            replay.board = held
+        replay.board = lambda *a, **k: "no folder here\n"
+        try:
+            with self.assertRaises(replay.ReplayError):
+                replay.seed(self.home, self.home)
+        finally:
+            replay.board = held
+
+    def test_materialize_is_given_the_resolved_commit(self):
+        """A ref can move between resolving it and archiving it: the archive must carry the commit that was named."""
+        seen = []
+        held = replay.materialize
+
+        def spy(repo, ref, dest):
+            seen.append(ref)
+            return held(repo, ref, dest)
+
+        replay.materialize = spy
+        try:
+            code, said, _ = called(*self.arm)
+        finally:
+            replay.materialize = held
+        self.assertEqual(code, 0, said)
+        wanted = replay.resolve(replay.REPO, "HEAD")
+        self.assertEqual(seen, [wanted["commit"]])
+        with open(os.path.join(self.home, "0.7.0", "plugin.json"), encoding="utf-8") as handle:
+            stamp = json.load(handle)
+        self.assertEqual(stamp["commit"], wanted["commit"])
+        self.assertEqual(stamp["tree"], wanted["plugin_tree"])
+
+    def test_force_recovers_an_unstamped_plugin(self):
+        """--force has to be a way out of a plugin nothing can identify, not another refusal."""
+        folder = arm_folder(self.home, plugin=True)
+        stamp = os.path.join(folder, "plugin.json")
+        os.remove(stamp)
+        code, said, _ = called(*self.arm)
+        self.assertEqual(code, 2, said)
+        self.assertIn("pass --force", said)
+        self.assertEqual(called(*self.arm, "--force")[0], 0)
+        self.assertTrue(os.path.exists(stamp), "the frozen attempt was not replaced by a stamped one")
+        frozen = [name for name in os.listdir(folder) if name.startswith("frozen-")]
+        self.assertEqual(len(frozen), 1, frozen)
+        self.assertTrue(os.path.isdir(os.path.join(folder, frozen[0], "plugin")), "the unstamped plugin was dropped")
+
+    def test_a_committed_change_to_the_starting_project_is_not_reused(self):
+        """A clean `git status` says nothing about commits: a committed edit is still a different starting project."""
+        folder = arm_folder(self.home)
+        checkout = os.path.join(folder, "checkout")
+        with open(os.path.join(checkout, "stats.py"), "a", encoding="utf-8") as handle:
+            handle.write("\n# committed by somebody who did not tell the rig\n")
+        replay.git(checkout, *replay.REPLAY_IDENTITY, "commit", "-qam", "an edit nobody recorded")
+        self.assertEqual(replay.dirty(checkout), [])
+        code, said, _ = called(*self.arm)
+        self.assertEqual(code, 2, said)
+        self.assertIn("no longer starts from the pinned snapshot", said)
+        self.assertFalse(os.path.exists(os.path.join(folder, "stats.json")))
+
+    def test_a_stale_cache_in_the_task_is_not_copied(self):
+        """The copy skips what the snapshot skips: a stale __pycache__ would be committed and hashed as an arm's work."""
+        cache = os.path.join(self.task, "project", "__pycache__")
+        os.makedirs(cache)
+        with open(os.path.join(cache, "stats.cpython-38.pyc"), "wb") as handle:
+            handle.write(b"\x00stale\n")
+        folder = arm_folder(self.home, task=self.task)
+        self.assertFalse(os.path.exists(os.path.join(folder, "checkout", "__pycache__")))
+        self.assertEqual(replay.git(os.path.join(folder, "checkout"), "ls-files", "*__pycache__*").strip(), "")
+
+
 class Report(unittest.TestCase):
     """Four figures, one bar, and a verdict a reviewer can check without re-reading anyone's numbers."""
 
@@ -347,6 +437,26 @@ class Report(unittest.TestCase):
         self.assertFalse(done["ok"])
         self.assertIn("THE ARMS ARE NOT COMPARABLE", done["text"])
         self.assertIn("a different snapshot", done["text"])
+        shutil.rmtree(home)
+
+    def test_a_scripted_report_says_it_is_scripted(self):
+        """A home of stub sessions must not print four PASS rows with nothing saying no swarm ran."""
+        home = home_with([fixture("0.7.0"), fixture("full")])
+        done = replay.report(home)
+        self.assertTrue(done["scripted"], done["text"])
+        self.assertIn("scripted stub sessions", done["text"])
+        self.assertEqual([verdict["dry_run"] for verdict in done["verdicts"]], [True, True])
+        shutil.rmtree(home)
+
+    def test_a_mixed_report_is_no_experiment(self):
+        """A live arm beside a scripted one measures nothing: the table has to say so and fail."""
+        home = home_with([fixture("0.7.0"), dict(fixture("full"), dry_run=False)])
+        done = replay.report(home)
+        self.assertFalse(done["ok"], done["text"])
+        self.assertTrue(done["mixed"], done["text"])
+        self.assertIn("MIXED scripted and live arms", done["text"])
+        self.assertIn("no comparison", done["text"])
+        self.assertEqual([verdict["dry_run"] for verdict in done["verdicts"]], [True, False])
         shutil.rmtree(home)
 
     def test_a_report_without_its_baseline_is_a_refusal(self):
