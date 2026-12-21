@@ -152,7 +152,7 @@ export function contextStop(kind: string, cap?: number): number | undefined {
 const READ_ONLY_KINDS: ReadonlySet<string> = new Set(['explorer', 'architect', 'investigator'])
 
 export type WakeOccasion =
-  | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'partial' | 'milestone' | 'rejects' | 'findings' | 'rulings'>; consult: boolean; ceiling?: boolean;
+  | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'partial' | 'milestone' | 'rejects' | 'findings' | 'raised' | 'rulings'>; consult: boolean; ceiling?: boolean;
     /** A milestone started: a plan standing to route a rejected worker's rework (attention's `plan`). */
     plan?: boolean;
     /** A member registered in this post's author's place that can take a turn: who carries what it leaves uncovered
@@ -244,9 +244,9 @@ function turnEndWake(occasion: Extract<WakeOccasion, { on: 'turn-end' }>): strin
 export function hasSuccessor(name: string, members: Roster): boolean {
   const seen = new Set<string>()
   let at = name
-  while (members[at]?.killed && members[at]?.replaced_by && !seen.has(at)) {
+  for (let next = members[at]?.replaced_by; members[at]?.killed && next && !seen.has(at); next = members[at]?.replaced_by) {
     seen.add(at)
-    at = members[at].replaced_by ?? at
+    at = next
   }
   const member = at === name ? undefined : members[at]
   return member !== undefined && !member.killed && !member.ceiling && !member.paused

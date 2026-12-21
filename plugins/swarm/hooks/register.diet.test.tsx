@@ -5,7 +5,10 @@ import { owning, posts, settle, toolCall } from './register.fixtures'
 // the team, every peek ends with the `next:` line board.py's attention block ends with, and COMPACT stands in for the
 // session's own compaction call.
 function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; window?: number; quiet?: boolean; agents?: string; compact?: () => void; usageHold?: () => Promise<void> | undefined } = {}) {
-  const state = { title: 'Diet swarm', members: {
+  const state: { title: string; closed?: boolean; members: {
+    coordinator: { role: string; last_read_seq: number }
+    inv1: { role: string; profile: string; id: string; last_read_seq: number }
+  } } = { title: 'Diet swarm', members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
   } }
