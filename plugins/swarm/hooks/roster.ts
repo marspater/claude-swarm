@@ -878,6 +878,19 @@ const countIn = (counts: Record<string, number>, name: string) => {
 }
 export const memberNamed = (members: Roster, name?: string) => name && Object.hasOwn(members, name) ? members[name] : undefined
 
+/**
+ * The retired member whose place NAME took on the roster: the one whose `replaced_by` is NAME (board.py
+ * `predecessor_of`: a chain hands over one link at a time, so the first match is the immediate predecessor).
+ * Undefined for a member that took nobody's, and for every name in a roster from before 0.8.0.
+ */
+export function predecessorOf(members: Roster, name?: string): { name: string; id: string } | undefined {
+  if (!name) return undefined
+  for (const [old, member] of Object.entries(members)) {
+    if (member.replaced_by === name && member.killed) return { name: old, id: member.id ?? '' }
+  }
+  return undefined
+}
+
 // What `board.py attention --json` answers: the items, and each member as the board sees it.
 export type Report = {
   items: AttentionItem[]

@@ -11,7 +11,7 @@ import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, fam
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, checkLabel, checkOf, contextStop, availableToAct, coldWake, failOwned, idleComplete, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, memberGeneration, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
+import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, checkLabel, checkOf, contextStop, availableToAct, coldWake, failOwned, idleComplete, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, memberGeneration, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, predecessorOf, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
@@ -4464,4 +4464,18 @@ test('a FAIL whose findings are its rejected worker\'s own wakes nobody, read st
   if (unknown === undefined) throw new Error('the board line did not parse')
   expect(unknown.raised).toEqual([{ id: 'F1', evidence: 'x' }])
   expect(wakesCoordinator({ ...occasion, post: unknown })).toBe('unread')
+})
+
+test('the predecessor of a member is the retired one whose place it took', () => {
+  const members = {
+    coordinator: { role: 'coordinator', last_read_seq: 0 },
+    w: { role: 'worker', id: 'a1', killed: '1', replaced_by: 'w2', last_read_seq: 1 },
+    w2: { role: 'worker', id: 'a2', killed: '', last_read_seq: 1 },
+    lone: { role: 'worker', id: 'a3', last_read_seq: 1 },
+  }
+  expect(predecessorOf(members, 'w2')).toEqual({ name: 'w', id: 'a1' })
+  // a member that took nobody's place, a name the roster does not hold, and no name at all
+  expect(predecessorOf(members, 'lone')).toBeUndefined()
+  expect(predecessorOf(members, 'w')).toBeUndefined()
+  expect(predecessorOf(members, undefined)).toBeUndefined()
 })

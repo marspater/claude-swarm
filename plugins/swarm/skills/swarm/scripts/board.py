@@ -2428,11 +2428,41 @@ def project_base(d, repo):
     return commit if git(repo, "cat-file", "-e", commit + "^{commit}", optional=True) is not None else None
 
 
-def carried(repo, member, members, posts, revision, base=None):
-    """What `withdrawn_in` finds in MEMBER's commit REVISION among the members it waits for, directly or through
-    another. What a retired member left unpassed must not ride into the candidate on the commit of a member that came
-    after it, however far down the chain: the report is waived by the retirement, the work is not."""
-    return withdrawn_in(repo, upstream(member, members), members, posts, revision, base)
+def carried(repo, name, members, posts, revision, base=None):
+    """What `withdrawn_in` finds in @NAME's commit REVISION among the members it waits for, directly or through
+    another, and among the members whose place it took (`replace`). What a retired member left unpassed must not ride into the candidate
+    on the commit of a member that came after it, however far down the chain: the report is waived by the retirement,
+    the work is not. A successor's own earlier READY stays exempt (`taken`), so the chain it built and reported is its
+    own; what its predecessor left unpassed is not."""
+    member = members.get(name, {})
+    return withdrawn_in(repo, upstream(member, members) | {name}, members, posts, revision, base)
+
+
+def predecessor_of(name, members):
+    """The member whose place @NAME took: the retired one whose `replaced_by` is NAME. '' when it took nobody's.
+
+    A chain hands over one link at a time (`replace` refuses an old member that was already replaced), so the first
+    match is the immediate predecessor."""
+    return next((old for old, entry in members.items() if entry.get("killed") and entry.get("replaced_by") == name), "")
+
+
+def worktree_head(repo, agent_id):
+    """HEAD of the checkout Git registers as `agent-<AGENT_ID>`: the commits a member made and never reported live
+    there, which nothing else in the roster can see. None when no such worktree exists or it holds no commit."""
+    if not isinstance(agent_id, str) or not agent_id:
+        return None
+    listed = git(repo, "worktree", "list", "--porcelain", optional=True)
+    if not listed:
+        return None
+    folder, head = None, None
+    for line in listed.decode("utf-8", "replace").splitlines() + [""]:
+        if line.startswith("worktree "):
+            folder, head = os.path.basename(os.path.realpath(line[len("worktree "):])), None
+        elif line.startswith("HEAD "):
+            head = line[len("HEAD "):].strip()
+        elif not line and folder == "agent-" + agent_id:
+            return head if head and git(repo, "cat-file", "-e", head + "^{commit}", optional=True) is not None else None
+    return None
 
 
 def merge_after(member, changes, before=""):
@@ -7862,6 +7892,17 @@ def main(argv):
             standing = (ready_post or {}).get("revision")
             if standing:
                 members[old]["stood"] = standing
+            # What the successor builds on: the commit that stood, or the one the predecessor left in its own checkout,
+            # which nothing else on the roster can see. `sync` merges it and the brief makes that its first step.
+            project = os.path.dirname(os.path.dirname(os.path.abspath(d)))
+            inherited_commit = standing or worktree_head(project, members[old].get("id"))
+            # Not a checkout whose HEAD holds a commit of the predecessor's that had not passed: `carried` refuses that
+            # in a successor's commit and `sync` would refuse to merge it, so handing it on would only strand the piece.
+            if inherited_commit and not standing and any(
+                    is_ancestor(project, left, inherited_commit) for left in withdrawn_commits(old, members, posts)[0]):
+                inherited_commit = None
+            if inherited_commit:
+                entry["predecessor_commit"] = inherited_commit
             members[old]["killed"] = "1"
             members[old]["replaced_by"] = new
             members[old].pop("paused", None)
@@ -7998,9 +8039,17 @@ def main(argv):
                              for name, finding in ledger(state, posts).items() if finding["open"] and new in finding["owners"]]
                 tail = ("\nThe verifier's open findings on this work are yours. Answer each in your READY's answers, "
                         "{\"F1\": {\"status\": \"fixed\" or \"disputed\", \"evidence\": \"...\"}}:\n- " + "\n- ".join(inherited)) if inherited else ""
-            post_message(COORDINATOR, "@%s BRIEF (replaces %s)\n%s\nPredecessor: %s was retired. Its posts: %s. "
+            # The piece's commit is not in the successor's branch yet, and every later rule (a READY holding what the
+            # piece builds on, the verifier reading one revision) rests on it being there: sync is its first step.
+            first_step = ""
+            if entry.get("predecessor_commit"):
+                first_step = ("\nFirst, from your worktree: run `board.py %s sync %s`. It merges @%s's commit %s, which this "
+                              "piece builds on (and any dependency's READY you lack) and says what it merged. Check the "
+                              "result before you build on it."
+                              % (os.path.basename(os.path.abspath(d)), new, old, entry["predecessor_commit"][:12]))
+            post_message(COORDINATOR, "@%s BRIEF (replaces %s)\n%s%s\nPredecessor: %s was retired. Its posts: %s. "
                          "Read them before you start, with the show command for %s, and do not redo what they report as done.%s%s"
-                         % (new, old, body, old, history, old,
+                         % (new, old, body, first_step, old, history, old,
                             " It left these posts addressed to it unread or unanswered, which are now yours to answer: %s." % owed if owed else "",
                             tail),
                          [new], save_roster=True, brief=new)
@@ -8609,7 +8658,7 @@ def main(argv):
                         sys.exit("%s is no commit in the project's repository. Commit your work in a worktree of the project "
                                  "(or fetch it into the project's repository) and give its full ID, or HEAD from your checkout"
                                  % revision)
-                    held = carried(home, member, members, posts, revision, project_base(d, home))
+                    held = carried(home, sender, members, posts, revision, project_base(d, home))
                     if held:
                         sys.exit("your commit still holds @%s's commit %s, which had not passed when @%s was retired. "
                                  "Rebuild your work without it, then report again. Nothing was posted"
@@ -8818,44 +8867,62 @@ def main(argv):
                 sys.exit("this is the project's own checkout, not your worktree: run `sync` from the worktree you work in")
             # Said here, before the member builds on it: `ready` would refuse the commit only once the work was done.
             base_commit = project_base(d, here)
-            held = carried(here, member, members, posts, head.decode().strip(), base_commit)
+            held = carried(here, name, members, posts, head.decode().strip(), base_commit)
             if held:
                 sys.exit("HEAD still holds @%s's commit %s, which had not passed when @%s was retired: `ready` will refuse a "
                          "commit built on it. Rebuild your branch without it before you go on" % (held[0], held[1][:12], held[0]))
             behind = unmerged(here, deps, head.decode().strip())
+            # What the piece builds on, handed over by `replace`: a successor syncs it like a dependency's READY, since
+            # nothing else on the roster would ever carry its predecessor's last commit into its own branch.
+            old = predecessor_of(name, members)
+            handed = member.get("predecessor_commit") if isinstance(member.get("predecessor_commit"), str) else ""
+            # Merged first: a predecessor's commit usually holds the dependencies' commits already.
+            missing = [(dep, deps[dep]["revision"], True) for dep in behind]
+            if handed and not is_ancestor(here, handed, head.decode().strip()):
+                missing.insert(0, (old, handed, False))
+
+            def label(dep, is_dep):
+                return "@%s's commit" % dep if dep else "the commit this piece builds on"
+
             if args[1:]:
-                for dep in behind:
-                    print("unmerged: @%s %s (READY #%d)" % (dep, deps[dep]["revision"], deps[dep]["seq"]))
-                if behind:
+                for dep, revision, is_dep in missing:
+                    print("unmerged: %s %s%s" % (label(dep, is_dep), revision,
+                                                 " (READY #%d)" % deps[dep]["seq"] if is_dep else " (predecessor)"))
+                if missing:
                     sys.exit(1)
-                print("in sync: HEAD contains every dependency's READY commit")
+                print("in sync: HEAD contains every dependency's READY commit and the commit its piece builds on")
                 return
-            for dep in behind:  # before the first merge: a dependency's commit may hold what HEAD does not
-                held = carried(here, member, members, posts, deps[dep]["revision"], base_commit)
+            for dep, revision, is_dep in missing:  # before the first merge: a dependency's commit may hold what HEAD does not
+                held = carried(here, name, members, posts, revision, base_commit)
                 if held:
-                    sys.exit("@%s's commit %s holds @%s's commit %s, which had not passed when @%s was retired: `ready` would "
-                             "refuse a commit built on it. Nothing was merged; ask @%s to drop that commit from its branch and report READY again"
-                             % (dep, deps[dep]["revision"][:12], held[0], held[1][:12], held[0], dep))
-            if behind:
+                    sys.exit("%s %s holds @%s's commit %s, which had not passed when @%s was retired: `ready` would refuse a "
+                             "commit built on it. Nothing was merged; %s"
+                             % (label(dep, is_dep), revision[:12], held[0], held[1][:12], held[0],
+                                ("ask @%s to drop that commit from its branch and report READY again" % dep) if is_dep
+                                else "rebuild your branch without it"))
+            if missing:
                 checkout_head("a merge would mix them into its commit", "")
             # Where this checkout's branch began, before anything is merged: a later READY reports the work from there.
             start = fresh(here, checkout_start(here), earlier)
             synced = {dep: post["revision"] for dep, post in deps.items() if dep not in behind}
             try:
-                for dep in behind:
+                for dep, revision, is_dep in missing:
                     try:
-                        verify.git(here, "merge", "--no-autostash", "--no-edit", "--no-ff", deps[dep]["revision"])
+                        verify.git(here, "merge", "--no-autostash", "--no-edit", "--no-ff", revision)
                     except ValueError as error:
                         verify.git(here, "merge", "--abort", optional=True)
                         if verify.git(here, "rev-parse", "-q", "--verify", "MERGE_HEAD", optional=True) is not None:
-                            sys.exit("merging @%s's commit %s failed and git could not abort it: %s. The checkout is in the "
+                            sys.exit("merging %s %s failed and git could not abort it: %s. The checkout is in the "
                                      "middle of that merge: finish it or run `git merge --abort`, then sync again"
-                                     % (dep, deps[dep]["revision"][:12], error))
-                        sys.exit("merging @%s's commit %s failed, so it was aborted: %s. If it conflicts, resolve it with @%s "
-                                 "on the board or merge it yourself; if Git asks for an identity or a signing key, configure "
-                                 "it for this repository. Then sync again" % (dep, deps[dep]["revision"][:12], error, dep))
-                    synced[dep] = deps[dep]["revision"]
-                    print("merged @%s's commit %s" % (dep, deps[dep]["revision"][:12]))
+                                     % (label(dep, is_dep), revision[:12], error))
+                        sys.exit("merging %s %s failed, so it was aborted: %s. If it conflicts, %s; if Git asks for an "
+                                 "identity or a signing key, configure it for this repository. Then sync again"
+                                 % (label(dep, is_dep), revision[:12], error,
+                                    ("resolve it with @%s on the board or merge it yourself" % dep) if is_dep
+                                    else "merge it yourself, and tell @coordinator your predecessor's commit is not mergeable"))
+                    if dep:
+                        synced[dep] = revision
+                    print("merged %s %s" % (label(dep, is_dep), revision[:12]))
             finally:  # merges made before one failed are in the checkout, so the record holds them too
                 state, posts = relocked()
                 members = state["members"]
@@ -8875,12 +8942,13 @@ def main(argv):
                 sys.exit("@%s's assignment changed while sync ran. The merges it made are in the checkout and recorded: "
                          "read the board and check them against the new assignment before you report" % name)
             now = readiness(members, posts)
-            moved = [dep for dep, revision in synced.items() if now.get(dep, {}).get("revision") != revision]
+            # A predecessor's commit is nobody's READY to move: only a dependency's own report can change under the merge.
+            moved = [dep for dep, revision in synced.items() if dep in deps and now.get(dep, {}).get("revision") != revision]
             if moved:  # reported again, or withdrawn, while the merge ran
                 print("note: %s changed while sync ran, so HEAD may not hold the READY commit now on the board: "
                       "sync again" % ", ".join("@" + dep for dep in moved))
-            print("in sync: HEAD contains every dependency's READY commit" if not behind else
-                  "synced: check the merged work, then report with ready %s HEAD" % name)
+            print("in sync: HEAD contains every dependency's READY commit and the commit its piece builds on"
+                  if not missing else "synced: check the merged work, then report with ready %s HEAD" % name)
 
         elif cmd == "confirm":
             if len(args) == 1:  # the finding's number alone: its `kind` and `agent` fields name the investigator

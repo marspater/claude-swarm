@@ -2633,7 +2633,7 @@ class BoardRegressions(unittest.TestCase):
         assert "sync first" not in board("read", "side") and "sync first" not in board("read", "up")
         commit("down", "main", "b", "down\n")
         assert "sync down" in board("ready", "down", "HEAD", ok=False, stdin="b is down")
-        assert "unmerged: @up " + up in board("sync", "down", "--check-only", ok=False)
+        assert "unmerged: @up's commit " + up + " (READY #1)" in board("sync", "down", "--check-only", ok=False)
         with open(os.path.join(project, "stray"), "w") as f:
             f.write("x")
         assert "uncommitted changes" in board("sync", "down", ok=False)
@@ -6385,9 +6385,80 @@ class SoftDependencies(unittest.TestCase):
         refused = r.ready("n", both)
         assert refused.returncode, refused.stderr
         assert "still holds @m's commit %s" % rejected[:12] in refused.stderr, refused.stderr
-        onward = r.commit("m2-on", rejected, "m3.txt")  # the successor went on from it: the commit is its own now
+        # The successor's own commit goes on from the commit that stood rather than the rejected one: a retirement
+        # waives the report, never the work it rejected.
+        onward = r.commit("m2-on", anew, "m3.txt")
         report(onward)
+        refused = r.ready("m2", r.commit("m2-late", rejected, "m4.txt"))
+        assert refused.returncode, refused.stderr
+        assert "still holds @m's commit %s" % rejected[:12] in refused.stderr, refused.stderr
         r.reported("n", r.commit("n-on", onward, "n2.txt"))
+
+    def worktree(self, r: "Ride", branch: str, folder: str, start: str = "main") -> str:
+        """A linked worktree of the project at .claude/worktrees/FOLDER on BRANCH made at START, as the host makes one."""
+        path = os.path.join(r.project, ".claude", "worktrees", folder)
+        r.git("worktree", "add", "-q", "-b", branch, path, start)
+        return path
+
+    def test_a_replacement_hands_its_successor_the_commit_its_piece_builds_on(self):
+        # A successor inherits the commit that stood: `replace` records it, the brief makes `sync` its first step, sync
+        # merges it, and the READY built on it reaches a candidate the verifier passes.
+        with tempfile.TemporaryDirectory() as t:
+            r = Ride(os.path.realpath(t))
+            run(r.d, "member", "m")
+            run(r.d, "member", "v", "role=verifier")
+            passed = r.commit("m", "main", "m.txt")
+            r.reported("m", passed)
+            run(r.d, "replace", "m", "m2")
+            assert saved(r.d)["members"]["m2"]["predecessor_commit"] == passed
+            brief = last_post(r.d, brief="m2")["text"]
+            assert "sync m2" in brief and passed[:12] in brief, brief
+            # The successor works in its own worktree, and sync carries the predecessor's commit into it.
+            wt = self.worktree(r, "m2-work", "agent-m2")
+            done = subprocess.run([sys.executable, BOARD, r.d, "sync", "m2"], cwd=wt, capture_output=True, text=True)
+            assert done.returncode == 0, done.stderr
+            assert "merged @m's commit %s" % passed[:12] in done.stdout, done.stdout
+            assert saved(r.d)["members"]["m2"]["synced_deps"] == {"m": passed}
+            subprocess.run(["git", "-C", wt, "merge-base", "--is-ancestor", passed, "HEAD"], check=True, env=r.env)
+            head = subprocess.run(["git", "-C", wt, "rev-parse", "HEAD"], check=True, capture_output=True, text=True, env=r.env).stdout.strip()
+            reported = subprocess.run([sys.executable, BOARD, r.d, "ready", "--no-ask", "m2", head], input="built on it",
+                                      cwd=wt, capture_output=True, text=True)
+            assert reported.returncode == 0, reported.stderr
+            prepared = subprocess.run([sys.executable, VERIFY, r.d, r.project, "prepare", "isolated", "--check", "true"],
+                                      capture_output=True, text=True)
+            assert prepared.returncode == 0, prepared.stderr
+            assert not [post for post in board_posts(r.d) if post.get("outcome")], "nothing was verified yet"
+            with open(os.path.join(r.d, "verification.json"), encoding="utf-8") as f:
+                cand = json.load(f)["candidate"]
+            tested = subprocess.run([sys.executable, VERIFY, r.d, r.project, "test", cand, "v"], capture_output=True, text=True)
+            assert tested.returncode == 0, tested.stderr
+            verdict = json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}})
+            subprocess.run([sys.executable, BOARD, r.d, "verdict", "v"], input=verdict, text=True, check=True, capture_output=True)
+            assert any(post.get("outcome") == "pass" for post in board_posts(r.d)), board_posts(r.d)[-3:]
+
+    def test_a_replacement_takes_the_commit_its_predecessor_left_in_its_worktree(self):
+        # A member that never reported has its work in its own checkout: a successor starts from that commit, not nothing.
+        with tempfile.TemporaryDirectory() as t:
+            r = Ride(os.path.realpath(t))
+            run(r.d, "member", "m", "id=agent1")
+            wt = self.worktree(r, "m-work", "agent-agent1")
+            with open(os.path.join(wt, "wip.txt"), "w") as f:
+                f.write("wip\n")
+            for args in (("add", "--", "wip.txt"), ("commit", "-q", "-m", "wip")):
+                subprocess.run(["git", "-C", wt, *args], check=True, capture_output=True, env=r.env)
+            left = subprocess.run(["git", "-C", wt, "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
+                                  env=r.env).stdout.strip()
+            run(r.d, "replace", "m", "m2")
+            assert saved(r.d)["members"]["m2"]["predecessor_commit"] == left
+
+    def test_a_member_with_no_predecessor_commit_inherits_none(self):
+        # Nothing stood and nothing was left behind: a successor starts from nothing, and no brief names a sync.
+        with tempfile.TemporaryDirectory() as t:
+            r = Ride(os.path.realpath(t))
+            run(r.d, "member", "m")
+            run(r.d, "replace", "m", "m2")
+            assert "predecessor_commit" not in saved(r.d)["members"]["m2"]
+            assert "sync m2" not in last_post(r.d, brief="m2")["text"]
 
     def test_a_replaced_members_report_that_stood_stays_good_work(self):
         # A replaced member's report that stood is good work still, whatever its successor then builds.

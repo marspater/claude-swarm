@@ -3853,3 +3853,45 @@ test('A4: deliver sends nothing to a verifier held for a candidate', async ($, o
   await clock.advance(2000)
   expect(sends.some(text => text.includes('read v'))).toBe(true)
 })
+
+test('a successor is not started over what its predecessor left running in that worktree', async ($, on) => {
+  const state = {
+    title: 'Handover swarm',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      w: { role: 'worker', id: 'w-1', killed: '1', replaced_by: 'w2', last_read_seq: 1 },
+      w2: { role: 'worker', id: '', last_read_seq: 1 },
+    },
+  }
+  const { answer, board } = owning(on, {
+    board: () => posts({ agent: 'coordinator', to: ['w2'], text: '@w2 BRIEF' }),
+    roster: () => JSON.stringify(state),
+  })
+  let listing = 'p4242\nn/project/.claude/worktrees/agent-w-1\n'
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'lsof') {
+      return listing ? answer(listing)
+        : { value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    if (e.argv[0] === 'ps') return answer(' 4242 /usr/bin/node\n')
+    return answer(board(e))
+  })
+  on('agent.list', () => ({ value: [] as never }))
+  on('agent.spawn', () => ({ model: 'sonnet', agentId: 'w2-1' }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await clock.advance(2000)
+  const spawn = {
+    tool_use_id: 'start-w2', prompt: 'Use the board.', description: '@w2: the piece', subagentType: 'swarm:worker',
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
+  }
+  // @w retired with a build still running in its own checkout: the successor is refused, and told what to stop
+  const refused = await $.agent.spawn(spawn)
+  expect(refused.deny).toContain('left running in its worktree')
+  expect(refused.deny).toContain('4242 (node)')
+  // nothing left behind, and the start goes through
+  listing = ''
+  expect((await $.agent.spawn(spawn)).agentId).toBe('w2-1')
+})
