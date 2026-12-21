@@ -3750,6 +3750,11 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
                 print(f"Candidate {identifier} already passed: @{passed_by} verified it and you hold its place, so nothing was "
                       f"re-run. Post your verdict pass for {identifier} {candidate.get('commit') or candidate.get('digest')} "
                       "yourself: the pass becomes yours")
+                # The candidate comes with the pass: a verdict of this verifier's that names none answers this one, as it
+                # would after a `test` that ran here, rather than whichever candidate is on the table by then.
+                state = load_state(run)
+                state["members"][verifier]["tested"] = identifier
+                save(run, state)
                 return
             # `orphan`: the verifier that gave the pass left with nobody to take its place, so no verdict acceptance
             # would take can be posted. Fall through and run the checks here: the pass this verifier records is the one
