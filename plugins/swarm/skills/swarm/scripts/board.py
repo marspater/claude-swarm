@@ -669,7 +669,8 @@ POLICY = {
     # reads as their own floor (hooks/register.tsx HEAVY_CONVERSATION), so a run may raise it and no run need set it.
     "compact_at": (None, "", ""),
     # Whether the engine itself replaces a member that hands back unfinished scope and starts its successor. Nothing does
-    # yet (0.8.0 phase 3): off here, so a READY that leaves scope uncovered still wakes the coordinator.
+    # yet (0.8.0 phase 3), and the READY suppression no longer reads this key: what leaves the coordinator asleep is a
+    # member actually registered in the author's place, so with none an uncovered READY wakes as it always did.
     "auto_handover": (("on", "off"), "off", "off"),
 }
 CONTEXT_CAP = re.compile(r"[1-9]\d{4,6}", re.ASCII)
@@ -3095,9 +3096,12 @@ def can_receive_turn(member):
 
 
 def available_to_act(name, members):
-    """Whether a wake for NAME's piece reaches somebody: the member registered in its place when there is one, else
-    NAME itself, and only while that one can receive a turn."""
-    return can_receive_turn(members.get(successor(name, members)))
+    """Whether a wake for NAME's piece reaches somebody else: the member registered in its place, when there is one, and
+    only while that one can receive a turn. NAME itself never qualifies — a member that ended its turn is addressed by
+    nothing, so being able to receive a turn is no delivery route for its own piece, which without a successor only the
+    coordinator can hand on (the READY side; `rejects_ready` adds the member itself, since a verdict addresses it)."""
+    handed = successor(name, members)
+    return handed != name and can_receive_turn(members.get(handed))
 
 
 def rejects_ready(post, members):
@@ -3110,7 +3114,8 @@ def rejects_ready(post, members):
     for name in rejects:
         if not isinstance(name, str) or name not in members:
             return False
-        if not available_to_act(name, members):
+        # The verdict is addressed to the worker, so delivery to it is a route: it or its successor can take the turn.
+        if not (can_receive_turn(members[name]) or available_to_act(name, members)):
             return False
     return True
 

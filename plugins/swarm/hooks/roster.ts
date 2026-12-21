@@ -252,9 +252,10 @@ function canReceiveTurn(member: Roster[string] | undefined): boolean {
 }
 
 /**
- * Whether a wake for NAME's piece reaches somebody (board.py `available_to_act`): the member registered in its place
- * when there is one, else NAME itself, and only while that one can receive a turn. It is the occasion's `successor`
- * field: who carries what a READY leaves uncovered, and so which READY leaves the coordinator asleep.
+ * Whether a wake for NAME's piece reaches somebody else (board.py `available_to_act`): the member registered in its
+ * place, when there is one, and only while that one can receive a turn. NAME itself never qualifies — a member that
+ * ended its turn is addressed by nothing — so this is the occasion's `successor` field: which READY leaves the
+ * coordinator asleep. `rejectsWakeable` adds the member itself, since a verdict does address it.
  */
 export function availableToAct(name: string, members: Roster): boolean {
   const seen = new Set<string>()
@@ -263,7 +264,7 @@ export function availableToAct(name: string, members: Roster): boolean {
     seen.add(at)
     at = next
   }
-  return canReceiveTurn(members[at])
+  return at !== name && canReceiveTurn(members[at])
 }
 
 /**
@@ -272,7 +273,11 @@ export function availableToAct(name: string, members: Roster): boolean {
  */
 export function rejectsWakeable(post: PostOccasion['post'], members: Roster): boolean {
   const rejects = post.rejects ?? []
-  return rejects.length > 0 && rejects.every(name => members[name] !== undefined && availableToAct(name, members))
+  return rejects.length > 0 && rejects.every(name => {
+    const member = members[name]
+    // Addressed to the worker, so delivery to it is a route: it or its successor can take the turn.
+    return member !== undefined && (canReceiveTurn(member) || availableToAct(name, members))
+  })
 }
 
 /** Whether OCCASION wakes the coordinator, and under what trigger, or null. Mirrors board.py wakes_coordinator. */

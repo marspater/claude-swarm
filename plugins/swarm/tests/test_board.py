@@ -9897,23 +9897,37 @@ class M3BoardTests(unittest.TestCase):
         assert board.can_receive_turn(dict(member, wake_claim={"seq": 0, "attempts": 0, "until": 0}))
         assert not board.can_receive_turn(None)
 
-    def test_a_wake_for_a_piece_reaches_the_successor_or_the_member_itself(self):
+    def test_a_wake_for_a_piece_reaches_only_a_member_registered_in_its_place(self):
         board = board_module()
         live = {"role": "worker", "id": "w-1", "last_read_seq": 1}
         members = {"w": live, "w2": {"role": "worker", "id": "w2-1", "last_read_seq": 0}}
-        # The author itself carries what it leaves uncovered while it can turn...
-        assert board.available_to_act("w", members)
-        # ...and the member registered in its place takes over once it is retired.
+        # The author itself is no route for its own piece: after its report nothing addresses it again.
+        assert board.can_receive_turn(live)
+        assert not board.available_to_act("w", members)
+        # The member registered in its place takes over once it is retired.
         retired = {"w": dict(live, killed="1", replaced_by="w2"), "w2": members["w2"]}
         assert board.available_to_act("w", retired)
         # Nobody: retired with no successor, or into a successor held for a milestone or out of wake attempts...
         assert not board.available_to_act("w", {"w": dict(live, killed="1")})
         assert not board.available_to_act("w", dict(retired, w2=dict(members["w2"], milestone_held="1")))
         assert not board.available_to_act("w", dict(retired, w2=dict(members["w2"], wake_claim={"seq": 1, "attempts": 3, "until": 0})))
-        # ...and one paused, at its ceiling, or off the roster.
-        assert not board.available_to_act("w", {"w": dict(live, paused="budget spent")})
-        assert not board.available_to_act("w", {"w": dict(live, ceiling="1")})
+        # ...and a successor paused, at its ceiling, or off the roster.
+        assert not board.available_to_act("w", dict(retired, w2=dict(members["w2"], paused="budget spent")))
+        assert not board.available_to_act("w", dict(retired, w2=dict(members["w2"], ceiling="1")))
         assert not board.available_to_act("nobody", members)
+
+    def test_a_live_authors_uncovered_scope_wakes_the_coordinator_with_no_successor(self):
+        board = board_module()
+        live = {"role": "worker", "id": "w-1", "last_read_seq": 1}
+        members = {"w": live, "w2": {"role": "worker", "id": "w2-1", "last_read_seq": 0}}
+        ready = {"agent": "w", "to": [board.COORDINATOR], "kind": "ready", "uncovered": ["api"], "ask": False}
+        policy = {"accept": "coordinator", "wake_on_note": "off", "wake_on_ready": "off", "wake_on_turn_end": "off"}
+        occasion = {"on": "post", "post": ready, "consult": False, "ceiling": False, "plan": True,
+                    "rejects_ready": False, "policy": policy, "successor": board.available_to_act("w", members)}
+        assert board.wakes_coordinator(occasion) == "unread", occasion
+        # With somebody registered in the author's place the piece is carried there, and the wake stands down.
+        retired = {"w": dict(live, killed="1", replaced_by="w2"), "w2": members["w2"]}
+        assert board.wakes_coordinator(dict(occasion, successor=board.available_to_act("w", retired))) is None
 
     def test_accept_step_names_the_user_while_accepting_is_theirs(self):
         next_action = board_module().next_action
