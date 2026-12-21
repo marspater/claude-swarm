@@ -4943,8 +4943,13 @@ def _accept_locked(run, project, identifier):
     save_candidate(run, candidate)
     # The verifier whose pass this was has nothing left to test: a kill, never a replace, since a successor inheriting
     # the milestone just accepted could never start. Milestone landings retire it from `land_milestone` too (idempotent).
-    if retire_pass_verifier(run, state, posts, candidate):
-        save(run, state)
+    # The acceptance is durable already, so a failed retirement write is reported, never raised: a retry repairs it.
+    try:
+        if retire_pass_verifier(run, state, posts, candidate):
+            save(run, state)
+    except (OSError, ValueError) as error:
+        print(f"note: the candidate is accepted, but the verifier that passed it could not be retired ({error}); "
+              f"accepting it again retires it", file=sys.stderr)
     milestone_note = ""
     if candidate.get("mode") == "isolated" and candidate.get("commit"):
         try:

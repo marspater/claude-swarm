@@ -525,7 +525,9 @@ def held_refusal(state, name, member):
 # The posts this process loaded, by run: `save` derives `checks_held` from them without reading board.jsonl again.
 LOADED_POSTS = {}
 # The roster's record of the candidates a verifier capped on and was given one successor for: a second cap on the same
-# candidate registers none, and wakes the coordinator to decide (raise context_cap, or split the candidate).
+# candidate registers none, and wakes the coordinator to decide (rescore the candidate into smaller ones, or take the
+# review over). `context_cap` is no answer here: a verifier's stop is the fixed CONTEXT_STOP, which that policy never
+# lowers.
 CAPPED_SUCCESSIONS = "capped_successions"
 
 
@@ -615,7 +617,13 @@ def register_successor(d, state, posts, old, after, word):
         # A fail rejected work nobody has reworked yet. A blocked verdict rejected none: the candidate on the table is
         # still the one to test, so its successor starts on it as soon as its checks allow.
         entry["after_candidate"] = after
+    before = roster_counts(state), set(family_limit_errors(state))
     members[new] = entry
+    # The successor inherits the predecessor's model, and the run's limits are checked before the slot is kept: one
+    # registered on a model the run no longer permits could never start, so the coordinator decides instead.
+    if added_limit_errors(state, before[0], before[1]):
+        del members[new]
+        return None, None
     members[old]["replaced_by"] = new
     retire_member(d, state, posts, old, members[old], "verdict",
                   "gave %s on %s" % (word, ("candidate " + after) if after else "the candidate on the table"))
@@ -646,6 +654,7 @@ def heal_succession(d, state, posts):
             continue  # a second cap spends the candidate's one succession: the coordinator decides, not the board
         heir, _ = register_successor(d, state, posts, name, said.get("candidate"), "NOT VERIFIED")
         if heir:
+            members[heir]["needs_brief"] = "1"  # the BRIEF the interrupted verdict never posted
             healed = True
             event(d, "transition", what="verifier-successor", member=heir, replaces=name, recovered=True)
     if healed:
@@ -7027,8 +7036,9 @@ def main(argv):
                       "Agent once the board asks" % (old, word, successor))
                 return
             if capped and after:
-                why = ("candidate %s already spent its verifier on the ceiling; the coordinator decides (raise "
-                       "context_cap, or split the candidate)" % after)
+                why = ("candidate %s already spent its verifier on the ceiling; the coordinator decides (rescore it into "
+                       "smaller candidates, or take the review over): a verifier's stop is the fixed %s, which "
+                       "context_cap never lowers" % (after, CONTEXT_STOP))
             elif keeps_accepted_milestone(members[old], state):
                 why = "a successor would keep the milestone the run has accepted and could never start"
             else:
@@ -8480,6 +8490,12 @@ def main(argv):
                                 or bool(question.get("ask")),
                                 void_rejects=verdict.get("rejects", ()) if should_void else None, **verdict, **question)
             posts.append(post)  # on disk already: the plan below reads gates and readiness from posts
+            for waiting in [n for n, member in members.items() if isinstance(member, dict) and member.get("needs_brief")]:
+                slot_entry = members[waiting]
+                slot_entry.pop("needs_brief", None)
+                replaced = next((o for o, m in members.items() if m.get("replaced_by") == waiting), waiting)
+                brief_successor(waiting, replaced, slot_entry.get("after_candidate"), "NOT PASSED", slot_entry)
+                save(d, state)
             if spends:
                 heir, slot = None, None
                 if spends_verifier:

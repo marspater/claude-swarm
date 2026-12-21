@@ -676,12 +676,13 @@ async function stopRetired($: EngineInterface, members: Roster, agents: AgentInf
     stoppingRetired.add(member.id)
     try {
       // The built-in stop, kept separate from the overloads for every installed MCP tool.
-      await ($.tool.call as unknown as (input: { tool: 'TaskStop'; task_id: string }) => Promise<ToolCallResult>)(
+      const stop = await ($.tool.call as unknown as (input: { tool: 'TaskStop'; task_id: string }) => Promise<ToolCallResult>)(
         { tool: 'TaskStop', task_id: member.id },
       )
-      stoppedRetired.add(member.id)
+      // A refusal resolves rather than throwing: only a stop the host answered without denying it counts as landed.
+      if (!stop.deny && !stop.isError) stoppedRetired.add(member.id)
     } catch {
-      // Refused or dropped: the member stays out of `stoppedRetired`, so the next poll asks again.
+      // Thrown or dropped: the member stays out of `stoppedRetired`, so the next poll asks again.
     } finally {
       stoppingRetired.delete(member.id)
     }

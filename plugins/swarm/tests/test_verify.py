@@ -3223,9 +3223,11 @@ class VerifyRegressions(unittest.TestCase):
             # the same filter and prove nothing about the resume.
             posts_now = [json.loads(line) for line in (board / "board.jsonl").read_text().splitlines() if line.strip()]
             successor = verifier_now(board)
-            woke = [post for post in posts_now
-                    if post["seq"] > late["seq"] and successor in post.get("to", [])][-1]
-            assert "@%s " % successor in woke["text"], woke
+            # The successor the late verdict registered is held for the candidate after the one it rejected, so a resume
+            # owes it no wake at all: an earlier request or the verdict's own BRIEF is not what a resume wrote.
+            after_resume = [post for post in posts_now
+                            if post["seq"] > late["seq"] and successor in post.get("to", []) and not post.get("brief")]
+            assert after_resume == [], after_resume  # the verdict's own BRIEF is not a resume wake
             # a verdict on the candidate on the table still ends its review and withdraws its pass
             run(*post, "post", "coordinator", "@v please review candidate %s again" % b)
             run(*post, "read", verifier_now(board))  # the verifier in v's place takes the review over
