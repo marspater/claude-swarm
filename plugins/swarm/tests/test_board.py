@@ -9814,12 +9814,13 @@ class M2BoardTests(unittest.TestCase):
         assert approvals[0]["approval"] == {"what": "commit", "candidate": cand}, approvals
         att = json.loads(run(d, "attention", "--json"))
         assert att["coordinator_wake"] == {"seq": approvals[0]["seq"], "trigger": "approval"}, att
-        # The pass itself, and every other post since the coordinator read, wakes nobody: only the approval does.
+        # The pass of a shared candidate wakes for the commit its acceptance leaves owed, and the approval post with it.
         module, wake_state = board_module(), saved(d)
         unread = [p for p in board_posts(d) if p["seq"] > wake_state["members"]["coordinator"]["last_read_seq"]]
-        assert any(p.get("outcome") == "pass" for p in unread), unread
+        pass_post = next(p for p in unread if p.get("outcome") == "pass")
+        assert pass_post["mode"] == "shared", pass_post
         assert {p["seq"] for p in unread if module.wakes_coordinator(
-            {"on": "post", "post": p, "policy": module.policy_of(wake_state)})} == {approvals[0]["seq"]}, unread
+            {"on": "post", "post": p, "policy": module.policy_of(wake_state)})} == {pass_post["seq"], approvals[0]["seq"]}, unread
 
         # Isolated checkout with accept=preapproved, close=preapproved -> closes automatically.
         d2, project2, git2 = self._git_project("detached_checks=off accept=preapproved close=preapproved")
@@ -9846,6 +9847,39 @@ class M2BoardTests(unittest.TestCase):
         out = run(d, "post", "w1", "--ask", "--needs=src/d.py", stdin="need d.py")
         assert board_posts(d)[-1]["kind"] == "grant", out
         assert "UNREAD" not in out, out
+
+    def test_a_preapproved_pass_of_a_shared_candidate_wakes_for_the_commit_it_owes(self):
+        d, cand = self._passed_shared("detached_checks=off accept=preapproved")
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        module, wake_state = board_module(), saved(d)
+        passed = [p for p in board_posts(d) if p.get("outcome") == "pass"][-1]
+        # The post says how the candidate lands, and a shared acceptance leaves the commit to a coordinator turn.
+        assert passed["mode"] == "shared", passed
+        assert table(d)["accepted"] is True, table(d)
+        assert module.wakes_coordinator(
+            {"on": "post", "post": passed, "policy": module.policy_of(wake_state)}) == "unread", passed
+        assert any(p.get("approval", {}).get("what") == "commit" for p in board_posts(d)), board_posts(d)
+
+    def test_a_preapproved_pass_of_an_isolated_candidate_needs_nobody(self):
+        d, project, git = self._git_project("detached_checks=off accept=preapproved")
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        with open(os.path.join(project, "src/a.py"), "w") as f:
+            f.write("two\n")
+        git("add", "src/a.py")
+        git("commit", "-q", "-m", "w change")
+        run(d, "ready", "w", git("rev-parse", "HEAD"), stdin="done")
+        cand = json.loads(subprocess.check_output([
+            sys.executable, VERIFY, d, project, "prepare", "isolated", "--check", "true"], text=True))["candidate"]
+        subprocess.run([sys.executable, VERIFY, d, project, "test", cand, "v"], check=True, capture_output=True)
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        module, wake_state = board_module(), saved(d)
+        passed = [p for p in board_posts(d) if p.get("outcome") == "pass"][-1]
+        # This one lands where it was verified: accepting it runs no commit, so the pass wakes nobody and the run rests.
+        assert passed["mode"] == "isolated", passed
+        assert table(d)["accepted"] is True, table(d)
+        assert module.wakes_coordinator(
+            {"on": "post", "post": passed, "policy": module.policy_of(wake_state)}) is None, passed
 
     def _passed_shared(self, extra):
         d, project, _ = self._git_project(extra)

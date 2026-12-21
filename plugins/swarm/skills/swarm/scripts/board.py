@@ -1282,9 +1282,15 @@ def post_wake(occasion, policy):
 
 
 def outcome_wake(post, occasion, policy):
-    """post_wake for a verdict: a full PASS waits under preapproved accept, and a FAIL whose defects are all its
-    rejected workers' own work, with a plan standing to route the rework, is already their wake."""
-    if post.get("outcome") == "pass" and policy.get("accept") == "preapproved" and post.get("partial") is not True:
+    """post_wake for a verdict: a full PASS of an isolated candidate waits under preapproved accept, since accepting one
+    lands it without a turn, and a FAIL whose defects are all its rejected workers' own work, with a plan standing to
+    route the rework, is already their wake.
+
+    A shared candidate's acceptance leaves its commit owed (`commit_owed`) — the acceptance prints the command and
+    nothing runs it — so its PASS wakes the coordinator for the turn that commits. Suppressing that wake is the stall
+    this rule once shipped without the engine-owned commit that would have made it safe."""
+    if (post.get("outcome") == "pass" and policy.get("accept") == "preapproved"
+            and post.get("partial") is not True and post.get("mode") == "isolated"):
         return None
     if post.get("outcome") == "fail" and fail_owned(post, occasion.get("plan"), occasion.get("rejects_ready")):
         return None
@@ -7753,6 +7759,8 @@ def main(argv):
                 verdict = {"outcome": given["outcome"], "rulings": {name: ruling for name, (ruling, _) in given["ruled"].items()}}
                 if passed:
                     verdict.update(candidate=passed["candidate"], digest=passed.get("commit") or passed.get("digest"))
+                    if passed.get("mode"):  # how it lands, read by the wake rules: an isolated acceptance needs no turn
+                        verdict["mode"] = passed["mode"]
             if passed and passed.get("partial"):  # a pass of some workers' pieces, never the run's
                 verdict.update(partial=True, members=passed.get("members", []))
             if word == "NOT PASSED" and given:

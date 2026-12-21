@@ -107,6 +107,9 @@ export type Post = {
   /** A READY's answers to the open findings of its worker, and the hygiene cases it declares (`KIND: target`). */
   answers?: Record<string, FindingAnswer>
   declares?: string[]
+  /** How the candidate a verdict answers lands: an isolated acceptance needs no coordinator turn, a shared one owes
+   * its commit to one. */
+  mode?: 'shared' | 'isolated'
   /** Whether the post asks its recipients something (`--ask`), the posts it answers (`--re`), and what a READY left out (`--uncovered`). Older posts have none. */
   ask?: boolean
   re?: number[]
