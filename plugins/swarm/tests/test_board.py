@@ -575,7 +575,9 @@ def scenario():
         assert run(durable, "show", "other").count("#4") == 1
         run(durable, "post", "coordinator", "@other " + "x" * 160)
         first = run(durable, "read", "other", "--max-bytes=256")
-        assert "#4" in first and "#5" not in first and "more post(s) remain" in first
+        assert "#4" in first, first
+        assert "#5" not in first, first
+        assert "more post(s) remain" in first, first
         assert "#5" in run(durable, "read", "other", "--max-bytes=256")
         run(durable, "read", "coordinator")
         run(durable, "member", "w", "killed=1")
@@ -6604,8 +6606,9 @@ class EngineRegressions(unittest.TestCase):
         finally:
             sys.path.remove(os.path.dirname(BOARD))
 
-    def test_a_retired_verifiers_pass_is_stale_at_once(self):
-        """A pass by a verifier no longer active showed as valid until `accept` refused it."""
+    def test_a_pass_survives_the_retirement_of_the_verifier_that_gave_it(self):
+        """0.8.0: the pass records that its verifier was active when it gave it, so retiring it afterwards voids nothing:
+        the board used to ask the roster at read time, and a verifier retired at its milestone's landing lost its pass."""
         verify_script = os.path.join(os.path.dirname(BOARD), "verify.py")
         d, proj = self._fresh()
         run(d, "member", "w")
@@ -6616,12 +6619,43 @@ class EngineRegressions(unittest.TestCase):
         line = subprocess.run([sys.executable, verify_script, d, proj, "test", cand, "v"],
                               check=True, capture_output=True, text=True).stdout.splitlines()[-1]
         verdict(d, "v", "pass", candidate=line.split()[1])
+        assert table(d)["verifier_active"] is True, table(d)
 
         def stale():
             return [i["text"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "stale"]
-        assert stale() == []  # and the answer is kept for the next ask, with no post in between
+        assert stale() == []
         run(d, "member", "v", "killed=1")
-        assert len(stale()) == 1 and "@v, who passed it, is no longer an active verifier" in stale()[0], stale()
+        assert stale() == [], stale()
+        assert board_module().verifier_gone(d, table(d)) is None
+        os.remove(os.path.join(d, ".stale-pass.json"))
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            summary = f.read()
+        assert "no longer an active verifier" not in summary, summary
+        assert "passed, verified by @v" in summary, summary
+
+    def test_a_pass_recorded_before_verifier_active_voids_when_its_verifier_retires(self):
+        """A record written before the field existed is read the old way, as the roster has it: a verifier retired
+        before it posted its verdict leaves no pass the board takes."""
+        verify_script = os.path.join(os.path.dirname(BOARD), "verify.py")
+        d, proj = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        cand = json.loads(subprocess.run([sys.executable, verify_script, d, proj, "prepare", "shared", "--check", "true"],
+                                         check=True, capture_output=True, text=True).stdout)["candidate"]
+        line = subprocess.run([sys.executable, verify_script, d, proj, "test", cand, "v"],
+                              check=True, capture_output=True, text=True).stdout.splitlines()[-1]
+        verdict(d, "v", "pass", candidate=line.split()[1])
+        old = table(d)
+        del old["verifier_active"]  # as a board before 0.8.0 wrote it
+        put_table(d, old)
+
+        def stale():
+            return [i["text"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "stale"]
+        assert stale() == []  # its verifier is still active, and the roster is the answer
+        run(d, "member", "v", "killed=1")
+        assert len(stale()) == 1, stale()
+        assert "@v, who passed it, is no longer an active verifier" in stale()[0], stale()
         # `export` judges the pass through stale_pass, not the kept answer attention reads
         os.remove(os.path.join(d, ".stale-pass.json"))
         with open(run(d, "export").strip(), encoding="utf-8") as f:
@@ -9663,6 +9697,41 @@ class M2BoardTests(unittest.TestCase):
                                                      "then accept it" % cand), att
         # A project with no repository has no commit for the acceptance to print, and the report says so.
         assert not board_module().project_is_repo(os.path.join(tempfile.mkdtemp(), ".swarm", "run"))
+
+    def test_an_accept_reads_its_inputs_as_pairs_and_a_late_rejection_still_wins(self):
+        d, cand = self._passed_shared("detached_checks=off accept=user")
+        # Each recorded input is a [seq, revision] pair, as `prepare` writes it.
+        assert table(d)["inputs"], table(d)
+        assert all(isinstance(value, list) and len(value) == 2 for value in table(d)["inputs"].values()), table(d)["inputs"]
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
+        # A rejection after the pass asks for a rework: the earlier verdict is no pass to accept on.
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "fail", "candidate": cand, "rejects": ["w"], "findings": [], "rulings": {}}))
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] is None
+
+    def test_the_cutoff_reads_each_input_sequence_out_of_its_pair(self):
+        d, cand = self._passed_shared("detached_checks=off accept=user")
+        board_module()
+        import verify  # the engine module both accept paths ask
+        record = table(d)
+        # The real record keeps {file: [seq, revision]}: the boundary is the sequence inside the pair, and reading the
+        # pair as no input at all would put it at 0, letting an accept through before the READY that asked for it.
+        record["inputs"] = {name: [10, value[1]] for name, value in record["inputs"].items()}
+        members = {"v": {"role": "verifier"}}
+
+        def verdict_at(seq, outcome="pass"):
+            return {"seq": seq, "agent": "v", "text": "x", "outcome": outcome, "candidate": cand, "digest": record.get("digest")}
+
+        assert verify.input_seq([10, None]) == 10
+        assert verify.input_seq(9) == 9  # a record written before the revision was kept
+        assert verify.input_seq("junk") == 0
+        assert verify.verdict_cutoff({"members": members}, [verdict_at(9)], record) == 10
+        # The two maxima stay independent: a rejection after the newest input wins over it.
+        assert verify.verdict_cutoff({"members": members}, [verdict_at(12, "fail")], record) == 12
+        # And the pass the cutoff admits is the one `files_pass` takes: nothing past 10 at seq 9, one at seq 11.
+        cutoff = verify.verdict_cutoff({"members": members}, [verdict_at(9)], record)
+        assert not any(post["seq"] > cutoff and verify.files_pass(post, members, "v", record) for post in [verdict_at(9)])
+        assert any(post["seq"] > cutoff and verify.files_pass(post, members, "v", record) for post in [verdict_at(11)])
 
     def test_approve_accept_lands_for_the_user_and_is_refused_otherwise(self):
         d, cand = self._passed_shared("detached_checks=off accept=user")

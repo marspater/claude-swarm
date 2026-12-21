@@ -1367,8 +1367,8 @@ def turn_end_wake(occasion, policy):
 def ready_to_accept(d, posts, members, table=None):
     """The candidate id on verification.json (TABLE, when the caller already read it) if it is ready to accept right
     now, else None. A pass recorded by `verify.py test` is not yet one to act on: `accept` takes the verifier's VERIFIED
-    post beside it, so POSTS (and MEMBERS, to read an older post's author) must show one — the reader `accept` itself
-    refuses without, never a looser one."""
+    post beside it, so POSTS (and MEMBERS, to read an older post's author) must show one. `verify.py`'s own `files_pass`
+    and `verdict_cutoff` answer that here, so the accept the report recommends is the one the command will take."""
     table = table_of(d) if table is None else table
     if not table or table.get("accepted") or table.get("partial") or not table.get("verified_by"):
         return None
@@ -1378,8 +1378,9 @@ def ready_to_accept(d, posts, members, table=None):
     cand = table.get("candidate")
     if not isinstance(cand, str) or stale_pass(d, table) is not None:
         return None
-    if not verified_post(cand, table["verified_by"], posts, table.get("commit") or table.get("digest"),
-                         verdict_cutoff(cand, table.get("inputs"), posts, members), members):
+    import verify  # late, as this module takes verify: one matcher for the post an accept takes
+    cutoff = verify.verdict_cutoff({"members": members}, posts, table)
+    if not any(post["seq"] > cutoff and verify.files_pass(post, members, table["verified_by"], table) for post in posts):
         return None
     return cand
 
@@ -2860,18 +2861,29 @@ def verified_pass(d, verifier, named):
 
 
 def claimed_pass(d, verifier, candidate):
-    """CANDIDATE as VERIFIER's pass would leave it, when its checks ran detached and passed (or it has none), or False."""
+    """CANDIDATE as VERIFIER's pass would leave it, when its checks ran detached and passed (or it has none), or when it
+    holds a preserved pass VERIFIER carries, or False. A verifier replaced between its test and its verdict files that
+    pass itself (`verify.pass_claims`): the result is its now, and no candidate is left with a pass nobody may post."""
     import verify  # late: verify.py imports this module
     check, named, by = candidate.get("check"), candidate.get("candidate"), candidate.get("verified_by")
     if isinstance(check, dict) and check.get("state") != "green":
         sys.exit("candidate %s's checks are %s: a pass needs them green for this candidate. Wait for the CANDIDATE post "
                  "that reports them green; report anything else as blocked or as a note." % (named, check.get("state")))
-    if by and verify.is_active_verifier(d, by):
-        sys.exit("candidate %s was already passed by @%s: post no verdict on it, only what your own review finds" % (named, by))
     green = isinstance(check, dict) and check.get("token") and check.get("digest") == candidate.get("digest")
-    if not (green or candidate.get("no_checks")) or not verify.is_active_verifier(d, verifier):
+    claimed = verify.pass_claims(d, candidate, verifier) if by else ""
+    # An orphaned pass has no verifier left to post its verdict. Where its checks ran detached and are green for this
+    # candidate, they are the evidence a `test` would add, so the verdict is all that is missing; a shared candidate's
+    # renewal is `test`'s to run, and this refusal names it.
+    carried = claimed == "heir" or (claimed == "orphan" and green)
+    if by and not carried:
+        if claimed == "orphan":
+            how = ("run test on it and post the pass it records" if "check" not in candidate else
+                   "prepare the candidate again so its checks test these files, then post your verdict")
+            sys.exit("candidate %s's pass has no verifier left to post it: %s" % (named, how))
+        sys.exit("candidate %s was already passed by @%s: post no verdict on it, only what your own review finds" % (named, by))
+    if not (green or candidate.get("no_checks") or carried) or not verify.is_active_verifier(d, verifier):
         return False
-    return {**candidate, "verified_by": verifier}
+    return {**candidate, "verified_by": verifier, "verifier_active": True}
 
 
 def stale_pass(d, candidate, closed=False):
@@ -2891,12 +2903,12 @@ def stale_pass(d, candidate, closed=False):
 
 def verifier_gone(d, candidate):
     """Why CANDIDATE's pass no longer holds when the verifier that gave it has left, or None: `accept` takes a pass
-    only from an active verifier (verify.is_active_verifier), so neither does anything that judges one here."""
+    only from a verifier active when it gave it (verify.pass_holds), so neither does anything that judges one here."""
     import verify  # late: verify.py imports this module
     by = candidate.get("verified_by")
-    if by and not verify.is_active_verifier(d, by):
-        return "@%s, who passed it, is no longer an active verifier, so `accept` takes no pass of its" % by.lstrip("@")
-    return None
+    if not by or verify.pass_holds(d, candidate):
+        return None
+    return "@%s, who passed it, is no longer an active verifier, so `accept` takes no pass of its" % by.lstrip("@")
 
 
 STALE_CHECK_S = 30
@@ -2949,8 +2961,10 @@ def void_pass(d, members, rejected_names=()):
     if (isinstance(candidate, dict) and candidate.get("partial") and rejected_names
             and not set(rejected_names) & held(candidate, members)):
         return
-    if isinstance(candidate, dict) and not candidate.get("accepted") and ("verified_by" in candidate or "attempt" in candidate):
+    if isinstance(candidate, dict) and not candidate.get("accepted") and (
+            "verified_by" in candidate or "verifier_active" in candidate or "attempt" in candidate):
         candidate.pop("verified_by", None)
+        candidate.pop("verifier_active", None)  # a record naming no verifier holds no flag either
         candidate.pop("attempt", None)
         atomic_write(path, json.dumps(candidate, indent=2))
 
@@ -3507,33 +3521,6 @@ def verdict_word(post, members):
             "rejects" in post or post.get("rules") or members.get(post["agent"], {}).get("role") == "verifier"):
         return word[1]
     return None
-
-
-def verdict_cutoff(identifier, inputs, posts, members):
-    """The newest post a verdict on CANDIDATE IDENTIFIER must follow to count: its last input, or the last NOT PASSED
-    or NOT VERIFIED on it (a rework was asked for after the inputs) — what `accept` reads and what the instruction to
-    accept one waits for."""
-    latest_input = max([seq for seq in (inputs or {}).values() if isinstance(seq, int)] or [0])
-    latest_rejection = max([post["seq"] for post in posts
-                            if verdict_word(post, members) in ("NOT PASSED", "NOT VERIFIED")
-                            and post.get("candidate") in (None, identifier)] or [0])
-    return max(latest_input, latest_rejection)
-
-
-def verified_post(identifier, verifier, posts, digest, after, members):
-    """Whether VERIFIER has posted its VERIFIED line for CANDIDATE IDENTIFIER (its commit or DIGEST) after post AFTER:
-    what `accept` takes beside `verified_by`, and what an instruction to accept one has to wait for. A verdict action's
-    post records the candidate and its digest; an older one carried them as the first line of its text."""
-    expected = "VERIFIED %s %s" % (identifier, digest)
-    for post in posts:
-        if post["seq"] <= after or post.get("agent") != verifier or verdict_word(post, members) != "VERIFIED":
-            continue
-        if "outcome" in post:
-            if (post.get("candidate"), post.get("digest")) == (identifier, digest):
-                return True
-        elif re.search(r"(?<!\w)%s(?!\w)" % re.escape(expected), post["text"].split("\n")[0]):
-            return True
-    return False
 
 
 def one_of(value, allowed, what):
