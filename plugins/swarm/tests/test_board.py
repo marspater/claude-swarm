@@ -4692,6 +4692,16 @@ class BoardRegressions(unittest.TestCase):
             words = [line.get("word") for line in map(json.loads, filter(str.strip, f)) if line["kind"] == "post"]
         assert words == ["", "BRIEF"], words
 
+    def test_parity_vectors_hold_no_duplicate_key(self):
+        # A repeated key loses its first value silently (json keeps the last), so a vector appended by text can drop a
+        # figure with nothing failing here or in the hooks. Read the raw pairs and refuse a repeat at any depth.
+        def no_repeats(pairs):
+            keys = [key for key, _ in pairs]
+            assert sorted({key for key in keys if keys.count(key) > 1}) == [], pairs
+            return dict(pairs)
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "parity.json"), encoding="utf-8") as f:
+            json.load(f, object_pairs_hook=no_repeats)
+
     def test_parity_vectors_match_the_board(self):
         sys.path.insert(0, os.path.dirname(BOARD))
         import board  # noqa: E402
