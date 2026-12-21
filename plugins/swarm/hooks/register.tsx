@@ -1303,7 +1303,7 @@ async function policyAt($: EngineInterface, dir: string): Promise<{ compact_at?:
 
 /** The run folder an `init` printed: the last line of its output that names one, which is the folder it made. */
 function madeRunIn(printed: string): string | undefined {
-  return printed.split('\n').map(one => one.trim()).filter(one => /^\/[^\n]*\/\.swarm\/[\w.-]+$/.test(one)).pop()
+  return printed.split('\n').map(one => one.trim()).findLast(one => /^[^\n]*\/\.swarm\/[\w.-]+$/.test(one))
 }
 
 /** The run `.swarm/current` names as a folder, for a host that hands back no output: undefined when there is none. */
