@@ -1243,6 +1243,8 @@ export function parse(
       ...(Array.isArray(member.spent_as) ? { spentAs: member.spent_as.filter((key): key is string => typeof key === 'string') } : {}),
       ...(positive(member.retired_at) > 0 ? { retiredAt: Number(member.retired_at) } : {}),
       ...(typeof member.why === 'string' && member.why.trim() !== '' ? { why: clean(member.why) } : {}),
+      // The link a handover leaves behind: the graph folds a chain of them into the one member standing in its place.
+      ...(typeof member.replaced_by === 'string' && member.replaced_by !== '' ? { replaced_by: member.replaced_by } : {}),
       ...(positive(member.last_nudged_seq) > 0 ? { lastNudged: Number(member.last_nudged_seq) } : {}),
       // The board counts over its whole journal; the posts read here are only the newest of a long board.
       unread: report?.unread ? countIn(report.unread, name) : counts(name).unread,
