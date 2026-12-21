@@ -158,6 +158,8 @@ export type WakeOccasion =
     /** A member registered in this post's author's place that can take a turn: who carries what it leaves uncovered
      * (board.py's occasion field, from `successor` and `canTakeATurn`). */
     successor?: boolean;
+    /** Every worker this verdict rejects can be woken with it (board.py `rejects_ready`): the verdict is their own wake. */
+    rejects_ready?: boolean;
     policy: Policy }
   | { on: 'turn-end'; status: string; handback: boolean; policy: Policy }
   | { on: 'unstarted'; policy: Policy }
@@ -196,7 +198,7 @@ function readyWake({ post, consult, ceiling, policy, successor }: PostOccasion):
 
 function outcomeWake(post: PostOccasion['post'], occasion: PostOccasion): string | null {
   if (post.outcome === 'pass' && occasion.policy.accept === 'preapproved' && post.partial !== true) return null
-  if (post.outcome === 'fail' && failOwned(post, occasion.plan)) return null
+  if (post.outcome === 'fail' && failOwned(post, occasion.plan, occasion.rejects_ready)) return null
   return 'unread'
 }
 
@@ -205,7 +207,7 @@ function outcomeWake(post: PostOccasion['post'], occasion: PostOccasion): string
  * with the verdict itself, so the coordinator has nothing to decide and a turn would only relay it. Mirrors board.py
  * fail_owned, and fails closed: anything it cannot read as owned wakes the coordinator.
  */
-export function failOwned(post: PostOccasion['post'], plan: boolean | undefined): boolean {
+export function failOwned(post: PostOccasion['post'], plan: boolean | undefined, rejectsReady: boolean | undefined): boolean {
   const rejects = post.rejects ?? []
   const raised = post.raised ?? []
   const named = post.to ?? []
@@ -214,6 +216,9 @@ export function failOwned(post: PostOccasion['post'], plan: boolean | undefined)
   // Every finding must name a cause a rejected worker's own change explains; a seam, an integration, a design or a
   // spec miss is not one worker's to settle (board.py OWN_WORK_CAUSES).
   if (!raised.every(entry => typeof entry.cause === 'string' && OWN_WORK_CAUSES.has(entry.cause))) return false
+  // A verdict nobody can act on is no wake: waking the rejected worker is the whole of its arrival only when that
+  // worker can take a turn (board.py fail_owned).
+  if (rejectsReady !== true) return false
   return !Object.values(post.rulings ?? {}).includes('open')
 }
 
@@ -249,7 +254,21 @@ export function hasSuccessor(name: string, members: Roster): boolean {
     at = next
   }
   const member = at === name ? undefined : members[at]
-  return member !== undefined && !member.killed && !member.ceiling && !member.paused
+  return member !== undefined && canTakeATurn(member)
+}
+
+/** Whether MEMBER can be woken and given another step (board.py `can_take_a_turn`). */
+function canTakeATurn(member: Roster[string]): boolean {
+  return !member.killed && !member.ceiling && !member.paused && member.milestone_held !== '1'
+}
+
+/**
+ * Whether every worker POST rejects can be woken with it (board.py `rejects_ready`), fail-closed: a name the roster
+ * does not hold wakes the coordinator.
+ */
+export function rejectsWakeable(post: PostOccasion['post'], members: Roster): boolean {
+  const rejects = post.rejects ?? []
+  return rejects.length > 0 && rejects.every(name => members[name] !== undefined && hasSuccessor(name, members))
 }
 
 /** Whether OCCASION wakes the coordinator, and under what trigger, or null. Mirrors board.py wakes_coordinator. */

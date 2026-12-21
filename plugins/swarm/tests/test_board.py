@@ -9861,6 +9861,32 @@ class M3BoardTests(unittest.TestCase):
         assert paused["text"] == "settle why the run is paused and resume it (@coordinator)", paused
         assert next_action({"items": [{"kind": "unknown-kind", "member": "w", "seq": 0}], "ready_to_accept": None, "quiet": None})["kind"] == "unknown-kind"
 
+    def test_a_fail_over_a_worker_nobody_can_wake_is_the_coordinators(self):
+        board = board_module()
+        post = {"rejects": ["w"], "to": ["coordinator", "w"], "raised": [{"id": "F1", "cause": "unit"}], "rulings": {}}
+        # Waking the rejected worker is the whole of the verdict's arrival only while it can take a turn.
+        assert board.fail_owned(post, True, True), post
+        assert not board.fail_owned(post, True, False), post
+        members = {"w": {"role": "worker", "id": "w-1", "last_read_seq": 1}}
+        assert board.rejects_ready(post, members), members
+        for cap in ({"ceiling": "1"}, {"paused": "budget spent"}, {"killed": "1"}):
+            assert not board.rejects_ready(post, {"w": dict(members["w"], **cap)}), cap
+        # A successor in its place is who the verdict wakes, and only while it can itself turn.
+        replaced = {"w": dict(members["w"], killed="1", replaced_by="w2"), "w2": {"role": "worker", "last_read_seq": 0}}
+        assert board.rejects_ready(post, replaced), replaced
+        held = dict(replaced, w2=dict(replaced["w2"], milestone_held="1"))
+        assert not board.rejects_ready(post, held), held
+        assert not board.rejects_ready({"rejects": ["nobody"]}, members)
+        assert not board.rejects_ready({"rejects": []}, members)
+
+    def test_a_successor_held_for_a_milestone_is_no_successor(self):
+        board = board_module()
+        member = {"role": "worker", "id": "w2-1", "last_read_seq": 0}
+        assert board.can_take_a_turn(member), member
+        for cap in ({"milestone_held": "1"}, {"ceiling": "1"}, {"paused": "x"}, {"killed": "1"}):
+            assert not board.can_take_a_turn(dict(member, **cap)), cap
+        assert not board.can_take_a_turn(None)
+
     def test_accept_step_names_the_user_while_accepting_is_theirs(self):
         next_action = board_module().next_action
         theirs = {"items": [], "ready_to_accept": "c0ffee", "quiet": None, "policy": {"accept": "user"}, "approved": {}}
@@ -9872,20 +9898,24 @@ class M3BoardTests(unittest.TestCase):
         assert next_action(earlier)["text"].startswith("ask the user to approve candidate c0ffee"), next_action(earlier)
         # The coordinator's own acceptance takes the verify as before, and an old report with no policy still does.
         assert next_action({"items": [], "ready_to_accept": "c0ffee", "quiet": None})["text"].startswith("accept candidate c0ffee")
+        # `accept` is the effective policy: a started milestone narrowing the run's to the user is the one that counts.
+        narrowed = dict(theirs, accept="user", policy={"accept": "coordinator"})
+        assert next_action(narrowed)["text"].startswith("ask the user to approve candidate c0ffee"), next_action(narrowed)
+        assert next_action(dict(narrowed, accept="coordinator"))["text"].startswith("accept candidate c0ffee")
 
     def test_a_fail_over_a_cross_piece_cause_wakes_the_coordinator(self):
         board = board_module()
         owned = {"rejects": ["w"], "to": ["coordinator", "w"], "raised": [{"id": "F1", "cause": "unit"}]}
-        assert board.fail_owned(owned, True), owned
+        assert board.fail_owned(owned, True, True), owned
         for cause in ("integration", "seam", "design", "spec-miss", "infra"):
             shared = dict(owned, raised=[{"id": "F1", "cause": cause}])
-            assert not board.fail_owned(shared, True), cause
+            assert not board.fail_owned(shared, True, True), cause
         # A finding recorded before causes existed cannot be read as a rejected worker's own work.
         legacy = dict(owned, raised=[{"id": "F1"}])
-        assert not board.fail_owned(legacy, True), legacy
+        assert not board.fail_owned(legacy, True, True), legacy
         # And whatever the cause, a dispute is a decision.
         disputed = dict(owned, rulings={"F1": "open"})
-        assert not board.fail_owned(disputed, True), disputed
+        assert not board.fail_owned(disputed, True, True), disputed
 
     def test_a_ready_with_uncovered_scope_wakes_unless_a_successor_can_turn(self):
         board = board_module()

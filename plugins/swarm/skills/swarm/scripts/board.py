@@ -1263,12 +1263,12 @@ def outcome_wake(post, occasion, policy):
     rejected workers' own work, with a plan standing to route the rework, is already their wake."""
     if post.get("outcome") == "pass" and policy.get("accept") == "preapproved" and post.get("partial") is not True:
         return None
-    if post.get("outcome") == "fail" and fail_owned(post, occasion.get("plan")):
+    if post.get("outcome") == "fail" and fail_owned(post, occasion.get("plan"), occasion.get("rejects_ready")):
         return None
     return "unread"
 
 
-def fail_owned(post, plan):
+def fail_owned(post, plan, rejects_ready):
     """Whether POST is a FAIL every finding of which belongs to a worker it rejects and addressed: those workers were
     woken with the verdict itself, so the coordinator has nothing to decide and a turn would only relay it.
 
@@ -1285,6 +1285,11 @@ def fail_owned(post, plan):
     if not isinstance(raised, list) or not raised:
         return False
     if not isinstance(named, list) or not all(name in named for name in rejects):
+        return False
+    # A verdict nobody can act on is no wake: waking the rejected worker is the whole of this verdict's arrival only
+    # when that worker can take a turn. At its ceiling, paused or retired with nothing in its place it cannot, and a
+    # suppressed wake would leave the rework to nobody at all.
+    if not rejects_ready:
         return False
     if any(not isinstance(entry, dict) or entry.get("cause") not in OWN_WORK_CAUSES for entry in raised):
         return False
@@ -3074,10 +3079,28 @@ def successor(name, members):
 
 
 def can_take_a_turn(member):
-    """Whether MEMBER can be woken and given another step: registered, not retired or paused, and under its ceiling."""
+    """Whether MEMBER can be woken and given another step: registered, not retired or paused, under its ceiling, and
+    not held for a milestone that has not started (`runnable` refuses to start such a one)."""
     if not isinstance(member, dict):
         return False
+    if member.get("milestone_held") == "1":
+        return False
     return not member.get("killed") and not member.get("ceiling") and not member.get("paused")
+
+
+def rejects_ready(post, members):
+    """Whether every worker POST rejects can be woken with it: a verdict is their own wake only when it lands, and a
+    worker at its ceiling, paused, retired, held for a milestone or with no successor to take its place cannot act on
+    one. Fail-closed: a name the board cannot read wakes the coordinator."""
+    rejects = post.get("rejects")
+    if not isinstance(rejects, list) or not rejects:
+        return False
+    for name in rejects:
+        if not isinstance(name, str) or name not in members:
+            return False
+        if not can_take_a_turn(members.get(successor(name, members))):
+            return False
+    return True
 
 
 def question_flags(cmd, args, posts):
@@ -3882,6 +3905,7 @@ def attention(state, posts, d=None):
             "ceiling": bool(author.get("ceiling")),
             "plan": plan_standing,
             "successor": handed is not None and handed is not author and can_take_a_turn(handed),
+            "rejects_ready": rejects_ready(post, members),
             "policy": wake_policy})
         if trig:
             coord_wake = {"seq": post["seq"], "trigger": trig}
@@ -3914,7 +3938,8 @@ def attention(state, posts, d=None):
     report = {"items": items, "members": view, "sent": sent, "unread": unread, "unread_through": through,
               "check": check_now, "gates": gates, "policy": policy, "ready_to_accept": rta,
               "coordinator_wake": coord_wake, "quiet": quiet, "resting": bool(rests),
-              "approved": dict(state.get("approved") or {}), "closed_by": state.get("closed_by")}
+              "approved": dict(state.get("approved") or {}), "closed_by": state.get("closed_by"),
+              "accept": wake_policy["accept"]}
     # The one line a wake lands as: what to do next, from the items just built (the pane and the carried page read it).
     report["next_action"] = next_action(report)
     return report
@@ -3990,10 +4015,11 @@ NEXT_ACTIONS = {
 
 
 def accept_step(report, candidate):
-    """What accepting CANDIDATE takes, from the report's own acceptance policy and approvals: the user's word first when
-    accepting is theirs and none is recorded for this candidate, since the verify would be refused and name no step.
-    A started milestone may narrow the policy, so the report's is the effective one."""
-    asked = (report.get("policy") or {}).get("accept")
+    """What accepting CANDIDATE takes, from the report's effective acceptance policy and its approvals: the user's word
+    first when accepting is theirs and none is recorded for this candidate, since the verify would be refused and name
+    no step. `accept` is the stricter of the run's policy and a started milestone's (see `attention`), and a report
+    written before it existed falls back to the run's own."""
+    asked = report.get("accept", (report.get("policy") or {}).get("accept"))
     approved = report.get("approved") if isinstance(report.get("approved"), dict) else {}
     if asked == "user" and approved.get("accept") != candidate:
         return "ask the user to approve candidate %s with /swarm-approve accept, then accept it" % candidate

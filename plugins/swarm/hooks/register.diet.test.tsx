@@ -5,7 +5,7 @@ import { owning, posts, settle, toolCall } from './register.fixtures'
 // the team, every peek ends with the `next:` line board.py's attention block ends with, and COMPACT stands in for the
 // session's own compaction call.
 function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; window?: number; quiet?: boolean; agents?: string; compact?: () => void; usageHold?: () => Promise<void> | undefined } = {}) {
-  const state: { title: string; closed?: boolean; members: {
+  const state: { title: string; closed?: boolean; policy?: { compact_at?: string }; members: {
     coordinator: { role: string; last_read_seq: number }
     inv1: { role: string; profile: string; id: string; last_read_seq: number }
   } } = { title: 'Diet swarm', members: {
@@ -155,4 +155,18 @@ test('compaction #5: a run that changes hands during a host call leaves this con
   expect(run.stages.filter(one => one.stage === 'owed')).toEqual([])
   expect(run.stages.length).toBeGreaterThan(0)
   expect(run.stages.every(one => one.stage === 'not-owed')).toBe(true)
+})
+
+test('the long-conversation note follows the run\'s own compact_at, not the default floor', async ($, on) => {
+  // compact_at=50000 lowers the threshold, and the note is four fifths of that threshold: it comes at 40k, where the
+  // default 100k floor would have kept it until 80k.
+  const run = dietRun(on, { tokens: 41_000 })
+  run.state.policy = { compact_at: '50000' }
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  const made = await toolCall($, { tool: 'Bash', command: `python3 /p/board.py /project/.swarm init "Diet swarm" compact_at=50000` })
+  const note = made.context?.join(' ') ?? ''
+  expect(note).toContain('already holds about')
+  expect(note).toContain('50k tokens')
+  // Under the default floor the same conversation is nowhere near the note's threshold: the diet tests above cover it.
+  expect(run.stages.filter(one => one.stage === 'owed')).toEqual([])
 })
