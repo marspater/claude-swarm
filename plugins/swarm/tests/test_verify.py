@@ -546,24 +546,286 @@ class VerifyRegressions(unittest.TestCase):
                 run(*gate, "accept", cand["candidate"], ok=False)
             assert [c for c, _ in logged()] == ["prepare", "test", "accept", "commit", "accept"]
 
-    def test_a_successor_verifier_renews_the_pass_of_the_verifier_it_replaced(self):
-        with tempfile.TemporaryDirectory() as t:
-            proj = Path(t).resolve()
-            (proj / "app.txt").write_text("ok")
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Successor", "detached_checks=off")
+    def _replaced_verifier_board(self, legacy=False, posted=True, blocked=False, replace=True):
+        """A board whose verifier ran `test` on CANDIDATE and was then replaced by @v2: POSTED, it posted the verdict
+        first; else the result is preserved and nobody has filed it. BLOCKED, it also rejected the candidate after
+        passing it and retested, so the pass that stands is the retest's while the only pass post is obsolete. LEGACY
+        strips `verifier_active`, the record a board before 0.8.0 wrote."""
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        proj = Path(t.name).resolve()
+        (proj / "app.txt").write_text("ok")
+        board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Successor", "detached_checks=off"))
+        post = [sys.executable, SCRIPTS / "board.py", board]
+        gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+        run(*post, "member", "w")
+        run(*post, "member", "v", "role=verifier")
+        run(*post, "ready", "w", text="done")
+        cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))["candidate"]
+        line = run(*gate, "test", cand, "v").splitlines()[-1]
+        if posted:
+            run(*post, "verdict", "v", text=passing(line))
+        if blocked:
+            run(*post, "verdict", "v", text=verdict("blocked", cand, note="the retest is still needed"))
+            line = run(*gate, "test", cand, "v").splitlines()[-1]
+        if legacy:
+            record = json.loads((board / "verification.json").read_text())
+            del record["verifier_active"]
+            (board / "verification.json").write_text(json.dumps(record))
+        if replace:
+            run(*post, "replace", "v", "v2")
+        return post, gate, cand
+
+    def _verified_line(self, post, cand):
+        """The line `verify.py test` prints for CANDIDATE, as the record has it now: a verdict's pass repeats it."""
+        record = json.loads((Path(post[2]) / "verification.json").read_text())
+        return "VERIFIED %s %s" % (cand, record.get("commit") or record.get("digest"))
+
+    def _orphaned_pass_board(self):
+        """A board whose verifier ran `test` on CANDIDATE and was then retired with nobody taking its place, @v2 still
+        on the roster: the pass it left is preserved and unposted."""
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        proj = Path(t.name).resolve()
+        (proj / "app.txt").write_text("ok")
+        board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Orphan", "detached_checks=off"))
+        post = [sys.executable, SCRIPTS / "board.py", board]
+        gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+        run(*post, "member", "w")
+        run(*post, "member", "v", "role=verifier")
+        run(*post, "member", "v2", "role=verifier")
+        run(*post, "ready", "w", text="done")
+        cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))["candidate"]
+        run(*gate, "test", cand, "v")  # passed, and the verdict never reached the board
+        run(*post, "member", "v", "killed=1")  # retired with no successor
+        return post, gate, cand
+
+    def test_a_successor_files_a_pass_preserved_from_the_verifier_it_replaced(self):
+        """The checks passed, their verifier was replaced before it posted the verdict, and `accept` wants that post: a
+        result nobody may file leaves the candidate unacceptable for good, so the successor carries it to its verdict."""
+        post, gate, cand = self._replaced_verifier_board(posted=False)
+        tested = run(*gate, "test", cand, "v2")
+        assert "already passed" in tested, tested
+        assert "nothing was re-run" in tested, tested
+        assert "the pass becomes yours" in tested, tested
+        run(*post, "verdict", "v2", text=passing(self._verified_line(post, cand)))
+        assert json.loads((Path(post[2]) / "verification.json").read_text())["verified_by"] == "v2"
+        run(*gate, "accept", cand)
+
+    def test_a_rejection_obsoleted_pass_leaves_its_successor_free_to_file_the_renewed_one(self):
+        """A verifier passed, rejected the candidate and passed it again on a retest, then was replaced: the only pass
+        post on the board precedes the rejection, so acceptance refuses it and the successor has to file the pass that
+        stands — it is not a reason to tell it nothing needs running."""
+        post, gate, cand = self._replaced_verifier_board(posted=True, blocked=True)
+        tested = run(*gate, "test", cand, "v2")
+        assert "already passed" in tested, tested
+        assert "the pass becomes yours" in tested, tested
+        run(*post, "verdict", "v2", text=passing(self._verified_line(post, cand)))
+        assert json.loads((Path(post[2]) / "verification.json").read_text())["verified_by"] == "v2"
+        run(*gate, "accept", cand)
+
+    def test_an_orphaned_pass_on_detached_checks_is_carried_by_a_verdict(self):
+        """A candidate whose checks ran detached cannot be `test`ed, so the orphan recovery there is a verdict on its
+        green checks: the board takes it and acceptance lands, rather than sending the verifier to a command that
+        refuses."""
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        proj = Path(t.name).resolve()
+        (proj / "app.txt").write_text("ok")
+        board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Detached", "detached_checks=off"))
+        post = [sys.executable, SCRIPTS / "board.py", board]
+        gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+        run(*post, "member", "w")
+        run(*post, "member", "v", "role=verifier")
+        run(*post, "member", "v2", "role=verifier")
+        run(*post, "ready", "w", text="done")
+        cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))["candidate"]
+        # Its checks ran detached and ended green for it, and the verifier that passed it never got its verdict posted.
+        record = json.loads((board / "verification.json").read_text())
+        record["check"] = {"state": "green", "token": os.urandom(16).hex(), "digest": record["digest"],
+                           "exact": record.get("exact"), "results": [], "reason": None}
+        record["verified_by"], record["verifier_active"] = "v", True
+        (board / "verification.json").write_text(json.dumps(record))
+        run(*post, "member", "v", "killed=1")  # retired with no successor
+        run(*post, "verdict", "v2", text=passing("VERIFIED %s %s" % (cand, record["digest"])))
+        assert json.loads((board / "verification.json").read_text())["verified_by"] == "v2"
+        run(*gate, "accept", cand)
+
+    def test_an_orphaned_pass_is_no_verdict_a_verifier_can_post(self):
+        """With nobody left to post the orphaned pass, another verifier files it only by running the checks: a verdict
+        alone is refused, so a pass is never taken for a result that verifier did not run."""
+        post, gate, cand = self._orphaned_pass_board()
+        run(*post, "verdict", "v2", text=passing(self._verified_line(post, cand)), ok=False)
+        assert json.loads((Path(post[2]) / "verification.json").read_text())["verified_by"] == "v", "a verdict alone took it"
+
+    def test_only_the_end_of_a_replacement_chain_claims_the_pass(self):
+        """A v -> v2 -> v3 chain: the pass belongs to the end of it, so a retirement in the middle does not hand it to
+        a verifier that is itself gone."""
+        post, gate, cand = self._replaced_verifier_board(posted=False)
+        run(*post, "replace", "v2", "v3")
+        carried = run(*gate, "test", cand, "v3")
+        assert "already passed" in carried, carried
+        assert "the pass becomes yours" in carried, carried
+        run(*post, "verdict", "v3", text=passing(self._verified_line(post, cand)))
+        assert json.loads((Path(post[2]) / "verification.json").read_text())["verified_by"] == "v3"
+        run(*gate, "accept", cand)
+
+    def test_a_pass_whose_verifier_left_with_no_successor_is_renewed_by_another(self):
+        """A verifier passed without posting its verdict and then left the roster with nobody taking its place: no
+        verdict acceptance would take can be posted at all, so another active verifier runs the checks and the pass it
+        records is the one acceptance reads."""
+        post, gate, cand = self._orphaned_pass_board()
+        tested = run(*gate, "test", cand, "v2")
+        assert "already passed" not in tested, tested
+        assert tested.splitlines()[-1].startswith("VERIFIED %s " % cand), tested
+        run(*post, "verdict", "v2", text=passing(tested.splitlines()[-1]))
+        run(*gate, "accept", cand)
+
+    def test_an_active_successor_keeps_the_pass_from_an_unrelated_verifier(self):
+        """The renewal above is for a pass nobody can file: while a successor the pass names is still on the roster,
+        another verifier is told nothing needs running, as it was."""
+        post, gate, cand = self._replaced_verifier_board(posted=False)
+        run(*post, "member", "v3", "role=verifier")
+        tested = run(*gate, "test", cand, "v3")
+        assert "already passed" in tested, tested
+        assert "Nothing was run" in tested, tested
+
+    def test_a_record_from_before_verifier_active_holds_while_its_verifier_does(self):
+        """The fallback's other direction: a record written before the field, whose verifier is still on the roster, is
+        the pass it was then, so another verifier is told nothing needs running rather than re-running the checks."""
+        post, gate, cand = self._replaced_verifier_board(legacy=True, posted=False, replace=False)
+        run(*post, "member", "v2", "role=verifier")
+        tested = run(*gate, "test", cand, "v2")
+        assert "already passed: @v verified it" in tested, tested
+        assert "Nothing was run" in tested, tested
+
+    def test_an_heir_that_carries_a_pass_is_bound_to_the_candidate_it_carries(self):
+        """The candidate comes with the pass: the heir's later verdict that names none answers the candidate it carries,
+        not the one on the table by then, so a pass another verifier gave that candidate survives it."""
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        proj = Path(t.name).resolve()
+        (proj / "app.txt").write_text("ok")
+        board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Heir", "detached_checks=off"))
+        post = [sys.executable, SCRIPTS / "board.py", board]
+        gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+        run(*post, "member", "w")
+        run(*post, "member", "v", "role=verifier")
+        run(*post, "member", "v3", "role=verifier")
+        run(*post, "ready", "w", text="done")
+        a = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))["candidate"]
+        run(*gate, "test", a, "v")  # passed, and the verdict never reached the board
+        run(*post, "replace", "v", "v2")  # v2 inherits the pass, and is told so
+        tested = run(*gate, "test", a, "v2")
+        assert "the pass becomes yours" in tested, tested
+        run(*post, "ready", "w", text="done again")
+        b = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))["candidate"]
+        assert b != a, (a, b)
+        run(*gate, "test", b, "v3")  # b passed, and its verdict has not been posted either
+        run(*post, "verdict", "v2", text=verdict("blocked", note="something I never tested"))
+        record = json.loads((board / "verification.json").read_text())
+        assert record["candidate"] == b, record
+        assert record["verified_by"] == "v3", "another candidate's pass was withdrawn"
+
+    def test_an_heir_whose_verdict_files_a_pass_over_a_changed_checkout_is_refused(self):
+        """The verdict route asks what the renewal asks: a pass whose isolated checkout filled its submodule in after it
+        was written is void, so the heir's passing verdict cannot claim it and acceptance never takes it."""
+        with tempfile.TemporaryDirectory() as t_sub, tempfile.TemporaryDirectory() as t:
+            library, proj = Path(t_sub).resolve(), Path(t).resolve()
+            self._init_git(library)
+            g = self._init_git(proj)
+            g("-c", "protocol.file.allow=always", "submodule", "add", str(library), "vendor/lib")
+            g("commit", "-m", "add the library")
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Moved", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
             run(*post, "member", "v", "role=verifier")
-            run(*post, "ready", "w", text="done")
-            cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))["candidate"]
-            run(*post, "verdict", "v", text=passing(run(*gate, "test", cand, "v").splitlines()[-1]))
-            # The pass of a retired verifier is one acceptance refuses: its successor runs the checks again, and its pass counts.
+            g("switch", "-c", "work")
+            (proj / "value").write_text("1")
+            g("add", "value")
+            g("commit", "-m", "change")
+            rev = g("rev-parse", "HEAD")
+            g("switch", "main")
+            g("submodule", "deinit", "-f", "vendor/lib")
+            run(*post, "ready", "w", rev, text="done")
+            prepared = json.loads(run(*gate, "prepare", "isolated", "--check", "test -s value"))
+            cand = prepared["candidate"]
+            line = run(*gate, "test", cand, "v").splitlines()[-1]  # passed, and the verdict never posted
+            subprocess.run(["git", "-C", prepared["path"], "-c", "protocol.file.allow=always", "submodule", "update",
+                            "--init", "vendor/lib"], check=True,
+                           capture_output=True)  # its exact checkout moves under the record
             run(*post, "replace", "v", "v2")
-            tested = run(*gate, "test", cand, "v2")
-            assert "Nothing was run" not in tested and tested.splitlines()[-1].startswith("VERIFIED %s " % cand), tested
-            run(*post, "verdict", "v2", text=passing(tested.splitlines()[-1]))
-            run(*gate, "accept", cand)
+            failed = subprocess.run([*post, *engine.asking(["verdict", "v2"])], input=passing(line), text=True,
+                                    capture_output=True)
+            assert failed.returncode != 0, failed.stdout
+            assert "that pass is void" in failed.stderr, failed.stderr
+            assert "checkout changed since it was prepared" in failed.stderr, failed.stderr
+            assert json.loads((board / "verification.json").read_text())["verified_by"] == "v", "the heir took the pass"
+
+    def test_an_heir_does_not_carry_a_pass_over_a_checkout_that_changed(self):
+        """`accept` re-reads the candidate's files, so a pass carried over a checkout that changed since the record was
+        written (an isolated submodule filled in, say) would be refused there: the heir is sent to re-run, not to post."""
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        proj = Path(t.name).resolve()
+        (proj / "app.txt").write_text("ok")
+        board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Changed", "detached_checks=off"))
+        post = [sys.executable, SCRIPTS / "board.py", board]
+        gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+        run(*post, "member", "w")
+        run(*post, "member", "v", "role=verifier")
+        run(*post, "ready", "w", text="done")
+        cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))["candidate"]
+        run(*gate, "test", cand, "v")  # passed, and the verdict never reached the board
+        record = json.loads((board / "verification.json").read_text())
+        record["exact"] = "0" * 64  # the checkout no longer holds what the pass was written from
+        (board / "verification.json").write_text(json.dumps(record))
+        run(*post, "replace", "v", "v2")
+        failed = subprocess.run([*gate, "test", cand, "v2"], text=True, capture_output=True)
+        assert failed.returncode != 0, failed.stdout
+        assert "the candidate's checkout changed since it was prepared" in failed.stderr, failed.stderr
+        assert "the pass becomes yours" not in failed.stdout, failed.stdout
+        assert json.loads((board / "verification.json").read_text())["verified_by"] == "v"
+
+    def test_a_legacy_verdict_already_filed_is_not_carried_by_its_successor(self):
+        """A pass filed as a `VERIFIED` line from before 0.4.12 is one acceptance still reads, so the verifier taking
+        its filer's place is not told the pass is its to file: it runs the checks again rather than posting a verdict
+        that moves the attribution of a result it never ran."""
+        post, gate, cand = self._replaced_verifier_board(posted=True, replace=False)
+        board = Path(post[2])
+        lines = (board / "board.jsonl").read_text().splitlines()
+        filed = json.loads(lines[-1])
+        assert (" VERIFIED %s " % cand) in filed["text"].split("\n")[0], filed
+        # as a post from before 0.4.12 recorded a verdict: no `outcome` and no `ask`, read by its line alone
+        filed = {key: filed[key] for key in ("seq", "agent", "text", "time", "to")}
+        (board / "board.jsonl").write_text("\n".join(lines[:-1] + [json.dumps(filed)]) + "\n")
+        run(*post, "replace", "v", "v2")
+        tested = run(*gate, "test", cand, "v2")
+        assert "already passed: @v verified it" in tested, tested
+        assert "the pass becomes yours" not in tested, tested
+        assert "Nothing was run" in tested, tested
+        assert json.loads((board / "verification.json").read_text())["verified_by"] == "v", "the heir took the pass"
+        run(*gate, "accept", cand)  # acceptance reads that same line, so the pass v filed stands
+
+    def test_a_pass_still_stands_for_the_verifier_that_was_replaced_after_giving_it(self):
+        """0.8.0: the pass records that its verifier was active when it gave it, so replacing that verifier afterwards
+        voids nothing: the successor's `test` declines, and `accept` takes the retired verifier's pass."""
+        post, gate, cand = self._replaced_verifier_board(legacy=False)
+        tested = run(*gate, "test", cand, "v2")
+        assert "already passed: @v verified it" in tested, tested
+        assert "Nothing was run" in tested, tested
+        run(*gate, "accept", cand)
+
+    def test_a_record_from_before_verifier_active_lets_the_successor_renew_the_pass(self):
+        """A record written before the field goes by the roster, as it did: its verifier left, so its successor runs the
+        checks again and its own pass is the one acceptance takes."""
+        post, gate, cand = self._replaced_verifier_board(legacy=True)
+        tested = run(*gate, "test", cand, "v2")
+        assert "Nothing was run" not in tested, tested
+        assert tested.splitlines()[-1].startswith("VERIFIED %s " % cand), tested
+        run(*post, "verdict", "v2", text=passing(tested.splitlines()[-1]))
+        run(*gate, "accept", cand)
 
     def test_a_worker_registered_after_prepare_holds_up_neither_accept_nor_commit(self):
         with tempfile.TemporaryDirectory() as t:
@@ -3234,7 +3496,8 @@ class VerifyRegressions(unittest.TestCase):
             # the line and the record are what they were: the attempt and the pass are all a test adds
             assert first.splitlines()[-1] == again.splitlines()[-1] == f"VERIFIED {cand['candidate']} {cand['digest']}", again
             tested = json.loads((board / "verification.json").read_text())
-            assert {k: v for k, v in tested.items() if k not in ("attempt", "verified_by")} == prepared
+            # the attempt and the pass are all a test adds, and that the pass's verifier was active when it gave it
+            assert {k: v for k, v in tested.items() if k not in ("attempt", "verified_by", "verifier_active")} == prepared
             assert tested["verified_by"] == "v" and len(tested["attempt"]) == 32
             # one log per attempt, the earlier one kept
             assert sorted(log.name for log in (board / "checks").iterdir()) == [
@@ -5195,8 +5458,13 @@ class LandingDataLoss(unittest.TestCase):
             assert refused.returncode and "changed since it was prepared" in refused.stderr, refused.stderr
             after = json.loads((board / "verification.json").read_text())
             assert after == before
-            # Acceptance reads every file too: the pass was earned on a checkout that is no longer the one there.
-            run(*post, "verdict", "v", text=passing(line))
+            # Acceptance reads every file too, and so does the verdict that would file the pass: a pass earned on a
+            # checkout that is no longer the one there is void, refused before it is posted.
+            unposted = subprocess.run([*post, *engine.asking(["verdict", "v"])], input=passing(line), text=True,
+                                      capture_output=True)
+            assert unposted.returncode, unposted.stdout
+            assert "that pass is void" in unposted.stderr, unposted.stderr
+            assert json.loads((board / "verification.json").read_text()) == before
             unaccepted = subprocess.run([*gate, "accept", made["candidate"]], capture_output=True, text=True)
             assert unaccepted.returncode and "changed since it was prepared" in unaccepted.stderr, unaccepted.stderr
             # Nor is it kept as the standing candidate: `test` refuses it, so a dispatch that kept it would ask for nothing.

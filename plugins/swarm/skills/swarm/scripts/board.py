@@ -2772,18 +2772,29 @@ def verified_pass(d, verifier, named):
 
 
 def claimed_pass(d, verifier, candidate):
-    """CANDIDATE as VERIFIER's pass would leave it, when its checks ran detached and passed (or it has none), or False."""
+    """CANDIDATE as VERIFIER's pass would leave it, when its checks ran detached and passed (or it has none), or when it
+    holds a preserved pass VERIFIER carries, or False. A verifier replaced between its test and its verdict files that
+    pass itself (`verify.pass_claims`): the result is its now, and no candidate is left with a pass nobody may post."""
     import verify  # late: verify.py imports this module
     check, named, by = candidate.get("check"), candidate.get("candidate"), candidate.get("verified_by")
     if isinstance(check, dict) and check.get("state") != "green":
         sys.exit("candidate %s's checks are %s: a pass needs them green for this candidate. Wait for the CANDIDATE post "
                  "that reports them green; report anything else as blocked or as a note." % (named, check.get("state")))
-    if by and verify.is_active_verifier(d, by):
-        sys.exit("candidate %s was already passed by @%s: post no verdict on it, only what your own review finds" % (named, by))
     green = isinstance(check, dict) and check.get("token") and check.get("digest") == candidate.get("digest")
-    if not (green or candidate.get("no_checks")) or not verify.is_active_verifier(d, verifier):
+    claimed = verify.pass_claims(d, candidate, verifier) if by else ""
+    # An orphaned pass has no verifier left to post its verdict. Where its checks ran detached and are green for this
+    # candidate, they are the evidence a `test` would add, so the verdict is all that is missing; a shared candidate's
+    # renewal is `test`'s to run, and this refusal names it.
+    carried = claimed == "heir" or (claimed == "orphan" and green)
+    if by and not carried:
+        if claimed == "orphan":
+            how = ("run test on it and post the pass it records" if "check" not in candidate else
+                   "prepare the candidate again so its checks test these files, then post your verdict")
+            sys.exit("candidate %s's pass has no verifier left to post it: %s" % (named, how))
+        sys.exit("candidate %s was already passed by @%s: post no verdict on it, only what your own review finds" % (named, by))
+    if not (green or candidate.get("no_checks") or carried) or not verify.is_active_verifier(d, verifier):
         return False
-    return {**candidate, "verified_by": verifier}
+    return {**candidate, "verified_by": verifier, "verifier_active": True}
 
 
 def stale_pass(d, candidate, closed=False):
@@ -2803,12 +2814,12 @@ def stale_pass(d, candidate, closed=False):
 
 def verifier_gone(d, candidate):
     """Why CANDIDATE's pass no longer holds when the verifier that gave it has left, or None: `accept` takes a pass
-    only from an active verifier (verify.is_active_verifier), so neither does anything that judges one here."""
+    only from a verifier active when it gave it (verify.pass_holds), so neither does anything that judges one here."""
     import verify  # late: verify.py imports this module
     by = candidate.get("verified_by")
-    if by and not verify.is_active_verifier(d, by):
-        return "@%s, who passed it, is no longer an active verifier, so `accept` takes no pass of its" % by.lstrip("@")
-    return None
+    if not by or verify.pass_holds(d, candidate):
+        return None
+    return "@%s, who passed it, is no longer an active verifier, so `accept` takes no pass of its" % by.lstrip("@")
 
 
 STALE_CHECK_S = 30
@@ -2861,8 +2872,10 @@ def void_pass(d, members, rejected_names=()):
     if (isinstance(candidate, dict) and candidate.get("partial") and rejected_names
             and not set(rejected_names) & held(candidate, members)):
         return
-    if isinstance(candidate, dict) and not candidate.get("accepted") and ("verified_by" in candidate or "attempt" in candidate):
+    if isinstance(candidate, dict) and not candidate.get("accepted") and (
+            "verified_by" in candidate or "verifier_active" in candidate or "attempt" in candidate):
         candidate.pop("verified_by", None)
+        candidate.pop("verifier_active", None)  # a record naming no verifier holds no flag either
         candidate.pop("attempt", None)
         atomic_write(path, json.dumps(candidate, indent=2))
 
