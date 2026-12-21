@@ -38,7 +38,8 @@ import os
 import re
 import shlex
 import shutil
-import subprocess
+# This rig's whole job is running git, tar, board.py and claude as processes: argv only, never a shell.
+import subprocess  # nosec B404
 import sys
 import time
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence
@@ -77,8 +78,8 @@ def sha256_bytes(data: bytes) -> str:
 def run(cmd: Sequence[str], cwd: Optional[str] = None, stdin: Optional[bytes] = None,
         timeout: Optional[float] = None, env: Optional[Dict[str, str]] = None) -> "CompletedProcess":
     """CMD as a finished process. Never raises on a non-zero exit: the caller names what a failure means."""
-    return subprocess.run(list(cmd), cwd=cwd, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          timeout=timeout, env=env)
+    return subprocess.run(list(cmd), cwd=cwd, input=stdin,  # nosec B603
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, env=env)
 
 
 def text(done: "CompletedProcess") -> str:
@@ -230,7 +231,9 @@ def live_session(checkout: str, plugin: str, args: argparse.Namespace, log: str)
     began = time.time()
     with open(log, "wb") as handle:
         try:
-            done = subprocess.run(cmd, cwd=checkout, stdout=handle, stderr=subprocess.STDOUT, timeout=args.timeout)
+            # The argv is built here; --claude-args adds only what the operator typed on the command line.
+            done = subprocess.run(cmd, cwd=checkout, stdout=handle,  # nosec B603
+                                  stderr=subprocess.STDOUT, timeout=args.timeout)
         except subprocess.TimeoutExpired:
             raise ReplayError("the session ran past %d s; its output is in %s" % (args.timeout, log)) from None
     if done.returncode != 0:
