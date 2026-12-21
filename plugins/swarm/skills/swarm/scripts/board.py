@@ -2780,16 +2780,19 @@ def claimed_pass(d, verifier, candidate):
     if isinstance(check, dict) and check.get("state") != "green":
         sys.exit("candidate %s's checks are %s: a pass needs them green for this candidate. Wait for the CANDIDATE post "
                  "that reports them green; report anything else as blocked or as a note." % (named, check.get("state")))
-    claimed = verify.pass_claims(d, candidate, verifier) if by else ""
-    if by and claimed != "heir":
-        # An orphaned pass has no verifier left to post its verdict: only running the checks here renews it, so a
-        # verdict alone never takes a result nobody re-verified.
-        if claimed == "orphan":
-            sys.exit("candidate %s's pass has no verifier left to post it: run test on it and post the pass it records"
-                     % named)
-        sys.exit("candidate %s was already passed by @%s: post no verdict on it, only what your own review finds" % (named, by))
     green = isinstance(check, dict) and check.get("token") and check.get("digest") == candidate.get("digest")
-    if not (green or candidate.get("no_checks") or claimed == "heir") or not verify.is_active_verifier(d, verifier):
+    claimed = verify.pass_claims(d, candidate, verifier) if by else ""
+    # An orphaned pass has no verifier left to post its verdict. Where its checks ran detached and are green for this
+    # candidate, they are the evidence a `test` would add, so the verdict is all that is missing; a shared candidate's
+    # renewal is `test`'s to run, and this refusal names it.
+    carried = claimed == "heir" or (claimed == "orphan" and green)
+    if by and not carried:
+        if claimed == "orphan":
+            how = ("run test on it and post the pass it records" if "check" not in candidate else
+                   "prepare the candidate again so its checks test these files, then post your verdict")
+            sys.exit("candidate %s's pass has no verifier left to post it: %s" % (named, how))
+        sys.exit("candidate %s was already passed by @%s: post no verdict on it, only what your own review finds" % (named, by))
+    if not (green or candidate.get("no_checks") or carried) or not verify.is_active_verifier(d, verifier):
         return False
     return {**candidate, "verified_by": verifier, "verifier_active": True}
 

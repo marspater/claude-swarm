@@ -624,6 +624,33 @@ class VerifyRegressions(unittest.TestCase):
         assert json.loads((Path(post[2]) / "verification.json").read_text())["verified_by"] == "v2"
         run(*gate, "accept", cand)
 
+    def test_an_orphaned_pass_on_detached_checks_is_carried_by_a_verdict(self):
+        """A candidate whose checks ran detached cannot be `test`ed, so the orphan recovery there is a verdict on its
+        green checks: the board takes it and acceptance lands, rather than sending the verifier to a command that
+        refuses."""
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        proj = Path(t.name).resolve()
+        (proj / "app.txt").write_text("ok")
+        board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Detached", "detached_checks=off"))
+        post = [sys.executable, SCRIPTS / "board.py", board]
+        gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+        run(*post, "member", "w")
+        run(*post, "member", "v", "role=verifier")
+        run(*post, "member", "v2", "role=verifier")
+        run(*post, "ready", "w", text="done")
+        cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))["candidate"]
+        # Its checks ran detached and ended green for it, and the verifier that passed it never got its verdict posted.
+        record = json.loads((board / "verification.json").read_text())
+        record["check"] = {"state": "green", "token": os.urandom(16).hex(), "digest": record["digest"],
+                           "exact": record.get("exact"), "results": [], "reason": None}
+        record["verified_by"], record["verifier_active"] = "v", True
+        (board / "verification.json").write_text(json.dumps(record))
+        run(*post, "member", "v", "killed=1")  # retired with no successor
+        run(*post, "verdict", "v2", text=passing("VERIFIED %s %s" % (cand, record["digest"])))
+        assert json.loads((board / "verification.json").read_text())["verified_by"] == "v2"
+        run(*gate, "accept", cand)
+
     def test_an_orphaned_pass_is_no_verdict_a_verifier_can_post(self):
         """With nobody left to post the orphaned pass, another verifier files it only by running the checks: a verdict
         alone is refused, so a pass is never taken for a result that verifier did not run."""
@@ -677,7 +704,8 @@ class VerifyRegressions(unittest.TestCase):
         voids nothing: the successor's `test` declines, and `accept` takes the retired verifier's pass."""
         post, gate, cand = self._replaced_verifier_board(legacy=False)
         tested = run(*gate, "test", cand, "v2")
-        assert "already passed: @v verified it" in tested and "Nothing was run" in tested, tested
+        assert "already passed: @v verified it" in tested, tested
+        assert "Nothing was run" in tested, tested
         run(*gate, "accept", cand)
 
     def test_a_record_from_before_verifier_active_lets_the_successor_renew_the_pass(self):
@@ -685,7 +713,8 @@ class VerifyRegressions(unittest.TestCase):
         checks again and its own pass is the one acceptance takes."""
         post, gate, cand = self._replaced_verifier_board(legacy=True)
         tested = run(*gate, "test", cand, "v2")
-        assert "Nothing was run" not in tested and tested.splitlines()[-1].startswith("VERIFIED %s " % cand), tested
+        assert "Nothing was run" not in tested, tested
+        assert tested.splitlines()[-1].startswith("VERIFIED %s " % cand), tested
         run(*post, "verdict", "v2", text=passing(tested.splitlines()[-1]))
         run(*gate, "accept", cand)
 
