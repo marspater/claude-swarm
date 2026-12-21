@@ -719,8 +719,10 @@ const TASK_TAIL = 2_000
 // the skill's text holds of them is replaced with a pointer to the command's own message, which holds them already.
 const ARGS_DEDUP = 2_000
 let commandArgs = ''
-// A conversation this long is worth a word before a run starts in it: about half of what the coordinator's last run averaged.
-const LONG_CONVERSATION = 120_000
+// A conversation this long is worth a word before a run starts in it. Four fifths of the compaction floor, so the word
+// always comes first and the briefs get written before a compaction can stand: a note at or above the floor would warn
+// about a conversation the run is already compacting (a diet.test.tsx case fails if it does).
+const LONG_CONVERSATION = Math.floor(HEAVY_CONVERSATION * 0.8)
 // Posts the coordinator has opened with `show`: the board still counts them unread, but it is not told of them again.
 const shownPosts = { through: 0, posts: new Set<number>() }
 // The posts `owed` counts, and whether all of them are routine (see ROUTINE_GRACE_MS).

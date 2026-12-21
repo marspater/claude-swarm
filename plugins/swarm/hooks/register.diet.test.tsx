@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import { owning, posts, settle } from './register.fixtures'
+import { owning, posts, settle, toolCall } from './register.fixtures'
 
 // A run at TOKENS whose board, usage and compaction these tests drive: the coordinator has read the brief, @inv1 is on
 // the team, every peek ends with the `next:` line board.py's attention block ends with, and COMPACT stands in for the
@@ -100,4 +100,15 @@ test('compaction #4: a failure that may pass never holds the idle wake back for 
   // The run is idle throughout, and the idle wake reaches the coordinator inside the cooldown, not after it.
   expect(run.seen.prompts.slice(before).some(text => text.includes('The run is idle'))).toBe(true)
   expect(run.stages.at(-1)).toEqual({ stage: 'not-owed', why: 'a compaction failed a moment ago' })
+})
+
+test('the long-conversation note comes before the compaction floor, never at or after it', async ($, on) => {
+  // One token under the floor: the note has to be shown here, or it arrives after the compaction it warns about.
+  const run = dietRun(on, { tokens: 99_999 })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  const made = await toolCall($, { tool: 'Bash', command: `python3 /p/board.py /project/.swarm init "Diet swarm"` })
+  expect(made.context?.join(' ')).toContain('already holds about')
+  await run.clock.advance(2000)
+  expect(run.stages.filter(one => one.stage === 'owed')).toEqual([])
+  expect(run.compactions).toEqual([])
 })
