@@ -2780,7 +2780,7 @@ def claimed_pass(d, verifier, candidate):
     if isinstance(check, dict) and check.get("state") != "green":
         sys.exit("candidate %s's checks are %s: a pass needs them green for this candidate. Wait for the CANDIDATE post "
                  "that reports them green; report anything else as blocked or as a note." % (named, check.get("state")))
-    carried = bool(by) and verify.pass_claims(d, candidate, verifier)
+    carried = bool(by) and bool(verify.pass_claims(d, candidate, verifier))
     if by and not carried:
         sys.exit("candidate %s was already passed by @%s: post no verdict on it, only what your own review finds" % (named, by))
     green = isinstance(check, dict) and check.get("token") and check.get("digest") == candidate.get("digest")

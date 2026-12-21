@@ -1475,26 +1475,54 @@ def pass_holds(run, candidate):
 
 
 def pass_claims(run, candidate, verifier):
-    """Whether VERIFIER may file CANDIDATE's preserved pass as its own: the pass holds and the verifier that gave it is
-    VERIFIER or one whose place VERIFIER took. A verifier replaced between its test and its verdict would otherwise
-    leave a pass nobody can post — the next one is told nothing needs running, and `accept` wants that verdict post."""
+    """How VERIFIER may file CANDIDATE's preserved pass as its own — "own", "heir" (it took the giver's place) or
+    "orphan" (the giver left with nobody to take its place) — or "" when it may not. A verifier replaced between its
+    test and its verdict would otherwise leave a pass nobody can post: the next one is told nothing needs running, and
+    `accept` wants that verdict post."""
     if not pass_holds(run, candidate):
-        return False
+        return ""
     by, who = candidate.get("verified_by"), verifier.lstrip("@").lower()
     if not by or by.lstrip("@").lower() == who:
-        return True
-    if pass_filed(run, candidate):  # a verdict already filed it: the successor has nothing left to post
-        return False
-    return successor(by.lstrip("@").lower(), load_state(run)["members"]) == who
+        return "own"
+    if pass_filed(run, candidate):  # a verdict acceptance would still take filed it: nothing left to post
+        return ""
+    heir = successor(by.lstrip("@").lower(), load_state(run)["members"])
+    if heir == who:
+        return "heir"
+    # Its verifier left the roster and so did whoever took its place: neither can post the verdict acceptance asks
+    # for, so another verifier on the roster renews the pass by running the checks itself.
+    if not is_active_verifier(run, by) and not is_active_verifier(run, heir):
+        return "orphan"
+    return ""
 
 
 def pass_filed(run, candidate):
-    """Whether a verdict post already filed CANDIDATE's recorded pass: `accept` takes a pass its verifier posted, so a
-    preserved result nobody has posted is the one a successor has to carry."""
+    """Whether a verdict acceptance would still take has filed CANDIDATE's recorded pass: `accept` reads only verdicts
+    past the newest input and the newest rejection, so an obsolete pass is no reason to keep the result from the
+    verifier that renews it."""
     by = candidate.get("verified_by")
     spec = (candidate.get("candidate"), candidate.get("commit") or candidate.get("digest"))
-    return any(p.get("outcome") == "pass" and p.get("agent") == by and (p.get("candidate"), p.get("digest")) == spec
-               for p in load(run, repair=False)[1])
+    state, posts = load(run, repair=False)
+    cutoff = verdict_cutoff(state, posts, candidate)
+    return any(p.get("outcome") == "pass" and p.get("agent") == by and p["seq"] > cutoff
+               and (p.get("candidate"), p.get("digest")) == spec
+               for p in posts)
+
+
+def verdict_cutoff(state, posts, candidate):
+    """The sequence a verdict on CANDIDATE must be past for acceptance to read it: the newest of its inputs and the
+    newest rejection of it (a verdict naming another candidate counts only when it replaced this one)."""
+    latest_input = max((seq for seq, _ in candidate.get("inputs", {}).values()), default=0)
+    latest_rejection = max(
+        (
+            p["seq"]
+            for p in posts
+            if verdict_word(p, state["members"]) in {"NOT PASSED", "NOT VERIFIED"}
+            and p.get("candidate") in (None, candidate.get("candidate"))  # a late verdict on a candidate this one replaced
+        ),
+        default=0,
+    )
+    return max(latest_input, latest_rejection)
 
 
 def passing_verifier(run, candidate):
@@ -3711,15 +3739,20 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
         if passed_by and passed_by != verifier and pass_holds(run, candidate):
             # Every verifier is sent the same candidate. A second test would take the pass from the verifier that
             # earned it before that one has posted its line, which the board then refuses as no longer its own.
-            if not pass_claims(run, candidate, verifier):
+            claimed = pass_claims(run, candidate, verifier)
+            if not claimed:
                 print(f"Candidate {identifier} already passed: @{passed_by} verified it, and nothing it holds has changed since. "
                       "Nothing was run. This is no result of yours: post no verdict on it, only what your own review finds")
                 return
-            # Its verifier was replaced before it posted the verdict: the result is preserved and this one carries it.
-            print(f"Candidate {identifier} already passed: @{passed_by} verified it and you hold its place, so nothing was "
-                  f"re-run. Post your verdict pass for {identifier} {candidate.get('commit') or candidate.get('digest')} "
-                  "yourself: the pass becomes yours")
-            return
+            if claimed == "heir":
+                # Its verifier was replaced before it posted the verdict: the result is preserved and this one carries it.
+                print(f"Candidate {identifier} already passed: @{passed_by} verified it and you hold its place, so nothing was "
+                      f"re-run. Post your verdict pass for {identifier} {candidate.get('commit') or candidate.get('digest')} "
+                      "yourself: the pass becomes yours")
+                return
+            # `orphan`: the verifier that gave the pass left with nobody to take its place, so no verdict acceptance
+            # would take can be posted. Fall through and run the checks here: the pass this verifier records is the one
+            # acceptance then reads.
         # Every file as it is while the checks run: the candidate's own digest reads a clean submodule of an isolated
         # checkout as its commit, so checks that filled one in, with files the landed commit will not bring, went unseen.
         symlinks = candidate.get("symlinks") or ()
@@ -4802,17 +4835,7 @@ def _accept_locked(run, project, identifier):
                          f"they approve it by typing /swarm-approve accept")
     verifier = candidate["verified_by"]
     expected_line = f"VERIFIED {identifier} {candidate.get('commit') or candidate.get('digest')}"
-    latest_input_seq = max((seq for seq, _ in candidate["inputs"].values()), default=0)
-    latest_rejection_seq = max(
-        (
-            p["seq"]
-            for p in posts
-            if verdict_word(p, state["members"]) in {"NOT PASSED", "NOT VERIFIED"}
-            and p.get("candidate") in (None, identifier)  # a late verdict on a candidate this one replaced
-        ),
-        default=0,
-    )
-    cutoff_seq = max(latest_input_seq, latest_rejection_seq)
+    cutoff_seq = verdict_cutoff(state, posts, candidate)
     # A verdict action's pass records the candidate and its commit or digest; an older post carried them as its line.
     if not any(
         p["seq"] > cutoff_seq
