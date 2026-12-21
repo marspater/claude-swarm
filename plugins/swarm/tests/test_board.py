@@ -3628,8 +3628,8 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "w", "id=agent-w")
         key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
         run(d, "account", "%064x" % 1, key, "1000", "user:1000,0,0,0,150000")
-        # A member's first step started its conversation: it had no cache of its own to lose.
-        assert "cold" not in board_events(d)[-1], board_events(d)[-1]
+        # A member's first step started its conversation: it had no cache of its own to lose, and the step says so.
+        assert board_events(d)[-1].get("cold") == 0, board_events(d)[-1]
         # Its own record says when it last stepped; 400 s of silence later, the cache is gone.
         path = os.path.join(d, "members.json")
         with open(path, encoding="utf-8") as f:
@@ -3639,12 +3639,92 @@ class BoardRegressions(unittest.TestCase):
             json.dump(state, f)
         run(d, "account", "%064x" % 2, key, "1000", "user:1000,0,0,0,150000")
         assert board_events(d)[-1].get("cold") == 1, board_events(d)[-1]
-        # A step a moment after the last one found the cache warm, and says nothing about being cold.
+        # A step a moment after the last one found the cache warm, and records that too, not a blank to infer from.
         run(d, "account", "%064x" % 3, key, "1000", "user:1000,0,0,0,150000")
-        assert "cold" not in board_events(d)[-1], board_events(d)[-1]
+        assert board_events(d)[-1].get("cold") == 0, board_events(d)[-1]
         mine = next(one for one in json.loads(run(self.swarm, "stats", "--json"))["runs"][0]["context_ledger"]
                     if one["member"] == "w")
         assert (mine["wakes"], mine["cold_wakes"], mine["reread_tax"]) == (3, 1, 150_000), mine
+
+    def test_an_advisor_charge_bills_on_its_own_conversation_not_the_members_clock(self):
+        d = self.init_run()
+        run(d, "member", "w", "id=agent-w")
+        key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
+        run(d, "account", "%064x" % 1, key, "1000", "user:1000,0,0,0,150000")
+        stepped = saved(d)["members"]["w"]["last_step_at"]
+        # An advisor answers in a conversation of its own: the member pays for it, and it is no step of the member's.
+        run(d, "account", "%064x" % 2, key, "2000", "advisor:2000,0,0,0,9000")
+        member = saved(d)["members"]["w"]
+        assert member["last_step_at"] == stepped, member
+        assert saved(d)["usage"]["tokens"][key] == 3000, saved(d)["usage"]["tokens"]
+        assert board_events(d)[-1]["wake"] == "advisor", board_events(d)[-1]
+        assert "cold" not in board_events(d)[-1], board_events(d)[-1]
+        # The clock the advisor left alone is what the next step measures: 400 s back from it, and it went cold.
+        path = os.path.join(d, "members.json")
+        with open(path, encoding="utf-8") as f:
+            state = json.load(f)
+        state["members"]["w"]["last_step_at"] = stepped - 400
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        run(d, "account", "%064x" % 3, key, "1000", "user:1000,0,0,0,150000")
+        assert board_events(d)[-1].get("cold") == 1, board_events(d)[-1]
+        mine = next(one for one in json.loads(run(self.swarm, "stats", "--json"))["runs"][0]["context_ledger"]
+                    if one["member"] == "w")
+        # Three charges, two steps: the advisor's answer is no wake of the member's.
+        assert (mine["wakes"], mine["cold_wakes"], mine["charged"]) == (2, 1, 2000), mine
+
+    def test_a_residual_end_report_bills_tokens_without_stepping(self):
+        d = self.init_run()
+        run(d, "member", "w", "id=agent-w")
+        key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
+        run(d, "account", "%064x" % 1, key, "1000", "user:1000,0,0,0,150000")
+        stepped = saved(d)["members"]["w"]["last_step_at"]
+        # A report ending in end=1 bills what earlier steps missed. It is no model response, so it is no step.
+        run(d, "account", "%064x" % 2, key, "500", "user:100,0,0,0,2000", "end=1")
+        member = saved(d)["members"]["w"]
+        assert member["last_step_at"] == stepped, member
+        assert saved(d)["usage"]["tokens"][key] == 1500, saved(d)["usage"]["tokens"]
+        assert board_events(d)[-1].get("end") is True, board_events(d)[-1]
+        assert "cold" not in board_events(d)[-1], board_events(d)[-1]
+        mine = next(one for one in json.loads(run(self.swarm, "stats", "--json"))["runs"][0]["context_ledger"]
+                    if one["member"] == "w")
+        assert (mine["wakes"], mine["charged"]) == (1, 1000), mine
+
+    def test_a_new_agent_address_starts_without_the_clock_it_inherited(self):
+        d = self.init_run()
+        run(d, "member", "w", "id=agent-1")
+        old = hashlib.sha256(b"swarm-agent:agent-1").hexdigest()
+        new = hashlib.sha256(b"swarm-agent:agent-2").hexdigest()
+        run(d, "account", "%064x" % 1, old, "1000", "user:1000,0,0,0,150000")
+        assert type(saved(d)["members"]["w"]["last_step_at"]) is int, saved(d)["members"]["w"]
+        # A member put on another agent starts fresh: what the agent that left read, held and last stepped is not its.
+        run(d, "member", "w", "id=agent-2")
+        member = saved(d)["members"]["w"]
+        assert "last_step_at" not in member, member
+        assert "held" not in member, member
+        # A late charge at the address it left is billed there and still claims no step of the new agent's.
+        run(d, "account", "%064x" % 2, old, "700", "user:700,0,0,0,9000")
+        member = saved(d)["members"]["w"]
+        assert "last_step_at" not in member, member
+        assert saved(d)["usage"]["tokens"][old] == 1700, saved(d)["usage"]["tokens"]
+        # Its first own step is no cold wake, and it is what starts the clock.
+        run(d, "account", "%064x" % 3, new, "1000", "user:1000,0,0,0,120000")
+        assert board_events(d)[-1].get("cold") == 0, board_events(d)[-1]
+        assert type(saved(d)["members"]["w"]["last_step_at"]) is int, saved(d)["members"]["w"]
+
+    def test_a_warm_step_stays_warm_whatever_its_cache_counts(self):
+        self.init_run()
+        sys.path.insert(0, os.path.dirname(BOARD))
+        import board  # noqa: E402
+        # A step whose report looks like a whole-context read, decided warm by the board: the decision is the figure.
+        warm = {"held": 150_000, "cache_read": 0, "cache_write": 140_000, "cold": 0}
+        assert board.cold_step(warm, 60) is False
+        assert board.cold_step(dict(warm, cold=1), 60) is True
+        # Only a record written before the field existed falls back to the counts, and this one reads cold.
+        assert board.cold_step({"held": 150_000, "cache_read": 0, "cache_write": 140_000}, 60) is True
+        text = run(self.swarm, "stats")
+        assert "over 300 s" in text, text
+        assert "under 300 s" not in text, text
 
     def test_a_roster_from_before_the_ledger_loads_with_safe_defaults(self):
         # A members.json written before 0.8.0 holds neither field: every reader takes the default instead of failing.
@@ -3666,7 +3746,7 @@ class BoardRegressions(unittest.TestCase):
         # The step marks the clock it wrote, and claims no re-read: there was no earlier step time to measure a gap from.
         assert "generation" not in members["w"], members["w"]
         assert type(members["w"]["last_step_at"]) is int, members["w"]
-        assert "cold" not in board_events(d)[-1], board_events(d)[-1]
+        assert board_events(d)[-1].get("cold") == 0, board_events(d)[-1]
         sys.path.insert(0, os.path.dirname(BOARD))
         import board  # noqa: E402
         assert board.member_generation(members["w"]) == 0

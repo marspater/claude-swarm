@@ -116,7 +116,7 @@ SPEND_SHARE, PAIR_SHARE = 1 / 2, 3 / 4  # of the run's tokens with three or more
 # so a long stretch of honest edits stays well under it. Each step re-reads the member's conversation, some 14,000
 # charged tokens at 100,000 held, so the token count catches heavy spinning earlier too.
 LOOP_STEPS, LOOP_TOKENS = 150, 750_000
-AGENT_STATE = ("wake_claim", "last_nudged_seq", "told", "delivered", "clipped", "tested", "held")  # what one agent read, was told and holds: not its successor's
+AGENT_STATE = ("wake_claim", "last_nudged_seq", "told", "delivered", "clipped", "tested", "held", "last_step_at")  # what one agent read, was told, holds and last stepped: not its successor's
 # No run is without a bound: one made with no budget named pauses here and the user is asked. Seen live: a run nobody
 # had capped spent 7.8M tokens before the user looked. Five members on a task of a few files use about this much.
 DEFAULT_BUDGET = 3_000_000
@@ -4923,10 +4923,17 @@ def account(d, args):
         # The member's own clock, read by `stats` to tell a wake that found its prompt cache warm from one that did not.
         stepped = state["members"].get(charged_member(state, actor))
         now = int(time.time())
+        # A turn moves the clock only when it is the member's own step on the address it runs under now. An advisor
+        # answered in a conversation of its own, an `end=` report bills what earlier steps missed without being one,
+        # and a charge that arrives at an address the member was restarted from belongs to the agent that left: all
+        # three bill their tokens and none of them says anything about the cache this member left behind.
+        own = isinstance(stepped, dict) and not end and (actor == COORDINATOR or actor == usage_key(stepped))
+        steps_here = own and not (detail and detail[1] == "advisor")
         # Whether this step found the cache gone, decided here off the roster field `last_step_at` alone and recorded
-        # on the step: the log then holds what the board decided, not a gap a later reader has to guess a TTL from.
-        cold = isinstance(stepped, dict) and cold_wake(stepped, now)
-        if isinstance(stepped, dict):
+        # on the step either way: the log then holds what the board decided, warm or cold, instead of a gap a later
+        # reader has to guess a TTL and a cache write from.
+        cold = steps_here and cold_wake(stepped, now)
+        if steps_here:
             stepped["last_step_at"] = now
         if detail:
             # Kept beside the weighted count, never in place of it: budgets and pauses read `tokens` alone.
@@ -5003,7 +5010,7 @@ def account(d, args):
         event(d, "step", actor=name, charged=int(count), **({"model": model} if model else {}), **(dict(zip(
             ("wake", "input", "cache_write", "cache_read", "output", "held"),
             (detail[1], *(int(n) if n else None for n in detail.groups()[1:])))) if detail else {}),
-            **({"tools": tools_detail} if tools_detail else {}), **({"cold": 1} if cold else {}),
+            **({"tools": tools_detail} if tools_detail else {}), **({"cold": 1 if cold else 0} if steps_here else {}),
             **({"end": True} if end else {}))
     print(json.dumps(result))
 
@@ -5135,11 +5142,12 @@ def verifier_starts(members):
 def member_steps(members, log):
     """Each step of a member of MEMBERS in LOG order: its name, the step, the seconds since that member's previous
     step (None when the log does not date them) and whether it is the member's first. An advisor's answer is its own
-    conversation rather than the member's, and an address the roster does not hold is no member of it: both are left
-    out. A member's first step started its conversation and found no cache to lose, so it is no cold wake."""
+    conversation rather than the member's, an `end=` report bills what earlier steps missed without being a step, and
+    an address the roster does not hold is no member of it: all three are left out. A member's first step started its
+    conversation and found no cache to lose, so it is no cold wake."""
     previous, steps = {}, []
     for ev in log:
-        if ev.get("kind") != "step" or ev.get("wake") == "advisor":
+        if ev.get("kind") != "step" or ev.get("wake") == "advisor" or ev.get("end"):
             continue
         name = ev.get("actor")
         if not isinstance(name, str) or name not in members:
@@ -5155,11 +5163,12 @@ def member_steps(members, log):
 def cold_step(ev, gap):
     """Whether EV had to read its whole context again at full input price instead of from the prompt cache.
 
-    A step of 0.8.0 on records the wake it was (`cold`), which `account` decides from the member's own `last_step_at`
-    (`cold_wake`) as it charges the step: the figure is the board's, never a later reader's guess. A step from before
-    that recorded nothing, and is read off the counts its report carries: a cache read of almost none of the context,
-    written back whole, is a cold prompt. An older step still reports no counts, so its gap from the member's own
-    previous step is all there is to read, and one past CACHE_TTL_SECONDS counts as cold.
+    A step of 0.8.0 on records which wake it was (`cold`, 1 or 0), decided by `account` from the member's own
+    `last_step_at` (`cold_wake`) as it charges the step: the figure is the board's, warm or cold, never a later
+    reader's guess. Only a step from before that field existed records nothing, and is read off the counts its report
+    carries: a cache read of almost none of the context, written back whole, is a cold prompt. An older step still
+    reports no counts, so its gap from the member's own previous step is all there is to read, and one past
+    CACHE_TTL_SECONDS counts as cold.
     """
     held = ev.get("held")
     if type(held) is not int or held <= 0:
@@ -5581,8 +5590,9 @@ def stats(root, args):
                 "-" if seconds is None else "%dh%02dm" % (seconds // 3600, seconds % 3600 // 60),
                 "-" if per_unit is None else f"{per_unit:,}", "-" if rework is None else "%d%%" % round(100 * rework)]
     printed(heads, (row_cells(row) for row in rows))
-    print("\ncontext ledger (a cold wake read its whole context again: under %d s after the member's last step, or a"
-          " cache read under %d%% of it written back whole):" % (CACHE_TTL_SECONDS, 100 * COLD_READ_SHARE))
+    print("\ncontext ledger (a cold wake read its whole context again: over %d s after the member's last step, or, on a"
+          " step written before the board recorded the decision, a cache read under %d%% of its context written back"
+          " whole):" % (CACHE_TTL_SECONDS, 100 * COLD_READ_SHARE))
     named = [(row["name"], one) for row in rows for one in row.get("context_ledger") or []]
     printed(("run", "member", "role", "wakes", "cold", "peak held", "avg held", "charged", "reread tax"),
             ([[run, one["member"], one["role"], str(one["wakes"]), str(one["cold_wakes"]),
