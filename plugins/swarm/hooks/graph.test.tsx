@@ -1050,3 +1050,35 @@ test('twenty-five members and five folded chains draw every mention inside SVG_L
     expect(svg).toContain(`w${index} · gen 3`)
   }
 })
+
+test('a chain whose successor is hidden stays whole rather than folding its members away', () => {
+  const roster: Swarm['members'] = [
+    { ...teamOf(['coordinator'])[0]!, status: 'working' },
+    ...chainOf('w', 4),
+  ]
+  const posts: Post[] = [{ seq: 1, agent: 'coordinator', to: ['w'], text: '@w', time: '' }]
+  const swarm = handoverSwarm(posts, roster)
+  // w-4 is hidden: the three left are each someone's predecessor, so none of them may stand for the others.
+  expect(visibleMembers(swarm, 1, new Set(['w-4'])).map(member => member.name)).toEqual(['coordinator', 'w', 'w-2', 'w-3'])
+  const graph = graphSvg(swarm, 1, new Set(['w-4']), false, true)
+  expect([...graph.matchAll(/<g class="node/g)]).toHaveLength(4)
+  expect(graph).not.toContain('gen ')
+  expect(graph).toContain('coordinator to w')
+})
+
+test('a replay that has not reached the live end of a chain draws the members it has', () => {
+  const roster: Swarm['members'] = [
+    { ...teamOf(['coordinator'])[0]!, status: 'working' },
+    ...chainOf('w', 4),
+  ]
+  const posts: Post[] = [1, 2, 3, 4].map(seq => ({
+    seq, agent: seq === 1 ? 'w' : `w-${seq}`, to: ['coordinator'], text: '@coordinator', time: '',
+  }))
+  const swarm = handoverSwarm(posts, roster)
+  // A cursor before w-4's own post: the three retired members took part, their successor has not yet.
+  expect(visibleMembers(swarm, 3, new Set(), false).map(member => member.name)).toEqual(['coordinator', 'w', 'w-2', 'w-3'])
+  const graph = graphSvg(swarm, 3, new Set(), false, false)
+  expect([...graph.matchAll(/<g class="node/g)]).toHaveLength(4)
+  expect(graph).not.toContain('gen ')
+  expect(graph).toContain('w-3 to coordinator')
+})

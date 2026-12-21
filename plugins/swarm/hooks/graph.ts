@@ -122,8 +122,8 @@ function successorsOf(byName: ReadonlyMap<string, Swarm['members'][number]>, sta
 /**
  * MEMBERS with every replacement chain of CHAIN_FOLD retired members or more folded into the one member standing
  * in its place: `w2` replaced by `w2-2` replaced by `w2-3` replaced by `w2-4` draws as `w2-4` alone, and an edge
- * to any of the four points at it. A live member is never folded away, and the roster order of what is left is
- * the one it arrived in.
+ * to any of the four points at it. A live member is never folded away, the roster order of what is left is the
+ * one it arrived in, and a chain whose last shown member still has a successor outside MEMBERS is left whole.
  */
 export function collapseChains(members: Swarm['members']): Folded {
   const byName = new Map(members.map(member => [member.name, member] as const))
@@ -136,8 +136,12 @@ export function collapseChains(members: Swarm['members']): Folded {
   for (const member of members) {
     if (replaced.has(member.name)) continue
     const chain = successorsOf(byName, member)
-    const retired = chain.filter(one => one.replaced_by !== undefined)
     const node = chain.at(-1) ?? member
+    // The chain runs on past the members the graph was given: a hidden successor, or a replay that has not
+    // reached it yet. The one who stands in the place is then not among them, and folding would take every
+    // member it selected out of the drawing and put no one back.
+    if (node.replaced_by !== undefined) continue
+    const retired = chain.filter(one => one.replaced_by !== undefined)
     if (retired.length < CHAIN_FOLD) continue
     chains.set(node.name, { root: member.name, retired: retired.map(one => one.name) })
     for (const one of retired) {
