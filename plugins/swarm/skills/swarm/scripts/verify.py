@@ -1391,9 +1391,14 @@ def check_hygiene(run, root, base, commit, recorded, skip, allowed=()):
 
 
 def check_current(run, candidate, *, allow_closed=False):
-    """Raise unless a passing candidate still describes the reports and the sources it ran on."""
+    """Raise unless a passing candidate still describes the reports and the sources it ran on: the one question the
+    verdict route (`stale_pass`), acceptance and `test`'s renewal all ask of a pass."""
     if not candidate.get("accepted"):
-        return check_inputs(run, candidate)
+        check_inputs(run, candidate)
+        if not exact_holds(candidate):
+            raise ValueError("the candidate's checkout changed since it was prepared (a submodule filled in or emptied?); "
+                             "prepare and test a new candidate")
+        return None
     # Accepted: its checkout may be gone, and the project itself now holds what was tested.
     project = Path(candidate["project"])
     recorded = inputs(run, candidate["mode"], subset_of(candidate), allow_closed=allow_closed, among=candidate.get("members"))
@@ -4840,12 +4845,7 @@ def _accept_locked(run, project, identifier):
             print(landing(run, project, identifier))
         return candidate, None, "", True
     passing_verifier(run, candidate)
-    check_inputs(run, candidate)
-    exact = candidate.get("exact")  # every file, as `test` read it; a record from before it was kept has none
-    if exact is not None and source_digest(Path(candidate["path"]), skip_untracked=candidate.get("symlinks") or (),
-                                           link_from=candidate.get("project")) != exact:
-        raise ValueError("the candidate's checkout changed since it was prepared (a submodule filled in or emptied?); "
-                         "prepare and test a new candidate")
+    check_current(run, candidate)  # its inputs, and the exact checkout `test` read, as the verdict route asks too
     state, posts = load(run)
     if accept_policy(state) == "user" and (state.get("approved") or {}).get("accept") != identifier:
         raise ValueError(f"accept is the user's under this run's policy: tell them candidate {identifier} passed; "

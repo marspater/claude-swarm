@@ -727,6 +727,42 @@ class VerifyRegressions(unittest.TestCase):
         assert record["candidate"] == b, record
         assert record["verified_by"] == "v3", "another candidate's pass was withdrawn"
 
+    def test_an_heir_whose_verdict_files_a_pass_over_a_changed_checkout_is_refused(self):
+        """The verdict route asks what the renewal asks: a pass whose isolated checkout filled its submodule in after it
+        was written is void, so the heir's passing verdict cannot claim it and acceptance never takes it."""
+        with tempfile.TemporaryDirectory() as t_sub, tempfile.TemporaryDirectory() as t:
+            library, proj = Path(t_sub).resolve(), Path(t).resolve()
+            self._init_git(library)
+            g = self._init_git(proj)
+            g("-c", "protocol.file.allow=always", "submodule", "add", str(library), "vendor/lib")
+            g("commit", "-m", "add the library")
+            board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Moved", "detached_checks=off"))
+            post = [sys.executable, SCRIPTS / "board.py", board]
+            gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+            run(*post, "member", "w")
+            run(*post, "member", "v", "role=verifier")
+            g("switch", "-c", "work")
+            (proj / "value").write_text("1")
+            g("add", "value")
+            g("commit", "-m", "change")
+            rev = g("rev-parse", "HEAD")
+            g("switch", "main")
+            g("submodule", "deinit", "-f", "vendor/lib")
+            run(*post, "ready", "w", rev, text="done")
+            prepared = json.loads(run(*gate, "prepare", "isolated", "--check", "test -s value"))
+            cand = prepared["candidate"]
+            line = run(*gate, "test", cand, "v").splitlines()[-1]  # passed, and the verdict never posted
+            subprocess.run(["git", "-C", prepared["path"], "-c", "protocol.file.allow=always", "submodule", "update",
+                            "--init", "vendor/lib"], check=True,
+                           capture_output=True)  # its exact checkout moves under the record
+            run(*post, "replace", "v", "v2")
+            failed = subprocess.run([*post, *engine.asking(["verdict", "v2"])], input=passing(line), text=True,
+                                    capture_output=True)
+            assert failed.returncode != 0, failed.stdout
+            assert "that pass is void" in failed.stderr, failed.stderr
+            assert "checkout changed since it was prepared" in failed.stderr, failed.stderr
+            assert json.loads((board / "verification.json").read_text())["verified_by"] == "v", "the heir took the pass"
+
     def test_an_heir_does_not_carry_a_pass_over_a_checkout_that_changed(self):
         """`accept` re-reads the candidate's files, so a pass carried over a checkout that changed since the record was
         written (an isolated submodule filled in, say) would be refused there: the heir is sent to re-run, not to post."""
@@ -5402,8 +5438,13 @@ class LandingDataLoss(unittest.TestCase):
             assert refused.returncode and "changed since it was prepared" in refused.stderr, refused.stderr
             after = json.loads((board / "verification.json").read_text())
             assert after == before
-            # Acceptance reads every file too: the pass was earned on a checkout that is no longer the one there.
-            run(*post, "verdict", "v", text=passing(line))
+            # Acceptance reads every file too, and so does the verdict that would file the pass: a pass earned on a
+            # checkout that is no longer the one there is void, refused before it is posted.
+            unposted = subprocess.run([*post, *engine.asking(["verdict", "v"])], input=passing(line), text=True,
+                                      capture_output=True)
+            assert unposted.returncode, unposted.stdout
+            assert "that pass is void" in unposted.stderr, unposted.stderr
+            assert json.loads((board / "verification.json").read_text()) == before
             unaccepted = subprocess.run([*gate, "accept", made["candidate"]], capture_output=True, text=True)
             assert unaccepted.returncode and "changed since it was prepared" in unaccepted.stderr, unaccepted.stderr
             # Nor is it kept as the standing candidate: `test` refuses it, so a dispatch that kept it would ask for nothing.
