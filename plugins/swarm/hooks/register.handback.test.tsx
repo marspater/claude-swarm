@@ -728,14 +728,14 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   await clock.advance(2000)
   expect(attentionCalls).toBe(attentionBefore)
 
-  // The coordinator's conversation is compacted by the hooks once the team is deployed: at 120k the first time, and
-  // again only when it has grown back to 180k. The summary keeps coordinating the same run.
+  // The coordinator's conversation is compacted by the hooks once the team is deployed: past 100k the first time, and
+  // again only when it has grown back past it. The summary keeps coordinating the same run.
   const endTurn = async (turnId: string) => {
     await $.turn.start({ text: 'coord turn', turnId })
     await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId })
     await clock.advance(10)
   }
-  contextTokens = 110_000
+  contextTokens = 90_000
   await endTurn('ct-light')
   expect(compactions).toEqual([])
   // An idle coordinator is compacted from the poll as well: no turn has to end at the right moment.
@@ -747,13 +747,13 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   expect(compactions[0]).toContain('the board is the memory of this run')
   // each stage is in the run's debug log: a run that was never compacted says why
   // every decision is there with its reason, once per change of it: asked from the first poll on and for seconds after, one line says so
-  expect(stages.filter(one => one.why === 'the conversation is under the threshold')).toEqual([{ stage: 'not-owed', why: 'the conversation is under the threshold', held: 10_000, least: 180_000 }])
-  expect(stages.slice(-2)).toEqual([{ stage: 'owed', held: 190_000, least: 180_000 }, { stage: 'done', route: 'session' }])
+  expect(stages.filter(one => one.why === 'the conversation is under the threshold')).toEqual([{ stage: 'not-owed', why: 'the conversation is under the threshold', held: 10_000, least: 100_000 }])
+  expect(stages.slice(-2)).toEqual([{ stage: 'owed', held: 190_000, least: 100_000 }, { stage: 'done', route: 'session' }])
   // one that stays long is not compacted again until a turn of the coordinator's has ended
   contextTokens = 190_000
   await clock.advance(4000)
   expect(compactions.length).toBe(1)
-  contextTokens = 130_000
+  contextTokens = 90_000
   await endTurn('ct-same')
   expect(compactions.length).toBe(1)
   contextTokens = 190_000
@@ -762,12 +762,12 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   // a usage the host could not give is no figure of zero: it says so
   usageFails = true
   await endTurn('ct-unread')
-  expect(stages.at(-1)).toEqual({ stage: 'not-owed', why: 'the usage could not be read', least: 180_000 })
+  expect(stages.at(-1)).toEqual({ stage: 'not-owed', why: 'the usage could not be read', least: 100_000 })
   usageFails = false
   // a host that names no figure says so
   contextTokens = 0
   await endTurn('ct-blind')
-  expect(stages.at(-1)).toEqual({ stage: 'not-owed', why: 'the host named no context figure', held: 0, least: 180_000 })
+  expect(stages.at(-1)).toEqual({ stage: 'not-owed', why: 'the host named no context figure', held: 0, least: 100_000 })
   // one the host refuses every time, and that the /compact command does not compact either (this host's command
   // answers without one and raises no event), may pass: asked once more after a pause, then said once more with the
   // reason, and not asked again in this session
@@ -784,7 +784,7 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   expect(seen.toasts.filter(text => text.includes('could not be compacted')).at(-1)).toMatch(/^Swarm: the coordinator's conversation could not be compacted \(.+\)\. Swarm does not ask again in this session: run \/compact between turns, and every later wake reads less\.$/)
   expect(stages.findLast(one => one.stage === 'failed')).toEqual({ stage: 'failed', route: 'command', why: noEvent, failure: 'temporary', stopped: true })
   isRefused = false
-  contextTokens = 130_000
+  contextTokens = 90_000
   await endTurn('ct-again')
   expect(compactions.length).toBe(2)
   expect(stages.at(-1)).toEqual({ stage: 'not-owed', why: 'compaction failed in this session' })
@@ -2903,7 +2903,7 @@ test('a poll while the run\'s compaction is under way says nothing more of it', 
   compacting.open()
   await clock.settle()
   expect(stages.filter(line => line.why === 'one is owed already')).toEqual([])
-  expect(stages.filter(line => line.stage !== 'not-owed')).toEqual([{ stage: 'owed', held: 190_000, least: 180_000 }, { stage: 'done', route: 'session' }])
+  expect(stages.filter(line => line.stage !== 'not-owed')).toEqual([{ stage: 'owed', held: 190_000, least: 100_000 }, { stage: 'done', route: 'session' }])
 })
 
 test('a long conversation is compacted before any member starts once each has its own brief on the board, and not on a shared one', async ($, on) => {
@@ -2917,7 +2917,7 @@ test('a long conversation is compacted before any member starts once each has it
   list.push({ agent: 'coordinator', to: ['inv1'], text: '@inv1 trace the stale cache', ask: false, brief: 'inv1' })
   await clock.advance(2000)
   await clock.settle()
-  expect(stages.filter(line => line.stage !== 'not-owed')).toEqual([{ stage: 'owed', held: 190_000, least: 180_000 }, { stage: 'done', route: 'session' }])
+  expect(stages.filter(line => line.stage !== 'not-owed')).toEqual([{ stage: 'owed', held: 190_000, least: 100_000 }, { stage: 'done', route: 'session' }])
 })
 
 for (const works of [true, false]) test(`a compaction the session's own call cannot make is asked by the /compact command (${works ? 'which compacts' : 'which fails, and is not asked again'})`, async ($, on) => {

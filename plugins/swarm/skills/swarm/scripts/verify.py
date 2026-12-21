@@ -1537,10 +1537,20 @@ def files_pass(post, members, verifier, candidate):
     return bool(re.search(rf"(?<!\w){re.escape(line)}(?!\w)", post["text"].split("\n")[0]))
 
 
+def input_seq(value):
+    """The sequence of one recorded input: `[seq, revision]` as `prepare` writes it, or a bare number from a record
+    written before the revision was kept."""
+    if isinstance(value, (list, tuple)) and value and isinstance(value[0], int):
+        return value[0]
+    return value if isinstance(value, int) else 0
+
+
 def verdict_cutoff(state, posts, candidate):
     """The sequence a verdict on CANDIDATE must be past for acceptance to read it: the newest of its inputs and the
-    newest rejection of it (a verdict naming another candidate counts only when it replaced this one)."""
-    latest_input = max((seq for seq, _ in candidate.get("inputs", {}).values()), default=0)
+    newest rejection of it (a verdict naming another candidate counts only when it replaced this one). The inputs are
+    `{file: [seq, revision]}` pairs, so each one's own sequence decides; a pair read as no input at all would let an
+    accept through before the READY that asked for it."""
+    latest_input = max([input_seq(value) for value in candidate.get("inputs", {}).values()] or [0])
     latest_rejection = max(
         (
             p["seq"]
@@ -4863,6 +4873,8 @@ def _accept_locked(run, project, identifier):
         raise ValueError(f"accept is the user's under this run's policy: tell them candidate {identifier} passed; "
                          f"they approve it by typing /swarm-approve accept")
     verifier = candidate["verified_by"]
+    # `files_pass` is the one matcher for the post this takes: `attention` recommends an accept by the same call, so
+    # the report and this cannot disagree about which VERIFIED line lands the candidate.
     expected_line = f"VERIFIED {identifier} {candidate.get('commit') or candidate.get('digest')}"
     cutoff_seq = verdict_cutoff(state, posts, candidate)
     if not any(p["seq"] > cutoff_seq and files_pass(p, state["members"], verifier, candidate) for p in posts):

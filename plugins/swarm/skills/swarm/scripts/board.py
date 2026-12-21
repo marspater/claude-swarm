@@ -56,7 +56,7 @@ last_read_seq,last_nudged_seq,wake_claim,told,killed,replaced_by,retired_at,stoo
 delivered,clipped}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
 `read` has shown it in full ("clipped" those it could show only in part); "ceiling" marks a read-only member whose context
-reached CONTEXT_STOP, and "why" says why a member was retired. A run's "policy" {"detached_checks": "on"|"off"} says where the plan's checks run (no policy, as before 0.5.0, is off;
+reached CONTEXT_STOP, and "why" says why a member was retired. A run's "policy" {"detached_checks": "on"|"off", "compact_at": TOKENS|"", ...} says where the plan's checks run (no policy, as before 0.5.0, is off),
 a candidate's "check" in verification.json is their outcome). A run's "killed" is the reason `kill` closed it, and
 "partial" {"reason","gaps":[[name,seq]]} what `close --partial` closed it with. A verdict records "outcome", "candidate",
 "rejects", "raised" [{id,evidence,revision,cause}], "rulings" {id: resolved|open}, "findings" (the ids it gave), and a fail "survived"
@@ -375,6 +375,9 @@ USAGE = __doc__.split("\n\n")[1]
 
 
 EVENTS_FILE = "events.jsonl"
+# The wake decisions already written to the log above, so a poll that reads the same ones again writes no line twice.
+SUPPRESSED_FILE = ".wake-suppressed"
+SUPPRESSED_EVENTS = 50  # ledger lines one poll writes at most: a longer backlog catches up on the polls after it
 # Commands polled or run many times a second by the pane, and the ones that record their own, richer event.
 UNLOGGED = {"tail", "wake", "show", "status", "plan", "attention", "account", "event", "locate", "agent-run", "restore"}
 # Their arguments are binding keys, claim tokens and agent addresses: the command is logged, its arguments are not.
@@ -665,8 +668,16 @@ POLICY = {
     "handover": (("on", "off"), "on", "off"),
     "context_cap": (None, "", ""),
     "milestone_compact": (("on", "off"), "off", "off"),
+    # The context the hooks compact the coordinator's conversation at, when the model's window allows no lower one: unset
+    # reads as their own floor (hooks/register.tsx HEAVY_CONVERSATION), so a run may raise it and no run need set it.
+    "compact_at": (None, "", ""),
 }
 CONTEXT_CAP = re.compile(r"[1-9]\d{4,6}", re.ASCII)
+# The policy keys that hold a token figure, written as the count or "" for none. Mirrors hooks/roster.ts TOKEN_POLICY.
+TOKEN_POLICY = ("context_cap", "compact_at")
+# The lowest `compact_at` a run may name: a coordinator holds more than this straight after a compaction, so a lower
+# trigger owes a new one at every turn end and the diet becomes a loop. Mirrors hooks/roster.ts COMPACT_FLOOR.
+COMPACT_FLOOR = 50000
 INIT_ONLY_POLICY = {"accept", "close"}
 POLICY_ARG = re.compile(r"(%s)=(\S*)" % "|".join(POLICY))
 POLICY_TAIL = re.compile(r"(?<!\S)(%s)=(\S*)\Z" % "|".join(POLICY))
@@ -685,8 +696,9 @@ GATE_PASSED = "green"
 RERUNNABLE = ("timeout", "infrastructure")
 FAILING = ("exit", "signal", "output-limit", "failing-before")  # a result that is a code failure, as verify.py records it
 # A route whose post the coordinator reads when it next acts, and is not woken for: the failure is the start commit's,
-# not the candidate's, so a turn spent on it decides nothing (seen live: 135k tokens to learn that).
-NO_WAKE_ROUTES = ("failing-before",)
+# not the candidate's, so a turn spent on it decides nothing (seen live: 135k tokens to learn that), and one the engine
+# gave to the worker it belongs to (one-owner) was already woken there, so the coordinator has no ruling to make.
+NO_WAKE_ROUTES = ("failing-before", "one-owner")
 
 
 def start_note(entry):
@@ -725,10 +737,26 @@ def policy_of(state):
     return resolved
 
 
+def below_compact_floor(key, val):
+    """Whether VAL, a token count for KEY, sits under the floor `compact_at` keeps (`COMPACT_FLOOR`)."""
+    return key == "compact_at" and int(val) < COMPACT_FLOOR
+
+
+def token_policy_value(command, key, val):
+    """VAL for token policy KEY as COMMAND (`init` or `limit`) takes it: `off` clears it ("" at init, None at limit), a
+    count out of range or under the key's floor is refused by name, and only `compact_at` keeps a floor."""
+    if val == "off":
+        return "" if command == "init" else None
+    if not CONTEXT_CAP.fullmatch(val) or below_compact_floor(key, val):
+        sys.exit("%s: %s is a token count of %d to 9999999, or off"
+                 % (command, key, COMPACT_FLOOR if key == "compact_at" else 10000))
+    return val
+
+
 def policy_value(key, allowed, legacy, val):
     """Stored VAL for policy KEY when valid, else LEGACY."""
-    if key == "context_cap":
-        valid = isinstance(val, str) and CONTEXT_CAP.fullmatch(val)
+    if key in TOKEN_POLICY:
+        valid = isinstance(val, str) and bool(CONTEXT_CAP.fullmatch(val)) and not below_compact_floor(key, val)
     elif allowed is None:
         valid = isinstance(val, str)
     else:
@@ -1237,23 +1265,68 @@ def post_wake(occasion, policy):
     if post.get("milestone"):
         return "milestone"
     if post.get("check"):
-        if post.get("route") in NO_WAKE_ROUTES:
+        route = post.get("route")
+        # A check the start commit fails belongs to no worker: nobody is given a turn for it. One the board routed to
+        # its owner is that owner's wake only while the owner can take it, and the coordinator's otherwise — the rule
+        # the verdict side reads (`fail_owned`), which is why a paused, held or exhausted owner wakes the coordinator.
+        if route == "failing-before" or (route == "one-owner" and occasion.get("rejects_ready")):
             return None
-        return "route" if post.get("route") else "check"
+        return "route" if route else "check"
     if post.get("ask") is True:
         return None if post.get("granted") is True else "unread"
     if "ask" not in post or post.get("notice"):
         return "unread"
     if post.get("outcome"):
-        return outcome_wake(post, policy)
+        return outcome_wake(post, occasion, policy)
     return kind_wake(post, occasion, policy)
 
 
-def outcome_wake(post, policy):
-    """post_wake for a verdict: a full PASS waits under preapproved accept."""
-    if post.get("outcome") == "pass" and policy.get("accept") == "preapproved" and post.get("partial") is not True:
+def outcome_wake(post, occasion, policy):
+    """post_wake for a verdict: a full PASS of an isolated candidate waits under preapproved accept, since accepting one
+    lands it without a turn, and a FAIL whose defects are all its rejected workers' own work, with a plan standing to
+    route the rework, is already their wake.
+
+    A shared candidate's acceptance leaves its commit owed (`commit_owed`) — the acceptance prints the command and
+    nothing runs it — so its PASS wakes the coordinator for the turn that commits. Suppressing that wake is the stall
+    this rule once shipped without the engine-owned commit that would have made it safe."""
+    if (post.get("outcome") == "pass" and policy.get("accept") == "preapproved"
+            and post.get("partial") is not True and post.get("mode") == "isolated"):
+        return None
+    if post.get("outcome") == "fail" and fail_owned(post, occasion.get("plan"), occasion.get("rejects_ready")):
         return None
     return "unread"
+
+
+def fail_owned(post, plan, rejects_ready):
+    """Whether POST is a FAIL every finding of which belongs to a worker it rejects and addressed: those workers were
+    woken with the verdict itself, so the coordinator has nothing to decide and a turn would only relay it.
+
+    A plan standing matters: with no milestone to route the rework, the coordinator's own judgement is what starts it.
+    Every finding must name a cause a rejected worker's own change explains (`OWN_WORK_CAUSES`): a seam, an integration,
+    a design or a spec miss is not that worker's to settle, and a finding recorded before causes existed cannot be read
+    as owned. A ruling kept `open` is a worker's dispute over a defect. Fails closed: anything it cannot read as owned
+    wakes the coordinator, as before."""
+    rejects = post.get("rejects")
+    raised = post.get("raised")
+    named = post.get("to")
+    if not plan or not isinstance(rejects, list) or not rejects:
+        return False
+    if not isinstance(raised, list) or not raised:
+        return False
+    if not isinstance(named, list) or not all(name in named for name in rejects):
+        return False
+    # A verdict nobody can act on is no wake: waking the rejected worker is the whole of this verdict's arrival only
+    # when that worker can take a turn. At its ceiling, paused or retired with nothing in its place it cannot, and a
+    # suppressed wake would leave the rework to nobody at all.
+    if not rejects_ready:
+        return False
+    if any(not isinstance(entry, dict) or entry.get("cause") not in OWN_WORK_CAUSES for entry in raised):
+        return False
+    rulings = post.get("rulings")
+    if rulings is None:  # a verdict that named no ruling has none open
+        return True
+    # A rulings field nobody can read as a mapping is read as open, as the hooks read it: fail closed.
+    return isinstance(rulings, dict) and "open" not in rulings.values()
 
 
 def kind_wake(post, occasion, policy):
@@ -1275,10 +1348,19 @@ def kind_wake(post, occasion, policy):
 
 
 def ready_wake(post, occasion, policy):
-    """kind_wake for a READY: it wakes when it leaves scope uncovered, owes a prepare, or is a ceiling's or a consult's."""
+    """kind_wake for a READY: it wakes when it leaves scope uncovered, owes a prepare, or is a ceiling's or a consult's.
+    An uncovered piece the run has a successor for wakes nobody here (`occasion["successor"]`): the member registered in
+    that place can take a turn, so the piece is carried without a decision. With no such successor an uncovered piece
+    nobody else would pick up is the coordinator's — a wake that fires needlessly costs one turn, one that hides a piece
+    costs the run."""
     uncovered = post.get("uncovered")
-    if occasion.get("ceiling") or occasion.get("consult") or (isinstance(uncovered, list) and len(uncovered) > 0) or post.get("owes_prepare") is True or policy.get("wake_on_ready") == "on":
+    if occasion.get("ceiling") or occasion.get("consult") or post.get("owes_prepare") is True:
         return "unread"
+    # A run that asked to be woken on every READY is woken on this one too: its own setting outranks the branch below.
+    if policy.get("wake_on_ready") == "on":
+        return "unread"
+    if isinstance(uncovered, list) and uncovered:
+        return None if occasion.get("successor") is True else "unread"
     return None
 
 
@@ -1288,9 +1370,12 @@ def turn_end_wake(occasion, policy):
     return "member" if occasion.get("handback") else None
 
 
-def ready_to_accept(d):
-    """The candidate id on verification.json if it is ready to accept right now, else None."""
-    table = table_of(d)
+def ready_to_accept(d, posts, members, table=None):
+    """The candidate id on verification.json (TABLE, when the caller already read it) if it is ready to accept right
+    now, else None. A pass recorded by `verify.py test` is not yet one to act on: `accept` takes the verifier's VERIFIED
+    post beside it, so POSTS (and MEMBERS, to read an older post's author) must show one. `verify.py`'s own `files_pass`
+    and `verdict_cutoff` answer that here, so the accept the report recommends is the one the command will take."""
+    table = table_of(d) if table is None else table
     if not table or table.get("accepted") or table.get("partial") or not table.get("verified_by"):
         return None
     check = table.get("check")
@@ -1298,6 +1383,10 @@ def ready_to_accept(d):
         return None
     cand = table.get("candidate")
     if not isinstance(cand, str) or stale_pass(d, table) is not None:
+        return None
+    import verify  # late, as this module takes verify: one matcher for the post an accept takes
+    cutoff = verify.verdict_cutoff({"members": members}, posts, table)
+    if not any(post["seq"] > cutoff and verify.files_pass(post, members, table["verified_by"], table) for post in posts):
         return None
     return cand
 
@@ -2220,6 +2309,12 @@ def withdrawn_in(repo, names, members, posts, revision, base=None):
     return None
 
 
+def project_is_repo(d):
+    """Whether the run's project is a Git repository: the only place a shared candidate's commit can be made."""
+    project = os.path.dirname(os.path.dirname(os.path.abspath(d)))
+    return git(project, "rev-parse", "--git-dir", optional=True) is not None
+
+
 def project_base(d, repo):
     """The project repository's HEAD commit ID when valid and present in REPO, else None."""
     project = os.path.dirname(os.path.dirname(os.path.abspath(d)))
@@ -3044,6 +3139,154 @@ def successor(name, members):
     return name
 
 
+def can_receive_turn(member, name=None, startable=()):
+    """Whether MEMBER can be given another step now: registered, not retired or paused, under its ceiling, not held for
+    a milestone that has not started (`runnable` refuses to start such a one), and not out of wake attempts (`claim`
+    stamps no further claim on a member that has had `WAKE_ATTEMPTS` until `retry` or a delivery clears them).
+
+    A member that has never started is no route either until the engine can start it: NAME absent from STARTABLE (the
+    `unstarted` items `attention` builds, from `runnable`) means nothing would run on a wake delivered to it, so being
+    registered is not enough. One already started keeps taking turns whatever its dependencies say.
+
+    Told `WAKE_ATTEMPTS` times with what it was told still unread, a member is no route either (`ignored`): the wake
+    reached nothing, whatever its agent id says.
+
+    One predicate for both sides of a wake: a READY leaves the coordinator asleep while somebody can act on it, and a
+    FAIL keeps it awake while nobody can."""
+    if not isinstance(member, dict):
+        return False
+    if member.get("milestone_held") == "1" or member.get("killed") or member.get("ceiling") or member.get("paused"):
+        return False
+    if "id" not in member and (name is None or name not in startable):
+        return False
+    told = member.get("told")
+    if isinstance(told, dict) and told.get("times", 0) >= WAKE_ATTEMPTS and told.get("seq", 0) > member.get("last_read_seq", 0):
+        return False
+    claim = member.get("wake_claim")
+    if not isinstance(claim, dict):
+        return True
+    attempts = claim.get("attempts")
+    return (attempts if isinstance(attempts, int) else 0) < WAKE_ATTEMPTS
+
+
+def available_to_act(name, members, startable=()):
+    """Whether a wake for NAME's piece reaches somebody else: the member registered in its place, when there is one, and
+    only while that one can receive a turn (started, or one the engine can start: STARTABLE). NAME itself never
+    qualifies — a member that ended its turn is addressed by nothing, so being able to receive a turn is no delivery
+    route for its own piece, which without a successor only the coordinator can hand on (the READY side;
+    `rejects_ready` adds the member itself, since a verdict addresses it)."""
+    handed = successor(name, members)
+    return handed != name and can_receive_turn(members.get(handed), handed, startable)
+
+
+# The reasons a wake the rules would have taken is held back, each one the engine's own decision and no reading of
+# words: an owned FAIL, a READY a successor the post reached carries, and a check the board routed to its owner.
+SUPPRESSIONS = {"owned-fail": "a FAIL whose findings are its rejected workers' own",
+                "ready-successor": "a READY's uncovered scope a successor was told about",
+                "one-owner": "a check the board routed to its owner",
+                "failing-before": "a check the start commit fails the same way"}
+
+
+def suppression_of(occasion, successor_now, rejects_now):
+    """The reason OCCASION wakes nobody where the rules would have, or None: the same decision with every suppression
+    out of the way is what says a wake was held back rather than never owed.
+
+    Two of the three routes are the wake rules' own decisions and nothing was routed to an owner; only a check the
+    board gave to the worker that owns it is `one-owner`. A baseline failure (`failing-before`) belongs to the start
+    commit, so the ledger says so rather than crediting a worker with a failure it never owned."""
+    post = occasion.get("post") or {}
+    if wakes_coordinator(dict(occasion, successor=False, rejects_ready=False, post=dict(post, route=None))) is None:
+        return None
+    # The route names the decision where there is one: a check the board gave to an owner is that owner's and a
+    # baseline failure is the start commit's, whatever shape the post was written in.
+    route = post.get("route")
+    if route in NO_WAKE_ROUTES:
+        return route
+    if rejects_now and post.get("outcome") == "fail":
+        return "owned-fail"
+    if successor_now:
+        return "ready-successor"
+    return "one-owner"
+
+
+def run_file(d, name):
+    """NAME inside run folder D, which must be a folder holding a run: refuse anything that would walk out of it."""
+    folder = os.path.realpath(d)
+    if not os.path.isfile(os.path.join(folder, "members.json")):
+        raise OSError("not a run folder")
+    path = os.path.join(folder, name)
+    if not path.startswith(folder + os.sep) or os.path.dirname(path) != folder:
+        raise OSError("not a run file")
+    return path
+
+
+def saved_keys(stored):
+    """The decision keys a stored ledger (SUPPRESSED_FILE's contents) holds: {"keys": [...]} as written now, or the
+    list of "seq:why" keys older runs wrote."""
+    keys = stored.get("keys") if isinstance(stored, dict) else stored
+    return {key for key in keys if isinstance(key, str)} if isinstance(keys, list) else set()
+
+
+def record_suppressed(d, suppressed, seen=0):
+    """One `wake-suppressed` event per new one of SUPPRESSED ([(seq, why)]), and none twice: the decision is read on
+    every poll, so the ledger keeps the decisions it has written and writes each once.
+
+    A decision is one post's reason (`seq:why`), kept rather than a watermark: whether a post wakes the coordinator can
+    change under it — a `retry` makes a rejected worker wakeable and its post suppressed — so a post older than the
+    newest one written may still owe a line, and only the key it would be written as says whether it has one. Keys at
+    or below SEEN (the posts the coordinator has read) are dropped: a decision there is no saving any more, and the
+    set stays the size of the unread posts. One poll writes SUPPRESSED_EVENTS lines at most, so a backlog costs that
+    much per poll and the rest comes on the next one. Best effort, under no lock: what it cannot write costs a line in
+    the ledger, never the read it was made for."""
+    if not suppressed or d is None:
+        return
+    try:
+        with open(run_file(d, SUPPRESSED_FILE), encoding="utf-8") as f:
+            kept = saved_keys(json.load(f))
+    except (OSError, ValueError):
+        kept = set()
+    stored = kept
+    kept = {key for key in kept if not key.split(":")[0].isdigit() or int(key.split(":")[0]) > seen}
+    fresh = [key for key in dict.fromkeys("%d:%s" % (seq, why) for seq, why in sorted(suppressed)) if key not in kept]
+    written = fresh[:SUPPRESSED_EVENTS]
+    keys = kept | set(written)
+    if not written and keys == stored:  # nothing new and nothing to forget
+        return
+    for key in written:
+        seq, _, why = key.partition(":")
+        event(d, "wake-suppressed", seq=int(seq), why=why, rule=SUPPRESSIONS.get(why, ""))
+    try:
+        with open(run_file(d, SUPPRESSED_FILE), "w", encoding="utf-8") as f:
+            json.dump({"keys": sorted(keys)}, f)
+    except OSError:
+        pass
+
+
+def ready_successor(post, members, startable=()):
+    """Whether a READY's uncovered piece is carried without a decision: the member registered in the author's place can
+    take a turn, and the post reaches it. A READY names the coordinator and nothing else, so a successor the post never
+    addressed may not know the piece exists, and the wake stays."""
+    handed = successor(post.get("agent"), members)
+    return (handed != post.get("agent") and handed in (post.get("to") or ())
+            and can_receive_turn(members.get(handed), handed, startable))
+
+
+def rejects_ready(post, members, startable=()):
+    """Whether every worker POST rejects can be woken with it: a verdict is their own wake only when it lands, and a
+    worker at its ceiling, paused, retired, held for a milestone, never started where nothing can start it, or with
+    nobody to take its place cannot act on one. Fail-closed: a name the board cannot read wakes the coordinator."""
+    rejects = post.get("rejects")
+    if not isinstance(rejects, list) or not rejects:
+        return False
+    for name in rejects:
+        if not isinstance(name, str) or name not in members:
+            return False
+        # The verdict is addressed to the worker, so delivery to it is a route: it or its successor can take the turn.
+        if not (can_receive_turn(members[name], name, startable) or available_to_act(name, members, startable)):
+            return False
+    return True
+
+
 def question_flags(cmd, args, posts):
     """(ask, re, ARGS without them): the --ask or --no-ask a post or revise must carry exactly one of, and the posts
     its --re=N[,N] answers. A ready with neither asks nothing, and its post holds `ask: false` as if it had said so: the
@@ -3267,6 +3510,10 @@ KIND_WORDS = {"ready": "READY", "revise": "REVISE", "finding": "FINDING"}  # mir
 RULINGS, ANSWERS = ("resolved", "open"), ("fixed", "disputed")
 # What a new finding's root cause is (tests/parity.json `causes`): `stats` counts failures by it.
 CAUSES = ("compile", "unit", "integration", "seam", "hygiene", "spec-miss", "design", "review", "infra")
+# The causes a rejected worker's own change explains: a verdict over these only is that worker's to fix, with nothing
+# for the coordinator to rule on. A seam, an integration, a design or a spec miss is not one worker's to settle, and an
+# infra failure is nobody's change at all: those wake the coordinator whatever they reject.
+OWN_WORK_CAUSES = ("compile", "unit", "hygiene", "review")
 ID = re.compile(r"F[1-9]\d*")
 
 
@@ -3733,9 +3980,13 @@ def attention(state, posts, d=None):
         items.append({"kind": "question", "member": recipient, "seq": seq,
                       "text": "@%s has not answered @%s" % (recipient, asker)})
         asked.setdefault(asker, seq)
+    # Whose agent the engine could start now: a member that never began is a delivery route only for one of these, and
+    # the wake rules read the same answer (see `can_receive_turn`).
+    startable = set()
     for name, member in team.items():  # briefed, but no agent: a spawn that never happened or was cut off
         owed = unwoken_of(name, members, posts)
         if not member.get("id") and owed and runnable(name, members, posts, ready, held):
+            startable.add(name)
             items.append({"kind": "unstarted", "member": name, "seq": owed[0],
                           "text": "@%s has a brief and no agent. Start it once with Agent; the hooks record its id "
                                   "(run member %s id=<agent id> only if status still shows none)" % (name, name)})
@@ -3824,21 +4075,40 @@ def attention(state, posts, d=None):
          "token": g["token"], "queued": g.get("queued"), "started": g.get("started")}
         for name in open_gates(state, posts, live_only=True) for g in [members[name]["gate"]]]
     policy = policy_of(state)
-    rta = None if closed or d is None else ready_to_accept(d)
+    # One read of the candidate table: it names both the candidate waiting to be accepted and how it lands, which is
+    # what the next line says (a shared candidate is committed after the accept, an isolated one is already in).
+    cand_table = table_of(d) if not closed and d is not None else None
+    rta = None if cand_table is None else ready_to_accept(d, posts, members, cand_table)
     coord_seen = (members.get(COORDINATOR) or {}).get("last_read_seq", 0)
     coord_wake = None
     wake_policy = dict(policy, accept=accept_policy(state))  # a started milestone may narrow accept; the report keeps the run's
+    # What a post's wake decision reads besides the post: a milestone started is a plan the rework routes through, and a
+    # member registered in the author's place that the post addressed carries the piece the author leaves uncovered:
+    # one wake the coordinator need not take.
+    plan_standing = any(isinstance(m, dict) and m.get("stage") == "started" for m in state.get("milestones") or [])
+    suppressed = []
     for post in reversed(posts):
         if post["seq"] <= coord_seen:
             break
-        trig = wakes_coordinator({
-            "on": "post", "post": post,
-            "consult": (members.get(post.get("agent")) or {}).get("consult") == "1",
-            "ceiling": bool((members.get(post.get("agent")) or {}).get("ceiling")),
-            "policy": wake_policy})
+        author = members.get(post.get("agent")) or {}
+        successor_now, rejects_now = (ready_successor(post, members, startable),
+                                      rejects_ready(post, members, startable))
+        occasion = {"on": "post", "post": post,
+                    "consult": author.get("consult") == "1",
+                    "ceiling": bool(author.get("ceiling")),
+                    "plan": plan_standing,
+                    "successor": successor_now, "rejects_ready": rejects_now,
+                    "policy": wake_policy}
+        trig = wakes_coordinator(occasion)
         if trig:
             coord_wake = {"seq": post["seq"], "trigger": trig}
             break
+        # What the diet held back, for the ledger: the same decision with the suppressions out of the way. A wake nobody
+        # measures is a saving nobody can weigh, so each one is one event line (see `record_suppressed`).
+        why = suppression_of(occasion, successor_now, rejects_now)
+        if why:
+            suppressed.append((post["seq"], why))
+    record_suppressed(d, suppressed, coord_seen)
     check_now = check_view(d, state)
     has_claim = any(isinstance(m.get("wake_claim"), dict) and m["wake_claim"].get("until", 0) > time.time()
                     for m in members.values())
@@ -3846,12 +4116,18 @@ def attention(state, posts, d=None):
     # follow-up: it waits on the user, and no wake unblocks that. Seen 2026-12-07: an idle wake cost 59k tokens.
     # Its own landing posts are no follow-up (unread, they are an item), and an item that asks nothing of anyone keeps
     # no run awake: either cost the idle wake this rule removes (seen 2026-12-10, on every accept=user landing).
-    rests = not [item for item in items if item["kind"] not in INFORMATIONAL] and resting(d, state, posts)
+    # A shared candidate's acceptance lands in the checkout uncommitted: `land` posted the command, and until the commit
+    # is made the run is neither at rest nor quiet — the next line names the commit rather than a run asleep on it.
+    # A project that is no Git work tree has no commit to make: verify.py would refuse the one the step named.
+    commit_owed = (cand_table or {}).get("candidate") if (
+        isinstance(cand_table, dict) and cand_table.get("accepted") and not cand_table.get("landed")
+        and cand_table.get("mode") == "shared" and project_is_repo(d)) else None
+    rests = not commit_owed and not [item for item in items if item["kind"] not in INFORMATIONAL] and resting(d, state, posts)
     # A run nothing is left to do in, every member's report on the board, is done too though nothing landed: the idle
     # wake would ask its coordinator to find work there is none of. Seen 2026-12-19: two seconds after the last
     # investigator's report, a wake ran `board pause` and nothing else.
     done = idle_complete(state, posts, items, bool(landed_commit(candidate)))
-    if (closed or state.get("paused") or rta is not None or has_claim or bool(gates) or rests or done
+    if (closed or state.get("paused") or rta is not None or has_claim or bool(gates) or rests or done or commit_owed
             or (d is not None and (waiter_running(d) or checks_running(d)
                                    or any(gate_waiter_running(d, n) for n, m in members.items()
                                           if n != COORDINATOR and isinstance(m, dict) and not m.get("killed"))
@@ -3864,10 +4140,19 @@ def attention(state, posts, d=None):
         check_state = check_now["state"] if isinstance(check_now, dict) else ""
         quiet = {"key": "%d:%s:%s" % (last_seq, cand_id, check_state),
                  "waiting_on": sorted({item["kind"] for item in items})}
-    return {"items": items, "members": view, "sent": sent, "unread": unread, "unread_through": through,
-            "check": check_now, "gates": gates, "policy": policy, "ready_to_accept": rta,
-            "coordinator_wake": coord_wake, "quiet": quiet, "resting": bool(rests),
-            "closed_by": state.get("closed_by")}
+    report = {"items": items, "members": view, "sent": sent, "unread": unread, "unread_through": through,
+              "check": check_now, "gates": gates, "policy": policy, "ready_to_accept": rta,
+              "coordinator_wake": coord_wake, "quiet": quiet, "resting": bool(rests),
+              "approved": dict(state.get("approved") or {}), "closed_by": state.get("closed_by"),
+              "accept": wake_policy["accept"],
+              "commit_owed": commit_owed,
+              "candidate_mode": (cand_table or {}).get("mode") if rta else None,
+              # Whether a shared candidate's commit exists to be made: a project that is no Git repository lands it
+              # another way, so the step below must not promise one.
+              "repository": project_is_repo(d) if rta else None}
+    # The one line a wake lands as: what to do next, from the items just built (the pane and the carried page read it).
+    report["next_action"] = next_action(report)
+    return report
 
 
 ROUTES_MAX_BYTES = 1_000_000
@@ -3915,9 +4200,86 @@ def edges(posts):
             counts["%s>%s%s" % (post["agent"], name, ">all" if broadcast and name.lower() not in named else "")] += 1
     return dict(counts)
 
+# What each attention item asks the coordinator to do, in one line: what a wake lands as a decision instead of a page
+# to read. `{where}` is the post or the item the reason points at. Mirrors hooks/text.ts NEXT_ACTIONS is not needed:
+# the line is the board's, carried in `attention --json` and in the attention block a read prints.
+NEXT_ACTIONS = {
+    "paused": "settle why the run is paused and resume it ({where})",
+    "question": "answer the question at {where}, or take it to the user",
+    "unread": "read the board from {where} and act on it",
+    "review": "rule on the report at {where}",
+    "rework": "decide whether the rework at {where} goes on",
+    "dispute": "rule on the disputed finding at {where}",
+    "loop": "stop the member looping at {where}",
+    "member_paused": "resume the member {where} names, or report it",
+    "unstarted": "start the member {where} names",
+    "unreachable": "reach the member {where} names",
+    "ignored": "get the member {where} names to read its posts",
+    "blocked": "unblock the wait at {where}",
+    "stale": "have the candidate re-verified ({where} is the pass)",
+    "conflict": "have the writers agree who changes what ({where})",
+    "checks": "clear the candidate's checks, which ended with nothing to judge ({where})",
+    "gate": "have the gate's member report READY again ({where})",
+    "dispatch": "run dispatch to prepare the planned candidate",
+}
+
+
+def accept_step(report, candidate):
+    """What accepting CANDIDATE takes, from the report's effective acceptance policy, its approvals and how the
+    candidate lands: the user's word first when accepting is theirs and none is recorded for this candidate, since the
+    verify would be refused and name no step; then the commit a shared candidate still needs, its work lying in the
+    checkout uncommitted until it is made, where an isolated one is in the checkout once accepted. `accept` is the
+    stricter of the run's policy and a started milestone's (see `attention`), and a report written before the mode
+    existed falls back to the run's own wording."""
+    asked = report.get("accept", (report.get("policy") or {}).get("accept"))
+    approved = report.get("approved") if isinstance(report.get("approved"), dict) else {}
+    if asked == "user" and approved.get("accept") != candidate:
+        return "ask the user to approve candidate %s with /swarm-approve accept, then accept it" % candidate
+    if report.get("candidate_mode") == "shared" and report.get("repository") is False:
+        return ("accept candidate %s with verify and land it as its accept prints: this project is no Git repository, "
+                "so no commit follows" % candidate)
+    if report.get("candidate_mode") == "shared":
+        return ("accept candidate %s with verify, then commit it by the command its accept prints: a shared candidate "
+                "lands on that commit" % candidate)
+    return "accept candidate %s with verify, then report it landed" % candidate
+
+
+def next_action(report):
+    """The one line saying what the coordinator does next: the candidate waiting on its acceptance, else the first item
+    that asks somebody to move (the two that only tell of a state ask nothing), else nothing.
+
+    Written from the report's structured items alone, so a wake that still lands carries a decision and not a re-read."""
+    ready = report.get("ready_to_accept")
+    if ready:
+        return {"kind": "accept", "member": COORDINATOR, "seq": 0, "text": accept_step(report, ready)}
+    item = next((one for one in report.get("items") or [] if one.get("kind") not in INFORMATIONAL), None)
+    if item is None:
+        owed = report.get("commit_owed")
+        if owed:
+            return {"kind": "commit", "member": COORDINATOR, "seq": 0,
+                    "text": "commit the accepted candidate %s by the command its acceptance printed: the checkout holds "
+                            "it uncommitted until then" % owed}
+        return {"kind": "none", "member": COORDINATOR, "seq": 0, "text": "nothing needs you: the board is read and the run rests"}
+    seq = item.get("seq") or 0
+    who = str(item.get("member") or COORDINATOR)
+    # A post is named by its number alone: the member an item names is the one it is about, which is not always the one
+    # that wrote the post — a verifier's verdict, a check's refusal and a member's dispute all name somebody else.
+    where = "post #%d" % seq if seq else "@" + who
+    return {"kind": item["kind"], "member": item.get("member"), "seq": seq,
+            "text": NEXT_ACTIONS.get(item["kind"], "settle {where}").replace("{where}", where)}
+
+
+def next_action_text(report):
+    """The `next:` line a read's attention block ends with, and nothing when no item asks anybody to move."""
+    action = report["next_action"]
+    return "" if action["kind"] == "none" else "next: " + action["text"]
+
+
 def attention_text(report):
     lines = ["[%s] %s%s" % (item["kind"], "#%d " % item["seq"] if item["seq"] else "", item["text"]) for item in report["items"]]
-    return "\n".join(lines + ["%d item(s) need attention; `show --post=N` prints one post" % len(lines) if lines else "nothing needs attention"])
+    tail = "%d item(s) need attention; `show --post=N` prints one post" % len(lines) if lines else "nothing needs attention"
+    next_line = next_action_text(report)
+    return "\n".join([*lines, tail] + ([next_line] if next_line else []))
 
 
 def budget_usage(state):
@@ -5177,11 +5539,8 @@ def init_args(args):
     while (match := POLICY_TAIL.search(title)):
         key, val = match[1], match[2]
         allowed, _new, _legacy = POLICY[key]
-        if key == "context_cap":
-            if val == "off":
-                val = ""
-            elif not CONTEXT_CAP.fullmatch(val):
-                sys.exit("init: context_cap is a token count of 10000 to 9999999, or off")
+        if key in TOKEN_POLICY:
+            val = token_policy_value("init", key, val)
         elif allowed is None:
             try:
                 val = clean_protected(val)
@@ -6615,11 +6974,8 @@ def main(argv):
             policy = []
             for key, val in policy_raw:
                 allowed, _new, _legacy = POLICY[key]
-                if key == "context_cap":
-                    if val == "off":
-                        val = None
-                    elif not CONTEXT_CAP.fullmatch(val):
-                        sys.exit("limit: context_cap is a token count of 10000 to 9999999, or off")
+                if key in TOKEN_POLICY:
+                    val = token_policy_value("limit", key, val)
                 elif allowed is None:
                     try:
                         val = clean_protected(val)
@@ -7216,7 +7572,7 @@ def main(argv):
                 eff_accept = accept_policy(state)
                 if eff_accept != "user":
                     sys.exit("accept is not the user's under this run's policy (accept=%s): nothing to approve" % eff_accept)
-                cand = ready_to_accept(d)
+                cand = ready_to_accept(d, posts, members)
                 if cand is None:
                     sys.exit("no candidate is ready to accept")
                 if len(args) > 1 and args[1] != cand:  # the user approved the candidate shown, not one that replaced it
@@ -7404,6 +7760,8 @@ def main(argv):
                 verdict = {"outcome": given["outcome"], "rulings": {name: ruling for name, (ruling, _) in given["ruled"].items()}}
                 if passed:
                     verdict.update(candidate=passed["candidate"], digest=passed.get("commit") or passed.get("digest"))
+                    if passed.get("mode"):  # how it lands, read by the wake rules: an isolated acceptance needs no turn
+                        verdict["mode"] = passed["mode"]
             if passed and passed.get("partial"):  # a pass of some workers' pieces, never the run's
                 verdict.update(partial=True, members=passed.get("members", []))
             if word == "NOT PASSED" and given:

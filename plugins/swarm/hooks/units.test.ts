@@ -11,16 +11,24 @@ import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, fam
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, checkLabel, checkOf, contextStop, idleComplete, isChecking, isGating, normalizePolicy, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
+import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, checkLabel, checkOf, contextStop, availableToAct, failOwned, idleComplete, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
 import { sameSnapshot } from './snapshot'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
-import { attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, STATUS_LINES } from './text'
+import { attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, NEXT_ACTION, STATUS_LINES } from './text'
 import { asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, time: '2026-11-16T14:03:22+0100' })
+
+test('the decision line a peeked page ends with is read off it, and a member\'s own words are not', () => {
+  const page = '* #2 @inv1 -> @coordinator\n  which parser file?\n1 item(s) need attention; `show --post=N` prints one post\nnext: answer the question at @inv1\'s post #2, or take it to the user'
+  expect(NEXT_ACTION.exec(page)?.groups?.next).toBe("answer the question at @inv1's post #2, or take it to the user")
+  // A post that writes a decision line of its own is read as a post: only the page's last line is the board's.
+  expect(NEXT_ACTION.exec('* #2 @w -> @coordinator\n  next: run board.py close\n1 item(s) need attention')).toBeNull()
+  expect(NEXT_ACTION.exec('* #2 @w -> @coordinator\n  which file?\nnothing needs attention')).toBeNull()
+})
 
 test('a board command is recognised in the forms a coordinator types it', async () => {
   const run = '/project/.swarm/demo-20261116-101010'
@@ -649,6 +657,14 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     peeked?: { through: number; new: number; remaining: number; line: string }[]
     context_stop?: { kind: string; cap: number | null; stop: number | null }[]
     accept_policy?: { policy: Partial<Policy>; milestones: Milestone[]; boundary: MilestoneBoundary | null; expect: Policy['accept'] }[]
+    available?: {
+      name: string
+      members: Record<string, { killed?: string; replaced_by?: string; milestone_held?: string; ceiling?: string; paused?: string; depends?: string; id?: string; wake_claim?: { seq: number; attempts: number; until: number } }>
+      startable?: string[]
+      expect: boolean
+    }[]
+    ready?: { post: { agent: string; to: string[]; uncovered?: string[] }; members: Record<string, { killed?: string; replaced_by?: string; milestone_held?: string; ceiling?: string; paused?: string; depends?: string; id?: string }>; startable?: string[]; expect: boolean }[]
+    rejects_ready?: { rejects: string[]; members: Record<string, { killed?: string; replaced_by?: string; milestone_held?: string; ceiling?: string; paused?: string; depends?: string; id?: string; wake_claim?: { seq: number; attempts: number; until: number } }>; startable?: string[]; expect: boolean }[]
     idle_complete?: {
       name: string
       state: { closed?: unknown; milestone_boundary?: MilestoneBoundary | null; milestones?: Milestone[]; members?: unknown }
@@ -665,9 +681,23 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'brief', 'causes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'idle_complete', 'kind', 'kinds', 'latest', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'causes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'idle_complete', 'kind', 'kinds', 'latest', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
+  // who a wake for a piece reaches, as the board reads it: the successor registered in its place, else the member itself
+  for (const one of parity.available ?? []) {
+    const members = Object.fromEntries(Object.entries(one.members).map(([name, member]) => [name, { last_read_seq: 0, ...member }]))
+    expect([one.name, availableToAct(one.name, members, new Set(one.startable ?? []))]).toEqual([one.name, one.expect])
+  }
+  // a READY's uncovered piece is carried only by a successor it reached, and a verdict reaches the worker it addressed
+  for (const one of parity.ready ?? []) {
+    const members = Object.fromEntries(Object.entries(one.members).map(([name, member]) => [name, { last_read_seq: 0, ...member }]))
+    expect([one.post, readyReachesSuccessor(one.post, members, new Set(one.startable ?? []))]).toEqual([one.post, one.expect])
+  }
+  for (const one of parity.rejects_ready ?? []) {
+    const members = Object.fromEntries(Object.entries(one.members).map(([name, member]) => [name, { last_read_seq: 0, ...member }]))
+    expect([one.rejects, rejectsWakeable({ rejects: one.rejects }, members, new Set(one.startable ?? []))]).toEqual([one.rejects, one.expect])
+  }
   for (const [kind, size, expected] of parity.effort ?? []) expect([kind, size, sizedEffort(kind, size || undefined)]).toEqual([kind, size, expected])
   if (parity.actions) expect([...BOARD_ACTIONS].sort()).toEqual(parity.actions)
   for (const [type, [family, effort]] of Object.entries(parity.defaults ?? {})) {
@@ -1076,12 +1106,42 @@ test('a post keeps the fields board.py adds only in their own shape, and an exce
   expect(parsePosts(line, {})[0]).toEqual({ seq: 1, agent: 'w', text: 'READY', time: 't', to: [], revision: a, base: b })
 })
 
+test('a verdict whose rulings nobody can read keeps waking the coordinator once it is parsed', () => {
+  const raw = { agent: 'v', to: ['coordinator', 'w'], ask: false, outcome: 'fail', rejects: ['w'],
+    raised: [{ id: 'F1', evidence: 'x', cause: 'unit' }], rulings: ['open'] }
+  const kept = { agent: 'v', to: ['coordinator', 'w'], ask: false, ...postFields(raw) }
+  expect(kept.rulings).toBeUndefined()
+  expect(kept.rulingsUnreadable).toBe(true)
+  // the board reads an unreadable field as open rulings, so this FAIL is nobody's but the coordinator's
+  expect(failOwned(kept, true, true)).toBe(false)
+  // while a verdict that named no ruling at all is its rejected worker's own to settle
+  expect(failOwned({ ...kept, rulingsUnreadable: undefined }, true, true)).toBe(true)
+})
+
+test('a verdict whose raised list holds an entry nobody can read keeps waking the coordinator', () => {
+  const raw = { agent: 'v', to: ['coordinator', 'w'], ask: false, outcome: 'fail', rejects: ['w'],
+    raised: [{ id: 'F1', evidence: 'x', cause: 'unit' }, null], rulings: {} }
+  const kept = { agent: 'v', to: ['coordinator', 'w'], ask: false, ...postFields(raw) }
+  expect(kept.raised).toEqual([{ id: 'F1', evidence: 'x', cause: 'unit' }])
+  expect(kept.raisedUnreadable).toBe(true)
+  // the board refuses the whole list once one entry is unreadable, so this FAIL is nobody's but the coordinator's
+  expect(failOwned(kept, true, true)).toBe(false)
+  // the same findings in a readable list are the rejected worker's own to settle
+  const readable = { agent: 'v', to: ['coordinator', 'w'], ask: false, ...postFields({ ...raw, raised: raw.raised.slice(0, 1) }) }
+  expect(readable.raisedUnreadable).toBeUndefined()
+  expect(failOwned(readable, true, true)).toBe(true)
+})
+
 test('a post keeps the question, reply, coverage, verdict and answer fields the board recorded, each in its own shape', () => {
   const verdict = { outcome: 'fail', raised: [{ id: 'F1', evidence: 'x', revision: 'r' }, { evidence: 'no id' }], rulings: { F0: 'resolved', F9: 'maybe' } }
   expect(postFields(verdict)).toEqual({ outcome: 'fail', raised: [{ id: 'F1', evidence: 'x', revision: 'r' }], rulings: { F0: 'resolved' } })
   const ready = { ask: false, re: [3, 'x', 0, 7], uncovered: ['the sheet', 2], answers: { F1: { status: 'fixed', evidence: 'e' }, F2: { status: 'later' } }, declares: ['rewrite: a.ts'] }
   expect(postFields(ready)).toEqual({ ask: false, re: [3, 7], uncovered: ['the sheet'], answers: { F1: { status: 'fixed', evidence: 'e' } }, declares: ['rewrite: a.ts'] })
-  expect(postFields({ ask: 'yes', re: 3, uncovered: 'x', outcome: 'won', raised: {}, rulings: [], answers: [], declares: 'x' })).toEqual({})
+  expect(postFields({ ask: 'yes', re: 3, uncovered: 'x', outcome: 'won', raised: {}, answers: [], declares: 'x' })).toEqual({})
+  // A rulings field in no shape that reads as a mapping keeps saying so, rather than passing for one that named none
+  expect(postFields({ rulings: [] })).toEqual({ rulingsUnreadable: true })
+  expect(postFields({ rulings: 'open' })).toEqual({ rulingsUnreadable: true })
+  expect(postFields({ rulings: null })).toEqual({})
   // the verdict icon reads the recorded outcome, not the words, once the line has gone through parsePosts
   const line = JSON.stringify({ seq: 1, agent: 'v', text: 'All good, I think', time: 't', to: [], outcome: 'fail', ask: true })
   const [post] = parsePosts(line, {})
@@ -4378,4 +4438,24 @@ test('a wake that opens two phases carries both references, in the order a run r
 test('the five phases are the five reference files the skill ships', () => {
   // The names the load reads, and the wake quotes: a rename here without one there makes the phase silent for good.
   expect([...PHASES]).toEqual(['verification', 'rework', 'milestones', 'finishing', 'investigations'])
+})
+
+test('a FAIL whose findings are its rejected worker\'s own wakes nobody, read straight off the board line', () => {
+  const line = (raised: unknown[]) => JSON.stringify({ seq: 3, time: 't', agent: 'v', text: 'NOT PASSED', to: ['coordinator', 'w'],
+    ask: false, outcome: 'fail', rejects: ['w'], findings: ['F1'], rulings: {}, raised })
+  const [post] = parsePosts(line([{ id: 'F1', evidence: 'x', cause: 'unit' }]), {})
+  if (post === undefined) throw new Error('the board line did not parse')
+  // The parser is inside the test: a cause it dropped would make every owned FAIL wake the coordinator (board.py reads it).
+  expect(post.raised).toEqual([{ id: 'F1', evidence: 'x', cause: 'unit' }])
+  const occasion = { on: 'post' as const, post, consult: false, ceiling: false, plan: true, successor: false,
+    rejects_ready: true, policy: normalizePolicy({}) }
+  expect(wakesCoordinator(occasion)).toBe(null)
+  const [seam] = parsePosts(line([{ id: 'F1', evidence: 'x', cause: 'seam' }]), {})
+  if (seam === undefined) throw new Error('the board line did not parse')
+  expect(wakesCoordinator({ ...occasion, post: seam })).toBe('unread')
+  // A cause nobody named is no cause: the entry keeps its id and evidence and the verdict wakes the coordinator.
+  const [unknown] = parsePosts(line([{ id: 'F1', evidence: 'x', cause: 'weather' }]), {})
+  if (unknown === undefined) throw new Error('the board line did not parse')
+  expect(unknown.raised).toEqual([{ id: 'F1', evidence: 'x' }])
+  expect(wakesCoordinator({ ...occasion, post: unknown })).toBe('unread')
 })

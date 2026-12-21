@@ -39,6 +39,8 @@ export type Policy = {
   handover?: 'on' | 'off'
   context_cap?: string
   milestone_compact?: 'on' | 'off'
+  /** The context the hooks compact the coordinator's conversation at, when the window allows no lower one ('' = theirs). */
+  compact_at?: string
 }
 
 export type Milestone = {
@@ -95,11 +97,22 @@ export type Post = {
   kind?: PostKind | 'grant'
   subject?: string
   /** A verdict's defects, each with the id the board gave it, and its rulings on earlier ids. */
-  raised?: (Pick<VerdictFinding, 'evidence' | 'revision'> & { id: string })[]
+  raised?: (Pick<VerdictFinding, 'evidence' | 'revision' | 'cause'> & { id: string })[]
+  /** A `raised` list holding an entry no record could be read from: kept as evidence, since the board refuses the
+   * whole list once one entry is unreadable and the wake must not be suppressed on what is left. */
+  raisedUnreadable?: true
+  /** The ids a verdict raises or re-raises: the findings its rejected workers owe an answer to. */
+  findings?: string[]
   rulings?: Record<string, Ruling>
+  /** A `rulings` field that arrived in no shape the board reads as a mapping: kept as evidence, since the board reads
+   * such a verdict's rulings as open and the wake rules must too. */
+  rulingsUnreadable?: true
   /** A READY's answers to the open findings of its worker, and the hygiene cases it declares (`KIND: target`). */
   answers?: Record<string, FindingAnswer>
   declares?: string[]
+  /** How the candidate a verdict answers lands: an isolated acceptance needs no coordinator turn, a shared one owes
+   * its commit to one. */
+  mode?: 'shared' | 'isolated'
   /** Whether the post asks its recipients something (`--ask`), the posts it answers (`--re`), and what a READY left out (`--uncovered`). Older posts have none. */
   ask?: boolean
   re?: number[]

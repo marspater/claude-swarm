@@ -4694,6 +4694,16 @@ class BoardRegressions(unittest.TestCase):
             words = [line.get("word") for line in map(json.loads, filter(str.strip, f)) if line["kind"] == "post"]
         assert words == ["", "BRIEF"], words
 
+    def test_parity_vectors_hold_no_duplicate_key(self):
+        # A repeated key loses its first value silently (json keeps the last), so a vector appended by text can drop a
+        # figure with nothing failing here or in the hooks. Read the raw pairs and refuse a repeat at any depth.
+        def no_repeats(pairs):
+            keys = [key for key, _ in pairs]
+            assert sorted({key for key in keys if keys.count(key) > 1}) == [], pairs
+            return dict(pairs)
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "parity.json"), encoding="utf-8") as f:
+            json.load(f, object_pairs_hook=no_repeats)
+
     def test_parity_vectors_match_the_board(self):
         sys.path.insert(0, os.path.dirname(BOARD))
         import board  # noqa: E402
@@ -4702,11 +4712,18 @@ class BoardRegressions(unittest.TestCase):
         # A kind of vector added to the file and checked here by nobody would let drift through unseen.
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
-                                "relayed_actions", "brief", "policy", "wakes", "tools", "idle_complete"}, sorted(vectors)
+                                "relayed_actions", "brief", "policy", "wakes", "tools", "idle_complete", "available",
+                                "ready", "rejects_ready"}, sorted(vectors)
         for case in vectors["context_stop"]:
             assert board.context_stop(case["kind"], case["cap"]) == case["stop"], case
         for case in vectors["accept_policy"]:
             assert board.accept_policy({"policy": case["policy"], "milestones": case["milestones"], "milestone_boundary": case["boundary"]}) == case["expect"], case
+        for case in vectors["available"]:  # who a wake for a piece reaches: the successor in its place, never itself
+            assert board.available_to_act(case["name"], case["members"], case.get("startable", ())) == case["expect"], case
+        for case in vectors["ready"]:  # a READY's uncovered piece is carried only by a successor it addressed
+            assert board.ready_successor(case["post"], case["members"], case.get("startable", ())) == case["expect"], case
+        for case in vectors["rejects_ready"]:  # a verdict reaches a worker it addressed, or an eligible successor
+            assert board.rejects_ready({"rejects": case["rejects"]}, case["members"], case.get("startable", ())) == case["expect"], case
         for case in vectors["idle_complete"]:  # when a run has nothing left to do and every member has said so
             assert board.idle_complete(case["state"], case["posts"], case["items"], case["landed"]) == case["expect"], case
         for key, val in vectors["policy"]["new"].items():
@@ -9669,6 +9686,54 @@ class M2BoardTests(unittest.TestCase):
         assert "owes_prepare" not in ready, ready
         assert os.path.exists(os.path.join(d, "verification.json"))  # the plan was prepared by that READY
 
+    def test_a_shared_candidate_carries_whether_its_project_has_a_commit_to_make(self):
+        d, cand = self._passed_shared("detached_checks=off accept=user")
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        att = json.loads(run(d, "attention", "--json"))
+        assert att["candidate_mode"] == "shared", att
+        assert att["repository"] is True, att
+        assert att["next_action"]["kind"] == "accept", att
+        assert att["next_action"]["text"].startswith("ask the user to approve candidate %s with /swarm-approve accept, "
+                                                     "then accept it" % cand), att
+        # A project with no repository has no commit for the acceptance to print, and the report says so.
+        assert not board_module().project_is_repo(os.path.join(tempfile.mkdtemp(), ".swarm", "run"))
+
+    def test_an_accept_reads_its_inputs_as_pairs_and_a_late_rejection_still_wins(self):
+        d, cand = self._passed_shared("detached_checks=off accept=user")
+        # Each recorded input is a [seq, revision] pair, as `prepare` writes it.
+        assert table(d)["inputs"], table(d)
+        assert all(isinstance(value, list) for value in table(d)["inputs"].values()), table(d)["inputs"]
+        assert all(len(value) == 2 for value in table(d)["inputs"].values()), table(d)["inputs"]
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
+        # A rejection after the pass asks for a rework: the earlier verdict is no pass to accept on.
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "fail", "candidate": cand, "rejects": ["w"], "findings": [], "rulings": {}}))
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] is None
+
+    def test_the_cutoff_reads_each_input_sequence_out_of_its_pair(self):
+        d, cand = self._passed_shared("detached_checks=off accept=user")
+        board_module()
+        import verify  # the engine module both accept paths ask
+        record = table(d)
+        # The real record keeps {file: [seq, revision]}: the boundary is the sequence inside the pair, and reading the
+        # pair as no input at all would put it at 0, letting an accept through before the READY that asked for it.
+        record["inputs"] = {name: [10, value[1]] for name, value in record["inputs"].items()}
+        members = {"v": {"role": "verifier"}}
+
+        def verdict_at(seq, outcome="pass"):
+            return {"seq": seq, "agent": "v", "text": "x", "outcome": outcome, "candidate": cand, "digest": record.get("digest")}
+
+        assert verify.input_seq([10, None]) == 10
+        assert verify.input_seq(9) == 9  # a record written before the revision was kept
+        assert verify.input_seq("junk") == 0
+        assert verify.verdict_cutoff({"members": members}, [verdict_at(9)], record) == 10
+        # The two maxima stay independent: a rejection after the newest input wins over it.
+        assert verify.verdict_cutoff({"members": members}, [verdict_at(12, "fail")], record) == 12
+        # And the pass the cutoff admits is the one `files_pass` takes: nothing past 10 at seq 9, one at seq 11.
+        cutoff = verify.verdict_cutoff({"members": members}, [verdict_at(9)], record)
+        assert not any(post["seq"] > cutoff and verify.files_pass(post, members, "v", record) for post in [verdict_at(9)])
+        assert any(post["seq"] > cutoff and verify.files_pass(post, members, "v", record) for post in [verdict_at(11)])
+
     def test_approve_accept_lands_for_the_user_and_is_refused_otherwise(self):
         d, cand = self._passed_shared("detached_checks=off accept=user")
         run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
@@ -9685,6 +9750,31 @@ class M2BoardTests(unittest.TestCase):
             code, _, err = engine.board(d2, "approve", "accept")
             assert code != 0, (extra, err)
             assert "is not the user's" in err, (extra, err)
+
+    def test_a_pass_nobody_posts_is_no_candidate_to_accept_and_an_accepted_one_owes_its_commit(self):
+        d, cand = self._passed_shared("detached_checks=off accept=user")
+        # `verify.py test` records the pass and writes `verified_by`; `accept` still refuses without the verifier's
+        # board line, so the report must not recommend the accept either.
+        att = json.loads(run(d, "attention", "--json"))
+        assert att["ready_to_accept"] is None, att
+        assert att["commit_owed"] is None, att
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
+        run(d, "approve", "accept")
+        # The user's approval of a shared candidate lands it in the checkout and leaves the commit owed: the report
+        # names that command until the commit is made, instead of reading as a run at rest.
+        att = json.loads(run(d, "attention", "--json"))
+        assert att["ready_to_accept"] is None, att
+        assert att["commit_owed"] == cand, att
+        # Neither at rest nor quiet while the commit is owed, once nothing else is left: both would let the run sleep on
+        # a candidate the checkout holds uncommitted.
+        run(d, "read", "coordinator")
+        run(d, "member", "v", "id=v-1")
+        att = json.loads(run(d, "attention", "--json"))
+        assert att["items"] == [], att
+        assert att["commit_owed"] == cand, att
+        assert att["resting"] is False, att
+        assert att["quiet"] is None, att
 
     def test_a_busy_checkout_refuses_the_accept_and_the_approval_post_wakes(self):
         d, cand = self._passed_shared("detached_checks=off accept=preapproved")
@@ -9725,12 +9815,13 @@ class M2BoardTests(unittest.TestCase):
         assert approvals[0]["approval"] == {"what": "commit", "candidate": cand}, approvals
         att = json.loads(run(d, "attention", "--json"))
         assert att["coordinator_wake"] == {"seq": approvals[0]["seq"], "trigger": "approval"}, att
-        # The pass itself, and every other post since the coordinator read, wakes nobody: only the approval does.
+        # The pass of a shared candidate wakes for the commit its acceptance leaves owed, and the approval post with it.
         module, wake_state = board_module(), saved(d)
         unread = [p for p in board_posts(d) if p["seq"] > wake_state["members"]["coordinator"]["last_read_seq"]]
-        assert any(p.get("outcome") == "pass" for p in unread), unread
+        pass_post = next(p for p in unread if p.get("outcome") == "pass")
+        assert pass_post["mode"] == "shared", pass_post
         assert {p["seq"] for p in unread if module.wakes_coordinator(
-            {"on": "post", "post": p, "policy": module.policy_of(wake_state)})} == {approvals[0]["seq"]}, unread
+            {"on": "post", "post": p, "policy": module.policy_of(wake_state)})} == {pass_post["seq"], approvals[0]["seq"]}, unread
 
         # Isolated checkout with accept=preapproved, close=preapproved -> closes automatically.
         d2, project2, git2 = self._git_project("detached_checks=off accept=preapproved close=preapproved")
@@ -9757,6 +9848,51 @@ class M2BoardTests(unittest.TestCase):
         out = run(d, "post", "w1", "--ask", "--needs=src/d.py", stdin="need d.py")
         assert board_posts(d)[-1]["kind"] == "grant", out
         assert "UNREAD" not in out, out
+
+    def test_a_commit_is_owed_only_where_the_checkout_is_a_repository(self):
+        d, cand = self._passed_shared("detached_checks=off accept=user")
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        run(d, "approve", "accept")
+        assert json.loads(run(d, "attention", "--json"))["commit_owed"] == cand
+        # A project with no repository has no commit to make, so the step must not name one verify.py would refuse.
+        project = os.path.dirname(os.path.dirname(d))
+        os.rename(os.path.join(project, ".git"), os.path.join(project, ".git-off"))
+        att = json.loads(run(d, "attention", "--json"))
+        assert att["commit_owed"] is None, att
+        assert att["next_action"]["kind"] != "commit", att
+
+    def test_a_preapproved_pass_of_a_shared_candidate_wakes_for_the_commit_it_owes(self):
+        d, cand = self._passed_shared("detached_checks=off accept=preapproved")
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        module, wake_state = board_module(), saved(d)
+        passed = [p for p in board_posts(d) if p.get("outcome") == "pass"][-1]
+        # The post says how the candidate lands, and a shared acceptance leaves the commit to a coordinator turn.
+        assert passed["mode"] == "shared", passed
+        assert table(d)["accepted"] is True, table(d)
+        assert module.wakes_coordinator(
+            {"on": "post", "post": passed, "policy": module.policy_of(wake_state)}) == "unread", passed
+        assert any(p.get("approval", {}).get("what") == "commit" for p in board_posts(d)), board_posts(d)
+
+    def test_a_preapproved_pass_of_an_isolated_candidate_needs_nobody(self):
+        d, project, git = self._git_project("detached_checks=off accept=preapproved")
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        with open(os.path.join(project, "src/a.py"), "w") as f:
+            f.write("two\n")
+        git("add", "src/a.py")
+        git("commit", "-q", "-m", "w change")
+        run(d, "ready", "w", git("rev-parse", "HEAD"), stdin="done")
+        cand = json.loads(subprocess.check_output([
+            sys.executable, VERIFY, d, project, "prepare", "isolated", "--check", "true"], text=True))["candidate"]
+        subprocess.run([sys.executable, VERIFY, d, project, "test", cand, "v"], check=True, capture_output=True)
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        module, wake_state = board_module(), saved(d)
+        passed = [p for p in board_posts(d) if p.get("outcome") == "pass"][-1]
+        # This one lands where it was verified: accepting it runs no commit, so the pass wakes nobody and the run rests.
+        assert passed["mode"] == "isolated", passed
+        assert table(d)["accepted"] is True, table(d)
+        assert module.wakes_coordinator(
+            {"on": "post", "post": passed, "policy": module.policy_of(wake_state)}) is None, passed
 
     def _passed_shared(self, extra):
         d, project, _ = self._git_project(extra)
@@ -9849,6 +9985,324 @@ class M3BoardTests(unittest.TestCase):
 
     def _init(self, *extra):
         return run(os.path.join(self.swarm, "m3"), "init", "M3", *extra).strip()
+
+    def test_every_board_action_is_classified_for_a_coordinator_turn(self):
+        """A board action `hooks/turns.ts` does not classify is counted `noop` in every turn that runs it: named here."""
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "parity.json"), encoding="utf-8") as f:
+            vectors = json.load(f)
+        decided, relayed = set(vectors["decided_actions"]["board"]), set(vectors["relayed_actions"]["board"])
+        # What a turn reads and decides nothing on (DECIDED_ACTIONS' own comment), and the calls no coordinator turn makes:
+        # the hooks' and the pane's own bookkeeping, and a member's own report.
+        read_only = {"read", "show", "status", "plan", "attention", "tail", "wake", "locate", "restore", "agent-run"}
+        not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "ready", "revise", "verdict",
+                      "sync", "adopt", "approve"}
+        actions = set(board_module().ARG_COUNTS)
+        groups = {"decided": decided, "relayed": relayed, "read_only": read_only, "not_a_turn": not_a_turn}
+        # Each action is exactly one of the four: an overlap between any pair is two classifications for one command.
+        shared = [(one, two, sorted(first & second)) for one, first in groups.items() for two, second in groups.items()
+                  if one < two and first & second]
+        assert shared == [], shared
+        assert actions == decided | relayed | read_only | not_a_turn, sorted(actions ^ (decided | relayed | read_only | not_a_turn))
+
+    def test_next_action_names_the_one_decision_from_the_report_alone(self):
+        next_action = board_module().next_action
+        # A candidate waiting on the coordinator comes first, whatever the items say.
+        ready = {"items": [{"kind": "question", "member": "w", "seq": 4}], "ready_to_accept": "c0ffee", "quiet": None}
+        assert next_action(ready) == {"kind": "accept", "member": "coordinator", "seq": 0,
+                                      "text": "accept candidate c0ffee with verify, then report it landed"}
+        # The first item that asks somebody to move, named by its post and never one that only tells of a state. The
+        # member an item names is the one it is about, not always the post's writer, so the post is named by its number.
+        items = {"items": [{"kind": "spend", "member": "w", "seq": 0},
+                           {"kind": "question", "member": "w", "seq": 4},
+                           {"kind": "blocked", "member": "x", "seq": 9}], "ready_to_accept": None, "quiet": None}
+        assert next_action(items) == {"kind": "question", "member": "w", "seq": 4,
+                                      "text": "answer the question at post #4, or take it to the user"}
+        # A dispute names the worker whose finding it is, while the post that raised it is a verifier's: no @ owner.
+        dispute = {"items": [{"kind": "blocked", "member": "w", "seq": 12}], "ready_to_accept": None, "quiet": None}
+        assert next_action(dispute)["text"] == "unblock the wait at post #12", next_action(dispute)
+        assert next_action({"items": [{"kind": "heavy", "member": "w", "seq": 0}], "ready_to_accept": None, "quiet": None})["kind"] == "none"
+        # An accepted shared candidate is not a rest until its commit is made: the step names it, and only then nothing.
+        owed = {"items": [], "ready_to_accept": None, "quiet": None, "commit_owed": "c0ffee"}
+        assert next_action(owed) == {"kind": "commit", "member": "coordinator", "seq": 0,
+                                     "text": "commit the accepted candidate c0ffee by the command its acceptance printed: "
+                                             "the checkout holds it uncommitted until then"}
+        assert next_action(dict(owed, commit_owed=None))["kind"] == "none"
+        paused = next_action({"items": [{"kind": "paused", "member": "coordinator", "seq": 0}], "ready_to_accept": None, "quiet": None})
+        assert paused["text"] == "settle why the run is paused and resume it (@coordinator)", paused
+        assert next_action({"items": [{"kind": "unknown-kind", "member": "w", "seq": 0}], "ready_to_accept": None, "quiet": None})["kind"] == "unknown-kind"
+
+    def test_a_fail_over_a_worker_nobody_can_wake_is_the_coordinators(self):
+        board = board_module()
+        post = {"rejects": ["w"], "to": ["coordinator", "w"], "raised": [{"id": "F1", "cause": "unit"}], "rulings": {}}
+        # Waking the rejected worker is the whole of the verdict's arrival only while it can take a turn.
+        assert board.fail_owned(post, True, True), post
+        assert not board.fail_owned(post, True, False), post
+        members = {"w": {"role": "worker", "id": "w-1", "last_read_seq": 1}}
+        assert board.rejects_ready(post, members), members
+        for cap in ({"ceiling": "1"}, {"paused": "budget spent"}, {"killed": "1"}):
+            assert not board.rejects_ready(post, {"w": dict(members["w"], **cap)}), cap
+        # A successor in its place is who the verdict wakes, and only while it can itself turn: one that never started
+        # is a route only once the engine can start it, and nothing about the wake makes that so.
+        replaced = {"w": dict(members["w"], killed="1", replaced_by="w2"), "w2": {"role": "worker", "last_read_seq": 0}}
+        assert board.rejects_ready(post, replaced, {"w2"}), replaced
+        assert not board.rejects_ready(post, replaced), replaced
+        # One already started keeps taking turns whatever the scheduling answer says.
+        assert board.rejects_ready(post, dict(replaced, w2=dict(replaced["w2"], id="w2-1"))), replaced
+        held = dict(replaced, w2=dict(replaced["w2"], milestone_held="1"))
+        assert not board.rejects_ready(post, held, {"w2"}), held
+        assert not board.rejects_ready({"rejects": ["nobody"]}, members)
+        assert not board.rejects_ready({"rejects": []}, members)
+        # A worker out of wake attempts is as unreachable as one at its ceiling: the coordinator takes the FAIL.
+        exhausted = {"w": dict(members["w"], wake_claim={"seq": 1, "attempts": board.WAKE_ATTEMPTS, "until": 0})}
+        assert not board.rejects_ready(post, exhausted), exhausted
+
+    def test_a_check_given_to_an_owner_wakes_the_coordinator_when_the_owner_cannot_act(self):
+        board = board_module()
+        policy = {"accept": "coordinator", "wake_on_note": "off", "wake_on_ready": "off", "wake_on_turn_end": "off"}
+        post = {"agent": "coordinator", "to": ["coordinator", "w"], "ask": False, "outcome": "fail", "rejects": ["w"],
+                "findings": ["F9"], "rulings": {}, "check": {"candidate": "c1", "token": "t", "state": "code-failure"},
+                "route": "one-owner"}
+        members = {"w": {"role": "worker", "id": "w-1", "last_read_seq": 0}}
+
+        def occasion_at(listed):
+            return {"on": "post", "post": post, "consult": False, "ceiling": False, "plan": True, "successor": False,
+                    "rejects_ready": board.rejects_ready(post, listed), "policy": policy}
+
+        # The owner can take the turn: the route is its wake and the coordinator stays asleep.
+        assert board.wakes_coordinator(occasion_at(members)) is None
+        # Paused, held for a milestone, or out of wake attempts, it cannot, and nobody else is given the check.
+        for cap in ({"paused": "budget spent"}, {"milestone_held": "1"},
+                    {"wake_claim": {"seq": 1, "attempts": board.WAKE_ATTEMPTS, "until": 0}}):
+            stuck = {"w": dict(members["w"], **cap)}
+            assert board.wakes_coordinator(occasion_at(stuck)) == "route", cap
+        # A baseline failure belongs to no worker at all, whoever could act.
+        baseline = dict(post, route="failing-before", rejects=None, outcome=None, findings=None, rulings=None)
+        assert board.wakes_coordinator(dict(occasion_at(members), post=baseline)) is None
+        # The ledger names the route and not an owned FAIL, whatever shape the post was written in.
+        assert board.suppression_of(occasion_at(members), False, True) == "one-owner"
+
+    def test_a_member_wears_out_its_wake_attempts(self):
+        board = board_module()
+        member = {"role": "worker", "id": "w2-1", "last_read_seq": 0}
+        assert board.can_receive_turn(member), member
+        for cap in ({"milestone_held": "1"}, {"ceiling": "1"}, {"paused": "x"}, {"killed": "1"},
+                    {"wake_claim": {"seq": 1, "attempts": board.WAKE_ATTEMPTS, "until": 0}}):
+            assert not board.can_receive_turn(dict(member, **cap)), cap
+        # One attempt short of the limit still receives one: `claim` stamps the last and refuses nothing before it.
+        assert board.can_receive_turn(dict(member, wake_claim={"seq": 1, "attempts": board.WAKE_ATTEMPTS - 1, "until": 0}))
+        # A claim already delivered or retried starts the count again (`until` in the future holds it, not the count).
+        assert board.can_receive_turn(dict(member, wake_claim={"seq": 0, "attempts": 0, "until": 0}))
+        assert not board.can_receive_turn(None)
+
+    def test_a_wake_for_a_piece_reaches_only_a_member_registered_in_its_place(self):
+        board = board_module()
+        live = {"role": "worker", "id": "w-1", "last_read_seq": 1}
+        members = {"w": live, "w2": {"role": "worker", "id": "w2-1", "last_read_seq": 0}}
+        # The author itself is no route for its own piece: after its report nothing addresses it again.
+        assert board.can_receive_turn(live)
+        assert not board.available_to_act("w", members)
+        # The member registered in its place takes over once it is retired.
+        retired = {"w": dict(live, killed="1", replaced_by="w2"), "w2": members["w2"]}
+        assert board.available_to_act("w", retired)
+        # Nobody: retired with no successor, or into a successor held for a milestone or out of wake attempts...
+        assert not board.available_to_act("w", {"w": dict(live, killed="1")})
+        assert not board.available_to_act("w", dict(retired, w2=dict(members["w2"], milestone_held="1")))
+        assert not board.available_to_act("w", dict(retired, w2=dict(members["w2"], wake_claim={"seq": 1, "attempts": 3, "until": 0})))
+        # ...and a successor paused, at its ceiling, or off the roster.
+        assert not board.available_to_act("w", dict(retired, w2=dict(members["w2"], paused="budget spent")))
+        assert not board.available_to_act("w", dict(retired, w2=dict(members["w2"], ceiling="1")))
+        assert not board.available_to_act("nobody", members)
+
+    def test_a_live_authors_uncovered_scope_wakes_the_coordinator_with_no_successor(self):
+        board = board_module()
+        live = {"role": "worker", "id": "w-1", "last_read_seq": 1}
+        members = {"w": live, "w2": {"role": "worker", "id": "w2-1", "last_read_seq": 0}}
+        ready = {"agent": "w", "to": [board.COORDINATOR], "kind": "ready", "uncovered": ["api"], "ask": False}
+        policy = {"accept": "coordinator", "wake_on_note": "off", "wake_on_ready": "off", "wake_on_turn_end": "off"}
+        occasion = {"on": "post", "post": ready, "consult": False, "ceiling": False, "plan": True,
+                    "rejects_ready": False, "policy": policy, "successor": board.ready_successor(ready, members)}
+        assert board.wakes_coordinator(occasion) == "unread", occasion
+        # A READY that addressed the member registered in its place carries the piece there, and the wake stands down.
+        retired = {"w": dict(live, killed="1", replaced_by="w2"), "w2": members["w2"]}
+        addressed = dict(ready, to=[board.COORDINATOR, "w2"])
+        assert board.wakes_coordinator(dict(occasion, post=addressed, successor=board.ready_successor(addressed, retired))) is None
+        # One that named only the coordinator leaves the successor unknowing, so the wake stands.
+        assert board.wakes_coordinator(dict(occasion, successor=board.ready_successor(ready, retired))) == "unread"
+
+    def test_a_member_nothing_can_start_is_no_route_for_a_wake(self):
+        board = board_module()
+        d = self._init("detached_checks=off")
+        run(d, "member", "u", "paths=src/u.py")
+        run(d, "member", "w", "paths=src/a.py")
+        # The member registered in w's place has never started and waits on u, which has reported nothing: nothing
+        # starts it, so a wake delivered there is acted on by nobody.
+        run(d, "replace", "w", "w2", "paths=src/a.py", "depends=u")
+        run(d, "read", "coordinator")
+        ready = {"seq": len(board_posts(d)) + 1, "agent": "w", "kind": "ready", "to": ["coordinator", "w2"],
+                 "ask": False, "text": "@coordinator READY the parser", "uncovered": ["api"], "time": "2026-12-21T00:00:00Z"}
+        with open(os.path.join(d, "board.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(ready) + "\n")
+        def wake():
+            return board.attention(*board.load(d), d)["coordinator_wake"]
+
+        assert wake() == {"seq": ready["seq"], "trigger": "unread"}, wake()
+        # A dependency that reported is a route again: the engine could start the successor and the piece is carried.
+        with mock.patch.object(board, "runnable", return_value=True):
+            assert wake() is None, wake()
+        # A successor already running needs no start, so it carries the piece whatever it waits on.
+        run(d, "member", "w2", "id=w2-1")
+        assert wake() is None, wake()
+
+    def test_a_wake_the_diet_held_back_is_one_line_in_the_ledger(self):
+        board = board_module()
+        policy = {"accept": "coordinator", "wake_on_note": "off", "wake_on_ready": "off", "wake_on_turn_end": "off"}
+        post = {"agent": "v", "to": ["coordinator", "w"], "ask": False, "outcome": "fail", "rejects": ["w"],
+                "raised": [{"id": "F1", "cause": "unit"}], "rulings": {}}
+        occasion = {"on": "post", "post": post, "consult": False, "ceiling": False, "plan": True,
+                    "successor": False, "rejects_ready": True, "policy": policy}
+        assert board.wakes_coordinator(occasion) is None  # the owned FAIL wakes nobody
+        assert board.suppression_of(occasion, False, True) == "owned-fail"
+        # A post the rules never owed is no suppression: nothing was held back to record.
+        assert board.suppression_of(dict(occasion, post=dict(post, to=["w"])), False, True) is None
+        # The successor branch and the routed check each say their own reason.
+        ready = {"agent": "w", "to": ["coordinator", "w2"], "ask": False, "kind": "ready", "uncovered": ["api"]}
+        assert board.suppression_of(dict(occasion, post=ready, successor=True), True, False) == "ready-successor"
+        check = {"agent": "v", "to": ["coordinator", "w"], "check": {"candidate": "c0ffee"}, "route": "one-owner"}
+        assert board.suppression_of(dict(occasion, post=check), False, False) == "one-owner"
+        # A baseline failure is the start commit's and belongs to no owner: the ledger does not credit a worker with it.
+        baseline = dict(check, route="failing-before")
+        assert board.suppression_of(dict(occasion, post=baseline), False, False) == "failing-before"
+        # One line per decision, however often the poll reads it.
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            f.write("{}")
+        board.record_suppressed(d, [(4, "owned-fail"), (4, "owned-fail")])
+        board.record_suppressed(d, [(4, "owned-fail")])
+        with open(os.path.join(d, "events.jsonl"), encoding="utf-8") as f:
+            lines = [json.loads(line) for line in f if line.strip()]
+        assert [line["kind"] for line in lines] == ["wake-suppressed"], lines
+        assert lines[0]["seq"] == 4, lines
+        assert lines[0]["why"] == "owned-fail", lines
+
+    def test_the_suppression_ledger_keeps_one_key_a_decision_and_catches_up(self):
+        board = board_module()
+
+        def run_folder():
+            d = tempfile.mkdtemp()
+            with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+            return d
+
+        def seqs_written(d):
+            with open(os.path.join(d, "events.jsonl"), encoding="utf-8") as f:
+                return [json.loads(line)["seq"] for line in f if line.strip()]
+
+        # Sixty decisions in one poll: the ledger writes its budget and the rest come on the next poll, none lost and
+        # none twice though every poll reads the same sixty.
+        d = run_folder()
+        board.record_suppressed(d, [(seq, "owned-fail") for seq in range(1, 61)])
+        assert len(seqs_written(d)) == board.SUPPRESSED_EVENTS
+        board.record_suppressed(d, [(seq, "owned-fail") for seq in range(1, 61)])
+        board.record_suppressed(d, [(seq, "owned-fail") for seq in range(1, 61)])
+        assert seqs_written(d) == list(range(1, 61))
+        # A post that woke the coordinator when a newer one was written may be suppressed later, when a `retry` makes
+        # its worker wakeable: the key says the line is still owed, whatever its number.
+        late = run_folder()
+        board.record_suppressed(late, [(11, "owned-fail")])
+        board.record_suppressed(late, [(10, "owned-fail"), (11, "owned-fail")])
+        assert seqs_written(late) == [11, 10]
+        board.record_suppressed(late, [(10, "owned-fail"), (11, "owned-fail")])
+        assert seqs_written(late) == [11, 10]
+        # A long board polled over and over stays at one line each, and the ledger holds one key a decision, never a
+        # post the coordinator has read.
+        long_run = run_folder()
+        for _ in range(7):
+            board.record_suppressed(long_run, [(seq, "one-owner") for seq in range(1, 251)])
+        assert seqs_written(long_run) == list(range(1, 251))
+        with open(os.path.join(long_run, board.SUPPRESSED_FILE), encoding="utf-8") as f:
+            assert json.load(f) == {"keys": sorted("%d:one-owner" % seq for seq in range(1, 251))}
+        board.record_suppressed(long_run, [(seq, "one-owner") for seq in range(201, 251)], seen=200)
+        with open(os.path.join(long_run, board.SUPPRESSED_FILE), encoding="utf-8") as f:
+            assert json.load(f) == {"keys": sorted("%d:one-owner" % seq for seq in range(201, 251))}
+        # A ledger an older run wrote, a list of keys, is read as the keys it holds.
+        legacy = run_folder()
+        with open(os.path.join(legacy, board.SUPPRESSED_FILE), "w", encoding="utf-8") as f:
+            json.dump(["1:owned-fail", "9:ready-successor"], f)
+        board.record_suppressed(legacy, [(5, "owned-fail"), (10, "owned-fail")])
+        assert seqs_written(legacy) == [5, 10]
+
+    def test_accept_step_names_the_user_while_accepting_is_theirs(self):
+        next_action = board_module().next_action
+        theirs = {"items": [], "ready_to_accept": "c0ffee", "quiet": None, "policy": {"accept": "user"}, "approved": {}}
+        assert next_action(theirs)["text"] == "ask the user to approve candidate c0ffee with /swarm-approve accept, then accept it"
+        approved = dict(theirs, approved={"accept": "c0ffee"})
+        assert next_action(approved)["text"] == "accept candidate c0ffee with verify, then report it landed"
+        # An approval of an earlier candidate is no approval of this one.
+        earlier = dict(theirs, approved={"accept": "beef"})
+        assert next_action(earlier)["text"].startswith("ask the user to approve candidate c0ffee"), next_action(earlier)
+        # The coordinator's own acceptance takes the verify as before, and an old report with no policy still does.
+        assert next_action({"items": [], "ready_to_accept": "c0ffee", "quiet": None})["text"].startswith("accept candidate c0ffee")
+        # `accept` is the effective policy: a started milestone narrowing the run's to the user is the one that counts.
+        narrowed = dict(theirs, accept="user", policy={"accept": "coordinator"})
+        assert next_action(narrowed)["text"].startswith("ask the user to approve candidate c0ffee"), next_action(narrowed)
+        assert next_action(dict(narrowed, accept="coordinator"))["text"].startswith("accept candidate c0ffee")
+        # How the candidate lands decides the step: a shared one is committed after the accept, an isolated one is in.
+        shared = dict(approved, candidate_mode="shared", repository=True)
+        assert next_action(shared)["text"].startswith("accept candidate c0ffee with verify, then commit it"), next_action(shared)
+        # Outside Git there is no commit for the acceptance to print, so the step asks for no command that never comes.
+        no_repo = dict(approved, candidate_mode="shared", repository=False)
+        assert next_action(no_repo)["text"] == ("accept candidate c0ffee with verify and land it as its accept prints: "
+                                                "this project is no Git repository, so no commit follows"), next_action(no_repo)
+        # A report written before the field existed keeps the wording it had.
+        assert next_action(dict(approved, candidate_mode="shared"))["text"].startswith("accept candidate c0ffee with verify, then commit it")
+        assert next_action(dict(approved, candidate_mode="isolated"))["text"].endswith("then report it landed")
+        # A report from before the mode existed names the acceptance alone, as it did.
+        assert next_action(approved)["text"].endswith("then report it landed")
+
+    def test_a_fail_over_a_cross_piece_cause_wakes_the_coordinator(self):
+        board = board_module()
+        owned = {"rejects": ["w"], "to": ["coordinator", "w"], "raised": [{"id": "F1", "cause": "unit"}]}
+        assert board.fail_owned(owned, True, True), owned
+        for cause in ("integration", "seam", "design", "spec-miss", "infra"):
+            shared = dict(owned, raised=[{"id": "F1", "cause": cause}])
+            assert not board.fail_owned(shared, True, True), cause
+        # A finding recorded before causes existed cannot be read as a rejected worker's own work.
+        legacy = dict(owned, raised=[{"id": "F1"}])
+        assert not board.fail_owned(legacy, True, True), legacy
+        # And whatever the cause, a dispute is a decision.
+        disputed = dict(owned, rulings={"F1": "open"})
+        assert not board.fail_owned(disputed, True, True), disputed
+
+    def test_a_ready_with_uncovered_scope_wakes_unless_a_successor_can_turn(self):
+        board = board_module()
+        post = {"kind": "ready", "agent": "w", "to": ["coordinator"], "uncovered": ["api"], "ask": False}
+        policy = {"wake_on_ready": "off"}
+        assert board.wakes_coordinator({"on": "post", "post": post, "consult": False, "plan": True,
+                                        "successor": True, "policy": policy}) is None
+        assert board.wakes_coordinator({"on": "post", "post": post, "consult": False, "plan": True,
+                                        "successor": False, "policy": policy}) == "unread"
+        assert board.wakes_coordinator({"on": "post", "post": post, "consult": False, "plan": True,
+                                        "policy": policy}) == "unread"
+
+    def test_attention_carries_the_next_line_and_the_read_ends_with_it(self):
+        d = self._init("detached_checks=off")
+        run(d, "member", "w", "paths=a")
+        report = json.loads(run(d, "attention", "--json"))
+        assert report["next_action"]["kind"] == "none", report["next_action"]
+        run(d, "post", "w", "--ask", "@coordinator which file first?")
+        report = json.loads(run(d, "attention", "--json"))
+        assert report["next_action"]["kind"] in {"unread", "question"}, report["next_action"]
+        assert report["next_action"]["text"].startswith(("read the board from", "answer the question at")), report["next_action"]
+        run(d, "read", "coordinator")  # the ask is read: the attention block prints, then the decision line
+        after = json.loads(run(d, "attention", "--json"))["next_action"]
+        page = run(d, "read", "coordinator", "--attention").rstrip().splitlines()
+        assert page[-1] == "next: " + after["text"], page[-3:]
+        # A run whose board asks nothing of anyone names no decision, so the line is not drawn.
+        bare = self._init("detached_checks=off")
+        run(bare, "member", "w", "paths=a")
+        rest = json.loads(run(bare, "attention", "--json"))
+        assert rest["next_action"]["kind"] == "none", rest["next_action"]
+        assert not [line for line in run(bare, "read", "coordinator", "--attention").splitlines() if line.startswith("next: ")]
 
     def test_killed_member_and_ceiling_member_leave_valid_record_without_dead_ends(self):
         d = self._init("detached_checks=off")
@@ -9954,6 +10408,32 @@ class M3BoardTests(unittest.TestCase):
             assert code != 0, (arg, err)
             assert said in err, (arg, err)
         assert (saved(d)["policy"]["handover"], saved(d)["policy"]["context_cap"]) == ("on", "120000")
+        # The compaction floor is the run's to raise: a token count, or off for none, and no handover needed for it.
+        # A compaction floor is the run's to raise, never to lower under the point a coordinator sits at right after
+        # one: a lower trigger would owe a new compaction at every turn end.
+        said_floor = "init: compact_at is a token count of 50000 to 9999999, or off"
+        for args, said in ((("X", "compact_at=9999"), said_floor), (("X", "compact_at=40000"), said_floor),
+                           (("X", "compact_at=099999"),
+                            "init: compact_at is a token count of 50000 to 9999999, or off")):
+            code, _, err = engine.board(os.path.join(self.swarm, "refused-compact"), "init", *args)
+            assert code != 0, (args, err)
+            assert said in err, (args, err)
+        at = self._init("compact_at=140000", "handover=off")
+        assert saved(at)["policy"]["compact_at"] == "140000", saved(at)["policy"]
+        run(at, "limit", "compact_at=120000")
+        assert saved(at)["policy"]["compact_at"] == "120000"
+        run(at, "limit", "compact_at=off")
+        assert saved(at)["policy"].get("compact_at") in (None, "")
+        code, _, err = engine.board(at, "limit", "compact_at=1234")
+        assert code != 0, err
+        assert "compact_at is a token count of 50000 to 9999999, or off" in err, err
+        code, _, err = engine.board(at, "limit", "compact_at=40000")
+        assert code != 0, err
+        assert "compact_at is a token count of 50000 to 9999999, or off" in err, err
+        # A roster holding a figure under the floor, from an older run, reads as none rather than as a loop.
+        assert board_module().policy_of({"policy": {"compact_at": "099999"}})["compact_at"] == ""
+        assert board_module().policy_of({"policy": {"compact_at": "40000"}})["compact_at"] == ""
+        assert board_module().policy_of({"policy": {"compact_at": "50000"}})["compact_at"] == "50000"
         # With records off, a replace keeps the brief as it was before them: bare findings, no record, no folder.
         d = self._init("detached_checks=off", "handover=off")
         run(d, "member", "w")
