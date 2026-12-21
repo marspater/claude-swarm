@@ -64,7 +64,6 @@ export const LEGACY_POLICY: Policy = {
   context_cap: '',
   milestone_compact: 'off',
   compact_at: '',
-  auto_handover: 'off',
 }
 
 const onOff = (val: unknown, fallback: 'on' | 'off'): 'on' | 'off' =>
@@ -76,7 +75,11 @@ const approvalMode = (val: unknown, fallback: Policy['accept']): Policy['accept'
 // A token-count policy key's value: five to seven digits with no leading zero, else '' for none (board.py TOKEN_POLICY).
 // https://regex101.com/?flavor=javascript&regex=%5E%5B1-9%5D%5Cd%7B4%2C6%7D%24&flags=gm&testString=100000%0A099999%0A1234
 const POLICY_TOKENS = /^[1-9]\d{4,6}$/
-const tokenPolicy = (val: unknown): string => typeof val === 'string' && POLICY_TOKENS.test(val) ? val : ''
+// The lowest `compact_at` a run may name (board.py COMPACT_FLOOR): a coordinator holds more than this straight after a
+// compaction, so a lower trigger would owe a new one at every turn end.
+const COMPACT_FLOOR = 50_000
+const tokenPolicy = (val: unknown): string =>
+  typeof val === 'string' && POLICY_TOKENS.test(val) && Number(val) >= COMPACT_FLOOR ? val : ''
 
 /** Fill missing or invalid policy keys with legacy defaults and clear context_cap unless handover is on and valid. */
 export function normalizePolicy(raw?: Partial<Policy>): Policy {
@@ -94,7 +97,6 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
     context_cap: cap,
     milestone_compact: onOff(raw?.milestone_compact, LEGACY_POLICY.milestone_compact ?? 'off'),
     compact_at: tokenPolicy(raw?.compact_at),
-    auto_handover: onOff(raw?.auto_handover, LEGACY_POLICY.auto_handover ?? 'off'),
   }
   if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'off')
   if (raw?.gate !== undefined) result.gate = onOff(raw.gate, 'off')
@@ -155,8 +157,8 @@ export type WakeOccasion =
   | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'partial' | 'milestone' | 'rejects' | 'findings' | 'raised' | 'rulings'>; consult: boolean; ceiling?: boolean;
     /** A milestone started: a plan standing to route a rejected worker's rework (attention's `plan`). */
     plan?: boolean;
-    /** A member registered in this post's author's place that can take a turn: who carries what it leaves uncovered
-     * (board.py's occasion field, from `successor` and `canTakeATurn`). */
+    /** A member registered in this post's author's place that can take a turn, and that the post reached: who carries
+     * what it leaves uncovered (board.py's occasion field, from `ready_successor`). */
     successor?: boolean;
     /** Every worker this verdict rejects can be woken with it (board.py `rejects_ready`): the verdict is their own wake. */
     rejects_ready?: boolean;
@@ -171,7 +173,10 @@ type PostOccasion = Extract<WakeOccasion, { on: 'post' }>
 
 // The causes a rejected worker's own change explains (board.py OWN_WORK_CAUSES): a verdict over these only is that
 // worker's to fix.
-const OWN_WORK_CAUSES: ReadonlySet<string> = new Set(['compile', 'unit', 'hygiene', 'review'])
+const OWN_WORK = ['compile', 'unit', 'hygiene', 'review'] as const
+type OwnWorkCause = (typeof OWN_WORK)[number]
+const OWN_WORK_CAUSES: ReadonlySet<string> = new Set(OWN_WORK)
+const isOwnWorkCause = (value: unknown): value is OwnWorkCause => typeof value === 'string' && OWN_WORK_CAUSES.has(value)
 
 // A route whose post the coordinator reads when it next acts and is not woken for: the failure is the start commit's,
 // not the candidate's, or the engine gave it to the worker it belongs to, which was woken there (board.py NO_WAKE_ROUTES).
@@ -189,11 +194,13 @@ function flaggedWake(post: PostOccasion['post']): string | null | undefined {
 
 function readyWake({ post, consult, ceiling, policy, successor }: PostOccasion): string | null {
   if (ceiling || consult || post.owes_prepare === true) return 'unread'
+  // A run that asked to be woken on every READY is woken on this one too (board.py ready_wake).
+  if (policy.wake_on_ready === 'on') return 'unread'
   const uncovered = Array.isArray(post.uncovered) && post.uncovered.length > 0
-  // A piece the run has a successor for starts nobody here: that member can take a turn and carries it. With none, an
-  // uncovered piece nobody else would pick up is the coordinator's (board.py ready_wake).
+  // A piece a successor the post addressed holds starts nobody here: that member can take a turn and carries it. With
+  // none, an uncovered piece nobody else would pick up is the coordinator's.
   if (uncovered) return successor === true ? null : 'unread'
-  return policy.wake_on_ready === 'on' ? 'unread' : null
+  return null
 }
 
 function outcomeWake(post: PostOccasion['post'], occasion: PostOccasion): string | null {
@@ -219,7 +226,9 @@ export function failOwned(post: PostOccasion['post'], plan: boolean | undefined,
   // A verdict nobody can act on is no wake: waking the rejected worker is the whole of its arrival only when that
   // worker can take a turn (board.py fail_owned).
   if (rejectsReady !== true) return false
-  return !Object.values(post.rulings ?? {}).includes('open')
+  if (post.rulings === undefined) return true  // a verdict that named no ruling has none open
+  // A rulings field nobody can read as a mapping is read as open, as the board reads it: fail closed.
+  return isRecord(post.rulings) && !Object.values(post.rulings).includes('open')
 }
 
 function postWake(occasion: PostOccasion): string | null {
@@ -248,7 +257,8 @@ const WAKE_ATTEMPTS = 3
 function canReceiveTurn(member: Roster[string] | undefined): boolean {
   if (member === undefined) return false
   if (member.killed || member.ceiling || member.paused || member.milestone_held === '1') return false
-  return (member.wake_claim?.attempts ?? 0) < WAKE_ATTEMPTS
+  const attempts = member.wake_claim?.attempts
+  return (typeof attempts === 'number' ? attempts : 0) < WAKE_ATTEMPTS
 }
 
 /**
@@ -258,20 +268,36 @@ function canReceiveTurn(member: Roster[string] | undefined): boolean {
  * coordinator asleep. `rejectsWakeable` adds the member itself, since a verdict does address it.
  */
 export function availableToAct(name: string, members: Roster): boolean {
+  const owner = pieceOwner(name, members)
+  return owner !== undefined && canReceiveTurn(members[owner])
+}
+
+/** The member registered in NAME's place, or undefined when nothing replaced it (board.py `successor`). */
+function pieceOwner(name: string, members: Roster): string | undefined {
   const seen = new Set<string>()
   let at = name
   for (let next = members[at]?.replaced_by; members[at]?.killed && next && !seen.has(at); next = members[at]?.replaced_by) {
     seen.add(at)
     at = next
   }
-  return at !== name && canReceiveTurn(members[at])
+  return at === name ? undefined : at
+}
+
+/**
+ * Whether a READY's uncovered piece is carried without a decision (board.py `ready_successor`): the member registered
+ * in the author's place can take a turn, and the post reached it. A READY names the coordinator and nothing else, so a
+ * successor the post never addressed may not know the piece exists.
+ */
+export function readyReachesSuccessor(post: { readonly agent: string; readonly to: readonly string[] }, members: Roster): boolean {
+  const owner = pieceOwner(post.agent, members)
+  return owner !== undefined && post.to.includes(owner) && canReceiveTurn(members[owner])
 }
 
 /**
  * Whether every worker POST rejects can be woken with it (board.py `rejects_ready`), fail-closed: a name the roster
  * does not hold wakes the coordinator.
  */
-export function rejectsWakeable(post: PostOccasion['post'], members: Roster): boolean {
+export function rejectsWakeable(post: { readonly rejects?: readonly string[] }, members: Roster): boolean {
   const rejects = post.rejects ?? []
   return rejects.length > 0 && rejects.every(name => {
     const member = members[name]
@@ -942,8 +968,11 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
   if (isPostKind(kind) || kind === 'grant') kept.kind = kind
   if (typeof subject === 'string') kept.subject = clean(subject)
   if (Array.isArray(raised)) {
+    // `cause` decides whether a FAIL is a rejected worker's own to settle (see failOwned), so it is kept: a known one
+    // only, since anything else would read as owned work the board never meant.
     kept.raised = raised.filter(isRecord).flatMap(one => typeof one.id === 'string' && typeof one.evidence === 'string'
-      ? [{ id: clean(one.id), evidence: clean(one.evidence), ...(typeof one.revision === 'string' && { revision: clean(one.revision) }) }] : [])
+      ? [{ id: clean(one.id), evidence: clean(one.evidence), ...(typeof one.revision === 'string' && { revision: clean(one.revision) }),
+        ...(isOwnWorkCause(one.cause) && { cause: one.cause }) }] : [])
   }
   if (isRecord(rulings)) {
     kept.rulings = Object.fromEntries(Object.entries(rulings).flatMap(([id, ruling]) => isRuling(ruling) ? [[clean(id), ruling]] : []))

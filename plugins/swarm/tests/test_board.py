@@ -4710,13 +4710,18 @@ class BoardRegressions(unittest.TestCase):
         # A kind of vector added to the file and checked here by nobody would let drift through unseen.
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
-                                "relayed_actions", "brief", "policy", "wakes", "tools", "idle_complete", "available"}, sorted(vectors)
+                                "relayed_actions", "brief", "policy", "wakes", "tools", "idle_complete", "available",
+                                "ready", "rejects_ready"}, sorted(vectors)
         for case in vectors["context_stop"]:
             assert board.context_stop(case["kind"], case["cap"]) == case["stop"], case
         for case in vectors["accept_policy"]:
             assert board.accept_policy({"policy": case["policy"], "milestones": case["milestones"], "milestone_boundary": case["boundary"]}) == case["expect"], case
-        for case in vectors["available"]:  # who a wake for a piece reaches: the successor in its place, else itself
+        for case in vectors["available"]:  # who a wake for a piece reaches: the successor in its place, never itself
             assert board.available_to_act(case["name"], case["members"]) == case["expect"], case
+        for case in vectors["ready"]:  # a READY's uncovered piece is carried only by a successor it addressed
+            assert board.ready_successor(case["post"], case["members"]) == case["expect"], case
+        for case in vectors["rejects_ready"]:  # a verdict reaches a worker it addressed, or an eligible successor
+            assert board.rejects_ready({"rejects": case["rejects"]}, case["members"]) == case["expect"], case
         for case in vectors["idle_complete"]:  # when a run has nothing left to do and every member has said so
             assert board.idle_complete(case["state"], case["posts"], case["items"], case["landed"]) == case["expect"], case
         for key, val in vectors["policy"]["new"].items():
@@ -9923,11 +9928,41 @@ class M3BoardTests(unittest.TestCase):
         ready = {"agent": "w", "to": [board.COORDINATOR], "kind": "ready", "uncovered": ["api"], "ask": False}
         policy = {"accept": "coordinator", "wake_on_note": "off", "wake_on_ready": "off", "wake_on_turn_end": "off"}
         occasion = {"on": "post", "post": ready, "consult": False, "ceiling": False, "plan": True,
-                    "rejects_ready": False, "policy": policy, "successor": board.available_to_act("w", members)}
+                    "rejects_ready": False, "policy": policy, "successor": board.ready_successor(ready, members)}
         assert board.wakes_coordinator(occasion) == "unread", occasion
-        # With somebody registered in the author's place the piece is carried there, and the wake stands down.
+        # A READY that addressed the member registered in its place carries the piece there, and the wake stands down.
         retired = {"w": dict(live, killed="1", replaced_by="w2"), "w2": members["w2"]}
-        assert board.wakes_coordinator(dict(occasion, successor=board.available_to_act("w", retired))) is None
+        addressed = dict(ready, to=[board.COORDINATOR, "w2"])
+        assert board.wakes_coordinator(dict(occasion, post=addressed, successor=board.ready_successor(addressed, retired))) is None
+        # One that named only the coordinator leaves the successor unknowing, so the wake stands.
+        assert board.wakes_coordinator(dict(occasion, successor=board.ready_successor(ready, retired))) == "unread"
+
+    def test_a_wake_the_diet_held_back_is_one_line_in_the_ledger(self):
+        board = board_module()
+        policy = {"accept": "coordinator", "wake_on_note": "off", "wake_on_ready": "off", "wake_on_turn_end": "off"}
+        post = {"agent": "v", "to": ["coordinator", "w"], "ask": False, "outcome": "fail", "rejects": ["w"],
+                "raised": [{"id": "F1", "cause": "unit"}], "rulings": {}}
+        occasion = {"on": "post", "post": post, "consult": False, "ceiling": False, "plan": True,
+                    "successor": False, "rejects_ready": True, "policy": policy}
+        assert board.wakes_coordinator(occasion) is None  # the owned FAIL wakes nobody
+        assert board.suppression_of(occasion, False, True) == "owned-fail"
+        # A post the rules never owed is no suppression: nothing was held back to record.
+        assert board.suppression_of(dict(occasion, post=dict(post, to=["w"])), False, True) is None
+        # The successor branch and the routed check each say their own reason.
+        ready = {"agent": "w", "to": ["coordinator", "w2"], "ask": False, "kind": "ready", "uncovered": ["api"]}
+        assert board.suppression_of(dict(occasion, post=ready, successor=True), True, False) == "ready-successor"
+        check = {"agent": "v", "to": ["coordinator", "w"], "check": {"candidate": "c0ffee"}, "route": "one-owner"}
+        assert board.suppression_of(dict(occasion, post=check), False, False) == "one-owner"
+        # One line per decision, however often the poll reads it.
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            f.write("{}")
+        board.record_suppressed(d, [(4, "owned-fail"), (4, "owned-fail")])
+        board.record_suppressed(d, [(4, "owned-fail")])
+        with open(os.path.join(d, "events.jsonl"), encoding="utf-8") as f:
+            lines = [json.loads(line) for line in f if line.strip()]
+        assert [line["kind"] for line in lines] == ["wake-suppressed"], lines
+        assert (lines[0]["seq"], lines[0]["why"]) == (4, "owned-fail"), lines
 
     def test_accept_step_names_the_user_while_accepting_is_theirs(self):
         next_action = board_module().next_action
@@ -10101,8 +10136,12 @@ class M3BoardTests(unittest.TestCase):
             assert said in err, (arg, err)
         assert (saved(d)["policy"]["handover"], saved(d)["policy"]["context_cap"]) == ("on", "120000")
         # The compaction floor is the run's to raise: a token count, or off for none, and no handover needed for it.
-        for args, said in ((("X", "compact_at=9999"), "init: compact_at is a token count of 10000 to 9999999, or off"),
-                           (("X", "compact_at=099999"), "init: compact_at is a token count of 10000 to 9999999, or off")):
+        # A compaction floor is the run's to raise, never to lower under the point a coordinator sits at right after
+        # one: a lower trigger would owe a new compaction at every turn end.
+        said_floor = "init: compact_at is a token count of 50000 to 9999999, or off"
+        for args, said in ((("X", "compact_at=9999"), said_floor), (("X", "compact_at=40000"), said_floor),
+                           (("X", "compact_at=099999"),
+                            "init: compact_at is a token count of 50000 to 9999999, or off")):
             code, _, err = engine.board(os.path.join(self.swarm, "refused-compact"), "init", *args)
             assert code != 0, (args, err)
             assert said in err, (args, err)
@@ -10114,8 +10153,14 @@ class M3BoardTests(unittest.TestCase):
         assert saved(at)["policy"].get("compact_at") in (None, "")
         code, _, err = engine.board(at, "limit", "compact_at=1234")
         assert code != 0, err
-        assert "compact_at is a token count of 10000 to 9999999, or off" in err, err
+        assert "compact_at is a token count of 50000 to 9999999, or off" in err, err
+        code, _, err = engine.board(at, "limit", "compact_at=40000")
+        assert code != 0, err
+        assert "compact_at is a token count of 50000 to 9999999, or off" in err, err
+        # A roster holding a figure under the floor, from an older run, reads as none rather than as a loop.
         assert board_module().policy_of({"policy": {"compact_at": "099999"}})["compact_at"] == ""
+        assert board_module().policy_of({"policy": {"compact_at": "40000"}})["compact_at"] == ""
+        assert board_module().policy_of({"policy": {"compact_at": "50000"}})["compact_at"] == "50000"
         # With records off, a replace keeps the brief as it was before them: bare findings, no record, no folder.
         d = self._init("detached_checks=off", "handover=off")
         run(d, "member", "w")

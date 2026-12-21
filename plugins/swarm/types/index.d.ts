@@ -41,8 +41,6 @@ export type Policy = {
   milestone_compact?: 'on' | 'off'
   /** The context the hooks compact the coordinator's conversation at, when the window allows no lower one ('' = theirs). */
   compact_at?: string
-  /** Whether the engine replaces a member that hands back unfinished scope and starts its successor (0.8.0 phase 3). */
-  auto_handover?: 'on' | 'off'
 }
 
 export type Milestone = {

@@ -8,7 +8,7 @@ import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME,
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, availableToAct, rejectsWakeable, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -2572,7 +2572,7 @@ async function refresh($: EngineInterface): Promise<void> {
     const planStanding = (state.milestones ?? []).some(m => m.stage === 'started')
     const wakeTriggerOf = (post: Post) => wakesCoordinator({
       on: 'post', post, consult: state.members[post.agent]?.consult === '1', ceiling: Boolean(state.members[post.agent]?.ceiling),
-      plan: planStanding, successor: availableToAct(post.agent, state.members),
+      plan: planStanding, successor: readyReachesSuccessor(post, state.members),
       rejects_ready: rejectsWakeable(post, state.members), policy: wakePolicy,
     })
     const unread = allUnread.filter(post => wakeTriggerOf(post) !== null)
@@ -3235,6 +3235,9 @@ function logCompaction($: EngineInterface, dir: string | undefined, line: Compac
 const UNDER_THRESHOLD = 'the conversation is under the threshold'
 // Said by the owed line just before it: seen live after every owed line, as the next poll asked again at once.
 const OWED_ALREADY = 'one is owed already'
+/** How many asks a compaction gets before the log says the host never settled it, and the line it writes. */
+const COMPACTION_UNSETTLED_TRIES = 3
+const COMPACTION_UNSETTLED = 'the host never settled the compaction it was asked for'
 const NOT_COMPACTING = 'compaction failed in this session'
 const COOLING = 'a compaction failed a moment ago'
 const NO_FIGURE = 'the host named no context figure'
@@ -3451,11 +3454,21 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
   // same answer is one line. Seen live: 137k to 192k over 39 steps and no line, so nothing said whether the host
   // named too little or a condition never held.
   const decided = (line: CompactionLine): void => {
-    if (line.why === OWED_ALREADY) return
+    // An owed compaction is no line to repeat on every poll, but one the host never settles is the wedge CLAU-46 found:
+    // asked three times without settling, it is said once per stretch, the only trace of a wake held back for ever.
+    if (line.why === OWED_ALREADY) {
+      if (owedCompaction !== undefined && owedCompaction.tries >= COMPACTION_UNSETTLED_TRIES &&
+          `${dir}\n${line.stage}\n${COMPACTION_UNSETTLED}` !== compactionDecision && ownedRoster?.dir === dir) {
+        logCompaction($, dir, { stage: line.stage, why: COMPACTION_UNSETTLED })
+      }
+      return
+    }
     if (`${dir}\n${line.stage}\n${line.why ?? ''}` !== compactionDecision && ownedRoster?.dir === dir) logCompaction($, dir, line)
   }
   const early = blocked()
   if (early) {
+    // A pause or a cooldown is no deferral: nothing waits a turn for it, and a hold kept here would resume spent.
+    compactionHeld = undefined
     decided({ stage: Stage.notOwed, why: early })
     return false
   }

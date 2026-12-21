@@ -177,3 +177,18 @@ test('the long-conversation note follows the run\'s own compact_at, not the defa
   // Under the default floor the same conversation is nowhere near the note's threshold: the diet tests above cover it.
   expect(run.stages.filter(one => one.stage === 'owed')).toEqual([])
 })
+
+test('the deferral cap ends on its own: a compaction held for a pass goes ahead a minute later', async ($, on) => {
+  const run = dietRun(on)
+  await settle(run.clock, $)
+  run.usage.tokens = 190_000
+  run.list.push({ agent: 'inv1', to: ['coordinator'], text: 'which parser file?', ask: true })
+  await run.clock.advance(2000)
+  // The unread post is the next turn's own read, so the compaction gives that turn the first chance...
+  expect(run.compactions).toEqual([])
+  expect(run.stages.at(-1)).toMatchObject({ stage: 'not-owed', why: 'posts wait unread' })
+  // ...and a minute with no turn end is the cap's other arm: it goes ahead anyway, so no unread post wedges it for ever.
+  await run.clock.advance(61_000)
+  expect(run.compactions.length).toBeGreaterThan(0)
+  expect(run.stages.some(one => one.stage === 'owed')).toBe(true)
+})

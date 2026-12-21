@@ -56,7 +56,7 @@ last_read_seq,last_nudged_seq,wake_claim,told,killed,replaced_by,retired_at,stoo
 delivered,clipped}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
 `read` has shown it in full ("clipped" those it could show only in part); "ceiling" marks a read-only member whose context
-reached CONTEXT_STOP, and "why" says why a member was retired. A run's "policy" {"detached_checks": "on"|"off", "compact_at": TOKENS|"", "auto_handover": "on"|"off", ...} says where the plan's checks run (no policy, as before 0.5.0, is off),
+reached CONTEXT_STOP, and "why" says why a member was retired. A run's "policy" {"detached_checks": "on"|"off", "compact_at": TOKENS|"", ...} says where the plan's checks run (no policy, as before 0.5.0, is off),
 a candidate's "check" in verification.json is their outcome). A run's "killed" is the reason `kill` closed it, and
 "partial" {"reason","gaps":[[name,seq]]} what `close --partial` closed it with. A verdict records "outcome", "candidate",
 "rejects", "raised" [{id,evidence,revision,cause}], "rulings" {id: resolved|open}, "findings" (the ids it gave), and a fail "survived"
@@ -375,6 +375,8 @@ USAGE = __doc__.split("\n\n")[1]
 
 
 EVENTS_FILE = "events.jsonl"
+# The wake decisions already written to the log above, so a poll that reads the same ones again writes no line twice.
+SUPPRESSED_FILE = ".wake-suppressed"
 # Commands polled or run many times a second by the pane, and the ones that record their own, richer event.
 UNLOGGED = {"tail", "wake", "show", "status", "plan", "attention", "account", "event", "locate", "agent-run", "restore"}
 # Their arguments are binding keys, claim tokens and agent addresses: the command is logged, its arguments are not.
@@ -668,14 +670,13 @@ POLICY = {
     # The context the hooks compact the coordinator's conversation at, when the model's window allows no lower one: unset
     # reads as their own floor (hooks/register.tsx HEAVY_CONVERSATION), so a run may raise it and no run need set it.
     "compact_at": (None, "", ""),
-    # Whether the engine itself replaces a member that hands back unfinished scope and starts its successor. Nothing does
-    # yet (0.8.0 phase 3), and the READY suppression no longer reads this key: what leaves the coordinator asleep is a
-    # member actually registered in the author's place, so with none an uncovered READY wakes as it always did.
-    "auto_handover": (("on", "off"), "off", "off"),
 }
 CONTEXT_CAP = re.compile(r"[1-9]\d{4,6}", re.ASCII)
 # The policy keys that hold a token figure, written as the count or "" for none. Mirrors hooks/roster.ts TOKEN_POLICY.
 TOKEN_POLICY = ("context_cap", "compact_at")
+# The lowest `compact_at` a run may name: a coordinator holds more than this straight after a compaction, so a lower
+# trigger owes a new one at every turn end and the diet becomes a loop. Mirrors hooks/roster.ts COMPACT_FLOOR.
+COMPACT_FLOOR = 50000
 INIT_ONLY_POLICY = {"accept", "close"}
 POLICY_ARG = re.compile(r"(%s)=(\S*)" % "|".join(POLICY))
 POLICY_TAIL = re.compile(r"(?<!\S)(%s)=(\S*)\Z" % "|".join(POLICY))
@@ -735,10 +736,15 @@ def policy_of(state):
     return resolved
 
 
+def below_compact_floor(key, val):
+    """Whether VAL, a token count for KEY, sits under the floor `compact_at` keeps (`COMPACT_FLOOR`)."""
+    return key == "compact_at" and int(val) < COMPACT_FLOOR
+
+
 def policy_value(key, allowed, legacy, val):
     """Stored VAL for policy KEY when valid, else LEGACY."""
     if key in TOKEN_POLICY:
-        valid = isinstance(val, str) and CONTEXT_CAP.fullmatch(val)
+        valid = isinstance(val, str) and bool(CONTEXT_CAP.fullmatch(val)) and not below_compact_floor(key, val)
     elif allowed is None:
         valid = isinstance(val, str)
     else:
@@ -1295,7 +1301,10 @@ def fail_owned(post, plan, rejects_ready):
     if any(not isinstance(entry, dict) or entry.get("cause") not in OWN_WORK_CAUSES for entry in raised):
         return False
     rulings = post.get("rulings")
-    return not (isinstance(rulings, dict) and "open" in rulings.values())
+    if rulings is None:  # a verdict that named no ruling has none open
+        return True
+    # A rulings field nobody can read as a mapping is read as open, as the hooks read it: fail closed.
+    return isinstance(rulings, dict) and "open" not in rulings.values()
 
 
 def kind_wake(post, occasion, policy):
@@ -1325,9 +1334,12 @@ def ready_wake(post, occasion, policy):
     uncovered = post.get("uncovered")
     if occasion.get("ceiling") or occasion.get("consult") or post.get("owes_prepare") is True:
         return "unread"
+    # A run that asked to be woken on every READY is woken on this one too: its own setting outranks the branch below.
+    if policy.get("wake_on_ready") == "on":
+        return "unread"
     if isinstance(uncovered, list) and uncovered:
         return None if occasion.get("successor") is True else "unread"
-    return "unread" if policy.get("wake_on_ready") == "on" else None
+    return None
 
 
 def turn_end_wake(occasion, policy):
@@ -3092,7 +3104,10 @@ def can_receive_turn(member):
     if member.get("milestone_held") == "1" or member.get("killed") or member.get("ceiling") or member.get("paused"):
         return False
     claim = member.get("wake_claim")
-    return not isinstance(claim, dict) or claim.get("attempts", 0) < WAKE_ATTEMPTS
+    if not isinstance(claim, dict):
+        return True
+    attempts = claim.get("attempts")
+    return (attempts if isinstance(attempts, int) else 0) < WAKE_ATTEMPTS
 
 
 def available_to_act(name, members):
@@ -3102,6 +3117,61 @@ def available_to_act(name, members):
     coordinator can hand on (the READY side; `rejects_ready` adds the member itself, since a verdict addresses it)."""
     handed = successor(name, members)
     return handed != name and can_receive_turn(members.get(handed))
+
+
+# The reasons a wake the rules would have taken is held back, each one the engine's own decision and no reading of
+# words: an owned FAIL, a READY a successor the post reached carries, and a check the board routed to its owner.
+SUPPRESSIONS = {"owned-fail": "a FAIL whose findings are its rejected workers' own",
+                "ready-successor": "a READY's uncovered scope a successor was told about",
+                "one-owner": "a check the board routed to its owner"}
+
+
+def suppression_of(occasion, successor_now, rejects_now):
+    """The reason OCCASION wakes nobody where the rules would have, or None: the same decision with every suppression
+    out of the way is what says a wake was held back rather than never owed."""
+    if wakes_coordinator(dict(occasion, successor=False, rejects_ready=False,
+                              post=dict(occasion.get("post") or {}, route=None))) is None:
+        return None
+    if rejects_now and (occasion.get("post") or {}).get("outcome") == "fail":
+        return "owned-fail"
+    if successor_now:
+        return "ready-successor"
+    return "one-owner"
+
+
+def record_suppressed(d, suppressed):
+    """One `wake-suppressed` event per new one of SUPPRESSED ([(seq, why)]), and none twice: the decision is read on
+    every poll, so the log keeps the keys it has written and writes each of them once. Best effort, under no lock:
+    what it cannot write costs a line in the ledger, never the read it was made for."""
+    if not suppressed or d is None:
+        return
+    path = os.path.join(d, SUPPRESSED_FILE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            written = [key for key in json.load(f) if isinstance(key, str)]
+    except (OSError, ValueError):
+        written = []
+    keys = ["%d:%s" % (seq, why) for seq, why in suppressed]
+    fresh = [key for key in dict.fromkeys(keys) if key not in written]
+    if not fresh:
+        return
+    for key in fresh[-50:]:
+        seq, _, why = key.partition(":")
+        event(d, "wake-suppressed", seq=int(seq), why=why, rule=SUPPRESSIONS.get(why, ""))
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump((written + fresh)[-100:], f)
+    except OSError:
+        pass
+
+
+def ready_successor(post, members):
+    """Whether a READY's uncovered piece is carried without a decision: the member registered in the author's place can
+    take a turn, and the post reaches it. A READY names the coordinator and nothing else, so a successor the post never
+    addressed may not know the piece exists, and the wake stays."""
+    handed = successor(post.get("agent"), members)
+    return (handed != post.get("agent") and handed in (post.get("to") or ())
+            and can_receive_turn(members.get(handed)))
 
 
 def rejects_ready(post, members):
@@ -3911,25 +3981,32 @@ def attention(state, posts, d=None):
     coord_seen = (members.get(COORDINATOR) or {}).get("last_read_seq", 0)
     coord_wake = None
     wake_policy = dict(policy, accept=accept_policy(state))  # a started milestone may narrow accept; the report keeps the run's
-    # What a post's wake decision reads besides the post: a milestone started is a plan the rework routes through, and
-    # somebody able to act for the author — who carries the piece it leaves uncovered, whether that is a member
-    # registered in its place or the author itself when it is still live — is one wake the coordinator need not take.
+    # What a post's wake decision reads besides the post: a milestone started is a plan the rework routes through, and a
+    # member registered in the author's place that the post addressed carries the piece the author leaves uncovered:
+    # one wake the coordinator need not take.
     plan_standing = any(isinstance(m, dict) and m.get("stage") == "started" for m in state.get("milestones") or [])
+    suppressed = []
     for post in reversed(posts):
         if post["seq"] <= coord_seen:
             break
         author = members.get(post.get("agent")) or {}
-        trig = wakes_coordinator({
-            "on": "post", "post": post,
-            "consult": author.get("consult") == "1",
-            "ceiling": bool(author.get("ceiling")),
-            "plan": plan_standing,
-            "successor": available_to_act(post.get("agent"), members),
-            "rejects_ready": rejects_ready(post, members),
-            "policy": wake_policy})
+        successor_now, rejects_now = ready_successor(post, members), rejects_ready(post, members)
+        occasion = {"on": "post", "post": post,
+                    "consult": author.get("consult") == "1",
+                    "ceiling": bool(author.get("ceiling")),
+                    "plan": plan_standing,
+                    "successor": successor_now, "rejects_ready": rejects_now,
+                    "policy": wake_policy}
+        trig = wakes_coordinator(occasion)
         if trig:
             coord_wake = {"seq": post["seq"], "trigger": trig}
             break
+        # What the diet held back, for the ledger: the same decision with the suppressions out of the way. A wake nobody
+        # measures is a saving nobody can weigh, so each one is one event line (see `record_suppressed`).
+        why = suppression_of(occasion, successor_now, rejects_now)
+        if why:
+            suppressed.append((post["seq"], why))
+    record_suppressed(d, suppressed)
     check_now = check_view(d, state)
     has_claim = any(isinstance(m.get("wake_claim"), dict) and m["wake_claim"].get("until", 0) > time.time()
                     for m in members.values())
@@ -5345,8 +5422,8 @@ def init_args(args):
         if key in TOKEN_POLICY:
             if val == "off":
                 val = ""
-            elif not CONTEXT_CAP.fullmatch(val):
-                sys.exit("init: %s is a token count of 10000 to 9999999, or off" % key)
+            elif not CONTEXT_CAP.fullmatch(val) or below_compact_floor(key, val):
+                sys.exit("init: %s is a token count of %d to 9999999, or off" % (key, COMPACT_FLOOR if key == "compact_at" else 10000))
         elif allowed is None:
             try:
                 val = clean_protected(val)
@@ -6783,8 +6860,8 @@ def main(argv):
                 if key in TOKEN_POLICY:
                     if val == "off":
                         val = None
-                    elif not CONTEXT_CAP.fullmatch(val):
-                        sys.exit("limit: %s is a token count of 10000 to 9999999, or off" % key)
+                    elif not CONTEXT_CAP.fullmatch(val) or below_compact_floor(key, val):
+                        sys.exit("limit: %s is a token count of %d to 9999999, or off" % (key, COMPACT_FLOOR if key == "compact_at" else 10000))
                 elif allowed is None:
                     try:
                         val = clean_protected(val)
