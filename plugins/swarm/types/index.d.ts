@@ -43,6 +43,7 @@ export type Policy = {
   milestone_compact?: 'on' | 'off'
   /** The context the hooks compact the coordinator's conversation at, when the window allows no lower one ('' = theirs). */
   compact_at?: string
+  fresh_verifier?: 'on' | 'off'
 }
 
 export type Milestone = {

@@ -8406,6 +8406,24 @@ class DetachedChecks(unittest.TestCase):
         put_table(d, found)
         verdict(d, "v", "pass", candidate=cand)
 
+    def test_a_pass_retires_no_verifier_until_the_candidate_lands(self):
+        """0.8.0: the engine retires a verifier after a fail or a blocked verdict, never after a pass. The one that
+        passed a candidate is the only one that can answer for it until it lands (`land_milestone` retires the
+        milestone's members) or a newer candidate supersedes it."""
+        d, project = self._fresh("fresh_verifier=on")
+        run(d, "member", "w", "id=w1")
+        run(d, "member", "v", "role=verifier", "id=v1")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project)
+        self._hold(d)
+        self._check(d, "green")
+        verdict(d, "v", "pass", candidate=cand)
+        assert table(d)["verified_by"] == "v", table(d)
+        roster = saved(d)
+        assert not roster["members"]["v"].get("killed"), roster["members"]["v"]
+        assert "replaced_by" not in roster["members"]["v"], roster["members"]["v"]
+        assert "v-2" not in roster["members"], sorted(roster["members"])
+
     def test_a_candidate_prepared_with_no_checks_is_passed_without_test(self):
         d, project = self._fresh()
         run(d, "member", "w", "profile=designer")
@@ -12625,6 +12643,102 @@ class M4BoardTests(unittest.TestCase):
                 assert "(lines 3)" in ev, ev
             else:
                 assert "(lines " not in ev, ev
+
+
+class FreshVerifier(unittest.TestCase):
+    """0.8.0: a verifier is fresh for each candidate (`fresh_verifier=on`). A fail or blocked verdict retires it in the
+    engine, and the hooks stop its agent from the roster; the successor slot takes its place with the open finding ids
+    and nobody starts it until a candidate prepared after the rejected one is actionable. The board then asks the
+    coordinator to start it, once (Mode B: spawning stays the coordinator's)."""
+
+    def _fresh(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        d = run(os.path.join(temp.name, ".swarm", "fv"), "init", "Fresh", "fresh_verifier=on").strip()
+        run(d, "member", "w", "id=w1")
+        run(d, "member", "v", "role=verifier", "id=v1")
+        run(d, "ready", "w", stdin="done")
+        # No check record: the configuration where detached checks hold nobody, and a candidate reads as actionable
+        # the moment it is on the table.
+        put_table(d, {"candidate": "c1", "path": temp.name, "mode": "shared", "digest": "0" * 64, "detached": False})
+        return d, temp.name
+
+    def _successor(self, d, held=True):
+        """The registered slot: no agent, and held when the verdict rejected work nobody has reworked yet."""
+        roster, old = saved(d), saved(d)["members"]["v"]
+        assert old["killed"] == "1", old
+        assert old["replaced_by"] == "v-2", old
+        new = roster["members"]["v-2"]
+        assert new["role"] == "verifier", new
+        assert "id" not in new, new
+        if held:
+            assert new["checks_held"] == "1", new
+            assert new["after_candidate"] == "c1", new
+        else:
+            assert "checks_held" not in new, new
+            assert "after_candidate" not in new, new
+        return new
+
+    def _unstarted(self, d):
+        return [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "unstarted"]
+
+    def test_a_fail_retires_the_verifier_and_holds_its_successor_for_the_next_candidate(self):
+        d, project = self._fresh()
+        fail(d, "v", ["w"], "the retry sends two fetches")
+        new = self._successor(d)
+        assert new["after_candidate"] == "c1", new
+        brief = board_posts(d)[-1]
+        assert brief["to"] == ["v-2"], brief
+        assert "BRIEF (replaces v)" in brief["text"], brief
+        assert "F1" in brief["text"], brief  # the open id it rules on in its one pass
+        # Held: the candidate its predecessor rejected is still the actionable one, and nothing is started for it.
+        assert table(d)["candidate"] == "c1", table(d)
+        assert self._unstarted(d) == [], self._unstarted(d)
+
+    def test_a_blocked_verdict_leaves_the_candidate_on_the_table_to_its_successor(self):
+        """A blocked verdict rejected no work: `prepare` hands back the standing candidate with its own id, so a slot
+        held for a "next" one would wait for a candidate nothing prepares. The successor starts on the one that stands."""
+        d, project = self._fresh()
+        verdict(d, "v", "blocked", candidate="c1", note="the checkout would not build")
+        self._successor(d, held=False)
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+        assert table(d)["candidate"] == "c1", table(d)
+
+    def test_a_brief_to_a_held_successor_starts_it_on_the_candidate_that_stands(self):
+        """A fail whose findings the coordinator rules no defect: nobody reworks, so no candidate is prepared and the
+        slot would wait for one forever. The coordinator's own brief is the release."""
+        d, project = self._fresh()
+        fail(d, "v", ["w"], "the retry sends two fetches")
+        self._successor(d)
+        assert self._unstarted(d) == [], self._unstarted(d)
+        run(d, "post", "coordinator", "--brief=v-2", stdin="@v-2 BRIEF\nF1 is no defect: check it and rule it resolved")
+        run(d, "status")  # a derived hold is written by the next command that saves, as checks_held always is
+        released = saved(d)["members"]["v-2"]
+        assert "after_candidate" not in released, released
+        assert "checks_held" not in released, released
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+
+    def test_the_successor_starts_only_for_a_candidate_prepared_after_the_one_it_judged(self):
+        d, project = self._fresh()
+        fail(d, "v", ["w"], "the retry sends two fetches")
+        put_table(d, {"candidate": "c2", "path": project, "mode": "shared", "digest": "1" * 64, "detached": False})
+        run(d, "ready", "w", answers(F1=("fixed", "retry.py:4 dedupes")), stdin="fixed")
+        assert "checks_held" not in saved(d)["members"]["v-2"], saved(d)["members"]["v-2"]
+        assert "after_candidate" not in saved(d)["members"]["v-2"], saved(d)["members"]["v-2"]
+        # One wake, naming the successor and nothing else: the spawn stays the coordinator's.
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+
+    def test_a_run_with_the_legacy_loop_keeps_its_verifier(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        d = run(os.path.join(temp.name, ".swarm", "legacy-fv"), "init", "Legacy").strip()
+        run(d, "member", "w", "id=w1")
+        run(d, "member", "v", "role=verifier", "id=v1")
+        run(d, "ready", "w", stdin="done")
+        fail(d, "v", ["w"], "the retry sends two fetches")
+        roster = saved(d)
+        assert not roster["members"]["v"].get("killed"), roster["members"]["v"]
+        assert "v-2" not in roster["members"], sorted(roster["members"])
 
 
 if __name__ == "__main__":
