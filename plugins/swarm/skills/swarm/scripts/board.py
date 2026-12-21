@@ -2778,12 +2778,12 @@ def claimed_pass(d, verifier, candidate):
     if isinstance(check, dict) and check.get("state") != "green":
         sys.exit("candidate %s's checks are %s: a pass needs them green for this candidate. Wait for the CANDIDATE post "
                  "that reports them green; report anything else as blocked or as a note." % (named, check.get("state")))
-    if by and verify.is_active_verifier(d, by):
+    if by and verify.pass_holds(d, candidate):
         sys.exit("candidate %s was already passed by @%s: post no verdict on it, only what your own review finds" % (named, by))
     green = isinstance(check, dict) and check.get("token") and check.get("digest") == candidate.get("digest")
     if not (green or candidate.get("no_checks")) or not verify.is_active_verifier(d, verifier):
         return False
-    return {**candidate, "verified_by": verifier}
+    return {**candidate, "verified_by": verifier, "verifier_active": True}
 
 
 def stale_pass(d, candidate, closed=False):
@@ -2803,12 +2803,12 @@ def stale_pass(d, candidate, closed=False):
 
 def verifier_gone(d, candidate):
     """Why CANDIDATE's pass no longer holds when the verifier that gave it has left, or None: `accept` takes a pass
-    only from an active verifier (verify.is_active_verifier), so neither does anything that judges one here."""
+    only from a verifier active when it gave it (verify.pass_holds), so neither does anything that judges one here."""
     import verify  # late: verify.py imports this module
     by = candidate.get("verified_by")
-    if by and not verify.is_active_verifier(d, by):
-        return "@%s, who passed it, is no longer an active verifier, so `accept` takes no pass of its" % by.lstrip("@")
-    return None
+    if not by or verify.pass_holds(d, candidate):
+        return None
+    return "@%s, who passed it, is no longer an active verifier, so `accept` takes no pass of its" % by.lstrip("@")
 
 
 STALE_CHECK_S = 30

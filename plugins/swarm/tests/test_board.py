@@ -6587,8 +6587,9 @@ class EngineRegressions(unittest.TestCase):
         finally:
             sys.path.remove(os.path.dirname(BOARD))
 
-    def test_a_retired_verifiers_pass_is_stale_at_once(self):
-        """A pass by a verifier no longer active showed as valid until `accept` refused it."""
+    def test_a_pass_survives_the_retirement_of_the_verifier_that_gave_it(self):
+        """0.8.0: the pass records that its verifier was active when it gave it, so retiring it afterwards voids nothing:
+        the board used to ask the roster at read time, and a verifier retired at its milestone's landing lost its pass."""
         verify_script = os.path.join(os.path.dirname(BOARD), "verify.py")
         d, proj = self._fresh()
         run(d, "member", "w")
@@ -6599,10 +6600,39 @@ class EngineRegressions(unittest.TestCase):
         line = subprocess.run([sys.executable, verify_script, d, proj, "test", cand, "v"],
                               check=True, capture_output=True, text=True).stdout.splitlines()[-1]
         verdict(d, "v", "pass", candidate=line.split()[1])
+        assert table(d)["verifier_active"] is True, table(d)
 
         def stale():
             return [i["text"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "stale"]
-        assert stale() == []  # and the answer is kept for the next ask, with no post in between
+        assert stale() == []
+        run(d, "member", "v", "killed=1")
+        assert stale() == [], stale()
+        assert board_module().verifier_gone(d, table(d)) is None
+        os.remove(os.path.join(d, ".stale-pass.json"))
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            summary = f.read()
+        assert "no longer an active verifier" not in summary, summary
+
+    def test_a_pass_recorded_before_verifier_active_voids_when_its_verifier_retires(self):
+        """A record written before the field existed is read the old way, as the roster has it: a verifier retired
+        before it posted its verdict leaves no pass the board takes."""
+        verify_script = os.path.join(os.path.dirname(BOARD), "verify.py")
+        d, proj = self._fresh()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier")
+        run(d, "ready", "w", stdin="done")
+        cand = json.loads(subprocess.run([sys.executable, verify_script, d, proj, "prepare", "shared", "--check", "true"],
+                                         check=True, capture_output=True, text=True).stdout)["candidate"]
+        line = subprocess.run([sys.executable, verify_script, d, proj, "test", cand, "v"],
+                              check=True, capture_output=True, text=True).stdout.splitlines()[-1]
+        verdict(d, "v", "pass", candidate=line.split()[1])
+        old = table(d)
+        del old["verifier_active"]  # as a board before 0.8.0 wrote it
+        put_table(d, old)
+
+        def stale():
+            return [i["text"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "stale"]
+        assert stale() == []  # its verifier is still active, and the roster is the answer
         run(d, "member", "v", "killed=1")
         assert len(stale()) == 1 and "@v, who passed it, is no longer an active verifier" in stale()[0], stale()
         # `export` judges the pass through stale_pass, not the kept answer attention reads

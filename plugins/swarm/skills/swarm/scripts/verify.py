@@ -1455,10 +1455,34 @@ def stands(run, candidate):
 
 
 def is_active_verifier(run, verifier):
-    """Whether VERIFIER is a verifier still on the roster: the one test for a pass `test` leaves standing and the one
-    `accept` takes, so a retired verifier's pass is neither kept from its successor nor accepted."""
+    """Whether VERIFIER is a verifier still on the roster: the test `test` and `accept` ask about the verifier about to
+    act. A pass already given goes by `pass_holds`, which keeps it once its verifier was active when it gave it."""
     member = load_state(run)["members"].get(verifier.lstrip("@").lower(), {})
     return member.get("role") == "verifier" and not member.get("killed")
+
+
+def pass_holds(run, candidate):
+    """Whether CANDIDATE's recorded pass still stands: `verifier_active`, written with the pass, says the verifier was
+    on the roster when it gave the verdict, and a retirement after it voids nothing. A record written before that field
+    goes by the roster, as it did then: a verifier retired before its verdict leaves no pass."""
+    by = candidate.get("verified_by")
+    if not by:
+        return False
+    recorded = candidate.get("verifier_active")
+    if recorded is not None:
+        return bool(recorded)
+    return is_active_verifier(run, by)
+
+
+def passing_verifier(run, candidate):
+    """CANDIDATE's verifier once its recorded pass stands, or the reason `accept` takes none of it."""
+    by = candidate.get("verified_by")
+    if not by:
+        raise ValueError("no passing verification for this candidate")
+    if not pass_holds(run, candidate):
+        raise ValueError("@%s is not an active verifier of this run (retired, or not a verifier): only an active "
+                         "verifier's test or verdict passes a candidate" % by.lstrip("@"))
+    return by
 
 
 def active_verifier(run, verifier):
@@ -3661,7 +3685,7 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
             raise ValueError("this candidate was accepted; prepare a new candidate to test again")
         check_inputs(run, candidate)  # before anything is cleared: a test that cannot run voids nothing
         passed_by = candidate.get("verified_by")
-        if passed_by and passed_by != verifier and is_active_verifier(run, passed_by):
+        if passed_by and passed_by != verifier and pass_holds(run, candidate):
             # Every verifier is sent the same candidate. A second test would take the pass from the verifier that
             # earned it before that one has posted its line, which the board then refuses as no longer its own.
             print(f"Candidate {identifier} already passed: @{passed_by} verified it, and nothing it holds has changed since. "
@@ -3745,6 +3769,7 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
             raise ValueError("the checks changed files in the candidate's checkout (a submodule they filled in or emptied?), "
                              "so what they read is not what the commit holds; prepare and test a new candidate")
         candidate["verified_by"] = verifier
+        candidate["verifier_active"] = True  # its pass holds once its verifier leaves
         if waived:
             candidate["waived"] = waived
         save_candidate(run, candidate)
@@ -4735,7 +4760,7 @@ def _accept_locked(run, project, identifier):
         if found is not None:
             print(landing(run, project, identifier))
         return candidate, None, "", True
-    active_verifier(run, candidate["verified_by"])
+    passing_verifier(run, candidate)
     check_inputs(run, candidate)
     exact = candidate.get("exact")  # every file, as `test` read it; a record from before it was kept has none
     if exact is not None and source_digest(Path(candidate["path"]), skip_untracked=candidate.get("symlinks") or (),

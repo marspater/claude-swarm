@@ -546,24 +546,44 @@ class VerifyRegressions(unittest.TestCase):
                 run(*gate, "accept", cand["candidate"], ok=False)
             assert [c for c, _ in logged()] == ["prepare", "test", "accept", "commit", "accept"]
 
-    def test_a_successor_verifier_renews_the_pass_of_the_verifier_it_replaced(self):
-        with tempfile.TemporaryDirectory() as t:
-            proj = Path(t).resolve()
-            (proj / "app.txt").write_text("ok")
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Successor", "detached_checks=off")
-            post = [sys.executable, SCRIPTS / "board.py", board]
-            gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
-            run(*post, "member", "w")
-            run(*post, "member", "v", "role=verifier")
-            run(*post, "ready", "w", text="done")
-            cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))["candidate"]
-            run(*post, "verdict", "v", text=passing(run(*gate, "test", cand, "v").splitlines()[-1]))
-            # The pass of a retired verifier is one acceptance refuses: its successor runs the checks again, and its pass counts.
-            run(*post, "replace", "v", "v2")
-            tested = run(*gate, "test", cand, "v2")
-            assert "Nothing was run" not in tested and tested.splitlines()[-1].startswith("VERIFIED %s " % cand), tested
-            run(*post, "verdict", "v2", text=passing(tested.splitlines()[-1]))
-            run(*gate, "accept", cand)
+    def _replaced_verifier_board(self, legacy):
+        """A board whose verifier passed CANDIDATE and was then replaced by @v2, with LEGACY: the record as a board
+        before 0.8.0 wrote it, holding no word that its verifier was active when it gave the pass."""
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        proj = Path(t.name).resolve()
+        (proj / "app.txt").write_text("ok")
+        board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Successor", "detached_checks=off"))
+        post = [sys.executable, SCRIPTS / "board.py", board]
+        gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+        run(*post, "member", "w")
+        run(*post, "member", "v", "role=verifier")
+        run(*post, "ready", "w", text="done")
+        cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))["candidate"]
+        run(*post, "verdict", "v", text=passing(run(*gate, "test", cand, "v").splitlines()[-1]))
+        if legacy:
+            record = json.loads((board / "verification.json").read_text())
+            del record["verifier_active"]
+            (board / "verification.json").write_text(json.dumps(record))
+        run(*post, "replace", "v", "v2")
+        return post, gate, cand
+
+    def test_a_pass_still_stands_for_the_verifier_that_was_replaced_after_giving_it(self):
+        """0.8.0: the pass records that its verifier was active when it gave it, so replacing that verifier afterwards
+        voids nothing: the successor's `test` declines, and `accept` takes the retired verifier's pass."""
+        post, gate, cand = self._replaced_verifier_board(legacy=False)
+        tested = run(*gate, "test", cand, "v2")
+        assert "already passed: @v verified it" in tested and "Nothing was run" in tested, tested
+        run(*gate, "accept", cand)
+
+    def test_a_record_from_before_verifier_active_lets_the_successor_renew_the_pass(self):
+        """A record written before the field goes by the roster, as it did: its verifier left, so its successor runs the
+        checks again and its own pass is the one acceptance takes."""
+        post, gate, cand = self._replaced_verifier_board(legacy=True)
+        tested = run(*gate, "test", cand, "v2")
+        assert "Nothing was run" not in tested and tested.splitlines()[-1].startswith("VERIFIED %s " % cand), tested
+        run(*post, "verdict", "v2", text=passing(tested.splitlines()[-1]))
+        run(*gate, "accept", cand)
 
     def test_a_worker_registered_after_prepare_holds_up_neither_accept_nor_commit(self):
         with tempfile.TemporaryDirectory() as t:
@@ -3234,7 +3254,8 @@ class VerifyRegressions(unittest.TestCase):
             # the line and the record are what they were: the attempt and the pass are all a test adds
             assert first.splitlines()[-1] == again.splitlines()[-1] == f"VERIFIED {cand['candidate']} {cand['digest']}", again
             tested = json.loads((board / "verification.json").read_text())
-            assert {k: v for k, v in tested.items() if k not in ("attempt", "verified_by")} == prepared
+            # the attempt and the pass are all a test adds, and that the pass's verifier was active when it gave it
+            assert {k: v for k, v in tested.items() if k not in ("attempt", "verified_by", "verifier_active")} == prepared
             assert tested["verified_by"] == "v" and len(tested["attempt"]) == 32
             # one log per attempt, the earlier one kept
             assert sorted(log.name for log in (board / "checks").iterdir()) == [
