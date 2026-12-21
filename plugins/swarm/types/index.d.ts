@@ -113,6 +113,10 @@ export type Post = {
   /** How the candidate a verdict answers lands: an isolated acceptance needs no coordinator turn, a shared one owes
    * its commit to one. */
   mode?: 'shared' | 'isolated'
+  /** Why a blocked verdict was given (`ceiling`: the verifier stopped at its context ceiling), and whether the board
+   * registered the successor that carries the review. Engine-written; other verdicts have neither. */
+  reason?: 'ceiling'
+  succession?: boolean
   /** Whether the post asks its recipients something (`--ask`), the posts it answers (`--re`), and what a READY left out (`--uncovered`). Older posts have none. */
   ask?: boolean
   re?: number[]
@@ -203,7 +207,8 @@ export type Member = {
   isZombie?: boolean
   /** The usage keys of the addresses it ran under before its current one: its spend is theirs and its current key's. */
   spentAs?: string[]
-  /** The post count the roster had when it was retired (`retired_at`), and why it was retired. */
+  /** The post count the roster had when it was retired (`retired_at`), why it was retired, and who ended it: the
+   * board at its own verdict, at the landing of the candidate it passed, or in its place (`retired_by`). */
   retiredAt?: number
   why?: string
   /** The member registered in its place on retirement (the board's `replaced_by`): one link of a handover chain. */

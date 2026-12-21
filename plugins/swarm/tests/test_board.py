@@ -78,9 +78,27 @@ def woken(d):
     return [line.split()[0] for line in run(d, "wake").splitlines()]
 
 
+def last_post(d, **fields):
+    """The newest board post whose FIELDS match: a fail leaves its successor's BRIEF behind the verdict, among others."""
+    found = [post for post in board_posts(d) if all(post.get(key) == value for key, value in fields.items())]
+    assert found, (fields, [(post["seq"], sorted(post)) for post in board_posts(d)])
+    return found[-1]
+
+
+def verifier_now(d, name):
+    """NAME, or the successor the board registered in its place: since 0.8.0 a verifier is fresh for one candidate, and
+    its fail or blocked verdict retires it with the next one's slot standing in its place."""
+    members = saved(d)["members"]
+    seen = set()
+    while name in members and members[name].get("killed") and members[name].get("replaced_by") and name not in seen:
+        seen.add(name)
+        name = members[name]["replaced_by"]
+    return name
+
+
 def verdict(d, name, outcome, ok=True, **fields):
-    """A verifier's verdict, as the verdict action takes it."""
-    return run(d, "verdict", name, stdin=json.dumps({"outcome": outcome, **fields}), ok=ok)
+    """A verifier's verdict, as the verdict action takes it: from the verifier the board has for that piece now."""
+    return run(d, "verdict", verifier_now(d, name), stdin=json.dumps({"outcome": outcome, **fields}), ok=ok)
 
 
 def fail(d, name, rejects, *defects, ok=True, **fields):
@@ -936,7 +954,9 @@ def audit(name):
     assert "rework" not in kinds(loop)
     fail(loop, "v", ["a"], "it still fails")
     again = [item for item in json.loads(run(loop, "attention", "--json"))["items"] if item["kind"] == "rework"]
-    assert [(item["member"], item["seq"]) for item in again] == [("a", 2)] and "paused" not in saved(loop)
+    # The second fail's own number: a fail leaves its successor's BRIEF after it, so the count is not the number.
+    assert [(item["member"], item["seq"]) for item in again] == [("a", last_post(loop, outcome="fail")["seq"])]
+    assert "paused" not in saved(loop)
     assert "paused: @a failed verification 3 times in a row" in fail(loop, "v", ["a"], "and again")
     assert saved(loop)["paused"] == "@a failed verification 3 times in a row" and woken(loop) == []
     run(loop, "resume")
@@ -2391,12 +2411,15 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "ghost", "killed=1", ok=False)
         assert "ghost" not in saved(d)["members"]
         fail(d, "v", ["base"], "no")
-        assert not self.items(d, "rework") and len(json.loads(run(d, "attention", "--json"))["members"]) == 3
+        assert not self.items(d, "rework")
+        assert len(json.loads(run(d, "attention", "--json"))["members"]) == 4  # base, w, the retired v and v-2
         run(d, "member", "v", "killed=1")
         run(d, "member", "v", "killed=1")  # said twice changes nothing
         for change in ("role=worker", "owns=x", "id=late", "model=opus", "depends=base"):
             run(d, "member", "v", change, ok=False)
-        assert saved(d)["members"]["v"] == {"role": "verifier", "last_read_seq": 0, "generation": 0, "killed": "1", "retired_at": 1}
+        assert saved(d)["members"]["v"] == {
+            "role": "verifier", "last_read_seq": 0, "generation": 0, "replaced_by": "v-2", "killed": "1",
+            "retired_at": 1, "retired_by": "verdict", "why": "gave NOT PASSED on the candidate on the table"}
         run(d, "member", "w", "killed=1")
         assert json.loads(run(d, "attention", "--json"))["members"]["w"]["blocked_on"] == []
 
@@ -3969,8 +3992,7 @@ class BoardRegressions(unittest.TestCase):
         for name in ("a", "b", "c"):
             run(d, "ready", name, stdin="done")
         said = fail(d, "v", ["b"], "the parser drops zeros", note="@a @c: reviewed, both fine.")
-        with open(os.path.join(d, "board.jsonl"), encoding="utf-8") as f:
-            verdict = json.loads(f.read().splitlines()[-1])
+        verdict = last_post(d, outcome="fail")
         # @c built on @b, so the verdict makes it unready and it hears; @a's report stands, so it sleeps on.
         assert verdict["to"] == ["b", "c"] and "@a is not woken" in said, (verdict, said)
 
@@ -4821,7 +4843,7 @@ class BoardRegressions(unittest.TestCase):
         for bad in (["--re=9"], ["--re=x"], ["--ask"], ["--re=1", "extra"]):
             code, _, err = engine.board(d, "verdict", "v", *bad, stdin=json.dumps({"outcome": "blocked", "note": "n"}))
             assert code == 1 and "Nothing was posted" in err, (bad, err)
-        run(d, "verdict", "v", "--re=1", stdin=json.dumps({"outcome": "blocked", "note": "no candidate yet"}))
+        run(d, "verdict", verifier_now(d, "v"), "--re=1", stdin=json.dumps({"outcome": "blocked", "note": "no candidate yet"}))
         assert self.items(d, "question") == []
         post = json.loads(run(d, "show", "--post=2", "--json"))
         assert post["re"] == [1] and post["ask"] is False, post
@@ -5079,7 +5101,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "read", "v")
         run(d, "pause", "hold")
         out = run(d, "resume")
-        assert "@v" in out and "@ongoing" in out, out
+        assert "@%s" % verifier_now(d, "v") in out and "@ongoing" in out, out
         # A finished review is no stopped one.
         run(d, "read", "v")
         run(d, "read", "ongoing")
@@ -5087,29 +5109,35 @@ class BoardRegressions(unittest.TestCase):
         assert json.loads(run(d, "show", "--post=4", "--json"))["candidate"] == "c1aaaaaaaaaaaaaa"
         run(d, "pause", "hold")
         out = run(d, "resume")
-        assert "@v" not in out and "@ongoing" in out, out
+        assert "@%s" % verifier_now(d, "v") not in out and "@ongoing" in out, out
         # A note that only mentions the candidate asks for nothing: the review stays finished.
         run(d, "post", "coordinator", "@v c1aaaaaaaaaaaaaa is in the summary now")
         run(d, "read", "v")
         run(d, "pause", "hold")
-        assert "@v" not in run(d, "resume")
-        # Asked to run the same candidate again, it owes a new verdict.
+        assert "@%s" % verifier_now(d, "v") not in run(d, "resume")
+        # Asked to run the same candidate again, the ask reaches the verifier in its place: the retired one takes no
+        # work, and a successor that never started has no review to resume.
         run(d, "post", "coordinator", "@v Please run c1aaaaaaaaaaaaaa again")
+        assert verifier_now(d, "v") in last_post(d, agent="coordinator")["to"]
         run(d, "read", "v")
         run(d, "read", "ongoing")
         run(d, "pause", "hold")
-        assert "@v" in run(d, "resume")
-        run(d, "read", "v")
-        # A request still unread is a wake already owed: `resume` posts nothing more for it.
+        assert "@%s" % verifier_now(d, "v") not in run(d, "resume")
+        # A request still unread is a wake already owed: `resume` posts nothing more for it. A verifier the board
+        # retired takes no new review, so this one runs on a board where none was.
+        d = self.init_run()
+        for who, extra in (("done", []), ("ongoing", []), ("v", ["role=verifier"])):
+            run(d, "member", who, "id=agent-" + who, *extra)
+        run(d, "ready", "done", stdin="done")
         table("c2bbbbbbbbbbbbbb")
         run(d, "post", "coordinator", "@v Please test partial candidate c2bbbbbbbbbbbbbb")
         run(d, "read", "ongoing")
         run(d, "pause", "hold")
         out = run(d, "resume")
-        assert "@v" not in out and "@ongoing" in out, out
-        assert "@v" in woken(d)
+        assert "@%s" % verifier_now(d, "v") not in out and "@ongoing" in out, out
+        assert "@%s" % verifier_now(d, "v") in woken(d)
 
-    def test_resume_wakes_a_verifier_whose_not_passed_is_about_a_worker_outside_the_candidate(self):
+    def test_a_not_passed_outside_the_candidate_spends_its_verifier_and_holds_the_successor(self):
         d = self.init_run()
         for who, extra in (("done", []), ("ongoing", []), ("v", ["role=verifier"])):
             run(d, "member", who, "id=agent-" + who, *extra)
@@ -5118,18 +5146,24 @@ class BoardRegressions(unittest.TestCase):
             json.dump({"candidate": "c1aaaaaaaaaaaaaa", "inputs": {"done": [1, None]}, "partial": True, "members": ["done"]}, f)
         run(d, "post", "coordinator", "@v Please test partial candidate c1aaaaaaaaaaaaaa")
         run(d, "read", "v")
-        # A NOT PASSED of a worker the candidate does not hold leaves its review unfinished.
+        # A NOT PASSED of a worker the candidate does not hold leaves its review unfinished, and spends the verifier:
+        # the successor waits for a candidate other than the one that was rejected rather than resume a review that is
+        # no longer anybody's.
         fail(d, "v", ["ongoing"], "its piece breaks the build")
-        assert json.loads(run(d, "show", "--post=3", "--json"))["rejects"] == ["ongoing"]
+        filed = last_post(d, outcome="fail")
+        assert json.loads(run(d, "show", "--post=%d" % filed["seq"], "--json"))["rejects"] == ["ongoing"]
+        successor = verifier_now(d, "v")
+        assert successor != "v"
+        assert saved(d)["members"][successor].get("after_candidate") == "c1aaaaaaaaaaaaaa"
         run(d, "read", "ongoing")
         run(d, "pause", "hold")
-        assert "@v" in run(d, "resume")
-        # One of a worker it holds finishes it.
-        run(d, "read", "v")
-        fail(d, "v", ["done"], "the parser test fails")
-        run(d, "read", "done")
-        run(d, "pause", "hold")
-        assert "@v" not in run(d, "resume")
+        assert "@%s" % successor not in run(d, "resume")
+        # A blocked verdict rejected nobody: its successor takes the candidate already on the table instead of waiting.
+        run(d, "read", successor)
+        verdict(d, "v", "blocked", note="the check cannot run here")
+        fresh = verifier_now(d, "v")
+        assert fresh not in {successor, "v"}
+        assert "after_candidate" not in saved(d)["members"][fresh]
 
     def test_a_partial_pass_finishes_its_review_and_the_close_names_what_it_held(self):
         project = os.path.join(self.root, "proj")
@@ -5165,11 +5199,11 @@ class BoardRegressions(unittest.TestCase):
         run(d, "post", "coordinator", "@v Please test partial candidate " + cand)
         run(d, "read", "v")
         run(d, "pause", "hold")
-        assert "@v" in run(d, "resume")
+        assert "@%s" % verifier_now(d, "v") in run(d, "resume")
         run(d, "read", "v")
         verdict(d, "v", "pass", candidate=gate("test", cand, "v").splitlines()[-1].split()[1])
         run(d, "pause", "hold")
-        assert "@v" not in run(d, "resume")
+        assert "@%s" % verifier_now(d, "v") not in run(d, "resume")
         # A partial pass that still holds at the close is named as one, with the workers it held.
         run(d, "read", "coordinator")
         assert "passed but was partial: it held only @w" in run(d, "close")
@@ -5754,6 +5788,9 @@ class FindingLedger(unittest.TestCase):
         return json.loads(run(d, "show", "--post=%d" % seq, "--json"))
 
     def _refused(self, d, *args, stdin="done"):
+        # A member's own command: the verifier the run has for a piece is its successor once the board retired one.
+        if len(args) > 1 and args[0] in ("verdict", "ready", "post", "revise"):
+            args = (args[0], verifier_now(d, args[1])) + tuple(args[2:])
         code, _, err = engine.board(d, *args, stdin=stdin)
         assert code, (args, err)
         return err
@@ -5810,13 +5847,13 @@ class FindingLedger(unittest.TestCase):
         run(d, "ready", "w", answers(F1=("fixed", "parse.py:3")), stdin="fixed")
         # Carried over, it keeps the cause it was raised with: one given again is only checked against the set.
         fail(d, "v", ["w"], ("F1", "still drops zeros"))
-        assert self._post(d, 4)["raised"][0]["cause"] == "seam"
+        assert last_post(d, outcome="fail")["raised"][0]["cause"] == "seam"
         assert self._board().ledger(saved(d), self._read(d))["F1"]["cause"] == "seam"
         run(d, "ready", "w", answers(F1=("fixed", "parse.py:4")), stdin="fixed")
         assert "cause is one of" in self._refused(d, "verdict", "v", stdin=json.dumps(
             {"outcome": "fail", "rejects": ["w"], "findings": [{"id": "F1", "evidence": "x", "cause": "flaky"}]}))
         verdict(d, "v", "fail", rejects=["w"], findings=[{"id": "F1", "evidence": "a unit test", "cause": "unit"}])
-        assert self._post(d, 6)["raised"][0]["cause"] == "seam"
+        assert last_post(d, outcome="fail")["raised"][0]["cause"] == "seam"
         assert self._board().ledger(saved(d), self._read(d))["F1"]["cause"] == "seam"
 
     def test_a_fail_of_one_worker_resolves_another_workers_id(self):
@@ -5850,7 +5887,7 @@ class FindingLedger(unittest.TestCase):
         assert "is one of fixed, disputed" in self._refused(d, "ready", "w", answers(F1=("done", "a.py:1"), F2=("fixed", "b")))
         run(d, "ready", "w", answers(F1=("fixed", "src/retry.py:4, the retry test passes"), F2=("disputed", "api.py:42 normalises it")),
             stdin="both answered")
-        ready = self._post(d, 3)
+        ready = last_post(d, kind="ready")
         assert ready["answers"]["F2"] == {"status": "disputed", "evidence": "api.py:42 normalises it"}, ready
         assert ready["text"].endswith("F2: disputed — api.py:42 normalises it"), ready
         # The next verdict rules by id: one closed, one raised again, one new. Only the open ones are owed an answer.
@@ -5915,8 +5952,10 @@ class FindingLedger(unittest.TestCase):
         d = self._run()
         fail(d, "v", ["w"], "The handler swallows the error.")
         run(d, "ready", "w", answers(F1=("disputed", "handler.py:30 logs and re-raises it")), stdin="disputed")
+        keeps = verifier_now(d, "v")
         out = fail(d, "v", ["w"], ("F1", "It is swallowed on the retry path, handler.py:52."))
-        assert "paused: @w disputes F1 and @v keeps it open" in out and saved(d)["paused"] == "@w disputes F1 and @v keeps it open", out
+        assert "paused: @w disputes F1 and @%s keeps it open" % keeps in out, out
+        assert saved(d)["paused"] == "@w disputes F1 and @%s keeps it open" % keeps
         item = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
         assert len(item) == 1 and item[0]["member"] == "w" and "F1" in item[0]["text"] and "consultant" in item[0]["text"], item
         assert '{"F1": "resolved"} in a verdict' in item[0]["text"], item
@@ -5932,7 +5971,7 @@ class FindingLedger(unittest.TestCase):
         assert [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
         verdict(d, "v", "blocked", findings=[{"id": "F1", "status": "resolved", "evidence": "the coordinator showed the retry path re-raises"}])
         assert not [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
-        assert "F1: resolved — the coordinator showed" in self._read(d)[-1]["text"]
+        assert any("F1: resolved — the coordinator showed" in post["text"] for post in self._read(d))
         d = self._run()
         fail(d, "v", ["w"], "The handler swallows the error.")
         run(d, "ready", "w", answers(F1=("fixed", "handler.py:30 re-raises")), stdin="fixed")
@@ -5952,8 +5991,9 @@ class FindingLedger(unittest.TestCase):
         run(d, "ready", "w", answers(F1=("disputed", "w.py:9 passes the key on")), stdin="disputed")
         run(d, "ready", "x", answers(F1=("fixed", "x.py:3 reads it now")), stdin="fixed")
         assert "paused" not in fail(d, "v", ["x"], ("F1", "x.py:3 reads the wrong key."))
+        keeps = verifier_now(d, "v")
         out = fail(d, "v", ["w"], ("F1", "w.py:9 passes None."))
-        assert "paused: @w disputes F1 and @v keeps it open" in out, out
+        assert "paused: @w disputes F1 and @%s keeps it open" % keeps in out, out
         item = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
         assert [i["member"] for i in item] == ["w"] and "tell @w to fix it" in item[0]["text"], item
 
@@ -5962,14 +6002,16 @@ class FindingLedger(unittest.TestCase):
         fail(d, "v", ["w"], "The handler swallows the error.")
         run(d, "ready", "w", answers(F1=("fixed", "handler.py:30 re-raises")), stdin="fixed")
         fail(d, "v", ["w"], ("F1", "Still swallowed on the retry path."))
-        assert self._post(d, 4)["survived"] == [["F1", "w"]]
+        assert last_post(d, outcome="fail")["survived"] == [["F1", "w"]]
         run(d, "ready", "w", answers(F1=("fixed", "the retry path re-raises too")), stdin="fixed")
         verdict(d, "v", "blocked", rulings={"F1": "resolved"})
         state = saved(d)
         state["accepted_seq"] = 6  # what verify.py records on acceptance: the ledger forgets everything before it
         with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
             json.dump(state, f)
-        assert self._closeout(d)[0] == "- What survived a fix: F1 (@w): reported fixed, kept open by @v in #4.", self._closeout(d)
+        kept = last_post(d, outcome="fail")
+        assert self._closeout(d)[0] == "- What survived a fix: F1 (@w): reported fixed, kept open by @%s in #%d." % (
+            kept["agent"], kept["seq"]), self._closeout(d)
         # A verdict on a disputed id, or one that rules on nothing the worker fixed, records nothing.
         d = self._run()
         fail(d, "v", ["w"], "The handler swallows the error.")
@@ -5986,7 +6028,9 @@ class FindingLedger(unittest.TestCase):
         run(d, "read", "coordinator")
         run(d, "close")
         assert "paused" not in saved(d)
-        assert "- The board paused the run at #4: @w disputes F1 and @v keeps it open." in self._closeout(d), self._closeout(d)
+        pause = [post for post in board_posts(d) if post.get("paused_run")][-1]
+        assert ("- The board paused the run at #%d: @w disputes F1 and @%s keeps it open."
+                % (pause["seq"], verifier_now(d, "v"))) in self._closeout(d), self._closeout(d)
 
     def test_a_dispute_stays_listed_through_a_review_the_worker_has_not_answered(self):
         d = self._run()
@@ -6017,7 +6061,7 @@ class FindingLedger(unittest.TestCase):
         assert "recorded: F1, F2" in fail(d, "v", ["w"], "the retry sends two fetches", "the key is raw")
         # The stronger model that takes the work over takes its defects too, and its brief lists them.
         run(d, "replace", "w", "w2", "model=opus")
-        brief = self._post(d, 3)["text"]
+        brief = last_post(d, brief="w2")["text"]
         assert "open findings on this work are yours" in brief, brief
         assert "- F1 (#2, unit): the retry sends two fetches" in brief, brief
         assert "- F2 (#2, unit): the key is raw" in brief, brief
@@ -6051,7 +6095,7 @@ class FindingLedger(unittest.TestCase):
         fail(d, "v", ["w"], ("F1", "handler.py:30 still swallows it"))
         before = counted()
         assert before, run(d, "attention", "--json")
-        run(d, "member", "v", "role=worker")
+        run(d, "member", verifier_now(d, "v"), "role=worker")
         assert counted() == before
 
     def test_another_workers_id_is_refused_not_renumbered(self):
@@ -6067,7 +6111,7 @@ class FindingLedger(unittest.TestCase):
     def test_a_role_change_erases_no_finding_and_a_second_verdict_can_rule_first(self):
         d = self._run()
         fail(d, "v", ["w"], "The handler swallows the error.")
-        run(d, "member", "v", "role=worker")  # the verdict was a verifier's when it was written
+        run(d, "member", verifier_now(d, "v"), "role=worker")  # the verdict was a verifier's when it was written
         assert "unanswered: F1 (" in self._refused(d, "ready", "w")
         # Two verdicts on one candidate are one review, but the first of them to rule on an answer is the ruling on it.
         d = self._run()
@@ -6077,8 +6121,11 @@ class FindingLedger(unittest.TestCase):
             json.dump({"candidate": "c" * 16, "inputs": {"w": [3, None]}}, f)
         out = fail(d, "v", ["w"], "the retry path leaks a handle")
         assert "recorded: F2" in out and "paused" not in out, out
+        keeps = verifier_now(d, "v")
         out = fail(d, "v", ["w"], ("F1", "It is swallowed on the retry path, handler.py:52."))
-        assert "paused: @w disputes F1 and @v keeps it open" in out and self._post(d, 5)["candidate"] == self._post(d, 4)["candidate"], out
+        assert "paused: @w disputes F1 and @%s keeps it open" % keeps in out, out
+        fails = [post for post in self._read(d) if post.get("outcome") == "fail"]
+        assert fails[-1]["candidate"] == fails[-2]["candidate"]
 
     def test_a_late_verdict_on_a_replaced_candidate_rules_on_nothing(self):
         d = self._run()
@@ -6090,7 +6137,7 @@ class FindingLedger(unittest.TestCase):
                        "superseded": [{"candidate": old, "inputs": {"w": [1, None]}}]}, f)
         # It reviewed the report the new candidate replaced: it raises no finding, closes none and pauses nothing.
         out = fail(d, "v", ["w"], "a defect of the old work", candidate=old, rulings={"F1": "resolved"})
-        post = self._post(d, 4)
+        post = last_post(d, outcome="fail")
         assert "recorded:" not in out and "paused" not in out and post["rejects"] == [] and "findings" not in post, (out, post)
         assert "- a defect of the old work" in post["text"], post["text"]
         assert post["text"].startswith("@w NOT PASSED " + old), post["text"]
@@ -6227,7 +6274,7 @@ class SoftDependencies(unittest.TestCase):
             with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
                 cand1 = json.load(f)["candidate"]
             subprocess.run([sys.executable, VERIFY, d, project, "test", cand1, "v"], check=True, capture_output=True)
-            run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand1, "rejects": [], "findings": [], "rulings": {}}))
+            run(d, "verdict", verifier_now(d, "v"), stdin=json.dumps({"outcome": "pass", "candidate": cand1, "rejects": [], "findings": [], "rulings": {}}))
             subprocess.run([sys.executable, VERIFY, d, project, "accept", cand1], check=True, capture_output=True)
             run(d, "ready", "inv", stdin="Second finding after accept")
             seq2 = max(p["seq"] for p in board_posts(d) if p.get("kind") == "finding")
@@ -6498,7 +6545,7 @@ class EngineRegressions(unittest.TestCase):
         # Even a legacy post recording a consultant in rejects never blocks its ready.
         board_path = os.path.join(d, "board.jsonl")
         with open(board_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"seq": 5, "agent": "v", "text": "@adv NOT PASSED [F2]: legacy",
+            f.write(json.dumps({"seq": len(board_posts(d)) + 1, "agent": "v", "text": "@adv NOT PASSED [F2]: legacy",
                                 "time": "2026-01-01T00:00:00+0000", "to": ["adv"],
                                 "rejects": ["adv"], "findings": ["F2"]}) + "\n")
         run(d, "ready", "adv", stdin="still unblocked")
@@ -6759,7 +6806,7 @@ class EngineRegressions(unittest.TestCase):
                     [sys.executable, verify_script, d, proj, "prepare", "shared", "--check", "true"],
                     check=True, capture_output=True, text=True).stdout)["candidate"]
                 line = subprocess.run(
-                    [sys.executable, verify_script, d, proj, "test", cand, "v"],
+                    [sys.executable, verify_script, d, proj, "test", cand, verifier_now(d, "v")],
                     check=True, capture_output=True, text=True).stdout.splitlines()[-1]
                 verdict(d, "v", "pass", candidate=line.split()[1])
             # Reopening F1 later must start clean with no false dispute pause.
@@ -6775,7 +6822,7 @@ class EngineRegressions(unittest.TestCase):
         fail(d, "v1", ["w1"], "The handler swallows the error.")
         run(d, "ready", "w1", answers(F1=("disputed", "handler.py:30 logs and re-raises it")), stdin="disputed")
         run(d, "replace", "w1", "w2")
-        run(d, "replace", "v1", "v2")
+        run(d, "replace", verifier_now(d, "v1"), "v2")
         out = fail(d, "v2", ["w2"], ("F1", "Still swallowed on retry."))
         assert "paused:" in out, out
         dispute = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
@@ -7037,15 +7084,15 @@ class EngineRegressions(unittest.TestCase):
         # Another member's post completes the verdict first and adds its own; typed again, the verdict is still that
         # one post, which a second would not be: it would withdraw whatever was reported ready since.
         run(d, "post", "w", "@coordinator a note")
-        assert "posted #2" in run(d, "verdict", "v", stdin=BROKEN)
+        assert "posted #2" in run(d, "verdict", verifier_now(d, "v"), stdin=BROKEN)
         with open(vpath, encoding="utf-8") as f:
             after = json.load(f)
         assert "verified_by" not in after and "attempt" not in after, after
         verdicts = [post for post in self._read_posts(d) if "NOT PASSED c1" in post["text"]]
         assert len(verdicts) == 1, verdicts
         # Typed a third time it is a new verdict, and so is one that says something else.
-        run(d, "verdict", "v", stdin=BROKEN)
-        run(d, "verdict", "v", stdin=BROKEN.replace('"broken"', '"still broken"'))
+        run(d, "verdict", verifier_now(d, "v"), stdin=BROKEN)
+        run(d, "verdict", verifier_now(d, "v"), stdin=BROKEN.replace('"broken"', '"still broken"'))
         assert len([post for post in self._read_posts(d) if "NOT PASSED c1" in post["text"]]) == 3
 
     def test_a_verdict_cut_short_after_its_post_still_voids_the_pass(self):
@@ -7957,7 +8004,7 @@ class DetachedChecks(unittest.TestCase):
         run(d, "revise", "w", "--no-ask", stdin="the parser needs another pass")
         assert "@v" not in woken(d), woken(d)
         run(d, "pause", "waiting for the user")
-        assert "@v" not in run(d, "resume"), "a held verifier was resumed"
+        assert "@%s" % verifier_now(d, "v") not in run(d, "resume"), "a held verifier was resumed"
         items = json.loads(run(d, "attention", "--json"))["items"]
         assert not [i for i in items if i["member"] == "v"], "a held verifier was an attention item"
         # Green checks are the candidate it reviews: released, everything addressed to it reaches it.
@@ -8298,7 +8345,7 @@ class DetachedChecks(unittest.TestCase):
         assert "v1" in green_posts[0]["to"], green_posts
         subprocess.run([sys.executable, VERIFY, d, project, "prepare", "isolated", "--when-ready", "--check", "true"],
                        check=True, capture_output=True, text=True)
-        run(d, "replace", "v1", "v2")
+        run(d, "replace", verifier_now(d, "v1"), "v2")
         all_cand = [p for p in board_posts(d) if p.get("requests") == cand]
         assert len(all_cand) == 2, all_cand
         assert "v2" in all_cand[1]["to"], all_cand[1]
@@ -8382,6 +8429,133 @@ class DetachedChecks(unittest.TestCase):
         check = table(d)["check"]
         assert (check["state"], check["reason"]) == ("infrastructure", "crashed"), check
 
+
+class VerifierLifecycle(unittest.TestCase):
+    """0.8.0 Phase 1B: a verifier is fresh for one candidate, and one that stops at its ceiling hands the candidate on."""
+
+    def _fresh(self, *policy):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        d = run(os.path.join(temp.name, ".swarm", "lazy"), "init", "Lazy", *policy).strip()
+        self.addCleanup(lambda: engine.board(d, "kill"))
+        return d, temp.name
+
+    def _standing(self, *policy):
+        """One worker whose READY stands, and candidate c1 on the table with no checks to wait for."""
+        d, project = self._fresh(*policy)
+        run(d, "member", "w", "id=w1", "owns=src")
+        run(d, "member", "v", "role=verifier", "id=v1")
+        run(d, "ready", "w", stdin="done")
+        put_table(d, {"candidate": "c1", "path": project, "mode": "shared", "digest": "0" * 64})
+        return d, project
+
+    def _capped(self, d, name):
+        """Put NAME at its context ceiling, as `account` does once its held context passes the stop."""
+        state = saved(d)
+        state["members"][name]["ceiling"] = "1"
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(state, f)
+
+    def _items(self, d, name):
+        return [item for item in json.loads(run(d, "attention", "--json"))["items"] if item["member"] == name]
+
+    def _wake(self, d, post):
+        return board_module().wakes_coordinator({"on": "post", "post": post, "consult": False,
+                                                 "policy": saved(d).get("policy") or {}})
+
+    def test_a_fail_retires_its_verifier_and_registers_a_held_successor(self):
+        d, _ = self._standing()
+        fail(d, "v", ["w"], "src/parse.ts:41 breaks on an empty date")
+        roster = saved(d)["members"]
+        assert roster["v"]["killed"] == "1", roster["v"]
+        assert roster["v"]["replaced_by"] == "v-2", roster["v"]
+        assert roster["v"]["retired_by"] == "verdict", roster["v"]
+        successor = roster["v-2"]
+        assert successor["role"] == "verifier", successor
+        assert successor["checks_held"] == "1", successor
+        assert successor["after_candidate"] == "c1", successor
+        assert successor["generation"] == 1, successor
+        briefs = [p for p in board_posts(d) if p.get("brief") == "v-2"]
+        assert len(briefs) == 1, briefs
+        assert briefs[0]["to"] == ["v-2"], briefs[0]
+        assert "F1" in briefs[0]["text"], briefs[0]["text"]
+        # Held is not started: no agent for it is owed, and nothing reaches it until its candidate exists.
+        assert self._items(d, "v-2") == [], self._items(d, "v-2")
+        assert "v-2" not in woken(d), woken(d)
+
+    def test_the_candidate_after_the_rejected_one_releases_the_successor(self):
+        d, project = self._standing()
+        fail(d, "v", ["w"], "broke")
+        put_table(d, {"candidate": "c2", "path": project, "mode": "shared", "digest": "1" * 64})
+        run(d, "status")  # a read derives the hold
+        released = saved(d)["members"]["v-2"]
+        assert "checks_held" not in released, released
+        assert released.get("start_now") == "1", released
+        assert [item["kind"] for item in self._items(d, "v-2")] == ["unstarted"], self._items(d, "v-2")
+        run(d, "member", "v-2", "id=agent-v2")  # started: the release is spent
+        assert "start_now" not in saved(d)["members"]["v-2"], saved(d)["members"]["v-2"]
+
+    def test_a_coordinator_brief_releases_a_successor_its_candidate_still_holds(self):
+        # A fail can leave the same candidate standing (a finding the coordinator rules no defect), and a successor
+        # nothing releases is a slot the run waits on forever.
+        d, _ = self._standing()
+        fail(d, "v", ["w"], "broke")
+        run(d, "post", "coordinator", "--no-ask", "@v-2 that seam is expected: take c1 as it stands")
+        released = saved(d)["members"]["v-2"]
+        assert "checks_held" not in released, released
+        assert released.get("start_now") == "1", released
+        assert [item["kind"] for item in self._items(d, "v-2")] == ["unstarted"], self._items(d, "v-2")
+
+    def test_a_held_successor_is_no_unstarted_item_until_its_candidate_is_actionable(self):
+        d, project = self._standing()
+        fail(d, "v", ["w"], "broke")
+        # A candidate whose checks are not green is no candidate to start anyone on, and the successor the fail
+        # registered waits under its own hold too.
+        put_table(d, {"candidate": "c2", "path": project, "mode": "shared", "digest": "1" * 64,
+                      "detached": True, "check": {"state": "queued", "token": "t", "results": []}})
+        run(d, "status")
+        assert saved(d)["members"]["v-2"]["checks_held"] == "1", saved(d)["members"]["v-2"]
+        assert self._items(d, "v-2") == [], self._items(d, "v-2")
+
+    def test_a_blocked_verdict_hands_the_standing_candidate_on(self):
+        d, _ = self._standing()
+        verdict(d, "v", "blocked", candidate="c1", note="the checkout will not build under this profile")
+        roster = saved(d)["members"]
+        assert roster["v"]["retired_by"] == "verdict", roster["v"]
+        assert roster["v-2"]["role"] == "verifier", roster["v-2"]
+        # A blocked verdict rejected no work: the candidate on the table is still the one to test, so the successor is
+        # free to start as soon as its checks allow, and here they are green already.
+        assert "after_candidate" not in roster["v-2"], roster["v-2"]
+        assert "checks_held" not in roster["v-2"], roster["v-2"]
+        blocked = [p for p in board_posts(d) if p.get("outcome") == "blocked"][-1]
+        assert "reason" not in blocked and "succession" not in blocked, blocked
+        assert self._wake(d, blocked) == "unread", blocked
+
+    def test_a_verifier_at_its_ceiling_exits_blocked_and_its_successor_is_registered(self):
+        d, _ = self._standing()
+        self._capped(d, "v")
+        verdict(d, "v", "blocked", candidate="c1", note="my context stopped me")
+        blocked = [p for p in board_posts(d) if p.get("outcome") == "blocked"][-1]
+        assert (blocked["reason"], blocked["succession"]) == ("ceiling", True), blocked
+        assert saved(d)["capped_successions"] == ["c1"], saved(d)["capped_successions"]
+        assert saved(d)["members"]["v-2"]["role"] == "verifier", saved(d)["members"]["v-2"]
+        # The successor carries the review, so the coordinator has nothing to decide yet.
+        assert self._wake(d, blocked) is None, blocked
+
+    def test_a_second_cap_on_one_candidate_wakes_the_coordinator(self):
+        d, _ = self._standing()
+        self._capped(d, "v")
+        verdict(d, "v", "blocked", candidate="c1", note="capped")
+        self._capped(d, "v-2")
+        verdict(d, "v-2", "blocked", candidate="c1", note="capped too")
+        blocked = [p for p in board_posts(d) if p.get("outcome") == "blocked"][-1]
+        assert blocked["agent"] == "v-2", blocked
+        assert (blocked["reason"], blocked["succession"]) == ("ceiling", False), blocked
+        roster = saved(d)["members"]
+        assert "v-3" not in roster, roster  # one succession a candidate, then the decision is the coordinator's
+        assert roster["v-2"]["killed"] == "1", roster["v-2"]
+        assert "replaced_by" not in roster["v-2"], roster["v-2"]
+        assert self._wake(d, blocked) == "unread", blocked
 
 class GateBoardTests(unittest.TestCase):
     """Per-worker READY gates (0.5.1): policy, queueing, hold, failure post, kill, recovery, prune, stats."""
@@ -9961,7 +10135,7 @@ class M2BoardTests(unittest.TestCase):
 
     def test_a_shared_candidate_carries_whether_its_project_has_a_commit_to_make(self):
         d, cand = self._passed_shared("detached_checks=off accept=user")
-        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        run(d, "verdict", verifier_now(d, "v"), stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         att = json.loads(run(d, "attention", "--json"))
         assert att["candidate_mode"] == "shared", att
         assert att["repository"] is True, att
@@ -9977,10 +10151,10 @@ class M2BoardTests(unittest.TestCase):
         assert table(d)["inputs"], table(d)
         assert all(isinstance(value, list) for value in table(d)["inputs"].values()), table(d)["inputs"]
         assert all(len(value) == 2 for value in table(d)["inputs"].values()), table(d)["inputs"]
-        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        run(d, "verdict", verifier_now(d, "v"), stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
         # A rejection after the pass asks for a rework: the earlier verdict is no pass to accept on.
-        run(d, "verdict", "v", stdin=json.dumps({"outcome": "fail", "candidate": cand, "rejects": ["w"], "findings": [], "rulings": {}}))
+        run(d, "verdict", verifier_now(d, "v"), stdin=json.dumps({"outcome": "fail", "candidate": cand, "rejects": ["w"], "findings": [], "rulings": {}}))
         assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] is None
 
     def test_the_cutoff_reads_each_input_sequence_out_of_its_pair(self):
@@ -10009,7 +10183,7 @@ class M2BoardTests(unittest.TestCase):
 
     def test_approve_accept_lands_for_the_user_and_is_refused_otherwise(self):
         d, cand = self._passed_shared("detached_checks=off accept=user")
-        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        run(d, "verdict", verifier_now(d, "v"), stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         assert table(d).get("accepted") is not True
         assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
         run(d, "approve", "accept")
@@ -10031,7 +10205,7 @@ class M2BoardTests(unittest.TestCase):
         att = json.loads(run(d, "attention", "--json"))
         assert att["ready_to_accept"] is None, att
         assert att["commit_owed"] is None, att
-        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        run(d, "verdict", verifier_now(d, "v"), stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
         run(d, "approve", "accept")
         # The user's approval of a shared candidate lands it in the checkout and leaves the commit owed: the report
@@ -10042,7 +10216,7 @@ class M2BoardTests(unittest.TestCase):
         # Neither at rest nor quiet while the commit is owed, once nothing else is left: both would let the run sleep on
         # a candidate the checkout holds uncommitted.
         run(d, "read", "coordinator")
-        run(d, "member", "v", "id=v-1")
+        run(d, "read", "coordinator")
         att = json.loads(run(d, "attention", "--json"))
         assert att["items"] == [], att
         assert att["commit_owed"] == cand, att
@@ -10054,7 +10228,7 @@ class M2BoardTests(unittest.TestCase):
         project = os.path.dirname(os.path.dirname(d))
         with open(os.path.join(project, ".git", ".verification.lock"), "a") as held:  # another verification action
             fcntl.flock(held, fcntl.LOCK_EX)
-            run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+            run(d, "verdict", verifier_now(d, "v"), stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         approvals = [p for p in board_posts(d) if p.get("approval")]
         assert len(approvals) == 1, approvals
         assert approvals[0]["approval"]["what"] == "accept", approvals
@@ -10124,7 +10298,7 @@ class M2BoardTests(unittest.TestCase):
 
     def test_a_commit_is_owed_only_where_the_checkout_is_a_repository(self):
         d, cand = self._passed_shared("detached_checks=off accept=user")
-        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        run(d, "verdict", verifier_now(d, "v"), stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         run(d, "approve", "accept")
         assert json.loads(run(d, "attention", "--json"))["commit_owed"] == cand
         # A project with no repository has no commit to make, so the step must not name one verify.py would refuse.
@@ -10136,7 +10310,7 @@ class M2BoardTests(unittest.TestCase):
 
     def test_a_preapproved_pass_of_a_shared_candidate_wakes_for_the_commit_it_owes(self):
         d, cand = self._passed_shared("detached_checks=off accept=preapproved")
-        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        run(d, "verdict", verifier_now(d, "v"), stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         module, wake_state = board_module(), saved(d)
         passed = [p for p in board_posts(d) if p.get("outcome") == "pass"][-1]
         # The post says how the candidate lands, and a shared acceptance leaves the commit to a coordinator turn.
@@ -10158,7 +10332,7 @@ class M2BoardTests(unittest.TestCase):
         cand = json.loads(subprocess.check_output([
             sys.executable, VERIFY, d, project, "prepare", "isolated", "--check", "true"], text=True))["candidate"]
         subprocess.run([sys.executable, VERIFY, d, project, "test", cand, "v"], check=True, capture_output=True)
-        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        run(d, "verdict", verifier_now(d, "v"), stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         module, wake_state = board_module(), saved(d)
         passed = [p for p in board_posts(d) if p.get("outcome") == "pass"][-1]
         # This one lands where it was verified: accepting it runs no commit, so the pass wakes nobody and the run rests.
@@ -10166,6 +10340,16 @@ class M2BoardTests(unittest.TestCase):
         assert table(d)["accepted"] is True, table(d)
         assert module.wakes_coordinator(
             {"on": "post", "post": passed, "policy": module.policy_of(wake_state)}) is None, passed
+
+    def test_a_passing_verifier_is_not_replaced_at_its_verdict(self):
+        # A pass keeps the verifier that gave it: it stays for the candidate it passed, and the landing retires it
+        # (`test_verify.TestAcceptRetiresTheVerifier`). A successor here would be a spawn nobody needs.
+        d, cand = self._passed_shared("detached_checks=off accept=user")
+        run(d, "verdict", verifier_now(d, "v"), stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [],
+                                                 "rulings": {}}))
+        alive = saved(d)["members"]
+        assert "killed" not in alive["v"], alive["v"]
+        assert "v-2" not in alive, alive
 
     def _passed_shared(self, extra):
         d, project, _ = self._git_project(extra)
@@ -10236,7 +10420,7 @@ class M2BoardTests(unittest.TestCase):
 
     def test_approve_accept_refuses_a_candidate_other_than_the_one_the_user_was_shown(self):
         d, cand = self._passed_shared("detached_checks=off accept=user")
-        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        run(d, "verdict", verifier_now(d, "v"), stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         code, _, err = engine.board(d, "approve", "accept", "shown-before")
         assert code != 0, err
         assert "not shown-before" in err, err
@@ -10765,7 +10949,7 @@ class M3BoardTests(unittest.TestCase):
             "findings": [{"revision": commit_a0, "status": "open", "evidence": "broken unit", "cause": "unit"}],
             "rulings": {},
         })
-        run(d, "verdict", "v", stdin=verdict_fail)
+        run(d, "verdict", verifier_now(d, "v"), stdin=verdict_fail)
         answers = json.dumps({"F1": {"status": "disputed", "evidence": "still investigating"}})
         run(d, "ready", "w", commit_a, "--answers=" + answers, '--uncovered=["x"]',
             stdin=f"done except B={commit_b} and F9")
@@ -10781,7 +10965,7 @@ class M3BoardTests(unittest.TestCase):
         run(d, "replace", "w", "w2")
         with open(os.path.join(d, "board.jsonl")) as f:
             posts = [json.loads(l) for l in f.read().splitlines() if l.strip()]
-        brief = posts[-1]["text"]
+        brief = [post for post in posts if post.get("brief") == "w2"][-1]["text"]
         assert commit_a in brief
         assert "ready" in brief
         assert "- x" in brief
@@ -10795,7 +10979,8 @@ class M3BoardTests(unittest.TestCase):
         with open(os.path.join(d, "handovers", "w-2.json")) as f:
             rec2 = json.load(f)
         assert rec2["revision_from"] == "ready"
-        assert rec2["ready_seq"] == 3
+        standing = [post for post in posts if post.get("kind") == "ready" and post.get("agent") == "w"][-1]
+        assert rec2["ready_seq"] == standing["seq"]
 
     def test_record_never_read_for_decision(self):
         import builtins
@@ -10852,6 +11037,7 @@ class M3BoardTests(unittest.TestCase):
         w_key, v_key = hashlib.sha256(b"swarm-agent:w1").hexdigest(), hashlib.sha256(b"swarm-agent:v1").hexdigest()
         run(d, "member", "w", "id=w1")
         run(d, "member", "v", "role=verifier", "id=v1")
+        # A policy cap set for writers does not reach a verifier: its stop is the fixed 200k backstop.
         run(d, "account", "1" * 64, v_key, "100", "mention:10,20,30,40,130000")
         assert "ceiling" not in saved(d)["members"]["v"]
         run(d, "account", "2" * 64, w_key, "100", "mention:10,20,30,40,130000")
@@ -10872,6 +11058,14 @@ class M3BoardTests(unittest.TestCase):
         assert saved(d)["members"]["w"].get("ceiling") == "1"
         run(d, "limit", "context_cap=off")
         assert "context_cap" not in saved(d)["policy"]
+        # A verifier's own backstop is 200k: a pass holds more than a cap set for writers, and stops past it.
+        d = self._init("detached_checks=off")
+        run(d, "member", "v", "role=verifier", "id=v1")
+        run(d, "account", "1" * 64, v_key, "100", "mention:10,20,30,40,190000")
+        assert "ceiling" not in saved(d)["members"]["v"]
+        run(d, "account", "2" * 64, v_key, "100", "mention:10,20,30,40,210000")
+        assert saved(d)["members"]["v"].get("ceiling") == "1"
+        assert os.path.isfile(os.path.join(d, "handovers", "v-1.json"))
 
     def test_ready_from_a_ceiling_member_wakes_the_coordinator(self):
         d = self._init("detached_checks=off")
@@ -11037,7 +11231,7 @@ class M4BoardTests(unittest.TestCase):
         cand = json.loads(subprocess.check_output([
             sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project, "prepare", "shared", "--check", "true"], text=True))["candidate"]
         subprocess.run([sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project, "test", cand, "v"], check=True, capture_output=True)
-        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        run(d, "verdict", verifier_now(d, "v"), stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         subprocess.run([sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project, "accept", cand], check=True, capture_output=True)
         subprocess.run([sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project, "commit", cand, "-m", "land a"], check=True, capture_output=True)
 
@@ -11047,7 +11241,9 @@ class M4BoardTests(unittest.TestCase):
         with open(os.path.join(d, st2["milestone_boundary"]["record"]), encoding="utf-8") as f:
             handed = json.load(f)
         assert (handed["revision"], handed["remaining_scope"]) == (st2["milestone_boundary"]["landed"], ["second"]), handed
-        run(d, "post", "v", stdin="@coordinator a note at the boundary")  # neither a post nor an account lifts the wait
+        # Neither a post nor an account lifts the wait. The landing retired the members it closed the milestone with,
+        # so this one is the coordinator's own.
+        run(d, "post", "coordinator", stdin="@coordinator a note at the boundary")
         run(d, "account", "2" * 64, hashlib.sha256(b"swarm-agent:wa1").hexdigest(), "10")
         assert saved(d).get("paused_by") == "milestone-boundary"
         code_res2, _, _ = engine.board(d, "resume")
@@ -11086,7 +11282,7 @@ class M4BoardTests(unittest.TestCase):
         run(d, "ready", "wa", stdin="done a")
         cand = json.loads(subprocess.check_output([sys.executable, verify_py, d, self.project, "prepare", "shared", "--check", "true"], text=True))["candidate"]
         subprocess.run([sys.executable, verify_py, d, self.project, "test", cand, "v"], check=True, capture_output=True)
-        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        run(d, "verdict", verifier_now(d, "v"), stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         subprocess.run([sys.executable, verify_py, d, self.project, "accept", cand], check=True, capture_output=True)
         return cand
 
@@ -11102,9 +11298,17 @@ class M4BoardTests(unittest.TestCase):
             with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
                 return json.load(f)
 
+        def landing_verifier(n):
+            verifier = verifier_now(d, "v")
+            if not saved(d)["members"].get(verifier) or saved(d)["members"][verifier].get("killed"):
+                verifier = "v%d" % (n + 1)
+                run(d, "member", verifier, "role=verifier")
+            return verifier
+
         def land(cand, message):
-            subprocess.run([*gate, "test", cand, "v"], check=True, capture_output=True)
-            run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+            verifier = landing_verifier(len([p for p in board_posts(d) if p.get("outcome") == "pass"]))
+            subprocess.run([*gate, "test", cand, verifier], check=True, capture_output=True)
+            run(d, "verdict", verifier, stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
             subprocess.run([*gate, "accept", cand], check=True, capture_output=True)
             subprocess.run([*gate, "commit", cand, "-m", message], check=True, capture_output=True)
 
@@ -11126,7 +11330,7 @@ class M4BoardTests(unittest.TestCase):
         assert code, err
         assert "stays open" in err, err
         assert not saved(d).get("closed")
-        run(d, "member", "v", "id=v-1")  # started, as a verifier that gave a verdict is
+        run(d, "member", "v2", "role=verifier", "id=v-1")  # started, as a verifier that gave a verdict is
         run(d, "read", "coordinator")
         report = json.loads(run(d, "attention", "--json"))
         assert report["quiet"] is None, report["items"]
@@ -11300,7 +11504,7 @@ class M4BoardTests(unittest.TestCase):
             return json.loads(subprocess.check_output([sys.executable, verify_py, d, self.project, "prepare", "isolated", "--check", "true"], text=True))["candidate"]
         cand = prepared()
         subprocess.run([sys.executable, verify_py, d, self.project, "test", cand, "v"], check=True, capture_output=True)
-        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        run(d, "verdict", verifier_now(d, "v"), stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         subprocess.run([sys.executable, verify_py, d, self.project, "accept", cand], check=True, capture_output=True)
         assert saved(d)["milestones"][0]["stage"] == "accepted"  # an isolated accept lands it
         code, _, err = engine.board(d, "started", "wb", "wb1", "")
@@ -11364,7 +11568,7 @@ class M4BoardTests(unittest.TestCase):
         cand = json.loads(subprocess.check_output([
             sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project, "prepare", "shared", "--check", "true"], text=True))["candidate"]
         subprocess.run([sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project, "test", cand, "v"], check=True, capture_output=True)
-        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        run(d, "verdict", verifier_now(d, "v"), stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         subprocess.run([sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project, "accept", cand], check=True, capture_output=True)
         subprocess.run([sys.executable, os.path.join(os.path.dirname(BOARD), "verify.py"), d, self.project, "commit", cand, "-m", "land a"], check=True, capture_output=True)
         st = saved(d)
@@ -11433,12 +11637,18 @@ class M4BoardTests(unittest.TestCase):
         verify_py = os.path.join(os.path.dirname(BOARD), "verify.py")
         with open(os.path.join(self.project, "a.py"), "w") as f:
             f.write("land %d\n" % n)
+        # A verifier is fresh for one candidate: the one that landed the last candidate left with it, so each landing
+        # here runs under the verifier in its place, or a new one when the landing took it for good.
+        verifier = verifier_now(d, "v")
+        if not saved(d)["members"].get(verifier) or saved(d)["members"][verifier].get("killed"):
+            verifier = "v%d" % (n + 1)
+            run(d, "member", verifier, "role=verifier")
         run(d, "ready", worker, stdin="done %d" % n)
         run(d, "read", "coordinator")
         cand = json.loads(subprocess.check_output([
             sys.executable, verify_py, d, self.project, "prepare", "shared", "--check", "true"], text=True))["candidate"]
-        subprocess.run([sys.executable, verify_py, d, self.project, "test", cand, "v"], check=True, capture_output=True)
-        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        subprocess.run([sys.executable, verify_py, d, self.project, "test", cand, verifier], check=True, capture_output=True)
+        run(d, "verdict", verifier, stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         return cand
 
     def test_pass_under_a_milestone_narrowed_accept_wakes_the_coordinator(self):

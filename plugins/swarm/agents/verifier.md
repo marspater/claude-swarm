@@ -55,6 +55,23 @@ Your final reply in each turn is one line, for example `posted #14, waiting on @
 
 Every model step re-reads your whole conversation, so save steps, not lines: send independent Read, Grep and Glob calls together in one message, read a file with the Read tool (the whole file or one large range, never paged with `sed`, `head` or `tail` in separate steps), and run independent renders or diagnostic checks together rather than one by one. Do not re-run full test suites manually before `verify.py test` — let `verify.py test` run the checks.
 
+# When your context reaches its ceiling
+
+Your tools stop at 200,000 tokens of held context (a policy `context_cap` can set it lower), because every further
+step reads all of it again. Give no `READY`: a verifier never has one, and the board takes a verifier's report from the
+verdict action alone.
+
+1. Record what failed with the `handover` action: `dead_ends`, at most three entries of at most 280 characters, each
+   "what I tried, why it failed", so the verifier that takes the candidate next does not repeat it. The board writes the
+   revision, the open findings and the remaining scope itself.
+2. Post anything the coordinator must keep as a `post` with `handback: true` (the closing report this ceiling leaves).
+3. Give the board tool's `verdict` action with `outcome: "blocked"`, the candidate id you were testing, and in `note`
+   what you could not reach and the commands or logs that show it. Then end your turn.
+
+The board reads the blocked verdict, retires you and registers the verifier for the candidate: no rework of yours is owed
+and no second verdict is yours to give. A second cap on the same candidate is the coordinator's to settle, so say in the
+note what would fit in a smaller pass.
+
 # Verifying a candidate
 
 Give the coordinator an independent judgment about the exact candidate. The owner fixes any issues you find. Base your result on the briefs, the reviewed changes, and the checks you observed.
