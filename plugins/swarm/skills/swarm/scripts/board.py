@@ -741,6 +741,17 @@ def below_compact_floor(key, val):
     return key == "compact_at" and int(val) < COMPACT_FLOOR
 
 
+def token_policy_value(command, key, val):
+    """VAL for token policy KEY as COMMAND (`init` or `limit`) takes it: `off` clears it ("" at init, None at limit), a
+    count out of range or under the key's floor is refused by name, and only `compact_at` keeps a floor."""
+    if val == "off":
+        return "" if command == "init" else None
+    if not CONTEXT_CAP.fullmatch(val) or below_compact_floor(key, val):
+        sys.exit("%s: %s is a token count of %d to 9999999, or off"
+                 % (command, key, COMPACT_FLOOR if key == "compact_at" else 10000))
+    return val
+
+
 def policy_value(key, allowed, legacy, val):
     """Stored VAL for policy KEY when valid, else LEGACY."""
     if key in TOKEN_POLICY:
@@ -3139,15 +3150,25 @@ def suppression_of(occasion, successor_now, rejects_now):
     return "one-owner"
 
 
+def run_file(d, name):
+    """NAME inside run folder D, which must be a folder holding a run: refuse anything that would walk out of it."""
+    folder = os.path.realpath(d)
+    if not os.path.isfile(os.path.join(folder, "members.json")):
+        raise OSError("not a run folder")
+    path = os.path.join(folder, name)
+    if not path.startswith(folder + os.sep) or os.path.dirname(path) != folder:
+        raise OSError("not a run file")
+    return path
+
+
 def record_suppressed(d, suppressed):
     """One `wake-suppressed` event per new one of SUPPRESSED ([(seq, why)]), and none twice: the decision is read on
     every poll, so the log keeps the keys it has written and writes each of them once. Best effort, under no lock:
     what it cannot write costs a line in the ledger, never the read it was made for."""
     if not suppressed or d is None:
         return
-    path = os.path.join(d, SUPPRESSED_FILE)
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(run_file(d, SUPPRESSED_FILE), encoding="utf-8") as f:
             written = [key for key in json.load(f) if isinstance(key, str)]
     except (OSError, ValueError):
         written = []
@@ -3159,7 +3180,7 @@ def record_suppressed(d, suppressed):
         seq, _, why = key.partition(":")
         event(d, "wake-suppressed", seq=int(seq), why=why, rule=SUPPRESSIONS.get(why, ""))
     try:
-        with open(path, "w", encoding="utf-8") as f:
+        with open(run_file(d, SUPPRESSED_FILE), "w", encoding="utf-8") as f:
             json.dump((written + fresh)[-100:], f)
     except OSError:
         pass
@@ -5420,10 +5441,7 @@ def init_args(args):
         key, val = match[1], match[2]
         allowed, _new, _legacy = POLICY[key]
         if key in TOKEN_POLICY:
-            if val == "off":
-                val = ""
-            elif not CONTEXT_CAP.fullmatch(val) or below_compact_floor(key, val):
-                sys.exit("init: %s is a token count of %d to 9999999, or off" % (key, COMPACT_FLOOR if key == "compact_at" else 10000))
+            val = token_policy_value("init", key, val)
         elif allowed is None:
             try:
                 val = clean_protected(val)
@@ -6858,10 +6876,7 @@ def main(argv):
             for key, val in policy_raw:
                 allowed, _new, _legacy = POLICY[key]
                 if key in TOKEN_POLICY:
-                    if val == "off":
-                        val = None
-                    elif not CONTEXT_CAP.fullmatch(val) or below_compact_floor(key, val):
-                        sys.exit("limit: %s is a token count of %d to 9999999, or off" % (key, COMPACT_FLOOR if key == "compact_at" else 10000))
+                    val = token_policy_value("limit", key, val)
                 elif allowed is None:
                     try:
                         val = clean_protected(val)
