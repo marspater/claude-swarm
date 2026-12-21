@@ -5004,7 +5004,10 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "brief", "policy", "wakes", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes", "auto_handover"}, sorted(vectors)
+        for case in vectors["auto_handover"]["cases"]:  # where a piece changes hands by itself, and where it is capped
+            assert board.handover_due(case["state"], case["member"], case["held"], case["uncovered"], case["now"]) == case["due"], case
+            assert board.handover_capped(case["state"], case["member"], case["held"], case["uncovered"], case["now"]) is case["capped"], case
         for case in vectors["generations"]:  # how many replacements back a member is, read by replace and by the hooks
             assert board.member_generation(case["member"]) == case["expect"], case
         for case in vectors["cold_wakes"]:  # whether a wake found the prompt cache gone, off the roster field alone
@@ -10922,6 +10925,27 @@ class M3BoardTests(unittest.TestCase):
         assert next_check(legacy, "w") == {"class": "integration", "command": "npm test", "exit": None, "log": None, "reason": None}
         assert next_check(legacy, "other") is None  # a member the candidate does not hold
         assert next_check(None, "w") is None
+
+    def test_auto_handover_needs_the_handover_records_it_carries(self):
+        # A successor's whole context is the handover record: the rule that makes a piece change hands needs one, at
+        # init and at limit, and a new run leaves the rule off until somebody turns it on.
+        for args, said in ((("X", "handover=off", "auto_handover=on"), "auto_handover needs handover=on"),
+                           (("X", "auto_handover=sometimes"), "init: auto_handover takes on/off")):
+            code, _, err = engine.board(os.path.join(self.swarm, "refused-auto"), "init", *args)
+            assert code != 0, (args, err)
+            assert said in err, (args, err)
+        d = self._init("detached_checks=off")
+        assert saved(d)["policy"]["auto_handover"] == "off"
+        code, _, err = engine.board(d, "limit", "handover=off", "auto_handover=on")
+        assert code != 0 and "auto_handover needs handover=on" in err, err
+        run(d, "limit", "auto_handover=on")
+        assert saved(d)["policy"]["auto_handover"] == "on"
+        # A run whose records are off reads it as off, whatever the roster says.
+        state = saved(d)
+        state["policy"]["handover"] = "off"
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        assert board_module().policy_of(saved(d))["auto_handover"] == "off"
 
     def test_policy_refusals_and_the_off_replace_brief(self):
         for args, said in ((("X", "handover=off", "context_cap=120000"), "context_cap needs handover=on"),

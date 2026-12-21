@@ -3895,3 +3895,72 @@ test('a successor is not started over what its predecessor left running in that 
   listing = ''
   expect((await $.agent.spawn(spawn)).agentId).toBe('w2-1')
 })
+
+test('a writer at its boundary hands its piece over, and the flag off leaves it alone', async ($, on) => {
+  const state: Record<string, unknown> = {
+    title: 'Handover swarm',
+    policy: { handover: 'on', auto_handover: 'on' },
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      w: { role: 'worker', id: 'w-1', paths: 'src/w', last_read_seq: 1, generation: 0 },
+    },
+  }
+  const members = state.members as Record<string, Record<string, unknown>>
+  const ran: string[] = []
+  const said: string[] = []
+  const { answer, board } = owning(on, {
+    board: () => posts({ agent: 'coordinator', to: ['w'], text: '@w BRIEF the piece' }),
+    roster: () => JSON.stringify(state),
+  })
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'lsof' || e.argv[0] === 'ps') return answer('')
+    const action = e.argv[3] ?? ''
+    ran.push(action)
+    if (action === 'replace') {
+      members['w-2'] = { role: 'worker', id: '', last_read_seq: 2, generation: 1 }
+      members.w!.killed = '1'
+      members.w!.replaced_by = 'w-2'
+      return answer('posted #7; spawn @w-2 as swarm:worker')
+    }
+    if (action === 'post') said.push(e.argv.slice(4).join(' '))
+    if (action === 'show') {
+      return answer(JSON.stringify({ seq: 7, agent: 'coordinator', to: ['w-2'], text: '@w-2 BRIEF (replaces w)\nthe piece' }))
+    }
+    return answer(board(e))
+  })
+  on('agent.list', () => ({ value: [{ id: 'w-1', description: '@w: piece', type: 'swarm:worker', status: 'idle' }] as never }))
+  const spawned: string[] = []
+  on('agent.spawn', () => {
+    spawned.push('w-2')
+    return { model: 'sonnet', agentId: 'w2-1' }
+  })
+  on('tool.call', () => ({ result: {} }))
+  let held = 130_000
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
+      usage: { model: 'm', input_tokens: held, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }
+  })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await clock.advance(2000)
+  const turn = async () => {
+    for await (const _ of $.turn.step({ turnId: 'wt', index: 0, model: 'm', messageCount: 1, agentId: 'w-1' })) { /* no chunks */ }
+    await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" ready w --no-ask --uncovered=["x","y"]`, agentId: 'w-1' })
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', agentId: 'w-1', turnId: 'wt' } as never)
+    await clock.advance(50)
+  }
+  // the flag off: a READY with work left and 130k held changes nothing
+  ;(state.policy as Record<string, string>).auto_handover = 'off'
+  await turn()
+  expect(ran).not.toContain('replace')
+  expect(spawned).toEqual([])
+  // the flag on: the piece changes hands, and the successor is started from the turn's own end
+  ;(state.policy as Record<string, string>).auto_handover = 'on'
+  await turn()
+  expect(ran).toContain('replace')
+  expect(spawned).toEqual(['w-2'])
+  // the non-waking note carries the handover, and the start that did not stick is said out loud
+  expect(said[0]).toContain("w's piece went to w-2 at 130000 tokens of context (ready boundary)")
+  expect(said[1]).toContain('@w-2 is registered')
+})

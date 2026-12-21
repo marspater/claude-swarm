@@ -37,6 +37,8 @@ export type Policy = {
   accept: 'user' | 'coordinator' | 'preapproved'
   close: 'user' | 'coordinator' | 'preapproved'
   handover?: 'on' | 'off'
+  /** A piece that changes hands by itself at its context boundary, off unless a run turns it on. */
+  auto_handover?: 'on' | 'off'
   context_cap?: string
   milestone_compact?: 'on' | 'off'
   /** The context the hooks compact the coordinator's conversation at, when the window allows no lower one ('' = theirs). */

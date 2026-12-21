@@ -61,6 +61,7 @@ export const LEGACY_POLICY: Policy = {
   accept: 'coordinator',
   close: 'coordinator',
   handover: 'off',
+  auto_handover: 'off',
   context_cap: '',
   milestone_compact: 'off',
   compact_at: '',
@@ -98,6 +99,8 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
     accept: approvalMode(raw?.accept, LEGACY_POLICY.accept),
     close: approvalMode(raw?.close, LEGACY_POLICY.close),
     handover,
+    // The successor's whole context is the handover record, so a run without one hands nothing over.
+    auto_handover: handover === 'on' ? onOff(raw?.auto_handover, LEGACY_POLICY.auto_handover ?? 'off') : 'off',
     context_cap: cap,
     milestone_compact: onOff(raw?.milestone_compact, LEGACY_POLICY.milestone_compact ?? 'off'),
     compact_at: tokenPolicy(raw?.compact_at, COMPACT_FLOOR),
@@ -595,6 +598,58 @@ export const CACHE_TTL_SECONDS = 300
 export const heldAt = (spent: { input_tokens?: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number } | undefined) =>
   positive(spent?.input_tokens) + positive(spent?.cache_creation_input_tokens) + positive(spent?.cache_read_input_tokens)
 export const contextState = (held: number): 'ok' | 'note' | 'stop' => held >= CONTEXT_STOP ? 'stop' : held >= CONTEXT_NOTE ? 'note' : 'ok'
+
+// 0.8.0 Phase 3A: where a piece changes hands by itself. Both figures come from measurement, never taste
+// (handoffs/CLAU-52/measured-baselines.md: worker peak context p50 93,780, p75 149,384; a handover at >=125k avoids 34%
+// of the worker reread tax). Mirrors board.py HANDOVER_READY_HELD and the two beside it.
+export const HANDOVER_READY_HELD = 125_000
+export const HANDOVER_COLD_HELD = 100_000
+export const HANDOVER_SUCCESSIONS = 2
+
+/** What a handover rule reads off a member: the roster fields board.py `handover_waives` and `handover_figures` read. */
+export type HandoverMember = {
+  readonly role?: string
+  readonly profile?: string
+  readonly writes?: string
+  readonly killed?: string
+  readonly milestone_held?: string
+  readonly last_step_at?: number
+  readonly generation?: unknown
+}
+/** What it reads off the run: board.py `policy_of`'s answer and the two states nothing hands over in. */
+export type HandoverState = { readonly policy?: Partial<Policy>; readonly paused?: unknown; readonly closed?: unknown }
+
+/** Whether MEMBER is one no automatic handover touches: a verifier, or a read-only member with no writer's context to shed. */
+const handoverWaives = (member: HandoverMember): boolean => Boolean(member.killed) ||
+  member.role === 'verifier' || (member.profile ?? member.role) === 'verifier' || member.writes === '0' ||
+  READ_ONLY_KINDS.has(member.profile ?? member.role ?? 'worker')
+
+/**
+ * The trigger MEMBER's piece changes hands under before the count of successions it has had ("ready", "cold", or ""):
+ * a READY that leaves work uncovered past HANDOVER_READY_HELD is the natural boundary; a wake of a member holding
+ * HANDOVER_COLD_HELD or more after its prompt cache went cold would buy that context again. Mirrors board.py
+ * handoverWould.
+ */
+export function handoverWould(state: HandoverState, member: HandoverMember, held: number, uncovered: number, now: number): 'ready' | 'cold' | '' {
+  if (state.closed || state.paused || normalizePolicy(state.policy).auto_handover !== 'on') return ''
+  if (handoverWaives(member) || member.milestone_held === '1') return ''
+  if (!Number.isInteger(held) || held <= 0) return ''
+  const last = member.last_step_at
+  const gap = typeof last === 'number' && Number.isFinite(last) && Number.isFinite(now) ? now - last : undefined
+  if (Number.isInteger(uncovered) && uncovered > 0 && held >= HANDOVER_READY_HELD) return 'ready'
+  if (gap !== undefined && held >= HANDOVER_COLD_HELD && gap > CACHE_TTL_SECONDS) return 'cold'
+  return ''
+}
+
+/** The trigger MEMBER is succeeded under now, or "" for none of the engine's making. Mirrors board.py handoverDue. */
+export function handoverDue(state: HandoverState, member: HandoverMember, held: number, uncovered: number, now: number): 'ready' | 'cold' | '' {
+  return memberGeneration(member) >= HANDOVER_SUCCESSIONS ? '' : handoverWould(state, member, held, uncovered, now)
+}
+
+/** Whether MEMBER's piece would change hands now but already has HANDOVER_SUCCESSIONS times: the coordinator splits it. */
+export function handoverCapped(state: HandoverState, member: HandoverMember, held: number, uncovered: number, now: number): boolean {
+  return memberGeneration(member) >= HANDOVER_SUCCESSIONS && handoverWould(state, member, held, uncovered, now) !== ''
+}
 // A run this far into its budget tells its members to post what they have: at the pause itself nothing more is paid for.
 export const WIND_DOWN = 0.8
 export const isWindingDown = (used: number, budget: number) => budget > 0 && used >= budget * WIND_DOWN
@@ -889,6 +944,14 @@ export function predecessorOf(members: Roster, name?: string): { name: string; i
     if (member.replaced_by === name && member.killed) return { name: old, id: member.id ?? '' }
   }
   return undefined
+}
+
+/** The slot a successor of NAME takes: `name-2`, `name-3`, …, the first name the roster does not hold (board.py
+ * `successor_name`, which the board's `replace` checks again against groups and unusable names). */
+export function successorName(members: Roster, name: string): string {
+  let number = 2
+  while (Object.hasOwn(members, `${name}-${number}`)) number += 1
+  return `${name}-${number}`
 }
 
 // What `board.py attention --json` answers: the items, and each member as the board sees it.

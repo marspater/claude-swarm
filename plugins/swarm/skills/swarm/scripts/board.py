@@ -725,6 +725,9 @@ POLICY = {
     # with but a new team reading from zero (seen 2026-12-07: 610k tokens of member context dropped at the close).
     "close": (("user", "coordinator", "preapproved"), "user", "coordinator"),
     "handover": (("on", "off"), "on", "off"),
+    # A piece that changes hands by itself at its context boundary (0.8.0 Phase 3A). Measured, not guessed: see
+    # HANDOVER_READY_HELD, and `handoffs/CLAU-52/measured-baselines.md` for what those figures buy.
+    "auto_handover": (("on", "off"), "off", "off"),
     "context_cap": (None, "", ""),
     "milestone_compact": (("on", "off"), "off", "off"),
     # The context the hooks compact the coordinator's conversation at, when the model's window allows no lower one: unset
@@ -792,7 +795,9 @@ def policy_of(state):
     stored = state.get("policy") if isinstance(state, dict) and isinstance(state.get("policy"), dict) else {}
     resolved = {key: policy_value(key, allowed, legacy, stored.get(key)) for key, (allowed, _new, legacy) in POLICY.items()}
     if resolved.get("handover") != "on":
+        # The successor's whole context is the handover record, so neither rule applies without one written.
         resolved["context_cap"] = ""
+        resolved["auto_handover"] = "off"
     return resolved
 
 
@@ -851,6 +856,68 @@ def accept_policy(state):
 def landed_commit(candidate):
     """Return the landed commit of an accepted candidate dict, else None/False."""
     return isinstance(candidate, dict) and candidate.get("accepted") and (candidate.get("landed") or candidate.get("commit"))
+
+
+# Phase 3A: where a piece changes hands by itself. Both figures come from measurement, never from taste
+# (handoffs/CLAU-52/measured-baselines.md: worker peak context p50 93,780 and p75 149,384; the reread tax a handover
+# avoids at >=125k is 34% of the worker tax, against 64% at >=120k on three cold steps a 15-wake sample cannot carry).
+HANDOVER_READY_HELD = 125_000  # a READY that leaves work uncovered, from a member whose last step read this much
+HANDOVER_COLD_HELD = 100_000   # the wake of a member holding this much, its prompt cache already gone (CACHE_TTL_SECONDS)
+HANDOVER_SUCCESSIONS = 2       # a piece changes hands this often; after that the coordinator splits or rescopes it
+
+
+def handover_waives(member):
+    """Whether MEMBER is one no automatic handover touches: a member already gone, a verifier (no writer's context to
+    shed), or a read-only member, which has nothing to hand on but a report."""
+    if not isinstance(member, dict) or member.get("killed"):
+        return True
+    return member.get("role") == "verifier" or kind_of(member) == "verifier" or member.get("writes") == "0" or kind_of(member) in READ_ONLY
+
+
+def handover_figures(member, held, now):
+    """What MEMBER holds and how long ago it last stepped, as the rules below read them: (HELD, the gap) or None when
+    the figure is unknown. HELD is the context its last step read; the gap counts only where a step recorded one."""
+    if not isinstance(held, int) or isinstance(held, bool) or held <= 0:
+        return None
+    last = member.get("last_step_at")
+    gap = (now - last) if isinstance(last, (int, float)) and isinstance(now, (int, float)) else None
+    return held, gap
+
+
+def handover_would(state, member, held, uncovered, now):
+    """The trigger MEMBER's piece changes hands under, "ready", "cold" or "", as `handover_due` reads it before the count
+    of successions it has already had: a READY that leaves work uncovered past HANDOVER_READY_HELD is the natural
+    boundary; a wake of a member that holds HANDOVER_COLD_HELD or more after its prompt cache went cold would buy that
+    context again, so the piece moves rather than the member."""
+    if not isinstance(state, dict) or state.get("closed") or state.get("paused") or policy_of(state)["auto_handover"] != "on":
+        return ""
+    if handover_waives(member) or member.get("milestone_held") == "1":
+        return ""
+    figures = handover_figures(member, held, now)
+    if figures is None:
+        return ""
+    held, gap = figures
+    if isinstance(uncovered, int) and uncovered > 0 and held >= HANDOVER_READY_HELD:
+        return "ready"
+    if gap is not None and held >= HANDOVER_COLD_HELD and gap > CACHE_TTL_SECONDS:
+        return "cold"
+    return ""
+
+
+def handover_due(state, member, held, uncovered, now):
+    """The trigger MEMBER is succeeded under now, "ready" or "cold", or "" for none of the engine's making. Mirrors
+    hooks/roster.ts handoverDue: the policy, the run's state, the member's kind and the piece's history decide before
+    either figure does, and a piece that already changed hands HANDOVER_SUCCESSIONS times is `handover_capped`."""
+    if member_generation(member) >= HANDOVER_SUCCESSIONS:
+        return ""
+    return handover_would(state, member, held, uncovered, now)
+
+
+def handover_capped(state, member, held, uncovered, now):
+    """Whether MEMBER's piece would change hands now but already has HANDOVER_SUCCESSIONS times: the coordinator splits
+    or rescopes it instead, and no successor is registered. Mirrors hooks/roster.ts handoverCapped."""
+    return member_generation(member) >= HANDOVER_SUCCESSIONS and handover_would(state, member, held, uncovered, now) != ""
+
 
 
 # Attention items that tell of a state and ask nothing of anyone: a landed run that shows only these is at rest.
@@ -5988,6 +6055,8 @@ def init_args(args):
         if policy.get("handover") != "on":
             sys.exit("context_cap needs handover=on")
         policy["context_cap"] = found["context_cap"]
+    if found.get("auto_handover") == "on" and policy.get("handover") != "on":
+        sys.exit("auto_handover needs handover=on")
     return title, policy
 
 
@@ -7507,6 +7576,9 @@ def main(argv):
                 eff_cap = next((v for k, v in reversed(policy) if k == "context_cap"), cur_pol.get("context_cap") or None)
                 if eff_cap and eff_handover != "on":
                     sys.exit("context_cap needs handover=on")
+                eff_auto = next((v for k, v in reversed(policy) if k == "auto_handover"), cur_pol["auto_handover"])
+                if eff_auto == "on" and eff_handover != "on":
+                    sys.exit("auto_handover needs handover=on")
             changes = assignments([arg for arg in args if arg != "--raise" and not POLICY_ARG.fullmatch(arg)], LIMITS)
             if re.fullmatch(r"\+[0-9]{1,15}", changes.get("budget", "")):
                 # An increment, applied here under the lock to the budget as saved now: a figure the pane worked out
@@ -8047,14 +8119,15 @@ def main(argv):
                               "piece builds on (and any dependency's READY you lack) and says what it merged. Check the "
                               "result before you build on it."
                               % (os.path.basename(os.path.abspath(d)), new, old, entry["predecessor_commit"][:12]))
-            post_message(COORDINATOR, "@%s BRIEF (replaces %s)\n%s%s\nPredecessor: %s was retired. Its posts: %s. "
+            brief_post = post_message(COORDINATOR, "@%s BRIEF (replaces %s)\n%s%s\nPredecessor: %s was retired. Its posts: %s. "
                          "Read them before you start, with the show command for %s, and do not redo what they report as done.%s%s"
                          % (new, old, body, first_step, old, history, old,
                             " It left these posts addressed to it unread or unanswered, which are now yours to answer: %s." % owed if owed else "",
                             tail),
                          [new], save_roster=True, brief=new)
-            print("spawn @%s as swarm:%s; the hooks record its id (run member %s id=<agent id> only if status still "
-                  "shows none)" % (new, kind_of(entry), new))
+            # The post is named so whoever succeeds the piece can hand its own text on as the successor's prompt.
+            print("posted #%d; spawn @%s as swarm:%s; the hooks record its id (run member %s id=<agent id> only if "
+                  "status still shows none)" % (brief_post["seq"], new, kind_of(entry), new))
             try:
                 with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
                     landed = json.load(f).get("accepted")
