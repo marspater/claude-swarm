@@ -3240,7 +3240,12 @@ const UNDER_THRESHOLD = 'the conversation is under the threshold'
 const OWED_ALREADY = 'one is owed already'
 /** How many asks a compaction gets before the log says the host never settled it, and the line it writes. */
 const COMPACTION_UNSETTLED_TRIES = 3
+/** How long one ask may stand unanswered before it is dropped and made again: a host that never settles the call never
+ * rejects it, so without this the ask it never answered is also the last one it is ever given (CLAU-46). */
+const COMPACTION_SETTLE_MS = 120_000
 const COMPACTION_UNSETTLED = 'the host never settled the compaction it was asked for'
+/** The log line a compaction asked for and never settled is written as: no decision was taken, so it is no decision. */
+const COMPACTION_STALLED = 'compaction-stalled'
 const NOT_COMPACTING = 'compaction failed in this session'
 const COOLING = 'a compaction failed a moment ago'
 const NO_FIGURE = 'the host named no context figure'
@@ -3457,15 +3462,9 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
   // same answer is one line. Seen live: 137k to 192k over 39 steps and no line, so nothing said whether the host
   // named too little or a condition never held.
   const decided = (line: CompactionLine): void => {
-    // An owed compaction is no line to repeat on every poll, but one the host never settles is the wedge CLAU-46 found:
-    // asked three times without settling, it is said once per stretch, the only trace of a wake held back for ever.
-    if (line.why === OWED_ALREADY) {
-      if (owedCompaction !== undefined && owedCompaction.tries >= COMPACTION_UNSETTLED_TRIES &&
-          `${dir}\n${line.stage}\n${COMPACTION_UNSETTLED}` !== compactionDecision && ownedRoster?.dir === dir) {
-        logCompaction($, dir, { stage: line.stage, why: COMPACTION_UNSETTLED })
-      }
-      return
-    }
+    // An owed compaction is no line to repeat on every poll. One the host never settles is said where it is asked, in
+    // `compactOwed`, since a host that never answers asks for no line here at all.
+    if (line.why === OWED_ALREADY) return
     if (`${dir}\n${line.stage}\n${line.why ?? ''}` !== compactionDecision && ownedRoster?.dir === dir) logCompaction($, dir, line)
   }
   const early = blocked()
@@ -3655,7 +3654,21 @@ function compactOwed($: EngineInterface): void {
     owedCompaction = undefined
     return
   }
+  // Counted where the ask is made, not where it is refused: a host that never settles the call rejects nothing, so this
+  // count is the only word on it having been asked. The ask it leaves unanswered is dropped after COMPACTION_SETTLE_MS
+  // and made again, which is what lets `COMPACTION_UNSETTLED` see three of them and name the wedge (CLAU-46).
   owed.isAsked = true
+  owed.tries += 1
+  const ask = owed.tries
+  $.clock.after(COMPACTION_SETTLE_MS, () => {
+    if (owedCompaction === owed && owed.isAsked && owed.tries === ask) owed.isAsked = false
+  })
+  // The third ask a host settles none of is the wedge this line exists to expose: asked, never answered, and the wake
+  // that would have carried the run's work held back for good (CLAU-46). Its own kind, never a compaction's, since no
+  // decision about the conversation was taken — the host took none.
+  if (ask === COMPACTION_UNSETTLED_TRIES && owed.run !== undefined && ownedRoster?.dir === owed.run) {
+    logEvent($, owed.run, COMPACTION_STALLED, { why: COMPACTION_UNSETTLED, attempts: ask })
+  }
   const instructions = owed.instructions ?? KILL_COMPACT
   if (commandRoute === owed.epoch) {
     void compactByCommand($, owed, instructions)
@@ -3672,7 +3685,7 @@ function compactOwed($: EngineInterface): void {
         owed.isAsked = false
         return
       }
-      if (++owed.tries <= COMPACTION_RETRIES) {
+      if (owed.tries <= COMPACTION_RETRIES) {
         // Asked again at the next idle point: a turn's end, or shortly when none runs.
         owed.isAsked = false
         $.clock.after(COMPACTION_RETRY_MS, () => compactOwed($))

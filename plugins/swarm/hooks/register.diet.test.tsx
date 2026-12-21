@@ -38,7 +38,7 @@ function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; w
     if (e.argv[3] === 'attention') {
       return answer(JSON.stringify({ items: [], members: {}, ...(options.quiet ? { quiet: { key: '2::', waiting_on: [] } } : {}) }))
     }
-    if (e.argv[3] === 'event' && e.argv[4] === 'compaction') stages.push(JSON.parse(e.argv[5] ?? '{}') as never)
+    if (e.argv[3] === 'event' && (e.argv[4] === 'compaction' || e.argv[4] === 'compaction-stalled')) stages.push(JSON.parse(e.argv[5] ?? '{}') as never)
     if (e.argv.includes('--peek')) {
       const page = list.map((post, index) => `* #${index + 1} @${post.agent} -> @coordinator\n  ${post.text}`).slice(state.members.coordinator.last_read_seq)
       return answer(`${page.join('\n')}\nnext: answer the question at #${list.length}\npeeked through=${list.length} new=${page.length} remaining=0\n`)
@@ -88,6 +88,18 @@ test('compaction #2: a page is not carried or marked read while a compaction is 
   expect(notice).toContain('and you have not read it')
   expect(notice).not.toContain('follow, as your board read prints them')
   expect(run.marks).toEqual([])
+})
+
+test('compaction #2b: a host that never settles an ask is asked again, and the third one names the wedge', async ($, on) => {
+  // The call never resolves and never rejects: the count where the ask is made is the only word on it having been made.
+  const run = dietRun(on, { tokens: 190_000, compact: () => new Promise(() => undefined) })
+  await settle(run.clock, $)
+  expect(run.compactions.length).toBe(1)
+  expect(run.stages.map(line => line.why)).not.toContain('the host never settled the compaction it was asked for')
+  // Each ask stands unanswered for the settle window, is dropped, and is made again; the third is no retry but a wedge.
+  for (let round = 0; round < 3; round += 1) await run.clock.advance(120_000)
+  expect(run.compactions.length).toBeGreaterThanOrEqual(3)
+  expect(run.stages.map(line => line.why)).toContain('the host never settled the compaction it was asked for')
 })
 
 test('compaction #3: a carried page names the one decision that is the coordinator\'s, from attention\'s next line', async ($, on) => {

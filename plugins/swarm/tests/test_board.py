@@ -9652,6 +9652,14 @@ class M2BoardTests(unittest.TestCase):
         assert "owes_prepare" not in ready, ready
         assert os.path.exists(os.path.join(d, "verification.json"))  # the plan was prepared by that READY
 
+    def test_a_shared_candidate_carries_whether_its_project_has_a_commit_to_make(self):
+        d, cand = self._passed_shared("detached_checks=off")
+        att = json.loads(run(d, "attention", "--json"))
+        assert (att["candidate_mode"], att["repository"]) == ("shared", True), att
+        assert att["next_action"]["text"].startswith("accept candidate %s with verify, then commit it" % cand), att
+        # A project with no repository has no commit for the acceptance to print, and the report says so.
+        assert not board_module().project_is_repo(os.path.join(tempfile.mkdtemp(), ".swarm", "run"))
+
     def test_approve_accept_lands_for_the_user_and_is_refused_otherwise(self):
         d, cand = self._passed_shared("detached_checks=off accept=user")
         run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
@@ -9995,7 +10003,7 @@ class M3BoardTests(unittest.TestCase):
         assert [line["kind"] for line in lines] == ["wake-suppressed"], lines
         assert (lines[0]["seq"], lines[0]["why"]) == (4, "owned-fail"), lines
 
-    def test_the_suppression_ledger_keeps_a_watermark_and_catches_up(self):
+    def test_the_suppression_ledger_keeps_one_key_a_decision_and_catches_up(self):
         board = board_module()
 
         def run_folder():
@@ -10016,20 +10024,31 @@ class M3BoardTests(unittest.TestCase):
         board.record_suppressed(d, [(seq, "owned-fail") for seq in range(1, 61)])
         board.record_suppressed(d, [(seq, "owned-fail") for seq in range(1, 61)])
         assert seqs_written(d) == list(range(1, 61))
-        # A long board polled over and over: a watermark, not a window of keys, so no post falls out of the ledger and
-        # comes back as a second line.
+        # A post that woke the coordinator when a newer one was written may be suppressed later, when a `retry` makes
+        # its worker wakeable: the key says the line is still owed, whatever its number.
+        late = run_folder()
+        board.record_suppressed(late, [(11, "owned-fail")])
+        board.record_suppressed(late, [(10, "owned-fail"), (11, "owned-fail")])
+        assert seqs_written(late) == [11, 10]
+        board.record_suppressed(late, [(10, "owned-fail"), (11, "owned-fail")])
+        assert seqs_written(late) == [11, 10]
+        # A long board polled over and over stays at one line each, and the ledger holds one key a decision, never a
+        # post the coordinator has read.
         long_run = run_folder()
         for _ in range(7):
             board.record_suppressed(long_run, [(seq, "one-owner") for seq in range(1, 251)])
         assert seqs_written(long_run) == list(range(1, 251))
         with open(os.path.join(long_run, board.SUPPRESSED_FILE), encoding="utf-8") as f:
-            assert json.load(f) == {"through": 250}
-        # A ledger an older run wrote, a list of keys, is read as the newest key it holds.
+            assert json.load(f) == {"keys": sorted("%d:one-owner" % seq for seq in range(1, 251))}
+        board.record_suppressed(long_run, [(seq, "one-owner") for seq in range(201, 251)], seen=200)
+        with open(os.path.join(long_run, board.SUPPRESSED_FILE), encoding="utf-8") as f:
+            assert json.load(f) == {"keys": sorted("%d:one-owner" % seq for seq in range(201, 251))}
+        # A ledger an older run wrote, a list of keys, is read as the keys it holds.
         legacy = run_folder()
         with open(os.path.join(legacy, board.SUPPRESSED_FILE), "w", encoding="utf-8") as f:
             json.dump(["1:owned-fail", "9:ready-successor"], f)
         board.record_suppressed(legacy, [(5, "owned-fail"), (10, "owned-fail")])
-        assert seqs_written(legacy) == [10]
+        assert seqs_written(legacy) == [5, 10]
 
     def test_accept_step_names_the_user_while_accepting_is_theirs(self):
         next_action = board_module().next_action
@@ -10047,8 +10066,14 @@ class M3BoardTests(unittest.TestCase):
         assert next_action(narrowed)["text"].startswith("ask the user to approve candidate c0ffee"), next_action(narrowed)
         assert next_action(dict(narrowed, accept="coordinator"))["text"].startswith("accept candidate c0ffee")
         # How the candidate lands decides the step: a shared one is committed after the accept, an isolated one is in.
-        shared = dict(approved, candidate_mode="shared")
+        shared = dict(approved, candidate_mode="shared", repository=True)
         assert next_action(shared)["text"].startswith("accept candidate c0ffee with verify, then commit it"), next_action(shared)
+        # Outside Git there is no commit for the acceptance to print, so the step asks for no command that never comes.
+        no_repo = dict(approved, candidate_mode="shared", repository=False)
+        assert next_action(no_repo)["text"] == ("accept candidate c0ffee with verify and land it as its accept prints: "
+                                                "this project is no Git repository, so no commit follows"), next_action(no_repo)
+        # A report written before the field existed keeps the wording it had.
+        assert next_action(dict(approved, candidate_mode="shared"))["text"].startswith("accept candidate c0ffee with verify, then commit it")
         assert next_action(dict(approved, candidate_mode="isolated"))["text"].endswith("then report it landed")
         # A report from before the mode existed names the acceptance alone, as it did.
         assert next_action(approved)["text"].endswith("then report it landed")

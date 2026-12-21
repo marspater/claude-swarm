@@ -2293,6 +2293,12 @@ def withdrawn_in(repo, names, members, posts, revision, base=None):
     return None
 
 
+def project_is_repo(d):
+    """Whether the run's project is a Git repository: the only place a shared candidate's commit can be made."""
+    project = os.path.dirname(os.path.dirname(os.path.abspath(d)))
+    return git(project, "rev-parse", "--git-dir", optional=True) is not None
+
+
 def project_base(d, repo):
     """The project repository's HEAD commit ID when valid and present in REPO, else None."""
     project = os.path.dirname(os.path.dirname(os.path.abspath(d)))
@@ -3175,45 +3181,44 @@ def run_file(d, name):
     return path
 
 
-def saved_through(stored):
-    """The post sequence a stored ledger (SUPPRESSED_FILE's contents) has written through: a watermark, or the newest
-    key of the list older runs wrote (one "seq:why" a line)."""
-    if isinstance(stored, dict):
-        through = stored.get("through")
-        return through if isinstance(through, int) else 0
-    if isinstance(stored, list):
-        seqs = [int(key.split(":")[0]) for key in stored
-                if isinstance(key, str) and key.split(":")[0].isdigit()]
-        return max(seqs) if seqs else 0
-    return 0
+def saved_keys(stored):
+    """The decision keys a stored ledger (SUPPRESSED_FILE's contents) holds: {"keys": [...]} as written now, or the
+    list of "seq:why" keys older runs wrote."""
+    keys = stored.get("keys") if isinstance(stored, dict) else stored
+    return {key for key in keys if isinstance(key, str)} if isinstance(keys, list) else set()
 
 
-def record_suppressed(d, suppressed):
+def record_suppressed(d, suppressed, seen=0):
     """One `wake-suppressed` event per new one of SUPPRESSED ([(seq, why)]), and none twice: the decision is read on
-    every poll, so the ledger keeps the post sequence it has written through and writes each one past it once.
+    every poll, so the ledger keeps the decisions it has written and writes each once.
 
-    A watermark rather than a window of keys: what `attention` suppresses are the posts newer than the newest one that
-    wakes the coordinator, and writing the oldest first leaves no post below the watermark unwritten, so no key can
-    fall out of the ledger and be written twice. A post at or below it counted already, so a reason that changes there
-    is no second saving. One poll writes SUPPRESSED_EVENTS lines at most: a backlog costs that much per poll and the
-    rest comes on the next one. Best effort, under no lock: what it cannot write costs a line in the ledger, never the
-    read it was made for."""
+    A decision is one post's reason (`seq:why`), kept rather than a watermark: whether a post wakes the coordinator can
+    change under it — a `retry` makes a rejected worker wakeable and its post suppressed — so a post older than the
+    newest one written may still owe a line, and only the key it would be written as says whether it has one. Keys at
+    or below SEEN (the posts the coordinator has read) are dropped: a decision there is no saving any more, and the
+    set stays the size of the unread posts. One poll writes SUPPRESSED_EVENTS lines at most, so a backlog costs that
+    much per poll and the rest comes on the next one. Best effort, under no lock: what it cannot write costs a line in
+    the ledger, never the read it was made for."""
     if not suppressed or d is None:
         return
     try:
         with open(run_file(d, SUPPRESSED_FILE), encoding="utf-8") as f:
-            through = saved_through(json.load(f))
+            kept = saved_keys(json.load(f))
     except (OSError, ValueError):
-        through = 0
-    fresh = sorted({(seq, why) for seq, why in suppressed if seq > through})
+        kept = set()
+    stored = kept
+    kept = {key for key in kept if not key.split(":")[0].isdigit() or int(key.split(":")[0]) > seen}
+    fresh = [key for key in dict.fromkeys("%d:%s" % (seq, why) for seq, why in sorted(suppressed)) if key not in kept]
     written = fresh[:SUPPRESSED_EVENTS]
-    if not written:
+    keys = kept | set(written)
+    if not written and keys == stored:  # nothing new and nothing to forget
         return
-    for seq, why in written:
-        event(d, "wake-suppressed", seq=seq, why=why, rule=SUPPRESSIONS.get(why, ""))
+    for key in written:
+        seq, _, why = key.partition(":")
+        event(d, "wake-suppressed", seq=int(seq), why=why, rule=SUPPRESSIONS.get(why, ""))
     try:
         with open(run_file(d, SUPPRESSED_FILE), "w", encoding="utf-8") as f:
-            json.dump({"through": written[-1][0]}, f)
+            json.dump({"keys": sorted(keys)}, f)
     except OSError:
         pass
 
@@ -4064,7 +4069,7 @@ def attention(state, posts, d=None):
         why = suppression_of(occasion, successor_now, rejects_now)
         if why:
             suppressed.append((post["seq"], why))
-    record_suppressed(d, suppressed)
+    record_suppressed(d, suppressed, coord_seen)
     check_now = check_view(d, state)
     has_claim = any(isinstance(m.get("wake_claim"), dict) and m["wake_claim"].get("until", 0) > time.time()
                     for m in members.values())
@@ -4095,7 +4100,10 @@ def attention(state, posts, d=None):
               "coordinator_wake": coord_wake, "quiet": quiet, "resting": bool(rests),
               "approved": dict(state.get("approved") or {}), "closed_by": state.get("closed_by"),
               "accept": wake_policy["accept"],
-              "candidate_mode": (cand_table or {}).get("mode") if rta else None}
+              "candidate_mode": (cand_table or {}).get("mode") if rta else None,
+              # Whether a shared candidate's commit exists to be made: a project that is no Git repository lands it
+              # another way, so the step below must not promise one.
+              "repository": project_is_repo(d) if rta else None}
     # The one line a wake lands as: what to do next, from the items just built (the pane and the carried page read it).
     report["next_action"] = next_action(report)
     return report
@@ -4181,6 +4189,9 @@ def accept_step(report, candidate):
     approved = report.get("approved") if isinstance(report.get("approved"), dict) else {}
     if asked == "user" and approved.get("accept") != candidate:
         return "ask the user to approve candidate %s with /swarm-approve accept, then accept it" % candidate
+    if report.get("candidate_mode") == "shared" and report.get("repository") is False:
+        return ("accept candidate %s with verify and land it as its accept prints: this project is no Git repository, "
+                "so no commit follows" % candidate)
     if report.get("candidate_mode") == "shared":
         return ("accept candidate %s with verify, then commit it by the command its accept prints: a shared candidate "
                 "lands on that commit" % candidate)
