@@ -1,6 +1,6 @@
 ---
 name: swarm-typescript
-description: Edit or review Swarm TypeScript hooks, TSX panes, command guards, and Claude Code host integration.
+description: Use when editing or reviewing Swarm TypeScript hooks, TSX panes, command guards or the Claude Code host integration.
 ---
 
 # Swarm TypeScript
