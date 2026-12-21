@@ -206,6 +206,8 @@ export type Member = {
   /** The post count the roster had when it was retired (`retired_at`), and why it was retired. */
   retiredAt?: number
   why?: string
+  /** The member registered in its place on retirement (the board's `replaced_by`): one link of a handover chain. */
+  replaced_by?: string
   /** The post that last woke it (`last_nudged_seq`): the card says what it was woken for. */
   lastNudged?: number
   unread: number

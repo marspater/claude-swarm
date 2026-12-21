@@ -968,3 +968,85 @@ test('graph polish: unreachable glyph stays inside hex, symmetric hex dashes, ti
   const replay = graphSvg(swarm, 1, new Set(), true, true, false, 0, true)
   expect(replay).not.toContain('@keyframes gr')
 })
+
+// A handover chain as the roster records one: the retired member, the successor registered in its place, and so on
+// down `replaced_by`. The last name stands, live.
+const chainOf = (root: string, depth: number) => Array.from({ length: depth }, (_, index) => ({
+  id: undefined, profile: undefined, model: '', effort: '', depends: [], owns: '', detail: '', unread: 0, posts: 1,
+  name: index === 0 ? root : `${root}-${index + 1}`,
+  role: 'worker', type: 'worker',
+  status: index + 1 < depth ? 'killed' : 'working',
+  ...(index + 1 < depth ? { replaced_by: `${root}-${index + 2}`, retiredAt: index + 1 } : {}),
+}))
+const handoverSwarm = (posts: Post[], members: Swarm['members']): Swarm =>
+  ({ title: 'T', dir: '/r', isClosed: false, attention: [], budget: 0, tokens: {}, posts, members })
+
+test('a chain of three retired members draws as its successor alone, badged with the name it grew out of', () => {
+  const roster = [
+    { ...teamOf(['coordinator'])[0]!, status: 'working' },
+    ...chainOf('w', 4),
+    ...teamOf(['v']),
+  ]
+  const posts: Post[] = [
+    { seq: 1, agent: 'coordinator', to: ['w'], text: '@w', time: '' },
+    { seq: 2, agent: 'w-3', to: ['v'], text: '@v', time: '' },
+  ]
+  const swarm = handoverSwarm(posts, roster)
+  // The live member is the node, and it is the roster's own: @mentions of any generation land on it.
+  expect(visibleMembers(swarm, 2).map(member => member.name)).toEqual(['coordinator', 'w-4', 'v'])
+  expect(visibleMembers(swarm, 2).find(member => member.name === 'w-4')).toBe(roster[4])
+  const graph = graphSvg(swarm, 2, new Set(), false, true)
+  expect([...graph.matchAll(/<g class="node/g)]).toHaveLength(3)
+  expect(graph).not.toContain('<title>w-2')
+  expect(graph).toContain('w · gen 3')
+  expect(graph).toContain('coordinator to w-4')
+  expect(graph).toContain('w-4 to v')
+})
+
+test('a chain of two retired members renders as it always did', () => {
+  const roster = [
+    { ...teamOf(['coordinator'])[0]!, status: 'working' },
+    ...chainOf('w', 3),
+  ]
+  const posts: Post[] = [{ seq: 1, agent: 'coordinator', to: ['w'], text: '@w', time: '' }]
+  const swarm = handoverSwarm(posts, roster)
+  expect(visibleMembers(swarm, 1).map(member => member.name)).toEqual(['coordinator', 'w', 'w-2', 'w-3'])
+  const graph = graphSvg(swarm, 1, new Set(), false, true)
+  expect([...graph.matchAll(/<g class="node/g)]).toHaveLength(4)
+  expect(graph).not.toContain('gen ')
+  expect(graph).toContain('coordinator to w')
+})
+
+test('twenty-five members and five folded chains draw every mention inside SVG_LIMIT, where the chains alone do not', () => {
+  const plain = Array.from({ length: 19 }, (_, index) => `p${index}`)
+  const chains = Array.from({ length: 5 }, (_, index) => chainOf(`w${index}`, 4))
+  const roster: Swarm['members'] = [
+    { ...teamOf(['coordinator'])[0]!, status: 'working' },
+    ...plain.map(name => teamOf([name])[0]!),
+    ...chains.flat(),
+  ]
+  // 25 active members, five of them the live end of a three-deep handover chain: 40 on the roster.
+  expect(roster.filter(member => member.replaced_by === undefined)).toHaveLength(25)
+  expect(roster).toHaveLength(40)
+  const names = roster.map(member => member.name)
+  const posts: Post[] = []
+  for (const [index, agent] of names.entries()) {
+    for (let step = 1; step <= 12; step++) {
+      const to = names[(index + step * 3) % names.length]!
+      if (to !== agent) posts.push({ seq: posts.length + 1, agent, to: [to], text: `@${to}`, time: '' })
+    }
+  }
+  const swarm = handoverSwarm(posts, roster)
+  const graph = drawGraph(swarm, posts.length, new Set(), false, true)
+  expect(graph.svg).toBeDefined()
+  const svg = graph.svg ?? ''
+  expect(new TextEncoder().encode(svg).length).toBeLessThanOrEqual(SVG_LIMIT)
+  // Every mention is drawn: a redraw sheds no route, where the same board without folding sheds fourteen.
+  expect(graph.hidden).toBe(0)
+  // Forty members on the roster, twenty-five pills: the chains cost the drawing nothing.
+  expect([...svg.matchAll(/<g class="node/g)]).toHaveLength(25)
+  for (const [index] of chains.entries()) {
+    expect(svg).not.toContain(`<title>w${index}-3 `)
+    expect(svg).toContain(`w${index} · gen 3`)
+  }
+})

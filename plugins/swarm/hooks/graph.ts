@@ -86,8 +86,71 @@ function pillDist(x: number, y: number, pill: { x: number; y: number; half: numb
   return out + Math.min(Math.max(qx, qy), 0) - 13
 }
 
-/** Members shown in the graph for the current replay cursor and filter state. */
-export function visibleMembers(
+/** A replacement chain drawn as one node: its oldest name, and the retired members it swallowed. */
+export type Chain = {
+  readonly root: string
+  readonly retired: readonly string[]
+}
+/** What folding leaves: the members drawn, a chain per node drawn for one, and the node every retired name became. */
+export type Folded = {
+  readonly members: Swarm['members']
+  readonly chains: ReadonlyMap<string, Chain>
+  readonly nodeOf: ReadonlyMap<string, string>
+}
+
+/** Chains this many retired members long fold into one node. Shorter ones are drawn as they always were. */
+const CHAIN_FOLD = 3
+
+/**
+ * START and the successors registered in its place, oldest first, ending at the member standing in it: board.py
+ * writes `replaced_by` on the retired member, so this walks forward and stops at the first name it cannot find.
+ */
+function successorsOf(byName: ReadonlyMap<string, Swarm['members'][number]>, start: Swarm['members'][number]): Swarm['members'] {
+  const chain: Swarm['members'] = [start]
+  const seen = new Set<string>([start.name])
+  let at = start
+  while (at.replaced_by !== undefined && !seen.has(at.replaced_by)) {
+    const next = byName.get(at.replaced_by)
+    if (next === undefined) break
+    seen.add(next.name)
+    chain.push(next)
+    at = next
+  }
+  return chain
+}
+
+/**
+ * MEMBERS with every replacement chain of CHAIN_FOLD retired members or more folded into the one member standing
+ * in its place: `w2` replaced by `w2-2` replaced by `w2-3` replaced by `w2-4` draws as `w2-4` alone, and an edge
+ * to any of the four points at it. A live member is never folded away, and the roster order of what is left is
+ * the one it arrived in.
+ */
+export function collapseChains(members: Swarm['members']): Folded {
+  const byName = new Map(members.map(member => [member.name, member] as const))
+  // A member someone was replaced by is reached from that one: walking every member would walk its chain twice.
+  const replaced = new Set<string>()
+  for (const member of members) if (member.replaced_by !== undefined) replaced.add(member.replaced_by)
+  const chains = new Map<string, Chain>()
+  const nodeOf = new Map<string, string>()
+  const sunk = new Set<string>()
+  for (const member of members) {
+    if (replaced.has(member.name)) continue
+    const chain = successorsOf(byName, member)
+    const retired = chain.filter(one => one.replaced_by !== undefined)
+    const node = chain.at(-1) ?? member
+    if (retired.length < CHAIN_FOLD) continue
+    chains.set(node.name, { root: member.name, retired: retired.map(one => one.name) })
+    for (const one of retired) {
+      sunk.add(one.name)
+      nodeOf.set(one.name, node.name)
+    }
+  }
+  const kept = sunk.size === 0 ? members : members.filter(member => !sunk.has(member.name))
+  return { members: kept, chains, nodeOf }
+}
+
+/** Members the graph is given before folding: the ones the current replay cursor and filter state let it show. */
+function shownMembers(
   swarm: Swarm,
   upTo = Infinity,
   hidden: ReadonlySet<string> = new Set(),
@@ -105,6 +168,16 @@ export function visibleMembers(
     }
   }
   return swarm.members.filter(member => !hidden.has(member.name) && participants.has(member.name))
+}
+
+/** Members shown in the graph for the current replay cursor and filter state, a folded chain counted once. */
+export function visibleMembers(
+  swarm: Swarm,
+  upTo = Infinity,
+  hidden: ReadonlySet<string> = new Set(),
+  live = true,
+): Swarm['members'] {
+  return collapseChains(shownMembers(swarm, upTo, hidden, live)).members
 }
 
 /** Clusters outer members that communicate or depend on each other while preserving roster order otherwise. */
@@ -311,8 +384,10 @@ export function drawGraph(
   const repeatAttr = loopRoutes ? ' repeatCount="indefinite"' : ''
   const current = swarm.posts.find(post => post.seq === upTo)
   const earlier = Object.entries(swarm.earlierEdges ?? {})
-  const members = visibleMembers(swarm, upTo, hidden, live)
+  const { members, chains, nodeOf } = collapseChains(shownMembers(swarm, upTo, hidden, live))
   const visible = new Set(members.map(member => member.name))
+  // A name folded into a chain's node counts as the node: the handovers are the same volunteer, newest name.
+  const nodeOfName = (name: string) => nodeOf.get(name) ?? name
 
   // Posts older than the ones kept still count: the pane keeps their totals, not their text.
   const direct = new Map<string, number>()
@@ -320,18 +395,23 @@ export function drawGraph(
   const broadcasts = new Map<string, number>()
   const unaddressed = new Map<string, number>()
   const bump = (counts: Map<string, number>, key: string, by = 1) => counts.set(key, (counts.get(key) ?? 0) + by)
+  // A mention inside one folded chain would draw as a member mentioning itself: it is no line at all.
+  const bumpEdge = (counts: Map<string, number>, from: string, to: string, by = 1) => {
+    const [a, b] = [nodeOfName(from), nodeOfName(to)]
+    if (a !== b) bump(counts, `${a}>${b}`, by)
+  }
   for (const [edge, count] of earlier) {
     const [from = '', to = '', via] = edge.split('>')
-    if (to === '@all') bump(broadcasts, from, count)
-    else if (to === '@none') bump(unaddressed, from, count)
-    else bump(via === 'all' ? broadcastTo : direct, `${from}>${to}`, count)
+    if (to === '@all') bump(broadcasts, nodeOfName(from), count)
+    else if (to === '@none') bump(unaddressed, nodeOfName(from), count)
+    else bumpEdge(via === 'all' ? broadcastTo : direct, from, to, count)
   }
   for (const post of swarm.posts) {
     if (post.seq > upTo) break
     const viaAll = viaAllOf(post)
-    if (isBroadcast(post)) bump(broadcasts, post.agent)
-    else if (post.to.length === 0) bump(unaddressed, post.agent)
-    for (const to of post.to) bump(viaAll.has(to) ? broadcastTo : direct, `${post.agent}>${to}`)
+    if (isBroadcast(post)) bump(broadcasts, nodeOfName(post.agent))
+    else if (post.to.length === 0) bump(unaddressed, nodeOfName(post.agent))
+    for (const to of post.to) bumpEdge(viaAll.has(to) ? broadcastTo : direct, post.agent, to)
   }
 
   const { coordinator, outerMembers, width, height, place } = stageOf(members, direct)
@@ -355,10 +435,12 @@ export function drawGraph(
   const isCurrentBroadcast = current !== undefined && isBroadcast(current)
   // Solid for mentions by name. What reached a member through @all is a dashed line of its own, drawn only
   // when asked for; where the two members also named each other it runs beside the solid one.
-  const currentViaAll = current ? viaAllOf(current) : new Set<string>()
+  const currentAgent = current === undefined ? undefined : nodeOfName(current.agent)
+  const currentTo = new Set((current?.to ?? []).map(nodeOfName))
+  const currentViaAll = new Set([...(current === undefined ? [] : viaAllOf(current))].map(nodeOfName))
   const isCurrentEdge = (edge: string, isDashed: boolean) => {
     const [from = '', to = ''] = edge.split('>')
-    return current?.agent === from && current.to.includes(to) && currentViaAll.has(to) === isDashed
+    return currentAgent === from && currentTo.has(to) && currentViaAll.has(to) === isDashed
   }
   const candidates = [
     ...[...direct].map(([edge, total]) => ({ edge, total, isDashed: false })),
@@ -719,14 +801,19 @@ export function drawGraph(
   const nodes = members.map(member => {
     const p = positions.get(member.name)!
     const isCenter = member === coordinator || (coordinator === undefined && members.length === 1)
-    const sender = current?.agent === member.name
-    const recipient = current?.to.includes(member.name)
+    const sender = currentAgent === member.name
+    const recipient = currentTo.has(member.name)
     const status = statusOfNode(member)
     if (status) nodeStatuses.add(status)
     const silent = unaddressed.get(member.name) ?? 0
     const sent = broadcasts.get(member.name) ?? 0
+    // A folded chain still says who it used to be: the member standing in for three retired ones is not a stranger
+    // who wandered onto the board, and `replaced_by` is a roster field, never a vibe read off the prose.
+    const chain = chains.get(member.name)
+    const replacements = chain?.retired.length ?? 0
     const title = [member.name, statusLabel(status), silent > 0 ? `${silent} ${silent === 1 ? 'post' : 'posts'} with no mention` : '',
-      sent > 0 ? `${sent} to @all` : ''].filter(part => part !== '').join(' · ')
+      sent > 0 ? `${sent} to @all` : '',
+      chain === undefined ? '' : `${replacements} replacements since ${chain.root}`].filter(part => part !== '').join(' · ')
     const emphasis = sender ? ' sender' : recipient ? ' recipient' : ''
     const rect = `x="${-p.half}" y="${-PILL_HEIGHT / 2}" width="${p.half * 2}" height="${PILL_HEIGHT}" rx="13"`
     const moving = animate || loopRoutes
@@ -778,11 +865,15 @@ export function drawGraph(
         ? `<path class="coord-crown" d="${hexPath(px, 0, 6.8)}"/>`
         : `<path class="node-hex-socket" d="${hexPath(px, 0, 5.6)}"/>`
     const dot = statusGlyph(status, px, true, hashSeed(member.name))
+    // Under the pill, in the count badge's own small type: the live name reads first, and how many it took to get
+    // here reads as an aside. A graph with no folded chain pays no byte for it.
+    const gen = chain === undefined ? ''
+      : `<text class="count" y="${PILL_HEIGHT / 2 + 11}" dy=".35em" opacity=".72">${esc(`${chain.root} · gen ${replacements}`)}</text>`
     return (
       `<g class="node${scls ? ` ${scls}` : ''}" transform="translate(${p.x.toFixed(1)} ${p.y.toFixed(1)})">` +
       `<title>${esc(title)}</title>${coordHex}<rect class="pill${emphasis}${silent > 0 ? ' quiet' : ''}" ${rect}/>` +
       arrival + statusSocket + dot +
-      `<text class="name" x="${dot ? 7 : 0}" dy=".35em">${esc(p.label)}</text>` + chip + '</g>'
+      `<text class="name" x="${dot ? 7 : 0}" dy=".35em">${esc(p.label)}</text>` + gen + chip + '</g>'
     )
   })
 
@@ -830,7 +921,8 @@ export function drawGraph(
     statusLegendParts.join('') + '</g>'
   const key = 'Arrow: @mention, thicker for more · Dashed arrow: reached via @all · Dashed outline: posted with no mention · ' +
     (allPosts === 0 ? 'No @all posts yet' : `“@all N” on a member: its @all posts (${allPosts} in all), ${expandAll ? 'drawn as dashed arrows' : 'drawn by Expand @all'}`) +
-    (presentStatuses.length > 0 ? ` · Statuses: ${presentStatuses.map(statusLabel).join(', ')}` : '')
+    (presentStatuses.length > 0 ? ` · Statuses: ${presentStatuses.map(statusLabel).join(', ')}` : '') +
+    (chains.size > 0 ? ' · "old · gen N" under a pill: one member in N+1 lives, its handovers folded into one node' : '')
 
   const statusAnimCss = liveMotion
     ? `.p-ping,.p-wait{transform-box:fill-box;transform-origin:center}` +
