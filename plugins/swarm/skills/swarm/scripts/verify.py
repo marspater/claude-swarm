@@ -1475,6 +1475,16 @@ def pass_holds(run, candidate):
     return is_active_verifier(run, by)
 
 
+def exact_holds(candidate):
+    """Whether CANDIDATE's checkout still holds what its record was written from: `accept` re-reads it, so a pass
+    carried over files that changed under it (a submodule filled in or emptied) would be refused there."""
+    exact = candidate.get("exact")
+    if exact is None:
+        return True
+    return source_digest(Path(candidate["path"]), skip_untracked=candidate.get("symlinks") or (),
+                         link_from=candidate.get("project")) == exact
+
+
 def pass_claims(run, candidate, verifier):
     """How VERIFIER may file CANDIDATE's preserved pass as its own — "own", "heir" (it took the giver's place) or
     "orphan" (the giver left with nobody to take its place) — or "" when it may not. A verifier replaced between its
@@ -3737,7 +3747,7 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
             raise ValueError("this candidate was accepted; prepare a new candidate to test again")
         check_inputs(run, candidate)  # before anything is cleared: a test that cannot run voids nothing
         passed_by = candidate.get("verified_by")
-        if passed_by and passed_by != verifier and pass_holds(run, candidate):
+        if passed_by and passed_by != verifier and pass_holds(run, candidate) and exact_holds(candidate):
             # Every verifier is sent the same candidate. A second test would take the pass from the verifier that
             # earned it before that one has posted its line, which the board then refuses as no longer its own.
             claimed = pass_claims(run, candidate, verifier)

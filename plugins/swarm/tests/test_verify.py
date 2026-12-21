@@ -727,6 +727,31 @@ class VerifyRegressions(unittest.TestCase):
         assert record["candidate"] == b, record
         assert record["verified_by"] == "v3", "another candidate's pass was withdrawn"
 
+    def test_an_heir_does_not_carry_a_pass_over_a_checkout_that_changed(self):
+        """`accept` re-reads the candidate's files, so a pass carried over a checkout that changed since the record was
+        written (an isolated submodule filled in, say) would be refused there: the heir is sent to re-run, not to post."""
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        proj = Path(t.name).resolve()
+        (proj / "app.txt").write_text("ok")
+        board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Changed", "detached_checks=off"))
+        post = [sys.executable, SCRIPTS / "board.py", board]
+        gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
+        run(*post, "member", "w")
+        run(*post, "member", "v", "role=verifier")
+        run(*post, "ready", "w", text="done")
+        cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))["candidate"]
+        run(*gate, "test", cand, "v")  # passed, and the verdict never reached the board
+        record = json.loads((board / "verification.json").read_text())
+        record["exact"] = "0" * 64  # the checkout no longer holds what the pass was written from
+        (board / "verification.json").write_text(json.dumps(record))
+        run(*post, "replace", "v", "v2")
+        failed = subprocess.run([*gate, "test", cand, "v2"], text=True, capture_output=True)
+        assert failed.returncode != 0, failed.stdout
+        assert "the candidate's checkout changed since it was prepared" in failed.stderr, failed.stderr
+        assert "the pass becomes yours" not in failed.stdout, failed.stdout
+        assert json.loads((board / "verification.json").read_text())["verified_by"] == "v"
+
     def test_a_pass_still_stands_for_the_verifier_that_was_replaced_after_giving_it(self):
         """0.8.0: the pass records that its verifier was active when it gave it, so replacing that verifier afterwards
         voids nothing: the successor's `test` declines, and `accept` takes the retired verifier's pass."""
