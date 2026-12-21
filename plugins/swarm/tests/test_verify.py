@@ -546,9 +546,10 @@ class VerifyRegressions(unittest.TestCase):
                 run(*gate, "accept", cand["candidate"], ok=False)
             assert [c for c, _ in logged()] == ["prepare", "test", "accept", "commit", "accept"]
 
-    def _replaced_verifier_board(self, legacy):
-        """A board whose verifier passed CANDIDATE and was then replaced by @v2, with LEGACY: the record as a board
-        before 0.8.0 wrote it, holding no word that its verifier was active when it gave the pass."""
+    def _replaced_verifier_board(self, legacy=False, posted=True):
+        """A board whose verifier ran `test` on CANDIDATE and was then replaced by @v2: POSTED, it posted the verdict
+        first; else the result is preserved and nobody has filed it. LEGACY strips `verifier_active`, the record a
+        board before 0.8.0 wrote."""
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
         proj = Path(t.name).resolve()
@@ -560,13 +561,27 @@ class VerifyRegressions(unittest.TestCase):
         run(*post, "member", "v", "role=verifier")
         run(*post, "ready", "w", text="done")
         cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))["candidate"]
-        run(*post, "verdict", "v", text=passing(run(*gate, "test", cand, "v").splitlines()[-1]))
+        line = run(*gate, "test", cand, "v").splitlines()[-1]
+        if posted:
+            run(*post, "verdict", "v", text=passing(line))
         if legacy:
             record = json.loads((board / "verification.json").read_text())
             del record["verifier_active"]
             (board / "verification.json").write_text(json.dumps(record))
         run(*post, "replace", "v", "v2")
         return post, gate, cand
+
+    def test_a_successor_files_a_pass_preserved_from_the_verifier_it_replaced(self):
+        """The checks passed, their verifier was replaced before it posted the verdict, and `accept` wants that post: a
+        result nobody may file leaves the candidate unacceptable for good, so the successor carries it to its verdict."""
+        post, gate, cand = self._replaced_verifier_board(posted=False)
+        tested = run(*gate, "test", cand, "v2")
+        assert "already passed" in tested, tested
+        assert "nothing was re-run" in tested, tested
+        assert "the pass becomes yours" in tested, tested
+        run(*post, "verdict", "v2", text=passing("VERIFIED %s x" % cand))
+        assert json.loads((Path(post[2]) / "verification.json").read_text())["verified_by"] == "v2"
+        run(*gate, "accept", cand)
 
     def test_a_pass_still_stands_for_the_verifier_that_was_replaced_after_giving_it(self):
         """0.8.0: the pass records that its verifier was active when it gave it, so replacing that verifier afterwards

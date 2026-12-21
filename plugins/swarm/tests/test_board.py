@@ -575,7 +575,9 @@ def scenario():
         assert run(durable, "show", "other").count("#4") == 1
         run(durable, "post", "coordinator", "@other " + "x" * 160)
         first = run(durable, "read", "other", "--max-bytes=256")
-        assert "#4" in first and "#5" not in first and "more post(s) remain" in first
+        assert "#4" in first, first
+        assert "#5" not in first, first
+        assert "more post(s) remain" in first, first
         assert "#5" in run(durable, "read", "other", "--max-bytes=256")
         run(durable, "read", "coordinator")
         run(durable, "member", "w", "killed=1")
@@ -6634,7 +6636,8 @@ class EngineRegressions(unittest.TestCase):
             return [i["text"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "stale"]
         assert stale() == []  # its verifier is still active, and the roster is the answer
         run(d, "member", "v", "killed=1")
-        assert len(stale()) == 1 and "@v, who passed it, is no longer an active verifier" in stale()[0], stale()
+        assert len(stale()) == 1, stale()
+        assert "@v, who passed it, is no longer an active verifier" in stale()[0], stale()
         # `export` judges the pass through stale_pass, not the kept answer attention reads
         os.remove(os.path.join(d, ".stale-pass.json"))
         with open(run(d, "export").strip(), encoding="utf-8") as f:

@@ -2772,16 +2772,19 @@ def verified_pass(d, verifier, named):
 
 
 def claimed_pass(d, verifier, candidate):
-    """CANDIDATE as VERIFIER's pass would leave it, when its checks ran detached and passed (or it has none), or False."""
+    """CANDIDATE as VERIFIER's pass would leave it, when its checks ran detached and passed (or it has none), or when it
+    holds a preserved pass VERIFIER carries, or False. A verifier replaced between its test and its verdict files that
+    pass itself (`verify.pass_claims`): the result is its now, and no candidate is left with a pass nobody may post."""
     import verify  # late: verify.py imports this module
     check, named, by = candidate.get("check"), candidate.get("candidate"), candidate.get("verified_by")
     if isinstance(check, dict) and check.get("state") != "green":
         sys.exit("candidate %s's checks are %s: a pass needs them green for this candidate. Wait for the CANDIDATE post "
                  "that reports them green; report anything else as blocked or as a note." % (named, check.get("state")))
-    if by and verify.pass_holds(d, candidate):
+    carried = bool(by) and verify.pass_claims(d, candidate, verifier)
+    if by and not carried:
         sys.exit("candidate %s was already passed by @%s: post no verdict on it, only what your own review finds" % (named, by))
     green = isinstance(check, dict) and check.get("token") and check.get("digest") == candidate.get("digest")
-    if not (green or candidate.get("no_checks")) or not verify.is_active_verifier(d, verifier):
+    if not (green or candidate.get("no_checks") or carried) or not verify.is_active_verifier(d, verifier):
         return False
     return {**candidate, "verified_by": verifier, "verifier_active": True}
 
