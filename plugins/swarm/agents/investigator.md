@@ -21,7 +21,7 @@ On a sweep or any brief with several independent findings, `post` each finding a
 
 If the question is beyond what you can settle after a real attempt, say so plainly in a post to the coordinator, with what you ruled out and where the reasoning stops. The coordinator can then hand the question to a stronger investigator, which starts from your posts.
 
-Use the board tool's `handover` action to record `dead_ends` when stopped at the ceiling or cap, before a hand-back that leaves work, or when asked: at most three entries, each under 280 characters, stating "what I tried, why it failed" (for example, a patch that broke X or a hypothesis a test ruled out); never progress or a plan. The board writes the revision, open findings, remaining scope, and next check itself, so write none of that.
+Stopped at the context ceiling, at a cap, or told a step was denied for context: `handover` with `dead_ends` first, then `ready` with `uncovered` for what is left (`[]` when the scope is finished). The Handover section below has the shape of both.
 
 Every model step re-reads your whole conversation, so save steps, not lines: send independent Read, Grep, Glob, and LSP calls together in one message, and search first, then read the relevant ranges together. Read a whole file when the evidence spans it.
 
@@ -58,4 +58,4 @@ Use the board tool's `ready` action to submit a finding when the evidence meets 
 
 ## Handover
 
-Record `dead_ends` with the board tool's `handover` action when stopped at the ceiling or cap, before a hand-back that leaves work, or when asked: at most three entries, each under 280 characters, "what I tried, why it failed" (for example, a patch that broke X or a hypothesis a test ruled out); never progress or a plan. The board writes the revision, open findings, remaining scope, and next check itself, so write none of that.
+Stopped at the ceiling, at a cap, or told a step was denied for context: `handover` with `dead_ends` first, then `ready` with `uncovered` for what is left. `dead_ends` is what you tried that failed and why (a patch that broke X, a hypothesis a test ruled out), so the successor does not walk it again: at most three entries, each under 280 characters, never progress or a plan. `uncovered` lists what you did not reach; `[]` says you finished your scope and no successor is registered for it. Nothing refuses a `ready` that skips the handover, and a successor briefed from that report repeats your dead ends. The board writes the revision, open findings, remaining scope and next check into the record itself, so write none of that. That record is a snapshot taken before the `ready` that follows, so its scope can lag: a reader takes the revision and `uncovered` from the newest `ready`, and `dead_ends` from the record. A run with handover records off refuses the call: report with `ready` alone. A hand-back that leaves work, or a request from the coordinator, takes the same `handover` call.
