@@ -373,8 +373,60 @@ def write_record(arm_dir: str, commit: str, identity: str, files: Sequence[Dict[
         handle.write("\n")
 
 
+def pinned_arm(arm_dir: str, identity: str, came: Dict[str, str], args: argparse.Namespace) -> None:
+    """The pin, and the freeze: refuse a plugin from another commit or a stamp that names none, unless --force is
+    asked for, which freezes what the arm did before so nothing it left can answer for this attempt."""
+    repinned = pinned(arm_dir, identity, args.force)
+    cached = cached_plugin(arm_dir)
+    stale = cached is not None and (cached == {} or cached.get("commit") != came["commit"])
+    if not args.force and cached == {}:
+        raise ReplayError("the plugin in %s has no %s naming its commit: nothing says what it is, so pass --force to "
+                          "freeze this attempt and materialize the commit again" % (arm_dir, PLUGIN_STAMP))
+    if not args.force and stale:
+        raise ReplayError("the plugin this arm holds was built from %s, and this run asks for %s: --force freezes the "
+                          "old arm and materializes the new commit" % (cached.get("commit"), came["commit"]))
+    if (repinned or stale) and holds_attempt(arm_dir):
+        freeze(arm_dir)
+
+
+def prepared_checkout(arm_dir: str, task: str, identity: str, files: Sequence[Dict[str, str]]) -> str:
+    """The arm's checkout: the one it holds when that one still starts from the recorded snapshot, else a fresh one."""
+    checkout = os.path.join(arm_dir, "checkout")
+    if not os.path.isdir(checkout):
+        # A rebuilt repository is a fresh SHA, so the record takes the commit this build returned: the one it held
+        # names an object the new repository does not have, and every figure is diffed against the record.
+        write_record(arm_dir, make_checkout(task, checkout), identity, files)
+        return checkout
+    changes = dirty(checkout)
+    if changes:
+        raise ReplayError("%s has %d uncommitted change(s), first %r: a run that already happened is not a "
+                          "snapshot to replay over" % (checkout, len(changes), changes[0].split()[-1]))
+    if not os.path.exists(os.path.join(arm_dir, SNAPSHOT)):
+        raise ReplayError("%s holds a checkout with no %s: the commit its work is measured against is gone, so move "
+                          "the arm aside and run it again" % (arm_dir, SNAPSHOT))
+    head = git(checkout, "rev-parse", "HEAD").strip()
+    if head != base_of(arm_dir):
+        # A clean status says nothing about commits: the starting project can be changed by one and still look
+        # untouched, and reusing that tree under the recorded digest would compare two different inputs.
+        raise ReplayError("%s is at %s and its %s records %s: this checkout no longer starts from the pinned snapshot, "
+                          "so pass --force to freeze it or move the arm aside" % (checkout, head, SNAPSHOT, base_of(arm_dir)))
+    return checkout
+
+
+def prepared_plugin(arm_dir: str, repo: str, came: Dict[str, str], ref: str) -> str:
+    """The arm's plugin, materialized from the commit this run resolved and stamped with that same commit."""
+    plugin = os.path.join(arm_dir, "plugin", "plugins", "swarm")
+    if os.path.isdir(plugin):
+        return plugin
+    plugin = materialize(repo, came["commit"], os.path.join(arm_dir, "plugin"))
+    with open(os.path.join(arm_dir, PLUGIN_STAMP), "w", encoding="utf-8") as handle:
+        json.dump({"ref": ref, "commit": came["commit"], "tree": came["plugin_tree"]}, handle, indent=1)
+        handle.write("\n")
+    return plugin
+
+
 def prepare(arm: str, args: argparse.Namespace) -> Dict:
-    """Every refusal first, then the arm's folder: its checkout, its plugin and its pin."""
+    """Every refusal first, then the arm's folder: its pin, its checkout and its plugin."""
     if not ARM_NAME.fullmatch(arm):
         raise ReplayError("%r is no arm name: lowercase letters, digits, dot, dash and underscore" % arm)
     home = os.path.abspath(args.home)
@@ -386,45 +438,9 @@ def prepare(arm: str, args: argparse.Namespace) -> Dict:
     identity = digest(files)
     arm_dir = os.path.join(home, arm)
     os.makedirs(arm_dir, exist_ok=True)
-    # A changed snapshot is a new experiment and a changed commit is a different arm; either one freezes what the arm
-    # did before (on --force only), so nothing it left behind can answer for this attempt.
-    repinned = pinned(arm_dir, identity, args.force)
-    cached = cached_plugin(arm_dir)
-    if cached is not None and cached != {} and not args.force and cached.get("commit") != came["commit"]:
-        raise ReplayError("the plugin this arm holds was built from %s, and this run asks for %s: --force freezes the "
-                          "old arm and materializes the new commit" % (cached.get("commit"), came["commit"]))
-    if cached == {} and not args.force:
-        raise ReplayError("the plugin in %s has no %s naming its commit: nothing says what it is, so pass --force to "
-                          "freeze this attempt and materialize the commit again" % (arm_dir, PLUGIN_STAMP))
-    elsewhere = cached is not None and cached.get("commit") != came["commit"]
-    if (repinned or elsewhere) and holds_attempt(arm_dir):
-        freeze(arm_dir)
-    checkout = os.path.join(arm_dir, "checkout")
-    if os.path.isdir(checkout):
-        changes = dirty(checkout)
-        if changes:
-            raise ReplayError("%s has %d uncommitted change(s), first %r: a run that already happened is not a "
-                              "snapshot to replay over" % (checkout, len(changes), changes[0].split()[-1]))
-        if not os.path.exists(os.path.join(arm_dir, SNAPSHOT)):
-            raise ReplayError("%s holds a checkout with no %s: the commit its work is measured against is gone, so "
-                              "move the arm aside and run it again" % (arm_dir, SNAPSHOT))
-        head = git(checkout, "rev-parse", "HEAD").strip()
-        if head != base_of(arm_dir):
-            # A clean status says nothing about commits: the starting project can be changed by one and still look
-            # untouched, and reusing that tree under the recorded digest would compare two different inputs.
-            raise ReplayError("%s is at %s and its %s records %s: this checkout no longer starts from the pinned "
-                              "snapshot, so pass --force to freeze it or move the arm aside"
-                              % (checkout, head, SNAPSHOT, base_of(arm_dir)))
-    else:
-        # A rebuilt repository is a fresh SHA, so the record takes the commit this build returned: the one it held
-        # names an object the new repository does not have, and every figure is diffed against the record.
-        write_record(arm_dir, make_checkout(args.task, checkout), identity, files)
-    plugin = os.path.join(arm_dir, "plugin", "plugins", "swarm")
-    if not os.path.isdir(plugin):
-        plugin = materialize(args.repo, came["commit"], os.path.join(arm_dir, "plugin"))
-        with open(os.path.join(arm_dir, PLUGIN_STAMP), "w", encoding="utf-8") as handle:
-            json.dump({"ref": args.ref, "commit": came["commit"], "tree": came["plugin_tree"]}, handle, indent=1)
-            handle.write("\n")
+    pinned_arm(arm_dir, identity, came, args)
+    checkout = prepared_checkout(arm_dir, args.task, identity, files)
+    plugin = prepared_plugin(arm_dir, args.repo, came, args.ref)
     return {"home": home, "arm_dir": arm_dir, "checkout": checkout, "plugin": plugin, "files": files,
             "digest": identity, "came": came, "base": base_of(arm_dir)}
 
@@ -590,7 +606,7 @@ def report(home: str, baseline: str = DEFAULT_BASELINE) -> Dict:
         scripted = bool(record.get("dry_run"))
         if "missing" in record:
             rows.append([record["arm"], "-", "-", "-", "-", "-", "-", "NO STATS"])
-            verdicts.append({"arm": record["arm"], "pass": False, "dry_run": scripted,
+            verdicts.append({"arm": record["arm"], "ok": False, "dry_run": scripted,
                              "why": [record.get("why") or "no %s" % record["missing"]]})
             continue
         stats = record.get("stats") or {}
@@ -606,7 +622,7 @@ def report(home: str, baseline: str = DEFAULT_BASELINE) -> Dict:
                      % (cell(saving["shed"]), cell(saving["successor"]), cell(saving["saving"]),
                         " (%d unpriced)" % saving["unpriced"] if saving["unpriced"] else ""),
                      "PASS" if not why else "FAIL"])
-        verdicts.append({"arm": record["arm"], "pass": not why, "dry_run": scripted, "why": why})
+        verdicts.append({"arm": record["arm"], "ok": not why, "dry_run": scripted, "why": why})
     heads = ("arm", "mode", "commit", "output", "tokens per accepted milestone", "rework rate",
              "reconstruction (shed -> successor)", "verdict")
     digests = {record.get("digest") for record in found if "missing" not in record}
@@ -617,7 +633,7 @@ def report(home: str, baseline: str = DEFAULT_BASELINE) -> Dict:
                          else "MIXED scripted and live arms: no experiment, the table is void" if mixed
                          else "live sessions"),
              "bar: " + BAR, "", printed(heads, rows), ""]
-    failed = [(record["arm"], record["why"]) for record in verdicts if not record["pass"]]
+    failed = [(record["arm"], record["why"]) for record in verdicts if not record["ok"]]
     for name, why in failed:
         lines.append("FAIL %s: %s" % (name, "; ".join(why)))
     if not failed:
