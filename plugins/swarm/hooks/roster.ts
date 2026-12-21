@@ -78,8 +78,12 @@ const POLICY_TOKENS = /^[1-9]\d{4,6}$/
 // The lowest `compact_at` a run may name (board.py COMPACT_FLOOR): a coordinator holds more than this straight after a
 // compaction, so a lower trigger would owe a new one at every turn end.
 const COMPACT_FLOOR = 50_000
-const tokenPolicy = (val: unknown): string =>
-  typeof val === 'string' && POLICY_TOKENS.test(val) && Number(val) >= COMPACT_FLOOR ? val : ''
+// The lowest token count any of those keys may name: the floor of the digits themselves, which is context_cap's own
+// minimum and what a lower compact_at is measured against (board.py token_policy_value).
+const TOKEN_MIN = 10_000
+/** A token key's value when it reads as a count of at least FLOOR, else '' for none (board.py `policy_value`). */
+const tokenPolicy = (val: unknown, floor = TOKEN_MIN): string =>
+  typeof val === 'string' && POLICY_TOKENS.test(val) && Number(val) >= floor ? val : ''
 
 /** Fill missing or invalid policy keys with legacy defaults and clear context_cap unless handover is on and valid. */
 export function normalizePolicy(raw?: Partial<Policy>): Policy {
@@ -96,7 +100,7 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
     handover,
     context_cap: cap,
     milestone_compact: onOff(raw?.milestone_compact, LEGACY_POLICY.milestone_compact ?? 'off'),
-    compact_at: tokenPolicy(raw?.compact_at),
+    compact_at: tokenPolicy(raw?.compact_at, COMPACT_FLOOR),
   }
   if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'off')
   if (raw?.gate !== undefined) result.gate = onOff(raw.gate, 'off')
@@ -253,10 +257,18 @@ function turnEndWake(occasion: Extract<WakeOccasion, { on: 'turn-end' }>): strin
 /** How many failed deliveries a member's wake claim takes before `claim` refuses it (board.py `WAKE_ATTEMPTS`). */
 const WAKE_ATTEMPTS = 3
 
-/** Whether MEMBER can be given another step now (board.py `can_receive_turn`). */
-function canReceiveTurn(member: Roster[string] | undefined): boolean {
+/** No member's agent can be started, the answer for a caller that reads no scheduling state (board.py `startable`). */
+const NONE_STARTABLE: ReadonlySet<string> = new Set()
+
+/**
+ * Whether MEMBER can be given another step now (board.py `can_receive_turn`). A member that never started is no route
+ * until the engine can start it — NAME in STARTABLE, which is the board's own `unstarted` attention items, from
+ * `runnable` — since nothing would run on a wake delivered there. One already running keeps taking turns.
+ */
+function canReceiveTurn(name: string, member: Roster[string] | undefined, startable: ReadonlySet<string>): boolean {
   if (member === undefined) return false
   if (member.killed || member.ceiling || member.paused || member.milestone_held === '1') return false
+  if (!member.id && !startable.has(name)) return false
   const attempts = member.wake_claim?.attempts
   return (typeof attempts === 'number' ? attempts : 0) < WAKE_ATTEMPTS
 }
@@ -267,9 +279,9 @@ function canReceiveTurn(member: Roster[string] | undefined): boolean {
  * ended its turn is addressed by nothing — so this is the occasion's `successor` field: which READY leaves the
  * coordinator asleep. `rejectsWakeable` adds the member itself, since a verdict does address it.
  */
-export function availableToAct(name: string, members: Roster): boolean {
+export function availableToAct(name: string, members: Roster, startable: ReadonlySet<string> = NONE_STARTABLE): boolean {
   const owner = pieceOwner(name, members)
-  return owner !== undefined && canReceiveTurn(members[owner])
+  return owner !== undefined && canReceiveTurn(owner, members[owner], startable)
 }
 
 /** The member registered in NAME's place, or undefined when nothing replaced it (board.py `successor`). */
@@ -288,21 +300,23 @@ function pieceOwner(name: string, members: Roster): string | undefined {
  * in the author's place can take a turn, and the post reached it. A READY names the coordinator and nothing else, so a
  * successor the post never addressed may not know the piece exists.
  */
-export function readyReachesSuccessor(post: { readonly agent: string; readonly to: readonly string[] }, members: Roster): boolean {
+export function readyReachesSuccessor(post: { readonly agent: string; readonly to: readonly string[] }, members: Roster,
+                                       startable: ReadonlySet<string> = NONE_STARTABLE): boolean {
   const owner = pieceOwner(post.agent, members)
-  return owner !== undefined && post.to.includes(owner) && canReceiveTurn(members[owner])
+  return owner !== undefined && post.to.includes(owner) && canReceiveTurn(owner, members[owner], startable)
 }
 
 /**
  * Whether every worker POST rejects can be woken with it (board.py `rejects_ready`), fail-closed: a name the roster
  * does not hold wakes the coordinator.
  */
-export function rejectsWakeable(post: { readonly rejects?: readonly string[] }, members: Roster): boolean {
+export function rejectsWakeable(post: { readonly rejects?: readonly string[] }, members: Roster,
+                                  startable: ReadonlySet<string> = NONE_STARTABLE): boolean {
   const rejects = post.rejects ?? []
   return rejects.length > 0 && rejects.every(name => {
     const member = members[name]
     // Addressed to the worker, so delivery to it is a route: it or its successor can take the turn.
-    return member !== undefined && (canReceiveTurn(member) || availableToAct(name, members))
+    return member !== undefined && (canReceiveTurn(name, member, startable) || availableToAct(name, members, startable))
   })
 }
 

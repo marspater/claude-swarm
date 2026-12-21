@@ -1896,6 +1896,9 @@
    {"name": "invalid_values_fall_back_to_legacy", "raw": {"wake_on_ready": "bogus", "accept": "invalid", "handover": "maybe", "milestone_compact": "yes", "protected": 42}, "expect": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "off", "context_cap": "", "milestone_compact": "off", "compact_at": ""}},
    {"name": "context_cap_dropped_when_handover_off", "raw": {"handover": "off", "context_cap": "120000"}, "expect": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "off", "context_cap": "", "milestone_compact": "off", "compact_at": ""}},
    {"name": "context_cap_kept_when_handover_on", "raw": {"handover": "on", "context_cap": "120000"}, "expect": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "on", "context_cap": "120000", "milestone_compact": "off", "compact_at": ""}},
+   {"name": "context_cap_at_its_minimum", "raw": {"handover": "on", "context_cap": "10000"}, "expect": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "on", "context_cap": "10000", "milestone_compact": "off", "compact_at": ""}},
+   {"name": "context_cap_under_its_minimum_falls_back", "raw": {"handover": "on", "context_cap": "9999"}, "expect": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "on", "context_cap": "", "milestone_compact": "off", "compact_at": ""}},
+   {"name": "context_cap_over_the_top_falls_back", "raw": {"handover": "on", "context_cap": "10000000"}, "expect": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "on", "context_cap": "", "milestone_compact": "off", "compact_at": ""}},
    {"name": "compact_at_set", "raw": {"compact_at": "140000"}, "expect": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "off", "context_cap": "", "milestone_compact": "off", "compact_at": "140000"}},
    {"name": "compact_at_needs_a_plain_count", "raw": {"compact_at": "099999"}, "expect": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "off", "context_cap": "", "milestone_compact": "off", "compact_at": ""}},
    {"name": "compact_at_off_clears_it", "raw": {"compact_at": ""}, "expect": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "off", "context_cap": "", "milestone_compact": "off", "compact_at": ""}},
@@ -2043,6 +2046,8 @@
  "available": [
   {"name": "w", "members": {"w": {}, "w2": {"id": "w2-1"}}, "expect": false},
   {"name": "w", "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1"}}, "expect": true},
+  {"name": "w", "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"depends": "u"}}, "expect": false},
+  {"name": "w", "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"depends": "u"}}, "startable": ["w2"], "expect": true},
   {"name": "w", "members": {"w": {"killed": "1"}, "w2": {"id": "w2-1"}}, "expect": false},
   {"name": "w", "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1", "milestone_held": "1"}}, "expect": false},
   {"name": "w", "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1", "wake_claim": {"seq": 1, "attempts": 3, "until": 0}}}, "expect": false},
@@ -2053,6 +2058,8 @@
  ],
  "rejects_ready": [
   {"rejects": ["w"], "members": {"w": {"id": "w-1"}}, "expect": true},
+  {"rejects": ["w"], "members": {"w": {}}, "expect": false},
+  {"rejects": ["w"], "members": {"w": {}}, "startable": ["w"], "expect": true},
   {"rejects": ["w"], "members": {"w": {"id": "w-1", "ceiling": "1"}}, "expect": false},
   {"rejects": ["w"], "members": {"w": {"id": "w-1", "killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1"}}, "expect": true},
   {"rejects": ["w"], "members": {"w": {"id": "w-1", "killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1", "milestone_held": "1"}}, "expect": false},
@@ -2062,6 +2069,8 @@
  ],
  "ready": [
   {"post": {"agent": "w", "to": ["coordinator", "w2"], "uncovered": ["api"]}, "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1"}}, "expect": true},
+  {"post": {"agent": "w", "to": ["coordinator", "w2"], "uncovered": ["api"]}, "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {}}, "expect": false},
+  {"post": {"agent": "w", "to": ["coordinator", "w2"], "uncovered": ["api"]}, "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {}}, "startable": ["w2"], "expect": true},
   {"post": {"agent": "w", "to": ["coordinator"], "uncovered": ["api"]}, "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1"}}, "expect": false},
   {"post": {"agent": "w", "to": ["coordinator", "w2"], "uncovered": ["api"]}, "members": {"w": {"id": "w-1"}, "w2": {"id": "w2-1"}}, "expect": false},
   {"post": {"agent": "w", "to": ["coordinator", "w2"], "uncovered": ["api"]}, "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1", "paused": "budget spent"}}, "expect": false},

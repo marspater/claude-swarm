@@ -377,6 +377,7 @@ USAGE = __doc__.split("\n\n")[1]
 EVENTS_FILE = "events.jsonl"
 # The wake decisions already written to the log above, so a poll that reads the same ones again writes no line twice.
 SUPPRESSED_FILE = ".wake-suppressed"
+SUPPRESSED_EVENTS = 50  # ledger lines one poll writes at most: a longer backlog catches up on the polls after it
 # Commands polled or run many times a second by the pane, and the ones that record their own, richer event.
 UNLOGGED = {"tail", "wake", "show", "status", "plan", "attention", "account", "event", "locate", "agent-run", "restore"}
 # Their arguments are binding keys, claim tokens and agent addresses: the command is logged, its arguments are not.
@@ -3103,16 +3104,22 @@ def successor(name, members):
     return name
 
 
-def can_receive_turn(member):
+def can_receive_turn(member, name=None, startable=()):
     """Whether MEMBER can be given another step now: registered, not retired or paused, under its ceiling, not held for
     a milestone that has not started (`runnable` refuses to start such a one), and not out of wake attempts (`claim`
     stamps no further claim on a member that has had `WAKE_ATTEMPTS` until `retry` or a delivery clears them).
+
+    A member that has never started is no route either until the engine can start it: NAME absent from STARTABLE (the
+    `unstarted` items `attention` builds, from `runnable`) means nothing would run on a wake delivered to it, so being
+    registered is not enough. One already started keeps taking turns whatever its dependencies say.
 
     One predicate for both sides of a wake: a READY leaves the coordinator asleep while somebody can act on it, and a
     FAIL keeps it awake while nobody can."""
     if not isinstance(member, dict):
         return False
     if member.get("milestone_held") == "1" or member.get("killed") or member.get("ceiling") or member.get("paused"):
+        return False
+    if "id" not in member and (name is None or name not in startable):
         return False
     claim = member.get("wake_claim")
     if not isinstance(claim, dict):
@@ -3121,33 +3128,40 @@ def can_receive_turn(member):
     return (attempts if isinstance(attempts, int) else 0) < WAKE_ATTEMPTS
 
 
-def available_to_act(name, members):
+def available_to_act(name, members, startable=()):
     """Whether a wake for NAME's piece reaches somebody else: the member registered in its place, when there is one, and
-    only while that one can receive a turn. NAME itself never qualifies — a member that ended its turn is addressed by
-    nothing, so being able to receive a turn is no delivery route for its own piece, which without a successor only the
-    coordinator can hand on (the READY side; `rejects_ready` adds the member itself, since a verdict addresses it)."""
+    only while that one can receive a turn (started, or one the engine can start: STARTABLE). NAME itself never
+    qualifies — a member that ended its turn is addressed by nothing, so being able to receive a turn is no delivery
+    route for its own piece, which without a successor only the coordinator can hand on (the READY side;
+    `rejects_ready` adds the member itself, since a verdict addresses it)."""
     handed = successor(name, members)
-    return handed != name and can_receive_turn(members.get(handed))
+    return handed != name and can_receive_turn(members.get(handed), handed, startable)
 
 
 # The reasons a wake the rules would have taken is held back, each one the engine's own decision and no reading of
 # words: an owned FAIL, a READY a successor the post reached carries, and a check the board routed to its owner.
 SUPPRESSIONS = {"owned-fail": "a FAIL whose findings are its rejected workers' own",
                 "ready-successor": "a READY's uncovered scope a successor was told about",
-                "one-owner": "a check the board routed to its owner"}
+                "one-owner": "a check the board routed to its owner",
+                "failing-before": "a check the start commit fails the same way"}
 
 
 def suppression_of(occasion, successor_now, rejects_now):
     """The reason OCCASION wakes nobody where the rules would have, or None: the same decision with every suppression
-    out of the way is what says a wake was held back rather than never owed."""
-    if wakes_coordinator(dict(occasion, successor=False, rejects_ready=False,
-                              post=dict(occasion.get("post") or {}, route=None))) is None:
+    out of the way is what says a wake was held back rather than never owed.
+
+    Two of the three routes are the wake rules' own decisions and nothing was routed to an owner; only a check the
+    board gave to the worker that owns it is `one-owner`. A baseline failure (`failing-before`) belongs to the start
+    commit, so the ledger says so rather than crediting a worker with a failure it never owned."""
+    post = occasion.get("post") or {}
+    if wakes_coordinator(dict(occasion, successor=False, rejects_ready=False, post=dict(post, route=None))) is None:
         return None
-    if rejects_now and (occasion.get("post") or {}).get("outcome") == "fail":
+    if rejects_now and post.get("outcome") == "fail":
         return "owned-fail"
     if successor_now:
         return "ready-successor"
-    return "one-owner"
+    route = post.get("route")
+    return route if route in NO_WAKE_ROUTES else "one-owner"
 
 
 def run_file(d, name):
@@ -3161,44 +3175,62 @@ def run_file(d, name):
     return path
 
 
+def saved_through(stored):
+    """The post sequence a stored ledger (SUPPRESSED_FILE's contents) has written through: a watermark, or the newest
+    key of the list older runs wrote (one "seq:why" a line)."""
+    if isinstance(stored, dict):
+        through = stored.get("through")
+        return through if isinstance(through, int) else 0
+    if isinstance(stored, list):
+        seqs = [int(key.split(":")[0]) for key in stored
+                if isinstance(key, str) and key.split(":")[0].isdigit()]
+        return max(seqs) if seqs else 0
+    return 0
+
+
 def record_suppressed(d, suppressed):
     """One `wake-suppressed` event per new one of SUPPRESSED ([(seq, why)]), and none twice: the decision is read on
-    every poll, so the log keeps the keys it has written and writes each of them once. Best effort, under no lock:
-    what it cannot write costs a line in the ledger, never the read it was made for."""
+    every poll, so the ledger keeps the post sequence it has written through and writes each one past it once.
+
+    A watermark rather than a window of keys: what `attention` suppresses are the posts newer than the newest one that
+    wakes the coordinator, and writing the oldest first leaves no post below the watermark unwritten, so no key can
+    fall out of the ledger and be written twice. A post at or below it counted already, so a reason that changes there
+    is no second saving. One poll writes SUPPRESSED_EVENTS lines at most: a backlog costs that much per poll and the
+    rest comes on the next one. Best effort, under no lock: what it cannot write costs a line in the ledger, never the
+    read it was made for."""
     if not suppressed or d is None:
         return
     try:
         with open(run_file(d, SUPPRESSED_FILE), encoding="utf-8") as f:
-            written = [key for key in json.load(f) if isinstance(key, str)]
+            through = saved_through(json.load(f))
     except (OSError, ValueError):
-        written = []
-    keys = ["%d:%s" % (seq, why) for seq, why in suppressed]
-    fresh = [key for key in dict.fromkeys(keys) if key not in written]
-    if not fresh:
+        through = 0
+    fresh = sorted({(seq, why) for seq, why in suppressed if seq > through})
+    written = fresh[:SUPPRESSED_EVENTS]
+    if not written:
         return
-    for key in fresh[-50:]:
-        seq, _, why = key.partition(":")
-        event(d, "wake-suppressed", seq=int(seq), why=why, rule=SUPPRESSIONS.get(why, ""))
+    for seq, why in written:
+        event(d, "wake-suppressed", seq=seq, why=why, rule=SUPPRESSIONS.get(why, ""))
     try:
         with open(run_file(d, SUPPRESSED_FILE), "w", encoding="utf-8") as f:
-            json.dump((written + fresh)[-100:], f)
+            json.dump({"through": written[-1][0]}, f)
     except OSError:
         pass
 
 
-def ready_successor(post, members):
+def ready_successor(post, members, startable=()):
     """Whether a READY's uncovered piece is carried without a decision: the member registered in the author's place can
     take a turn, and the post reaches it. A READY names the coordinator and nothing else, so a successor the post never
     addressed may not know the piece exists, and the wake stays."""
     handed = successor(post.get("agent"), members)
     return (handed != post.get("agent") and handed in (post.get("to") or ())
-            and can_receive_turn(members.get(handed)))
+            and can_receive_turn(members.get(handed), handed, startable))
 
 
-def rejects_ready(post, members):
+def rejects_ready(post, members, startable=()):
     """Whether every worker POST rejects can be woken with it: a verdict is their own wake only when it lands, and a
-    worker at its ceiling, paused, retired, held for a milestone or with nobody to take its place cannot act on one.
-    Fail-closed: a name the board cannot read wakes the coordinator."""
+    worker at its ceiling, paused, retired, held for a milestone, never started where nothing can start it, or with
+    nobody to take its place cannot act on one. Fail-closed: a name the board cannot read wakes the coordinator."""
     rejects = post.get("rejects")
     if not isinstance(rejects, list) or not rejects:
         return False
@@ -3206,7 +3238,7 @@ def rejects_ready(post, members):
         if not isinstance(name, str) or name not in members:
             return False
         # The verdict is addressed to the worker, so delivery to it is a route: it or its successor can take the turn.
-        if not (can_receive_turn(members[name]) or available_to_act(name, members)):
+        if not (can_receive_turn(members[name], name, startable) or available_to_act(name, members, startable)):
             return False
     return True
 
@@ -3904,9 +3936,13 @@ def attention(state, posts, d=None):
         items.append({"kind": "question", "member": recipient, "seq": seq,
                       "text": "@%s has not answered @%s" % (recipient, asker)})
         asked.setdefault(asker, seq)
+    # Whose agent the engine could start now: a member that never began is a delivery route only for one of these, and
+    # the wake rules read the same answer (see `can_receive_turn`).
+    startable = set()
     for name, member in team.items():  # briefed, but no agent: a spawn that never happened or was cut off
         owed = unwoken_of(name, members, posts)
         if not member.get("id") and owed and runnable(name, members, posts, ready, held):
+            startable.add(name)
             items.append({"kind": "unstarted", "member": name, "seq": owed[0],
                           "text": "@%s has a brief and no agent. Start it once with Agent; the hooks record its id "
                                   "(run member %s id=<agent id> only if status still shows none)" % (name, name)})
@@ -4011,7 +4047,8 @@ def attention(state, posts, d=None):
         if post["seq"] <= coord_seen:
             break
         author = members.get(post.get("agent")) or {}
-        successor_now, rejects_now = ready_successor(post, members), rejects_ready(post, members)
+        successor_now, rejects_now = (ready_successor(post, members, startable),
+                                      rejects_ready(post, members, startable))
         occasion = {"on": "post", "post": post,
                     "consult": author.get("consult") == "1",
                     "ceiling": bool(author.get("ceiling")),

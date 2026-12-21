@@ -2570,10 +2570,13 @@ async function refresh($: EngineInterface): Promise<void> {
     // A milestone started is a plan the rejected worker's rework routes through, and a member registered in another's
     // place is who carries what it leaves uncovered: the two fields a post's wake decision reads besides the post.
     const planStanding = (state.milestones ?? []).some(m => m.stage === 'started')
+    // Whose agent the board could start now: a member that never began is a route for a wake only for one of these, and
+    // the board's own answer (`unstarted` items, from its `runnable`) is what the wake rules read.
+    const startable = new Set(full.attention.filter(item => item.kind === 'unstarted').map(item => item.member))
     const wakeTriggerOf = (post: Post) => wakesCoordinator({
       on: 'post', post, consult: state.members[post.agent]?.consult === '1', ceiling: Boolean(state.members[post.agent]?.ceiling),
-      plan: planStanding, successor: readyReachesSuccessor(post, state.members),
-      rejects_ready: rejectsWakeable(post, state.members), policy: wakePolicy,
+      plan: planStanding, successor: readyReachesSuccessor(post, state.members, startable),
+      rejects_ready: rejectsWakeable(post, state.members, startable), policy: wakePolicy,
     })
     const unread = allUnread.filter(post => wakeTriggerOf(post) !== null)
     // What the wakes below inline a phase reference from: the board's structured fields, and never a post's wording.

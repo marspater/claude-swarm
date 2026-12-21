@@ -4717,11 +4717,11 @@ class BoardRegressions(unittest.TestCase):
         for case in vectors["accept_policy"]:
             assert board.accept_policy({"policy": case["policy"], "milestones": case["milestones"], "milestone_boundary": case["boundary"]}) == case["expect"], case
         for case in vectors["available"]:  # who a wake for a piece reaches: the successor in its place, never itself
-            assert board.available_to_act(case["name"], case["members"]) == case["expect"], case
+            assert board.available_to_act(case["name"], case["members"], case.get("startable", ())) == case["expect"], case
         for case in vectors["ready"]:  # a READY's uncovered piece is carried only by a successor it addressed
-            assert board.ready_successor(case["post"], case["members"]) == case["expect"], case
+            assert board.ready_successor(case["post"], case["members"], case.get("startable", ())) == case["expect"], case
         for case in vectors["rejects_ready"]:  # a verdict reaches a worker it addressed, or an eligible successor
-            assert board.rejects_ready({"rejects": case["rejects"]}, case["members"]) == case["expect"], case
+            assert board.rejects_ready({"rejects": case["rejects"]}, case["members"], case.get("startable", ())) == case["expect"], case
         for case in vectors["idle_complete"]:  # when a run has nothing left to do and every member has said so
             assert board.idle_complete(case["state"], case["posts"], case["items"], case["landed"]) == case["expect"], case
         for key, val in vectors["policy"]["new"].items():
@@ -9878,11 +9878,15 @@ class M3BoardTests(unittest.TestCase):
         assert board.rejects_ready(post, members), members
         for cap in ({"ceiling": "1"}, {"paused": "budget spent"}, {"killed": "1"}):
             assert not board.rejects_ready(post, {"w": dict(members["w"], **cap)}), cap
-        # A successor in its place is who the verdict wakes, and only while it can itself turn.
+        # A successor in its place is who the verdict wakes, and only while it can itself turn: one that never started
+        # is a route only once the engine can start it, and nothing about the wake makes that so.
         replaced = {"w": dict(members["w"], killed="1", replaced_by="w2"), "w2": {"role": "worker", "last_read_seq": 0}}
-        assert board.rejects_ready(post, replaced), replaced
+        assert board.rejects_ready(post, replaced, {"w2"}), replaced
+        assert not board.rejects_ready(post, replaced), replaced
+        # One already started keeps taking turns whatever the scheduling answer says.
+        assert board.rejects_ready(post, dict(replaced, w2=dict(replaced["w2"], id="w2-1"))), replaced
         held = dict(replaced, w2=dict(replaced["w2"], milestone_held="1"))
-        assert not board.rejects_ready(post, held), held
+        assert not board.rejects_ready(post, held, {"w2"}), held
         assert not board.rejects_ready({"rejects": ["nobody"]}, members)
         assert not board.rejects_ready({"rejects": []}, members)
         # A worker out of wake attempts is as unreachable as one at its ceiling: the coordinator takes the FAIL.
@@ -9937,6 +9941,30 @@ class M3BoardTests(unittest.TestCase):
         # One that named only the coordinator leaves the successor unknowing, so the wake stands.
         assert board.wakes_coordinator(dict(occasion, successor=board.ready_successor(ready, retired))) == "unread"
 
+    def test_a_member_nothing_can_start_is_no_route_for_a_wake(self):
+        board = board_module()
+        d = self._init("detached_checks=off")
+        run(d, "member", "u", "paths=src/u.py")
+        run(d, "member", "w", "paths=src/a.py")
+        # The member registered in w's place has never started and waits on u, which has reported nothing: nothing
+        # starts it, so a wake delivered there is acted on by nobody.
+        run(d, "replace", "w", "w2", "paths=src/a.py", "depends=u")
+        run(d, "read", "coordinator")
+        ready = {"seq": len(board_posts(d)) + 1, "agent": "w", "kind": "ready", "to": ["coordinator", "w2"],
+                 "ask": False, "text": "@coordinator READY the parser", "uncovered": ["api"], "time": "2026-12-21T00:00:00Z"}
+        with open(os.path.join(d, "board.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(ready) + "\n")
+        def wake():
+            return board.attention(*board.load(d), d)["coordinator_wake"]
+
+        assert wake() == {"seq": ready["seq"], "trigger": "unread"}, wake()
+        # A dependency that reported is a route again: the engine could start the successor and the piece is carried.
+        with mock.patch.object(board, "runnable", return_value=True):
+            assert wake() is None, wake()
+        # A successor already running needs no start, so it carries the piece whatever it waits on.
+        run(d, "member", "w2", "id=w2-1")
+        assert wake() is None, wake()
+
     def test_a_wake_the_diet_held_back_is_one_line_in_the_ledger(self):
         board = board_module()
         policy = {"accept": "coordinator", "wake_on_note": "off", "wake_on_ready": "off", "wake_on_turn_end": "off"}
@@ -9953,6 +9981,9 @@ class M3BoardTests(unittest.TestCase):
         assert board.suppression_of(dict(occasion, post=ready, successor=True), True, False) == "ready-successor"
         check = {"agent": "v", "to": ["coordinator", "w"], "check": {"candidate": "c0ffee"}, "route": "one-owner"}
         assert board.suppression_of(dict(occasion, post=check), False, False) == "one-owner"
+        # A baseline failure is the start commit's and belongs to no owner: the ledger does not credit a worker with it.
+        baseline = dict(check, route="failing-before")
+        assert board.suppression_of(dict(occasion, post=baseline), False, False) == "failing-before"
         # One line per decision, however often the poll reads it.
         d = tempfile.mkdtemp()
         with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
@@ -9963,6 +9994,42 @@ class M3BoardTests(unittest.TestCase):
             lines = [json.loads(line) for line in f if line.strip()]
         assert [line["kind"] for line in lines] == ["wake-suppressed"], lines
         assert (lines[0]["seq"], lines[0]["why"]) == (4, "owned-fail"), lines
+
+    def test_the_suppression_ledger_keeps_a_watermark_and_catches_up(self):
+        board = board_module()
+
+        def run_folder():
+            d = tempfile.mkdtemp()
+            with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+            return d
+
+        def seqs_written(d):
+            with open(os.path.join(d, "events.jsonl"), encoding="utf-8") as f:
+                return [json.loads(line)["seq"] for line in f if line.strip()]
+
+        # Sixty decisions in one poll: the ledger writes its budget and the rest come on the next poll, none lost and
+        # none twice though every poll reads the same sixty.
+        d = run_folder()
+        board.record_suppressed(d, [(seq, "owned-fail") for seq in range(1, 61)])
+        assert len(seqs_written(d)) == board.SUPPRESSED_EVENTS
+        board.record_suppressed(d, [(seq, "owned-fail") for seq in range(1, 61)])
+        board.record_suppressed(d, [(seq, "owned-fail") for seq in range(1, 61)])
+        assert seqs_written(d) == list(range(1, 61))
+        # A long board polled over and over: a watermark, not a window of keys, so no post falls out of the ledger and
+        # comes back as a second line.
+        long_run = run_folder()
+        for _ in range(7):
+            board.record_suppressed(long_run, [(seq, "one-owner") for seq in range(1, 251)])
+        assert seqs_written(long_run) == list(range(1, 251))
+        with open(os.path.join(long_run, board.SUPPRESSED_FILE), encoding="utf-8") as f:
+            assert json.load(f) == {"through": 250}
+        # A ledger an older run wrote, a list of keys, is read as the newest key it holds.
+        legacy = run_folder()
+        with open(os.path.join(legacy, board.SUPPRESSED_FILE), "w", encoding="utf-8") as f:
+            json.dump(["1:owned-fail", "9:ready-successor"], f)
+        board.record_suppressed(legacy, [(5, "owned-fail"), (10, "owned-fail")])
+        assert seqs_written(legacy) == [10]
 
     def test_accept_step_names_the_user_while_accepting_is_theirs(self):
         next_action = board_module().next_action

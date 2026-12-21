@@ -659,11 +659,12 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     accept_policy?: { policy: Partial<Policy>; milestones: Milestone[]; boundary: MilestoneBoundary | null; expect: Policy['accept'] }[]
     available?: {
       name: string
-      members: Record<string, { killed?: string; replaced_by?: string; milestone_held?: string; ceiling?: string; paused?: string; wake_claim?: { seq: number; attempts: number; until: number } }>
+      members: Record<string, { killed?: string; replaced_by?: string; milestone_held?: string; ceiling?: string; paused?: string; depends?: string; id?: string; wake_claim?: { seq: number; attempts: number; until: number } }>
+      startable?: string[]
       expect: boolean
     }[]
-    ready?: { post: { agent: string; to: string[]; uncovered?: string[] }; members: Record<string, { killed?: string; replaced_by?: string; milestone_held?: string; ceiling?: string; paused?: string }>; expect: boolean }[]
-    rejects_ready?: { rejects: string[]; members: Record<string, { killed?: string; replaced_by?: string; milestone_held?: string; ceiling?: string; paused?: string; wake_claim?: { seq: number; attempts: number; until: number } }>; expect: boolean }[]
+    ready?: { post: { agent: string; to: string[]; uncovered?: string[] }; members: Record<string, { killed?: string; replaced_by?: string; milestone_held?: string; ceiling?: string; paused?: string; depends?: string; id?: string }>; startable?: string[]; expect: boolean }[]
+    rejects_ready?: { rejects: string[]; members: Record<string, { killed?: string; replaced_by?: string; milestone_held?: string; ceiling?: string; paused?: string; depends?: string; id?: string; wake_claim?: { seq: number; attempts: number; until: number } }>; startable?: string[]; expect: boolean }[]
     idle_complete?: {
       name: string
       state: { closed?: unknown; milestone_boundary?: MilestoneBoundary | null; milestones?: Milestone[]; members?: unknown }
@@ -686,16 +687,16 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   // who a wake for a piece reaches, as the board reads it: the successor registered in its place, else the member itself
   for (const one of parity.available ?? []) {
     const members = Object.fromEntries(Object.entries(one.members).map(([name, member]) => [name, { last_read_seq: 0, ...member }]))
-    expect([one.name, availableToAct(one.name, members)]).toEqual([one.name, one.expect])
+    expect([one.name, availableToAct(one.name, members, new Set(one.startable ?? []))]).toEqual([one.name, one.expect])
   }
   // a READY's uncovered piece is carried only by a successor it reached, and a verdict reaches the worker it addressed
   for (const one of parity.ready ?? []) {
     const members = Object.fromEntries(Object.entries(one.members).map(([name, member]) => [name, { last_read_seq: 0, ...member }]))
-    expect([one.post, readyReachesSuccessor(one.post, members)]).toEqual([one.post, one.expect])
+    expect([one.post, readyReachesSuccessor(one.post, members, new Set(one.startable ?? []))]).toEqual([one.post, one.expect])
   }
   for (const one of parity.rejects_ready ?? []) {
     const members = Object.fromEntries(Object.entries(one.members).map(([name, member]) => [name, { last_read_seq: 0, ...member }]))
-    expect([one.rejects, rejectsWakeable({ rejects: one.rejects }, members)]).toEqual([one.rejects, one.expect])
+    expect([one.rejects, rejectsWakeable({ rejects: one.rejects }, members, new Set(one.startable ?? []))]).toEqual([one.rejects, one.expect])
   }
   for (const [kind, size, expected] of parity.effort ?? []) expect([kind, size, sizedEffort(kind, size || undefined)]).toEqual([kind, size, expected])
   if (parity.actions) expect([...BOARD_ACTIONS].sort()).toEqual(parity.actions)
