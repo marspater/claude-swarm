@@ -58,6 +58,8 @@ The first line says what the post is. Keep it to one line that makes sense alone
 
 A member stopped at the context ceiling, and a member that took over from one, report with `--uncovered='["what it left out"]'` (the tool's `uncovered: [...]`), `[]` when it covered everything. Only that field closes the scope; text such as "Not covered:" is not read.
 
+Before that report, a member stopped at the ceiling records its `dead_ends` with `handover`: `handover` first, `ready` second. The order is load-bearing because `ready` ends its turn, and a `replace` after it builds the successor's brief from the record as it stands. A successor is registered only for a non-empty `uncovered`, which is what makes `[]` mean finished. The board refuses neither a `handover` with no `dead_ends` nor a `ready` without one, so the order lives in the member's own instructions; a run with `handover=off` refuses the call outright. A `BOARD handover <name>` you run yourself records the remaining scope of that member's newest `ready`, which is empty until it has reported.
+
 ## What `read` shows
 
 `BOARD read <name>` shows in full the posts that mention the reader and one line for each other post. Besides those, a worker sees in full the latest `READY` of each member it depends on, and a verifier the latest `READY` of each worker that is not a consultant, so neither needs `show --post=N` for them.
