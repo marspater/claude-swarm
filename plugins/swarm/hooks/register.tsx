@@ -472,7 +472,7 @@ function contextCeiling(agentId: string, tool: string, command?: string): string
   // A verifier has no ready to give: its ceiling exit is a blocked verdict, which is the one report its role takes and
   // the one the board reads a cap from, so routing it to ready would deadlock the pass it was testing.
   if (found[1].role === 'verifier') {
-    return `${spent} End this pass now: give the board tool's verdict action with outcome "blocked", the candidate you were testing, and in note what you did not reach. A post you must leave behind goes as post with handback true. Then end your turn: the board registers the verifier that takes the candidate next.`
+    return `${spent} End this pass now: give the board tool's verdict action with outcome "blocked", the candidate you were testing, and in text what you did not reach (the verdict's note: the tool takes no note field). A post you must leave behind goes as post with handback true. Then end your turn: the board registers the verifier that takes the candidate next.`
   }
   const writerTail = isReadOnly ? '' : capLanding(found[1], agentId)
   return `${spent} Report now with the board tool's ready action: your findings and what you covered in text, ask false (true only if it needs an answer), and uncovered listing what you did not reach, such as ["the settings sheet"], or [] if you finished your scope. Then end your turn. The coordinator starts a fresh member for the rest.${writerTail}`
@@ -665,17 +665,26 @@ function agentIdsOf(members: Roster, agents: AgentInfo[], pick: (member: Roster[
  * stops it once the host reports it at rest.
  */
 const stoppedRetired = new Set<string>()
+const stoppingRetired = new Set<string>()
 async function stopRetired($: EngineInterface, members: Roster, agents: AgentInfo[]): Promise<void> {
   for (const [name, member] of Object.entries(members)) {
     if (name === 'coordinator' || !member.killed || !member.retired_by || !member.id) continue
-    if (stoppedRetired.has(member.id)) continue
+    if (stoppedRetired.has(member.id) || stoppingRetired.has(member.id)) continue
     const live = findAgent(agents, member.id)
     if (live && !AGENT_AT_REST.has(live.status)) continue
-    stoppedRetired.add(member.id)
-    // The built-in stop, kept separate from the overloads for every installed MCP tool.
-    await ($.tool.call as unknown as (input: { tool: 'TaskStop'; task_id: string }) => Promise<ToolCallResult>)(
-      { tool: 'TaskStop', task_id: member.id },
-    ).catch(() => undefined)
+    // Remembered only once the stop lands: a refusal here is the next poll's to retry, not a retirement to forget.
+    stoppingRetired.add(member.id)
+    try {
+      // The built-in stop, kept separate from the overloads for every installed MCP tool.
+      await ($.tool.call as unknown as (input: { tool: 'TaskStop'; task_id: string }) => Promise<ToolCallResult>)(
+        { tool: 'TaskStop', task_id: member.id },
+      )
+      stoppedRetired.add(member.id)
+    } catch {
+      // Refused or dropped: the member stays out of `stoppedRetired`, so the next poll asks again.
+    } finally {
+      stoppingRetired.delete(member.id)
+    }
   }
 }
 /** Whom the roster stops: retired members, and members paused on their own budget, whose notice is owed again once resumed. */

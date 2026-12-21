@@ -1556,6 +1556,16 @@ class VerifyRegressions(unittest.TestCase):
             assert landed.get("killed") == "1", landed
             assert landed.get("retired_by") == "landed", landed
             assert "replaced_by" not in landed, landed
+            # A retry of an acceptance whose retirement write was lost repairs it: "Already accepted" is the last place
+            # the write can still be made, and it is idempotent.
+            roster = json.loads((Path(board) / "members.json").read_text())
+            for key in ("killed", "retired_at", "retired_by", "why"):
+                roster["members"]["v"].pop(key, None)
+            (Path(board) / "members.json").write_text(json.dumps(roster))
+            assert "Already accepted" in run(*gate, "accept", cand["candidate"])
+            repaired = members()["v"]
+            assert repaired.get("killed") == "1", repaired
+            assert repaired.get("retired_by") == "landed", repaired
 
     def test_accept_keeps_the_landed_commit_as_the_runs_start_with_no_ready_between(self):
         for mode in ("isolated", "shared"):
@@ -3209,9 +3219,13 @@ class VerifyRegressions(unittest.TestCase):
             # nor is B's review finished: a resumed run wakes v for it
             run(*post, "pause", "decision")
             run(*post, "resume")
+            # Only what the resume wrote counts: an earlier coordinator request addressed to the verifier would match
+            # the same filter and prove nothing about the resume.
             posts_now = [json.loads(line) for line in (board / "board.jsonl").read_text().splitlines() if line.strip()]
-            woke = [post for post in posts_now if "v" in post.get("to", [])][-1]
-            assert "@v " in woke["text"], woke
+            successor = verifier_now(board)
+            woke = [post for post in posts_now
+                    if post["seq"] > late["seq"] and successor in post.get("to", [])][-1]
+            assert "@%s " % successor in woke["text"], woke
             # a verdict on the candidate on the table still ends its review and withdraws its pass
             run(*post, "post", "coordinator", "@v please review candidate %s again" % b)
             run(*post, "read", verifier_now(board))  # the verifier in v's place takes the review over

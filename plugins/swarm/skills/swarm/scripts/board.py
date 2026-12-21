@@ -587,6 +587,72 @@ def successor_name(old, members):
     return "%s-%d" % (old, number)
 
 
+def register_successor(d, state, posts, old, after, word):
+    """Register the slot a fresh verifier takes for the candidate AFTER its predecessor's verdict.
+
+    A verifier is fresh for one candidate: one that gave a fail or blocked verdict has spent its pass, and keeping it
+    through the rework rounds is what makes it sit cold and re-read its whole brief once the next candidate is ready.
+    The spawn stays the coordinator's — nothing in production calls `agent.spawn` — so the slot is registered
+    `checks_held` and the board wakes the coordinator to start it once its candidate is actionable (Mode B).
+
+    Returns `(name, entry)`, or `(None, None)` when a successor could never start.
+    """
+    members = state["members"]
+    if keeps_accepted_milestone(members[old], state):
+        return None, None
+    new = successor_name(old, members)
+    entry = {key: value for key, value in members[old].items() if key in INHERITED}
+    if members[old].get("sized"):  # an effort its size gave it: the successor takes its own from the size
+        entry.pop("effort", None)
+    if members[old].get("budget"):  # a cap named for the piece stays on it
+        entry["budget"] = members[old]["budget"]
+    if "alloc" in members[old]:  # the piece changes hands, and its share with it
+        entry["alloc"] = members[old]["alloc"]
+    entry["generation"] = member_generation(members[old]) + 1
+    entry["last_read_seq"] = len(posts)
+    entry["checks_held"] = "1"
+    if word == "NOT PASSED" and after:
+        # A fail rejected work nobody has reworked yet. A blocked verdict rejected none: the candidate on the table is
+        # still the one to test, so its successor starts on it as soon as its checks allow.
+        entry["after_candidate"] = after
+    members[new] = entry
+    members[old]["replaced_by"] = new
+    retire_member(d, state, posts, old, members[old], "verdict",
+                  "gave %s on %s" % (word, ("candidate " + after) if after else "the candidate on the table"))
+    for member in members.values():  # whoever waited for the old verifier waits for the successor
+        for key in ("depends", "after"):
+            if member.get(key):
+                member[key] = ",".join(dict.fromkeys(
+                    new if dep == old else dep for dep in member[key].split(",") if dep))
+    return new, entry
+
+
+def heal_succession(d, state, posts):
+    """Register the successor a verdict promised when the write that registers it never landed.
+
+    The verdict post carries `succession: true` before the slot is written, because the wake rules read it there, so an
+    interruption between the two leaves a promise with no slot: nothing starts it and nothing wakes the coordinator for
+    it. A verdict that spends its verifier is retried here, from the field it wrote. Idempotent: a member that already
+    has a successor, or whose verdict promised none, is left alone. Returns whether any slot was registered.
+    """
+    members = state["members"]
+    healed = False
+    for name in [name for name, member in members.items() if isinstance(member, dict) and member.get("killed")
+                 and member.get("retired_by") == "verdict" and not member.get("replaced_by")]:
+        said = next((post for post in reversed(posts) if post.get("agent") == name and post.get("outcome")), None)
+        if not said or said.get("outcome") not in ("fail", "blocked"):
+            continue
+        if said.get("candidate") and said["candidate"] in capped_successions(state):
+            continue  # a second cap spends the candidate's one succession: the coordinator decides, not the board
+        heir, _ = register_successor(d, state, posts, name, said.get("candidate"), "NOT VERIFIED")
+        if heir:
+            healed = True
+            event(d, "transition", what="verifier-successor", member=heir, replaces=name, recovered=True)
+    if healed:
+        save(d, state)
+    return healed
+
+
 def hold_checks(d, state):
     """Derive member.checks_held: a verifier that waits for its candidate is woken for it and nothing else (`deliver`
     reads the field as it reads milestone_held), so a note, a REVISE or a resume leaves it asleep. Released while an
@@ -1164,11 +1230,12 @@ RETIRED_CLEARED = ("wake_claim", "told", "last_nudged_seq", "paused", "checks_he
                    "after_candidate", "after_brief", "tested")
 
 
-def retire_member(d, state, posts, name, member, reason, why):
+def retire_member(d, state, posts, name, member, reason, why, at=None):
     """Retire MEMBER under the board lock, saying who ended it: the hooks stop its agent and refuse its tools, and
-    `retired_by` says whether the engine retired it at its own verdict, at a landing, or in its place."""
+    `retired_by` says whether the engine retired it at its own verdict, at a landing, or in its place. AT is the post
+    that retires it when that post is still to be written (a verdict registers its successor before it is written)."""
     member["killed"] = "1"
-    member["retired_at"] = len(posts)
+    member["retired_at"] = len(posts) if at is None else at
     member["retired_by"] = reason
     member["why"] = why
     for key in RETIRED_CLEARED:
@@ -2820,8 +2887,10 @@ def repeats_work(d: str, state: dict, name: str, member: dict) -> "str | None":
 
 
 def usable_name(name, members):
-    """A new member's name: one a mention can carry, that no group already answers to."""
-    return bool(NAME.fullmatch(name)) and name not in RESERVED and all(entry.get("group") != name for entry in members.values())
+    """A new member's name: one a mention can carry, that no member and no group already answers to. A successor slot
+    of a name a member holds would be written over that member, assignment and agent id and all."""
+    return (bool(NAME.fullmatch(name)) and name not in RESERVED and name not in members
+            and all(entry.get("group") != name for entry in members.values()))
 
 
 def stranded(name, members):
@@ -5053,7 +5122,10 @@ def account(d, args):
                     if member.get("id") and usage_key(member) == actor:
                         member["held"] = int(detail[6])
                         stop = context_stop(kind_of(member), run_cap)
-                        if stop is not None and member["held"] >= stop and not member.get("ceiling"):
+                        # A retired member takes no assignment, so a charge at an address it ran under marks nothing:
+                        # its ceiling was cleared at retirement and would only reopen a gap nobody can close.
+                        retired = bool(member.get("retired_by"))
+                        if stop is not None and member["held"] >= stop and not member.get("ceiling") and not retired:
                             # The assignment's, not the agent's: it outlasts retirement and passes to no successor.
                             member["ceiling"] = "1"
                             if pol_handover:
@@ -6298,6 +6370,12 @@ def main(argv):
                 settled = True  # the reload drops what land_milestone changed in memory before it failed
             if settled:
                 state, posts = load(d, repair=False)
+            try:
+                if heal_succession(d, state, posts):
+                    state, posts = load(d, repair=False)
+            except (OSError, ValueError) as error:  # never blocks the command: the next one tries again
+                print("note: a successor slot a verdict promised could not be registered (%s); the next board command "
+                      "tries again" % error, file=sys.stderr)
         members = state["members"]
         budget, total = budget_usage(state)
         over_budget = bool(budget and total >= budget)
@@ -6907,41 +6985,8 @@ def main(argv):
             event(d, "route", candidate=mark["candidate"], finding=raised["id"], to=owner, why="one-owner", token=mark["token"])
             return post
 
-        def successor_slot(old, after, word):
-            """Register the slot a fresh verifier takes for the candidate AFTER its predecessor's verdict.
-
-            A verifier is fresh for one candidate: one that gave a fail or blocked verdict has spent its pass, and
-            keeping it through the rework rounds is what makes it sit cold and re-read its whole brief once the next
-            candidate is ready. The spawn stays the coordinator's — nothing in production calls `agent.spawn` — so the
-            slot is registered `checks_held` and the board wakes the coordinator to start it once its candidate is
-            actionable (Mode B). Returns the new member's name, or None when a successor could never start.
-            """
-            if keeps_accepted_milestone(members[old], state):
-                return None
-            new = successor_name(old, members)
-            entry = {key: value for key, value in members[old].items() if key in INHERITED}
-            if members[old].get("sized"):  # an effort its size gave it: the successor takes its own from the size
-                entry.pop("effort", None)
-            if members[old].get("budget"):  # a cap named for the piece stays on it
-                entry["budget"] = members[old]["budget"]
-            if "alloc" in members[old]:  # the piece changes hands, and its share with it
-                entry["alloc"] = members[old]["alloc"]
-            entry["generation"] = member_generation(members[old]) + 1
-            entry["last_read_seq"] = len(posts)
-            entry["checks_held"] = "1"
-            if word == "NOT PASSED" and after:
-                # A fail rejected work nobody has reworked yet. A blocked verdict rejected none: the candidate on the
-                # table is still the one to test, so its successor starts on it as soon as its checks allow.
-                entry["after_candidate"] = after
-            members[new] = entry
-            members[old]["replaced_by"] = new
-            retire_member(d, state, posts, old, members[old], "verdict",
-                          "gave %s on %s" % (word, ("candidate " + after) if after else "the candidate on the table"))
-            for member in members.values():  # whoever waited for the old verifier waits for the successor
-                for key in ("depends", "after"):
-                    if member.get(key):
-                        member[key] = ",".join(dict.fromkeys(
-                            new if dep == old else dep for dep in member[key].split(",") if dep))
+        def brief_successor(new, old, after, word, entry):
+            """Post the BRIEF that tells NEW what it is for: the candidate it takes, and the findings still open."""
             open_findings = [(name, found) for name, found in ledger(state, posts).items() if found.get("open")]
             ruled = ("\nRule on every open one in your verdict on that candidate, {\"F1\": \"resolved\"} or "
                      "{\"F1\": \"open\"}:\n" + "\n".join(
@@ -6960,7 +7005,6 @@ def main(argv):
                 [new], save_roster=True, brief=new))
             event(d, "transition", what="verifier-successor", member=new, replaces=old, candidate=after or "",
                   held=entry.get("after_candidate") or "")
-            return new
 
         def retire_verifier(old, after, word, why):
             """Retire a verifier with no successor: the candidate's one ceiling succession is spent, or a successor
@@ -6971,14 +7015,14 @@ def main(argv):
             print("verifier @%s retired after %s on candidate %s, with no successor: %s"
                   % (old, word, after or "none", why))
 
-        def replace_verifier(old, after, word, capped):
-            """Act on a verdict that spent its verifier: register the successor slot, or retire it alone and let the
-            coordinator decide. Capped says it stopped at its context ceiling, which spends the candidate's one."""
-            successor = successor_slot(old, after, word) if not (capped and after and after in capped_successions(state)) else None
-            if successor and capped and after:
-                capped_successions(state).append(after)
+        def finish_verifier_verdict(successor, slot, old, after, word, capped):
+            """After the verdict post: brief the successor it registered, or retire the verifier alone and say why.
+
+            The roster the verdict promised is already on disk with that post, so nothing here can leave a promise
+            unbacked: this half only writes the BRIEF and the event, or records the retirement and tells the reader.
+            """
             if successor:
-                save(d, state)
+                brief_successor(successor, old, after, word, slot)
                 print("verifier @%s retired after %s; @%s is registered and waits, held, for its candidate: start it with "
                       "Agent once the board asks" % (old, word, successor))
                 return
@@ -8222,8 +8266,10 @@ def main(argv):
             # and was woken for it (seen in #24 and #25: @fix-swift twice, 54k tokens, named only in the text).
             recipients = briefs or recipients
             # A post aimed at a member the board retired reaches the one in its place: the piece's findings and its
-            # review went with it, so "@v rule on F1" means the verifier that holds F1 now.
-            for name in targets(text, members, include_killed=True, sender=sender):
+            # review went with it, so "@v rule on F1" means the verifier that holds F1 now. A designated brief names
+            # the members it is for, and a name further down its text is no recipient: a successor added back there
+            # would release a hold on a candidate the brief is not about.
+            for name in ([] if briefs else targets(text, members, include_killed=True, sender=sender)):
                 handed = successor(name, members)
                 if (members[name].get("killed") and handed != name and not members[handed].get("killed")
                         and handed not in recipients):
@@ -8413,8 +8459,9 @@ def main(argv):
             # fields, and one of them (a ceiling verdict whose successor the board registered) wakes nobody.
             capped = given is not None and word == "NOT VERIFIED" and bool(members[sender].get("ceiling"))
             after_verdict = (verdict.get("candidate") or (table_of(d) or {}).get("candidate")) if given else None
+            spends = bool(given) and word in {"NOT PASSED", "NOT VERIFIED"} and not stuck and not state.get("closed")
             spends_verifier = False
-            if given and word in {"NOT PASSED", "NOT VERIFIED"} and not stuck and not state.get("closed"):
+            if spends:
                 # One ceiling succession a candidate: the first cap hands the candidate to a fresh verifier, and a
                 # second leaves the decision to the coordinator rather than spawning forever. A successor that would
                 # inherit an accepted milestone could never start, so that verdict wakes the coordinator instead.
@@ -8433,8 +8480,15 @@ def main(argv):
                                 or bool(question.get("ask")),
                                 void_rejects=verdict.get("rejects", ()) if should_void else None, **verdict, **question)
             posts.append(post)  # on disk already: the plan below reads gates and readiness from posts
-            if given and word in {"NOT PASSED", "NOT VERIFIED"} and not stuck and not state.get("closed"):
-                replace_verifier(sender, after_verdict, word, capped)
+            if spends:
+                heir, slot = None, None
+                if spends_verifier:
+                    heir, slot = register_successor(d, state, posts, sender, after_verdict, word)
+                    if heir and capped and after_verdict:
+                        capped_successions(state).append(after_verdict)
+                if heir:
+                    save(d, state)  # the slot lands before its BRIEF names it
+                finish_verifier_verdict(heir, slot, sender, after_verdict, word, capped)
             if grant_added:
                 post_message(COORDINATOR, "@%s granted paths=%s; your paths= are now %s"
                              % (sender, ",".join(grant_added), members[sender]["paths"]),

@@ -4865,6 +4865,15 @@ def _accept_locked(run, project, identifier):
         print(f"Already accepted {identifier}")
         if found is not None:
             print(landing(run, project, identifier))
+        # A retry repairs the retirement the first acceptance may not have written: the pass is spent either way, and
+        # this is the last place the write can still be made. It is idempotent, and a failure here says so without
+        # failing an acceptance that already happened.
+        try:
+            if retire_pass_verifier(run, state, posts, candidate):
+                save(run, state)
+        except (OSError, ValueError) as error:
+            print(f"note: the candidate is accepted, but the verifier that passed it could not be retired ({error})",
+                  file=sys.stderr)
         return candidate, None, "", True
     passing_verifier(run, candidate)
     check_current(run, candidate)  # its inputs, and the exact checkout `test` read, as the verdict route asks too

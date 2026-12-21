@@ -7084,7 +7084,9 @@ class EngineRegressions(unittest.TestCase):
         # Another member's post completes the verdict first and adds its own; typed again, the verdict is still that
         # one post, which a second would not be: it would withdraw whatever was reported ready since.
         run(d, "post", "w", "@coordinator a note")
-        assert "posted #2" in run(d, "verdict", verifier_now(d, "v"), stdin=BROKEN)
+        again = run(d, "verdict", verifier_now(d, "v"), stdin=BROKEN)
+        filed = [post for post in self._read_posts(d) if post.get("outcome")][-1]
+        assert "posted #%d -> @w" % filed["seq"] in again, again  # the one verdict it added, not a second
         with open(vpath, encoding="utf-8") as f:
             after = json.load(f)
         assert "verified_by" not in after and "attempt" not in after, after
@@ -8516,6 +8518,56 @@ class VerifierLifecycle(unittest.TestCase):
         run(d, "status")
         assert saved(d)["members"]["v-2"]["checks_held"] == "1", saved(d)["members"]["v-2"]
         assert self._items(d, "v-2") == [], self._items(d, "v-2")
+
+    def test_a_successor_never_takes_a_name_a_member_holds(self):
+        # `v-2` is already a member with a piece of somebody else's: writing the slot over it would take that piece's
+        # assignment and agent id with it.
+        d, _ = self._standing()
+        run(d, "member", "v-2", "id=v2", "owns=src/other")
+        fail(d, "v", ["w"], "no")
+        assert saved(d)["members"]["v"]["replaced_by"] == "v-3", saved(d)["members"]["v"]
+        assert saved(d)["members"]["v-2"]["id"] == "v2"
+        assert saved(d)["members"]["v-2"].get("replaced_by") is None
+
+    def test_a_verdict_whose_registration_was_lost_is_healed_by_the_next_command(self):
+        # The verdict post is written before the slot it promises, so an interruption between them leaves a promise
+        # nothing starts and nothing wakes the coordinator for: the next board command puts the slot back.
+        d, _ = self._standing()
+        fail(d, "v", ["w"], "no")
+        assert saved(d)["members"]["v"]["replaced_by"] == "v-2"
+        state = saved(d)
+        state["members"].pop("v-2")
+        state["members"]["v"].pop("replaced_by")
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        run(d, "post", "coordinator", "@coordinator a note")  # any command that is no read heals it
+        healed = saved(d)["members"]
+        assert healed["v"]["replaced_by"] == "v-2", healed["v"]
+        # Its candidate is already on the table, so the hold is released at once: the slot is registered, not waiting.
+        assert healed["v-2"]["generation"] == 1, healed["v-2"]
+        assert healed["v-2"].get("checks_held") is None, healed["v-2"]
+
+    def test_a_charge_at_a_retired_verifiers_address_marks_no_ceiling(self):
+        # The ceiling is the assignment's and retirement clears it: a late charge at the address it ran under must not
+        # put it back, or a retired verifier reopens a gap its verdict can no longer close.
+        d, _ = self._standing()
+        fail(d, "v", ["w"], "no")
+        assert saved(d)["members"]["v"].get("killed") == "1"
+        key = hashlib.sha256(b"swarm-agent:v1").hexdigest()
+        run(d, "account", "1" * 64, key, "100", "mention:10,20,30,40,250000")
+        assert "ceiling" not in saved(d)["members"]["v"], saved(d)["members"]["v"]
+
+    def test_a_brief_that_mentions_a_retired_verifier_does_not_reach_its_successor(self):
+        # A brief names the members it is for: a retired name further down its text is no recipient, or the successor
+        # would be released onto the candidate this brief is not about.
+        d, _ = self._standing()
+        fail(d, "v", ["w"], "no")
+        successor = saved(d)["members"]["v"]["replaced_by"]
+        assert saved(d)["members"][successor].get("after_candidate") == "c1"
+        run(d, "post", "coordinator", "--brief=w", "@v look at src/a.py, the parser drops tabs")
+        filed = last_post(d, agent="coordinator", brief="w")
+        assert filed["to"] == ["w"], filed
+        assert saved(d)["members"][successor].get("after_candidate") == "c1"
 
     def test_a_blocked_verdict_hands_the_standing_candidate_on(self):
         d, _ = self._standing()
