@@ -1,6 +1,6 @@
 ---
 name: swarm-internals
-description: Detailed notes for developing the Swarm plugin, by area.
+description: Use when developing the Swarm plugin and you need the detailed notes for one area.
 argument-hint: "[testing|guards|pane|engine|verify]"
 disable-model-invocation: true
 ---
