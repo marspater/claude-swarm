@@ -2099,5 +2099,16 @@
   {"member": {"role": "worker", "last_read_seq": 0, "generation": 2.0}, "expect": 2},
   {"member": {"role": "worker", "last_read_seq": 0, "generation": true}, "expect": 0},
   {"member": {"role": "worker", "last_read_seq": 0, "generation": null}, "expect": 0}
+ ],
+ "cold_wakes": [
+  {"member": {"last_step_at": 1000}, "now": 1300, "expect": false},
+  {"member": {"last_step_at": 1000}, "now": 1301, "expect": true},
+  {"member": {"last_step_at": 1000, "generation": 2}, "now": 4000, "expect": true},
+  {"member": {"last_step_at": 1000}, "now": 999, "expect": false},
+  {"member": {"last_step_at": 0}, "now": 4000, "expect": false},
+  {"member": {"last_step_at": 1000.0}, "now": 4000, "expect": true},
+  {"member": {"last_step_at": "1000"}, "now": 4000, "expect": false},
+  {"member": {"last_step_at": true}, "now": 4000, "expect": false},
+  {"member": {"role": "worker", "last_read_seq": 0}, "now": 4000, "expect": false}
  ]
 }

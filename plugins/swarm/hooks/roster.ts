@@ -136,6 +136,18 @@ export function memberGeneration(member: { generation?: unknown }): number {
   return typeof generation === 'number' && Number.isInteger(generation) && generation >= 0 ? generation : 0
 }
 
+/**
+ * Whether waking MEMBER at NOW found its prompt cache gone, mirroring board.py `cold_wake` (tests/parity.json
+ * `cold_wakes`): its last charged step is further back than the cache's TTL, so the context it holds is read again
+ * whole. Read off the member record alone, never the run's debug log. A roster from before 0.8.0 has no
+ * `last_step_at`, and a member that never stepped has no cache of its own to lose: neither is a cold wake.
+ */
+export function coldWake(member: { last_step_at?: unknown }, now: number): boolean {
+  const last = member.last_step_at
+  if (typeof last !== 'number' || !Number.isInteger(last) || last < 1) return false
+  return now - last > CACHE_TTL_SECONDS
+}
+
 /** Tokens spent since M started. */
 export const milestoneUsed = (state: BudgetState, m: Milestone): number =>
   Math.max(0, tokensUsed(state.usage?.tokens) - (m.spent_at_start ?? 0))
@@ -571,6 +583,8 @@ export function tokensUsed(tokens?: Record<string, unknown> | null): number {
 export const CONTEXT_EARLY = 90_000
 export const CONTEXT_NOTE = 150_000
 export const CONTEXT_STOP = 200_000
+/** How long a conversation's prompt cache stays warm with no read of it, in seconds: mirrors board.py CACHE_TTL_SECONDS. */
+export const CACHE_TTL_SECONDS = 300
 /** What one model step read to answer: the context its member holds now. */
 export const heldAt = (spent: { input_tokens?: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number } | undefined) =>
   positive(spent?.input_tokens) + positive(spent?.cache_creation_input_tokens) + positive(spent?.cache_read_input_tokens)

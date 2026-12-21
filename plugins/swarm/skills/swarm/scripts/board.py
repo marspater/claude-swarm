@@ -4442,6 +4442,28 @@ CACHE_TTL_SECONDS = 300
 COLD_READ_SHARE, COLD_WRITE_SHARE = 0.1, 0.5
 # The cold steps `stats` groups by the context they re-read: bands of this many tokens, the last one open.
 COLD_BAND, COLD_BANDS = 25_000, 8
+
+
+def epoch_second(value):
+    """VALUE as a UTC epoch second, or None when it is no such figure: a whole number of at least one, written as an
+    int or as a float naming one (a hand-edited roster, tests/parity.json `cold_wakes`). A bool is no second, and
+    neither is a string, a fraction or a negative."""
+    if value is True or value is False:
+        return None
+    whole = type(value) is float and value.is_integer()
+    return int(value) if (type(value) is int or whole) and value >= 1 else None
+
+
+def cold_wake(member, now):
+    """Whether waking MEMBER at NOW found its prompt cache gone: its last charged step is further back than the
+    cache's TTL, so the whole context it holds is read again at full input price instead of out of the cache.
+
+    It reads the member record and nothing else, which is what keeps a wake from depending on the run's debug log.
+    A roster from before 0.8.0 has no `last_step_at`, and a member that never stepped has no cache of its own to
+    lose: neither is a cold wake, so the rule never claims a re-read it cannot price.
+    """
+    last = epoch_second(member.get("last_step_at"))
+    return last is not None and now - last > CACHE_TTL_SECONDS
 # How the hooks head a member's final report when they put it on the board for it (its turn ended with none there).
 HANDBACK = "HAND-BACK"
 
@@ -4900,8 +4922,12 @@ def account(d, args):
         steps[actor] = steps.get(actor, 0) + 1
         # The member's own clock, read by `stats` to tell a wake that found its prompt cache warm from one that did not.
         stepped = state["members"].get(charged_member(state, actor))
+        now = int(time.time())
+        # Whether this step found the cache gone, decided here off the roster field `last_step_at` alone and recorded
+        # on the step: the log then holds what the board decided, not a gap a later reader has to guess a TTL from.
+        cold = isinstance(stepped, dict) and cold_wake(stepped, now)
         if isinstance(stepped, dict):
-            stepped["last_step_at"] = int(time.time())
+            stepped["last_step_at"] = now
         if detail:
             # Kept beside the weighted count, never in place of it: budgets and pauses read `tokens` alone.
             row = usage.setdefault("detail", {}).setdefault(actor, {}).setdefault(detail[1], [0] * len(DETAIL_COLUMNS))
@@ -4977,7 +5003,8 @@ def account(d, args):
         event(d, "step", actor=name, charged=int(count), **({"model": model} if model else {}), **(dict(zip(
             ("wake", "input", "cache_write", "cache_read", "output", "held"),
             (detail[1], *(int(n) if n else None for n in detail.groups()[1:])))) if detail else {}),
-            **({"tools": tools_detail} if tools_detail else {}), **({"end": True} if end else {}))
+            **({"tools": tools_detail} if tools_detail else {}), **({"cold": 1} if cold else {}),
+            **({"end": True} if end else {}))
     print(json.dumps(result))
 
 
@@ -5128,13 +5155,17 @@ def member_steps(members, log):
 def cold_step(ev, gap):
     """Whether EV had to read its whole context again at full input price instead of from the prompt cache.
 
-    The counts the report carries settle it: a cache read of almost none of the context, written back whole, is a
-    cold prompt. An older step reports no counts, so its gap from the member's own previous step is all there is to
-    read, and one past CACHE_TTL_SECONDS counts as cold.
+    A step of 0.8.0 on records the wake it was (`cold`), which `account` decides from the member's own `last_step_at`
+    (`cold_wake`) as it charges the step: the figure is the board's, never a later reader's guess. A step from before
+    that recorded nothing, and is read off the counts its report carries: a cache read of almost none of the context,
+    written back whole, is a cold prompt. An older step still reports no counts, so its gap from the member's own
+    previous step is all there is to read, and one past CACHE_TTL_SECONDS counts as cold.
     """
     held = ev.get("held")
     if type(held) is not int or held <= 0:
         return False
+    if ev.get("cold") is not None:
+        return ev["cold"] is True or ev["cold"] == 1
     read, wrote = ev.get("cache_read"), ev.get("cache_write")
     if type(read) is int and type(wrote) is int:
         return read < held * COLD_READ_SHARE and wrote >= held * COLD_WRITE_SHARE

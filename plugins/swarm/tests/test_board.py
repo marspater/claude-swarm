@@ -3623,6 +3623,59 @@ class BoardRegressions(unittest.TestCase):
         run(d, "replace", "old", "old2")
         assert saved(d)["members"]["old2"]["generation"] == 1, saved(d)["members"]["old2"]
 
+    def test_cold_wake_reads_the_roster_field_and_marks_the_step_it_charged(self):
+        d = self.init_run()
+        run(d, "member", "w", "id=agent-w")
+        key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
+        run(d, "account", "%064x" % 1, key, "1000", "user:1000,0,0,0,150000")
+        # A member's first step started its conversation: it had no cache of its own to lose.
+        assert "cold" not in board_events(d)[-1], board_events(d)[-1]
+        # Its own record says when it last stepped; 400 s of silence later, the cache is gone.
+        path = os.path.join(d, "members.json")
+        with open(path, encoding="utf-8") as f:
+            state = json.load(f)
+        state["members"]["w"]["last_step_at"] -= 400
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        run(d, "account", "%064x" % 2, key, "1000", "user:1000,0,0,0,150000")
+        assert board_events(d)[-1].get("cold") == 1, board_events(d)[-1]
+        # A step a moment after the last one found the cache warm, and says nothing about being cold.
+        run(d, "account", "%064x" % 3, key, "1000", "user:1000,0,0,0,150000")
+        assert "cold" not in board_events(d)[-1], board_events(d)[-1]
+        mine = next(one for one in json.loads(run(self.swarm, "stats", "--json"))["runs"][0]["context_ledger"]
+                    if one["member"] == "w")
+        assert (mine["wakes"], mine["cold_wakes"], mine["reread_tax"]) == (3, 1, 150_000), mine
+
+    def test_a_roster_from_before_the_ledger_loads_with_safe_defaults(self):
+        # A members.json written before 0.8.0 holds neither field: every reader takes the default instead of failing.
+        d = self.init_run()
+        run(d, "member", "w", "id=agent-w")
+        run(d, "member", "v", "role=verifier", "id=agent-v")
+        path = os.path.join(d, "members.json")
+        with open(path, encoding="utf-8") as f:
+            state = json.load(f)
+        for member in state["members"].values():
+            member.pop("generation", None)
+            member.pop("last_step_at", None)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        run(d, "status")  # the read the hooks poll, over a roster an older version wrote
+        assert "generation" not in saved(d)["members"]["w"], saved(d)["members"]["w"]
+        self.account(d, "agent-w", 10)
+        members = saved(d)["members"]
+        # The step marks the clock it wrote, and claims no re-read: there was no earlier step time to measure a gap from.
+        assert "generation" not in members["w"], members["w"]
+        assert type(members["w"]["last_step_at"]) is int, members["w"]
+        assert "cold" not in board_events(d)[-1], board_events(d)[-1]
+        sys.path.insert(0, os.path.dirname(BOARD))
+        import board  # noqa: E402
+        assert board.member_generation(members["w"]) == 0
+        assert board.cold_wake(members["v"], int(time.time())) is False
+        # Its first successor is still one replacement in, counted from the 0 the absent field reads as.
+        run(d, "replace", "w", "w2")
+        assert saved(d)["members"]["w2"]["generation"] == 1, saved(d)["members"]["w2"]
+        assert json.loads(run(self.swarm, "stats", "--json"))["runs"][0]["context_ledger"][0]["cold_wakes"] == 0
+
     def test_stats_context_ledger_counts_wakes_cold_gaps_and_the_reread_tax(self):
         sys.path.insert(0, os.path.dirname(BOARD))
         import board  # noqa: E402
@@ -4849,9 +4902,11 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "brief", "policy", "wakes", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes"}, sorted(vectors)
         for case in vectors["generations"]:  # how many replacements back a member is, read by replace and by the hooks
             assert board.member_generation(case["member"]) == case["expect"], case
+        for case in vectors["cold_wakes"]:  # whether a wake found the prompt cache gone, off the roster field alone
+            assert board.cold_wake(case["member"], case["now"]) == case["expect"], case
         for case in vectors["context_stop"]:
             assert board.context_stop(case["kind"], case["cap"]) == case["stop"], case
         for case in vectors["accept_policy"]:
