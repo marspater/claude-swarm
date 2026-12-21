@@ -9846,16 +9846,57 @@ class M3BoardTests(unittest.TestCase):
         ready = {"items": [{"kind": "question", "member": "w", "seq": 4}], "ready_to_accept": "c0ffee", "quiet": None}
         assert next_action(ready) == {"kind": "accept", "member": "coordinator", "seq": 0,
                                       "text": "accept candidate c0ffee with verify, then report it landed"}
-        # The first item that asks somebody to move, named by its post and never one that only tells of a state.
+        # The first item that asks somebody to move, named by its post and never one that only tells of a state. The
+        # member an item names is the one it is about, not always the post's writer, so the post is named by its number.
         items = {"items": [{"kind": "spend", "member": "w", "seq": 0},
                            {"kind": "question", "member": "w", "seq": 4},
                            {"kind": "blocked", "member": "x", "seq": 9}], "ready_to_accept": None, "quiet": None}
         assert next_action(items) == {"kind": "question", "member": "w", "seq": 4,
-                                      "text": "answer the question at @w's post #4, or take it to the user"}
+                                      "text": "answer the question at post #4, or take it to the user"}
+        # A dispute names the worker whose finding it is, while the post that raised it is a verifier's: no @ owner.
+        dispute = {"items": [{"kind": "blocked", "member": "w", "seq": 12}], "ready_to_accept": None, "quiet": None}
+        assert next_action(dispute)["text"] == "unblock the wait at post #12", next_action(dispute)
         assert next_action({"items": [{"kind": "heavy", "member": "w", "seq": 0}], "ready_to_accept": None, "quiet": None})["kind"] == "none"
         paused = next_action({"items": [{"kind": "paused", "member": "coordinator", "seq": 0}], "ready_to_accept": None, "quiet": None})
         assert paused["text"] == "settle why the run is paused and resume it (@coordinator)", paused
         assert next_action({"items": [{"kind": "unknown-kind", "member": "w", "seq": 0}], "ready_to_accept": None, "quiet": None})["kind"] == "unknown-kind"
+
+    def test_accept_step_names_the_user_while_accepting_is_theirs(self):
+        next_action = board_module().next_action
+        theirs = {"items": [], "ready_to_accept": "c0ffee", "quiet": None, "policy": {"accept": "user"}, "approved": {}}
+        assert next_action(theirs)["text"] == "ask the user to approve candidate c0ffee with /swarm-approve accept, then accept it"
+        approved = dict(theirs, approved={"accept": "c0ffee"})
+        assert next_action(approved)["text"] == "accept candidate c0ffee with verify, then report it landed"
+        # An approval of an earlier candidate is no approval of this one.
+        earlier = dict(theirs, approved={"accept": "beef"})
+        assert next_action(earlier)["text"].startswith("ask the user to approve candidate c0ffee"), next_action(earlier)
+        # The coordinator's own acceptance takes the verify as before, and an old report with no policy still does.
+        assert next_action({"items": [], "ready_to_accept": "c0ffee", "quiet": None})["text"].startswith("accept candidate c0ffee")
+
+    def test_a_fail_over_a_cross_piece_cause_wakes_the_coordinator(self):
+        board = board_module()
+        owned = {"rejects": ["w"], "to": ["coordinator", "w"], "raised": [{"id": "F1", "cause": "unit"}]}
+        assert board.fail_owned(owned, True), owned
+        for cause in ("integration", "seam", "design", "spec-miss", "infra"):
+            shared = dict(owned, raised=[{"id": "F1", "cause": cause}])
+            assert not board.fail_owned(shared, True), cause
+        # A finding recorded before causes existed cannot be read as a rejected worker's own work.
+        legacy = dict(owned, raised=[{"id": "F1"}])
+        assert not board.fail_owned(legacy, True), legacy
+        # And whatever the cause, a dispute is a decision.
+        disputed = dict(owned, rulings={"F1": "open"})
+        assert not board.fail_owned(disputed, True), disputed
+
+    def test_a_ready_with_uncovered_scope_wakes_unless_a_successor_can_turn(self):
+        board = board_module()
+        post = {"kind": "ready", "agent": "w", "to": ["coordinator"], "uncovered": ["api"], "ask": False}
+        policy = {"wake_on_ready": "off"}
+        assert board.wakes_coordinator({"on": "post", "post": post, "consult": False, "plan": True,
+                                        "successor": True, "policy": policy}) is None
+        assert board.wakes_coordinator({"on": "post", "post": post, "consult": False, "plan": True,
+                                        "successor": False, "policy": policy}) == "unread"
+        assert board.wakes_coordinator({"on": "post", "post": post, "consult": False, "plan": True,
+                                        "policy": policy}) == "unread"
 
     def test_attention_carries_the_next_line_and_the_read_ends_with_it(self):
         d = self._init("detached_checks=off")

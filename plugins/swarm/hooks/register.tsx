@@ -8,7 +8,7 @@ import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME,
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, hasSuccessor, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -719,10 +719,11 @@ const TASK_TAIL = 2_000
 // the skill's text holds of them is replaced with a pointer to the command's own message, which holds them already.
 const ARGS_DEDUP = 2_000
 let commandArgs = ''
-// A conversation this long is worth a word before a run starts in it. Four fifths of the compaction floor, so the word
-// always comes first and the briefs get written before a compaction can stand: a note at or above the floor would warn
-// about a conversation the run is already compacting (a diet.test.tsx case fails if it does).
-const LONG_CONVERSATION = Math.floor(HEAVY_CONVERSATION * 0.8)
+// A conversation this far into its compaction threshold is worth a word before a run starts in it: four fifths of the
+// threshold the compaction will use (`leastContext`, the model's window included), never of the bare constant, so the
+// word always comes first and the briefs get written before a compaction can stand (a diet.test.tsx case fails if the
+// note sits at or above that threshold).
+const LONG_SHARE = 0.8
 // Posts the coordinator has opened with `show`: the board still counts them unread, but it is not told of them again.
 const shownPosts = { through: 0, posts: new Set<number>() }
 // The posts `owed` counts, and whether all of them are routine (see ROUTINE_GRACE_MS).
@@ -1294,15 +1295,17 @@ async function initNotes($: EngineInterface): Promise<string[]> {
   const notes = sawSwarmCommand
     ? []
     : [`Swarm: A run was made. If this turn did not start from /swarm:swarm, Read ${$.plugin.root}/skills/swarm/SKILL.md before going on: its rules are the current ones. Before you start a member, show the user the plan and name the token budget the board's plan command allocates from the team (3,000,000 until one is registered), or say that none is set.`]
-  const held = await $.session.usage().then(usage => usage.context.tokens ?? 0).catch(() => 0)
+  const usage = await $.session.usage().catch(() => undefined)
+  const held = usage?.context.tokens ?? 0
+  const least = leastContext(usage?.context.window, {})
   // The desktop app starts a conversation in a worktree of its own and lets its tools edit files only there.
   const cwd = await $.session.cwd().catch(() => '')
   const link = cwd ? await $.fs.read(`${cwd}/.git`).catch(() => '') : ''
   if (/^gitdir:.*\/worktrees\//.test(link.trim())) {
     notes.push(`Swarm: This conversation runs in a Git worktree of its own (${cwd}). The app can refuse a member's file edits outside that folder, and a member started with isolation: "worktree" works outside it. Before you start a writer with worktree isolation, tell the user: either the writers share this folder with owners that do not overlap, or the run is started from a conversation on the main checkout.`)
   }
-  if (held >= LONG_CONVERSATION) {
-    notes.push(`Swarm: This conversation already holds about ${compact(held)} tokens, and each time you are woken during the run all of them are read again. Swarm compacts it by itself at the end of one of your turns or at an idle poll, once every member has its own brief on the board and the context reaches the compaction threshold (${compact(HEAVY_CONVERSATION)} tokens, or 75% of the model's window when that is lower, or the run's own compact_at), so write every brief now, from all you know: put in each one everything its member needs, because after the compaction the board is your memory. Post the briefs first (a brief starts nobody), then start the team in that same turn and name every question still open in that turn's message: the compaction comes while the team works, and its summary keeps what the message asks. Tell the user in one line that this happens.`)
+  if (held >= Math.floor(least * LONG_SHARE)) {
+    notes.push(`Swarm: This conversation already holds about ${compact(held)} tokens, and each time you are woken during the run all of them are read again. Swarm compacts it by itself at the end of one of your turns or at an idle poll, once every member has its own brief on the board and the context reaches the compaction threshold (${compact(least)} tokens: 75% of this model's window when that is lower, or the run's own compact_at), so write every brief now, from all you know: put in each one everything its member needs, because after the compaction the board is your memory. Post the briefs first (a brief starts nobody), then start the team in that same turn and name every question still open in that turn's message: the compaction comes while the team works, and its summary keeps what the message asks. Tell the user in one line that this happens.`)
   }
   return notes
 }
@@ -2226,8 +2229,12 @@ async function pointedRun($: EngineInterface): Promise<string | undefined> {
  * A mark the board did not save leaves the posts unread there: `unmarked` then says so to the coordinator.
  */
 async function markCarried($: EngineInterface, dir: string, through: number, unmarked: () => void): Promise<void> {
-  // A compaction owed or waiting for its turn: the page must stay unread for the read after it.
-  if (compactionPending(dir)) return
+  // A compaction owed or waiting for its turn: the page stays unread on the board for the read after it, and the
+  // coordinator is told so — a mark nobody made, not a read it could count on.
+  if (compactionPending(dir)) {
+    unmarked()
+    return
+  }
   try {
     const marked = await boardCommand($, dir, ['read', 'coordinator', `--max-bytes=${PAGE}`, `--through=${through}`])
     if (marked.exitCode !== 0) unmarked()
@@ -2537,13 +2544,12 @@ async function refresh($: EngineInterface): Promise<void> {
       : []
     // A pass reads the accept the started milestone narrows the run's to, as the board's verdict does.
     const wakePolicy = { ...policy, accept: acceptPolicy({ policy, milestones: state.milestones, milestone_boundary: state.milestone_boundary }) }
-    // A milestone started is a plan the rejected worker's rework routes through, and auto-handover is the engine carrying
-    // a hand-back alone: the two fields a post's wake decision reads besides the post itself (board.py's occasion).
+    // A milestone started is a plan the rejected worker's rework routes through, and a member registered in another's
+    // place is who carries what it leaves uncovered: the two fields a post's wake decision reads besides the post.
     const planStanding = (state.milestones ?? []).some(m => m.stage === 'started')
-    const autoHandover = policy.auto_handover === 'on' && policy.handover === 'on'
     const wakeTriggerOf = (post: Post) => wakesCoordinator({
       on: 'post', post, consult: state.members[post.agent]?.consult === '1', ceiling: Boolean(state.members[post.agent]?.ceiling),
-      plan: planStanding, auto_handover: autoHandover, handovers: state.members[post.agent]?.handover ?? 0, policy: wakePolicy,
+      plan: planStanding, successor: hasSuccessor(post.agent, state.members), policy: wakePolicy,
     })
     const unread = allUnread.filter(post => wakeTriggerOf(post) !== null)
     // What the wakes below inline a phase reference from: the board's structured fields, and never a post's wording.
@@ -3432,6 +3438,13 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
   // undefined when the host could not be asked, 0 when it answered with no figure: two reasons, never one.
   const usage = await $.session.usage().catch(() => undefined)
   const held = usage === undefined ? undefined : (usage.context.tokens ?? 0)
+  // Posts nobody has read and a wake to relay are the next turn's own work, so the compaction waits that turn: the page
+  // is on the board and survives it, and a coordinator never woken again is not left holding 155k for the whole run.
+  // Its clock is read here, before the last ownership check and not after it: another run can bind, or this one close,
+  // during any host call, and a check with an await behind it leaves the run's instructions to be published for a
+  // conversation that no longer holds it.
+  const pendingWhy = waiting()
+  const now = pendingWhy ? await $.clock.now() : 0
   const late = blocked()
   const least = leastContext(usage?.context.window, currentPolicy(dir))
   if (late) {
@@ -3443,11 +3456,7 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
     decided({ stage: Stage.notOwed, why: shortOfThreshold(held), held, least })
     return false
   }
-  // Posts nobody has read and a wake to relay are the next turn's own work, so the compaction waits that turn: the page
-  // is on the board and survives it, and a coordinator never woken again is not left holding 155k for the whole run.
-  const pendingWhy = waiting()
   if (pendingWhy) {
-    const now = await $.clock.now()
     let from = compactionHeld
     if (from?.epoch !== epoch || from.dir !== dir) {
       const deferral = { epoch, dir, turns: coordinatorTurnsEnded, at: now }

@@ -99,7 +99,7 @@ export type Post = {
   kind?: PostKind | 'grant'
   subject?: string
   /** A verdict's defects, each with the id the board gave it, and its rulings on earlier ids. */
-  raised?: (Pick<VerdictFinding, 'evidence' | 'revision'> & { id: string })[]
+  raised?: (Pick<VerdictFinding, 'evidence' | 'revision' | 'cause'> & { id: string })[]
   /** The ids a verdict raises or re-raises: the findings its rejected workers owe an answer to. */
   findings?: string[]
   rulings?: Record<string, Ruling>

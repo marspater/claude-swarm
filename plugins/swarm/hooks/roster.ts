@@ -155,8 +155,9 @@ export type WakeOccasion =
   | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'partial' | 'milestone' | 'rejects' | 'findings' | 'rulings'>; consult: boolean; ceiling?: boolean;
     /** A milestone started: a plan standing to route a rejected worker's rework (attention's `plan`). */
     plan?: boolean;
-    /** The engine carries a hand-back alone, and this member's handovers so far (board.py's occasion fields). */
-    auto_handover?: boolean; handovers?: number;
+    /** A member registered in this post's author's place that can take a turn: who carries what it leaves uncovered
+     * (board.py's occasion field, from `successor` and `canTakeATurn`). */
+    successor?: boolean;
     policy: Policy }
   | { on: 'turn-end'; status: string; handback: boolean; policy: Policy }
   | { on: 'unstarted'; policy: Policy }
@@ -166,12 +167,13 @@ export type WakeOccasion =
 
 type PostOccasion = Extract<WakeOccasion, { on: 'post' }>
 
+// The causes a rejected worker's own change explains (board.py OWN_WORK_CAUSES): a verdict over these only is that
+// worker's to fix.
+const OWN_WORK_CAUSES: ReadonlySet<string> = new Set(['compile', 'unit', 'hygiene', 'review'])
+
 // A route whose post the coordinator reads when it next acts and is not woken for: the failure is the start commit's,
 // not the candidate's, or the engine gave it to the worker it belongs to, which was woken there (board.py NO_WAKE_ROUTES).
 const NO_WAKE_ROUTES = new Set(['failing-before', 'one-owner'])
-
-// How many times one piece of work may hand back to a successor before its cap wakes the coordinator (board.py HANDOVER_CAP).
-export const HANDOVER_CAP = 2
 
 // The rules a post's own flags settle, in board.py's order; undefined when none of them does.
 function flaggedWake(post: PostOccasion['post']): string | null | undefined {
@@ -183,11 +185,12 @@ function flaggedWake(post: PostOccasion['post']): string | null | undefined {
   return undefined
 }
 
-function readyWake({ post, consult, ceiling, policy, auto_handover, handovers }: PostOccasion): string | null {
+function readyWake({ post, consult, ceiling, policy, successor }: PostOccasion): string | null {
   if (ceiling || consult || post.owes_prepare === true) return 'unread'
   const uncovered = Array.isArray(post.uncovered) && post.uncovered.length > 0
-  // A hand-back the engine will carry itself starts nobody here: its successor is the engine's to replace and start.
-  if (uncovered) return auto_handover === true && (handovers ?? 0) < HANDOVER_CAP ? null : 'unread'
+  // A piece the run has a successor for starts nobody here: that member can take a turn and carries it. With none, an
+  // uncovered piece nobody else would pick up is the coordinator's (board.py ready_wake).
+  if (uncovered) return successor === true ? null : 'unread'
   return policy.wake_on_ready === 'on' ? 'unread' : null
 }
 
@@ -204,10 +207,13 @@ function outcomeWake(post: PostOccasion['post'], occasion: PostOccasion): string
  */
 export function failOwned(post: PostOccasion['post'], plan: boolean | undefined): boolean {
   const rejects = post.rejects ?? []
-  const findings = post.findings ?? []
+  const raised = post.raised ?? []
   const named = post.to ?? []
-  if (!plan || rejects.length === 0 || findings.length === 0) return false
+  if (!plan || rejects.length === 0 || raised.length === 0) return false
   if (!rejects.every(name => named.includes(name))) return false
+  // Every finding must name a cause a rejected worker's own change explains; a seam, an integration, a design or a
+  // spec miss is not one worker's to settle (board.py OWN_WORK_CAUSES).
+  if (!raised.every(entry => typeof entry.cause === 'string' && OWN_WORK_CAUSES.has(entry.cause))) return false
   return !Object.values(post.rulings ?? {}).includes('open')
 }
 
@@ -228,6 +234,22 @@ function postWake(occasion: PostOccasion): string | null {
 function turnEndWake(occasion: Extract<WakeOccasion, { on: 'turn-end' }>): string | null {
   if (occasion.policy.wake_on_turn_end === 'on' || occasion.status !== 'completed') return 'member'
   return occasion.handback ? 'member' : null
+}
+
+/**
+ * Whether a member registered in NAME's place can take a turn: a retired member's successor down `replaced_by`, itself
+ * not retired or paused and under its ceiling. Mirrors board.py `successor` and `can_take_a_turn`; it is the occasion's
+ * `successor` field, who carries what a READY leaves uncovered.
+ */
+export function hasSuccessor(name: string, members: Roster): boolean {
+  const seen = new Set<string>()
+  let at = name
+  while (members[at]?.killed && members[at]?.replaced_by && !seen.has(at)) {
+    seen.add(at)
+    at = members[at].replaced_by ?? at
+  }
+  const member = at === name ? undefined : members[at]
+  return member !== undefined && !member.killed && !member.ceiling && !member.paused
 }
 
 /** Whether OCCASION wakes the coordinator, and under what trigger, or null. Mirrors board.py wakes_coordinator. */

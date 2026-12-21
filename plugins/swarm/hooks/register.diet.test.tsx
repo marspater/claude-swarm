@@ -4,7 +4,7 @@ import { owning, posts, settle, toolCall } from './register.fixtures'
 // A run at TOKENS whose board, usage and compaction these tests drive: the coordinator has read the brief, @inv1 is on
 // the team, every peek ends with the `next:` line board.py's attention block ends with, and COMPACT stands in for the
 // session's own compaction call.
-function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; quiet?: boolean; agents?: string; compact?: () => unknown } = {}) {
+function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; window?: number; quiet?: boolean; agents?: string; compact?: () => void; usageHold?: () => Promise<void> | undefined } = {}) {
   const state = { title: 'Diet swarm', members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
@@ -12,7 +12,11 @@ function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; q
   const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [{ agent: 'coordinator', to: ['inv1'], text: '@inv1 BRIEF' }]
   const { seen, answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state) })
   const usage = { tokens: options.tokens ?? 10_000 }
-  on('session.usage', () => ({ value: { context: { tokens: usage.tokens }, total: { input: 0, output: 0 } } as never }))
+  // A read the test holds answers once it lets go: the run can change hands while a host call is in flight.
+  on('session.usage', async () => {
+    await options.usageHold?.()
+    return { value: { context: { tokens: usage.tokens, window: options.window }, total: { input: 0, output: 0 } } as never }
+  })
   const compactions: string[] = []
   on('session.compact', (_, e) => {
     compactions.push(String(e.instructions))
@@ -111,4 +115,41 @@ test('the long-conversation note comes before the compaction floor, never at or 
   await run.clock.advance(2000)
   expect(run.stages.filter(one => one.stage === 'owed')).toEqual([])
   expect(run.compactions).toEqual([])
+})
+
+test('the long-conversation note follows the threshold the compaction uses, a narrow window included', async ($, on) => {
+  // 75% of a 40k window is 30k, so the note comes at 24k and names 30k: never the 100k constant on a model it would
+  // compact long before that.
+  const run = dietRun(on, { tokens: 25_000, window: 40_000 })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  const made = await toolCall($, { tool: 'Bash', command: `python3 /p/board.py /project/.swarm init "Diet swarm"` })
+  const note = made.context?.join(' ') ?? ''
+  expect(note).toContain('already holds about')
+  expect(note).toContain('30k tokens')
+  // That is also the floor it compacts at: 25k is under it, so nothing is owed.
+  await run.clock.advance(2000)
+  expect(run.stages.filter(one => one.stage === 'owed')).toEqual([])
+})
+
+test('compaction #5: a run that changes hands during a host call leaves this conversation owing nothing', async ($, on) => {
+  let hold: Promise<void> | undefined
+  const run = dietRun(on, { tokens: 10_000, usageHold: () => hold })
+  await settle(run.clock, $)
+  // Over the floor, with a post nobody has read: the ask reads the usage and its clock before it decides anything.
+  run.usage.tokens = 190_000
+  run.list.push({ agent: 'inv1', to: ['coordinator'], text: 'which parser file?', ask: true })
+  let release = () => {}
+  hold = new Promise<void>(resolve => { release = resolve })
+  void run.clock.advance(2000)
+  // The run closes while that answer is in flight; the next poll reads it and this conversation lets the run go.
+  run.state.closed = true
+  run.state.members.coordinator.last_read_seq = run.list.length
+  await run.clock.advance(2000)
+  release()
+  await run.clock.advance(10)
+  // Nothing is published for a run this conversation no longer holds, and no decision of the ask sees it as owned.
+  expect(run.compactions).toEqual([])
+  expect(run.stages.filter(one => one.stage === 'owed')).toEqual([])
+  expect(run.stages.length).toBeGreaterThan(0)
+  expect(run.stages.every(one => one.stage === 'not-owed')).toBe(true)
 })

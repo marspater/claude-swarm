@@ -696,9 +696,6 @@ FAILING = ("exit", "signal", "output-limit", "failing-before")  # a result that 
 # not the candidate's, so a turn spent on it decides nothing (seen live: 135k tokens to learn that), and one the engine
 # gave to the worker it belongs to (one-owner) was already woken there, so the coordinator has no ruling to make.
 NO_WAKE_ROUTES = ("failing-before", "one-owner")
-# How many times one piece of work may hand back to a successor before its cap pauses auto-handover and wakes the
-# coordinator. Mirrors hooks/roster.ts HANDOVER_CAP.
-HANDOVER_CAP = 2
 
 
 def start_note(entry):
@@ -1276,14 +1273,20 @@ def fail_owned(post, plan):
     woken with the verdict itself, so the coordinator has nothing to decide and a turn would only relay it.
 
     A plan standing matters: with no milestone to route the rework, the coordinator's own judgement is what starts it.
-    A ruling kept `open` is a worker's dispute over a defect, and an id with no new work behind it asks for a decision.
-    Fails closed: anything it cannot read as owned wakes the coordinator, as before."""
+    Every finding must name a cause a rejected worker's own change explains (`OWN_WORK_CAUSES`): a seam, an integration,
+    a design or a spec miss is not that worker's to settle, and a finding recorded before causes existed cannot be read
+    as owned. A ruling kept `open` is a worker's dispute over a defect. Fails closed: anything it cannot read as owned
+    wakes the coordinator, as before."""
     rejects = post.get("rejects")
-    findings = post.get("findings")
+    raised = post.get("raised")
     named = post.get("to")
-    if not plan or not isinstance(rejects, list) or not rejects or not isinstance(findings, list) or not findings:
+    if not plan or not isinstance(rejects, list) or not rejects:
+        return False
+    if not isinstance(raised, list) or not raised:
         return False
     if not isinstance(named, list) or not all(name in named for name in rejects):
+        return False
+    if any(not isinstance(entry, dict) or entry.get("cause") not in OWN_WORK_CAUSES for entry in raised):
         return False
     rulings = post.get("rulings")
     return not (isinstance(rulings, dict) and "open" in rulings.values())
@@ -1309,14 +1312,15 @@ def kind_wake(post, occasion, policy):
 
 def ready_wake(post, occasion, policy):
     """kind_wake for a READY: it wakes when it leaves scope uncovered, owes a prepare, or is a ceiling's or a consult's.
-    A hand-back the engine will carry itself (auto-handover on, this piece under its cap) wakes nobody here."""
+    An uncovered piece the run has a successor for wakes nobody here (`occasion["successor"]`): the member registered in
+    that place can take a turn, so the piece is carried without a decision. With no such successor an uncovered piece
+    nobody else would pick up is the coordinator's — a wake that fires needlessly costs one turn, one that hides a piece
+    costs the run."""
     uncovered = post.get("uncovered")
     if occasion.get("ceiling") or occasion.get("consult") or post.get("owes_prepare") is True:
         return "unread"
     if isinstance(uncovered, list) and uncovered:
-        if occasion.get("auto_handover") and (occasion.get("handovers") or 0) < HANDOVER_CAP:
-            return None
-        return "unread"
+        return None if occasion.get("successor") is True else "unread"
     return "unread" if policy.get("wake_on_ready") == "on" else None
 
 
@@ -3069,6 +3073,13 @@ def successor(name, members):
     return name
 
 
+def can_take_a_turn(member):
+    """Whether MEMBER can be woken and given another step: registered, not retired or paused, and under its ceiling."""
+    if not isinstance(member, dict):
+        return False
+    return not member.get("killed") and not member.get("ceiling") and not member.get("paused")
+
+
 def question_flags(cmd, args, posts):
     """(ask, re, ARGS without them): the --ask or --no-ask a post or revise must carry exactly one of, and the posts
     its --re=N[,N] answers. A ready with neither asks nothing, and its post holds `ask: false` as if it had said so: the
@@ -3292,6 +3303,10 @@ KIND_WORDS = {"ready": "READY", "revise": "REVISE", "finding": "FINDING"}  # mir
 RULINGS, ANSWERS = ("resolved", "open"), ("fixed", "disputed")
 # What a new finding's root cause is (tests/parity.json `causes`): `stats` counts failures by it.
 CAUSES = ("compile", "unit", "integration", "seam", "hygiene", "spec-miss", "design", "review", "infra")
+# The causes a rejected worker's own change explains: a verdict over these only is that worker's to fix, with nothing
+# for the coordinator to rule on. A seam, an integration, a design or a spec miss is not one worker's to settle, and an
+# infra failure is nobody's change at all: those wake the coordinator whatever they reject.
+OWN_WORK_CAUSES = ("compile", "unit", "hygiene", "review")
 ID = re.compile(r"F[1-9]\d*")
 
 
@@ -3854,18 +3869,19 @@ def attention(state, posts, d=None):
     coord_wake = None
     wake_policy = dict(policy, accept=accept_policy(state))  # a started milestone may narrow accept; the report keeps the run's
     # What a post's wake decision reads besides the post: a milestone started is a plan the rework routes through, and
-    # auto-handover is the engine carrying a hand-back alone, per piece and up to its cap.
+    # a member registered in another's place is who carries the piece that one leaves uncovered — when it can turn.
     plan_standing = any(isinstance(m, dict) and m.get("stage") == "started" for m in state.get("milestones") or [])
-    auto = policy.get("auto_handover") == "on" and policy.get("handover") == "on"
     for post in reversed(posts):
         if post["seq"] <= coord_seen:
             break
         author = members.get(post.get("agent")) or {}
+        handed = members.get(successor(post["agent"], members)) if post.get("agent") in members else None
         trig = wakes_coordinator({
             "on": "post", "post": post,
             "consult": author.get("consult") == "1",
             "ceiling": bool(author.get("ceiling")),
-            "plan": plan_standing, "auto_handover": auto, "handovers": author.get("handover") or 0,
+            "plan": plan_standing,
+            "successor": handed is not None and handed is not author and can_take_a_turn(handed),
             "policy": wake_policy})
         if trig:
             coord_wake = {"seq": post["seq"], "trigger": trig}
@@ -3898,7 +3914,7 @@ def attention(state, posts, d=None):
     report = {"items": items, "members": view, "sent": sent, "unread": unread, "unread_through": through,
               "check": check_now, "gates": gates, "policy": policy, "ready_to_accept": rta,
               "coordinator_wake": coord_wake, "quiet": quiet, "resting": bool(rests),
-              "closed_by": state.get("closed_by")}
+              "approved": dict(state.get("approved") or {}), "closed_by": state.get("closed_by")}
     # The one line a wake lands as: what to do next, from the items just built (the pane and the carried page read it).
     report["next_action"] = next_action(report)
     return report
@@ -3973,6 +3989,17 @@ NEXT_ACTIONS = {
 }
 
 
+def accept_step(report, candidate):
+    """What accepting CANDIDATE takes, from the report's own acceptance policy and approvals: the user's word first when
+    accepting is theirs and none is recorded for this candidate, since the verify would be refused and name no step.
+    A started milestone may narrow the policy, so the report's is the effective one."""
+    asked = (report.get("policy") or {}).get("accept")
+    approved = report.get("approved") if isinstance(report.get("approved"), dict) else {}
+    if asked == "user" and approved.get("accept") != candidate:
+        return "ask the user to approve candidate %s with /swarm-approve accept, then accept it" % candidate
+    return "accept candidate %s with verify, then report it landed" % candidate
+
+
 def next_action(report):
     """The one line saying what the coordinator does next: the candidate waiting on its acceptance, else the first item
     that asks somebody to move (the two that only tell of a state ask nothing), else nothing.
@@ -3980,15 +4007,15 @@ def next_action(report):
     Written from the report's structured items alone, so a wake that still lands carries a decision and not a re-read."""
     ready = report.get("ready_to_accept")
     if ready:
-        return {"kind": "accept", "member": COORDINATOR, "seq": 0,
-                "text": "accept candidate %s with verify, then report it landed" % ready}
+        return {"kind": "accept", "member": COORDINATOR, "seq": 0, "text": accept_step(report, ready)}
     item = next((one for one in report.get("items") or [] if one.get("kind") not in INFORMATIONAL), None)
     if item is None:
         return {"kind": "none", "member": COORDINATOR, "seq": 0, "text": "nothing needs you: the board is read and the run rests"}
     seq = item.get("seq") or 0
     who = str(item.get("member") or COORDINATOR)
-    # A post the item names is named by its writer and number; one that points at no post, by the member alone.
-    where = "@%s's post #%d" % (who, seq) if seq else "@" + who
+    # A post is named by its number alone: the member an item names is the one it is about, which is not always the one
+    # that wrote the post — a verifier's verdict, a check's refusal and a member's dispute all name somebody else.
+    where = "post #%d" % seq if seq else "@" + who
     return {"kind": item["kind"], "member": item.get("member"), "seq": seq,
             "text": NEXT_ACTIONS.get(item["kind"], "settle {where}").replace("{where}", where)}
 
