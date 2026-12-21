@@ -4710,11 +4710,13 @@ class BoardRegressions(unittest.TestCase):
         # A kind of vector added to the file and checked here by nobody would let drift through unseen.
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
-                                "relayed_actions", "brief", "policy", "wakes", "tools", "idle_complete"}, sorted(vectors)
+                                "relayed_actions", "brief", "policy", "wakes", "tools", "idle_complete", "available"}, sorted(vectors)
         for case in vectors["context_stop"]:
             assert board.context_stop(case["kind"], case["cap"]) == case["stop"], case
         for case in vectors["accept_policy"]:
             assert board.accept_policy({"policy": case["policy"], "milestones": case["milestones"], "milestone_boundary": case["boundary"]}) == case["expect"], case
+        for case in vectors["available"]:  # who a wake for a piece reaches: the successor in its place, else itself
+            assert board.available_to_act(case["name"], case["members"]) == case["expect"], case
         for case in vectors["idle_complete"]:  # when a run has nothing left to do and every member has said so
             assert board.idle_complete(case["state"], case["posts"], case["items"], case["landed"]) == case["expect"], case
         for key, val in vectors["policy"]["new"].items():
@@ -9878,14 +9880,40 @@ class M3BoardTests(unittest.TestCase):
         assert not board.rejects_ready(post, held), held
         assert not board.rejects_ready({"rejects": ["nobody"]}, members)
         assert not board.rejects_ready({"rejects": []}, members)
+        # A worker out of wake attempts is as unreachable as one at its ceiling: the coordinator takes the FAIL.
+        exhausted = {"w": dict(members["w"], wake_claim={"seq": 1, "attempts": board.WAKE_ATTEMPTS, "until": 0})}
+        assert not board.rejects_ready(post, exhausted), exhausted
 
-    def test_a_successor_held_for_a_milestone_is_no_successor(self):
+    def test_a_member_wears_out_its_wake_attempts(self):
         board = board_module()
         member = {"role": "worker", "id": "w2-1", "last_read_seq": 0}
-        assert board.can_take_a_turn(member), member
-        for cap in ({"milestone_held": "1"}, {"ceiling": "1"}, {"paused": "x"}, {"killed": "1"}):
-            assert not board.can_take_a_turn(dict(member, **cap)), cap
-        assert not board.can_take_a_turn(None)
+        assert board.can_receive_turn(member), member
+        for cap in ({"milestone_held": "1"}, {"ceiling": "1"}, {"paused": "x"}, {"killed": "1"},
+                    {"wake_claim": {"seq": 1, "attempts": board.WAKE_ATTEMPTS, "until": 0}}):
+            assert not board.can_receive_turn(dict(member, **cap)), cap
+        # One attempt short of the limit still receives one: `claim` stamps the last and refuses nothing before it.
+        assert board.can_receive_turn(dict(member, wake_claim={"seq": 1, "attempts": board.WAKE_ATTEMPTS - 1, "until": 0}))
+        # A claim already delivered or retried starts the count again (`until` in the future holds it, not the count).
+        assert board.can_receive_turn(dict(member, wake_claim={"seq": 0, "attempts": 0, "until": 0}))
+        assert not board.can_receive_turn(None)
+
+    def test_a_wake_for_a_piece_reaches_the_successor_or_the_member_itself(self):
+        board = board_module()
+        live = {"role": "worker", "id": "w-1", "last_read_seq": 1}
+        members = {"w": live, "w2": {"role": "worker", "id": "w2-1", "last_read_seq": 0}}
+        # The author itself carries what it leaves uncovered while it can turn...
+        assert board.available_to_act("w", members)
+        # ...and the member registered in its place takes over once it is retired.
+        retired = {"w": dict(live, killed="1", replaced_by="w2"), "w2": members["w2"]}
+        assert board.available_to_act("w", retired)
+        # Nobody: retired with no successor, or into a successor held for a milestone or out of wake attempts...
+        assert not board.available_to_act("w", {"w": dict(live, killed="1")})
+        assert not board.available_to_act("w", dict(retired, w2=dict(members["w2"], milestone_held="1")))
+        assert not board.available_to_act("w", dict(retired, w2=dict(members["w2"], wake_claim={"seq": 1, "attempts": 3, "until": 0})))
+        # ...and one paused, at its ceiling, or off the roster.
+        assert not board.available_to_act("w", {"w": dict(live, paused="budget spent")})
+        assert not board.available_to_act("w", {"w": dict(live, ceiling="1")})
+        assert not board.available_to_act("nobody", members)
 
     def test_accept_step_names_the_user_while_accepting_is_theirs(self):
         next_action = board_module().next_action
@@ -9902,6 +9930,12 @@ class M3BoardTests(unittest.TestCase):
         narrowed = dict(theirs, accept="user", policy={"accept": "coordinator"})
         assert next_action(narrowed)["text"].startswith("ask the user to approve candidate c0ffee"), next_action(narrowed)
         assert next_action(dict(narrowed, accept="coordinator"))["text"].startswith("accept candidate c0ffee")
+        # How the candidate lands decides the step: a shared one is committed after the accept, an isolated one is in.
+        shared = dict(approved, candidate_mode="shared")
+        assert next_action(shared)["text"].startswith("accept candidate c0ffee with verify, then commit it"), next_action(shared)
+        assert next_action(dict(approved, candidate_mode="isolated"))["text"].endswith("then report it landed")
+        # A report from before the mode existed names the acceptance alone, as it did.
+        assert next_action(approved)["text"].endswith("then report it landed")
 
     def test_a_fail_over_a_cross_piece_cause_wakes_the_coordinator(self):
         board = board_module()

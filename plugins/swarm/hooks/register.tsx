@@ -8,7 +8,7 @@ import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME,
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, hasSuccessor, rejectsWakeable, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, availableToAct, rejectsWakeable, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -1301,6 +1301,17 @@ async function policyAt($: EngineInterface, dir: string): Promise<{ compact_at?:
   }
 }
 
+/** The run folder an `init` printed: the last line of its output that names one, which is the folder it made. */
+function madeRunIn(printed: string): string | undefined {
+  return printed.split('\n').map(one => one.trim()).filter(one => /^\/[^\n]*\/\.swarm\/[\w.-]+$/.test(one)).pop()
+}
+
+/** The run `.swarm/current` names as a folder, for a host that hands back no output: undefined when there is none. */
+async function pointedRunDir($: EngineInterface): Promise<string | undefined> {
+  const name = await pointedRun($)
+  return name !== undefined && /^[\w.-]+$/.test(name) ? `${await swarmRoot($)}/${name}` : undefined
+}
+
 async function initNotes($: EngineInterface, dir?: string): Promise<string[]> {
   const notes = sawSwarmCommand
     ? []
@@ -2561,7 +2572,7 @@ async function refresh($: EngineInterface): Promise<void> {
     const planStanding = (state.milestones ?? []).some(m => m.stage === 'started')
     const wakeTriggerOf = (post: Post) => wakesCoordinator({
       on: 'post', post, consult: state.members[post.agent]?.consult === '1', ceiling: Boolean(state.members[post.agent]?.ceiling),
-      plan: planStanding, successor: hasSuccessor(post.agent, state.members),
+      plan: planStanding, successor: availableToAct(post.agent, state.members),
       rejects_ready: rejectsWakeable(post, state.members), policy: wakePolicy,
     })
     const unread = allUnread.filter(post => wakeTriggerOf(post) !== null)
@@ -4504,7 +4515,10 @@ async function boardCallsRan<R extends ToolCallResult>($: EngineInterface, agent
     // Every wake of the coordinator re-reads its whole conversation, so a run started in a long one pays for
     // that history on each of them. Said once, when the run is made, while starting elsewhere is still cheap.
     if (agentId === undefined && calls.some(c => c.action === 'init') && result.deny === undefined && result.isError === undefined) {
-      result = { ...result, context: [...(result.context ?? []), ...await initNotes($, calls.find(c => c.action === 'init')?.dir)] }
+      // The run folder `init` made, not the `.swarm` parent it was handed: the note reads that run's own policy off its
+      // roster, and a host that hands back no output leaves the pointer `init` moved as the only word on it.
+      const madeRun = madeRunIn(stdout) ?? await pointedRunDir($)
+      result = { ...result, context: [...(result.context ?? []), ...await initNotes($, madeRun)] }
     }
   } catch (error) {
     // A failure here leaves the command's own result as it was, and says what was not followed up.

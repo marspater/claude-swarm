@@ -2038,6 +2038,17 @@
   {"counts": null, "detail": "tools=Read:0:10"},
   {"counts": null, "detail": "tools=a b:1:1"}
  ],
+ "available": [
+  {"name": "w", "members": {"w": {}, "w2": {"id": "w2-1"}}, "expect": true},
+  {"name": "w", "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1"}}, "expect": true},
+  {"name": "w", "members": {"w": {"killed": "1"}, "w2": {"id": "w2-1"}}, "expect": false},
+  {"name": "w", "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1", "milestone_held": "1"}}, "expect": false},
+  {"name": "w", "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1", "wake_claim": {"seq": 1, "attempts": 3, "until": 0}}}, "expect": false},
+  {"name": "w", "members": {"w": {"id": "w-1", "wake_claim": {"seq": 1, "attempts": 2, "until": 0}}}, "expect": true},
+  {"name": "w", "members": {"w": {"id": "w-1", "paused": "budget spent"}}, "expect": false},
+  {"name": "w", "members": {"w": {"id": "w-1", "ceiling": "1"}}, "expect": false},
+  {"name": "w", "members": {"w2": {"id": "w2-1"}}, "expect": false}
+ ],
  "peeked": [
   {"through": 12, "new": 2, "remaining": 0, "line": "peeked through=12 new=2 remaining=0"},
   {"through": 12, "new": 0, "remaining": 0, "line": "peeked through=12 new=0 remaining=0"},

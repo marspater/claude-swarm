@@ -241,25 +241,29 @@ function turnEndWake(occasion: Extract<WakeOccasion, { on: 'turn-end' }>): strin
   return occasion.handback ? 'member' : null
 }
 
+/** How many failed deliveries a member's wake claim takes before `claim` refuses it (board.py `WAKE_ATTEMPTS`). */
+const WAKE_ATTEMPTS = 3
+
+/** Whether MEMBER can be given another step now (board.py `can_receive_turn`). */
+function canReceiveTurn(member: Roster[string] | undefined): boolean {
+  if (member === undefined) return false
+  if (member.killed || member.ceiling || member.paused || member.milestone_held === '1') return false
+  return (member.wake_claim?.attempts ?? 0) < WAKE_ATTEMPTS
+}
+
 /**
- * Whether a member registered in NAME's place can take a turn: a retired member's successor down `replaced_by`, itself
- * not retired or paused and under its ceiling. Mirrors board.py `successor` and `can_take_a_turn`; it is the occasion's
- * `successor` field, who carries what a READY leaves uncovered.
+ * Whether a wake for NAME's piece reaches somebody (board.py `available_to_act`): the member registered in its place
+ * when there is one, else NAME itself, and only while that one can receive a turn. It is the occasion's `successor`
+ * field: who carries what a READY leaves uncovered, and so which READY leaves the coordinator asleep.
  */
-export function hasSuccessor(name: string, members: Roster): boolean {
+export function availableToAct(name: string, members: Roster): boolean {
   const seen = new Set<string>()
   let at = name
   for (let next = members[at]?.replaced_by; members[at]?.killed && next && !seen.has(at); next = members[at]?.replaced_by) {
     seen.add(at)
     at = next
   }
-  const member = at === name ? undefined : members[at]
-  return member !== undefined && canTakeATurn(member)
-}
-
-/** Whether MEMBER can be woken and given another step (board.py `can_take_a_turn`). */
-function canTakeATurn(member: Roster[string]): boolean {
-  return !member.killed && !member.ceiling && !member.paused && member.milestone_held !== '1'
+  return canReceiveTurn(members[at])
 }
 
 /**
@@ -268,7 +272,7 @@ function canTakeATurn(member: Roster[string]): boolean {
  */
 export function rejectsWakeable(post: PostOccasion['post'], members: Roster): boolean {
   const rejects = post.rejects ?? []
-  return rejects.length > 0 && rejects.every(name => members[name] !== undefined && hasSuccessor(name, members))
+  return rejects.length > 0 && rejects.every(name => members[name] !== undefined && availableToAct(name, members))
 }
 
 /** Whether OCCASION wakes the coordinator, and under what trigger, or null. Mirrors board.py wakes_coordinator. */

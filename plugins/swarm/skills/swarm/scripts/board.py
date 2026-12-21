@@ -1335,9 +1335,10 @@ def turn_end_wake(occasion, policy):
     return "member" if occasion.get("handback") else None
 
 
-def ready_to_accept(d):
-    """The candidate id on verification.json if it is ready to accept right now, else None."""
-    table = table_of(d)
+def ready_to_accept(d, table=None):
+    """The candidate id on verification.json (TABLE, when the caller already read it) if it is ready to accept right
+    now, else None."""
+    table = table_of(d) if table is None else table
     if not table or table.get("accepted") or table.get("partial") or not table.get("verified_by"):
         return None
     check = table.get("check")
@@ -3078,27 +3079,38 @@ def successor(name, members):
     return name
 
 
-def can_take_a_turn(member):
-    """Whether MEMBER can be woken and given another step: registered, not retired or paused, under its ceiling, and
-    not held for a milestone that has not started (`runnable` refuses to start such a one)."""
+def can_receive_turn(member):
+    """Whether MEMBER can be given another step now: registered, not retired or paused, under its ceiling, not held for
+    a milestone that has not started (`runnable` refuses to start such a one), and not out of wake attempts (`claim`
+    stamps no further claim on a member that has had `WAKE_ATTEMPTS` until `retry` or a delivery clears them).
+
+    One predicate for both sides of a wake: a READY leaves the coordinator asleep while somebody can act on it, and a
+    FAIL keeps it awake while nobody can."""
     if not isinstance(member, dict):
         return False
-    if member.get("milestone_held") == "1":
+    if member.get("milestone_held") == "1" or member.get("killed") or member.get("ceiling") or member.get("paused"):
         return False
-    return not member.get("killed") and not member.get("ceiling") and not member.get("paused")
+    claim = member.get("wake_claim")
+    return not isinstance(claim, dict) or claim.get("attempts", 0) < WAKE_ATTEMPTS
+
+
+def available_to_act(name, members):
+    """Whether a wake for NAME's piece reaches somebody: the member registered in its place when there is one, else
+    NAME itself, and only while that one can receive a turn."""
+    return can_receive_turn(members.get(successor(name, members)))
 
 
 def rejects_ready(post, members):
     """Whether every worker POST rejects can be woken with it: a verdict is their own wake only when it lands, and a
-    worker at its ceiling, paused, retired, held for a milestone or with no successor to take its place cannot act on
-    one. Fail-closed: a name the board cannot read wakes the coordinator."""
+    worker at its ceiling, paused, retired, held for a milestone or with nobody to take its place cannot act on one.
+    Fail-closed: a name the board cannot read wakes the coordinator."""
     rejects = post.get("rejects")
     if not isinstance(rejects, list) or not rejects:
         return False
     for name in rejects:
         if not isinstance(name, str) or name not in members:
             return False
-        if not can_take_a_turn(members.get(successor(name, members))):
+        if not available_to_act(name, members):
             return False
     return True
 
@@ -3887,24 +3899,27 @@ def attention(state, posts, d=None):
          "token": g["token"], "queued": g.get("queued"), "started": g.get("started")}
         for name in open_gates(state, posts, live_only=True) for g in [members[name]["gate"]]]
     policy = policy_of(state)
-    rta = None if closed or d is None else ready_to_accept(d)
+    # One read of the candidate table: it names both the candidate waiting to be accepted and how it lands, which is
+    # what the next line says (a shared candidate is committed after the accept, an isolated one is already in).
+    cand_table = table_of(d) if not closed and d is not None else None
+    rta = None if cand_table is None else ready_to_accept(d, cand_table)
     coord_seen = (members.get(COORDINATOR) or {}).get("last_read_seq", 0)
     coord_wake = None
     wake_policy = dict(policy, accept=accept_policy(state))  # a started milestone may narrow accept; the report keeps the run's
     # What a post's wake decision reads besides the post: a milestone started is a plan the rework routes through, and
-    # a member registered in another's place is who carries the piece that one leaves uncovered — when it can turn.
+    # somebody able to act for the author — who carries the piece it leaves uncovered, whether that is a member
+    # registered in its place or the author itself when it is still live — is one wake the coordinator need not take.
     plan_standing = any(isinstance(m, dict) and m.get("stage") == "started" for m in state.get("milestones") or [])
     for post in reversed(posts):
         if post["seq"] <= coord_seen:
             break
         author = members.get(post.get("agent")) or {}
-        handed = members.get(successor(post["agent"], members)) if post.get("agent") in members else None
         trig = wakes_coordinator({
             "on": "post", "post": post,
             "consult": author.get("consult") == "1",
             "ceiling": bool(author.get("ceiling")),
             "plan": plan_standing,
-            "successor": handed is not None and handed is not author and can_take_a_turn(handed),
+            "successor": available_to_act(post.get("agent"), members),
             "rejects_ready": rejects_ready(post, members),
             "policy": wake_policy})
         if trig:
@@ -3939,7 +3954,8 @@ def attention(state, posts, d=None):
               "check": check_now, "gates": gates, "policy": policy, "ready_to_accept": rta,
               "coordinator_wake": coord_wake, "quiet": quiet, "resting": bool(rests),
               "approved": dict(state.get("approved") or {}), "closed_by": state.get("closed_by"),
-              "accept": wake_policy["accept"]}
+              "accept": wake_policy["accept"],
+              "candidate_mode": (cand_table or {}).get("mode") if rta else None}
     # The one line a wake lands as: what to do next, from the items just built (the pane and the carried page read it).
     report["next_action"] = next_action(report)
     return report
@@ -4015,14 +4031,19 @@ NEXT_ACTIONS = {
 
 
 def accept_step(report, candidate):
-    """What accepting CANDIDATE takes, from the report's effective acceptance policy and its approvals: the user's word
-    first when accepting is theirs and none is recorded for this candidate, since the verify would be refused and name
-    no step. `accept` is the stricter of the run's policy and a started milestone's (see `attention`), and a report
-    written before it existed falls back to the run's own."""
+    """What accepting CANDIDATE takes, from the report's effective acceptance policy, its approvals and how the
+    candidate lands: the user's word first when accepting is theirs and none is recorded for this candidate, since the
+    verify would be refused and name no step; then the commit a shared candidate still needs, its work lying in the
+    checkout uncommitted until it is made, where an isolated one is in the checkout once accepted. `accept` is the
+    stricter of the run's policy and a started milestone's (see `attention`), and a report written before the mode
+    existed falls back to the run's own wording."""
     asked = report.get("accept", (report.get("policy") or {}).get("accept"))
     approved = report.get("approved") if isinstance(report.get("approved"), dict) else {}
     if asked == "user" and approved.get("accept") != candidate:
         return "ask the user to approve candidate %s with /swarm-approve accept, then accept it" % candidate
+    if report.get("candidate_mode") == "shared":
+        return ("accept candidate %s with verify, then commit it by the command its accept prints: a shared candidate "
+                "lands on that commit" % candidate)
     return "accept candidate %s with verify, then report it landed" % candidate
 
 

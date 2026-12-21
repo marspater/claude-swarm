@@ -13,7 +13,12 @@ function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; w
     inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
   } }
   const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [{ agent: 'coordinator', to: ['inv1'], text: '@inv1 BRIEF' }]
-  const { seen, answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state) })
+  // The pointer `init` moves, which names the run it made, and its roster alone: a read of the `.swarm` folder itself
+  // finds none, as on disk. The long-conversation note reads that run's own policy, not the parent's.
+  const { seen, answer, board } = owning(on, {
+    board: () => posts(...list), roster: () => JSON.stringify(state), exists: path => path.endsWith('/current'),
+    read: path => path.endsWith('/current') ? 'diet' : path === '/project/.swarm/members.json' ? '' : undefined,
+  })
   const usage = { tokens: options.tokens ?? 10_000 }
   // A read the test holds answers once it lets go: the run can change hands while a host call is in flight.
   on('session.usage', async () => {
@@ -28,6 +33,8 @@ function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; w
   const stages: { stage: string; why?: string; held?: number; least?: number; failure?: string; stopped?: boolean }[] = []
   const marks: string[] = []
   on('process.run', (_, e) => {
+    // `init` prints the folder it made, as the board does: the note reads that run's own policy off its roster.
+    if (e.argv[3] === 'init') return answer('/project/.swarm/diet\n')
     if (e.argv[3] === 'attention') {
       return answer(JSON.stringify({ items: [], members: {}, ...(options.quiet ? { quiet: { key: '2::', waiting_on: [] } } : {}) }))
     }
