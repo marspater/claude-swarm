@@ -9653,10 +9653,14 @@ class M2BoardTests(unittest.TestCase):
         assert os.path.exists(os.path.join(d, "verification.json"))  # the plan was prepared by that READY
 
     def test_a_shared_candidate_carries_whether_its_project_has_a_commit_to_make(self):
-        d, cand = self._passed_shared("detached_checks=off")
+        d, cand = self._passed_shared("detached_checks=off accept=user")
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         att = json.loads(run(d, "attention", "--json"))
-        assert (att["candidate_mode"], att["repository"]) == ("shared", True), att
-        assert att["next_action"]["text"].startswith("accept candidate %s with verify, then commit it" % cand), att
+        assert att["candidate_mode"] == "shared", att
+        assert att["repository"] is True, att
+        assert att["next_action"]["kind"] == "accept", att
+        assert att["next_action"]["text"].startswith("ask the user to approve candidate %s with /swarm-approve accept, "
+                                                     "then accept it" % cand), att
         # A project with no repository has no commit for the acceptance to print, and the report says so.
         assert not board_module().project_is_repo(os.path.join(tempfile.mkdtemp(), ".swarm", "run"))
 
@@ -9676,6 +9680,31 @@ class M2BoardTests(unittest.TestCase):
             code, _, err = engine.board(d2, "approve", "accept")
             assert code != 0, (extra, err)
             assert "is not the user's" in err, (extra, err)
+
+    def test_a_pass_nobody_posts_is_no_candidate_to_accept_and_an_accepted_one_owes_its_commit(self):
+        d, cand = self._passed_shared("detached_checks=off accept=user")
+        # `verify.py test` records the pass and writes `verified_by`; `accept` still refuses without the verifier's
+        # board line, so the report must not recommend the accept either.
+        att = json.loads(run(d, "attention", "--json"))
+        assert att["ready_to_accept"] is None, att
+        assert att["commit_owed"] is None, att
+        run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
+        assert json.loads(run(d, "attention", "--json"))["ready_to_accept"] == cand
+        run(d, "approve", "accept")
+        # The user's approval of a shared candidate lands it in the checkout and leaves the commit owed: the report
+        # names that command until the commit is made, instead of reading as a run at rest.
+        att = json.loads(run(d, "attention", "--json"))
+        assert att["ready_to_accept"] is None, att
+        assert att["commit_owed"] == cand, att
+        # Neither at rest nor quiet while the commit is owed, once nothing else is left: both would let the run sleep on
+        # a candidate the checkout holds uncommitted.
+        run(d, "read", "coordinator")
+        run(d, "member", "v", "id=v-1")
+        att = json.loads(run(d, "attention", "--json"))
+        assert att["items"] == [], att
+        assert att["commit_owed"] == cand, att
+        assert att["resting"] is False, att
+        assert att["quiet"] is None, att
 
     def test_a_busy_checkout_refuses_the_accept_and_the_approval_post_wakes(self):
         d, cand = self._passed_shared("detached_checks=off accept=preapproved")
@@ -9872,6 +9901,12 @@ class M3BoardTests(unittest.TestCase):
         dispute = {"items": [{"kind": "blocked", "member": "w", "seq": 12}], "ready_to_accept": None, "quiet": None}
         assert next_action(dispute)["text"] == "unblock the wait at post #12", next_action(dispute)
         assert next_action({"items": [{"kind": "heavy", "member": "w", "seq": 0}], "ready_to_accept": None, "quiet": None})["kind"] == "none"
+        # An accepted shared candidate is not a rest until its commit is made: the step names it, and only then nothing.
+        owed = {"items": [], "ready_to_accept": None, "quiet": None, "commit_owed": "c0ffee"}
+        assert next_action(owed) == {"kind": "commit", "member": "coordinator", "seq": 0,
+                                     "text": "commit the accepted candidate c0ffee by the command its acceptance printed: "
+                                             "the checkout holds it uncommitted until then"}
+        assert next_action(dict(owed, commit_owed=None))["kind"] == "none"
         paused = next_action({"items": [{"kind": "paused", "member": "coordinator", "seq": 0}], "ready_to_accept": None, "quiet": None})
         assert paused["text"] == "settle why the run is paused and resume it (@coordinator)", paused
         assert next_action({"items": [{"kind": "unknown-kind", "member": "w", "seq": 0}], "ready_to_accept": None, "quiet": None})["kind"] == "unknown-kind"
@@ -10026,7 +10061,8 @@ class M3BoardTests(unittest.TestCase):
         with open(os.path.join(d, "events.jsonl"), encoding="utf-8") as f:
             lines = [json.loads(line) for line in f if line.strip()]
         assert [line["kind"] for line in lines] == ["wake-suppressed"], lines
-        assert (lines[0]["seq"], lines[0]["why"]) == (4, "owned-fail"), lines
+        assert lines[0]["seq"] == 4, lines
+        assert lines[0]["why"] == "owned-fail", lines
 
     def test_the_suppression_ledger_keeps_one_key_a_decision_and_catches_up(self):
         board = board_module()

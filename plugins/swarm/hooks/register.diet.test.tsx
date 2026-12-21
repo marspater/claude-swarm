@@ -126,6 +126,45 @@ test('compaction #2c: a refusal the host gave because a turn began is no ask nev
   expect(run.stages.map(line => line.why)).not.toContain('the host never settled the compaction it was asked for')
 })
 
+test('compaction #2d: a settle window belongs to the ask it was armed for, not to a tries figure a refusal gave back', async ($, on) => {
+  // A refusal for a running turn gives its `tries` back, so the next ask carries the number the refused one had. The
+  // window the refused ask left behind must not drop that next ask: it belongs to the ask it was armed for.
+  const pending: (() => void)[] = []
+  const run = dietRun(on, {
+    tokens: 190_000,
+    compact: () => new Promise<void>((_, reject) => {
+      pending.push(() => reject(new Error('a turn is running')))
+    }),
+  })
+  await settle(run.clock, $)
+  expect(run.compactions.length).toBe(1)
+  await $.turn.start({ text: 'coord turn', turnId: 'ct-0' })
+  pending[0]?.()
+  await run.clock.advance(10)
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId: 'ct-0' })
+  await run.clock.advance(2000)
+  expect(run.compactions.length).toBe(2)  // asked again at the next idle point
+  // The refused ask's window closes at about a minute before the standing ask's: it was answered, so it says nothing
+  // about the one still waiting, and nothing is asked again on its account.
+  await run.clock.advance(118_000)
+  expect(run.compactions.length).toBe(2)
+  // The standing ask's own window closes: dropped, and made again. One ask per window, and no wedge from one of them.
+  await run.clock.advance(4000)
+  expect(run.compactions.length).toBe(3)
+  expect(run.stages.map(line => line.why)).not.toContain('the host never settled the compaction it was asked for')
+})
+
+test('compaction #2e: a host that refuses every ask answered them all, so it names no wedge', async ($, on) => {
+  // Refused, refused, refused: every one of the three asks came back with an answer, which is the opposite of a host
+  // that never settles one. The command route follows the third, and `COMPACTION_UNSETTLED` names nothing here.
+  const run = dietRun(on, { tokens: 190_000, compact: () => Promise.reject(new Error('not available in this session')) })
+  await settle(run.clock, $)
+  expect(run.compactions.length).toBeGreaterThanOrEqual(1)
+  for (let retry = 0; retry < 3; retry += 1) await run.clock.advance(2000)
+  expect(run.compactions.length).toBeGreaterThanOrEqual(3)
+  expect(run.stages.map(line => line.why)).not.toContain('the host never settled the compaction it was asked for')
+})
+
 test('compaction #3: a carried page names the one decision that is the coordinator\'s, from attention\'s next line', async ($, on) => {
   const run = dietRun(on)
   await settle(run.clock, $)

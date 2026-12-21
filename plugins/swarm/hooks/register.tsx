@@ -2701,6 +2701,8 @@ async function refresh($: EngineInterface): Promise<void> {
             owedCompaction = {
               epoch: sessionEpoch,
               tries: 0,
+              askSeq: 0,
+              unsettled: 0,
               isAsked: false,
               run: dir,
               turns: coordinatorTurnsEnded,
@@ -3511,7 +3513,7 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
   // Owed: nothing is carried into a prompt from here to its end (see `compactionPending`), so no page is read into a
   // conversation that is about to be thrown away.
   decided({ stage: Stage.owed, held, least, ...(pendingWhy ? { why: pendingWhy } : {}) })
-  owedCompaction = { epoch: sessionEpoch, tries: 0, isAsked: false, run: dir, turns: coordinatorTurnsEnded, instructions: runCompact(dir, snapshot?.title ?? '', $.plugin.root) }
+  owedCompaction = { epoch: sessionEpoch, tries: 0, askSeq: 0, unsettled: 0, isAsked: false, run: dir, turns: coordinatorTurnsEnded, instructions: runCompact(dir, snapshot?.title ?? '', $.plugin.root) }
   $.ui.toast(`Swarm: compacting the coordinator's conversation (about ${compact(held)} tokens). The board holds the briefs, so every later wake reads less.`)
   return true
 }
@@ -3605,7 +3607,10 @@ async function killRun($: EngineInterface, reason: string): Promise<{ text: stri
 // once the conversation has let go of that run.
 // A run's compaction carries its run and the count of coordinator turns ended when it was owed (TURNS): the idle
 // stretch that one compaction per stretch counts against.
-let owedCompaction: { epoch: number; tries: number; isAsked: boolean; run?: string; turns?: number; instructions?: string; milestone?: { accepted: string; next: string; record: string; owner: number } } | undefined
+// `askSeq` numbers the asks themselves, so a settle timer can tell the ask it armed for from a later one: a refusal
+// gives its `tries` back, and a number reused is a timer that clears the wrong ask. `unsettled` counts the asks no host
+// ever answered, which is all `COMPACTION_UNSETTLED` names: a refusal is an answer.
+let owedCompaction: { epoch: number; tries: number; askSeq: number; unsettled: number; isAsked: boolean; stalled?: boolean; run?: string; turns?: number; instructions?: string; milestone?: { accepted: string; next: string; record: string; owner: number } } | undefined
 // When this run's compaction first waited for the next turn (the count of coordinator turns ended then, and the clock),
 // so it waits at most COMPACTION_DEFER_TURNS of them and COMPACTION_DEFER_MS. Cleared when it goes ahead or is moot.
 let compactionHeld: { readonly epoch: number; readonly dir: string; readonly turns: number; readonly at: number } | undefined
@@ -3642,7 +3647,7 @@ const COMPACTION_RETRY_MS = 1000
 const COMPACTION_RETRIES = 2
 /** Owes the compaction to this session; it runs once no coordinator turn is running, or at the end of the one that is. */
 function compactAfterKill($: EngineInterface): void {
-  owedCompaction = { epoch: sessionEpoch, tries: 0, isAsked: false }
+  owedCompaction = { epoch: sessionEpoch, tries: 0, askSeq: 0, unsettled: 0, isAsked: false }
   $.clock.after(0, () => compactOwed($))
 }
 type OwedCompaction = NonNullable<typeof owedCompaction>
@@ -3659,16 +3664,23 @@ function compactOwed($: EngineInterface): void {
   // and made again, which is what lets `COMPACTION_UNSETTLED` see three of them and name the wedge (CLAU-46).
   owed.isAsked = true
   owed.tries += 1
-  const ask = owed.tries
+  owed.askSeq += 1
+  const askId = owed.askSeq
   $.clock.after(COMPACTION_SETTLE_MS, () => {
-    if (owedCompaction === owed && owed.isAsked && owed.tries === ask) owed.isAsked = false
+    if (owedCompaction !== owed || !owed.isAsked || owed.askSeq !== askId) return
+    // An ask the host never settled is not a refusal: it answered nothing, so it is one more of the wedged calls
+    // `COMPACTION_UNSETTLED` names, and only those count (a rejected ask was answered).
+    owed.isAsked = false
+    owed.unsettled += 1
+    if (owed.unsettled < COMPACTION_UNSETTLED_TRIES || owed.stalled) return
+    // The third ask a host settles none of is the wedge this line exists to expose: asked, never answered, and the wake
+    // that would have carried the run's work held back for good (CLAU-46). Its own kind, never a compaction's, since no
+    // decision about the conversation was taken — the host took none.
+    owed.stalled = true
+    if (owed.run !== undefined && ownedRoster?.dir === owed.run) {
+      logEvent($, owed.run, COMPACTION_STALLED, { why: COMPACTION_UNSETTLED, attempts: owed.unsettled })
+    }
   })
-  // The third ask a host settles none of is the wedge this line exists to expose: asked, never answered, and the wake
-  // that would have carried the run's work held back for good (CLAU-46). Its own kind, never a compaction's, since no
-  // decision about the conversation was taken — the host took none.
-  if (ask === COMPACTION_UNSETTLED_TRIES && owed.run !== undefined && ownedRoster?.dir === owed.run) {
-    logEvent($, owed.run, COMPACTION_STALLED, { why: COMPACTION_UNSETTLED, attempts: ask })
-  }
   const instructions = owed.instructions ?? KILL_COMPACT
   if (commandRoute === owed.epoch) {
     void compactByCommand($, owed, instructions)
@@ -6505,7 +6517,7 @@ export const register: Register = on => {
           // The turn a kill landed in owes its compaction from here on; it is asked for once the host has ended the turn.
           if (isKillTurn) {
             isKillTurn = false
-            owedCompaction = { epoch: sessionEpoch, tries: 0, isAsked: false }
+            owedCompaction = { epoch: sessionEpoch, tries: 0, askSeq: 0, unsettled: 0, isAsked: false }
           }
           if (sEpoch === sessionEpoch) {
             const pin = advisorPins

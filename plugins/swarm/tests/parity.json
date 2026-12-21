@@ -2055,7 +2055,11 @@
   {"name": "w", "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1", "wake_claim": {"seq": 1, "attempts": 2, "until": 0}}}, "expect": true},
   {"name": "w", "members": {"w": {"id": "w-1", "paused": "budget spent"}}, "expect": false},
   {"name": "w", "members": {"w": {"id": "w-1", "ceiling": "1"}}, "expect": false},
-  {"name": "w", "members": {"w2": {"id": "w2-1"}}, "expect": false}
+  {"name": "w", "members": {"w2": {"id": "w2-1"}}, "expect": false},
+  {"name": "w", "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1", "told": {"times": 3, "seq": 5, "at": 0}}}, "expect": false},
+  {"name": "w", "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1", "last_read_seq": 4, "told": {"times": 3, "seq": 5, "at": 0}}}, "expect": false},
+  {"name": "w", "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1", "last_read_seq": 5, "told": {"times": 3, "seq": 5, "at": 0}}}, "expect": true},
+  {"name": "w", "members": {"w": {"killed": "1", "replaced_by": "w2"}, "w2": {"id": "w2-1", "last_read_seq": 4, "told": {"times": 2, "seq": 5, "at": 0}}}, "expect": true}
  ],
  "rejects_ready": [
   {"rejects": ["w"], "members": {"w": {"id": "w-1"}}, "expect": true},

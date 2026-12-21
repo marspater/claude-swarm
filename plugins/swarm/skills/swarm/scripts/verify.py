@@ -27,7 +27,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import GIT_ENV_STRIP, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import COORDINATOR, FAILING, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, planned, private, readiness, route_of, save, shown, unfenced, withdrawn_in, writes
+from board import COORDINATOR, FAILING, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_cutoff, verdict_word, verified_post, dependencies, latest_reports, ledger, load, load_state, planned, private, readiness, route_of, save, shown, unfenced, withdrawn_in, writes
 
 RUN_CLOSED = "the run is closed"
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
@@ -4747,28 +4747,13 @@ def _accept_locked(run, project, identifier):
         raise ValueError(f"accept is the user's under this run's policy: tell them candidate {identifier} passed; "
                          f"they approve it by typing /swarm-approve accept")
     verifier = candidate["verified_by"]
-    expected_line = f"VERIFIED {identifier} {candidate.get('commit') or candidate.get('digest')}"
-    latest_input_seq = max((seq for seq, _ in candidate["inputs"].values()), default=0)
-    latest_rejection_seq = max(
-        (
-            p["seq"]
-            for p in posts
-            if verdict_word(p, state["members"]) in {"NOT PASSED", "NOT VERIFIED"}
-            and p.get("candidate") in (None, identifier)  # a late verdict on a candidate this one replaced
-        ),
-        default=0,
-    )
-    cutoff_seq = max(latest_input_seq, latest_rejection_seq)
-    # A verdict action's pass records the candidate and its commit or digest; an older post carried them as its line.
-    if not any(
-        p["seq"] > cutoff_seq
-        and p["agent"] == verifier
-        and verdict_word(p, state["members"]) == "VERIFIED"
-        and ((p.get("candidate"), p.get("digest")) == (identifier, candidate.get("commit") or candidate.get("digest"))
-             if "outcome" in p else re.search(rf"(?<!\w){re.escape(expected_line)}(?!\w)", p["text"].split("\n")[0]))
-        for p in posts
-    ):
-        raise ValueError(f"@{verifier} has not posted {expected_line} on the board")
+    # One reader for the pass `accept` takes, that `attention` recommends and that this refuses without: a `test` that
+    # passed writes `verified_by` before the verifier posts anything, and the post is what lands it.
+    if not verified_post(identifier, verifier, posts, candidate.get("commit") or candidate.get("digest"),
+                         verdict_cutoff(identifier, candidate["inputs"], posts, state["members"]),
+                         state["members"]):
+        raise ValueError(f"@{verifier} has not posted VERIFIED {identifier} "
+                         f"{candidate.get('commit') or candidate.get('digest')} on the board")
     guidance = None
     if candidate["mode"] == "isolated":
         # A candidate built on a named base is accepted from whatever branch sits on that base, not from the

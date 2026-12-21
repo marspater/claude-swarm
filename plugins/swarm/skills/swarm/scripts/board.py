@@ -1364,9 +1364,11 @@ def turn_end_wake(occasion, policy):
     return "member" if occasion.get("handback") else None
 
 
-def ready_to_accept(d, table=None):
+def ready_to_accept(d, posts, members, table=None):
     """The candidate id on verification.json (TABLE, when the caller already read it) if it is ready to accept right
-    now, else None."""
+    now, else None. A pass recorded by `verify.py test` is not yet one to act on: `accept` takes the verifier's VERIFIED
+    post beside it, so POSTS (and MEMBERS, to read an older post's author) must show one — the reader `accept` itself
+    refuses without, never a looser one."""
     table = table_of(d) if table is None else table
     if not table or table.get("accepted") or table.get("partial") or not table.get("verified_by"):
         return None
@@ -1375,6 +1377,9 @@ def ready_to_accept(d, table=None):
         return None
     cand = table.get("candidate")
     if not isinstance(cand, str) or stale_pass(d, table) is not None:
+        return None
+    if not verified_post(cand, table["verified_by"], posts, table.get("commit") or table.get("digest"),
+                         verdict_cutoff(cand, table.get("inputs"), posts, members), members):
         return None
     return cand
 
@@ -3123,6 +3128,9 @@ def can_receive_turn(member, name=None, startable=()):
     `unstarted` items `attention` builds, from `runnable`) means nothing would run on a wake delivered to it, so being
     registered is not enough. One already started keeps taking turns whatever its dependencies say.
 
+    Told `WAKE_ATTEMPTS` times with what it was told still unread, a member is no route either (`ignored`): the wake
+    reached nothing, whatever its agent id says.
+
     One predicate for both sides of a wake: a READY leaves the coordinator asleep while somebody can act on it, and a
     FAIL keeps it awake while nobody can."""
     if not isinstance(member, dict):
@@ -3130,6 +3138,9 @@ def can_receive_turn(member, name=None, startable=()):
     if member.get("milestone_held") == "1" or member.get("killed") or member.get("ceiling") or member.get("paused"):
         return False
     if "id" not in member and (name is None or name not in startable):
+        return False
+    told = member.get("told")
+    if isinstance(told, dict) and told.get("times", 0) >= WAKE_ATTEMPTS and told.get("seq", 0) > member.get("last_read_seq", 0):
         return False
     claim = member.get("wake_claim")
     if not isinstance(claim, dict):
@@ -3496,6 +3507,33 @@ def verdict_word(post, members):
             "rejects" in post or post.get("rules") or members.get(post["agent"], {}).get("role") == "verifier"):
         return word[1]
     return None
+
+
+def verdict_cutoff(identifier, inputs, posts, members):
+    """The newest post a verdict on CANDIDATE IDENTIFIER must follow to count: its last input, or the last NOT PASSED
+    or NOT VERIFIED on it (a rework was asked for after the inputs) — what `accept` reads and what the instruction to
+    accept one waits for."""
+    latest_input = max([seq for seq in (inputs or {}).values() if isinstance(seq, int)] or [0])
+    latest_rejection = max([post["seq"] for post in posts
+                            if verdict_word(post, members) in ("NOT PASSED", "NOT VERIFIED")
+                            and post.get("candidate") in (None, identifier)] or [0])
+    return max(latest_input, latest_rejection)
+
+
+def verified_post(identifier, verifier, posts, digest, after, members):
+    """Whether VERIFIER has posted its VERIFIED line for CANDIDATE IDENTIFIER (its commit or DIGEST) after post AFTER:
+    what `accept` takes beside `verified_by`, and what an instruction to accept one has to wait for. A verdict action's
+    post records the candidate and its digest; an older one carried them as the first line of its text."""
+    expected = "VERIFIED %s %s" % (identifier, digest)
+    for post in posts:
+        if post["seq"] <= after or post.get("agent") != verifier or verdict_word(post, members) != "VERIFIED":
+            continue
+        if "outcome" in post:
+            if (post.get("candidate"), post.get("digest")) == (identifier, digest):
+                return True
+        elif re.search(r"(?<!\w)%s(?!\w)" % re.escape(expected), post["text"].split("\n")[0]):
+            return True
+    return False
 
 
 def one_of(value, allowed, what):
@@ -4047,7 +4085,7 @@ def attention(state, posts, d=None):
     # One read of the candidate table: it names both the candidate waiting to be accepted and how it lands, which is
     # what the next line says (a shared candidate is committed after the accept, an isolated one is already in).
     cand_table = table_of(d) if not closed and d is not None else None
-    rta = None if cand_table is None else ready_to_accept(d, cand_table)
+    rta = None if cand_table is None else ready_to_accept(d, posts, members, cand_table)
     coord_seen = (members.get(COORDINATOR) or {}).get("last_read_seq", 0)
     coord_wake = None
     wake_policy = dict(policy, accept=accept_policy(state))  # a started milestone may narrow accept; the report keeps the run's
@@ -4085,12 +4123,17 @@ def attention(state, posts, d=None):
     # follow-up: it waits on the user, and no wake unblocks that. Seen 2026-12-07: an idle wake cost 59k tokens.
     # Its own landing posts are no follow-up (unread, they are an item), and an item that asks nothing of anyone keeps
     # no run awake: either cost the idle wake this rule removes (seen 2026-12-10, on every accept=user landing).
-    rests = not [item for item in items if item["kind"] not in INFORMATIONAL] and resting(d, state, posts)
+    # A shared candidate's acceptance lands in the checkout uncommitted: `land` posted the command, and until the commit
+    # is made the run is neither at rest nor quiet — the next line names the commit rather than a run asleep on it.
+    commit_owed = (cand_table or {}).get("candidate") if (
+        isinstance(cand_table, dict) and cand_table.get("accepted") and not cand_table.get("landed")
+        and cand_table.get("mode") == "shared") else None
+    rests = not commit_owed and not [item for item in items if item["kind"] not in INFORMATIONAL] and resting(d, state, posts)
     # A run nothing is left to do in, every member's report on the board, is done too though nothing landed: the idle
     # wake would ask its coordinator to find work there is none of. Seen 2026-12-19: two seconds after the last
     # investigator's report, a wake ran `board pause` and nothing else.
     done = idle_complete(state, posts, items, bool(landed_commit(candidate)))
-    if (closed or state.get("paused") or rta is not None or has_claim or bool(gates) or rests or done
+    if (closed or state.get("paused") or rta is not None or has_claim or bool(gates) or rests or done or commit_owed
             or (d is not None and (waiter_running(d) or checks_running(d)
                                    or any(gate_waiter_running(d, n) for n, m in members.items()
                                           if n != COORDINATOR and isinstance(m, dict) and not m.get("killed"))
@@ -4108,6 +4151,7 @@ def attention(state, posts, d=None):
               "coordinator_wake": coord_wake, "quiet": quiet, "resting": bool(rests),
               "approved": dict(state.get("approved") or {}), "closed_by": state.get("closed_by"),
               "accept": wake_policy["accept"],
+              "commit_owed": commit_owed,
               "candidate_mode": (cand_table or {}).get("mode") if rta else None,
               # Whether a shared candidate's commit exists to be made: a project that is no Git repository lands it
               # another way, so the step below must not promise one.
@@ -4216,6 +4260,11 @@ def next_action(report):
         return {"kind": "accept", "member": COORDINATOR, "seq": 0, "text": accept_step(report, ready)}
     item = next((one for one in report.get("items") or [] if one.get("kind") not in INFORMATIONAL), None)
     if item is None:
+        owed = report.get("commit_owed")
+        if owed:
+            return {"kind": "commit", "member": COORDINATOR, "seq": 0,
+                    "text": "commit the accepted candidate %s by the command its acceptance printed: the checkout holds "
+                            "it uncommitted until then" % owed}
         return {"kind": "none", "member": COORDINATOR, "seq": 0, "text": "nothing needs you: the board is read and the run rests"}
     seq = item.get("seq") or 0
     who = str(item.get("member") or COORDINATOR)
@@ -7529,7 +7578,7 @@ def main(argv):
                 eff_accept = accept_policy(state)
                 if eff_accept != "user":
                     sys.exit("accept is not the user's under this run's policy (accept=%s): nothing to approve" % eff_accept)
-                cand = ready_to_accept(d)
+                cand = ready_to_accept(d, posts, members)
                 if cand is None:
                     sys.exit("no candidate is ready to accept")
                 if len(args) > 1 and args[1] != cand:  # the user approved the candidate shown, not one that replaced it

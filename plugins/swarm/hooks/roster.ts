@@ -158,7 +158,7 @@ export function contextStop(kind: string, cap?: number): number | undefined {
 const READ_ONLY_KINDS: ReadonlySet<string> = new Set(['explorer', 'architect', 'investigator'])
 
 export type WakeOccasion =
-  | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'partial' | 'milestone' | 'rejects' | 'findings' | 'raised' | 'rulings'>; consult: boolean; ceiling?: boolean;
+  | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'partial' | 'milestone' | 'rejects' | 'findings' | 'raised' | 'rulings' | 'rulingsUnreadable'>; consult: boolean; ceiling?: boolean;
     /** A milestone started: a plan standing to route a rejected worker's rework (attention's `plan`). */
     plan?: boolean;
     /** A member registered in this post's author's place that can take a turn, and that the post reached: who carries
@@ -232,9 +232,11 @@ export function failOwned(post: PostOccasion['post'], plan: boolean | undefined,
   // A verdict nobody can act on is no wake: waking the rejected worker is the whole of its arrival only when that
   // worker can take a turn (board.py fail_owned).
   if (rejectsReady !== true) return false
+  // A rulings field nobody could read as a mapping is read as open, as the board reads it: fail closed. The marker
+  // survives parsing (`postFields`), so a malformed field is never read as a verdict that named no ruling.
+  if (post.rulingsUnreadable === true) return false
   if (post.rulings === undefined) return true  // a verdict that named no ruling has none open
-  // A rulings field nobody can read as a mapping is read as open, as the board reads it: fail closed.
-  return isRecord(post.rulings) && !Object.values(post.rulings).includes('open')
+  return !Object.values(post.rulings).includes('open')
 }
 
 function postWake(occasion: PostOccasion): string | null {
@@ -271,6 +273,10 @@ function canReceiveTurn(name: string, member: Roster[string] | undefined, starta
   if (member === undefined) return false
   if (member.killed || member.ceiling || member.paused || member.milestone_held === '1') return false
   if (!member.id && !startable.has(name)) return false
+  // Told `WAKE_ATTEMPTS` times with what it was told still unread: the wake reaches nothing, whatever its agent id
+  // says (board.py ignored). The claim ledger is the hooks' own count of refusals, this one the engine's deliveries.
+  const told = member.told
+  if (told !== undefined && told.times >= WAKE_ATTEMPTS && told.seq > member.last_read_seq) return false
   const attempts = member.wake_claim?.attempts
   return (typeof attempts === 'number' ? attempts : 0) < WAKE_ATTEMPTS
 }
@@ -954,7 +960,7 @@ export function statusOf(
 const fullCommit = (id: unknown): id is string => typeof id === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id)
 const names = (list: unknown) => Array.isArray(list) ? list.filter((name): name is string => typeof name === 'string').map(clean) : undefined
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
-type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'rulings' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'handback' | 'brief' | 'addressed' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'milestone'
+type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'rulings' | 'rulingsUnreadable' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'handback' | 'brief' | 'addressed' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'milestone'
 const isOutcome = (value: unknown): value is VerdictOutcome => typeof value === 'string' && Object.hasOwn(OUTCOME_WORDS, value)
 const isPostKind = (value: unknown): value is PostKind => typeof value === 'string' && Object.hasOwn(KIND_WORDS, value)
 const isRuling = (value: unknown): value is Ruling => RULINGS.some(ruling => ruling === value)
@@ -992,6 +998,10 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
   }
   if (isRecord(rulings)) {
     kept.rulings = Object.fromEntries(Object.entries(rulings).flatMap(([id, ruling]) => isRuling(ruling) ? [[clean(id), ruling]] : []))
+  } else if (rulings !== undefined && rulings !== null) {
+    // A field present in no shape that reads as a mapping keeps saying so: the board reads its rulings as open, and a
+    // post that lost the field would read as one that named none.
+    kept.rulingsUnreadable = true
   }
   if (isRecord(answers)) {
     kept.answers = Object.fromEntries(Object.entries(answers).flatMap(([id, answer]) =>

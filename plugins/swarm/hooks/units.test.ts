@@ -11,7 +11,7 @@ import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, fam
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, checkLabel, checkOf, contextStop, availableToAct, idleComplete, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
+import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, checkLabel, checkOf, contextStop, availableToAct, failOwned, idleComplete, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
@@ -1106,12 +1106,28 @@ test('a post keeps the fields board.py adds only in their own shape, and an exce
   expect(parsePosts(line, {})[0]).toEqual({ seq: 1, agent: 'w', text: 'READY', time: 't', to: [], revision: a, base: b })
 })
 
+test('a verdict whose rulings nobody can read keeps waking the coordinator once it is parsed', () => {
+  const raw = { agent: 'v', to: ['coordinator', 'w'], ask: false, outcome: 'fail', rejects: ['w'],
+    raised: [{ id: 'F1', evidence: 'x', cause: 'unit' }], rulings: ['open'] }
+  const kept = { agent: 'v', to: ['coordinator', 'w'], ask: false, ...postFields(raw) }
+  expect(kept.rulings).toBeUndefined()
+  expect(kept.rulingsUnreadable).toBe(true)
+  // the board reads an unreadable field as open rulings, so this FAIL is nobody's but the coordinator's
+  expect(failOwned(kept, true, true)).toBe(false)
+  // while a verdict that named no ruling at all is its rejected worker's own to settle
+  expect(failOwned({ ...kept, rulingsUnreadable: undefined }, true, true)).toBe(true)
+})
+
 test('a post keeps the question, reply, coverage, verdict and answer fields the board recorded, each in its own shape', () => {
   const verdict = { outcome: 'fail', raised: [{ id: 'F1', evidence: 'x', revision: 'r' }, { evidence: 'no id' }], rulings: { F0: 'resolved', F9: 'maybe' } }
   expect(postFields(verdict)).toEqual({ outcome: 'fail', raised: [{ id: 'F1', evidence: 'x', revision: 'r' }], rulings: { F0: 'resolved' } })
   const ready = { ask: false, re: [3, 'x', 0, 7], uncovered: ['the sheet', 2], answers: { F1: { status: 'fixed', evidence: 'e' }, F2: { status: 'later' } }, declares: ['rewrite: a.ts'] }
   expect(postFields(ready)).toEqual({ ask: false, re: [3, 7], uncovered: ['the sheet'], answers: { F1: { status: 'fixed', evidence: 'e' } }, declares: ['rewrite: a.ts'] })
-  expect(postFields({ ask: 'yes', re: 3, uncovered: 'x', outcome: 'won', raised: {}, rulings: [], answers: [], declares: 'x' })).toEqual({})
+  expect(postFields({ ask: 'yes', re: 3, uncovered: 'x', outcome: 'won', raised: {}, answers: [], declares: 'x' })).toEqual({})
+  // A rulings field in no shape that reads as a mapping keeps saying so, rather than passing for one that named none
+  expect(postFields({ rulings: [] })).toEqual({ rulingsUnreadable: true })
+  expect(postFields({ rulings: 'open' })).toEqual({ rulingsUnreadable: true })
+  expect(postFields({ rulings: null })).toEqual({})
   // the verdict icon reads the recorded outcome, not the words, once the line has gone through parsePosts
   const line = JSON.stringify({ seq: 1, agent: 'v', text: 'All good, I think', time: 't', to: [], outcome: 'fail', ask: true })
   const [post] = parsePosts(line, {})

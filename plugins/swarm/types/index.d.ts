@@ -101,6 +101,9 @@ export type Post = {
   /** The ids a verdict raises or re-raises: the findings its rejected workers owe an answer to. */
   findings?: string[]
   rulings?: Record<string, Ruling>
+  /** A `rulings` field that arrived in no shape the board reads as a mapping: kept as evidence, since the board reads
+   * such a verdict's rulings as open and the wake rules must too. */
+  rulingsUnreadable?: true
   /** A READY's answers to the open findings of its worker, and the hygiene cases it declares (`KIND: target`). */
   answers?: Record<string, FindingAnswer>
   declares?: string[]
