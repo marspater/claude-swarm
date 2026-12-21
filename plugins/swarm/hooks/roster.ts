@@ -126,6 +126,16 @@ export function acceptPolicy(state: {
   return base
 }
 
+/**
+ * How many replacements back a member is, mirroring board.py `member_generation` (tests/parity.json `generations`):
+ * 0 for one started under its own name, one more for each `replace` that made it a successor, and 0 for a roster
+ * written before 0.8.0, which has no such field.
+ */
+export function memberGeneration(member: { generation?: unknown }): number {
+  const generation = member.generation
+  return typeof generation === 'number' && Number.isInteger(generation) && generation >= 0 ? generation : 0
+}
+
 /** Tokens spent since M started. */
 export const milestoneUsed = (state: BudgetState, m: Milestone): number =>
   Math.max(0, tokensUsed(state.usage?.tokens) - (m.spent_at_start ?? 0))
@@ -823,6 +833,10 @@ export type Roster = Record<
     paused?: string
     /** The context its last model step read, as the board keeps it across a restart of the hooks. */
     held?: number
+    /** How many replacements back it is: 0 for a member started under its own name, and for a roster from before 0.8.0. */
+    generation?: number
+    /** The UTC epoch second of its last charged step: a wake over the cache's TTL after it reads its context cold. */
+    last_step_at?: number
     replaced_by?: string
     last_read_seq: number
     last_nudged_seq?: number

@@ -2087,5 +2087,17 @@
   {"through": 12, "new": 2, "remaining": 0, "line": "peeked through=12 new=2 remaining=0"},
   {"through": 12, "new": 0, "remaining": 0, "line": "peeked through=12 new=0 remaining=0"},
   {"through": 7, "new": 3, "remaining": 1, "line": "peeked through=7 new=3 remaining=1"}
+ ],
+ "generations": [
+  {"member": {"role": "worker", "last_read_seq": 0}, "expect": 0},
+  {"member": {"role": "worker", "last_read_seq": 0, "generation": 0}, "expect": 0},
+  {"member": {"role": "worker", "last_read_seq": 0, "generation": 1}, "expect": 1},
+  {"member": {"role": "worker", "last_read_seq": 0, "generation": 4}, "expect": 4},
+  {"member": {"role": "worker", "last_read_seq": 0, "generation": -1}, "expect": 0},
+  {"member": {"role": "worker", "last_read_seq": 0, "generation": "2"}, "expect": 0},
+  {"member": {"role": "worker", "last_read_seq": 0, "generation": 1.5}, "expect": 0},
+  {"member": {"role": "worker", "last_read_seq": 0, "generation": 2.0}, "expect": 2},
+  {"member": {"role": "worker", "last_read_seq": 0, "generation": true}, "expect": 0},
+  {"member": {"role": "worker", "last_read_seq": 0, "generation": null}, "expect": 0}
  ]
 }

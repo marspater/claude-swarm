@@ -2396,7 +2396,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "v", "killed=1")  # said twice changes nothing
         for change in ("role=worker", "owns=x", "id=late", "model=opus", "depends=base"):
             run(d, "member", "v", change, ok=False)
-        assert saved(d)["members"]["v"] == {"role": "verifier", "last_read_seq": 0, "killed": "1", "retired_at": 1}
+        assert saved(d)["members"]["v"] == {"role": "verifier", "last_read_seq": 0, "generation": 0, "killed": "1", "retired_at": 1}
         run(d, "member", "w", "killed=1")
         assert json.loads(run(d, "attention", "--json"))["members"]["w"]["blocked_on"] == []
 
@@ -3591,6 +3591,118 @@ class BoardRegressions(unittest.TestCase):
         with open(os.path.join(first, "members.json"), "rb") as f:
             assert f.read() == before
 
+    def test_account_keeps_the_last_step_time_of_the_member_it_charges(self):
+        d = self.init_run()
+        run(d, "member", "w", "id=agent-w")
+        run(d, "member", "v", "role=verifier", "id=agent-v")
+        before = int(time.time())
+        self.account(d, "agent-w", 10)
+        members = saved(d)["members"]
+        assert type(members["w"]["last_step_at"]) is int, members["w"]
+        assert before <= members["w"]["last_step_at"] <= int(time.time()), members["w"]
+        assert "last_step_at" not in members["v"], members["v"]
+        run(d, "account", "%064x" % 999, "coordinator", "10")
+        assert type(saved(d)["members"]["coordinator"]["last_step_at"]) is int, saved(d)["members"]["coordinator"]
+
+    def test_replace_counts_the_generations_behind_a_member(self):
+        d = self.init_run()
+        run(d, "member", "w", "id=agent-w")
+        assert saved(d)["members"]["w"]["generation"] == 0, saved(d)["members"]["w"]
+        run(d, "replace", "w", "w2")
+        assert saved(d)["members"]["w2"]["generation"] == 1, saved(d)["members"]["w2"]
+        run(d, "replace", "w2", "w3")
+        assert saved(d)["members"]["w3"]["generation"] == 2, saved(d)["members"]["w3"]
+        # A roster written before 0.8.0 records none: its first successor is still one replacement in.
+        run(d, "member", "old", "id=agent-old")
+        path = os.path.join(d, "members.json")
+        with open(path, encoding="utf-8") as f:
+            state = json.load(f)
+        del state["members"]["old"]["generation"]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        run(d, "replace", "old", "old2")
+        assert saved(d)["members"]["old2"]["generation"] == 1, saved(d)["members"]["old2"]
+
+    def test_stats_context_ledger_counts_wakes_cold_gaps_and_the_reread_tax(self):
+        sys.path.insert(0, os.path.dirname(BOARD))
+        import board  # noqa: E402
+        members = {"coordinator": {"role": "coordinator"}, "w": {"role": "worker", "id": "agent-w"}}
+        base = 1_790_000_000
+
+        def step(actor, seconds, **fields):
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime(base + seconds))
+            return {"kind": "step", "actor": actor, "time": stamp, "charged": 100, **fields}
+        log = [step("w", 0, held=50_000), step("w", 60, held=60_000), step("w", 460, held=70_000),
+               step("w", 761, held=70_000), step("w", 800, wake="advisor", held=999_999),
+               step("ghost", 900, held=10), step("coordinator", 901)]
+        ledger = board.context_ledger(members, log)
+        assert [one["member"] for one in ledger] == ["w", "coordinator"], ledger
+        row = ledger[0]
+        # The advisor answered in its own conversation and the ghost is no member of the roster: neither is a row.
+        assert (row["role"], row["wakes"], row["cold_wakes"]) == ("worker", 4, 2), row
+        assert (row["peak_held"], row["avg_held"], row["charged"], row["reread_tax"]) == (70_000, 62_500, 400, 130_000), row
+        # A member with no held context still counts its wakes, and prices no reread it cannot measure.
+        assert (ledger[1]["wakes"], ledger[1]["cold_wakes"], ledger[1]["peak_held"], ledger[1]["avg_held"],
+                ledger[1]["reread_tax"]) == (1, 0, None, None, 0), ledger[1]
+
+    def test_stats_cold_steps_come_from_the_billing_and_are_banded(self):
+        sys.path.insert(0, os.path.dirname(BOARD))
+        import board  # noqa: E402
+        members = {"w": {"role": "worker", "id": "agent-w"}}
+        base = 1_790_000_000
+
+        def step(seconds, **fields):
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime(base + seconds))
+            return {"kind": "step", "actor": "w", "time": stamp, "charged": 1_000, **fields}
+        reused = step(0, held=120_000, cache_read=110_000, cache_write=2_000)
+        warm = step(600, held=120_000, cache_read=110_000, cache_write=2_000)
+        cold = step(700, held=130_000, cache_read=500, cache_write=120_000)
+        assert board.cold_step(reused, None) is False
+        # The cache answered the context, so no gap makes the step cold.
+        assert board.cold_step(warm, 600) is False
+        # Billed as a read of almost none of its context written back whole: cold however short the gap.
+        assert board.cold_step(cold, 100) is True
+        # A step from before the counts were reported is read by its gap alone.
+        assert board.cold_step({"held": 130_000}, 400) is True
+        assert board.cold_step({"held": 130_000}, 40) is False
+        assert board.cold_step({"cache_read": 0, "cache_write": 130_000}, 400) is False  # no context held, none read
+        buckets = board.cold_steps(members, [reused, warm, cold])
+        assert [(one["band"], one["steps"], one["charged"], one["held"], one["gap"]) for one in buckets] == [
+            ("125-150K", 1, 1_000, 130_000, 100)], buckets
+        # A member's first step started its conversation: it found no cache of its own to lose.
+        assert board.cold_steps(members, [step(0, held=130_000, cache_read=0, cache_write=130_000)]) == []
+        assert board.held_band(20_000) == "0-25K", board.held_band(20_000)
+        assert board.held_band(25_000) == "25-50K", board.held_band(25_000)
+        # The top band is open, so a run that held more than it still reports the same band.
+        assert board.held_band(175_000) == board.held_band(275_162) == "175K+", board.held_band(275_162)
+        assert board.peak_held_share([{"peak_held": 10}, {"peak_held": None}, {"peak_held": 30}, {"peak_held": 20}]) == {
+            "members": 3, "p50": 20, "p75": 30, "p90": 30, "p99": 30, "max": 30}
+        assert board.peak_held_share([]) == {"members": 0, "p50": None, "p75": None, "p90": None, "p99": None, "max": None}
+
+    def test_stats_prices_the_run_per_accepted_unit_and_its_rework(self):
+        sys.path.insert(0, os.path.dirname(BOARD))
+        import board  # noqa: E402
+        # A run that planned milestones is priced per accepted one, and one that accepted none has no figure at all.
+        planned = {"milestones": [{"name": "m1", "stage": "accepted"}, {"name": "m2", "stage": "started"}]}
+        assert board.accepted_units(planned, "/nonexistent") == 1
+        assert board.accepted_units({"milestones": [{"name": "m1", "stage": "planned"}]}, "/nonexistent") == 0
+        assert board.accepted_units({}, "/nonexistent") == 0
+        d = self.init_run("st")
+        run(d, "member", "w", "id=agent-w")
+        run(d, "member", "v", "role=verifier", "id=agent-v")
+        self.account(d, "agent-w", 500)
+        fail(d, "v", ["w"], "broken")
+        with open(os.path.join(d, "verification.json"), "w", encoding="utf-8") as f:
+            json.dump({"candidate": "c1", "accepted": True}, f)
+        mine = json.loads(run(self.swarm, "stats", "--json"))["runs"][0]
+        # Every run before 0.7.0 planned none: its one landed candidate is the unit its tokens are measured against.
+        assert (mine["accepted_units"], mine["tokens_per_accepted_milestone"]) == (1, 500), mine
+        assert mine["rework_rate"] == 1.0, mine
+        assert [one["member"] for one in mine["context_ledger"]] == ["w"], mine
+        text = run(self.swarm, "stats")
+        assert "tok/mstone" in text and "context ledger" in text and "reread tax" in text, text
+        assert "peak held per member" in text and "cold steps by the context they re-read" in text, text
+
     def test_stats_counts_causes_turns_candidates_starts_waits_replacements_widenings_and_policy(self):
         d = self.init_run("st")
         run(d, "member", "w")
@@ -4713,7 +4825,9 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "brief", "policy", "wakes", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations"}, sorted(vectors)
+        for case in vectors["generations"]:  # how many replacements back a member is, read by replace and by the hooks
+            assert board.member_generation(case["member"]) == case["expect"], case
         for case in vectors["context_stop"]:
             assert board.context_stop(case["kind"], case["cap"]) == case["stop"], case
         for case in vectors["accept_policy"]:
