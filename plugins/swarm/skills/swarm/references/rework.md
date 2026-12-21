@@ -1,6 +1,6 @@
 # Rework and disputes
 
-The verifier's verdict names the defects; the owner fixes them and reports `READY` again, and you prepare a fresh candidate after the affected workers report (`verification.md`). Never re-prepare for anybody else.
+The verifier's verdict names the defects; the owner fixes them and reports `READY` again, and you prepare a fresh candidate after the affected workers report (`verification.md`). Never re-prepare for anybody else. The verdict retires the verifier that gave it and the board registers the verifier for the next candidate, held until that candidate is actionable: start it when Attention lists it as unstarted, and give the retired one no further work.
 
 ## Out of cycles
 
