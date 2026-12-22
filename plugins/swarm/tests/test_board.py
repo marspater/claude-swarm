@@ -12826,6 +12826,17 @@ class FreshVerifier(unittest.TestCase):
         assert "start_now" not in saved(d)["members"]["v-2"], saved(d)["members"]["v-2"]
         assert self._unstarted(d) == [], self._unstarted(d)
 
+    def test_a_held_successor_given_other_work_is_not_released_by_the_brief_for_it(self):
+        d, project = self._fresh()
+        fail(d, "v", ["w"], "the retry sends two fetches")
+        run(d, "member", "v-2", "owns=the parser")  # before any release: it waits for the next candidate still
+        run(d, "post", "coordinator", "--brief=v-2", stdin="@v-2 BRIEF\nCheck the parser")
+        run(d, "status")
+        assert "start_now" not in saved(d)["members"]["v-2"], saved(d)["members"]["v-2"]
+        assert self._unstarted(d) == [], self._unstarted(d)
+        run(d, "ready", "w", answers(F1=("fixed", "retry.py:4 dedupes")), stdin="fixed")
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+
     def _blocked_early(self, **record):
         """A blocked verdict on a partial candidate of @w, given while @late has not reported."""
         d, project = self._fresh()

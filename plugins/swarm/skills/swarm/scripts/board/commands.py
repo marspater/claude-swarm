@@ -2112,7 +2112,8 @@ def main(argv):
                 print(f"note: @{name} has model=inherit, which cannot be checked against family limits here", file=sys.stderr)
             if not created and not member.get("killed") and assignment_scope(previous) != assignment_scope(member):
                 member["assigned_at"] = len(posts)  # what it reported before is the old assignment's: see `assigned`
-                for release in ("start_now", "start_on"):  # onto the old work: the new has its own to wait for
+                # Its release onto the old work, or its wait for one: the new work has its own to wait for.
+                for release in ("start_now", "start_on", "after_candidate", "after_brief"):
                     member.pop(release, None)
             if (not member.get("killed") and assignment_scope(previous) != assignment_scope(member)
                     and latest_reports(posts).get(name, {}).get("kind") in {"ready", "finding"}):
