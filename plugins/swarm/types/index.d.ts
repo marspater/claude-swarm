@@ -56,7 +56,6 @@ export type Milestone = {
   stage: 'planned' | 'started' | 'accepted'
   base?: string
   spent_at_start?: number
-  started_seq?: number
   candidate?: string
   landed?: string
   spent?: number
@@ -190,20 +189,8 @@ export type Member = {
   detail: string
   /** Paused on its own token budget. */
   isPaused?: boolean
-  /** Read-only specialist or capped member that reached the context ceiling; the board wakes it no more. */
-  isHeavy?: boolean
   /** Latest written handover record number for this member. */
   handover?: number
-  /** Context ceiling marker set by `account` when the member hits its stop. */
-  ceiling?: string
-  /** Dead ends recorded on the member for its successor. */
-  dead_ends?: string[]
-  /** Milestone this member belongs to. */
-  milestone?: string
-  /** `'1'` when the member belongs to a milestone that has not started yet. */
-  milestone_held?: '1'
-  /** `'1'` when a verifier waits for a candidate's detached checks: only a candidate wakes it. */
-  checks_held?: '1'
   /** Retired on the roster, but its underlying agent is still running. */
   isZombie?: boolean
   /** The usage keys of the addresses it ran under before its current one: its spend is theirs and its current key's. */

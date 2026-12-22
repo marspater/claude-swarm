@@ -133,28 +133,6 @@ export function acceptPolicy(state: {
   return base
 }
 
-/**
- * How many replacements back a member is, mirroring board.py `member_generation` (tests/parity.json `generations`):
- * 0 for one started under its own name, one more for each `replace` that made it a successor, and 0 for a roster
- * written before 0.8.0, which has no such field.
- */
-export function memberGeneration(member: { generation?: unknown }): number {
-  const generation = member.generation
-  return typeof generation === 'number' && Number.isInteger(generation) && generation >= 0 ? generation : 0
-}
-
-/**
- * Whether waking MEMBER at NOW found its prompt cache gone, mirroring board.py `cold_wake` (tests/parity.json
- * `cold_wakes`): its last charged step is further back than the cache's TTL, so the context it holds is read again
- * whole. Read off the member record alone, never the run's debug log. A roster from before 0.8.0 has no
- * `last_step_at`, and a member that never stepped has no cache of its own to lose: neither is a cold wake.
- */
-export function coldWake(member: { last_step_at?: unknown }, now: number): boolean {
-  const last = member.last_step_at
-  if (typeof last !== 'number' || !Number.isInteger(last) || last < 1) return false
-  return now - last > CACHE_TTL_SECONDS
-}
-
 /** Tokens spent since M started. */
 export const milestoneUsed = (state: BudgetState, m: Milestone): number =>
   Math.max(0, tokensUsed(state.usage?.tokens) - (m.spent_at_start ?? 0))
@@ -411,163 +389,6 @@ export function wakesLead(occasion: LeadOccasion): LeadTrigger | null {
   return rule(occasion)
 }
 
-// Attention items `idleComplete` may see and still call a run done: the items that ask nothing of anyone, which are the
-// two that only tell of a state and the coordinator's own review of a report already on the board (board.py
-// ASKS_NOTHING). A review item is advisory, and `attention()` appends one for every member whose latest post is a
-// FINDING with no later post clearing it, so reading the plan's "no non-INFORMATIONAL item" literally would leave this
-// false on the very run it was written from.
-const ASKS_NOTHING: ReadonlySet<string> = new Set(['spend', 'heavy', 'review'])
-// The post kinds that hold a member's report in its own words, and the heading a hand-back written before 0.4.12 is
-// known by, that board holding no `ask` field (board.py REPORT_KINDS, which own_report, open_gaps and idle_complete
-// all read a member's newest statement through).
-const REPORT_KINDS: ReadonlySet<string> = new Set(['finding', 'ready', 'revise'])
-const HANDBACK_MARK = 'HAND-BACK'
-
-/** A roster entry as `idleComplete` reads it, each field kept only in its own shape. */
-type IdleMember = { readonly role?: string; readonly profile?: string; readonly writes?: string; readonly consult?: string;
-  readonly killed?: string | boolean | number; readonly ceiling?: string; readonly replaced_by?: string;
-  readonly assigned_at?: number }
-
-/** A post as `idleComplete` reads it. */
-type IdlePost = Pick<Post, 'seq' | 'agent' | 'to' | 'kind' | 'handback' | 'ask' | 'text' | 'uncovered' | 're'>
-
-const textOf = (value: unknown): string | undefined => typeof value === 'string' ? value : undefined
-// A roster flag as both sides read it, board.py's `not member.get(key)`: a hand-edited roster says `true` where the
-// board writes `"1"`, and either is the flag set (or, for `0` and `false`, not set).
-const flagOf = (value: unknown): string | boolean | number | undefined =>
-  typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number' ? value : undefined
-// The number a member's assignment last changed after, or undefined for none: a whole positive number, that and no
-// other shape (board.py assignment_start). A hand edit writes `3.0`, which is the board's 3; anything else there is
-// malformed and reads as no assignment at all rather than as a different boundary.
-const assignedAt = (value: unknown): number | undefined =>
-  typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined
-const idleMemberOf = (value: unknown): IdleMember | undefined => isRecord(value)
-  ? { role: textOf(value.role), profile: textOf(value.profile), writes: textOf(value.writes), consult: textOf(value.consult),
-    killed: flagOf(value.killed), ceiling: textOf(value.ceiling), replaced_by: textOf(value.replaced_by),
-    assigned_at: assignedAt(value.assigned_at) }
-  : undefined
-
-/** Whether MEMBER is an active writer, whose paths= keep every other member out: board.py `writes`. */
-const isWriter = (member: IdleMember): boolean =>
-  member.role === 'worker' && !member.killed && member.writes !== '0' && member.consult !== '1' &&
-  !READ_ONLY_KINDS.has(member.profile || member.role || 'worker')
-
-/** Whether STATE is at a milestone boundary, or still has a milestone started or planned: board.py has_pending_milestones. */
-const hasPendingMilestones = (state: { readonly milestone_boundary?: MilestoneBoundary | null; readonly milestones?: readonly Milestone[] }): boolean =>
-  Boolean(state.milestone_boundary) || (state.milestones ?? []).some(milestone => milestone.stage === 'started' || milestone.stage === 'planned')
-
-/** Whether POST is a member's closing words, posted on the board: its `handback` field, or its heading on a board that has no `ask`. */
-const isHandback = (post: IdlePost): boolean =>
-  post.ask === undefined ? post.text.slice(0, 80).includes(HANDBACK_MARK) : post.handback === true
-
-/** Whether POST holds a report or closing words of its own: the kinds own_report reads, or a hand-back. */
-const isStatement = (post: IdlePost): boolean => (post.kind !== undefined && REPORT_KINDS.has(post.kind)) || isHandback(post)
-
-/** POSTS since MEMBER's assignment last changed, as board.py assigned reads them. */
-const assignedTo = (member: IdleMember, posts: readonly IdlePost[]): readonly IdlePost[] => {
-  const start = member.assigned_at
-  return start === undefined ? posts : posts.filter(post => post.seq > start)
-}
-
-/** Whether a statement left nothing out: its `uncovered` field is present and empty. */
-const coversAll = (post: IdlePost | undefined): boolean => Array.isArray(post?.uncovered) && post.uncovered.length === 0
-
-/**
- * The ceiling scopes still open that no coordinator post has answered since, as board.py unaddressed_gaps reads them: a
- * member that stopped at the context ceiling leaving `uncovered` items, with no successor down its `replaced_by`
- * chain that covered them, keeps the run from being done until the coordinator answers that statement, by naming the
- * member or the post. An answered gap is no reason to keep a run awake: the coordinator is steering it.
- */
-const hasUnaddressedGap = (members: Readonly<Record<string, IdleMember>>, posts: readonly IdlePost[]): boolean =>
-  openGapStatements(members, posts).some(({ name, member, seq }) => {
-    // A gap with a statement of its own is answered by a `re` naming it or by a post naming the member. A
-    // statement-less one has no number of its own to reply to: `answerBoundary` is only the time it must come after,
-    // and the post that boundary lands on may belong to another member, so a reply to that one answers that member and
-    // not this gap (2026-12-20: `re=[2]` cleared @ab's gap by answering @cd).
-    const boundary = seq ?? answerBoundary(member, posts, name)
-    return !posts.some(post => post.agent === 'coordinator' && post.seq > boundary &&
-      (post.to.includes(name) || (seq !== undefined && (post.re ?? []).includes(seq))))
-  })
-
-/** Each ceiling scope nobody covered: the member, and the number of the statement it left the work at, if one. */
-const openGapStatements = (members: Readonly<Record<string, IdleMember>>, posts: readonly IdlePost[]): readonly { readonly name: string; readonly member: IdleMember; readonly seq: number | undefined }[] =>
-  Object.entries(members).flatMap(([name, member]) => {
-    // A verifier gives no READY, so it leaves no gap (board.py open_gaps).
-    if (!member.ceiling || member.role === 'verifier' || coveredBy(members, posts, name)) return []
-    return [{ name, member, seq: newestStatement(member, posts.filter(post => post.agent === name))?.seq }]
-  })
-
-/**
- * The number a coordinator's answer to NAME's statement-less gap must come after: NAME's newest post on MEMBER's
- * current assignment, else the change of assignment itself (board.py answer_boundary). A member that says nothing
- * about the scope has no statement to answer, so the word that set the scope answers nothing either: only a
- * coordinator post after the change is it steering this scope. A time bound only, never a post number to reply to:
- * the newest post at the change may be another member's.
- */
-const answerBoundary = (member: IdleMember, posts: readonly IdlePost[], name: string): number =>
-  assignedTo(member, posts.filter(post => post.agent === name))
-    .reduce((last, post) => Math.max(last, post.seq), member.assigned_at ?? 0)
-
-/** MEMBER's newest statement on its current assignment: what says whether its scope is finished. */
-const newestStatement = (member: IdleMember, mine: readonly IdlePost[]): IdlePost | undefined =>
-  assignedTo(member, mine).findLast(isStatement)
-
-/** Whether NAME, or a successor down its `replaced_by` chain, left nothing out at the ceiling: board.py open_gaps. */
-const coveredBy = (members: Readonly<Record<string, IdleMember>>, posts: readonly IdlePost[], at: string): boolean => {
-  const seen = new Set<string>()
-  let name = at
-  while (!seen.has(name) && members[name] !== undefined) {
-    seen.add(name)
-    const member = members[name]
-    if (member !== undefined && coversAll(newestStatement(member, posts.filter(post => post.agent === name)))) return true
-    name = member?.replaced_by ?? ''
-  }
-  return false
-}
-
-/**
- * Whether the run has nothing left to do and every member has said so: open, unlanded, no milestone pending, no
- * attention item that asks anything of anyone, at least one active member and no writer or verifier among them, and
- * each of those a report on the board since the coordinator last addressed it. Read off those fields, never off a
- * post's words. Kept apart from the board's `resting`, whose takeover by `bind --takeover` must not follow this.
- * Mirrors board.py idle_complete.
- */
-export function idleComplete(
-  state: {
-    readonly closed?: unknown
-    readonly milestone_boundary?: MilestoneBoundary | null
-    readonly milestones?: readonly Milestone[]
-    readonly members?: unknown
-  },
-  posts: readonly IdlePost[],
-  items: readonly Pick<AttentionItem, 'kind'>[],
-  landed: boolean,
-): boolean {
-  if (landed || Boolean(state.closed) || hasPendingMilestones(state)) return false
-  if (items.some(item => !ASKS_NOTHING.has(item.kind))) return false
-  const active = entriesOf(isRecord(state.members) ? state.members : undefined).flatMap(([name, raw]) => {
-    const member = name === 'coordinator' ? undefined : idleMemberOf(raw)
-    return member === undefined || member.killed ? [] : [{ name, member }]
-  })
-  if (active.length === 0 || active.some(({ member }) => isWriter(member) || member.role === 'verifier')) return false
-  // A scope left unfinished at the ceiling that nobody has picked up keeps the run from being done.
-  const roster = entriesOf(isRecord(state.members) ? state.members : undefined).flatMap(([name, raw]) => {
-    const member = idleMemberOf(raw)
-    return member === undefined ? [] : [{ name, member }]
-  })
-  if (hasUnaddressedGap(Object.fromEntries(roster.map(({ name, member }) => [name, member])), posts)) return false
-  // Its newest statement of its current assignment since the coordinator last asked it something: a follow-up posted
-  // after it is still owed, a REVISE there has withdrawn the work, and a hand-back after an older READY is the later
-  // word. An assignment change that posts no withdrawal leaves the old hand-back on the board, and it says nothing
-  // about the new scope.
-  return active.every(({ name, member }) => {
-    const asked = posts.filter(post => post.agent === 'coordinator' && post.to.includes(name))
-      .reduce((last, post) => Math.max(last, post.seq), 0)
-    const said = assignedTo(member, posts.filter(post => post.agent === name && post.seq > asked)).filter(isStatement)
-    return said.length > 0 && said[said.length - 1]?.kind !== 'revise'
-  })
-}
-
 /** Whether the run's detached checks still work (queued or running): the run is busy though no member is. */
 export const isChecking = (swarm: Pick<Swarm, 'check' | 'isClosed'>): boolean =>
   !swarm.isClosed && Boolean(swarm.check && CHECKS_WORKING.has(swarm.check.state))
@@ -644,12 +465,9 @@ export const CONTEXT_NOTE = 150_000
 export const CONTEXT_STOP = 200_000
 /** A verifier's own stop, above the four peaks measured in one run (n=4, 268k the highest): board.py VERIFIER_STOP. */
 export const VERIFIER_STOP = 300_000
-/** How long a conversation's prompt cache stays warm with no read of it, in seconds: mirrors board.py CACHE_TTL_SECONDS. */
-export const CACHE_TTL_SECONDS = 300
 /** What one model step read to answer: the context its member holds now. */
 export const heldAt = (spent: { input_tokens?: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number } | undefined) =>
   positive(spent?.input_tokens) + positive(spent?.cache_creation_input_tokens) + positive(spent?.cache_read_input_tokens)
-export const contextState = (held: number): 'ok' | 'note' | 'stop' => held >= CONTEXT_STOP ? 'stop' : held >= CONTEXT_NOTE ? 'note' : 'ok'
 // A run this far into its budget tells its members to post what they have: at the pause itself nothing more is paid for.
 export const WIND_DOWN = 0.8
 export const isWindingDown = (used: number, budget: number) => budget > 0 && used >= budget * WIND_DOWN
@@ -877,7 +695,6 @@ export type Roster = Record<
   string,
   {
     role?: string
-    backend?: string
     group?: string
     profile?: string
     writes?: string
@@ -1285,7 +1102,6 @@ export function parse(
     }
 
     const isMemberPaused = !isClosed && !member.killed && (Boolean(member.paused) || hint?.paused === true)
-    const isHeavy = !isClosed && !member.killed && hint?.heavy === true
     const isCoordinator = member.role === 'coordinator'
     const lastReport = reported.get(name)
     // A closed run names each member's outcome; an open one its state, and its last report when the state says nothing.
@@ -1305,12 +1121,7 @@ export function parse(
       status,
       detail: isClosed ? closedDetail : openDetail,
       ...(isMemberPaused ? { isPaused: true as const } : {}),
-      ...(isHeavy ? { isHeavy: true as const } : {}),
       ...(typeof member.handover === 'number' && Number.isInteger(member.handover) && member.handover > 0 ? { handover: member.handover } : {}),
-      ...(typeof member.ceiling === 'string' ? { ceiling: member.ceiling } : {}),
-      ...(typeof member.milestone === 'string' && member.milestone ? { milestone: member.milestone } : {}),
-      ...(member.milestone_held === '1' ? { milestone_held: '1' as const } : {}),
-      ...(member.checks_held === '1' ? { checks_held: '1' as const } : {}),
       ...(isZombie ? { isZombie: true as const } : {}),
       ...(Array.isArray(member.spent_as) ? { spentAs: member.spent_as.filter((key): key is string => typeof key === 'string') } : {}),
       ...(positive(member.retired_at) > 0 ? { retiredAt: Number(member.retired_at) } : {}),

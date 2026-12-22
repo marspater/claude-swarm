@@ -41,12 +41,6 @@ export const beehivePalette = {
     dark: '#fde08d',
     darkP3: 'color(display-p3 .9733 .8825 .5954)',
   },
-  waxFill: {
-    light: '#b46b46',
-    lightP3: 'color(display-p3 .6663 .4331 .3019)',
-    dark: '#c9835b',
-    darkP3: 'color(display-p3 .7489 .5259 .3836)',
-  },
   waxTrack: {
     light: '#e4ddd1',
     lightP3: 'color(display-p3 .8894 .8676 .8244)',
@@ -66,12 +60,6 @@ export const beehivePalette = {
     lightP3: 'color(display-p3 .8286 .7974 .747)',
     dark: '#453e36',
     darkP3: 'color(display-p3 .266 .2441 .2153)',
-  },
-  propolisInk: {
-    light: '#362218',
-    lightP3: 'color(display-p3 .2039 .1373 .102)',
-    dark: '#2e1d14',
-    darkP3: 'color(display-p3 .1725 .1176 .0863)',
   },
   wingBack: {
     light: '#4b8f91',
@@ -188,12 +176,6 @@ function themeVars(entries: readonly (readonly [string, PaletteToken])[]): strin
 export const statusCss = themeVars(
   (Object.entries(statusTokens) as [StatusToken, PaletteToken][]).map(([key, token]) => [`status-${key}`, token] as const),
 )
-
-/** Warm wax-hairline section divider SVG. */
-export const hairlineDivider =
-  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 1" preserveAspectRatio="none">' +
-  `<style>${themeVars([['hairline', beehivePalette.waxHairline]])}rect{fill:var(--hairline)}</style>` +
-  '<rect width="200" height="1"/></svg>'
 
 /** Wax-hairline section divider with a centered 3-cell interlocking honeycomb ornament. */
 export function hexDivider(width: number): string {

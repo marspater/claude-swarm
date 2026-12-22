@@ -620,7 +620,6 @@ def selector():
         "hooks/advisor.test.ts": ("types", "units"),
         "hooks/phases.test.ts": ("types", "units"),
         "hooks/handback.test.ts": ("types", "units"),
-        "hooks/register.test.tsx": ("types", "host", "validate"),
         "hooks/register.pane.test.tsx": ("types", "host", "validate"),
         "hooks/register.milestone.test.tsx": ("types", "host", "validate"),
         "hooks/register.guard.test.tsx": ("types", "host", "validate"),

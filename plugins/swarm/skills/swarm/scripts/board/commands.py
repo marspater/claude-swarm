@@ -2484,7 +2484,6 @@ def main(argv):
                 nxt["stage"] = "started"
                 nxt["base"] = boundary.get("landed") or state.get("start")
                 nxt["spent_at_start"] = total
-                nxt["started_seq"] = len(posts)
                 rec_rel = boundary.get("record")
                 state.pop("milestone_boundary", None)
                 if state.get("paused_by") == "milestone-boundary":
@@ -2577,7 +2576,6 @@ def main(argv):
                     if is_first:
                         entry["base"] = state["start"]
                         entry["spent_at_start"] = total
-                        entry["started_seq"] = len(posts)
                         for m_n, m_e in members.items():
                             if m_n != COORDINATOR and not m_e.get("killed") and m_e.get("role", "worker") != "verifier" and not m_e.get("milestone"):
                                 m_e["milestone"] = ms_name

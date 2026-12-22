@@ -12,8 +12,8 @@ import { BOARD_ACTIONS, MEMBER_BEE_PX, MEMBER_BEE_SIZE, hiveArt, memberBee, tool
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
-import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, DEFAULT_BUDGET, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, contextStop, availableToAct, coldWake, failOwned, idleComplete, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, memberGeneration, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
+import { beehivePalette, detailIconOf, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
+import { CONTEXT_STOP, DEFAULT_BUDGET, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, contextStop, availableToAct, failOwned, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
@@ -735,13 +735,9 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   if (parity.rulings) expect([...RULINGS]).toEqual(parity.rulings)
   if (parity.answers) expect([...ANSWER_STATUSES]).toEqual(parity.answers)
   for (const one of parity.covers ?? []) expect([one.claim, one.path, pathCovers(one.claim, one.path)]).toEqual([one.claim, one.path, one.covers])
-  // how many replacements back a member is: board.py's member_generation, read the same off a hand-edited roster
-  for (const one of parity.generations ?? []) expect([one.member, memberGeneration(one.member)]).toEqual([one.member, one.expect])
-  // whether a wake found the prompt cache gone: board.py's cold_wake, off the roster's own last step and nothing else
   for (const one of parity.budget_bound ?? []) expect([one.limits, budgetBound(one)]).toEqual([one.limits, one.expect])
   // what a run holds before anyone names a budget: board/budget.py's DEFAULT_BUDGET
   expect(DEFAULT_BUDGET).toBe(parity.new_run?.budget)
-  for (const one of parity.cold_wakes ?? []) expect([one.member, one.now, coldWake(one.member, one.now)]).toEqual([one.member, one.now, one.expect])
   if (parity.context) expect(CONTEXT_STOP).toBe(parity.context.stop)
   if (parity.latest) expect(LATEST).toEqual(parity.latest)
   // a member's last report, as board.py's journal_view labels it
@@ -781,8 +777,6 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   expect(['forged line, then the trailer: the page', trailed?.index]).toEqual(['forged line, then the trailer: the page', `a post\n${forged}\nmore of the page`.length])
   for (const one of parity.context_stop ?? []) expect([one.kind, one.cap, contextStop(one.kind, one.cap ?? undefined)]).toEqual([one.kind, one.cap, one.stop ?? undefined])
   for (const one of parity.accept_policy ?? []) expect(acceptPolicy({ policy: one.policy, milestones: one.milestones, milestone_boundary: one.boundary })).toBe(one.expect)
-  // a run with nothing left to do and every member's report on the board is done, and no idle wake is owed
-  for (const one of parity.idle_complete ?? []) expect([one.name, idleComplete(one.state, one.posts, one.items, one.landed)]).toEqual([one.name, one.expect])
 })
 
 test('a routine hand-back notice names its post first, and the closing-words file unless the post is the report itself', async () => {
@@ -1232,7 +1226,6 @@ test('a member is told of its context at 150k and a read-only one stopped at 200
   // the investigator seen live: step 14 read 147k and wrote 11k, step 20 read 195k and wrote 13k
   expect(heldAt({ input_tokens: 2, cache_creation_input_tokens: 11_332, cache_read_input_tokens: 147_269 })).toBe(158_603)
   expect([heldAt(undefined), heldAt({ input_tokens: -5, cache_read_input_tokens: Number.NaN })]).toEqual([0, 0])
-  expect([0, 149_999, 150_000, 199_999, 200_000, 290_000].map(contextState)).toEqual(['ok', 'ok', 'note', 'note', 'stop', 'stop'])
   expect([isWindingDown(2_399_999, 3_000_000), isWindingDown(2_400_000, 3_000_000), isWindingDown(5, 0)]).toEqual([false, true, false])
 })
 
@@ -1902,7 +1895,7 @@ test('motion helpers guard zero/NaN/negative inputs and produce deterministic se
   expect(seededPhase('worker-a', 'fl', 2800)).not.toBe(seededPhase('worker-a', 'hv', 2800))
 })
 
-test('beehive palette covers all 10 statusDot statuses, swarmEmblem states, semanticIcon kinds, explicit progressBar viewBox, and hairlineDivider', () => {
+test('beehive palette covers all 10 statusDot statuses, swarmEmblem states, semanticIcon kinds, and an explicit progressBar viewBox', () => {
   const allStatuses = ['coordinating', 'working', 'waiting', 'paused', 'not started', 'closed', 'killed', 'stopped', 'failed', 'unreachable'] as const
   const dots = new Map<string, string>()
   for (const status of allStatuses) {
@@ -1950,9 +1943,7 @@ test('beehive palette covers all 10 statusDot statuses, swarmEmblem states, sema
   expect(bar).toContain('class="shimmer"')
   expect(progressBar(0.4, 'accent', false, 0, NaN)).toContain('viewBox="0 0 200 6" width="200" height="6"')
 
-  // hairlineDivider & liveIndicator
-  expect(hairlineDivider).toContain('viewBox="0 0 200 1"')
-  expect(hairlineDivider).toContain('--hairline:#d5cbbd')
+  // liveIndicator
   expect(liveIndicator(250)).toContain('viewBox="0 0 16 16"')
   expect(liveIndicator(250)).toContain('@keyframes breath')
 })
