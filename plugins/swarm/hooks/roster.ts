@@ -571,6 +571,18 @@ export function budgetOf(state: { readonly limits?: Readonly<Record<string, unkn
   return positive(state.limits?.budget)
 }
 
+/** The total the user let the budget rise to by itself; 0 when they named none. */
+export const envelopeOf = (state: { readonly limits?: Readonly<Record<string, unknown>> }): number => positive(state.limits?.budget_envelope)
+
+/**
+ * What the run may spend before its budget pauses it: the budget, or the envelope above it; 0 with no budget. What is
+ * judged ahead of the board, the 80% note and an estimated halt, is judged by this. Mirrors board/budget.py `budget_bound`.
+ */
+export function budgetBound(state: { readonly limits?: Readonly<Record<string, unknown>> }): number {
+  const budget = budgetOf(state)
+  return budget && Math.max(budget, envelopeOf(state))
+}
+
 // A map read from the roster: a value that is no plain object, a string or a list, holds no entries.
 const entriesOf = <T>(value: Record<string, T> | null | undefined): [string, T][] =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? Object.entries(value) : []
@@ -1280,6 +1292,7 @@ export function parse(
     // Unread posts that owe the coordinator no turn are nothing to act on. An older board does not say: they stay.
     attention: [...(report?.items ?? []).filter(item => item.kind !== UNREAD_ITEM || report?.coordinator_wake !== null), ...zombieAttention],
     budget: budgetOf(state),
+    ...(budgetBound(state) > budgetOf(state) ? { budgetEnvelope: budgetBound(state) } : {}),
     tokens: Object.fromEntries(entriesOf(state.usage?.tokens).map(([actor, count]) => [actor, positive(count)])),
     check: checkOf(report?.check),
     gates: isClosed || !Array.isArray(report?.gates) ? [] : report.gates.filter(isRecord).flatMap(g =>

@@ -4,18 +4,18 @@ import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolC
 
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
-import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
+import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
-import { boardAnswer, boardCommand, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
+import { NO_BUDGET, type StandingBudget, boardAnswer, boardCommand, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { countRender, forgetRenders, invalidateRender, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -415,6 +415,8 @@ function forgetSpend(): void {
   windTold.clear()
   windingDown = ''
 }
+/** What a shown run may spend before it pauses, as `budgetBound` reads the roster. */
+const boundOf = (shown: Swarm): number => shown.budgetEnvelope ?? shown.budget
 /** A run whose budget was changed and is no longer near it is no longer winding down. */
 function windUp(dir: string, used: number, budget: number): void {
   if (windingDown !== dir || budget === windBudget || isWindingDown(used, budget)) return
@@ -2498,7 +2500,7 @@ async function refresh($: EngineInterface): Promise<void> {
       if (drove) ownedRoster = { dir, closed: state.closed === true, policy: state.policy, members: state.members }
       else ownedRoster = undefined
     }
-    windUp(dir, tokensUsed(state.usage?.tokens), budgetOf(state))
+    windUp(dir, tokensUsed(state.usage?.tokens), budgetBound(state))
     const agentStates = JSON.stringify(agents.map(a => [a.id, a.teammateId, a.status]))
     const progress = JSON.stringify([dir, board.length, agentStates, state.paused, state.closed,
       Object.entries(state.members).map(([name, m]) => [name, m.id, m.killed, m.last_read_seq, m.last_nudged_seq ?? 0, m.wake_claim?.attempts ?? 0, (m.wake_claim?.attempts ?? 0) >= WAKE_ATTEMPTS])])
@@ -3369,10 +3371,30 @@ const BUDGET_IS_USERS = 'Nothing changed: the budget is the user\'s to set, and 
 const BUDGET_NEEDS_PLAIN_ARGS = 'Nothing ran: set run limits with the board tool or a direct board command with literal options.'
 const SHELL_LIMIT_EXPANSION = /[$`*?\[\]{}]/
 const allowsBudgetFigure = (asked: number, plus = false) => asked === 0 ? userLiftedBudget : (plus ? userIncrements : userFigures).has(asked)
+// A run budget option and what it asks: "budget=3000000" → (no group, "3000000"), "budget_envelope=5000000" →
+// ("_envelope", "5000000"); rejects "member_budget=1" and "budget".
+// https://regex101.com/?flavor=javascript&regex=%5Ebudget%28_envelope%29%3F%3D%28.%2A%29%24&flags=gm&testString=budget%3D3000000%0Abudget_envelope%3D5000000%0Amember_budget%3D1%0Abudget
+const BUDGET_OPTION = /^budget(_envelope)?=(.*)$/s
+// The one form the board takes for an envelope. Matches "5000000"; rejects "+500000", "5e6" and "".
+// https://regex101.com/?flavor=javascript&regex=%5E%5B0-9%5D%2B%24&flags=gm&testString=5000000%0A%2B500000%0A5e6
+const PLAIN_COUNT = /^[0-9]+$/
+interface BudgetAsk { readonly isEnvelope: boolean; readonly figure: number; readonly isIncrement: boolean }
+/** An envelope's figure from its text: 0 clears it, and what is no plain count is NaN, which nobody named. */
+function envelopeFigure(text: string): number {
+  if (!text) return 0
+  return PLAIN_COUNT.test(text) ? Number(text) : NaN
+}
+/** What OPTION asks of the run's budget or of its envelope; undefined for any other option. */
+function budgetAsked(option: string): BudgetAsk | undefined {
+  const [, envelope, text] = BUDGET_OPTION.exec(option.trim()) ?? []
+  if (text === undefined) return undefined
+  if (envelope) return { isEnvelope: true, figure: envelopeFigure(text), isIncrement: false }
+  return { isEnvelope: false, figure: text === '' ? 0 : Number(text), isIncrement: text.trim().startsWith('+') }
+}
 /** The increments (`budget=+N`) a `limit` call's OPTIONS add, each once: the board applies only the last `budget=`. */
 const incrementsAsked = (options: string[]) => [...new Set(options.flatMap(option => {
-  const asked = /^budget=(.*)$/s.exec(option.trim())?.[1]
-  return asked?.trim().startsWith('+') ? [Number(asked)] : []
+  const asked = budgetAsked(option)
+  return asked?.isIncrement ? [asked.figure] : []
 }))]
 /**
  * Takes the user's word for each increment ASKED as it is used: "raise it by 500k" is one raise, not every later one
@@ -3400,13 +3422,27 @@ const mayBudget = (asked: number, standing: number, plus = false) => Number.isSa
  */
 // With --raise the board writes the figure whatever the budget is by then, so only one the user wrote passes. Without
 // it, a cut passes here and the board refuses it if, by the time it writes, it would be a raise.
-const breaksBudget = (options: string[], standing: number) => options.some(option => {
-  const asked = /^budget=(.*)$/s.exec(option.trim())?.[1]
-  if (asked === undefined) return false
-  const figure = asked === '' ? 0 : Number(asked)
-  const plus = asked.trim().startsWith('+')
-  return options.some(word => word.trim() === '--raise') ? !allowsBudgetFigure(figure, plus) : !mayBudget(figure, standing, plus)
+const breaksBudget = (options: string[], standing: StandingBudget) => options.some(option => {
+  const asked = budgetAsked(option)
+  if (!asked) return false
+  const isRaise = options.some(word => word.trim() === '--raise')
+  if (asked.isEnvelope) return !mayEnvelope(asked.figure, isRaise ? 0 : standing.envelope)
+  return isRaise ? !allowsBudgetFigure(asked.figure, asked.isIncrement) : !mayBudget(asked.figure, standing.budget, asked.isIncrement)
 })
+/** Whether the coordinator may set this envelope: none at all, one no higher than the one that stands, or a total the user wrote. */
+const mayEnvelope = (figure: number, standing: number): boolean => figure === 0 || figure <= standing || userFigures.has(figure)
+// Each envelope a text for `init` names, wherever it stands: "Sweep budget_envelope=5000000" → "5000000"; "Sweep" has none.
+// The board takes one only at the end; one elsewhere is judged too, since the two languages split words at other spaces.
+// https://regex101.com/?flavor=javascript&regex=budget_envelope%3D%28%5CS%2A%29&flags=g&testString=Sweep%20budget_envelope%3D5000000%0ASweep
+const INIT_ENVELOPE = /budget_envelope=(\S*)/g
+/** Whether a run's TITLE, options at its end included, names an envelope the user did not. */
+const breaksInitEnvelope = (title: string): boolean =>
+  Array.from(title.matchAll(INIT_ENVELOPE), found => envelopeFigure(found[1] ?? '')).some(figure => !mayEnvelope(figure, 0))
+// A word the shell still changes before the board reads it: "$T", "`t`", "{a,b}", and a glob with no space in it, "b*".
+// Rejects "Sweep", and "Why does it fail?", which is a quoted title.
+// https://regex101.com/?flavor=javascript&regex=%5B%24%60%7B%5D%7C%5E%5CS%2A%5B%2A%3F%5B%5D%5CS%2A%24&flags=gm&testString=%24T%0Ab%2A%0ASweep%0AWhy%20does%20it%20fail%3F
+const INIT_EXPANSION = /[$`{]|^\S*[*?[]\S*$/
+const INIT_NEEDS_PLAIN_ARGS = 'Nothing ran: start the run with the board tool\'s init, or a direct board command whose title and options are literal, so the token envelope it names can be read.'
 const limitOptions = (call: ParsedBoardCall) => withoutRedirects(shellWords(call.rest)).words.slice(1)
 
 const MILESTONE_NEXT_NEEDS_ABSOLUTE = 'Nothing ran: milestone --next names the run by the absolute path init printed.'
@@ -3456,7 +3492,7 @@ async function milestoneBudgetDenial($: EngineInterface, target: string | undefi
   const ms = parsed?.milestones?.find(m => m.name === mName)
   const standing = ms?.stage === 'started' ? (ms.budget ?? 0) : 0
   // Only a raise of a started milestone's budget is the user's: a new, planned or unbudgeted one is the plan's.
-  return (standing > 0 || options.includes('--raise')) && breaksBudget(options, standing) ? BUDGET_IS_USERS : undefined
+  return (standing > 0 || options.includes('--raise')) && breaksBudget(options, { ...NO_BUDGET, budget: standing }) ? BUDGET_IS_USERS : undefined
 }
 
 async function bashLimitDenial($: EngineInterface, command: string, calls: ParsedBoardCall[]): Promise<string | undefined> {
@@ -3471,8 +3507,15 @@ async function bashLimitDenial($: EngineInterface, command: string, calls: Parse
   if (hasHiddenBoardMilestone(command) && (/--(?:next|raise)|budget=/.test(command.replace(/['"\\]/g, '')) || await read($, run))) {
     return 'A milestone --next or budget change must be a plain top-level board.py <dir> milestone call.'
   }
+  if (hidesInitEnvelope(command)) return INIT_NEEDS_PLAIN_ARGS
   let hasRelative = false
   for (const call of calls) {
+    if (call.action === 'init') {
+      const words = limitOptions(call)
+      if (words.some(word => INIT_EXPANSION.test(word))) return INIT_NEEDS_PLAIN_ARGS
+      if (breaksInitEnvelope(words.join(' '))) return BUDGET_IS_USERS
+      continue
+    }
     if (call.action === 'milestone') {
       const denial = await milestoneCallDenial($, call)
       if (denial) return denial
@@ -3494,7 +3537,7 @@ async function bashLimitDenial($: EngineInterface, command: string, calls: Parse
   if (!hasRelative) return
   let denial: string | undefined
   const blocked = await blocksRelativeBoardLimit($, command, async (call, target) => {
-    const standing = target === undefined ? 0 : await standingBudget($, resolveRunDir($, target))
+    const standing = target === undefined ? NO_BUDGET : await standingBudget($, resolveRunDir($, target))
     if (!breaksBudget(limitOptions(call), standing)) return false
     denial = target === undefined ? BUDGET_NEEDS_PLAIN_ARGS : BUDGET_IS_USERS
     return true
@@ -5091,7 +5134,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
       ? 'options are key=value strings (or "--raise"), such as "budget=3000000" or "max_workers=4".'
       : 'options are key=value strings, such as "role=verifier" or "paths=src/a,src/b".' }
   }
-  let standing = 0
+  let standing: StandingBudget = NO_BUDGET
   if (action === 'limit') standing = await standingBudget($, read($, run))
   else if (action === 'milestone') {
     standing = await (async () => {
@@ -5099,19 +5142,20 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
       const raw = rDir ? await $.fs.read(`${rDir}/members.json`).catch(() => '') : ''
       try {
         const ms = (JSON.parse(raw) as { milestones?: Milestone[] }).milestones?.find(m => m.name === name)
-        return ms?.stage === 'started' ? (ms.budget ?? 0) : 0
-      } catch { return 0 }
+        return { ...NO_BUDGET, budget: ms?.stage === 'started' ? (ms.budget ?? 0) : 0 }
+      } catch { return NO_BUDGET }
     })()
   }
   // Only a raise of a started milestone's budget is the user's: a new, planned or unbudgeted one is the plan's.
-  const isMilestonePlan = action === 'milestone' && standing === 0 && !options.some(option => option.trim() === '--raise')
+  const isMilestonePlan = action === 'milestone' && standing.budget === 0 && !options.some(option => option.trim() === '--raise')
   if ((action === 'limit' || action === 'milestone') && !isMilestonePlan && breaksBudget(options, standing)) return { deny: BUDGET_IS_USERS }
+  if (action === 'init' && breaksInitEnvelope(String(e.title ?? ''))) return { deny: BUDGET_IS_USERS }
   const needsRaise = (action === 'limit' || action === 'milestone') && !isMilestonePlan && !options.some(option => option.trim() === '--raise') && options.some(option => {
-    const asked = /^budget=(.*)$/s.exec(option.trim())?.[1]
-    if (asked === undefined) return false
-    const figure = asked === '' ? 0 : Number(asked)
+    const asked = budgetAsked(option)
+    if (!asked) return false
+    if (asked.isEnvelope) return asked.figure > standing.envelope
     // An increment always raises, whatever it adds.
-    return asked.trim().startsWith('+') || figure > standing || (figure === 0 && standing > 0)
+    return asked.isIncrement || asked.figure > standing.budget || (asked.figure === 0 && standing.budget > 0)
   })
   if (e.seq !== undefined && (!Number.isSafeInteger(e.seq) || e.seq < 1)) return { deny: 'seq is a positive post number.' }
   const asked = questionArgs(e)
@@ -5533,7 +5577,7 @@ export const register: Register = on => {
         if (increments.length) {
           pendingIncrement = { amounts: increments, epoch: incrementEpoch, settled: false }
           if (typeof e.tool_use_id === 'string') pendingIncrements.set(e.tool_use_id, pendingIncrement)
-          budgetBefore = await standingBudget($, read($, run))
+          budgetBefore = (await standingBudget($, read($, run))).budget
         }
       }
       const isCoordinatorEdit = e.agentId === undefined && (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit')
@@ -5800,7 +5844,7 @@ export const register: Register = on => {
       increments.length &&
       !pendingIncrement?.settled &&
       sessionEpoch === incrementEpoch &&
-      (answer.deny !== undefined || (answer.isError && (await standingBudget($, read($, run))) === budgetBefore && sessionEpoch === incrementEpoch))
+      (answer.deny !== undefined || (answer.isError && (await standingBudget($, read($, run))).budget === budgetBefore && sessionEpoch === incrementEpoch))
     ) giveIncrements(increments)
     if (answer.deny === undefined) recordToolCall(e.agentId ?? 'coordinator', e.tool, toolResultBytes(answer))
     logRefusal($, e.agentId, e.tool, answer)
@@ -6496,15 +6540,15 @@ export const register: Register = on => {
               stepped.landed(turn, landed ?? 0, e.index)
             }
           })
-        if (snapshot && !snapshot.isClosed && at === snapshot.dir && windingDown !== snapshot.dir && isWindingDown(tokensUsed(snapshot.tokens) + delta, snapshot.budget)) {
+        if (snapshot && !snapshot.isClosed && at === snapshot.dir && windingDown !== snapshot.dir && isWindingDown(tokensUsed(snapshot.tokens) + delta, boundOf(snapshot))) {
           windingDown = snapshot.dir
-          windBudget = snapshot.budget
+          windBudget = boundOf(snapshot)
           windTold.clear()
-          notesOwed.push(`The run has spent 80% of its token budget of ${compact(snapshot.budget)} and pauses at 100%. Its members are being told to post what they have. Decide now what the rest is worth: narrow the remaining work, or ask the user about the budget before the pause.`)
+          notesOwed.push(`The run has spent 80% of its token budget of ${compact(boundOf(snapshot))}${snapshot.budgetEnvelope ? ' (the user\'s envelope)' : ''} and pauses at 100%. Its members are being told to post what they have. Decide now what the rest is worth: narrow the remaining work, or ask the user about the budget before the pause.`)
         }
-        if (snapshot && !snapshot.isClosed && at === snapshot.dir && snapshot.budget > 0 && tokensUsed(snapshot.tokens) + delta >= snapshot.budget && !halted) {
+        if (snapshot && !snapshot.isClosed && at === snapshot.dir && snapshot.budget > 0 && tokensUsed(snapshot.tokens) + delta >= boundOf(snapshot) && !halted) {
           appliedRev = ++rosterRev
-          halted = { dir: snapshot.dir, why: `paused (token budget of ${compact(snapshot.budget)} spent)`, isEstimate: true }
+          halted = { dir: snapshot.dir, why: `paused (token budget of ${compact(boundOf(snapshot))} spent)`, isEstimate: true }
         }
       }
       // Every step names the id its member ran on, consulted or not: an advisor on any of them shares that id's usage
@@ -8611,6 +8655,7 @@ export const register: Register = on => {
               {MilestoneLine($, e, { milestones: shown.milestones, boundary: shown.milestoneBoundary, compacting: Boolean(owedCompaction?.milestone), mode: 'header' })}
               {` · ${counted(shown.total ?? shown.posts.length, 'post')}`}
               {total > 0 ? ` · ${compact(total)}${shown.budget > 0 ? ` of ${compact(shown.budget)}` : ''} tokens` : ''}
+              {shown.budgetEnvelope ? ` · envelope ${compact(shown.budgetEnvelope)}` : ''}
               {!HeaderArt && shown.budget > 0 && (
                 <Text color={budgetRatio >= 0.9 ? 'error' : budgetRatio >= 0.75 ? 'warning' : undefined} dimColor={budgetRatio < 0.75}>
                   {` (${Math.round(budgetRatio * 100)}%)`}

@@ -985,12 +985,27 @@ export function hasHiddenBoardMilestone(command: string): boolean {
   return hasHiddenBoardAction(command, 'milestone', MILESTONE_WORD)
 }
 
+// Matches "init t budget_envelope=5000000"; rejects "init t budget=5000000".
+// https://regex101.com/?flavor=javascript&regex=envelope&flags=g&testString=init%20t%20budget_envelope%3D5000000%0Ainit%20t%20budget%3D5000000
+const ENVELOPE_WORD = /envelope/
+// Quotes and backslashes, taken out before a word is looked for: "budget_env'elope'=5" → "budget_envelope=5"; "a=5" is unchanged.
+// https://regex101.com/?flavor=javascript&regex=%5B%27%22%5C%5C%5D&flags=g&testString=budget_env%27elope%27%3D5%0Aa%3D5
+const QUOTING = /['"\\]/g
+// The word init alone. Matches "board.py /r init t"; rejects "initial".
+// https://regex101.com/?flavor=javascript&regex=%5Cbinit%5Cb&flags=g&testString=board.py%20%2Fr%20init%20t%0Ainitial
+const INIT_WORD = /\binit\b/
+/** Whether a command makes a run in a way that cannot be read (`$S … init …`, a wrapper, a substitution) and names an envelope. */
+export function hidesInitEnvelope(command: string): boolean {
+  return ENVELOPE_WORD.test(command.replace(QUOTING, '')) && hasHiddenBoardAction(command, 'init', INIT_WORD)
+}
+
 /**
- * Whether a command could be a board `limit` or `milestone` call, hidden or typed out, for a guard that could not run:
- * read loosely. The fallback takes a throw here for a call.
+ * Whether a command could be a board `limit` or `milestone` call, hidden or typed out, or an `init` that names an
+ * envelope, for a guard that could not run: read loosely. The fallback takes a throw here for a call.
  */
 export function mayLimit(command: string): boolean {
-  return hasHiddenBoardLimit(command) || hasHiddenBoardMilestone(command) || boardCalls(command).some(call => call.action === 'limit' || call.action === 'milestone')
+  return hidesInitEnvelope(command) || (ENVELOPE_WORD.test(command) && boardCalls(command).some(call => call.action === 'init')) ||
+    hasHiddenBoardLimit(command) || hasHiddenBoardMilestone(command) || boardCalls(command).some(call => call.action === 'limit' || call.action === 'milestone')
 }
 
 // The engine's file name part as a word of its own, read off the raw text. Matches "python3 /p/board.py /r x" and

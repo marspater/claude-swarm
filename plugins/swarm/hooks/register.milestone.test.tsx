@@ -141,6 +141,56 @@ test('the user\'s "raise it by 500k" authorises one increment and no total, and 
   expect((await bash('--raise budget=+3000000')).deny).toContain(USERS)
 })
 
+// What the run may rise to by itself is the user's word, as the budget is: at `limit` and in the title `init` is given.
+test('an envelope takes a figure the user wrote, and lowering or clearing it takes none', async ($, on) => {
+  const state = { title: 'Demo swarm', limits: { budget: '3000000', budget_envelope: '5000000' }, members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }
+  const { seen, answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: [], text: 'started' }), roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [] }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await settle(clock, $)
+  const USERS = 'the budget is the user\'s to set'
+  const PLAIN = 'Nothing ran: start the run'
+  const tool = (...options: string[]) => toolCall($, { tool: 'mcp__swarm__board', action: 'limit', options } as never)
+  const init = (title: string) => toolCall($, { tool: 'mcp__swarm__board', action: 'init', name: 'next', title } as never)
+  const bash = (command: string) => toolCall($, { tool: 'Bash', command })
+  const limit = (options: string) => bash(`python3 /p/board.py "${OWNED}" limit ${options}`)
+  const start = (title: string) => bash(`python3 /p/board.py /project/.swarm/next init ${title}`)
+  const lastLimit = () => seen.commands.findLast(command => command.startsWith('limit'))
+  const refused: readonly [string, () => ReturnType<typeof bash>, string][] = [
+    ['raise by the tool', () => tool('budget_envelope=8000000'), USERS],
+    ['raise by the tool, said so', () => tool('--raise', 'budget_envelope=8000000'), USERS],
+    ['raise in Bash', () => limit('--raise budget_envelope=8000000'), USERS],
+    ['beside a cut', () => tool('budget=2000000', 'budget_envelope=8000000'), USERS],
+    ['an increment', () => tool('--raise', 'budget_envelope=+500000'), USERS],
+    ['no plain count', () => tool('--raise', 'budget_envelope=8e6'), USERS],
+    ['a shell variable', () => limit('--raise budget_envelope=$E'), USERS],
+    ['init by the tool', () => init('Sweep budget_envelope=8000000'), USERS],
+    ['init with a policy after it', () => init('Sweep budget_envelope=8000000 gate=on'), USERS],
+    ['init in Bash', () => start('"Sweep" budget_envelope=8000000'), USERS],
+    ['init in Bash, in the quoted title', () => start("'Sweep budget_envelope=8000000'"), USERS],
+    ['init with a variable', () => start('Sweep "$E"'), PLAIN],
+    ['init with braces', () => start('{Sweep,budget_envelope}=8000000'), PLAIN],
+    ['init through a variable', () => bash('S=/p/board.py; python3 $S /project/.swarm/next init Sweep budget_env"elope"=8000000'), PLAIN],
+  ]
+  for (const [label, call, why] of refused) expect([label, (await call()).deny?.includes(why)]).toEqual([label, true])
+  expect(seen.commands.filter(command => /^(?:limit|init)\b/.test(command))).toEqual([])
+  // lowered or cleared, it lets the run spend less: nobody's word is needed, and no --raise is added
+  for (const option of ['budget_envelope=4000000', 'budget_envelope=', 'budget_envelope=0']) {
+    expect([option, (await tool(option)).deny, lastLimit()]).toEqual([option, undefined, `limit ${option}`])
+    expect([option, (await limit(option)).deny]).toEqual([option, undefined])
+  }
+  expect((await start('"Why does it fail?"')).deny).toBeUndefined()
+  // once the user has written the figure, every way takes it, and only that figure
+  await $.prompt.submit({ text: 'start with 3M, up to 8M if it needs it', origin: { kind: 'composer' }, wait: false })
+  expect([(await tool('budget_envelope=8000000')).deny, lastLimit()]).toEqual([undefined, 'limit --raise budget_envelope=8000000'])
+  expect((await limit('--raise budget_envelope=8000000')).deny).toBeUndefined()
+  expect((await tool('budget_envelope=9000000')).deny).toContain(USERS)
+  expect((await init('Sweep budget_envelope=9000000')).deny).toContain(USERS)
+  expect((await start('"Sweep" budget_envelope=8000000')).deny).toBeUndefined()
+})
+
 test('a report that quotes the frame\'s closing tag is read to the frame\'s own close, its last sentence included', async ($, on) => {
   const { posted } = handBackRun(on)
   const clock = mock.clock(on)

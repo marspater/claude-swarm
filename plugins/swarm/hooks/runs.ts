@@ -3,7 +3,7 @@ import type { EngineInterface } from 'claude-code'
 
 import { RUN, TRAILING_SLASHES, runsNamed } from './command'
 import { normalizePath, resolveRealPath } from './guard'
-import { budgetOf, tokensUsed, type Report } from './roster'
+import { budgetOf, envelopeOf, tokensUsed, type Report } from './roster'
 import { clean, clipPlain, compact, head } from './text'
 import { BOARD_READS, COMMIT_ID, PAGE, type BoardInput } from './board-tool'
 
@@ -299,17 +299,22 @@ export function headOf($: EngineInterface, checkout: string) {
     .then(answer => answer.exitCode === 0 && COMMIT_ID.test(answer.stdout.trim()) ? answer.stdout.trim() : '', () => '')
 }
 
-/** The standing budget of the run TARGET names, as its caller chose it; 0 when none is set or it cannot be read. */
-export async function standingBudget($: EngineInterface, target: Promise<string>): Promise<number> {
+/** The two run figures only the user may raise, as they stand; 0 where none is set. */
+export interface StandingBudget { readonly budget: number; readonly envelope: number }
+export const NO_BUDGET = Object.freeze({ budget: 0, envelope: 0 } as const satisfies StandingBudget)
+/** What stands in the run TARGET names, as its caller chose it; NO_BUDGET when it cannot be read. */
+export async function standingBudget($: EngineInterface, target: Promise<string>): Promise<StandingBudget> {
   const dir = await target.catch(() => '')
-  if (!dir) return 0
+  if (!dir) return NO_BUDGET
   // The board's own word, never the pane's snapshot: that is as old as the last poll, and a raise judged against it
   // could pass a figure the saved budget does not allow. A roster this cannot read stands for no budget, so only a
   // figure the user wrote passes. Seen in a test: a budget raised to 3M while the snapshot still held 1M refused a cut
   // to 2M.
   try {
-    return Number((JSON.parse(await $.fs.read(`${dir}/members.json`)) as { limits?: { budget?: string } } | null)?.limits?.budget ?? 0) || 0
+    const parsed: unknown = JSON.parse(await $.fs.read(`${dir}/members.json`))
+    const limits = isObject(parsed) && isObject(parsed.limits) ? parsed.limits : {}
+    return { budget: budgetOf({ limits }), envelope: envelopeOf({ limits }) }
   } catch {
-    return 0
+    return NO_BUDGET
   }
 }

@@ -5395,11 +5395,13 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "brief", "policy", "wakes", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound"}, sorted(vectors)
         for case in vectors["generations"]:  # how many replacements back a member is, read by replace and by the hooks
             assert board.member_generation(case["member"]) == case["expect"], case
         for case in vectors["cold_wakes"]:  # whether a wake found the prompt cache gone, off the roster field alone
             assert board.cold_wake(case["member"], case["now"]) == case["expect"], case
+        for case in vectors["budget_bound"]:  # what the run may spend before its budget pauses it, an envelope counted
+            assert board.budget_bound({"limits": case["limits"]}) == case["expect"], case
         for case in vectors["context_stop"]:
             assert board.context_stop(case["kind"], case["cap"]) == case["stop"], case
         for case in vectors["accept_policy"]:

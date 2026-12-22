@@ -11,7 +11,7 @@ import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, fam
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, checkLabel, checkOf, contextStop, availableToAct, coldWake, failOwned, idleComplete, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, memberGeneration, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
+import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, contextStop, availableToAct, coldWake, failOwned, idleComplete, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, memberGeneration, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
@@ -676,6 +676,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     ready?: { post: { agent: string; to: string[]; uncovered?: string[] }; members: Record<string, { killed?: string; replaced_by?: string; milestone_held?: string; ceiling?: string; paused?: string; depends?: string; id?: string }>; startable?: string[]; expect: boolean }[]
     rejects_ready?: { rejects: string[]; members: Record<string, { killed?: string; replaced_by?: string; milestone_held?: string; ceiling?: string; paused?: string; depends?: string; id?: string; wake_claim?: { seq: number; attempts: number; until: number } }>; startable?: string[]; expect: boolean }[]
     generations?: { member: { generation?: unknown }; expect: number }[]
+    budget_bound?: { limits: Record<string, string>; expect: number }[]
     cold_wakes?: { member: { last_step_at?: unknown }; now: number; expect: boolean }[]
     idle_complete?: {
       name: string
@@ -693,7 +694,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'generations', 'idle_complete', 'kind', 'kinds', 'latest', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'generations', 'idle_complete', 'kind', 'kinds', 'latest', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   // who a wake for a piece reaches, as the board reads it: the successor registered in its place, else the member itself
@@ -730,6 +731,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   // how many replacements back a member is: board.py's member_generation, read the same off a hand-edited roster
   for (const one of parity.generations ?? []) expect([one.member, memberGeneration(one.member)]).toEqual([one.member, one.expect])
   // whether a wake found the prompt cache gone: board.py's cold_wake, off the roster's own last step and nothing else
+  for (const one of parity.budget_bound ?? []) expect([one.limits, budgetBound(one)]).toEqual([one.limits, one.expect])
   for (const one of parity.cold_wakes ?? []) expect([one.member, one.now, coldWake(one.member, one.now)]).toEqual([one.member, one.now, one.expect])
   if (parity.context) expect(CONTEXT_STOP).toBe(parity.context.stop)
   if (parity.latest) expect(LATEST).toEqual(parity.latest)
@@ -2463,6 +2465,12 @@ test('the fallback refuses a command its readers cannot read where a run is driv
   // the default readers read a typed approve in either case
   expect(['default readers, no run', fallbackBashDenial(ENGINE_APPROVE, false, true)]).toEqual(['default readers, no run', 'approve'])
   expect(['default readers, ordinary', fallbackBashDenial('git status', true, true)]).toEqual(['default readers, ordinary', undefined])
+  // an init that names an envelope is the budget guard's to read, typed out or hidden; one that names none is not
+  for (const [command, expected] of [
+    ['python3 /p/board.py /p/.swarm/next init Sweep budget_envelope=8000000', 'limit'],
+    ['S=/p/board.py; python3 $S /p/.swarm/next init Sweep budget_envelope=8000000', 'limit'],
+    ['python3 /p/board.py /p/.swarm/next init Sweep', undefined],
+  ] as const) expect([command, fallbackBashDenial(command, true, true)]).toEqual([command, expected])
 })
 
 test('a command too long to read whole is refused by every guard, and quickly', async () => {

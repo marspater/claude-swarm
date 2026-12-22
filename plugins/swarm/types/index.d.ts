@@ -241,6 +241,8 @@ export type Swarm = {
   attentionUnavailable?: boolean
   /** The run's token budget; 0 for none. */
   budget: number
+  /** The total the user let the budget rise to by itself; absent when that is no more than the budget. */
+  budgetEnvelope?: number
   tokens: Record<string, number>
   /** The current unaccepted candidate's detached checks; null for none. Absent in a state stored by an older version. */
   check?: CandidateCheck | null
