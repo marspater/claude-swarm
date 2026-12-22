@@ -2,7 +2,7 @@
 
 Agent playbook for developing the Swarm Claude Code plugin. The plugin lives in `plugins/swarm`; run checks and commands from there unless noted.
 
-Read the relevant file in `.claude/skills/swarm-internals/references/` before editing (`testing.md`, `guards.md`, `pane.md`, `engine.md`, `verify.md`) — they own the detailed host/engine edge-case gotchas (verification lock, `owed_dispatch`, `holds_commits`, `mode_drift`, `start-checks.json`). The rules and release steps are below; `CLAUDE.md` is their short form for Claude Code, so change a rule in both.
+Read the relevant file in `.claude/skills/swarm-internals/references/` before editing (`testing.md`, `guards.md`, `pane.md`, `engine.md`, `verify.md`) — they own the detailed host/engine edge-case gotchas (verification lock, `owed_dispatch`, `holds_commits`, `mode_drift`, `start-checks.json`). `ARCHITECTURE.md` explains how the parts fit together and lists the known weak spots. The rules and release steps are below; `CLAUDE.md` is their short form for Claude Code, so change a rule in both.
 
 Use `/swarm-python` for the board, verifier, locks, persisted state, and engine tests, and `/swarm-typescript` for hooks, guards, panes, and Claude Code host integration.
 
