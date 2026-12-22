@@ -94,7 +94,7 @@ from .budget import (
 )
 from .candidate import (
     BUSY, CHECKS_RUNNING, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_PASSED, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX,
-    JSON_EXT, LIVE_CHECK, NO_RECOVERY, RERUNNABLE, ROUTE_WHY, UNPOSTED, check_of, detached_for, gate_file,
+    JSON_EXT, LIVE_CHECK, NO_RECOVERY, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
     gate_running_record, gate_waiter_running, gated_ready, held_verifiers, holding, open_gates, queued_check,
     ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured, stale_candidate_refusal,
     stale_pass, start_note, superseded_checks, table_of, verified_pass, void_pass, waiter_running, waiting_verifiers,
@@ -951,10 +951,14 @@ def main(argv):
                 # A fail rejected work nobody has reworked yet. A blocked verdict rejected none: the candidate on the
                 # table is still the one to test, so its successor starts on it as soon as its checks allow.
                 entry["after_candidate"] = after
-            elif members[old].get("start_now") == "1":
+            elif members[old].get("start_now") == "1" and "start_on" not in members[old]:
                 # The coordinator released the retired one onto the candidate that stands, and a blocked verdict
                 # rejected nothing: its successor is released onto it too, whoever is ready.
                 entry["start_now"] = "1"
+            elif after:
+                # Released onto it while it stands (`hold_checks`): one that holds only some of the workers was reviewed
+                # before the rest were ready, and is to be again.
+                entry["start_on"] = after
             members[new] = entry
             members[old]["killed"] = "1"
             members[old]["replaced_by"] = new
@@ -2107,7 +2111,8 @@ def main(argv):
                 print(f"note: @{name} has model=inherit, which cannot be checked against family limits here", file=sys.stderr)
             if not created and not member.get("killed") and assignment_scope(previous) != assignment_scope(member):
                 member["assigned_at"] = len(posts)  # what it reported before is the old assignment's: see `assigned`
-                member.pop("start_now", None)  # it was released onto the old work: the new has its own to wait for
+                for release in ("start_now", "start_on"):  # onto the old work: the new has its own to wait for
+                    member.pop(release, None)
             if (not member.get("killed") and assignment_scope(previous) != assignment_scope(member)
                     and latest_reports(posts).get(name, {}).get("kind") in {"ready", "finding"}):
                 recipients = [name] + [n for n, entry in team_of(members).items() if n != name and (
@@ -3938,9 +3943,7 @@ def main(argv):
                         candidate = json.load(f)
                 except (OSError, ValueError):
                     candidate = None
-                live = (isinstance(candidate, dict) and not candidate.get("accepted") and isinstance(candidate.get("inputs"), dict)
-                        and all(isinstance(seen, list) and seen and ready.get(n, {}).get("seq") == seen[0]
-                                for n, seen in candidate["inputs"].items()))
+                live = candidate_stands(candidate, ready)
 
                 def reviewing(name):  # answered only by a verdict after the latest request: a re-test is asked anew
                     tested = str(candidate.get("candidate")) if live else None

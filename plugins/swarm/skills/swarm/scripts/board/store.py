@@ -5,9 +5,9 @@ import os
 from common import atomic_write
 
 from .budget import allocate
-from .candidate import actionable_candidate, detached_for, holding, table_of, void_pass
+from .candidate import actionable_candidate, candidate_stands, detached_for, holding, table_of, void_pass
 from .journal import COORDINATOR, LOADED_POSTS, SHARED_LOCK, append_post, is_post, load_state, loaded_posts
-from .posts import unanswered
+from .posts import readiness, unanswered
 from .roster import CONTEXT_STOP, READ_ONLY, hold_milestones, kind_of, targets
 
 
@@ -54,6 +54,17 @@ def hold_checks(d, state):
             member.pop("after_brief", None)
             member["start_now"] = "1"
             changed = True
+        if member.get("start_on") is not None:
+            # A blocked verdict's successor, released onto that candidate alone: one reworked or superseded since is no
+            # work, and the slot waits as any verifier does.
+            stands = (isinstance(table, dict) and table.get("candidate") == member["start_on"]
+                      and candidate_stands(table, readiness(members, loaded_posts(d))))
+            if stands != (member.get("start_now") == "1"):
+                changed = True
+                if stands:
+                    member["start_now"] = "1"
+                else:
+                    member.pop("start_now", None)
         if name in waiting and name not in asked and not (candidate and candidate.get("verified_by") != name):
             if member.get("checks_held") != "1":
                 member["checks_held"] = "1"

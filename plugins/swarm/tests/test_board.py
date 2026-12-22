@@ -12825,6 +12825,43 @@ class FreshVerifier(unittest.TestCase):
         assert "start_now" not in saved(d)["members"]["v-2"], saved(d)["members"]["v-2"]
         assert self._unstarted(d) == [], self._unstarted(d)
 
+    def _blocked_early(self, **record):
+        """A blocked verdict on a partial candidate of @w, given while @late has not reported."""
+        d, project = self._fresh()
+        run(d, "member", "late", "id=l1")
+        seq = next(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
+        put_table(d, {"candidate": "c1", "path": project, "mode": "shared", "digest": "0" * 64, "partial": True,
+                      "members": ["w"], "inputs": {"w": [seq, None]}, "detached": False, **record})
+        verdict(d, "v", "blocked", candidate="c1", note="the simulator would not boot")
+        return d, project
+
+    def test_a_blocked_verdict_on_a_partial_candidate_starts_the_successor_before_every_worker_is_ready(self):
+        d, project = self._blocked_early()
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+        # A second blocked verdict passes the same release on, not a lasting one.
+        run(d, "member", "v-2", "id=v2")
+        verdict(d, "v-2", "blocked", candidate="c1", note="still would not boot")
+        assert [i["member"] for i in self._unstarted(d)] == ["v-3"], self._unstarted(d)
+        # Reworked, the candidate stands no more: the slot waits for the team, as any verifier does.
+        run(d, "revise", "w", "one more case")
+        run(d, "status")
+        assert self._unstarted(d) == [], self._unstarted(d)
+        run(d, "ready", "w", stdin="done")
+        assert self._unstarted(d) == [], self._unstarted(d)  # @late is still at work
+        run(d, "ready", "late", stdin="done")
+        assert [i["member"] for i in self._unstarted(d)] == ["v-3"], self._unstarted(d)
+
+    def test_a_successor_released_onto_the_candidate_still_waits_for_its_checks(self):
+        d, project = self._blocked_early(detached=True, check={"state": "running"})
+        assert self._unstarted(d) == [], self._unstarted(d)
+        put_table(d, {**table(d), "check": {"state": "green"}})
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+
+    def test_a_blocked_successor_given_other_work_is_not_released_onto_the_old_candidate(self):
+        d, project = self._blocked_early()
+        run(d, "member", "v-2", "owns=the parser")
+        assert self._unstarted(d) == [], self._unstarted(d)
+
     def test_a_blocked_verdict_passes_an_early_release_on_to_the_successor(self):
         d, project = self._fresh()
         state = saved(d)
