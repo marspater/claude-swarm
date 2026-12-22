@@ -1912,10 +1912,10 @@ class VerifyRegressions(unittest.TestCase):
             table = "PID PPID PGID\nnot a row here\n 10 1 0\n 11 10 11\n 12 11 1\n 13 12 13\n"
             with mock.patch.object(verify.sys, "platform", "darwin"), \
                  mock.patch.object(verify.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=table, returncode=0)):
-                assert verify.descendant_groups(10) == {11, 13}  # never group 0 (the caller's own) or 1 (init's)
+                assert verify._descendant_snapshot_with_identities(10)[1] == {11, 13}  # never group 0 (the caller's own) or 1 (init's)
             with mock.patch.object(verify.sys, "platform", "darwin"), \
                  mock.patch.object(verify.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=table, returncode=1)):
-                assert verify.descendant_groups(10) == set()
+                assert verify._descendant_snapshot_with_identities(10)[1] == set()
         finally:
             sys.path.remove(str(SCRIPTS))
 
@@ -5549,7 +5549,7 @@ class LandingDataLoss(unittest.TestCase):
             table = "PID PPID PGID\n 10 1 10\n 11 10 11\n 12 11 1\n"
             with mock.patch.object(verify.sys, "platform", "darwin"), \
                  mock.patch.object(verify.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=table, returncode=0)):
-                pids, groups = verify.descendant_snapshot(10)
+                pids, groups, _ = verify._descendant_snapshot_with_identities(10)
             assert {10, 11, 12} <= pids and groups == {10, 11} - {os.getpgrp()}, (pids, groups)
 
             proc = SimpleNamespace(pid=10, poll=lambda: 0, wait=lambda **_k: 0)

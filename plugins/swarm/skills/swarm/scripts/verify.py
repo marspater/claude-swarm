@@ -26,7 +26,7 @@ from typing import Any, Callable, NoReturn
 import uuid
 
 sys.dont_write_bytecode = True
-from common import GIT_ENV_STRIP, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
+from common import GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
 from board import COORDINATOR, FAILING, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, planned, private, readiness, route_of, save, shown, successor, unfenced, withdrawn_in, writes
 
 RUN_CLOSED = "the run is closed"
@@ -2170,17 +2170,6 @@ def _descendant_snapshot_with_identities(pid):
     groups = {group for child, _, group, _ in rows if child in below and group > 1} - {os.getpgrp()}
     identities = {child: ident for child, _, _, ident in rows if ident}
     return pids, groups, identities
-
-
-def descendant_snapshot(pid):
-    """(pids, groups) below pid, found from one ps snapshot."""
-    pids, groups, _ = _descendant_snapshot_with_identities(pid)
-    return pids, groups
-
-
-def descendant_groups(pid):
-    """Process groups of everything below pid, found from one ps snapshot."""
-    return descendant_snapshot(pid)[1]
 
 
 MAX_CLEANUP_RESCANS = 3

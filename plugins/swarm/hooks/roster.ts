@@ -802,7 +802,7 @@ export const LAST_REPORT = 'Last report:'
 const SAYS_NOTHING = new Set(['killed', 'coordinating', 'failed', 'working'])
 
 // What a member that is not working is waiting for, in words.
-export function detailOf(status: string, hint: Report['members'][string] | undefined, _isPaused = false, isMemberPaused = false): string {
+export function detailOf(status: string, hint: Report['members'][string] | undefined, isMemberPaused = false): string {
   if (status === 'killed' || status === 'coordinating' || status === 'failed') return ''
   // Said while it still works too: its next tool call is refused.
   if (isMemberPaused) return 'its token budget is spent'
@@ -1107,7 +1107,7 @@ export function parse(
     // A closed run names each member's outcome; an open one its state, and its last report when the state says nothing.
     const closedDetail = status !== 'closed' || isCoordinator ? '' : lastReport ?? 'No outcome recorded'
     const openDetail = isZombie ? `still ${zombie.status} (${zombie.id})`
-      : detailOf(status, hint, Boolean(state.paused), isMemberPaused) || (!SAYS_NOTHING.has(status) && !isCoordinator && lastReport) || ''
+      : detailOf(status, hint, isMemberPaused) || (!SAYS_NOTHING.has(status) && !isCoordinator && lastReport) || ''
     return {
       name,
       id: member.id,

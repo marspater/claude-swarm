@@ -8,7 +8,7 @@ import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
 import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, fallbackBashDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
-import { BOARD_ACTIONS, MEMBER_BEE_PX, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
+import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
@@ -139,7 +139,7 @@ test('multi-segment board calls, wakeSequence bounds, and roster status/closed-r
   ] as never
   expect(findAgent(agents, 'art@team')?.id).toBe('a2')
   expect(statusOf('worker', { id: 'art@team', last_read_seq: 0 }, agents)).toBe('working')
-  expect(detailOf('failed', { type: 'worker', model: 'sonnet', effort: 'medium', depends: [], owns: '', ready: true, blocked_on: [], asked: 0, unreachable: false }, false)).toBe('')
+  expect(detailOf('failed', { type: 'worker', model: 'sonnet', effort: 'medium', depends: [], owns: '', ready: true, blocked_on: [], asked: 0, unreachable: false })).toBe('')
 
   const closedRoster = JSON.stringify({
     title: 'Closed', closed: true,
@@ -486,7 +486,7 @@ test('F18: a member whose agent was killed is stopped, not retired, and a newer 
   expect(statusOf('worker', { id: 'a1', last_read_seq: 0 }, agents)).toBe('failed')
   const killed = [{ id: 'k1', description: '@art', type: 'swarm:worker', status: 'killed' }] as never
   expect(statusOf('worker', { id: 'k1', last_read_seq: 0 }, killed)).toBe('stopped')
-  expect([detailOf('stopped', undefined, false), statusKey('stopped')]).toEqual(['its agent was stopped', 'stopped'])
+  expect([detailOf('stopped', undefined), statusKey('stopped')]).toEqual(['its agent was stopped', 'stopped'])
   expect(statusOf('worker', { id: 'k1', killed: '1', last_read_seq: 0 }, killed)).toBe('killed')
   const roster = JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, art: { role: 'worker', id: 'k1', last_read_seq: 0 } } })
   const hint = { type: 'worker', model: 'sonnet', effort: 'medium', depends: [], owns: '', ready: false, blocked_on: [], asked: 0, unreachable: true }
@@ -542,7 +542,7 @@ test('F19: a malformed roster, token count or report draws what it can, and no l
   const shapeless = parse('/p/.swarm/x-20261116-101010', '', JSON.stringify({ title: 'T', usage: { tokens: 'abc' }, members: [{ role: 'worker', last_read_seq: 0 }] }), [])
   expect([shapeless.members, shapeless.tokens]).toEqual([[], {}])
   expect([tokensUsed('abc' as never), tokensUsed([5] as never)]).toEqual([0, 0])
-  expect(detailOf('waiting', { type: 'worker' } as never, false)).toBe('')
+  expect(detailOf('waiting', { type: 'worker' } as never)).toBe('')
 })
 
 test('F21: a kind word on line two stays in the body, as the board reads it', () => {
@@ -617,9 +617,9 @@ test('a READY keeps its commit only when it is a full id, and a member paused on
   expect(parsePosts(line('a'.repeat(40)), {})[0]?.revision).toBe('a'.repeat(40))
   expect(parsePosts(line('b'.repeat(64)), {})[0]?.revision).toBe('b'.repeat(64))
   for (const bad of [null, 'HEAD', 'abc123', '--output=/tmp/x', 'A'.repeat(40)]) expect('revision' in parsePosts(line(bad), {})[0]!).toBe(false)
-  expect(detailOf('waiting', undefined, false, true)).toBe('its token budget is spent')
-  expect(detailOf('working', undefined, true, true)).toBe('its token budget is spent')
-  expect(detailOf('working', undefined, false, false)).toBe('')
+  expect(detailOf('waiting', undefined, true)).toBe('its token budget is spent')
+  expect(detailOf('working', undefined, true)).toBe('its token budget is spent')
+  expect(detailOf('working', undefined)).toBe('')
   const roster = JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, parser: { role: 'worker', id: 'a1', paused: 'budget', last_read_seq: 0 } } })
   expect(parse('/r', '', roster, []).members.find(member => member.name === 'parser')?.detail).toBe('its token budget is spent')
   expect(hasQuestion('which file? `a ?? b`')).toBe(true)
@@ -1690,7 +1690,6 @@ test('member bees keep their wings, antennae, and striped body across statuses a
   const coreBody = (svg: string) => svg.match(/<(?:path|ellipse) class="(?:bee-body|bee-abdomen|bee-stinger|bee-band-stripe)"[^>]+>/g)
   const active = memberBee(accent, 'working', 300, 'worker-a')
   const coord = memberBee(accent, 'coordinating', 300, 'coordinator')
-  expect(MEMBER_BEE_SIZE).toEqual({ width: 24, height: 16 })
   expect(active).toContain(`class="bee-body" fill="${accent}"`)
   expect(active).toContain('viewBox="0 0 48 32"')
   expect(active).not.toContain('shape-rendering="crispEdges"')
@@ -1984,8 +1983,8 @@ test('hiveArt paused/attention/unknown and deterministic memberBee animation var
 
   // roster detailOf heavy & paused regression
   const heavyHint = { type: 'explorer', model: 'sonnet', effort: 'medium', depends: [], owns: '', ready: false, blocked_on: [], asked: 0, unreachable: false, heavy: true }
-  expect(detailOf('waiting', heavyHint, false, false)).toBe('context ceiling reached')
-  expect(detailOf('waiting', heavyHint, false, true)).toBe('its token budget is spent')
+  expect(detailOf('waiting', heavyHint)).toBe('context ceiling reached')
+  expect(detailOf('waiting', heavyHint, true)).toBe('its token budget is spent')
 })
 
 test('Bug 1 & Bug 7: clip() and openedText() keep ellipsis inside closing fence and strip dangling Markdown markers', () => {
@@ -3606,7 +3605,7 @@ test('bashWriteTargets follows only leading literal cd statements and reads any 
 
 test('unified visual polish: 51x34 member bees, detailIconOf mapping, smooth bee/hive easing, and layered graph trails', () => {
   expect(MEMBER_BEE_PX).toEqual({ width: 51, height: 34 })
-  expect(MEMBER_BEE_PX.width / MEMBER_BEE_PX.height).toBe(MEMBER_BEE_SIZE.width / MEMBER_BEE_SIZE.height)
+  expect(MEMBER_BEE_PX.width / MEMBER_BEE_PX.height).toBe(3 / 2)
 
   expect(detailIconOf('Last report: VERIFIED (#19)', 'closed', false)).toBe('pass')
   expect(detailIconOf('Last report: READY (#13)', 'closed', false)).toBe('ready')

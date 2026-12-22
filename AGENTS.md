@@ -42,7 +42,7 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
   - `tests/pyright-baseline.json`: the type errors the engine and its tests already had; `check.py` fails on any other.
   - `tests/test_board.py`, `tests/test_verify.py`: Python engine suites.
   - `hooks/units.test.ts`, `hooks/graph.test.tsx`: pure TS/TSX tests run via Bun (`bunfig.toml` + `hooks/testing-shim.ts`).
-  - `hooks/register.test.tsx`, `hooks/ledger.test.ts`: host integration and ledger tests run via `claude plugin test .`.
+  - `hooks/register.*.test.tsx`, `hooks/ledger.test.ts`: host integration and ledger tests run via `claude plugin test .`.
   - `plugins/swarm/.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.github/workflows/swarm-checks.yml`.
 
 ## Checks & Iteration Workflow
@@ -104,7 +104,7 @@ SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --only py
 - **Host atom calls**: Pass `claude-code` atoms directly at `read`/`update` call sites (module-level `const`s); wrapping an atom in a helper parameter breaks hook loading across all host tests and live sessions.
 - **Moving code out of `register.tsx`**: an atom is `read`/`update`d only in the file that declares it (an imported atom fails `validate`, even read-only); past an import, `$` is followed only into a `function` declaration, never an arrow `const`; a pane id or hook matcher is read only as a literal of the same file. So atoms and everything touching them stay in `register.tsx`.
 - **Async pane state**: Guard any pane state that survives an `await` (diffs, pagination, exports, retries) with its request-generation counter (`diffAsked`, `boardNavigation`, `exportAsked`, `browseGen`) after every `await` and inside the `update` callback.
-- **Host test patterns (`hooks/register.test.tsx`)**:
+- **Host test patterns (`hooks/register.*.test.tsx`)**:
   - Always invoke tools via `toolCall`, never `$.tool.call(` directly (direct calls blow past the validator's 2 GB type-check limit).
   - Register each mock handler (e.g., `fs.exists`) only once per test by extending the `owning()` fixture.
   - Host tests have a 5 s limit and hide `console.log` from plugin code; log from the test file when debugging and keep dense graph fixtures in separate tests.

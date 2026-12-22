@@ -497,14 +497,14 @@ function capCwd(member: Roster[string], agentId: string): string | undefined {
 }
 
 /** Whether a member works in the run's shared checkout, as its roster entry or its start says; unknown reads as not. */
-function inSharedCheckout(member: Roster[string], agentId: string, _members?: Roster): boolean {
+function inSharedCheckout(member: Roster[string], agentId: string): boolean {
   const isIsolated = member.isolated === '1' || isolatedAgents.has(agentId)
   return !isIsolated && (member.isolated === '0' || sharedAgents.has(agentId))
 }
 
 /** How a capped writer reports: a shared-checkout one leaves its edits in place, any other commits them first. */
 function capLanding(member: Roster[string], agentId: string): string {
-  if (inSharedCheckout(member, agentId, ownedRoster?.members ?? {})) return ' You work in the shared checkout: do not commit. Report with ready and no commit id (Bash `ready <name>`, or the board tool\'s ready without commit) and uncovered listing the rest; your edits stay in place for the verifier.'
+  if (inSharedCheckout(member, agentId)) return ' You work in the shared checkout: do not commit. Report with ready and no commit id (Bash `ready <name>`, or the board tool\'s ready without commit) and uncovered listing the rest; your edits stay in place for the verifier.'
   const lostNote = member.isolated === '1' ? ' and are lost to your successor' : ''
   return ` Commit only what is consistent, with plain git add and git commit (a message without $, \`, *, ?, [, { or parentheses), then run git rev-parse HEAD and report with ready giving that full commit id (Bash \`ready <name> <id>\`, or the board tool's ready with commit=<id>) and uncovered listing the rest: \`ready HEAD\` is refused while edits are uncommitted. Uncommitted edits stay in your checkout${lostNote}.`
 }
@@ -2221,7 +2221,7 @@ async function memberCall($: EngineInterface, call: MemberCall, activeDir: strin
   Promise<{ deny?: string; headWatch?: { checkout: string; name: string } }> {
   const { command } = call
   const isIsolated = member.isolated === '1' || isolatedAgents.has(call.agentId)
-  const isShared = inSharedCheckout(member, call.agentId, members)
+  const isShared = inSharedCheckout(member, call.agentId)
   const checkout = activeDir.includes('/.swarm/') ? activeDir.slice(0, activeDir.lastIndexOf('/.swarm/')) : ''
   if (call.tool === 'Edit' || call.tool === 'Write' || call.tool === 'NotebookEdit') {
     const rawTarget = call.target

@@ -198,7 +198,6 @@ function sleepMarks(elapsed: number, moodPhase: number): { style: string; art: s
   }
 }
 
-export const MEMBER_BEE_SIZE = { width: 24, height: 16 } as const
 // Rendered member-card bee dimensions (+3px W, +2px H over 48x32): exact 3:2 ratio with zero text overlap.
 export const MEMBER_BEE_PX = { width: 51, height: 34 } as const
 
