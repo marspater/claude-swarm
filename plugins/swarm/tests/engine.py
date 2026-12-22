@@ -15,7 +15,8 @@ import subprocess
 import sys
 import threading
 import traceback
-from typing import TYPE_CHECKING, List, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, List, Sequence
+from unittest import mock
 
 if TYPE_CHECKING:
     import types
@@ -25,11 +26,25 @@ BOARD = os.path.join(SCRIPTS, "board.py")
 
 
 def board_module() -> types.ModuleType:
-    """board.py imported into this process; the first call pays for it, a test that never calls the board does not."""
+    """The board package imported into this process; the first call pays for it, a test that never calls the board does not."""
     if SCRIPTS not in sys.path:
         sys.path.insert(0, SCRIPTS)
     import board as module  # late
     return module
+
+
+@contextlib.contextmanager
+def patched(name: str, new: object = mock.DEFAULT, **options: Any) -> Iterator[Any]:
+    """NAME patched as `mock.patch.object` would, in every module of the board package that holds it: each binds what it
+    imports in its own globals, so a patch of one alone misses the callers in the others. verify.py's own are not touched."""
+    board_module()
+    homes = [module for key, module in sorted(sys.modules.items()) if key.split(".")[0] == "board" and name in vars(module)]
+    assert homes, "no module of the board package holds %s" % name
+    with contextlib.ExitStack() as patches:
+        value = patches.enter_context(mock.patch.object(homes[0], name, new, **options))
+        for module in homes[1:]:
+            patches.enter_context(mock.patch.object(module, name, value if new is mock.DEFAULT else new))
+        yield value
 
 
 def names_close(init_args: "Sequence[str]") -> bool:

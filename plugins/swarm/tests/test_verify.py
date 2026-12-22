@@ -2257,7 +2257,7 @@ class VerifyRegressions(unittest.TestCase):
                     if "prepare" in argv and not met:  # another dispatch posts for the same candidate meanwhile
                         met.append(real([*post, "dispatch"], capture_output=True, text=True, check=True).stdout)
                     return done
-                with mock.patch.object(module.subprocess, "run", overtaken), \
+                with mock.patch.object(subprocess, "run", overtaken), \
                         contextlib.redirect_stdout(io.StringIO()) as said:
                     module.main(["board.py", str(board), "dispatch"])
                 requests = [p for p in map(json.loads, (board / "board.jsonl").read_text().splitlines()) if "CANDIDATE" in p["text"]]
@@ -2304,13 +2304,13 @@ class VerifyRegressions(unittest.TestCase):
                         waiter.wait()
                         # A waiter whose lock stays held past its deadline stops waiting, says so, and prepares nothing
                         # after it, even when the lock is let go just then; the dispatch stays owed, for attention.
-                        real = module.subprocess.run
+                        real = subprocess.run
 
                         def freed(argv, *args, **kwargs):
                             if "prepare" in argv:  # a prepare after the deadline would find the lock free
                                 fcntl.flock(held, fcntl.LOCK_UN)
                             return real(argv, *args, **kwargs)
-                        with mock.patch.object(module, "OWED_WAIT_S", 0.5), mock.patch.object(module.subprocess, "run", freed), \
+                        with engine.patched("OWED_WAIT_S", 0.5), mock.patch.object(subprocess, "run", freed), \
                                 contextlib.redirect_stdout(io.StringIO()):
                             module.main(["board.py", str(board), "dispatch", "--owed"])
                     last = json.loads((board / "board.jsonl").read_text().splitlines()[-1])
@@ -2379,7 +2379,7 @@ class VerifyRegressions(unittest.TestCase):
                         now["owed_dispatch"] = {"n": 1, "token": "second", "author": "b"}
                         (board / "members.json").write_text(json.dumps(now))
                     return done
-                with mock.patch.object(module.subprocess, "run", renewed), contextlib.redirect_stdout(io.StringIO()):
+                with mock.patch.object(subprocess, "run", renewed), contextlib.redirect_stdout(io.StringIO()):
                     module.main(["board.py", str(board), "dispatch"])
                 assert json.loads((board / "members.json").read_text())["owed_dispatch"]["token"] == "second"
         finally:
@@ -2463,7 +2463,7 @@ class VerifyRegressions(unittest.TestCase):
                     if "prepare" in argv:
                         real([*post, "kill", "ended"], capture_output=True, text=True, check=True)
                     return done
-                with mock.patch.object(module.subprocess, "run", closing), contextlib.redirect_stdout(io.StringIO()) as said:
+                with mock.patch.object(subprocess, "run", closing), contextlib.redirect_stdout(io.StringIO()) as said:
                     module.main(["board.py", str(board), "dispatch"])
                 assert "no test command is posted" in said.getvalue(), said.getvalue()
                 assert '"requests"' not in (board / "board.jsonl").read_text()
@@ -2517,7 +2517,7 @@ class VerifyRegressions(unittest.TestCase):
                     if "prepare" in argv:
                         (board / "verification.json").write_text("{not json")
                     return done
-                with mock.patch.object(module.subprocess, "run", torn), contextlib.redirect_stdout(io.StringIO()) as said:
+                with mock.patch.object(subprocess, "run", torn), contextlib.redirect_stdout(io.StringIO()) as said:
                     with self.assertRaises(SystemExit) as stop:  # a failed preparation fails the command
                         module.main(["board.py", str(board), "dispatch"])
                 assert stop.exception.code == 1
@@ -2549,7 +2549,7 @@ class VerifyRegressions(unittest.TestCase):
                         newer.append(json.loads(real([*gate, "prepare", "shared", "--check", "true"], capture_output=True,
                                                      text=True, check=True).stdout)["candidate"])
                     return done
-                with mock.patch.object(module.subprocess, "run", overtaken), \
+                with mock.patch.object(subprocess, "run", overtaken), \
                         contextlib.redirect_stdout(io.StringIO()) as said:
                     module.main(["board.py", str(board), "dispatch"])
                 current = json.loads((board / "verification.json").read_text())["candidate"]
@@ -2585,7 +2585,7 @@ class VerifyRegressions(unittest.TestCase):
                         (proj / "late.txt").write_text("later work\n")
                         newer.append(real([*post, "dispatch"], capture_output=True, text=True, check=True).stdout)
                     return done
-                with mock.patch.object(module.subprocess, "run", overtaken), \
+                with mock.patch.object(subprocess, "run", overtaken), \
                         contextlib.redirect_stdout(io.StringIO()) as said:
                     module.main(["board.py", str(board), "dispatch"])
                 current = json.loads((board / "verification.json").read_text())["candidate"]
@@ -5093,7 +5093,7 @@ class LandingDataLoss(unittest.TestCase):
                         return subprocess.CompletedProcess(argv, 0, json.dumps({"candidate": first["candidate"], "standing": True}) + "\n", "")
                     return real(argv, *args, **kwargs)
                 before_posts = (board / "board.jsonl").read_text().splitlines()
-                with mock.patch.object(board_module.subprocess, "run", fake_prepare), \
+                with mock.patch.object(subprocess, "run", fake_prepare), \
                         contextlib.redirect_stdout(io.StringIO()) as said:
                     board_module.main(["board.py", str(board), "dispatch"])
                 assert "already accepted" in said.getvalue(), said.getvalue()

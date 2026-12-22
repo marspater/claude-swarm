@@ -1803,7 +1803,7 @@ class BoardRegressions(unittest.TestCase):
             start = git("rev-parse", "HEAD")
             sys.path.insert(0, os.path.dirname(BOARD))
             import board  # noqa: E402
-            with mock.patch.object(board, "commit_before", wraps=board.commit_before) as read:
+            with engine.patched("commit_before", wraps=board.commit_before) as read:
                 board.work_apart(t, start)
             self.assertEqual([c.args[1] for c in read.call_args_list], ["refs/heads/draft"])
             self.assertEqual(board.work_apart(t, "0" * 40), [])  # a start Git cannot read finds nothing
@@ -3238,7 +3238,6 @@ class BoardRegressions(unittest.TestCase):
         """BOARD-5: each successor was resolved again for every member before it, so a chain of 20 took seconds."""
         sys.path.insert(0, os.path.dirname(BOARD))
         import board  # noqa: E402
-        from unittest import mock
         names = ["m%d" % i for i in range(40)]
         members = {name: {"role": "worker", "profile": "investigator", "writes": "0", "ceiling": "1", "killed": "1",
                           "replaced_by": later} for name, later in zip(names, names[1:])}
@@ -3251,7 +3250,7 @@ class BoardRegressions(unittest.TestCase):
             calls.append(1)
             assert len(calls) <= 2 * len(members), "assigned() called %d times for %d members" % (len(calls), len(members))
             return real(member, ps)
-        with mock.patch.object(board, "assigned", counted):
+        with engine.patched("assigned", counted):
             assert [name for name, _ in board.open_gaps(members, posts)] == names
             posts[-1]["uncovered"] = []
             calls.clear()  # the bound is per call
@@ -5023,10 +5022,9 @@ class BoardRegressions(unittest.TestCase):
     def test_a_route_map_too_large_for_the_pane_is_left_out_of_the_report(self):
         sys.path.insert(0, os.path.dirname(BOARD))
         import board
-        from unittest import mock
         posts = [{"seq": n + 1, "agent": "m%d" % n, "to": ["m%d" % (n + 1)], "text": "@m%d go" % (n + 1)} for n in range(50)]
         assert set(board.journal_view(posts)) == {"reported", "edges", "through"}
-        with mock.patch.object(board, "ROUTES_MAX_BYTES", 100):
+        with engine.patched("ROUTES_MAX_BYTES", 100):
             # Whatever else it says still fits: only the routes go, and the pane counts them off its tail.
             assert set(board.journal_view(posts)) == {"reported"}
 
@@ -6760,9 +6758,9 @@ class PieceHandover(unittest.TestCase):
             if pid == 0:
                 with open(os.devnull, "w") as null:
                     os.dup2(null.fileno(), 1)
-                    setattr(board, step, dies)
                     try:
-                        board.main(["board.py", d, "claim", "w", "a1", str(seq)])
+                        with engine.patched(step, dies):
+                            board.main(["board.py", d, "claim", "w", "a1", str(seq)])
                     finally:
                         os._exit(0)
             assert os.waitpid(pid, 0)[1] >> 8 == 9, step
@@ -6964,12 +6962,32 @@ class PieceHandover(unittest.TestCase):
         run(r.d, "member", "m", "id=a1", "isolated=1")
         self.put(r, self.worktree(r, "a1"), "a.txt")
         board = board_module()
-        with mock.patch.object(board, "git", side_effect=lambda *args, optional=False, **more: None if optional else (_ for _ in ()).throw(ValueError("broken index"))):
+        with engine.patched("git", side_effect=lambda *args, optional=False, **more: None if optional else (_ for _ in ()).throw(ValueError("broken index"))):
             commit, notes = board.predecessor_work(r.d, "m", saved(r.d)["members"], board_posts(r.d), None)
         assert commit is None and "could not read @m's worktree (broken index)" in notes[0] and "unknown" in notes[0], notes
 
 
 class EngineRegressions(unittest.TestCase):
+    def test_only_the_entry_point_runs_a_command(self):
+        # The guards know the engine by the name board.py: a package module that took a command line would pass them.
+        scripts = os.path.dirname(BOARD)
+        package = os.path.join(scripts, "board")
+        modules = sorted(name[:-3] for name in os.listdir(package) if name.endswith(".py"))
+        assert "commands" in modules, modules
+        with tempfile.TemporaryDirectory() as t:
+            d = run(os.path.join(t, ".swarm", "entry"), "init", "Entry").strip()
+            for how in ([os.path.join(package, "commands.py")], ["-m", "board"],
+                        *(["-m", "board." + name if name != "__init__" else "board.__init__"] for name in modules)):
+                subprocess.run([sys.executable, "-B", *how, d, "pause", "past the guards"], cwd=scripts, capture_output=True)
+                assert not saved(d).get("paused"), how
+            subprocess.run([sys.executable, "-B", BOARD, d, "pause", "through it"], check=True, capture_output=True)
+            assert saved(d)["paused"], saved(d)
+
+    def test_loading_the_engine_leaves_tempfile_for_the_command_that_writes(self):
+        loaded = subprocess.run([sys.executable, "-B", "-c", "import sys; import board; print('tempfile' in sys.modules)"],
+                                cwd=os.path.dirname(BOARD), capture_output=True, text=True, check=True)
+        assert loaded.stdout == "False\n", loaded.stdout
+
     """Regressions for engine correctness and edge-case behavior."""
 
     def _fresh(self, name="reg"):
@@ -7368,7 +7386,7 @@ class EngineRegressions(unittest.TestCase):
             old_stdin = sys.stdin
             sys.stdin = io.StringIO("done")
             try:
-                with mock.patch.object(board_module.subprocess, "run", kill_during_prepare), \
+                with mock.patch.object(subprocess, "run", kill_during_prepare), \
                         contextlib.redirect_stdout(io.StringIO()):
                     board_module.main(["board.py", d2, "ready", "w", "--no-ask"])
             finally:
@@ -7524,7 +7542,7 @@ class EngineRegressions(unittest.TestCase):
             def fail_append(*_a, **_kw):
                 raise OSError("disk full")
 
-            with mock.patch.object(board, "append_post", fail_append), mock.patch.object(sys, "stdin", io.StringIO(BROKEN)):
+            with engine.patched("append_post", fail_append), mock.patch.object(sys, "stdin", io.StringIO(BROKEN)):
                 with self.assertRaises(OSError):
                     board.main(["board.py", d, "verdict", "v"])
         finally:
@@ -7568,7 +7586,7 @@ class EngineRegressions(unittest.TestCase):
                 return real(run_dir, kind, **fields)
 
             # The post is in the journal and the roster saved: what follows (the printed line, the event) is cut.
-            with mock.patch.object(board, "event", cut), mock.patch.object(sys, "stdin", io.StringIO(BROKEN)):
+            with engine.patched("event", cut), mock.patch.object(sys, "stdin", io.StringIO(BROKEN)):
                 with self.assertRaises(BrokenPipeError):
                     board.main(["board.py", d, "verdict", "v"])
         finally:
@@ -7625,7 +7643,8 @@ LIVE = ("queued", "running")
 
 
 def board_module():
-    """board.py as the in-process engine imports it: a test patches or calls this same module object."""
+    """The board package as the in-process engine imports it: a test calls this same module object, and patches a name of
+    it with `engine.patched`."""
     if os.path.dirname(BOARD) not in sys.path:
         sys.path.insert(0, os.path.dirname(BOARD))
     import board
@@ -7999,7 +8018,7 @@ class DetachedChecks(unittest.TestCase):
         def nothing(*args):  # verify.py refused, or died before it wrote: the check is still queued with its token
             calls.append(args)
             assert len(calls) < 3, "the waiter ran the same token again"
-        with mock.patch.object(module, "run_verify_checks", nothing), contextlib.redirect_stdout(io.StringIO()):
+        with engine.patched("run_verify_checks", nothing), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "checks", "--owed"])
         check = table(d)["check"]
         assert len(calls) == 1, check
@@ -8011,13 +8030,13 @@ class DetachedChecks(unittest.TestCase):
         # A waiter that cannot be started ends the rerun's check at once, is not tried again, and the command fails:
         # it printed "queued again" and exited 0.
         said = io.StringIO()
-        with mock.patch.object(module, "spawn_checks", side_effect=OSError("no fork")), contextlib.redirect_stdout(said), \
+        with engine.patched("spawn_checks", side_effect=OSError("no fork")), contextlib.redirect_stdout(said), \
                 self.assertRaises(SystemExit) as stopped:
             module.main([BOARD, d, "checks"])
         assert "could not be started" in str(stopped.exception.code), stopped.exception.code
         assert "queued" not in said.getvalue(), said.getvalue()
         assert (table(d)["check"]["state"], table(d)["check"]["reason"]) == ("infrastructure", "spawn-error"), table(d)
-        with mock.patch.object(module, "spawn_checks"), contextlib.redirect_stdout(said):
+        with engine.patched("spawn_checks"), contextlib.redirect_stdout(said):
             module.main([BOARD, d, "checks"])  # a spawn-error is rerunnable: the next `checks` queues it
         assert "checks of %s queued again" % cand in said.getvalue(), said.getvalue()
         assert table(d)["check"]["state"] == "queued", table(d)
@@ -8119,7 +8138,7 @@ class DetachedChecks(unittest.TestCase):
         module = board_module()
         started = []
         out = io.StringIO()
-        with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(out), \
+        with engine.patched("spawn_checks", started.append), contextlib.redirect_stdout(out), \
                 mock.patch.object(sys, "stdin", io.StringIO("done")):
             module.main([BOARD, d, "ready", "w", "--no-ask"])
         check = table(d)["check"]
@@ -8130,7 +8149,7 @@ class DetachedChecks(unittest.TestCase):
         assert "its checks run detached" in out.getvalue(), out.getvalue()
         assert not [p for p in board_posts(d) if p.get("requests")]
         # a dispatch that finds the same candidate standing queues nothing again
-        with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
+        with engine.patched("spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "dispatch"])
         assert table(d)["check"]["token"] == check["token"]
         # a candidate prepared with the policy off: the verifier gets the test command as before, and a dispatch after
@@ -8139,7 +8158,7 @@ class DetachedChecks(unittest.TestCase):
         del found["check"]
         found["detached"] = False
         put_table(d, found)
-        with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
+        with engine.patched("spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "dispatch"])
         assert board_posts(d)[-1].get("requests") == found["candidate"]
         assert "run exactly" in board_posts(d)[-1]["text"]
@@ -8157,7 +8176,7 @@ class DetachedChecks(unittest.TestCase):
         with open(os.path.join(d, ".checks-running.json"), "w", encoding="utf-8") as f:
             json.dump({"candidate": cand, "token": old, "pid": 2 ** 22 + 7, "pgid": 2 ** 22 + 7, "check_pgid": None}, f)
         module, started = board_module(), []
-        with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
+        with engine.patched("spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "show"])
         check = table(d)["check"]
         assert (check["state"], check["reason"], check["results"], check["finished"]) == ("queued", "recovered", [], None), check
@@ -8165,7 +8184,7 @@ class DetachedChecks(unittest.TestCase):
         assert check["tries"] == 1, (check, started)
         assert started == [d], (check, started)
         assert [e for e in board_events(d) if e["kind"] == "check"][-1]["state"] == "queued"
-        with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
+        with engine.patched("spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "show"])  # still no waiter: started again, the token kept
         assert table(d)["check"]["token"] == check["token"], started
         assert len(started) == 2, started
@@ -8173,7 +8192,7 @@ class DetachedChecks(unittest.TestCase):
         found["check"]["queued"] -= 120  # and a waiter never came: attention says so
         put_table(d, found)
         out = io.StringIO()
-        with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(out):
+        with engine.patched("spawn_checks", started.append), contextlib.redirect_stdout(out):
             module.main([BOARD, d, "attention", "--json"])
         items = [i for i in json.loads(out.getvalue())["items"] if i["kind"] == "checks"]
         assert len(items) == 1, items
@@ -8363,16 +8382,16 @@ class DetachedChecks(unittest.TestCase):
         assert not module.rerun_no_owner("/nowhere", failed("failing-before"), posts)
         assert not module.rerun_no_owner("/nowhere", failed("exit", tries=2), posts)
         assert not module.rerun_no_owner("/nowhere", {**failed("exit"), "check": {"state": "green", "token": "t"}}, posts)
-        with mock.patch.object(module, "route_of", lambda *a: ("w", "one-owner", ["src/a.py"])):
+        with engine.patched("route_of", lambda *a: ("w", "one-owner", ["src/a.py"])):
             assert not module.rerun_no_owner("/nowhere", failed("exit"), posts)
-        with mock.patch.object(module, "route_of", lambda *a: (None, "many-owners", ["src/a.py"])), \
+        with engine.patched("route_of", lambda *a: (None, "many-owners", ["src/a.py"])), \
                 mock.patch.object(verify, "check_inputs", lambda *a: None):
             assert not module.rerun_no_owner("/nowhere", failed("exit"), posts)
-        with mock.patch.object(module, "route_of", lambda *a: (None, "no-owner", [])), \
+        with engine.patched("route_of", lambda *a: (None, "no-owner", [])), \
                 mock.patch.object(verify, "check_inputs", lambda *a: None):
             assert module.rerun_no_owner("/nowhere", failed("exit"), posts), failed("exit")
         # The work moved on since: the candidate this failure is about holds nothing any more.
-        with mock.patch.object(module, "route_of", lambda *a: (None, "no-owner", [])):
+        with engine.patched("route_of", lambda *a: (None, "no-owner", [])):
             assert not module.rerun_no_owner("/nowhere", failed("exit"), posts)
 
     def test_kill_stops_the_running_checks_and_every_waiter(self):
@@ -8774,7 +8793,7 @@ class DetachedChecks(unittest.TestCase):
                                          "log": log, "reason": "exit"}])
         c2 = self._commit(git, project, "w", ["a.py"], "ready 2")
         module = board_module()
-        with mock.patch.object(module, "spawn_checks"), mock.patch("sys.stdin", io.StringIO("ready 2")), \
+        with engine.patched("spawn_checks"), mock.patch("sys.stdin", io.StringIO("ready 2")), \
              contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "ready", "w", c2, "--no-ask"])
         run(d, "checks", "--owed")
@@ -8847,7 +8866,7 @@ class DetachedChecks(unittest.TestCase):
         with open(os.path.join(d, ".checks-running.json"), "w", encoding="utf-8") as f:
             json.dump({"candidate": cand, "token": old, "pid": 2 ** 22 + 7, "pgid": 2 ** 22 + 7, "check_pgid": orphan_pid}, f)
         module, started = board_module(), []
-        with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
+        with engine.patched("spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "show"])
         until(lambda: gone(orphan_pid), 5)
         assert gone(orphan_pid)
@@ -8859,8 +8878,8 @@ class DetachedChecks(unittest.TestCase):
         old2 = self._check(d, "running", [])
         with open(os.path.join(d, ".checks-running.json"), "w", encoding="utf-8") as f:
             json.dump({"candidate": cand, "token": old2, "pid": 2 ** 22 + 7, "pgid": 2 ** 22 + 7, "check_pgid": 2 ** 22 + 8}, f)
-        with mock.patch.object(module, "stop_recovered_group", return_value=False), \
-             mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
+        with engine.patched("stop_recovered_group", return_value=False), \
+             engine.patched("spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "show"])
         check2 = table(d)["check"]
         assert (check2["state"], check2["reason"], check2["token"]) == ("infrastructure", "crashed", old2), check2
@@ -8882,7 +8901,7 @@ class DetachedChecks(unittest.TestCase):
             json.dump({"candidate": cand, "token": old, "pid": 2 ** 22 + 7, "pgid": 2 ** 22 + 7, "check_pgid": stranger.pid}, f)
         os.utime(record, (time.time() - 3600, time.time() - 3600))
         module, started = board_module(), []
-        with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
+        with engine.patched("spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "show"])
         assert stranger.poll() is None, "recovery signalled a group the record does not name"
         check = table(d)["check"]
@@ -8895,7 +8914,7 @@ class DetachedChecks(unittest.TestCase):
         old2 = self._check(d, "running", [])
         with open(record, "w", encoding="utf-8") as f:
             json.dump({"candidate": cand, "token": old2, "pid": 2 ** 22 + 7, "pgid": 2 ** 22 + 7, "check_pgid": shell.pid}, f)
-        with mock.patch.object(module, "spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
+        with engine.patched("spawn_checks", started.append), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "show"])
         assert not gone(shell.pid), "recovery signalled a group it could not tell was the check's"
         check = table(d)["check"]
@@ -8966,8 +8985,8 @@ class GateBoardTests(unittest.TestCase):
                     json.dump(roster, f)
             return subprocess.CompletedProcess(argv, 0, "", "")
 
-        with mock.patch.object(module.subprocess, "run", side_effect=fake), \
-             mock.patch.object(module, "spawn_checks"), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(subprocess, "run", side_effect=fake), \
+             engine.patched("spawn_checks"), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "checks", "--gate=" + name])
         return calls
 
@@ -9003,7 +9022,7 @@ class GateBoardTests(unittest.TestCase):
         module, spawned = board_module(), []
 
         def ready(name, *revision):
-            with mock.patch.object(module, "spawn_gate", lambda *a: spawned.append(a)), mock.patch.object(module, "spawn_checks"), \
+            with engine.patched("spawn_gate", lambda *a: spawned.append(a)), engine.patched("spawn_checks"), \
                  mock.patch("sys.stdin", io.StringIO("done")), contextlib.redirect_stdout(io.StringIO()):
                 module.main([BOARD, d, "ready", name, *revision, "--no-ask"])
         for plan, name, revision in ((["shared", *gates], "w1", [c1]),  # a shared plan with a gate
@@ -9052,7 +9071,7 @@ class GateBoardTests(unittest.TestCase):
                 json.dump(r, f)
             return subprocess.CompletedProcess([], 0)
 
-        with mock.patch.object(module.subprocess, "run", side_effect=fake_verify), \
+        with mock.patch.object(subprocess, "run", side_effect=fake_verify), \
              contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "checks", "--gate=w1"])
         added = board_posts(d)[before_count:]
@@ -9094,8 +9113,8 @@ class GateBoardTests(unittest.TestCase):
                     json.dump(roster, f)
                 return subprocess.CompletedProcess(kw.get("args", []), 0, "", "")
 
-            with mock.patch.object(module.subprocess, "run", side_effect=fake_verify), \
-                 mock.patch.object(module, "spawn_checks"), contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(subprocess, "run", side_effect=fake_verify), \
+                 engine.patched("spawn_checks"), contextlib.redirect_stdout(io.StringIO()):
                 module.main([BOARD, d, "checks", "--gate=w1"])
             added = board_posts(d)[before:]
             assert [p["to"] for p in added] == [["coordinator", "w1"]], (state, reason, added)
@@ -9122,13 +9141,13 @@ class GateBoardTests(unittest.TestCase):
         with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
             json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
         module = board_module()
-        with mock.patch.object(module, "spawn_gate"), mock.patch("sys.stdin", io.StringIO("done 1")), \
+        with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("done 1")), \
              contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "ready", "w1", c1, "--no-ask"])
-        with mock.patch.object(module, "spawn_gate"), mock.patch("sys.stdin", io.StringIO("done 2")), \
+        with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("done 2")), \
              contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "ready", "w2", c2, "--no-ask"])
-        with mock.patch.object(module, "spawn_gate"):  # recovery would start waiters that race the two below
+        with engine.patched("spawn_gate"):  # recovery would start waiters that race the two below
             out = run(d, "dispatch")
         assert "waits for the gate of" in out, out
         assert not os.path.exists(os.path.join(d, "verification.json"))
@@ -9148,16 +9167,16 @@ class GateBoardTests(unittest.TestCase):
         with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
             json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
         module, said, out = board_module(), io.StringIO(), io.StringIO()
-        with mock.patch.object(module, "spawn_gate"), mock.patch("sys.stdin", io.StringIO("done")), \
+        with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("done")), \
              contextlib.redirect_stdout(said):
             module.main([BOARD, d, "ready", "w1", c1, "--no-ask"])
         # The READY that completes the team opened the gate: the plan reads it, never preparing past it.
         self.assertIn("waits for the gate of @w1", said.getvalue())
-        with mock.patch.object(module, "spawn_gate"), contextlib.redirect_stdout(io.StringIO()):  # the gate stays queued
+        with engine.patched("spawn_gate"), contextlib.redirect_stdout(io.StringIO()):  # the gate stays queued
             module.main([BOARD, d, "post", "coordinator", "--ask", "@w1 which file holds it?"])  # holds w1's READY back
         asked = board_posts(d)[-1]["seq"]
         # The answer, by number, completes the team again: the plan still sees the gate w1's READY opened.
-        with mock.patch.object(module, "spawn_gate"), contextlib.redirect_stdout(out):
+        with engine.patched("spawn_gate"), contextlib.redirect_stdout(out):
             module.main([BOARD, d, "post", "w1", "--no-ask", "--re=%d" % asked, "@coordinator a.py"])
         self.assertIn("waits for the gate of @w1", out.getvalue())
         self.assertFalse(os.path.exists(os.path.join(d, "verification.json")))
@@ -9169,7 +9188,7 @@ class GateBoardTests(unittest.TestCase):
         with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
             json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
         module = board_module()
-        with mock.patch.object(module, "spawn_gate"), mock.patch("sys.stdin", io.StringIO("done")), \
+        with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("done")), \
              contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "ready", "w1", c1, "--no-ask"])
         held = open(os.path.join(d, ".gate-waiter-w1"), "a")  # a waiter that lives: recovery in a real process starts none
@@ -9229,7 +9248,7 @@ class GateBoardTests(unittest.TestCase):
         module = board_module()
 
         def ready(commit):
-            with mock.patch.object(module, "spawn_gate"), mock.patch.object(module, "spawn_checks"), \
+            with engine.patched("spawn_gate"), engine.patched("spawn_checks"), \
                  mock.patch("sys.stdin", io.StringIO("done")), contextlib.redirect_stdout(io.StringIO()):
                 module.main([BOARD, d, "ready", "w", commit, "--no-ask"])
         ready(c1)
@@ -9344,7 +9363,7 @@ class GateBoardTests(unittest.TestCase):
         with open(os.path.join(d2, "members.json"), "w", encoding="utf-8") as f:
             json.dump(roster, f)
         module, spawned = board_module(), []
-        with mock.patch.object(module, "spawn_gate", lambda *a: spawned.append(a)), contextlib.redirect_stdout(io.StringIO()):
+        with engine.patched("spawn_gate", lambda *a: spawned.append(a)), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d2, "show"])
         rec = saved(d2)["members"]["w"]["gate"]
         assert (rec["state"], rec["reason"]) == ("queued", "recovered")
@@ -9438,7 +9457,7 @@ class GateBoardTests(unittest.TestCase):
                 module.gate_event(d3, "w", r3["members"]["w"]["gate"])
                 return subprocess.CompletedProcess([], 0)
 
-            with mock.patch.object(module.subprocess, "run", side_effect=fake_fail), \
+            with mock.patch.object(subprocess, "run", side_effect=fake_fail), \
                  contextlib.redirect_stdout(io.StringIO()):
                 module.main([BOARD, d3, "checks", "--gate=w"])
         assert saved(d3).get("paused_by") == "gate", saved(d3)
@@ -9474,7 +9493,7 @@ class GateBoardTests(unittest.TestCase):
         self.addCleanup(waiter4_run.wait)
         until(lambda: os.path.exists(os.path.join(d4, ".checks-running.json")), 15)
         c4b = self._commit(git4, project4, "a.py", "b")
-        with mock.patch.object(module, "spawn_gate"), mock.patch("sys.stdin", io.StringIO("b")), \
+        with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("b")), \
              contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d4, "ready", "w", c4b, "--no-ask"])
         until(lambda: table(d4)["check"]["reason"] == "superseded", 10)
@@ -9626,7 +9645,7 @@ class GateBoardTests(unittest.TestCase):
     def _recover(self, d):
         """A board command's recovery, with the gate waiter it starts recorded, not run."""
         module, spawned = board_module(), []
-        with mock.patch.object(module, "spawn_gate", lambda *a: spawned.append(a)), contextlib.redirect_stdout(io.StringIO()):
+        with engine.patched("spawn_gate", lambda *a: spawned.append(a)), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "show"])
         return spawned
 
@@ -9672,8 +9691,8 @@ class GateBoardTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 1, "", "")
             return real_run(argv, **kw)
 
-        with mock.patch.object(module.subprocess, "run", side_effect=wrote_nothing), \
-             mock.patch.object(module, "spawn_checks"), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(subprocess, "run", side_effect=wrote_nothing), \
+             engine.patched("spawn_checks"), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "checks", "--gate=w"])
         g = saved(d)["members"]["w"]["gate"]
         assert (g["state"], g["reason"]) == ("infrastructure", "crashed"), g
@@ -9686,7 +9705,7 @@ class GateBoardTests(unittest.TestCase):
         self._queued_gate(d, project, git)
         module = board_module()
         state = module.load_state(d)
-        with mock.patch.object(module, "save", side_effect=AssertionError("end_gate(persist=False) must not save")):
+        with engine.patched("save", side_effect=AssertionError("end_gate(persist=False) must not save")):
             module.end_gate(d, state, "w", "killed", persist=False)
         assert state["members"]["w"]["gate"]["state"] == "infrastructure"
         assert saved(d)["members"]["w"]["gate"]["state"] == "queued"
@@ -9697,7 +9716,7 @@ class GateBoardTests(unittest.TestCase):
         c1 = self._commit(git2, project2, "a.py", "r1")
         with open(os.path.join(d2, "verification-plan.json"), "w", encoding="utf-8") as f:
             json.dump(["isolated", "--check=true", "--gate=compile:true"], f)
-        with mock.patch.object(module, "spawn_gate"), mock.patch("sys.stdin", io.StringIO("one")), \
+        with engine.patched("spawn_gate"), mock.patch("sys.stdin", io.StringIO("one")), \
              contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d2, "ready", "w1", c1])
         real_save = module.save
@@ -9707,7 +9726,7 @@ class GateBoardTests(unittest.TestCase):
             seen_saves.append((bool(st.get("pending_post")), bool((st.get("members") or {}).get("w1", {}).get("killed"))))
             return real_save(path, st)
 
-        with mock.patch.object(module, "save", side_effect=spy_save), \
+        with engine.patched("save", side_effect=spy_save), \
              contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d2, "replace", "w1", "w2"])
         assert seen_saves and seen_saves[0] == (True, True), seen_saves
@@ -9718,7 +9737,7 @@ class GateBoardTests(unittest.TestCase):
         st3 = module.load_state(d3)
         st3["members"]["m1"]["milestone"] = "m-one"
         st3["members"]["m1"]["gate"] = {"seq": 1, "commit": c1, "token": "t", "state": "queued"}
-        with mock.patch.object(module, "save", side_effect=AssertionError("retire_milestone_members must not save")):
+        with engine.patched("save", side_effect=AssertionError("retire_milestone_members must not save")):
             retired = module.retire_milestone_members(d3, st3, [], "m-one")
         assert retired == ["m1"]
         assert st3["members"]["m1"]["gate"]["state"] == "infrastructure"
@@ -9760,8 +9779,8 @@ class GateBoardTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, -9, "", "")
             return real_run(argv, **kw)
 
-        with mock.patch.object(module.subprocess, "run", side_effect=died_running), \
-             mock.patch.object(module, "spawn_checks"), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(subprocess, "run", side_effect=died_running), \
+             engine.patched("spawn_checks"), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "checks", "--gate=w"])
         g = saved(d)["members"]["w"]["gate"]
         assert (g["state"], g["reason"]) == ("infrastructure", "crashed"), g
@@ -9775,7 +9794,7 @@ class GateBoardTests(unittest.TestCase):
 
         def no_spawn(*_a):
             raise OSError("no processes left")
-        with mock.patch.object(module, "spawn_gate", no_spawn), contextlib.redirect_stdout(io.StringIO()):
+        with engine.patched("spawn_gate", no_spawn), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "show"])
         assert saved(d)["members"]["w"]["gate"]["state"] == "queued"  # the next locking command tries again
 
@@ -9786,8 +9805,8 @@ class GateBoardTests(unittest.TestCase):
         with open(os.path.join(d, ".gate-running-w.json"), "w", encoding="utf-8") as f:
             json.dump({"token": "tok", "member": "w", "check_pgid": 999999}, f)
         started = []
-        with mock.patch.object(module, "stop_recovered_group", return_value=False), \
-             mock.patch.object(module.subprocess, "Popen", lambda argv, **_kw: started.append(argv)), \
+        with engine.patched("stop_recovered_group", return_value=False), \
+             mock.patch.object(subprocess, "Popen", lambda argv, **_kw: started.append(argv)), \
              contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "show"])
         g = saved(d)["members"]["w"]["gate"]
@@ -9814,9 +9833,9 @@ class GateBoardTests(unittest.TestCase):
             recovered.append((running, written, os.path.exists(running_path)))
             return True
 
-        with mock.patch.object(module, "gate_waiter_running", return_value=True), \
-             mock.patch.object(module, "end_group", return_value=False), \
-             mock.patch.object(module, "stop_recovered_group", side_effect=fake_recover), \
+        with engine.patched("gate_waiter_running", return_value=True), \
+             engine.patched("end_group", return_value=False), \
+             engine.patched("stop_recovered_group", side_effect=fake_recover), \
              contextlib.redirect_stdout(io.StringIO()):
             module.stop_gate(d, state, "w", "killed", persist=False)
         assert len(recovered) == 1, recovered
@@ -9832,9 +9851,9 @@ class GateBoardTests(unittest.TestCase):
         with open(running_path, "w", encoding="utf-8") as f:
             json.dump({"token": "tok2", "member": "w", "pid": 999998, "pgid": 999998, "check_pgid": 999997}, f)
         recovered.clear()
-        with mock.patch.object(module, "gate_waiter_running", return_value=True), \
-             mock.patch.object(module, "end_group", return_value=True), \
-             mock.patch.object(module, "stop_recovered_group", side_effect=fake_recover), \
+        with engine.patched("gate_waiter_running", return_value=True), \
+             engine.patched("end_group", return_value=True), \
+             engine.patched("stop_recovered_group", side_effect=fake_recover), \
              contextlib.redirect_stdout(io.StringIO()):
             module.stop_gate(d, state, "w", "killed", persist=False)
         assert recovered == [], recovered
@@ -10449,7 +10468,7 @@ class M2BoardTests(unittest.TestCase):
         with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
             json.dump(roster, f)
         run(d, "read", "coordinator")
-        with mock.patch.object(board_module(), "OWED_WAIT_S", 0), contextlib.redirect_stdout(io.StringIO()):  # in this process: it is patched
+        with engine.patched("OWED_WAIT_S", 0), contextlib.redirect_stdout(io.StringIO()):  # in this process: it is patched
             board_module().main([BOARD, d, "dispatch", "--owed"])
         stuck = board_posts(d)[-1]
         assert stuck["notice"] == "dispatch-stuck", stuck
@@ -10707,7 +10726,7 @@ class M2BoardTests(unittest.TestCase):
             return real_run(argv, **kw)
         verdict_json = json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}})
         out = io.StringIO()
-        with mock.patch.object(module.subprocess, "run", side_effect=fake), \
+        with mock.patch.object(subprocess, "run", side_effect=fake), \
              mock.patch("sys.stdin", io.StringIO(verdict_json)), contextlib.redirect_stdout(out):
             module.main([BOARD, d, "verdict", "v"])
         return out.getvalue()
@@ -10744,7 +10763,7 @@ class M2BoardTests(unittest.TestCase):
                                               "queued": time.time(), "started": None, "finished": None, "results": []}
             with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
                 json.dump(roster, f)
-            with mock.patch.object(module, "spawn_gate"), contextlib.redirect_stdout(io.StringIO()):
+            with engine.patched("spawn_gate"), contextlib.redirect_stdout(io.StringIO()):
                 if extra.endswith("user"):
                     module.main([BOARD, d, "approve", "close"])
                 else:
@@ -10939,7 +10958,7 @@ class M3BoardTests(unittest.TestCase):
 
         assert wake() == {"seq": ready["seq"], "trigger": "unread"}, wake()
         # A dependency that reported is a route again: the engine could start the successor and the piece is carried.
-        with mock.patch.object(board, "runnable", return_value=True):
+        with engine.patched("runnable", return_value=True):
             assert wake() is None, wake()
         # A successor already running needs no start, so it carries the piece whatever it waits on.
         run(d, "member", "w2", "id=w2-1")
@@ -11162,13 +11181,14 @@ class M3BoardTests(unittest.TestCase):
         paths = [run(d, "handover", "w", stdin=json.dumps({"dead_ends": [str(n)]})).strip() for n in (1, 2)]
         assert [os.path.basename(path) for path in paths] == ["w-1.json", "w-2.json"], paths
         assert saved(d)["members"]["w"]["handover"] == 2
-        module, real_write = board_module(), board_module().atomic_write
+        module = board_module()
+        from common import atomic_write as real_write  # late: board_module puts its folder on the path
 
         def refuse_records(path, *args, **kw):
             if os.sep + "handovers" + os.sep in path:
                 raise OSError("disk full")
             return real_write(path, *args, **kw)
-        with mock.patch.object(module, "atomic_write", side_effect=refuse_records), contextlib.redirect_stdout(io.StringIO()):
+        with engine.patched("atomic_write", side_effect=refuse_records), contextlib.redirect_stdout(io.StringIO()):
             module.main([BOARD, d, "replace", "w", "w2"])
         assert "Handover record: not written (disk full)" in board_posts(d)[-1]["text"], board_posts(d)[-1]
         assert not os.path.exists(os.path.join(d, "handovers", "w-3.json"))
@@ -11502,7 +11522,7 @@ class M4BoardTests(unittest.TestCase):
             if any(m.get("name") == "b" and m.get("stage") == "started" for m in state.get("milestones") or []):
                 raise KeyboardInterrupt
 
-        with mock.patch.object(module, "save", stop_once_started), contextlib.redirect_stdout(io.StringIO()), \
+        with engine.patched("save", stop_once_started), contextlib.redirect_stdout(io.StringIO()), \
                 self.assertRaises(KeyboardInterrupt):
             module.main([BOARD, d, "milestone", "--next"])
         run(d, "show")  # the next board command recovers what the stopped one owed
@@ -11874,7 +11894,7 @@ class M4BoardTests(unittest.TestCase):
             real(run_dir, state)
 
         err = io.StringIO()
-        with mock.patch.object(module, "save", fail_the_close), contextlib.redirect_stdout(io.StringIO()), \
+        with engine.patched("save", fail_the_close), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(err):
             verify.commit(Path(d).resolve(), Path(self.project).resolve(), cand, "land a")
         assert git("log", "-1", "--format=%s") == "land a"
