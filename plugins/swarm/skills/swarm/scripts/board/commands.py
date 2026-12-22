@@ -97,7 +97,7 @@ from .budget import (
 )
 from .candidate import (
     BUSY, CHECKS_RUNNING, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_PASSED, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX,
-    JSON_EXT, LIVE_CHECK, NO_RECOVERY, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
+    JSON_EXT, LIVE_CHECK, NO_RECOVERY, QUEUED_STALE_S, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
     gate_running_record, gate_waiter_running, gated_ready, held_verifiers, holding, open_gates, queued_check,
     ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured, stale_candidate_refusal,
     stale_pass, start_note, superseded_checks, table_of, verified_pass, void_pass, waiter_running, waiting_verifiers,
@@ -978,6 +978,26 @@ def main(argv):
                         member[key] = ",".join(dict.fromkeys(
                             new if dep == old else dep for dep in member[key].split(",") if dep))
             stop_gate(d, state, old, "killed", persist=False)
+            # What tests the candidate it starts on went to OLD by name, and dispatch counts that as sent. As in `replace`,
+            # the plan runs again and sends NEW its command: owed in the save that registers it, and served by the waiter.
+            # A candidate prepared by hand has the coordinator's own requests, which go along in the brief.
+            on_table = table_of(d) or {}
+            due = on_table.get("candidate") if not on_table.get("accepted") else None
+            if due == entry.get("after_candidate"):  # rejected: the next one brings its own request
+                due = None
+            again, requests = bool(due and planned(d) and not on_table.get("partial")), []
+            if again:
+                state["owed_dispatch"] = {"token": uuid.uuid4().hex, "author": old, "for": new, "queued": time.time()}
+            elif due:
+                import verify  # late: verify.py imports this module
+                # By fields alone: a request the engine wrote names its candidate; of the coordinator's, whatever it posted
+                # to the verifier once the last report in the candidate was on the board, before which it had no candidate.
+                since = max(map(verify.input_seq, (on_table.get("inputs") or {}).values()), default=0)
+                held_by = set(lineage(new, members))
+                requests = [p for p in posts if p["agent"] == COORDINATOR and held_by & set(p["to"]) and not briefed(p)
+                            and (p["requests"] == due if "requests" in p else p["seq"] > since and not p.get("kind"))]
+            sent = "\nWhat @%s was sent about candidate %s is yours now. In a command, put your name, %s, for the retired one's:\n%s" % (
+                old, due, new, "\n".join("#%d: %s" % (p["seq"], p["text"]) for p in requests)) if requests else ""
             open_findings = [(name, found) for name, found in ledger(state, posts).items() if found.get("open")]
             held = ("\nRule on every open one in your verdict on that candidate, {\"F1\": \"resolved\"} or "
                     "{\"F1\": \"open\"}:\n" + "\n".join(
@@ -995,9 +1015,11 @@ def main(argv):
                 entry["after_brief"] = len(posts) + 1
             posts.append(post_message(
                 COORDINATOR, "@%s BRIEF (replaces %s)\n@%s gave %s on candidate %s and is retired: %s %s%s"
-                % (new, old, old, word, after or "none", waits, ONE_VERDICT, earlier + held),
+                % (new, old, old, word, after or "none", waits, ONE_VERDICT, earlier + sent + held),
                 [new], save_roster=True, brief=new))
             save(d, state)
+            if again:
+                start_waiter()
             event(d, "transition", what="verifier-successor", member=new, replaces=old, candidate=after,
                   held=entry.get("after_candidate") or "")
             print("verifier @%s retired after %s; @%s registered and started by the coordinator once its candidate is "
@@ -1334,9 +1356,14 @@ def main(argv):
             # and a dispatch still waiting for the lock could then take a newer refusal's entry for the one it served.
             state["owed_dispatch"] = {"token": uuid.uuid4().hex, "author": author}
             save(d, state)
+            if not waiter:
+                start_waiter()
+
+        def start_waiter():
+            """Start the waiter that serves the owed dispatch, unless one runs."""
             # A waiter that still holds the waiter lock keeps serving it: one started now would only find that lock
             # taken and end. Told by the lock, not by a process id another process may have been given since.
-            if waiter or waiter_running(d):
+            if waiter_running(d):
                 return
             try:
                 spawn_dispatch(d)
@@ -1962,6 +1989,10 @@ def main(argv):
             for name in [name for name, member in members.items() if "rotating" in member and not member.get("killed")]:
                 with contextlib.redirect_stdout(sys.stderr):  # what this command prints may be read as JSON
                     successor_verifier(name)
+            owed = state.get("owed_dispatch")
+            if (isinstance(owed, dict) and owed.get("for") and not owed.get("failed") and cmd != "dispatch"
+                    and time.time() - owed.get("queued", 0) > QUEUED_STALE_S):  # cut short before its waiter was started
+                start_waiter()
 
         if cmd == "started":
             name = known(args[0])

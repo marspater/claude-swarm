@@ -12893,6 +12893,83 @@ class FreshVerifier(unittest.TestCase):
         verdict(d, "v", "blocked", candidate="c1", note="another", ok=False)  # not the one that was cut short
         assert [p["outcome"] for p in board_posts(d) if "outcome" in p] == ["blocked"]
 
+    COMMAND = "python3 verify.py /run /project test c1 v"
+
+    def _by_hand(self, plan=None, **record):
+        """A candidate prepared by hand, its command sent to @v alone, and @v's blocked verdict on it."""
+        d, project = self._fresh()
+        run(d, "post", "coordinator", "--no-ask", "@v an older word")
+        run(d, "revise", "w", "one more case")
+        run(d, "ready", "w", stdin="done")
+        put_table(d, {"candidate": "c1", "path": project, "mode": "shared", "digest": "0" * 64, "detached": False,
+                      "inputs": {"w": [board_posts(d)[-1]["seq"], None]}, **record})
+        if plan:
+            with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+                json.dump(plan, f)
+        run(d, "post", "coordinator", "--no-ask", "@v Candidate c1 stands:\n" + self.COMMAND)
+        seq = board_posts(d)[-1]["seq"]
+        verdict(d, "v", "blocked", candidate="c1", note="no boot")
+        return d, seq
+
+    def test_a_successor_reads_the_command_its_predecessor_was_sent_by_hand(self):
+        for plan, record in ((None, {}), (["shared", "--check=true"], {"partial": True, "members": ["w"]})):
+            with self.subTest(plan=plan):
+                d, seq = self._by_hand(plan, **record)
+                first = run(d, "read", "v-2")
+                assert self.COMMAND in first and "#%d: @v Candidate c1" % seq in first, first
+                assert "put your name, v-2, for the retired one's" in first and "an older word" not in first, first
+                assert "owed_dispatch" not in saved(d), saved(d)
+                verdict(d, "v-2", "blocked", candidate="c1", note="no boot again")
+                assert self.COMMAND in run(d, "read", "v-3")  # and the one after it
+        d, project = self._fresh()  # a fail: the candidate is rejected, and its command tests nothing any more
+        run(d, "post", "coordinator", "--no-ask", "@v " + self.COMMAND)
+        fail(d, "v", ["w"], "the retry sends two fetches", candidate="c1")
+        assert self.COMMAND not in run(d, "read", "v-2")
+
+    def _planned(self):
+        """A plan's candidate, its command posted to @v by the engine, before any verdict."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        d = run(os.path.join(temp.name, ".swarm", "fv"), "init", "Fresh", "fresh_verifier=on", "detached_checks=off").strip()
+        run(d, "member", "w", "id=w1")
+        run(d, "member", "v", "role=verifier", "id=v1")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["shared", "--check=true"], f)
+        run(d, "ready", "w", stdin="done")
+        cand = table(d)["candidate"]
+        assert last_post(d, requests=cand)["to"] == ["v"]
+        return d, cand
+
+    def test_the_plan_sends_a_successor_the_command_with_no_turn_of_the_coordinators(self):
+        d, cand = self._planned()
+        started = []
+        with engine.patched("spawn_dispatch", started.append):
+            verdict(d, "v", "blocked", candidate=cand, note="no boot")
+            assert started == [d], started
+            # Until the command is there nobody starts the successor, and nobody is asked to run anything.
+            report = json.loads(run(d, "attention", "--json"))
+            assert not {"unstarted", "dispatch"} & {item["kind"] for item in report["items"]}, report["items"]
+            assert "@v-2" not in woken(d)
+            # Cut short before the waiter was started: a later command starts it.
+            state = saved(d)
+            state["owed_dispatch"]["queued"] -= 61
+            with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+                json.dump(state, f)
+            run(d, "status")
+            assert started == [d, d], started
+        run(d, "dispatch", "--owed")  # what the waiter runs
+        assert "owed_dispatch" not in saved(d), saved(d)
+        assert [p["to"] for p in board_posts(d) if p.get("requests") == cand] == [["v"], ["v-2"]]
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+        assert "test %s v-2" % cand in run(d, "read", "v-2")
+
+    def test_the_waiter_a_blocked_verdict_starts_posts_the_command(self):
+        d, cand = self._planned()
+        verdict(d, "v", "blocked", candidate=cand, note="no boot")
+        until(lambda: any(p.get("requests") == cand and p["to"] == ["v-2"] for p in board_posts(d)))
+        until(lambda: not board_module().lock_held(os.path.join(d, ".dispatch-waiter")))
+        assert "owed_dispatch" not in saved(d), saved(d)
+
     def test_a_held_successor_given_other_work_is_not_released_by_the_brief_for_it(self):
         d, project = self._fresh()
         fail(d, "v", ["w"], "the retry sends two fetches")
