@@ -153,7 +153,7 @@ Its context is re-read at every turn, so a wake must need a decision. `wakes_coo
 | `context_cap` | unset | a context limit for non-verifiers, on the user's word |
 | `milestone_compact`, `compact_at` | off, unset | compacting the coordinator's conversation |
 
-`accept` and `close` cannot change after `init`. A run from before a key existed reads its legacy default (`POLICY`, `policy_of`).
+`accept` and `close` cannot change after `init`. A key a roster does not hold reads as its default (`POLICY`, `policy_of`).
 
 ## State on disk
 
