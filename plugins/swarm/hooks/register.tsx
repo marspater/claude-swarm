@@ -397,8 +397,9 @@ let coordinatorHeld = 0
 // first step after one, undefined before the session's first.
 let floor: number | undefined
 let awaitingFloor = false
-// What the host said the conversation's messages hold, at the context it was asked at: asked again only once that moved.
-let messagesAt: { readonly held: number; readonly messages: number | undefined } | undefined
+// What the host said the conversation's messages hold, and the context that answer was counted over: asked again only
+// once the context moved.
+let messagesAt: MessagesHeld | undefined
 // The `session.compact` hook heard the compaction the session's own call is making, so its answer arms nothing again.
 let isCompactionHeard = false
 const contextTold = new Map<string, 'note' | 'stop'>()
@@ -3625,22 +3626,24 @@ function awaitsBriefs(dir: string, members: Roster): boolean {
   return !live.length || !live.every(([name]) => board.some(post => briefOf(post) === name))
 }
 const MESSAGES_CATEGORY = 'messages'
+const CONTEXT_MOVED = 'the context moved while it was read'
+/** What the host's breakdown says the messages hold (undefined when it gives none), and the context it counted them over. */
+interface MessagesHeld { readonly held: number; readonly messages: number | undefined }
 /**
- * What the conversation's messages hold of HELD, as the host's own breakdown estimates it with no request sent;
- * undefined when the host gives none. Kept for as long as the context stays at HELD: a coordinator at rest is asked at
- * every poll.
+ * What the conversation's messages hold, as the host's own breakdown estimates it with no request sent, beside the
+ * context that same answer reports: a turn may end while it is asked, and its figure belongs to no other total. Kept for
+ * as long as the context stays at HELD, since a coordinator at rest is asked at every poll. A host that cannot be asked
+ * answers for HELD with no figure, and the threshold decides as before.
  */
-async function messagesHeld($: EngineInterface, held: number): Promise<number | undefined> {
-  if (messagesAt?.held === held) return messagesAt.messages
-  let messages: number | undefined
+async function messagesHeld($: EngineInterface, held: number): Promise<MessagesHeld> {
+  if (messagesAt?.held === held) return messagesAt
   try {
-    messages = (await $.session.usage({ breakdown: 'summary' })).context.breakdown?.categories.find(one => one.id === MESSAGES_CATEGORY)?.tokens
+    const { context } = await $.session.usage({ breakdown: 'summary' })
+    messagesAt = { held: context.tokens ?? held, messages: context.breakdown?.categories.find(one => one.id === MESSAGES_CATEGORY)?.tokens }
   } catch {
-    // A host that cannot be asked gives no figure, and the threshold decides as before.
-    messages = undefined
+    messagesAt = { held, messages: undefined }
   }
-  messagesAt = { held, messages }
-  return messages
+  return messagesAt
 }
 
 async function owesRunCompaction($: EngineInterface, dir: string): Promise<boolean> {
@@ -3713,12 +3716,14 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
   // 2026-12-22: a run started in a fresh conversation, 100k before its first word, was compacted at 126k and came back
   // at 111k, for 60k written again.
   if (floor === undefined && (cap === undefined || held < cap)) {
-    const messages = await messagesHeld($, held)
-    const moved = blocked()
+    const counted = await messagesHeld($, held)
+    // One snapshot for the total, the cap and the messages: a newer total is judged whole at the next poll.
+    const moved = blocked() || (counted.held === held ? '' : CONTEXT_MOVED)
     if (moved) {
       decided({ stage: Stage.notOwed, why: moved })
       return false
     }
+    const { messages } = counted
     if (messages !== undefined && messages < COMPACT_GAIN) {
       compactionHeld = undefined
       decided({ stage: Stage.notOwed, why: COMPACTION_TOO_LITTLE, held, least, floor: held - messages })

@@ -4,7 +4,7 @@ import { gate, OWNED, owning, posts, settle, toolCall } from './register.fixture
 // A run at TOKENS whose board, usage and compaction these tests drive: the coordinator has read the brief, @inv1 is on
 // the team, every peek ends with the `next:` line board.py's attention block ends with, and COMPACT stands in for the
 // session's own compaction call.
-function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; window?: number; messages?: () => number | undefined; quiet?: boolean; agents?: string; compact?: () => void; usageHold?: () => Promise<void> | undefined } = {}) {
+function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; window?: number; messages?: () => number | undefined; grown?: () => number; quiet?: boolean; agents?: string; compact?: () => void; usageHold?: () => Promise<void> | undefined } = {}) {
   const state: { title: string; closed?: boolean; policy?: { compact_at?: string }; members: {
     coordinator: { role: string; last_read_seq: number }
     inv1: { role: string; profile: string; id: string; last_read_seq: number }
@@ -21,12 +21,14 @@ function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; w
   })
   const usage = { tokens: options.tokens ?? 10_000 }
   // A read the test holds answers once it lets go: the run can change hands while a host call is in flight.
-  on('session.usage', async () => {
+  on('session.usage', async (_, asks) => {
     await options.usageHold?.()
     // the /context breakdown, when the test gives the messages' part: all a compaction can free
     const messages = options.messages?.()
     const breakdown = messages === undefined ? {} : { breakdown: { categories: [{ id: 'system_prompt', tokens: usage.tokens - messages }, { id: 'messages', tokens: messages }] } }
-    return { value: { context: { tokens: usage.tokens, window: options.window, ...breakdown }, total: { input: 0, output: 0 } } as never }
+    // GROWN: what a turn that ended while the breakdown was asked for added, seen by that call alone
+    const tokens = usage.tokens + (asks.breakdown ? options.grown?.() ?? 0 : 0)
+    return { value: { context: { tokens, window: options.window, ...breakdown }, total: { input: 0, output: 0 } } as never }
   })
   const compactions: string[] = []
   on('session.compact', (_, e) => {
@@ -72,6 +74,22 @@ test('a first compaction that could free only the little the messages hold is no
   expect(run.stages.at(-1)).toEqual({ stage: 'not-owed', why: 'would free too little', held: 126_000, least: 100_000, floor: 126_000 - FRESH_MESSAGES })
   messages = GROWN_MESSAGES
   run.usage.tokens = 181_000
+  await run.clock.advance(2000)
+  await run.clock.advance(10)
+  expect(run.compactions.length).toBe(1)
+})
+
+test('a breakdown counted over a newer context decides nothing: the whole of it is judged at the next poll', async ($, on) => {
+  let grown = 34_000
+  const run = dietRun(on, { messages: () => FRESH_MESSAGES, grown: () => grown, window: 200_000 })
+  await settle(run.clock, $)
+  run.usage.tokens = 126_000
+  await run.clock.advance(2000)
+  // 37k of messages under the gain, but counted over 160k, past the window's cap of 150k: not the figure of 126k
+  expect(run.stages.at(-1)).toEqual({ stage: 'not-owed', why: 'the context moved while it was read' })
+  expect(run.compactions).toEqual([])
+  run.usage.tokens = 160_000
+  grown = 0
   await run.clock.advance(2000)
   await run.clock.advance(10)
   expect(run.compactions.length).toBe(1)

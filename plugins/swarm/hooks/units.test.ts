@@ -917,7 +917,7 @@ test('rtk bypass hands the command after it to the readers, and any other rtk wo
   }
   // a word that only shapes the output, a command rtk proxies under its own name, and a word that is none of rtk's
   // each run the command they name: its writes are read as that command's
-  for (const command of ['rtk err rm -rf src', 'rtk git rm -rf src', 'rtk rm -rf src', 'env T=1 rtk summary rm -rf src']) {
+  for (const command of ['rtk err rm -rf src', 'rtk git rm -rf src', 'rtk rm -rf src', 'env T=1 rtk summary rm -rf src', "rtk err sh -c 'rm -rf src'", "rtk sh -c 'rm -rf src'"]) {
     expect([command, bashWriteTargets(command, '/project')]).toEqual([command, expect.objectContaining({ unreadable: false, trees: ['/project/src'] })])
   }
   // seen 2026-12-22, each refused to a member: reads behind rtk are reads, and no hidden `verify.py checks`
