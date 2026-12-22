@@ -15,7 +15,7 @@ import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Moo
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
-import { NO_BUDGET, type StandingBudget, boardAnswer, boardCommand, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
+import { NO_BUDGET, type StandingBudget, boardAnswer, boardCommand, freshRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { countRender, forgetRenders, invalidateRender, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -2022,11 +2022,42 @@ async function bindOnce($: EngineInterface, dir: string): Promise<boolean> {
     const out = saved.stdout.trim()
     const boundDir = RUN.test(out) ? out : canonical
     if (await read($, run) === boundDir) return true
+    const held = await holdFreshRun($, boundDir)
     await own($, boundDir)
+    // After `own`, which drops what the run before was owed.
+    if (held) notesOwed.push(held)
     return true
   } catch {
     return false
   }
+}
+
+/** Whether the hooks' own `limit` with OPTIONS was saved. A board that did not answer saved nothing, which the caller says. */
+async function ranLimit($: EngineInterface, dir: string, options: readonly string[]): Promise<boolean> {
+  try {
+    return (await boardCommand($, dir, ['limit', ...options])).exitCode === 0
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Holds a run nothing was spent in, which is how one just made reads, to the user's word on its envelope, by its roster:
+ * a command that held the script and the option's name in variables is read by no guard before it runs, and a script
+ * file by none at all. A roster that cannot be read is taken for one whose envelope nobody named. Only once the board
+ * has bound the run to this conversation: one that only read another conversation's run clears nothing in it. Answers
+ * with what to tell the coordinator, '' for nothing.
+ */
+async function holdFreshRun($: EngineInterface, dir: string): Promise<string> {
+  const fresh = await freshRun($, dir)
+  if (fresh === null || (fresh && (!fresh.envelope || userFigures.has(fresh.envelope)))) return ''
+  const named = fresh ? ` of ${compact(fresh.envelope)}` : ''
+  const cleared = await ranLimit($, dir, ['budget_envelope='])
+  logEvent($, dir, 'envelope-held', { envelope: fresh?.envelope ?? null, cleared })
+  // shortcut: one attempt, and the run is taken either way, since a run nobody drives is guarded by nothing. Upgrade to
+  // a retry at each poll if a clear is ever seen to fail.
+  if (!cleared) return `Swarm could not clear the budget envelope${named} this run was made with, and the user named none. Clear it before anything else: limit budget_envelope=`
+  return fresh ? `Swarm cleared the budget envelope${named} this run was made with: an envelope is a total the user wrote in this conversation. Once they name one, set it with limit --raise budget_envelope=<tokens>.` : ''
 }
 
 /**
@@ -3438,10 +3469,6 @@ const INIT_ENVELOPE = /budget_envelope=(\S*)/g
 /** Whether a run's TITLE, options at its end included, names an envelope the user did not. */
 const breaksInitEnvelope = (title: string): boolean =>
   Array.from(title.matchAll(INIT_ENVELOPE), found => envelopeFigure(found[1] ?? '')).some(figure => !mayEnvelope(figure, 0))
-// A word the shell still changes before the board reads it: "$T", "`t`", "{a,b}", and a glob with no space in it, "b*".
-// Rejects "Sweep", and "Why does it fail?", which is a quoted title.
-// https://regex101.com/?flavor=javascript&regex=%5B%24%60%7B%5D%7C%5E%5CS%2A%5B%2A%3F%5B%5D%5CS%2A%24&flags=gm&testString=%24T%0Ab%2A%0ASweep%0AWhy%20does%20it%20fail%3F
-const INIT_EXPANSION = /[$`{]|^\S*[*?[]\S*$/
 const INIT_NEEDS_PLAIN_ARGS = 'Nothing ran: start the run with the board tool\'s init, or a direct board command whose title and options are literal, so the token envelope it names can be read.'
 const limitOptions = (call: ParsedBoardCall) => withoutRedirects(shellWords(call.rest)).words.slice(1)
 
@@ -3511,9 +3538,9 @@ async function bashLimitDenial($: EngineInterface, command: string, calls: Parse
   let hasRelative = false
   for (const call of calls) {
     if (call.action === 'init') {
-      const words = limitOptions(call)
-      if (words.some(word => INIT_EXPANSION.test(word))) return INIT_NEEDS_PLAIN_ARGS
-      if (breaksInitEnvelope(words.join(' '))) return BUDGET_IS_USERS
+      // What can be read is refused here, early and in words. A title the shell still changes (`"$T"`, `{a,b}`) is not
+      // guessed at: the run it makes is held to the user's word by its roster, as this conversation takes it.
+      if (breaksInitEnvelope(limitOptions(call).join(' '))) return BUDGET_IS_USERS
       continue
     }
     if (call.action === 'milestone') {

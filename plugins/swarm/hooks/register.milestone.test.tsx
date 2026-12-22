@@ -143,7 +143,8 @@ test('the user\'s "raise it by 500k" authorises one increment and no total, and 
 
 // What the run may rise to by itself is the user's word, as the budget is: at `limit` and in the title `init` is given.
 test('an envelope takes a figure the user wrote, and lowering or clearing it takes none', async ($, on) => {
-  const state = { title: 'Demo swarm', limits: { budget: '3000000', budget_envelope: '5000000' }, members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }
+  // a run that has spent: one with nothing spent is held to the user's word as the conversation takes it (below)
+  const state = { title: 'Demo swarm', limits: { budget: '3000000', budget_envelope: '5000000' }, usage: { tokens: { coordinator: 1 } }, members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }
   const { seen, answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: [], text: 'started' }), roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => answer(board(e)))
   on('agent.list', () => ({ value: [] }))
@@ -170,8 +171,6 @@ test('an envelope takes a figure the user wrote, and lowering or clearing it tak
     ['init with a policy after it', () => init('Sweep budget_envelope=8000000 gate=on'), USERS],
     ['init in Bash', () => start('"Sweep" budget_envelope=8000000'), USERS],
     ['init in Bash, in the quoted title', () => start("'Sweep budget_envelope=8000000'"), USERS],
-    ['init with a variable', () => start('Sweep "$E"'), PLAIN],
-    ['init with braces', () => start('{Sweep,budget_envelope}=8000000'), PLAIN],
     ['init through a variable', () => bash('S=/p/board.py; python3 $S /project/.swarm/next init Sweep budget_env"elope"=8000000'), PLAIN],
   ]
   for (const [label, call, why] of refused) expect([label, (await call()).deny?.includes(why)]).toEqual([label, true])
@@ -181,7 +180,11 @@ test('an envelope takes a figure the user wrote, and lowering or clearing it tak
     expect([option, (await tool(option)).deny, lastLimit()]).toEqual([option, undefined, `limit ${option}`])
     expect([option, (await limit(option)).deny]).toEqual([option, undefined])
   }
-  expect((await start('"Why does it fail?"')).deny).toBeUndefined()
+  // a title the shell still changes names no envelope that can be read: it is not refused for what it might spell
+  await ['"Why does it fail?"', "'Fix the `parse` crash'", '"Cost under $5 for {a,b}"'].reduce<Promise<void>>(async (earlier, title) => {
+    await earlier
+    expect([title, (await start(title)).deny]).toEqual([title, undefined])
+  }, Promise.resolve())
   // once the user has written the figure, every way takes it, and only that figure
   await $.prompt.submit({ text: 'start with 3M, up to 8M if it needs it', origin: { kind: 'composer' }, wait: false })
   expect([(await tool('budget_envelope=8000000')).deny, lastLimit()]).toEqual([undefined, 'limit --raise budget_envelope=8000000'])
@@ -189,6 +192,79 @@ test('an envelope takes a figure the user wrote, and lowering or clearing it tak
   expect((await tool('budget_envelope=9000000')).deny).toContain(USERS)
   expect((await init('Sweep budget_envelope=9000000')).deny).toContain(USERS)
   expect((await start('"Sweep" budget_envelope=8000000')).deny).toBeUndefined()
+})
+
+// A command that holds the script and the option's name in variables is read by no guard before it runs, so what is
+// judged is the roster of the run it made, as this conversation takes it. A run that has spent is an older one resumed.
+const NEXT_RUN = '/project/.swarm/next-20261117-101010'
+const HIDDEN_ENVELOPE = 'X=elope; S=/p/board.py; python3 $S /project/.swarm/next init "Sweep budget_env$X=8000000"'
+async function takesRunMade($: Parameters<typeof toolCall>[0], on: Parameters<typeof owning>[0], state: { roster: string; said?: string; isRefused?: boolean; commands?: readonly string[] }): Promise<{ limits: string[]; taken: string; context: string }> {
+  let pointer = 'old-20261116-101010'
+  const { seen, answer, board } = owning(on, {
+    exists: true,
+    board: () => posts({ agent: 'coordinator', to: [], text: 'started' }),
+    read: path => path === '/project/.swarm/current' ? `${pointer}\n` : undefined,
+    roster: () => state.roster,
+  })
+  on('process.run', (_, e) => e.argv[3] === 'limit' && state.isRefused ? { value: { exitCode: 1, stdout: '', stderr: 'locked', isStdoutTruncated: false, isStderrTruncated: false } } : answer(board(e)))
+  on('agent.list', () => ({ value: [] }))
+  on('tool.call', () => {
+    pointer = 'next-20261117-101010'
+    return { result: { stdout: `${NEXT_RUN}\n`, stderr: '' } }
+  })
+  mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  if (state.said) await $.prompt.submit({ text: state.said, origin: { kind: 'composer' }, wait: false })
+  const context = await (state.commands ?? [HIDDEN_ENVELOPE]).reduce<Promise<string>>(async (earlier, command) => {
+    const said = await earlier
+    const made = await toolCall($, { tool: 'Bash', command })
+    expect([command, made.deny]).toEqual([command, undefined])
+    return `${said} ${(made.context ?? []).join(' ')}`
+  }, Promise.resolve(''))
+  return { limits: seen.commands.filter(command => command.startsWith('limit')), taken: seen.restore, context }
+}
+const ALREADY_SPENT = 120_000
+const madeWith = (limits: Record<string, string>, used = 0): string =>
+  JSON.stringify({ title: 'Sweep', auto_budget: true, limits, usage: { tokens: { coordinator: used } }, members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } })
+
+test('a run made with an envelope nobody named loses it as the conversation takes it', async ($, on) => {
+  const { limits, taken, context } = await takesRunMade($, on, { roster: madeWith({ budget: '3000000', budget_envelope: '8000000' }) })
+  expect([limits, taken]).toEqual([['limit budget_envelope='], NEXT_RUN])
+  expect(context).toContain('cleared the budget envelope of 8.0M')
+})
+
+// However the command spelled it: read off no command, so no spelling is a way round. A script file's init is read by
+// nothing, and its run is held when a board command first names it.
+const UNREAD_WAYS: readonly (readonly [string, readonly string[]])[] = [
+  ['a variable in the title', ['E=budget_envelope=8000000; python3 /p/board.py /project/.swarm/next init Sweep "$E"']],
+  ['braces', ['python3 /p/board.py /project/.swarm/next init {Sweep,budget_envelope}=8000000']],
+  ['a script file', ['bash /tmp/start.sh', `python3 /p/board.py "${NEXT_RUN}" read coordinator`]],
+]
+UNREAD_WAYS.forEach(([way, commands]) => {
+  test(`a run made with an envelope nobody named loses it: ${way}`, async ($, on) => {
+    const { limits, taken } = await takesRunMade($, on, { roster: madeWith({ budget: '3000000', budget_envelope: '8000000' }), commands })
+    expect([limits, taken]).toEqual([['limit budget_envelope='], NEXT_RUN])
+  })
+})
+
+test('a run made with the envelope the user wrote keeps it', async ($, on) => {
+  const { limits, taken } = await takesRunMade($, on, { roster: madeWith({ budget: '3000000', budget_envelope: '8000000' }), said: 'start with 3M, up to 8M if it needs it' })
+  expect([limits, taken]).toEqual([[], NEXT_RUN])
+})
+
+test('a run that has spent keeps its envelope when a conversation takes it: it was not made here', async ($, on) => {
+  const { limits, taken } = await takesRunMade($, on, { roster: madeWith({ budget: '3000000', budget_envelope: '8000000' }, ALREADY_SPENT) })
+  expect([limits, taken]).toEqual([[], NEXT_RUN])
+})
+
+test('a run whose roster cannot be read is taken for one with an envelope nobody named', async ($, on) => {
+  expect((await takesRunMade($, on, { roster: '{' })).limits).toEqual(['limit budget_envelope='])
+})
+
+test('a run whose envelope could not be cleared is taken all the same, and the coordinator is told to clear it', async ($, on) => {
+  const { taken, context } = await takesRunMade($, on, { roster: madeWith({ budget: '3000000', budget_envelope: '8000000' }), isRefused: true })
+  expect(taken).toBe(NEXT_RUN)
+  expect(context).toContain('could not clear the budget envelope of 8.0M')
 })
 
 test('a report that quotes the frame\'s closing tag is read to the frame\'s own close, its last sentence included', async ($, on) => {

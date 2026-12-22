@@ -302,6 +302,22 @@ export function headOf($: EngineInterface, checkout: string) {
 /** The two run figures only the user may raise, as they stand; 0 where none is set. */
 export interface StandingBudget { readonly budget: number; readonly envelope: number }
 export const NO_BUDGET = Object.freeze({ budget: 0, envelope: 0 } as const satisfies StandingBudget)
+/**
+ * The same two figures of a run nothing was spent in, which is how one just made reads: null for a run that has spent,
+ * undefined when its roster cannot be read. Apart from `standingBudget`, where an unread roster stands for no budget:
+ * here the caller holds the run to the user's word, and must not take an unread one for a run that names no figure.
+ */
+export async function freshRun($: EngineInterface, dir: string): Promise<StandingBudget | null | undefined> {
+  try {
+    const parsed: unknown = JSON.parse(await $.fs.read(`${dir}/members.json`))
+    if (!isObject(parsed)) return undefined
+    if (tokensUsed(isObject(parsed.usage) && isObject(parsed.usage.tokens) ? parsed.usage.tokens : {})) return null
+    const limits = isObject(parsed.limits) ? parsed.limits : {}
+    return { budget: budgetOf({ limits }), envelope: envelopeOf({ limits }) }
+  } catch {
+    return undefined
+  }
+}
 /** What stands in the run TARGET names, as its caller chose it; NO_BUDGET when it cannot be read. */
 export async function standingBudget($: EngineInterface, target: Promise<string>): Promise<StandingBudget> {
   const dir = await target.catch(() => '')
