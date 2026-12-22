@@ -104,7 +104,7 @@ from .commits import (
     INTEGRATION, branch_starts, carried, changed_files, checkout_start, foreign_unpassed, fresh, is_ancestor, lineage,
     lineage_commits, own_range, predecessor_work, project_base, repeats_work, run_start, work_apart,
 )
-from .handover import HANDOVER_USAGE, START_FROM, handover_due, land_milestone, write_handover
+from .handover import HANDOVER_USAGE, START_FROM, handover_cause, handover_due, land_milestone, write_handover
 from .journal import (
     BIND_KEY, COMMIT, COORDINATOR, EVENTS_FILE, LOCK_FILE, OWED_WAIT_S, RUN_NAME, SWARM_DIR, UNLOGGED,
     VERIFICATION_FILE, append_post, binding_file, event, events_of, load_state, lock_flag, logged_args, private,
@@ -3073,6 +3073,20 @@ def main(argv):
                       "such as {\"%s\": \"resolved\"}" % (", ".join(new), new[0]))
             if stuck:
                 print("paused: %s. The coordinator asks the user how to go on" % stuck)
+            if cmd == "post" and sender == COORDINATOR and post.get("ask") and policy_of(state)["auto_handover"] != "on":
+                # With the policy on, the board hands the piece on at the wake. Off, the coordinator is told here, at the
+                # one moment it decides who gets the task, and with the figures: a line in a guide was passed over in
+                # every recorded run.
+                for name in post["to"]:
+                    cause = "" if name == COORDINATOR else handover_cause(state, posts, name, time.time())
+                    if cause not in ("heavy", "cold"):
+                        continue
+                    held = members[name]["held"]
+                    costs = ("its work has landed, so each step of this task reads them again, about %s a step" % f"{held // 10:,}"
+                             if cause == "heavy" else "its cache has run out, so the wake for this buys all %s again" % f"{held:,}")
+                    print("note: @%s holds %s tokens and %s. `replace %s %s` gives the task to a fresh agent with the record "
+                          "of what @%s did; auto_handover=on does that by itself"
+                          % (name, f"{held:,}", costs, name, next_name(name, members), name))
             if cmd == "post" and post.get("re"):
                 # An answer by number may settle the coordinator's question that held this member's READY back
                 # (`readiness`), and so may the coordinator withdrawing it: the team may be complete again, with no

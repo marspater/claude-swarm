@@ -6996,6 +6996,48 @@ class PieceHandover(unittest.TestCase):
         assert len(board_posts(d)) == count
         assert [item["member"] for item in json.loads(run(d, "attention", "--json"))["items"] if item["kind"] == "unstarted"] == ["w-2"]
 
+    def landed(self, d: str) -> None:
+        """@w's READY left nothing over and its candidate was accepted: the roster says so as `verify accept` does."""
+        run(d, "ready", "w", "--uncovered=[]", stdin="done")
+        state = saved(d)
+        state["accepted_seq"] = len(board_posts(d))
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(state, f)
+
+    def test_a_finished_heavy_writer_given_more_work_is_succeeded_though_its_cache_is_warm(self):
+        # Seen 2026-12-22: a worker whose work was accepted took three follow-up tasks at 150k to 180k held, 418k
+        # tokens at about 20k a step, its cache warm throughout, so no cold wake ever handed the piece on.
+        d = self.crew(held=150_000)
+        self.landed(d)
+        run(d, "post", "coordinator", "--ask", "@w One more case")
+        seq = board_posts(d)[-1]["seq"]
+        code, _, err = engine.board(d, "claim", "w", "a1", str(seq))
+        assert code != 0 and "@w is not woken: @w-2 takes over its piece" in err, (code, err)
+        assert saved(d)["members"]["w"]["handed_over"] == "heavy", saved(d)["members"]["w"]
+        assert [e["trigger"] for e in board_events(d) if e["kind"] == "transition" and e.get("what") == "handover"] == ["heavy"]
+
+    def test_a_writer_whose_work_is_not_accepted_yet_keeps_its_piece_while_warm(self):
+        d = self.crew(held=150_000)
+        run(d, "ready", "w", "--uncovered=[]", stdin="done")  # in a candidate nobody accepted: its context is the rework's
+        run(d, "post", "coordinator", "--ask", "@w One more case")
+        assert re.fullmatch(r"[a-f0-9]{32}\n", run(d, "claim", "w", "a1", str(board_posts(d)[-1]["seq"])))
+        assert set(saved(d)["members"]) == {"coordinator", "w"}
+
+    def test_with_the_flag_off_the_coordinator_is_told_what_the_task_will_cost(self):
+        d = self.crew("auto_handover=off", held=150_000)
+        self.landed(d)
+        said = run(d, "post", "coordinator", "--ask", "@w One more case")
+        assert "@w holds 150,000 tokens" in said and "about 15,000 a step" in said and "replace w w-2" in said, said
+        assert set(saved(d)["members"]) == {"coordinator", "w"}  # told, not done
+        # one whose cache has run out is told as that, and a light one or a plain note is told nothing
+        self.hold(d, "w", last_step_at=int(time.time()) - 301, held=110_000)
+        assert "buys all 110,000 again" in run(d, "post", "coordinator", "--ask", "@w And another")
+        self.hold(d, "w", last_step_at=int(time.time()), held=90_000)
+        assert "holds" not in run(d, "post", "coordinator", "--ask", "@w A third")
+        on = self.crew(held=150_000)
+        self.landed(on)
+        assert "holds" not in run(on, "post", "coordinator", "--ask", "@w One more case")  # the board does it at the wake
+
     def test_a_cold_verifier_is_succeeded_at_its_claim(self):
         d = self.crew()
         run(d, "ready", "w", stdin="done")
@@ -7040,6 +7082,18 @@ class PieceHandover(unittest.TestCase):
         assert not any(reasons.values()), {why: said for why, said in reasons.items() if said}
         verifier = [{**post, "outcome": "blocked"} if post.get("kind") == "ready" else post for post in posts]
         assert due(verifier, role="verifier") == "" and due(verifier, role="verifier", **cold) == "cold"
+        # heavy and warm: only a writer whose newest READY is accepted, at the READY figure or over it
+        ready_at = next(post["seq"] for post in covered if post.get("kind") == "ready")
+        accepted = {"accepted_seq": ready_at}
+        assert due(covered, top=accepted) == "heavy" and due(covered, top=accepted, held=125_000) == "heavy"
+        assert due(covered, top=accepted, **cold) == "heavy"
+        again = [*covered, {**covered[ready_at - 1], "seq": len(covered) + 1}]  # a READY since, in no accepted candidate
+        light = {
+            "under the READY figure": due(covered, top=accepted, held=124_999), "accepted before its READY": due(covered, top={"accepted_seq": ready_at - 1}),
+            "only told something": due([*finished, later[-1]], top=accepted), "a READY since": due(again, top=accepted),
+            "a verifier": due(verifier, top=accepted, role="verifier"), "policy off": due(covered, top=accepted, policy={"auto_handover": "off"}),
+        }
+        assert not any(light.values()), {why: said for why, said in light.items() if said}
 
     def test_a_held_or_claimed_member_is_refused_before_a_handover(self):
         for fields in ({"paused": "spent"}, {"milestone_held": "1"},

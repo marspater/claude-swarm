@@ -335,11 +335,25 @@ def at_rest(name, member, posts):
     return report is not None and not any(report < p["seq"] <= given and name in p["to"] for p in posts)
 
 
+def landed_ready(state, posts, name):
+    """Whether NAME's newest READY came before the last acceptance: its work has landed, and none of it is taken back
+    when the piece changes hands."""
+    newest = max((post["seq"] for post in posts if post["agent"] == name and post.get("kind") == "ready"), default=0)
+    return 0 < newest <= state.get("accepted_seq", 0)
+
+
 def handover_due(state, posts, name, now):
-    """Why NAME's piece changes hands before NAME is given anything more: "ready", its READY left work uncovered;
-    "cold", a wake would buy its context again; or "". The hooks ask nothing of this: `ready` and `claim` alone decide."""
+    """Why NAME's piece changes hands before NAME is given anything more, under `auto_handover`: `handover_cause`'s
+    answer, or "" with the policy off. The hooks ask nothing of this: `ready` and `claim` alone decide."""
+    return handover_cause(state, posts, name, now) if policy_of(state)["auto_handover"] == "on" else ""
+
+
+def handover_cause(state, posts, name, now):
+    """Why NAME's piece would change hands, whatever the policy says: "ready", its READY left work uncovered; "heavy",
+    its work has landed and it is asked for more while it holds what every step of that would read again; "cold", a
+    wake would buy its context again; or ""."""
     member = state["members"].get(name)
-    if (name == COORDINATOR or not isinstance(member, dict) or policy_of(state)["auto_handover"] != "on"
+    if (name == COORDINATOR or not isinstance(member, dict)
             or state.get("closed") or state.get("paused") or member.get("killed") or member.get("paused")
             or member.get("milestone_held") == "1" or member.get("checks_held") == "1"
             or member_generation(member) >= HANDOVER_GENERATIONS):
@@ -350,7 +364,13 @@ def handover_due(state, posts, name, now):
         return ""
     if not verifier and held >= HANDOVER_READY_HELD and handover_remaining(member, posts, name):
         return "ready"
+    # A finished piece whose READY counts may be in a candidate: a note to its writer must not take that READY back.
+    standing = name in readiness(state["members"], posts) and not handover_remaining(member, posts, name)
+    # Warm too, once its work has landed: each step of the new task reads all it holds again. Seen 2026-12-22: 418k
+    # tokens on three follow-ups at 150k to 180k held, the cache warm throughout; 7% and 9% of two earlier runs. Not
+    # before acceptance, when what it holds is what the rework needs.
+    if not verifier and not standing and held >= HANDOVER_READY_HELD and landed_ready(state, posts, name):
+        return "heavy"
     if held < HANDOVER_COLD_HELD or not cold_wake(member, now):
         return ""
-    # A finished piece whose READY counts may be in a candidate: a note to its writer must not take that READY back.
-    return "" if name in readiness(state["members"], posts) and not handover_remaining(member, posts, name) else "cold"
+    return "" if standing else "cold"
