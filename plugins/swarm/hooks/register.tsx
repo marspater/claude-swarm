@@ -487,6 +487,11 @@ function spendNotes(agentId: string): string[] {
   // Every agent's context is measured, but only a member of the open run driven here is told anything: an ordinary
   // agent in a conversation with no run has no board to post on.
   if (ownedRoster?.closed !== false || !memberOfAgent(agentId)) return notes
+  const mention = mentionHolds.get(`${ownedRoster.dir}/${memberOfAgent(agentId)?.[0]}`)
+  if (mention && mention.told !== mention.seq) {
+    mention.told = mention.seq
+    notes.push(`Swarm: post #${mention.seq} on the board mentions you. Read the board now, unless you already have: left unread for a minute, it costs the coordinator a turn to pass on.`)
+  }
   const held = heldBy.get(agentId) ?? 0
   // A read-only member is told early to post as it goes: what is on the board outlives a pause and the ceiling, and
   // costs no wake of its whole context to recover.
@@ -887,6 +892,9 @@ type SpecialistWake = { name: string; id: string; seq: number; attempts: number;
 let specialistWakes: SpecialistWake[] = []
 // The posts a fresh specialist is expected to see when it reads the board at startup.
 const startupReads = new Map<string, { address: string; through: number }>()
+// A running specialist's owed mention is hinted on its next tool result; the coordinator relays it only once this has passed.
+const MENTION_HOLD_MS = 60_000
+const mentionHolds = new Map<string, { seq: number; at: number; told: number }>()
 // Specialists owed a mention with no agent address on the roster: named in a relay notice, never the cause of one.
 let unaddressed: { name: string; seq: number }[] = []
 let relayRun = ''
@@ -1067,6 +1075,7 @@ function resetMonitoring(): void {
   unaddressed = []
   specialistWakes = []
   startupReads.clear()
+  mentionHolds.clear()
   relayRun = relayHinted = relayPrompted = ''
   windingDown = ''
   windTold.clear()
@@ -2171,6 +2180,7 @@ async function deliver(
       continue
     }
     if (seq === undefined) {
+      mentionHolds.delete(`${dir}/${name}`)
       const told = member.told
       const agent = findAgent(agents, id)
       if (told && member.last_read_seq < told.seq && told.seq === member.last_nudged_seq && told.times < WAKE_ATTEMPTS &&
@@ -2198,10 +2208,19 @@ async function deliver(
     // Claude skips the sending plugin's tool hooks in a plugin-origin wake,
     // even when the plugin calls SendMessage. These roles need a model-origin send.
     if (SPECIALISTS.includes(member.profile ?? '')) {
+      const status = findAgent(agents, id)?.status
       const startup = startupReads.get(`${dir}/${name}`)
-      if (startup?.address === id && seq <= startup.through) {
-        const status = findAgent(agents, id)?.status
-        if (status === 'pending' || status === 'running') continue
+      if (startup?.address === id && seq <= startup.through && (status === 'pending' || status === 'running')) continue
+      let hold = mentionHolds.get(`${dir}/${name}`)
+      if (!hold && status === 'running') {
+        hold = { seq, at: now, told: 0 }
+        mentionHolds.set(`${dir}/${name}`, hold)
+      }
+      if (hold) {
+        hold.seq = seq
+        if (status === 'running' && now - hold.at < MENTION_HOLD_MS) continue
+        // The relay carries the mention from here on: no hint follows it.
+        hold.told = seq
       }
       results.relay.push({ name, id, seq, attempts: claim?.attempts ?? 0, told: member.told?.times ?? 0, native: false })
       continue

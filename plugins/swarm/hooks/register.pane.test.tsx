@@ -2,7 +2,7 @@ import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { wakeMessage } from './command'
 import { semanticIcon } from './palette'
 import { INVALIDATE_SITES, RENDER_CAUSES, type RenderCause, type RenderTally } from './render-log'
-import { BOARD, OWNED, PANE, ROSTER, demoPane, ends, gate, killCommand, nearBudget, owning, posts, swarmCommand, toolCall, type On, type ToolInput } from './register.fixtures'
+import { BOARD, OWNED, PANE, ROSTER, demoPane, ends, gate, killCommand, nearBudget, owning, posts, settle, swarmCommand, toolCall, type On, type ToolInput } from './register.fixtures'
 
 test('with no swarm the pane says how to start one', async $ => {
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -1941,7 +1941,7 @@ test('specialists read posts from before their launch without a wake, and later 
   expect(seen.prompts).toHaveLength(0)
 
   board = posts(...briefs, { agent: 'coordinator', to: ['storage'], text: '@storage Include recovery.' })
-  await clock.advance(2000)
+  await clock.advance(62_000)  // a running specialist is given a minute to read it first
   expect(seen.prompts).toHaveLength(1)
   expect(seen.prompts[0]).toContain(wakeMessage(4))
   expect(seen.prompts[0]).not.toContain('@views')
@@ -2145,6 +2145,102 @@ test('one relay notice names every specialist with its address, an exhausted one
   // the turn those prompts start is not told again on its first tool call
   await $.turn.start({ text: relay, turnId: 'c2' })
   expect((await toolCall($, { tool: 'Read', file_path: '/project/a.ts' })).context).toBeUndefined()
+})
+
+// A run whose one specialist, @probe (p1), has read its brief. MENTION posts a peer's mention of it, HINTS makes one of
+// its tool calls and gives the posts the result names, and PROBE.status undefined lists no agent for it.
+function mentionRun(on: On) {
+  const probe: { status?: string; read: number } = { status: 'running', read: 1 }
+  const list = [{ agent: 'coordinator', to: ['probe'], text: '@probe BRIEF' }]
+  const { seen, answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify({ title: 'Demo', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    peer: { role: 'worker', last_read_seq: 1 },
+    probe: { role: 'worker', profile: 'investigator', writes: '0', id: 'p1', last_read_seq: probe.read },
+  } }) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({ value: (probe.status ? [{ id: 'p1', description: '@probe', type: 'swarm:investigator', status: probe.status }] : []) as never }))
+  const mention = () => list.push({ agent: 'peer', to: ['probe'], text: '@probe see src/a.ts' })
+  const hints = async ($: Parameters<typeof toolCall>[0]) => {
+    const { context = [] } = await toolCall($, { tool: 'Read', file_path: '/project/a.ts', agentId: 'p1' })
+    return [context].flat().flatMap(text => /post #(\d+) on the board mentions you/.exec(text)?.[1] ?? [])
+  }
+  return { seen, probe, mention, hints, clock: mock.clock(on) }
+}
+
+test('a running specialist is hinted once per mention, and the coordinator relays only what is unread a minute after the first', async ($, on) => {
+  const { seen, mention, hints, clock } = mentionRun(on)
+  await settle(clock, $)
+  expect(await hints($)).toEqual([])
+  mention()
+  await clock.advance(2000)
+  expect(await hints($)).toEqual(['2'])
+  await clock.advance(40_000)
+  expect(await hints($)).toEqual([])
+  // a newer mention is hinted too, and does not start the minute again
+  mention()
+  await clock.advance(2000)
+  expect(await hints($)).toEqual(['3'])
+  await clock.advance(16_000)
+  expect(seen.prompts).toEqual([])
+  await clock.advance(2000)
+  expect(seen.prompts).toHaveLength(1)
+  expect(seen.prompts[0]).toContain(wakeMessage(3))
+  // one that comes after the relay is relayed at once, with neither a new minute nor a hint
+  mention()
+  await clock.advance(14_000)
+  expect(seen.prompts).toHaveLength(2)
+  expect(seen.prompts[1]).toContain(wakeMessage(4))
+  expect(await hints($)).toEqual([])
+})
+
+test('a running specialist that reads its mention costs no relay, and its next mention has a minute of its own', async ($, on) => {
+  const { seen, probe, mention, hints, clock } = mentionRun(on)
+  await settle(clock, $)
+  mention()
+  await clock.advance(2000)
+  probe.read = 2
+  await clock.advance(70_000)
+  expect(seen.prompts).toEqual([])
+  // the entry went with the read: nothing is left to hint
+  expect(await hints($)).toEqual([])
+  mention()
+  await clock.advance(58_000)
+  expect(seen.prompts).toEqual([])
+  expect(await hints($)).toEqual(['3'])
+  await clock.advance(4000)
+  expect(seen.prompts).toHaveLength(1)
+})
+
+for (const status of ['idle', undefined]) {
+  test(`a held mention is relayed at once when its specialist is ${status ?? 'no longer listed'}, and no hint follows`, async ($, on) => {
+    const { seen, probe, mention, hints, clock } = mentionRun(on)
+    await settle(clock, $)
+    mention()
+    await clock.advance(2000)
+    expect(seen.prompts).toEqual([])
+    probe.status = status
+    await clock.advance(2000)
+    expect(seen.prompts).toHaveLength(1)
+    expect(seen.prompts[0]).toContain(wakeMessage(2))
+    probe.status = 'running'
+    expect(await hints($)).toEqual([])
+    await clock.advance(2000)
+    expect(await hints($)).toEqual([])
+  })
+}
+
+test('a new session on the run starts a held mention\'s minute and its hint again', async ($, on) => {
+  const { seen, mention, hints, clock } = mentionRun(on)
+  await settle(clock, $)
+  mention()
+  await clock.advance(2000)
+  expect(await hints($)).toEqual(['2'])
+  await clock.advance(40_000)
+  await settle(clock, $)
+  expect(await hints($)).toEqual(['2'])
+  await clock.advance(40_000)
+  expect(seen.prompts).toEqual([])
 })
 
 test('a poll during /clear does not look the next session\'s run up under the old session', async ($, on) => {
