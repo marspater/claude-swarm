@@ -532,6 +532,14 @@ const ATTENTION_VIEWS = {
   dispatch: { label: 'NOT PREPARED', say: () => 'The planned candidate was not prepared. The coordinator can prepare it again.' },
   silent: { label: 'STOPPED SILENT', say: who => `${who} stopped without reporting.` },
   'retired-running': { label: 'RETIRED BUT RUNNING', say: who => `${who} was retired, but its agent still runs.` },
+  // A run with a leader and a coordinator (`coordinator=agent`): what waits for the person, or tells them who has the run.
+  'lead-accept': { label: 'READY FOR YOU', say: () => 'The work is verified and waits for your approval. Type /swarm-approve accept.' },
+  'lead-close': { label: 'READY TO CLOSE', say: () => 'The last work landed. Type /swarm-approve close to end the run, or ask for more in the chat.' },
+  'lead-question': { label: 'QUESTION FOR YOU', say: who => `${who} asked the leader a question. Open the post to read it, then answer in the chat.` },
+  'lead-complete': { label: 'RUN COMPLETE', say: () => 'The run is complete. The leader reports the result in the chat.' },
+  'lead-unreachable': { label: 'COORDINATOR LOST', say: () => 'The coordinator could not be reached. The leader has the run again.' },
+  'lead-replaced': { label: 'COORDINATOR REPLACED', say: () => 'The coordinator was replaced and no new one has started. The leader has the run again.' },
+  'lead-unknown': { label: 'COORDINATOR GONE', say: () => 'The coordinator no longer has the run, and no reason was recorded. The leader has the run again.' },
 } as const satisfies Record<string, AttentionView>
 const attentionView = (kind: string): AttentionView | undefined =>
   Object.hasOwn(ATTENTION_VIEWS, kind) ? ATTENTION_VIEWS[kind as keyof typeof ATTENTION_VIEWS] : undefined
@@ -561,7 +569,16 @@ const PAUSE_LINES = {
   budget: () => 'The run spent its token budget. Press +500k & resume, or type a new total in the chat.',
   other: () => 'Resume run continues it.',
 } as const satisfies Record<PauseLineKey, (context: PauseContext) => string>
-export const pauseLine = (key: PauseLineKey, context: PauseContext): string => PAUSE_LINES[key](context)
+// The same, for a run whose coordinator is an agent: the person speaks to the leader, which raises a budget itself and
+// passes the rest on. The budget and plain lines hold in both.
+const AGENT_PAUSE_LINES = {
+  ...PAUSE_LINES,
+  'boundary-compact': ({ accepted, next }) => `Milestone ${accepted} landed. Milestone ${next} has not started yet.`,
+  boundary: ({ accepted, next }) => `Milestone ${accepted} landed. Say in the chat to start milestone ${next}; the leader passes it to the coordinator.`,
+  'milestone-budget': ({ milestone }) => `Milestone ${milestone} spent its token budget. Type a new budget for it in the chat; the leader raises it and resumes.`,
+} as const satisfies Record<PauseLineKey, (context: PauseContext) => string>
+export const pauseLine = (key: PauseLineKey, context: PauseContext, isAgentCoordinated = false): string =>
+  (isAgentCoordinated ? AGENT_PAUSE_LINES : PAUSE_LINES)[key](context)
 
 // The pane's word for a status the roster keeps in its own: a retired member, and one there when the run closed.
 const STATUS_LABELS = { killed: 'retired', closed: 'run closed' } as const satisfies Partial<Record<MemberStatus, string>>
