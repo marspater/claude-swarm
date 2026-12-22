@@ -2212,6 +2212,21 @@ test('a running specialist that reads its mention costs no relay, and its next m
   expect(seen.prompts).toHaveLength(1)
 })
 
+test('a mention that arrives between a read and the next poll has a minute of its own', async ($, on) => {
+  const { seen, probe, mention, hints, clock } = mentionRun(on)
+  await settle(clock, $)
+  mention()
+  await clock.advance(58_000)
+  // read and mentioned again inside one poll interval: no poll sees the board with nothing owed
+  probe.read = 2
+  mention()
+  await clock.advance(6000)
+  expect(seen.prompts).toEqual([])
+  expect(await hints($)).toEqual(['3'])
+  await clock.advance(58_000)
+  expect(seen.prompts).toHaveLength(1)
+})
+
 for (const status of ['idle', undefined]) {
   test(`a held mention is relayed at once when its specialist is ${status ?? 'no longer listed'}, and no hint follows`, async ($, on) => {
     const { seen, probe, mention, hints, clock } = mentionRun(on)

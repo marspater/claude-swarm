@@ -2212,6 +2212,8 @@ async function deliver(
       const startup = startupReads.get(`${dir}/${name}`)
       if (startup?.address === id && seq <= startup.through && (status === 'pending' || status === 'running')) continue
       let hold = mentionHolds.get(`${dir}/${name}`)
+      // A read that covered the held mention ended its minute, even when a newer one arrived before the next poll.
+      if (hold && member.last_read_seq >= hold.seq) hold = undefined
       if (!hold && status === 'running') {
         hold = { seq, at: now, told: 0 }
         mentionHolds.set(`${dir}/${name}`, hold)
