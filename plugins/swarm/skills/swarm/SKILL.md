@@ -35,6 +35,7 @@ These references are yours alone, and each one costs you context, so read one on
 | `messaging.md` | When posts are not reaching members, or for a protocol edge case: `re #N`, `FINDING`, a verdict's or a READY's fields |
 | `team-management.md` | When you add, replace or remove a member, when a member is stuck, after a restart or compaction, and when you close the run |
 | `rlm.md` | Only when a piece means reading, in full, content over about 5,000 lines or 50K tokens: a log, a data export, a long document or a whole codebase |
+| `leading.md` | Before `init`, when the user asks for a coordinator agent (`coordinator=agent`): you lead, and that agent runs the board. After a compaction of such a run, again |
 
 Never paste these into a member's prompt or brief: a member has all it needs in its own instructions and its brief. Its type's agent file holds its method and is not yours to load.
 
