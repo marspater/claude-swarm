@@ -1,5 +1,5 @@
-import { expect, mock, test } from 'claude-code/testing'
-import { owning, posts, settle, toolCall } from './register.fixtures'
+import { expect, mock, test, type Engine } from 'claude-code/testing'
+import { gate, OWNED, owning, posts, settle, toolCall } from './register.fixtures'
 
 // A run at TOKENS whose board, usage and compaction these tests drive: the coordinator has read the brief, @inv1 is on
 // the team, every peek ends with the `next:` line board.py's attention block ends with, and COMPACT stands in for the
@@ -30,7 +30,7 @@ function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; w
     compactions.push(String(e.instructions))
     return (options.compact?.() ?? { messages: [{ role: 'user', text: 'The summary.', toolUses: [] } as never] }) as never
   })
-  const stages: { stage: string; why?: string; held?: number; least?: number; failure?: string; stopped?: boolean }[] = []
+  const stages: { stage: string; why?: string; held?: number; least?: number; floor?: number; failure?: string; stopped?: boolean }[] = []
   const marks: string[] = []
   on('process.run', (_, e) => {
     // `init` prints the folder it made, as the board does: the note reads that run's own policy off its roster.
@@ -266,4 +266,211 @@ test('the deferral cap ends on its own: a compaction held for a pass goes ahead 
   await run.clock.advance(61_000)
   expect(run.compactions.length).toBeGreaterThan(0)
   expect(run.stages.some(one => one.stage === 'owed')).toBe(true)
+})
+
+// A diet run whose coordinator's turns read the context they are given: TURN runs one of a step per figure in HELD, each
+// read from the cache but for its last 2k, and ends it with the host naming the last. The session's own compaction call
+// is refused, as seen live, so a compaction Swarm owes runs as the /compact command, unless DIRECT has the host accept it.
+// COMPACT raises the event that command, the user's own /compact or the host's auto compaction raises; SKIP has the host
+// skip it.
+async function floorRun($: Engine, on: Parameters<typeof owning>[0], options: { window?: number; skip?: string; direct?: boolean } = {}) {
+  let isRaised = false
+  // DURING runs inside the session's own call, before the host answers it.
+  const host: { during?: () => Promise<void> } = {}
+  const run = dietRun(on, { window: options.window ?? 1_000_000, compact: () => {
+    if (!isRaised && !options.direct) throw new Error('not available in a headless (-p / SDK) session')
+    if (!isRaised && host.during) return host.during().then(() => ({ messages: [{ role: 'user', text: 'The summary.', toolUses: [] }] }))
+    return options.skip === undefined ? undefined : { skip: options.skip }
+  } })
+  const compact = async (event: { trigger: string; agentId?: string }) => {
+    isRaised = true
+    await $.session.compact({ ...event, messages: [{ role: 'user', text: 'Plan.', toolUses: [] }] } as never)
+    isRaised = false
+  }
+  on('command.run', async (_, e) => {
+    if (e.command === 'compact') await compact({ trigger: 'manual' })
+    return { text: '' }
+  })
+  let usage = { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn' as const, usage: { model: 'm', output_tokens: 10, ...usage } }
+  })
+  let turns = 0
+  const turn = async (held: number[], cached = true) => {
+    const turnId = `floor-${++turns}`
+    await $.turn.start({ text: 'coord turn', turnId })
+    for (const [index, tokens] of held.entries()) {
+      const wrote = cached ? Math.min(tokens, 2000) : tokens
+      usage = { input_tokens: 0, cache_creation_input_tokens: wrote, cache_read_input_tokens: tokens - wrote }
+      for await (const _ of $.turn.step({ turnId, index, model: 'm', messageCount: 1 })) { /* no chunks */ }
+      run.usage.tokens = tokens
+    }
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId })
+    await run.clock.advance(10)
+    // the first one waits for the session's own call to be refused three times, a second apart
+    for (let retry = 0; retry < 3 && run.stages.at(-1)?.stage === 'owed'; retry += 1) await run.clock.advance(1000)
+  }
+  const done = () => run.stages.filter(one => one.stage === 'done').length
+  const owed = () => run.stages.filter(one => one.stage === 'owed')
+  await settle(run.clock, $)
+  return { ...run, host, turn, compact, owed, done }
+}
+
+test('a conversation compacted once is compacted again only when it has grown 60k past its floor', async ($, on) => {
+  const run = await floorRun($, on)
+  await run.turn([120_000])
+  expect(run.owed()).toEqual([{ stage: 'owed', held: 120_000, least: 100_000 }])
+  await run.turn([110_000, 112_000])
+  expect(run.stages.at(-1)).toEqual({ stage: 'not-owed', why: 'would free too little', held: 112_000, least: 100_000, floor: 110_000 })
+  await run.turn([145_000])
+  expect(run.done()).toBe(1)
+  await run.turn([171_000])
+  expect(run.owed().slice(1)).toEqual([{ stage: 'owed', held: 171_000, least: 100_000, floor: 110_000 }])
+  expect(run.done()).toBe(2)
+})
+
+test('a compaction the session\'s own call makes has the next step measure the floor', async ($, on) => {
+  const run = await floorRun($, on, { direct: true })
+  await run.turn([120_000])
+  expect(run.stages.at(-1)).toEqual({ stage: 'done', route: 'session' })
+  await run.turn([110_000, 112_000])
+  expect(run.stages.at(-1)).toEqual({ stage: 'not-owed', why: 'would free too little', held: 112_000, least: 100_000, floor: 110_000 })
+  expect(run.done()).toBe(1)
+})
+
+test('a host that raises the event inside the session\'s own call has the floor measured once, by the step that followed the event', async ($, on) => {
+  const run = await floorRun($, on, { direct: true })
+  const answer = gate()
+  run.host.during = async () => {
+    await run.compact({ trigger: 'auto' })
+    await answer.wait()
+  }
+  await run.turn([120_000])
+  await answer.held
+  await run.turn([110_000])
+  answer.open()
+  await run.clock.advance(0)
+  await run.turn([130_000, 131_000])
+  expect(run.stages.at(-1)).toMatchObject({ why: 'would free too little', held: 131_000, floor: 110_000 })
+})
+
+test('a compaction the session\'s own call has skipped sets no floor', async ($, on) => {
+  const run = await floorRun($, on, { direct: true, skip: 'not now' })
+  await run.turn([120_000])
+  expect(run.stages.at(-1)).toEqual({ stage: 'skipped', route: 'session', why: 'not now' })
+  await run.turn([110_000, 112_000])
+  expect(run.owed().slice(1)).toEqual([{ stage: 'owed', held: 112_000, least: 100_000 }])
+})
+
+test('75% of a narrow window compacts a conversation that has not grown 60k past its floor', async ($, on) => {
+  const run = await floorRun($, on, { window: 200_000 })
+  await run.turn([120_000])
+  await run.turn([115_000, 149_999])
+  expect(run.done()).toBe(1)
+  await run.turn([150_000])
+  expect(run.owed().slice(1)).toEqual([{ stage: 'owed', held: 150_000, least: 100_000, floor: 115_000 }])
+})
+
+test('a window the host names as 0 is no cap: the floor still holds a compaction back', async ($, on) => {
+  const run = await floorRun($, on, { window: 0 })
+  await run.turn([120_000])
+  await run.turn([110_000, 112_000])
+  expect(run.stages.at(-1)).toMatchObject({ why: 'would free too little', held: 112_000, least: 100_000, floor: 110_000 })
+  expect(run.done()).toBe(1)
+})
+
+for (const [name, event, skip, floor] of [
+  ['a manual /compact', { trigger: 'manual' }, false, 110_000],
+  ['the host\'s auto compaction', { trigger: 'auto' }, false, 110_000],
+  ['a skipped compaction', { trigger: 'manual' }, true, undefined],
+  ['a member\'s own compaction', { trigger: 'auto', agentId: 'inv1-1' }, false, undefined],
+  ['a precompute', { trigger: 'precompute' }, false, undefined],
+] as const) test(`${name} ${floor ? 'has the next step measure the floor' : 'sets no floor'}`, async ($, on) => {
+  const run = await floorRun($, on, skip ? { skip: 'not now' } : {})
+  await run.compact(event)
+  await run.turn([110_000, 112_000])
+  expect(run.owed()).toEqual(floor ? [] : [{ stage: 'owed', held: 112_000, least: 100_000 }])
+  if (floor) expect(run.stages.at(-1)).toMatchObject({ why: 'would free too little', floor })
+})
+
+test('a step that reports no context measures no floor: the next one does', async ($, on) => {
+  const run = await floorRun($, on)
+  await run.compact({ trigger: 'manual' })
+  await run.turn([0, 110_000, 112_000])
+  expect(run.owed()).toEqual([])
+  expect(run.stages.at(-1)).toMatchObject({ why: 'would free too little', floor: 110_000 })
+})
+
+test('a later step that holds less lowers the floor, and one that holds more leaves it', async ($, on) => {
+  const run = await floorRun($, on)
+  await run.compact({ trigger: 'manual' })
+  await run.turn([110_000, 0, 101_000, 105_000])
+  expect(run.stages.at(-1)).toMatchObject({ why: 'would free too little', floor: 101_000 })
+  await run.turn([161_000])
+  expect(run.owed()).toEqual([{ stage: 'owed', held: 161_000, least: 100_000, floor: 101_000 }])
+})
+
+for (const [name, cached] of [['warm', true], ['cold', false]] as const) test(`a ${name} first step after a compaction records the same floor`, async ($, on) => {
+  const run = await floorRun($, on)
+  await run.compact({ trigger: 'manual' })
+  await run.turn([110_000], cached)
+  expect(run.stages.at(-1)).toMatchObject({ why: 'would free too little', floor: 110_000 })
+})
+
+for (const isMeasured of [true, false]) test(`a new session forgets a floor ${isMeasured ? 'measured' : 'still to be measured'} in the last one`, async ($, on) => {
+  const run = await floorRun($, on)
+  await run.compact({ trigger: 'manual' })
+  if (isMeasured) await run.turn([110_000])
+  expect(run.owed()).toEqual([])
+  run.usage.tokens = 10_000
+  await settle(run.clock, $)
+  await run.turn([110_000, 112_000])
+  expect(run.owed()).toEqual([{ stage: 'owed', held: 112_000, least: 100_000 }])
+})
+
+test('the floor is the conversation\'s, so it outlives the run it was measured in', async ($, on) => {
+  const run = await floorRun($, on)
+  await run.compact({ trigger: 'manual' })
+  await run.turn([110_000])
+  run.state.closed = true
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" close` })
+  run.state.closed = false
+  const next = '/project/.swarm/next-20261116-111111'
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${next}" read coordinator` })
+  await run.clock.advance(2000)
+  expect(run.seen.restore).toBe(next)
+  await run.turn([112_000])
+  expect(run.owed()).toEqual([])
+  expect(run.stages.at(-1)).toEqual({ stage: 'not-owed', why: 'would free too little', held: 112_000, least: 100_000, floor: 110_000 })
+})
+
+test('a compaction that would free too little ends the wait for unread posts: the next one owed waits its own turn', async ($, on) => {
+  const run = await floorRun($, on)
+  await run.compact({ trigger: 'manual' })
+  await run.turn([110_000])
+  run.list.push({ agent: 'inv1', to: ['coordinator'], text: 'which parser file?', ask: true })
+  await run.clock.advance(2000)
+  await run.turn([171_000])
+  expect(run.stages.at(-1)).toMatchObject({ stage: 'not-owed', why: 'posts wait unread' })
+  await run.compact({ trigger: 'manual' })
+  await run.turn([110_000, 112_000])
+  expect(run.stages.at(-1)).toMatchObject({ stage: 'not-owed', why: 'would free too little' })
+  await run.turn([171_000])
+  expect(run.stages.at(-1)).toMatchObject({ stage: 'not-owed', why: 'posts wait unread' })
+  expect(run.owed()).toEqual([])
+})
+
+test('the turns of a recorded 16-turn run compact four times, not after nearly every one', async ($, on) => {
+  const run = await floorRun($, on)
+  let held = 145_007
+  const compactedAfter: number[] = []
+  for (const [index, added] of [24104, 7661, 20314, 1605, 52755, 22919, 15075, 14296, 31410, 5692, 44637, 11872, 9386, 6776, 11961, 6106].entries()) {
+    const before = run.done()
+    await run.turn([held, held + added])
+    held += added
+    if (run.done() === before) continue
+    compactedAfter.push(index + 1)
+    held = 110_000
+  }
+  expect(compactedAfter).toEqual([1, 5, 9, 12])
 })

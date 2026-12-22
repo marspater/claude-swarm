@@ -1,6 +1,6 @@
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { wakeMessage } from './command'
-import { BOARD, OWNED, PANE, ROSTER, askRun, auditEngine, carriedRun, compactCommand, demoPane, economyRun, ends, gate, growPast, killCommand, killable, owning, plainHandBack, posts, quietRun, regrow, settle, toolCall, type ToolInput } from './register.fixtures'
+import { BOARD, OWNED, PANE, ROSTER, askRun, auditEngine, carriedRun, compactCommand, demoPane, drivenRun, economyRun, ends, gate, growPast, killCommand, killable, owning, plainHandBack, posts, quietRun, regrow, settle, toolCall, type On, type ToolInput } from './register.fixtures'
 
 test('#5: isolated writer cannot edit main checkout, empty cwd falls back to activeDir, and isUnrecorded resume preserves isolated', async ($, on) => {
   let cwdValue = '/project'
@@ -386,6 +386,48 @@ test('spend guards: a read-only member past the context ceiling may only report,
   await step('builder-1', 'b', 2, 210_000, 2_500_000)
   expect(String((await grep('builder-1')).context)).toContain('spent 80% of its token budget')
   expect(String((await toolCall($, { tool: 'Bash', command: 'true' })).context)).toContain('spent 80% of its token budget of 3.0M')
+})
+
+// A run of a 1M budget with one member of each kind that is told its spend. `noteAfter` is what NAME hears with its next
+// tool result after a step that held HELD tokens and answered in OUTPUT, which its context does not count.
+async function kindsRun($: Engine, on: On) {
+  const profiles: Record<string, string | undefined> = { inv: 'investigator', exp: 'explorer', arch: 'architect', des: 'designer', wrk: undefined, ver: undefined }
+  const members = Object.fromEntries(Object.entries(profiles).map(([name, profile]) => [name, { role: name === 'ver' ? 'verifier' : 'worker', profile, id: `${name}-1`, last_read_seq: 1 }]))
+  let usage = { held: 0, output: 0 }
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
+      usage: { model: 'm', input_tokens: 2, output_tokens: usage.output, cache_creation_input_tokens: 0, cache_read_input_tokens: usage.held } }
+  })
+  await drivenRun($, on, {
+    roster: () => ({ title: 'Kinds', limits: { budget: '1000000' }, usage: { tokens: { coordinator: 100 } }, members: { coordinator: { role: 'coordinator', last_read_seq: 3 }, ...members } }),
+    report: () => ({ items: [], members: {} }),
+    agents: Object.keys(profiles).map(name => ({ id: `${name}-1`, description: `@${name}`, type: `swarm:${profiles[name] ?? 'worker'}`, status: 'running' })),
+  })
+  let turns = 0
+  return async (name: string, held: number, output = 10) => {
+    usage = { held, output }
+    for await (const _ of $.turn.step({ turnId: `${name}-${turns++}`, index: 0, model: 'm', messageCount: 1, agentId: `${name}-1` })) { /* no chunks */ }
+    return (await toolCall($, { tool: 'Read', file_path: '/project/src/a.ts', agentId: `${name}-1` })).context ?? []
+  }
+}
+
+test('at 80% of the run budget an investigator is told to post and carry on with its brief, every other kind to finish what is cheap', async ($, on) => {
+  const noteAfter = await kindsRun($, on)
+  expect(await noteAfter('inv', 1000)).toEqual([])
+  expect(await noteAfter('inv', 1000, 810_000)).toEqual(['Swarm: the run has spent 80% of its token budget and pauses at 100%. Post what stands so far with post (saying what is covered and what is not), then carry on with your brief.'])
+  expect(await noteAfter('inv', 1000)).toEqual([])
+  for (const name of ['wrk', 'ver', 'des', 'exp', 'arch']) {
+    expect([name, await noteAfter(name, 1000)]).toEqual([name, ['Swarm: the run has spent 80% of its token budget and pauses at 100%. Post what you have so far on the board now, saying what is covered and what is not; then go on only with what is cheap to finish.']])
+  }
+})
+
+test('past 150k of its context an investigator is told to send its reads together, every other kind to read slices', async ($, on) => {
+  const noteAfter = await kindsRun($, on)
+  const lead = 'Swarm: your context holds about 160k tokens, and every step reads all of it again.'
+  for (const name of ['inv', 'wrk', 'ver', 'des', 'exp', 'arch']) {
+    const tip = name === 'inv' ? 'Send the Read calls for the ranges you still need together in one message, not one read per step.' : 'Search and read slices, not whole files.'
+    expect([name, (await noteAfter(name, 160_000)).at(-1)]).toEqual([name, expect.stringContaining(`${lead} ${tip} Post what you have on the board as soon as it stands; `)])
+  }
 })
 
 test('#7: failed agent.list() does not poison strangers for swarm members', async ($, on) => {

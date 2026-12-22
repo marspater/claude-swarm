@@ -1742,6 +1742,10 @@ class BoardRegressions(unittest.TestCase):
             said = refused("member", "fixer", "paths=src")
             assert "@fixer claims src/a.py, which draft has changed in 1 commit" in said, said
             assert "apart=draft" in said, said
+            single = ("@%s claims %s, which %s has changed in 1 commit this run's start does not hold (newest %s): the work may be "
+                      "done there already. Start the run from that branch or merge it first; or, if this work stands apart from it, "
+                      "register with apart=%s. Nothing was changed")
+            self.assertIn(single % ("fixer", "src/a.py", "draft", earlier[:10], "draft"), said)
             assert "fixer" not in saved(d)["members"]
             run(d, "member", "writer", "paths=docs")  # the old branch is no work in flight, and nothing recent touched docs
             run(d, "member", "reader", "paths=src", "writes=0")  # a member that writes nothing repeats nothing
@@ -1761,6 +1765,27 @@ class BoardRegressions(unittest.TestCase):
             commit("lib/b.py", "1\n", when="2099-01-01T00:00:00")
             git("checkout", "-q", "main")
             run(d, "member", "second", "paths=lib/b.py")
+            # Several branches are named in one refusal: one per branch would cost the coordinator a turn each.
+            day = {}
+            for n in (1, 2, 3):  # b3 is the newest, so the listing's order is not the sorted one
+                when = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - (4 - n) * 86400))
+                day[n] = when[:10]
+                git("checkout", "-qb", "b%d" % n, "main")
+                for text in ("1\n", "2\n")[:2 if n == 2 else 1]:
+                    commit("many/f%d.py" % n, text, when=when)
+            git("checkout", "-q", "main")
+            d = run(os.path.join(t, ".swarm", "several"), "init", "Several").strip()
+            several = ("@sweep claims paths that %d branches have changed in commits this run's start does not hold: %s. The work may be "
+                       "done there already. Start the run from one of them or merge them first; or, if this work stands apart from "
+                       "them, register with apart=b1,b2,b3. Nothing was changed")
+            b1, b2, b3 = ("many/f%d.py in b%d (%s, newest %s)" % (n, n, "2 commits" if n == 2 else "1 commit", day[n]) for n in (1, 2, 3))
+            claim = ("member", "sweep", "paths=many/f1.py,many/f2.py,many/f3.py")
+            self.assertIn(several % (3, f"{b3}; {b2}; {b1}"), refused(*claim))
+            self.assertIn(several % (2, f"{b3}; {b1}"), refused(*claim, "apart=b2"))  # the known one stays in the list
+            self.assertIn(single % ("sweep", "many/f3.py", "b3", day[3], "b1,b2,b3"), refused(*claim, "apart=b2,b1"))
+            assert "sweep" not in saved(d)["members"]
+            run(d, *claim, "apart=b1,b2,b3")
+            assert saved(d)["members"]["sweep"]["apart"] == "b1,b2,b3"
 
     def test_work_apart_reads_no_branch_its_start_already_holds(self):
         with tempfile.TemporaryDirectory() as t:
@@ -3049,6 +3074,91 @@ class BoardRegressions(unittest.TestCase):
         # only the last report counts: one that covers the rest takes the line away
         run(d, "ready", "scout", "--uncovered=[]", stdin="FINDING x, and both sheets")
         assert "Not covered by" not in summary(d), summary(d)
+
+    def _with_room(self, d, spent=0, run_spent=1_000_000, limits=None, paused="", member_paused=None, cap="", **fields):
+        """@scout, an investigator far from its context stop and every budget but for what the arguments set: FIELDS are
+        its own, and None drops one."""
+        run(d, "member", "scout", "writes=0", "owns=q", "id=scout-address")
+        state = saved(d)
+        state.pop("auto_budget", None)
+        scout = hashlib.sha256(b"swarm-agent:scout-address").hexdigest()
+        state.update(limits=limits or {"budget": "10000000"}, usage={"tokens": {scout: spent, "coordinator": run_spent - spent}})
+        if paused:
+            state["paused"] = paused
+        if cap:
+            state["policy"]["context_cap"] = cap
+        member = {**state["members"]["scout"], "profile": "investigator", "held": 30_000, "alloc": None, "paused": member_paused, **fields}
+        state["members"]["scout"] = {key: value for key, value in member.items() if value is not None}
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(state, f)
+
+    def test_an_investigator_with_room_left_is_refused_once_when_it_leaves_something_uncovered(self):
+        for number, (left, bounds, fields) in enumerate((
+                (13, "30,581 of 200,000 stop, member budget 30,522/750,000, run budget 5,800,000/10,000,000",
+                 {"held": 30_581, "budget": "750000", "spent": 30_522, "run_spent": 5_800_000}),
+                (7, "49,000 of 200,000 stop, run budget 6,230,000/10,000,000", {"held": 49_000, "run_spent": 6_230_000}),
+                (3, "54,000 of 200,000 stop, run budget 6,260,000/10,000,000", {"held": 54_000, "run_spent": 6_260_000}),
+                (1, "149,999 of 200,000 stop", {"held": 149_999, "limits": {"budget": "0"}}))):
+            with self.subTest(bounds=bounds):
+                d = self.init_run("room%d" % number)
+                self._with_room(d, **fields)
+                ready = ("ready", "scout", "--uncovered=" + json.dumps(["file %d" % i for i in range(left)]))
+                code, _, err = engine.board(d, *ready, stdin="FINDING x")
+                assert code == 1 and err.strip() == (
+                    "@scout still has room: held %s; no time limit applies. Continue your brief, or send ready again to stop "
+                    "here. Nothing was posted" % bounds), (code, err)
+                assert board_posts(d) == [] and saved(d)["members"]["scout"]["room_told"] == "1", saved(d)
+                run(d, *ready, stdin="FINDING x")
+                assert len(last_post(d, kind="finding")["uncovered"]) == left
+
+    def test_a_ready_that_leaves_something_uncovered_is_not_refused_without_room_or_for_another_kind(self):
+        left = '--uncovered=["the settings"]'
+        for number, (why, flags, fields) in enumerate((
+                ("at the ceiling", [left], {"ceiling": "1"}),
+                ("run paused", [left], {"paused": "the user asked"}),
+                ("member paused", [left], {"member_paused": "the user asked"}),
+                ("member budget", [left], {"budget": "1000", "spent": 750}),
+                ("allocated member budget", [left], {"alloc": 1000, "spent": 1125}),
+                ("run budget", [left], {"run_spent": 7_500_000}),
+                ("no held", [left], {"held": None}),
+                ("held a bool", [left], {"held": True}),
+                ("held", [left], {"held": 150_000}),
+                ("held under a context cap", [left], {"held": 75_000, "cap": "100000"}),
+                ("held, with no budget", [left], {"held": 150_000, "limits": {"budget": "0"}}),
+                ("nothing uncovered", ["--uncovered=[]"], {}),
+                ("uncovered not said", [], {}),
+                *((kind, [left], {"profile": kind}) for kind in ("worker", "explorer", "architect", "designer", "verifier")))):
+            with self.subTest(why):
+                d = self.init_run("noroom%d" % number)
+                self._with_room(d, **fields)
+                run(d, "ready", "scout", *flags, stdin="FINDING x")
+                assert len(board_posts(d)) == 1 and "room_told" not in saved(d)["members"]["scout"], saved(d)
+
+    def test_an_assignment_changed_while_ready_reads_stdin_is_told_before_any_room(self):
+        d = self.init_run()
+        self._with_room(d)
+        proc = subprocess.Popen([sys.executable, BOARD, d, "ready", "--no-ask", "scout", '--uncovered=["the settings"]'],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            reading_stdin(proc)
+            run(d, "member", "scout", "owns=the cache")
+            out, err = proc.communicate("FINDING x\n", timeout=10)
+            assert proc.returncode == 1 and "assignment changed while reading stdin" in err, (out, err)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        assert board_posts(d) == [] and "room_told" not in saved(d)["members"]["scout"], saved(d)
+
+    def test_a_new_agent_or_a_replacement_starts_without_room_told(self):
+        for number, (name, change) in enumerate((("scout", ("started", "scout", "a2", "scout-address")),
+                                                 ("scout", ("member", "scout", "id=a2")),
+                                                 ("scout-2", ("replace", "scout", "scout-2")))):
+            with self.subTest(change=change):
+                d = self.init_run("fresh%d" % number)
+                self._with_room(d, room_told="1")
+                run(d, *change)
+                assert "room_told" not in saved(d)["members"][name], saved(d)
 
     def test_a_successor_must_state_what_it_left_uncovered(self):
         """BOARD-1: a below-ceiling successor's report with items outstanding cleared the gap it inherited."""

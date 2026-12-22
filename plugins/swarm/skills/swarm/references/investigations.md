@@ -4,9 +4,9 @@ The audit shape: members read and reason, nothing is written, and you are the on
 
 ## Setup
 
-Start with one or two read-only members, not one per directory, and split a sweep so no member needs 200k tokens: one member per sub-system or a few files, never a whole source tree. Register a specialist with `profile=investigator writes=0` and keep its board role `worker` so its reports and dependencies count toward readiness. Give each one a narrow question and the evidence it may use, and have the members cross-check evidence and report `READY` instead of adding a verifier. Add a member that re-checks findings, with a shell and the findings rated medium or higher, only when no investigator can run anything and a rating decides what is fixed first; it reports with a post.
+Start with one or two read-only members, not one per directory, and split a sweep so no member needs 200k tokens: one member per sub-system or a few files, never a whole source tree. In every sweep brief, list which peer owns each neighbouring area, so members mention that peer directly. Register a specialist with `profile=investigator writes=0` and keep its board role `worker` so its reports and dependencies count toward readiness. Give each one a narrow question and the evidence it may use, and have the members cross-check evidence and report `READY` instead of adding a verifier. Add a member that re-checks findings, with a shell and the findings rated medium or higher, only when no investigator can run anything and a rating decides what is fixed first; it reports with a post.
 
-Budget what each member reads. `orchestrating.md` has the raw-bytes sizing rule, and a diff or log handed over whole is the usual reason a read takes a member past its ceiling: tool output carries line numbers and costs more per byte than source.
+Budget what each member reads. `orchestrating.md` has the raw-bytes sizing rule, and a diff or log handed over whole is the usual reason a read takes a member past its ceiling: tool output carries line numbers and costs more per byte than source. Brief a sweep to start from a search or a saved diff, then read the ranges it needs together in one message.
 
 ## Findings
 

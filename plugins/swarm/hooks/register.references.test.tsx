@@ -1,5 +1,5 @@
-import { expect, mock, test } from 'claude-code/testing'
-import { OWNED, owning, posts, settle, toolCall } from './register.fixtures'
+import { expect, mock, test, type Engine } from 'claude-code/testing'
+import { OWNED, owning, posts, settle, toolCall, type On } from './register.fixtures'
 
 // A /swarm-kill while the skill's reference files are being read: the load that began before the kill belongs to the
 // conversation the kill closed. The epoch alone cannot tell, since a kill changes no epoch — so the load passed an
@@ -94,7 +94,9 @@ test('a skill load the kill interrupted while its references were read returns n
   expect(answered.text).not.toContain('FULL SKILL')
 })
 
-test('a compaction the host skipped leaves the phase marks alone, and one that happened owes them again', async ($, on) => {
+// A run whose first wake, alice's READY, has carried verification's reference: CARRIED lists the wakes that did, READY
+// posts another of hers and lets it wake the coordinator. HOST.isSkipped has the host skip a compaction.
+async function marksRun($: Engine, on: On) {
   const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [
     { agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' },
     { agent: 'alice', to: ['coordinator'], text: 'READY\nalice done', kind: 'ready', owes_prepare: true },
@@ -115,8 +117,9 @@ test('a compaction the host skipped leaves the phase marks alone, and one that h
   on('agent.list', () => ({ value: [{ id: 'a1', description: '@alice', type: 'swarm:worker', status: 'completed' }] as never }))
   on('tool.call', () => ({ result: {} }))
   on('command.run', () => ({ text: '' }))
-  let isSkipped = true
-  on('session.compact', () => isSkipped
+  const host = { isSkipped: true, tokens: 10_000, compactions: 0 }
+  on('session.usage', () => ({ value: { context: { tokens: host.tokens }, total: { input: 0, output: 0 } } as never }))
+  on('session.compact', () => ++host.compactions && host.isSkipped
     ? { skip: 'nothing to compact' }
     : { messages: [{ role: 'user', text: 'The summary.', toolUses: [] }] as never })
   const clock = mock.clock(on)
@@ -125,23 +128,44 @@ test('a compaction the host skipped leaves the phase marks alone, and one that h
   await $.command.run({ command: 'swarm:swarm', args: 'fix the parser', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 80 } })
   const carried = () => seen.prompts.filter(text => text.includes('read references/verification.md no more'))
   const wakes = seen.prompts.length
-  const compact = () => $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'The summary.', toolUses: [] }] } as never)
+  const ready = async () => {
+    const before = seen.prompts.length
+    list.push({ agent: 'alice', to: ['coordinator'], text: 'READY\nalice again', kind: 'ready', owes_prepare: true })
+    await clock.advance(12_000)
+    expect(seen.prompts.length).toBeGreaterThan(before)
+  }
+  const readAll = () => { state.members.coordinator.last_read_seq = list.length }
   await clock.advance(12_000)
   // The wake that opens verification carries its reference once.
   expect(seen.prompts.length).toBeGreaterThan(wakes)
   expect(carried()).toHaveLength(1)
+  return { host, clock, carried, ready, readAll }
+}
+
+test('a compaction the host skipped leaves the phase marks alone, and one that happened owes them again', async ($, on) => {
+  const { host, carried, ready } = await marksRun($, on)
+  const compact = () => $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'The summary.', toolUses: [] }] } as never)
   // A compaction the host skipped: the references are still in the conversation, their marks with them, so a later wake
   // carries no second copy.
   await compact()
-  list.push({ agent: 'alice', to: ['coordinator'], text: 'READY\nalice again', kind: 'ready', owes_prepare: true })
-  await clock.advance(12_000)
-  expect(seen.prompts.length).toBeGreaterThan(wakes + 1)
+  await ready()
   expect(carried()).toHaveLength(1)
   // One that happened replaced the text with its summary: each phase is owed its reference again.
-  isSkipped = false
+  host.isSkipped = false
   await compact()
-  list.push({ agent: 'alice', to: ['coordinator'], text: 'READY\nalice once more', kind: 'ready', owes_prepare: true })
-  await clock.advance(12_000)
-  expect(seen.prompts.length).toBeGreaterThan(wakes + 2)
+  await ready()
   expect(carried()).toHaveLength(2)
+})
+
+for (const isSkipped of [false, true]) test(`a compaction the session's own call ${isSkipped ? 'has skipped leaves the phase marks alone' : 'makes owes the phases their references again'}`, async ($, on) => {
+  const { host, clock, carried, ready, readAll } = await marksRun($, on)
+  host.isSkipped = isSkipped
+  host.tokens = 190_000
+  readAll()
+  await clock.advance(2000)
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId: 'heavy' })
+  await clock.advance(10)
+  expect(host.compactions).toBe(1)
+  await ready()
+  expect(carried()).toHaveLength(isSkipped ? 1 : 2)
 })

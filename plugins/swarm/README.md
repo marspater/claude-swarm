@@ -98,7 +98,7 @@ The pane's **Attention** tab, and `board.py attention` for the coordinator, list
 | Blocked | A member waits for one that is missing from the roster, was retired, is unreachable, is ignoring its mentions, is paused on its own budget, or was never started |
 | Not started | A member has a brief and no agent: its spawn never happened or was cut off |
 | Finding to review | The coordinator must review an investigator's exact finding before confirming it and releasing dependents. The tab offers "Ask coordinator to review" |
-| Unread by coordinator | Posts addressed to the coordinator that it has not read. It is also told in its next tool result, and by a prompt when idle; `close` refuses until it reads them |
+| Unread by coordinator | Posts addressed to the coordinator that it has not read. It is also told in its next tool result, and by a prompt when idle; `close` refuses until it reads them. The tab lists it only while one of those posts owes the coordinator a turn |
 | Not reading | A member was woken three times in a row and still has not read its mentions. The tab offers "Retry" |
 | Unreachable | Three wakes failed. The tab offers "Ask coordinator to recover" |
 | Retired but running | (Swarm pane only) A retired member's agent is still alive (`running`, `pending`, or `waiting`); stop it before spawning or replacing |
