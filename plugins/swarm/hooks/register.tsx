@@ -5679,8 +5679,8 @@ export const register: Register = on => {
       const pointed = mayMake ? await pointedRun($) : undefined
       const headBefore = headWatch ? await headOf($, headWatch.checkout) : ''
       if (pendingIncrement?.settled) return { deny: BUDGET_IS_USERS }
-      const raw = await pauseAware($, calls, e.agentId, () => {
-        if (pendingIncrement?.settled) return Promise.resolve({ deny: BUDGET_IS_USERS })
+      const raw = await pauseAware($, calls, e.agentId, async () => {
+        if (pendingIncrement?.settled) return { deny: BUDGET_IS_USERS }
         nextCalled = true
         return next(e)
       }).finally(() => {

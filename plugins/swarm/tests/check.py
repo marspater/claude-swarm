@@ -137,7 +137,7 @@ def claude():
 TYPES_STAMP = os.path.join(ROOT, ".claude-plugin/types/claude-code/index.d.ts")
 TYPES_TOOLS = os.path.join(ROOT, ".claude-plugin/types/claude-code-tools/index.d.ts")
 LOAD_PLUGIN = ("--plugin-dir", ".", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}')
-TSC = ("bunx", "-p", "typescript@6.0.3", "tsc", "--noEmit")
+TSC = ("bunx", "-p", "typescript@7.1.2", "tsc", "--noEmit")
 
 
 def references_missing():
