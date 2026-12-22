@@ -323,10 +323,10 @@ export async function takenRun($: EngineInterface, dir: string): Promise<TakenRu
     if (!isObject(parsed)) return UNREAD_RUN
     if (tokensUsed(isObject(parsed.usage) && isObject(parsed.usage.tokens) ? parsed.usage.tokens : {})) return RUN_UNDER_WAY
     // A member that was started has an agent: the run is under way, whatever was charged to it yet. Its id alone is a
-    // word `member id=` takes from anyone, so only one the host started an agent under counts; a host that cannot be
+    // word `member id=` takes from anyone, so only one the host started an agent under counts, by its id or its teammate address (the roster keeps the address where there is one); a host that cannot be
     // asked vouches for none, and the run is held to the user's word.
     const ids = Object.values(isObject(parsed.members) ? parsed.members : {}).flatMap(member => isObject(member) && typeof member.id === 'string' && member.id ? [member.id] : [])
-    if (ids.length && (await $.agent.list().catch(() => [])).some(agent => ids.includes(agent.id))) return RUN_UNDER_WAY
+    if (ids.length && (await $.agent.list().catch(() => [])).some(agent => ids.includes(agent.id) || (agent.teammateId !== undefined && ids.includes(agent.teammateId)))) return RUN_UNDER_WAY
     const limits = isObject(parsed.limits) ? parsed.limits : {}
     return { state: 'made', budget: budgetOf({ limits }), envelope: envelopeOf({ limits }), isAllocated: Boolean(parsed.auto_budget) }
   } catch {
