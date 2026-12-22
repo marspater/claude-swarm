@@ -2554,18 +2554,19 @@ test('a plain command at the cap is read as before, and every guard takes it qui
 
 // Under the cap a run of openers grows with its length, not its square (a square would be four times): the fastest of
 // three runs at each size, so a busy machine moves both alike; below 50 ms the timer and JIT decide, not the reader.
+// The six reads of `${` took 5.8 s on a hosted Linux runner, past the 5 s a test gets by default: the ratio is what is
+// asked, not the machine's speed. Not at smaller sizes: under a quarter of the cap `"${` is not yet in its linear range.
+const LINEAR_READS_MS = 30_000
 for (const opener of ['${', '$(', '$((', '"$(', '"${']) {
-  test(`a run of \`${opener}\` is read in linear time`, () => {
+  test(`a run of \`${opener}\` is read in linear time`, { timeoutMs: LINEAR_READS_MS }, () => {
     const fastest = (command: string): number => Math.min(...[1, 2, 3].map(() => {
       const start = performance.now()
       runsBoardApprove(command)
       runsVerifyChecks(command)
       return performance.now() - start
     }))
-    // An eighth and a quarter of the cap: at a quarter and a half the six reads took 5.8 s on a hosted Linux runner,
-    // past the 5 s a test gets, and the ratio is the same question at half the work.
-    const small = fastest(opener.repeat(COMMAND_CAP / 8 / opener.length))
-    const large = fastest(opener.repeat(COMMAND_CAP / 4 / opener.length))
+    const small = fastest(opener.repeat(COMMAND_CAP / 4 / opener.length))
+    const large = fastest(opener.repeat(COMMAND_CAP / 2 / opener.length))
     expect([opener, 'linear', large < 3 * Math.max(small, 50)]).toEqual([opener, 'linear', true])
   })
 }

@@ -5,7 +5,9 @@
 import { plugin } from 'bun'
 
 if (/(?:^|[\\/])bun(?:\.exe)?$/.test(process.execPath)) {
-  const { expect, test } = await import('bun:test')
+  const { expect, test: bunTest } = await import('bun:test')
+  // The kit's `test(name, { timeoutMs }, body)` gives one test its own time limit; bun takes that as a third argument.
+  const test = (name, ...rest) => rest.length === 2 ? bunTest(name, rest[1], rest[0].timeoutMs) : bunTest(name, rest[0])
   plugin({
     name: 'claude-code/testing from bun:test',
     setup(build) {
