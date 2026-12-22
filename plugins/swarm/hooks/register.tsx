@@ -2777,7 +2777,7 @@ async function refresh($: EngineInterface): Promise<void> {
               isAsked: false,
               run: dir,
               turns: coordinatorTurnsEnded,
-              instructions: milestoneCompact(recText, recAbs, boundary.next, boundary.accepted, $.plugin.root),
+              instructions: milestoneCompact(recText, recAbs, boundary.next, boundary.accepted),
               milestone: { accepted: boundary.accepted, next: boundary.next, record: boundary.record, owner: epoch },
             }
             if (!isCoordinatorBusy) compactOwed($)
@@ -3284,14 +3284,13 @@ async function released($: EngineInterface, dir: string): Promise<void> {
  * the board, written from the whole conversation, so nothing a member gets can lose by a compaction after that
  * point; before it, one could. Seen live: a coordinator that started at 132k tokens spent 1.2M of a 6.7M run.
  */
-const runCompact = (dir: string, title: string, root: string) =>
+const runCompact = (dir: string, title: string) =>
   `This conversation coordinates the Swarm run "${title}" at ${dir}, and goes on coordinating it. Summarize it for the ` +
   'same coordinator. Keep, in the user\'s own words, the task and every later instruction, limit and preference; the ' +
   'verification checks and commands agreed for the run; decisions made and why; anything a member reported to you ' +
   'that is in no board post; questions still open with the user; uncommitted or unlanded work. Leave out file contents ' +
   'you read, tool output, and whatever the board holds (briefs, reports, the roster, usage). End with: the board is ' +
-  `the memory of this run; on every wake read it first (the board tool's read action), and Read ${root}/skills/swarm/SKILL.md ` +
-  'again before the next step whose rules are no longer in view.'
+  "the memory of this run; on every wake read it first (the board tool's read action)."
 let compactedAt = -1
 // The run's compaction in its debug log, by stage: not-owed (with the reason), owed, done, skipped, failed.
 const COMPACTION = 'compaction'
@@ -3598,7 +3597,7 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
   // Owed: nothing is carried into a prompt from here to its end (see `compactionPending`), so no page is read into a
   // conversation that is about to be thrown away.
   decided({ stage: Stage.owed, held, least, floor, ...(pendingWhy ? { why: pendingWhy } : {}) })
-  owedCompaction = { epoch: sessionEpoch, tries: 0, askSeq: 0, unsettled: 0, isAsked: false, run: dir, turns: coordinatorTurnsEnded, instructions: runCompact(dir, snapshot?.title ?? '', $.plugin.root) }
+  owedCompaction = { epoch: sessionEpoch, tries: 0, askSeq: 0, unsettled: 0, isAsked: false, run: dir, turns: coordinatorTurnsEnded, instructions: runCompact(dir, snapshot?.title ?? '') }
   $.ui.toast(`Swarm: compacting the coordinator's conversation (about ${compact(held)} tokens). The board holds the briefs, so every later wake reads less.`)
   return true
 }

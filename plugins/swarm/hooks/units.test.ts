@@ -18,7 +18,7 @@ import { settlePairKey, owesSettleArm } from './settle'
 import { sameSnapshot } from './snapshot'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
 import { attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, NEXT_ACTION, STATUS_LINES } from './text'
-import { asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
+import { asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, milestoneCompact, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, time: '2026-11-16T14:03:22+0100' })
 
@@ -3250,6 +3250,14 @@ test('formatToolCounts sorts largest bytes first and caps at 12 entries', () => 
   expect(parts.length).toBe(12)
   expect(parts[0]).toBe('Tool15:15:1500')
   expect(parts[11]).toBe('Tool4:4:400')
+})
+
+test('a milestone compaction keeps the record and does not tell the coordinator to read the skill again', () => {
+  const text = milestoneCompact('{"milestone":"2"}', '/run/handovers/a-1.json', '2', '1')
+  expect(text).toContain('Keep the handover record at /run/handovers/a-1.json verbatim:')
+  expect(text).toContain('{"milestone":"2"}')
+  expect(text).toContain('read the board, then the record at /run/handovers/a-1.json')
+  expect(text).not.toContain('SKILL.md')
 })
 
 test('bashWriteTargets extracts repository writes and ignores caches, /tmp, $TMPDIR, and board calls', () => {

@@ -787,6 +787,7 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   expect(compactions.length).toBe(1)
   expect(compactions[0]).toContain(`coordinates the Swarm run "Economy swarm" at ${OWNED}, and goes on coordinating it`)
   expect(compactions[0]).toContain('the board is the memory of this run')
+  expect(compactions[0]).not.toContain('SKILL.md')
   // each stage is in the run's debug log: a run that was never compacted says why
   // every decision is there with its reason, once per change of it: asked from the first poll on and for seconds after, one line says so
   expect(stages.filter(one => one.why === 'the conversation is under the threshold')).toEqual([{ stage: 'not-owed', why: 'the conversation is under the threshold', held: 10_000, least: 100_000 }])
@@ -3002,6 +3003,7 @@ for (const works of [true, false]) test(`a compaction the session's own call can
   // asked of the session three times, then of the command once
   expect([refusals, compactions.length]).toEqual([3, 1])
   expect(compactions[0]).toContain(`coordinates the Swarm run "Economy swarm" at ${OWNED}`)
+  expect(compactions[0]).not.toContain('SKILL.md')
   const finished = stages.filter(line => line.stage !== 'not-owed' && line.stage !== 'owed')
   const failures = seen.toasts.filter(text => text.includes('could not be compacted'))
   if (works) {
