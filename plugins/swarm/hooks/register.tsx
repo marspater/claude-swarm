@@ -8,14 +8,14 @@ import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME,
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
-import { NO_BUDGET, type StandingBudget, boardAnswer, boardCommand, freshRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
+import { NO_BUDGET, type FreshRun, type StandingBudget, boardAnswer, boardCommand, freshRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { countRender, forgetRenders, invalidateRender, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -2041,23 +2041,45 @@ async function ranLimit($: EngineInterface, dir: string, options: readonly strin
   }
 }
 
+/** A figure of a run just made that is no word of the user's: the `limit` option that takes it back, and what it was. */
+interface Unnamed { readonly option: string; readonly was: string }
+
 /**
- * Holds a run nothing was spent in, which is how one just made reads, to the user's word on its envelope, by its roster:
- * a command that held the script and the option's name in variables is read by no guard before it runs, and a script
- * file by none at all. A roster that cannot be read is taken for one whose envelope nobody named. Only once the board
- * has bound the run to this conversation: one that only read another conversation's run clears nothing in it. Answers
- * with what to tell the coordinator, '' for nothing.
+ * The figures a run just made holds that the user did not name. The board's own allocation and a cut are nobody's word
+ * to give: only a budget set above a new run's, or lifted, and an envelope. A roster that cannot be read (undefined) is
+ * taken for one whose envelope nobody named.
+ */
+function unnamedFigures(fresh: FreshRun | undefined): readonly Unnamed[] {
+  if (!fresh) return [{ option: 'budget_envelope=', was: 'a budget envelope' }]
+  const isBudgetNamed = fresh.isAllocated || (fresh.budget ? fresh.budget <= DEFAULT_BUDGET || userFigures.has(fresh.budget) : userLiftedBudget)
+  return [
+    ...(isBudgetNamed ? [] : [{ option: `budget=${DEFAULT_BUDGET}`, was: fresh.budget ? `a budget of ${compact(fresh.budget)}` : 'no budget' }]),
+    ...(!fresh.envelope || userFigures.has(fresh.envelope) ? [] : [{ option: 'budget_envelope=', was: `a budget envelope of ${compact(fresh.envelope)}` }]),
+  ]
+}
+
+/**
+ * Holds a run nothing was spent in, which is how one just made reads, to the user's word on its budget and its
+ * envelope, by its roster: a command that held the script and the option's name in variables is read by no guard before
+ * it runs, and a script file by none at all, so a `limit --raise` beside the `init` that made the run met nobody. Only
+ * once the board has bound the run to this conversation: one that only read another conversation's run changes nothing
+ * in it. A run that has spent is an older one resumed, whose user's figures this conversation never saw. Answers with
+ * what to tell the coordinator, '' for nothing.
  */
 async function holdFreshRun($: EngineInterface, dir: string): Promise<string> {
   const fresh = await freshRun($, dir)
-  if (fresh === null || (fresh && (!fresh.envelope || userFigures.has(fresh.envelope)))) return ''
-  const named = fresh ? ` of ${compact(fresh.envelope)}` : ''
-  const cleared = await ranLimit($, dir, ['budget_envelope='])
-  logEvent($, dir, 'envelope-held', { envelope: fresh?.envelope ?? null, cleared })
+  if (fresh === null) return ''
+  const unnamed = unnamedFigures(fresh)
+  if (!unnamed.length) return ''
+  const options = unnamed.map(one => one.option)
+  const isHeld = await ranLimit($, dir, options)
+  logEvent($, dir, 'budget-held', { options, held: isHeld })
+  const was = unnamed.map(one => one.was).join(' and ')
   // shortcut: one attempt, and the run is taken either way, since a run nobody drives is guarded by nothing. Upgrade to
-  // a retry at each poll if a clear is ever seen to fail.
-  if (!cleared) return `Swarm could not clear the budget envelope${named} this run was made with, and the user named none. Clear it before anything else: limit budget_envelope=`
-  return fresh ? `Swarm cleared the budget envelope${named} this run was made with: an envelope is a total the user wrote in this conversation. Once they name one, set it with limit --raise budget_envelope=<tokens>.` : ''
+  // a retry at each poll if this is ever seen to fail. An increment the user named for a run made in the same command
+  // (`init`, then `limit --raise budget=+N`) is taken back too: the sum is no figure they wrote.
+  if (!isHeld) return `Swarm could not take back ${was} this run was made with, which the user did not name. Do it before anything else: limit ${options.join(' ')}`
+  return fresh ? `Swarm took back ${was} this run was made with (limit ${options.join(' ')}): each is a total the user writes in this conversation. Once they name one, set it with limit --raise.` : ''
 }
 
 /**

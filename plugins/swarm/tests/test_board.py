@@ -5216,6 +5216,18 @@ class BoardRegressions(unittest.TestCase):
         assert json.loads(run(d, "account", "%064x" % 1, key, "3000000"))["member_paused"] == "w"
         assert saved(d)["members"]["w"]["paused"] == "token budget of 1000 spent" and not saved(d).get("paused"), saved(d)
 
+    def test_the_hooks_take_back_unnamed_figures_of_a_new_run_without_raise(self):
+        # What the hooks run when a run just made holds a raise or an envelope the user did not name (`holdFreshRun`):
+        # both are cuts, so neither may ever need --raise, which only the user's figure passes.
+        d = run(os.path.join(self.swarm, "env"), "init", "Regression").strip()
+        run(d, "limit", "--raise", "budget=9000000", "budget_envelope=12000000")
+        run(d, "limit", "budget=3000000", "budget_envelope=")
+        assert saved(d)["limits"] == {"budget": "3000000"}, saved(d)["limits"]
+        run(d, "limit", "--raise", "budget=")  # lifted: no budget at all
+        assert "budget" not in saved(d)["limits"]
+        run(d, "limit", "budget=3000000")
+        assert saved(d)["limits"] == {"budget": "3000000"}, saved(d)["limits"]
+
     def test_limit_takes_an_envelope_with_raise_and_never_under_the_budget(self):
         d = self.init_run()
         def refused(*args):
@@ -5395,7 +5407,9 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "brief", "policy", "wakes", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run"}, sorted(vectors)
+        # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
+        assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
         for case in vectors["generations"]:  # how many replacements back a member is, read by replace and by the hooks
             assert board.member_generation(case["member"]) == case["expect"], case
         for case in vectors["cold_wakes"]:  # whether a wake found the prompt cache gone, off the roster field alone

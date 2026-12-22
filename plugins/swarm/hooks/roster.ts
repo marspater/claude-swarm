@@ -571,6 +571,9 @@ export function budgetOf(state: { readonly limits?: Readonly<Record<string, unkn
   return positive(state.limits?.budget)
 }
 
+/** What a new run may spend before anyone names a budget. Mirrors board/budget.py `DEFAULT_BUDGET`. */
+export const DEFAULT_BUDGET = 3_000_000
+
 /** The total the user let the budget rise to by itself; 0 when they named none. */
 export const envelopeOf = (state: { readonly limits?: Readonly<Record<string, unknown>> }): number => positive(state.limits?.budget_envelope)
 

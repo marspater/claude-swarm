@@ -2125,5 +2125,6 @@
   {"limits": {"budget": "6000000", "budget_envelope": "5000000"}, "expect": 6000000},
   {"limits": {"budget_envelope": "5000000"}, "expect": 0},
   {"limits": {"budget": "0", "budget_envelope": "5000000"}, "expect": 0}
- ]
+ ],
+ "new_run": {"budget": 3000000}
 }

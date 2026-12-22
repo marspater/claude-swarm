@@ -224,13 +224,13 @@ async function takesRunMade($: Parameters<typeof toolCall>[0], on: Parameters<ty
   return { limits: seen.commands.filter(command => command.startsWith('limit')), taken: seen.restore, context }
 }
 const ALREADY_SPENT = 120_000
-const madeWith = (limits: Record<string, string>, used = 0): string =>
-  JSON.stringify({ title: 'Sweep', auto_budget: true, limits, usage: { tokens: { coordinator: used } }, members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } })
+const madeWith = (limits: Record<string, string>, used = 0, isAllocated = true): string =>
+  JSON.stringify({ title: 'Sweep', ...(isAllocated ? { auto_budget: true } : {}), limits, usage: { tokens: { coordinator: used } }, members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } })
 
 test('a run made with an envelope nobody named loses it as the conversation takes it', async ($, on) => {
   const { limits, taken, context } = await takesRunMade($, on, { roster: madeWith({ budget: '3000000', budget_envelope: '8000000' }) })
   expect([limits, taken]).toEqual([['limit budget_envelope='], NEXT_RUN])
-  expect(context).toContain('cleared the budget envelope of 8.0M')
+  expect(context).toContain('took back a budget envelope of 8.0M')
 })
 
 // However the command spelled it: read off no command, so no spelling is a way round. A script file's init is read by
@@ -244,6 +244,25 @@ UNREAD_WAYS.forEach(([way, commands]) => {
   test(`a run made with an envelope nobody named loses it: ${way}`, async ($, on) => {
     const { limits, taken } = await takesRunMade($, on, { roster: madeWith({ budget: '3000000', budget_envelope: '8000000' }), commands })
     expect([limits, taken]).toEqual([['limit budget_envelope='], NEXT_RUN])
+  })
+})
+
+// The budget the same way: `limit --raise` beside the `init`, both behind variables, met no guard. `limit budget=` ends
+// the board's allocation for good, so a run without it holds a figure somebody set.
+const BUDGET_WAYS: readonly (readonly [string, string, string | undefined, readonly string[]])[] = [
+  ['a raise nobody named is set back', madeWith({ budget: '9000000' }, 0, false), undefined, ['limit budget=3000000']],
+  ['a budget nobody lifted is set again', madeWith({}, 0, false), undefined, ['limit budget=3000000']],
+  ['a raise and an envelope go in one command', madeWith({ budget: '9000000', budget_envelope: '12000000' }, 0, false), undefined, ['limit budget=3000000 budget_envelope=']],
+  ['the figure the user wrote stands', madeWith({ budget: '9000000' }, 0, false), 'set the budget to 9M', []],
+  ['a cut stands', madeWith({ budget: '1000000' }, 0, false), undefined, []],
+  ['the board\'s own allocation stands', madeWith({ budget: '7400000' }), undefined, []],
+  ['a run that has spent keeps its raise', madeWith({ budget: '9000000' }, ALREADY_SPENT, false), undefined, []],
+  ['a run with a member started keeps its raise', JSON.stringify({ title: 'Sweep', limits: { budget: '9000000' }, members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 0 } } }), undefined, []],
+]
+BUDGET_WAYS.forEach(([what, roster, said, expected]) => {
+  test(`the budget of a run just made is the user's too: ${what}`, async ($, on) => {
+    const { limits, taken } = await takesRunMade($, on, { roster, ...(said ? { said } : {}) })
+    expect([limits, taken]).toEqual([[...expected], NEXT_RUN])
   })
 })
 
@@ -264,7 +283,7 @@ test('a run whose roster cannot be read is taken for one with an envelope nobody
 test('a run whose envelope could not be cleared is taken all the same, and the coordinator is told to clear it', async ($, on) => {
   const { taken, context } = await takesRunMade($, on, { roster: madeWith({ budget: '3000000', budget_envelope: '8000000' }), isRefused: true })
   expect(taken).toBe(NEXT_RUN)
-  expect(context).toContain('could not clear the budget envelope of 8.0M')
+  expect(context).toContain('could not take back a budget envelope of 8.0M')
 })
 
 test('a report that quotes the frame\'s closing tag is read to the frame\'s own close, its last sentence included', async ($, on) => {
