@@ -6,7 +6,12 @@ defines a name, never from here. `board.py` beside this folder is the entry poin
 Each module imports only from those before it: text, journal, roster, budget, posts, commits, wakes, candidate, store,
 waiters, handover, triage, metrics, commands. verify.py imports this package, so a module takes verify inside a function.
 """
-from common import path_covers
+import sys
+
+# As in board.py: `import board` from verify.py or a test must not write __pycache__ into the plugin folder either.
+sys.dont_write_bytecode = True
+
+from common import path_covers  # noqa: E402
 
 from .budget import allocation, budget_usage, cold_wake, heavy, parse_tools_detail, usage_key
 from .candidate import (

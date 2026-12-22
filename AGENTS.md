@@ -60,7 +60,7 @@ python3 -B tests/check.py --only ts
 
 # Single Python test or pure TS tests directly
 python3 -B -m unittest tests.test_board.<Class>.<test_name>
-bunx tsc --noEmit
+bunx -p typescript@7.1.2 tsc --noEmit
 bun test hooks/units.test.ts hooks/graph.test.tsx
 
 # Host integration & strict validation

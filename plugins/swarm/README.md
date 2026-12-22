@@ -223,7 +223,7 @@ python3 tests/test_board.py
 python3 tests/test_verify.py
 claude plugin validate .
 claude plugin test .
-bunx tsc --noEmit
+bunx -p typescript@7.1.2 tsc --noEmit
 bun test hooks/units.test.ts hooks/graph.test.tsx
 ```
 
