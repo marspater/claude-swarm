@@ -60,7 +60,7 @@ While the coordinator holds the run, these are yours and the board refuses you i
 
 Do no work of the run yourself: no edit, no test, no `SendMessage` to a member. New work the user asks for goes to the coordinator as a post.
 
-**When the coordinator changes.** At about 70,000 tokens it leaves a handoff record and a fresh one takes its place, normally without you. When a notice says its role was taken back, or asks you to start a successor, make the Agent call of step 4 again, with the line `You succeed an earlier coordinator. Handoff record: <path>` added when the notice names one. Do not take the board over: a second hand on it is what the split prevents. If a successor cannot be started either, tell the user.
+**When the coordinator changes.** At about 70,000 tokens it leaves a handoff record and a fresh one takes its place, normally without you. When a notice says its role was taken back, or asks you to start a successor, make the Agent call of step 4 again, with the line `You succeed an earlier coordinator. Handoff record: <path>` added when the notice names one. Until one holds the role the board's wakes come to you: act on one only if it cannot wait, and never once a coordinator has started, since a second hand on the board is what the split prevents. If a successor cannot be started either, tell the user, and coordinate the run yourself as the skill says.
 
 ## The end
 

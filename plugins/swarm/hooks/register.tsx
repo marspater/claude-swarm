@@ -1676,7 +1676,7 @@ async function own($: EngineInterface, dir: string, restoreGeneration?: number):
 // turn and so none of the skill's current rules; and every wake re-reads the whole conversation, so a run started
 // in a long one pays for that history each time.
 /** The policy a run folder's own roster holds, as `init` just wrote it: the defaults when it cannot be read. */
-async function policyAt($: EngineInterface, dir: string): Promise<{ compact_at?: string }> {
+async function policyAt($: EngineInterface, dir: string): Promise<Pick<Policy, 'compact_at' | 'coordinator'>> {
   try {
     const raw = await $.fs.read(`${dir}/members.json`)
     return raw ? normalizePolicy((JSON.parse(raw) as { policy?: Partial<Policy> }).policy) : {}
@@ -1704,14 +1704,16 @@ async function initNotes($: EngineInterface, dir?: string): Promise<string[]> {
   const held = usage?.context.tokens ?? 0
   // The policy of the run just made, not the defaults: a `compact_at` it names moves the threshold and the note with
   // it. Read from that run's own roster, since its bind may not have landed yet; with no folder it is the defaults.
-  const least = leastContext(usage?.context.window, dir ? await policyAt($, dir) : currentPolicy(ownedRoster?.dir ?? ''))
+  const made = dir ? await policyAt($, dir) : currentPolicy(ownedRoster?.dir ?? '')
+  const least = leastContext(usage?.context.window, made)
   // The desktop app starts a conversation in a worktree of its own and lets its tools edit files only there.
   const cwd = await $.session.cwd().catch(() => '')
   const link = cwd ? await $.fs.read(`${cwd}/.git`).catch(() => '') : ''
   if (/^gitdir:.*\/worktrees\//.test(link.trim())) {
     notes.push(`Swarm: This conversation runs in a Git worktree of its own (${cwd}). The app can refuse a member's file edits outside that folder, and a member started with isolation: "worktree" works outside it. Before you start a writer with worktree isolation, tell the user: either the writers share this folder with owners that do not overlap, or the run is started from a conversation on the main checkout.`)
   }
-  if (held >= Math.floor(least * LONG_SHARE)) {
+  // A run an agent coordinates sends the board's traffic there: its leader is woken for the user's own matters, and is not compacted.
+  if (made.coordinator !== 'agent' && held >= Math.floor(least * LONG_SHARE)) {
     notes.push(`Swarm: This conversation already holds about ${compact(held)} tokens, and each time you are woken during the run all of them are read again. Swarm compacts it by itself at the end of one of your turns or at an idle poll, once every member has its own brief on the board and the context reaches the compaction threshold (${compact(least)} tokens: 75% of this model's window when that is lower, or the run's own compact_at), so write every brief now, from all you know: put in each one everything its member needs, because after the compaction the board is your memory. Post the briefs first (a brief starts nobody), then start the team in that same turn and name every question still open in that turn's message: the compaction comes while the team works, and its summary keeps what the message asks. Tell the user in one line that this happens.`)
   }
   return notes
@@ -2766,7 +2768,7 @@ function leadWakes(full: Swarm, entry: Roster[string] | undefined, policy: Polic
   const isUsers = wakesLead({ on: 'accept', policy: { accept: ready?.accept ?? policy.accept } }) !== null
   return [
     ...(wakesLead({ on: 'revoked', why }) ? [{ key: `revoked:${entry?.former?.length ?? 0}:${why}`, trigger: 'revoked' as const, source: why,
-      text: `${REVOKED_WORDS[why] ?? 'The coordinator\'s role was taken back'}, and any later call of that agent is refused. You coordinate the run from here until you start another with Agent, as at the run's start (subagent_type ${COORDINATOR_TYPE}, a description that begins "@coordinator: ").` }] : []),
+      text: `${REVOKED_WORDS[why] ?? 'The coordinator\'s role was taken back'}, and any later call of that agent is refused. Start another with Agent, as at the run's start (subagent_type ${COORDINATOR_TYPE}, a description that begins "@coordinator: "). Until one holds the role the board's wakes come to this conversation: act on one only if it cannot wait for the new coordinator, and tell the user if none can be started.` }] : []),
     // With nobody in the role this conversation coordinates, and hears the rest as a coordinator does.
     ...(entry?.id ? [
       ...(leadPause ? [{ key: `pause:${leadPause}`, trigger: 'pause' as const, source: 'run', text: pauseNotice('This run', leadPause) }] : []),

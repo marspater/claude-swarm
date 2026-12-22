@@ -4534,6 +4534,7 @@ test('where a led run\'s coordinator stands is read off its roster entry and its
     ['its agent is not listed', { id: 'c1', held: 30_000 }, undefined, { kind: 'waiting' }],
     ['a wake sent once', { id: 'c1', held: 30_000, told: { seq: 4, at: 1, times: 1 } }, 'waiting', { kind: 'waiting' }],
     ['a wake sent again', { id: 'c1', held: 30_000, told: { seq: 4, at: 1, times: 2 } }, 'waiting', { kind: 'unanswered' }],
+    ['at work on a wake sent again', { id: 'c1', held: 30_000, told: { seq: 4, at: 1, times: 2 } }, 'running', { kind: 'working' }],
     ['asked for its record', { id: 'c1', held: 71_000, handing: 'asked' }, 'running', { kind: 'handing-over' }],
     ['handed over with a record', { former: ['c1'], revoked: 'rollover', handing: 'filed' }, undefined, { kind: 'changing', hasNotes: true }],
     ['handed over with none', { former: ['c1'], revoked: 'rollover', handing: 'asked' }, undefined, { kind: 'changing', hasNotes: false }],

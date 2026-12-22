@@ -93,10 +93,11 @@ export function standingOf(entry: Pick<Roster[string], 'id' | 'revoked' | 'handi
     return { kind: 'unstarted' }
   }
   if (entry.handing) return { kind: 'handing-over' }
-  // A wake sent a second time: the first started no turn.
-  if ((entry.told?.times ?? 0) > 1) return { kind: 'unanswered' }
+  const isBusy = status !== undefined && AGENT_BUSY.has(status)
+  // A wake sent a second time, and still no turn: the first started none. `told` stands until a turn of its ends.
+  if (!isBusy && (entry.told?.times ?? 0) > 1) return { kind: 'unanswered' }
   if (entry.held === undefined) return { kind: entry.former?.length ? 'succeeding' : 'starting' }
-  return { kind: status !== undefined && AGENT_BUSY.has(status) ? 'working' : 'waiting' }
+  return { kind: isBusy ? 'working' : 'waiting' }
 }
 
 /** The questions put to the leader that no later post of its own cites, oldest first. */

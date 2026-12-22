@@ -4035,6 +4035,8 @@ test('the agent that holds the coordinator\'s role is held to every guard of the
   // A brief it addresses to its own role is no word of the leader's.
   await asked($, { tool: 'mcp__swarm__board', action: 'post', text: '@coordinator a new charter', ask: false, brief: 'coordinator', agentId: 'c1' })
   expect((await asked($, { tool: 'Bash', command: `${COORDINATED} post coordinator --no-ask on it`, agentId: 'c1' })).deny).toBeUndefined()
+  // Its own post from a heredoc, whose words name the leader and the command: nothing in a post's text is read as its sender.
+  expect((await asked($, { tool: 'Bash', command: `${COORDINATED} post coordinator --ask <<'EOF'\n@lead the user must settle this: post lead or post parser first?\nEOF`, agentId: 'c1' })).deny).toBeUndefined()
   expect(seen.commands.filter(command => /^(?:post|limit)/.test(command))).toEqual(['post coordinator --no-ask', 'limit budget=2000000', 'post coordinator --no-ask --brief=coordinator'])
   const reads = [1, 2, 3].map(() => asked($, { tool: 'Read', file_path: '/project/src/a.ts', agentId: 'c1' }))
   expect((await Promise.all(reads)).filter(read => read.deny?.includes('repository lookup'))).toHaveLength(1)
