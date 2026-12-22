@@ -201,12 +201,11 @@ def _walked_files(root, nested):
 
 
 DEP_SKIP_DIRS = {".cache", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
-# The version of the --symlink dependency fingerprint, written into each record. Version 1 hashed a file's relative
-# path, mode, size and mtime; version 2 adds its inode and ctime, neither of which a tool restores the way it restores an
-# mtime, so a same-size edit with its mtime put back is seen. Content is never hashed, so an edit made in place, with
-# its mtime and ctime both restored by something that can (a debugger, a filesystem-level write), is still invisible:
-# this is a metadata fingerprint, never an integrity receipt.
-DEP_DIGEST_VERSION = 2
+# What leads the --symlink dependency fingerprint in a record: which fields it hashed. A file's relative path, mode, size
+# and mtime, and its inode and ctime, neither of which a tool restores the way it restores an mtime, so a same-size edit
+# with its mtime put back is seen. Content is never hashed, so an edit made in place, with its mtime and ctime both
+# restored by something that can (a debugger, a filesystem-level write), is still invisible: this is a metadata
+# fingerprint, never an integrity receipt.
 DEP_DIGEST_MARKER = "v2:"
 
 
@@ -256,17 +255,15 @@ def _swarm_dir_keys(base):
     return keys
 
 
-def _dep_file_metadata(st, version):
-    """The metadata a dependency file's fingerprint holds for STAT_RESULT ST at fingerprint VERSION: its mode, size and
-    mtime, then from version 2 its inode and ctime, which no user tool restores the way it restores an mtime."""
+def _dep_file_metadata(st):
+    """The metadata a dependency file's fingerprint holds for STAT_RESULT ST: its mode, size and mtime, then its inode
+    and ctime, which no user tool restores the way it restores an mtime."""
     found = st.st_mode.to_bytes(4, "big") + st.st_size.to_bytes(8, "big") + st.st_mtime_ns.to_bytes(8, "big", signed=True)
-    if version < 2:
-        return found
     return found + st.st_ino.to_bytes(8, "big") + st.st_ctime_ns.to_bytes(8, "big", signed=True)
 
 
-def _hash_dep_entry(update, entry, rel_prefix, subdirs, visited, root, skip_keys=(), version=DEP_DIGEST_VERSION):
-    """Hash one directory entry's metadata (relative path, mode, size, mtime and, from version 2, inode and ctime — never
+def _hash_dep_entry(update, entry, rel_prefix, subdirs, visited, root, skip_keys=()):
+    """Hash one directory entry's metadata (relative path, mode, size, mtime, inode and ctime — never
     content) and queue subdirs."""
     name_bytes = os.fsencode(entry.name)
     rel = name_bytes if not rel_prefix else rel_prefix + b"/" + name_bytes
@@ -284,17 +281,17 @@ def _hash_dep_entry(update, entry, rel_prefix, subdirs, visited, root, skip_keys
         elif stat.S_ISDIR(target_st.st_mode):
             _queue_subdir(entry.path, entry.name, rel, target_st, subdirs, visited)
         elif stat.S_ISREG(target_st.st_mode):
-            update(b"lf\0" + _dep_file_metadata(target_st, version))
+            update(b"lf\0" + _dep_file_metadata(target_st))
         return
     if stat.S_ISDIR(mode):
         if entry.name not in DEP_SKIP_DIRS and (st.st_dev, st.st_ino) not in skip_keys:
             update(b"d\0" + rel + b"\0" + mode.to_bytes(4, "big"))
             _queue_subdir(entry.path, entry.name, rel, st, subdirs, visited)
         return
-    update(b"f\0" + rel + b"\0" + _dep_file_metadata(st, version))
+    update(b"f\0" + rel + b"\0" + _dep_file_metadata(st))
 
 
-def _hash_dep_dir(update, root_dir, skip_keys=(), version=DEP_DIGEST_VERSION):
+def _hash_dep_dir(update, root_dir, skip_keys=()):
     """Fast metadata fingerprint of a --symlink dependency directory, skipping ephemeral cache subdirs."""
     # ROOT_DIR is `link_at`'s answer: one folder name inside the run's project, canonicalised. Whether it is still
     # there is what the fingerprint records, never a fact about a folder the run does not hold.
@@ -321,14 +318,13 @@ def _hash_dep_dir(update, root_dir, skip_keys=(), version=DEP_DIGEST_VERSION):
             continue
         subdirs = []
         for entry in items:
-            _hash_dep_entry(update, entry, rel_prefix, subdirs, visited, root, skip_keys, version)
+            _hash_dep_entry(update, entry, rel_prefix, subdirs, visited, root, skip_keys)
         stack.extend(reversed(subdirs))
 
 
-def symlink_digest(symlinks, link_from, version=DEP_DIGEST_VERSION):
-    """Fast metadata-based fingerprint (path, mode, size, mtime and, from version 2, inode and ctime — never content) of
-    --symlink dependency directories under LINK_FROM; not a cryptographic integrity check. A record written before the
-    inode and ctime were kept holds version 1's digest, and `symlink_digest_changed` compares it with version 1."""
+def symlink_digest(symlinks, link_from):
+    """Fast metadata-based fingerprint (path, mode, size, mtime, inode and ctime — never content) of --symlink
+    dependency directories under LINK_FROM; not a cryptographic integrity check."""
     if not symlinks or not link_from:
         return None
     digest = hashlib.sha256()
@@ -341,20 +337,14 @@ def symlink_digest(symlinks, link_from, version=DEP_DIGEST_VERSION):
         if path is None:
             raise ValueError("--symlink %r is not one folder name in %s" % (name, link_from))
         digest.update(b"symlink-dep\0" + os.fsencode(name) + b"\0")
-        _hash_dep_dir(digest.update, path, skip_keys, version)
-    return (DEP_DIGEST_MARKER if version >= DEP_DIGEST_VERSION else "") + digest.hexdigest()
+        _hash_dep_dir(digest.update, path, skip_keys)
+    return DEP_DIGEST_MARKER + digest.hexdigest()
 
 
 def symlink_digest_changed(candidate):
     """Whether CANDIDATE's --symlink dependency fingerprint changed since preparation."""
-    symlinks = candidate.get("symlinks") or ()
-    recorded = candidate.get("symlink_digest")
-    if not symlinks or recorded is None:
-        return False
-    # A record from before the digest carried an inode and a ctime holds that version's answer: it still answers for the
-    # fields it measured, until the next `prepare` writes the current version.
-    version = DEP_DIGEST_VERSION if str(recorded).startswith(DEP_DIGEST_MARKER) else 1
-    return symlink_digest(symlinks, candidate.get("project"), version) != recorded
+    symlinks = candidate.get("symlinks")
+    return bool(symlinks) and symlink_digest(symlinks, candidate.get("project")) != candidate.get("symlink_digest")
 
 
 def _links_left(project, rel_prefix, names, link_from):
@@ -719,12 +709,6 @@ def planned_checks(quick, checks):
     return list(found), list(found.values())
 
 
-def classes_of(candidate):
-    """The class of each of CANDIDATE's checks; a record from before classes were kept holds integration checks."""
-    classes = candidate.get("classes")
-    return classes if isinstance(classes, list) else ["integration"] * len(candidate.get("checks") or [])
-
-
 def check_checks_field(run, candidate, recorded):
     # An empty list passes only when `prepare --no-checks` asked for it: a candidate that lost its commands does not.
     deliberate = candidate.get("no_checks") is True and candidate.get("checks") == []
@@ -733,7 +717,7 @@ def check_checks_field(run, candidate, recorded):
     elif (not isinstance(candidate.get("checks"), list) or not candidate["checks"]
           or any(not isinstance(check, str) or not check.strip() for check in candidate["checks"])):
         raise ValueError("the candidate is missing verification commands; prepare a new candidate")
-    classes = candidate.get("classes", classes_of(candidate))
+    classes = candidate.get("classes")
     if (not isinstance(classes, list) or len(classes) != len(candidate["checks"])
             or any(cls not in CHECK_CLASSES for cls in classes)):
         raise ValueError("the candidate's check classes do not match its commands; prepare a new candidate")
@@ -799,8 +783,6 @@ def pending_changes(project: Path, run_data: "list[bytes] | None" = None, codes:
 REWRITE_MIN_LINES = 20  # a shorter file may be rewritten freely: rewriting 15 lines is an edit
 REWRITE_MAX_DELETED_RATIO = 0.3  # above the floor, losing more than this share of a file's lines is a rewrite
 MAX_REFERENCE_HITS = 2000  # more references than this to removed symbols is refused, never guessed at
-# A worker's own word that a case is meant, one line for each path or symbol, so that it cannot be a blanket one.
-DECLARED = re.compile(r"^[ \t>*`-]*(REWRITE|REFORMAT|REMOVED|NEWLINE):[ \t]*(\S(?:.*[^ \t\n])?)[ \t]*$", re.M)
 # Leading whitespace is meaning in these, so `git diff -w` cannot tell a re-indent from a change of logic there.
 INDENT_SENSITIVE = re.compile(r"(\.(py|pyi|ya?ml|mk|mdx?|coffee|haml|pug|slim)$)|(^|/)(GNUm|m|M)akefile$")
 # Lockfiles and build output are written by tools: never a worker's choice of formatting.
@@ -828,51 +810,16 @@ DEFINITIONS = {
 }
 
 
-def _bare(value):
-    """A declared target as written in a text: its quotes, a leading ./ and the punctuation around it dropped."""
-    value = value.strip("`'\"")
-    return (value[2:] if value.startswith("./") else value).rstrip(",;.:)`'\"")
-
-
-def _structured(source):
-    """Whether SOURCE declares by its fields, each target exact: a READY posted with the ready action's, or the
-    coordinator's --allow lines as `check_hygiene` passes them."""
-    return isinstance(source, dict) and "answers" in source
-
-
-def _declarations(source):
-    """(KIND, target) for each declaration SOURCE makes: a READY posted with the ready action's fields by its
-    `declares` alone, each `KIND: target` as `allowances` writes them; a text, an older READY's or the coordinator's
-    allowances, by its lines: the symbol for REMOVED, for the others the rest of the line, which may go on to say why."""
-    if _structured(source):
-        for line in source.get("declares", []):
-            kind, _, value = line.partition(": ")
-            yield kind, value[2:] if value.startswith("./") else value
-        return
-    # A declaration stands at the start of a line of the report itself: one inside a pasted log declares nothing.
-    for kind, value in DECLARED.findall(unfenced(source["text"] if isinstance(source, dict) else source)):
-        yield kind, _bare(value.split()[0] if kind == "REMOVED" else value)
-
-
 def declared(*sources):
-    """{REWRITE, REFORMAT, REMOVED, NEWLINE: what SOURCES declare}, each read by `_declarations`. Each text is read by
-    itself, so a code fence one report leaves open hides nothing in the next."""
+    """{REWRITE, REFORMAT, REMOVED, NEWLINE: the exact targets SOURCES declare}: a READY's `declares` field, each
+    `KIND: target` as `allowances` writes them, or the coordinator's own allowances in the same shape. No text declares
+    anything."""
     found = {"REWRITE": set(), "REFORMAT": set(), "REMOVED": set(), "NEWLINE": set()}
     for source in sources:
-        for kind, target in _declarations(source):
-            found[kind].add(target)
+        for line in source.get("declares", []):
+            kind, _, target = line.partition(": ")
+            found[kind].add(target[2:] if target.startswith("./") else target)
     return found
-
-
-def meant(lines, paths):
-    """The files among PATHS that the prose declarations LINES name: each line means one file, the longest path it
-    begins with, so `cfg test.txt` is that file and not `cfg`."""
-    files = set()
-    for line in lines:
-        fits = [path for path in paths if re.match(re.escape(path) + r"(?:$|[\s,;:)`'\"])", line)]
-        if fits:
-            files.add(max(fits, key=len))
-    return files
 
 
 def is_python(name):
@@ -1316,9 +1263,7 @@ def hygiene_issues(root, base, commit, reports, skip, removed=None, paths_out=No
     allowed, issues, paths = declared(*reports), [], set(changed) | new
     if paths_out is not None:
         paths_out.update(paths)
-    # A structured target names its file exactly; only a prose line goes on to say why, and is read by `meant`.
-    prose = declared(*(report for report in reports if not _structured(report)))
-    rewritten, unended, respaced = (allowed[kind] & paths | meant(prose[kind], paths) for kind in ("REWRITE", "NEWLINE", "REFORMAT"))
+    rewritten, unended, respaced = (allowed[kind] & paths for kind in ("REWRITE", "NEWLINE", "REFORMAT"))
     for name, (_, deleted) in sorted(changed.items()):
         if name in new:
             continue
@@ -1372,7 +1317,7 @@ def check_hygiene(run, root, base, commit, recorded, skip, allowed=()):
                     if name not in recorded and post.get("revision")
                     and git(root, "merge-base", "--is-ancestor", post["revision"], commit, optional=True) is not None
                     and git(root, "merge-base", "--is-ancestor", post["revision"], base, optional=True) is None}
-    sources = [*(post for post in posts if post["seq"] in reports), {"answers": {}, "declares": list(allowed)}]
+    sources = [*(post for post in posts if post["seq"] in reports), {"declares": list(allowed)}]
     removed, paths = {}, set()
     issues = hygiene_issues(root, base, commit, sources, skip, removed, paths)
     # An allowance waives what it names exactly: one naming nothing the candidate changed would waive nothing, silently.
@@ -1440,7 +1385,7 @@ def same_plan(plan, candidate):
         symlinks = validate_symlinks(Path(candidate["project"]), given["--symlink"]) if given["--symlink"] else []
     except ValueError:
         return False
-    return (plan[0] == candidate.get("mode") and checks == (candidate.get("checks") or [], classes_of(candidate))
+    return (plan[0] == candidate.get("mode") and checks == (candidate.get("checks") or [], candidate.get("classes"))
             and ("--no-checks" in flags) == bool(candidate.get("no_checks"))
             and (given["--base"] or [None])[-1] == candidate.get("onto")
             and list(allowances(given["--allow"] or None)) == list(candidate.get("allowed") or [])
@@ -1749,7 +1694,6 @@ def unchanged_since(project, mode, previous, candidate, commit, recorded):
                 and (previous.get("exact") is None
                      or source_digest(Path(previous["path"]), skip_untracked=previous_symlinks,
                                     link_from=previous.get("project")) == previous["exact"])
-                and not (previous_symlinks and previous.get("symlink_digest") is None)
                 and not symlink_digest_changed(previous)
                 # Every writer's commit, one registered since included: equal trees hold no empty commit.
                 and all(git(project, "merge-base", "--is-ancestor", revision, previous["commit"], optional=True)
@@ -1775,7 +1719,7 @@ def stands_again(previous, candidate, recorded, landed=False):
     return (isinstance(previous.get("candidate"), str)
             and bool(previous.get("accepted")) == landed
             and all(previous.get(key) == candidate[key] for key in same)
-            and classes_of(previous) == candidate["classes"]
+            and previous.get("classes") == candidate["classes"]
             and previous.get("allowed", []) == candidate.get("allowed", [])
             and list(previous.get("symlinks") or []) == list(candidate.get("symlinks") or [])
             and isinstance(previous.get("members"), list) and previous.get("inputs") == {
@@ -3178,39 +3122,12 @@ def is_pending(info: object) -> bool:
     return isinstance(info, dict) and bool(info.get("pending"))
 
 
-def legacy_left(run: Path) -> "dict[str, Any]":
-    """The "left" a run's own START_FILE holds: a record from before the checkout kept them (`read_leftovers`), read
-    for a run made then and merged into the checkout's record by `start_checks`."""
-    try:
-        record = json.loads((run / START_FILE).read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as error:
-        refuse_leftovers(run / START_FILE, error)
-    left = record.get("left") if isinstance(record, dict) else None
-    return left if isinstance(left, dict) else {}
-
-
-def migrate_left(record: "dict[str, Any]", store: "dict[str, Any]", run: Path) -> None:
-    """Move what RECORD's own "left" holds into STORE, named for the run that left it, and take it out of RECORD: the
-    checkout's record is what every plan prunes, so an entry read back from here would hold a file that was put right."""
-    left = record.pop("left", None)
-    if not isinstance(left, dict):
-        return
-    for path, info in left.items():
-        entry = dict(info) if isinstance(info, dict) else info
-        if isinstance(entry, dict):
-            entry.setdefault("run", str(run))
-            store["left"].setdefault(path, entry)
-
-
 def probe_output_left(run: Path, project: Path) -> "dict[str, Any]":
     """{file: its "left" entry} of what a plan's start measurement left in PROJECT's folder and that still stands
-    there as it was left (`standing_left`): the checkout's record of every run's (a probe that never ended among them
-    as unknown), and the run's own record from before the checkout kept one. GitTimeout when the folder cannot be read
-    in time."""
+    there as it was left (`standing_left`): the checkout's record of every run's, a probe that never ended among them
+    as unknown. GitTimeout when the folder cannot be read in time."""
     store = read_leftovers(project, run)
-    left = {**legacy_left(run), **store["left"], **pending_entries(store)}
+    left = {**store["left"], **pending_entries(store)}
     return standing_left(left, project) if left else {}
 
 
@@ -3279,18 +3196,16 @@ def start_contexts(candidate):
 
 def read_start_record(path: Path, head: str) -> "dict[str, Any]":
     """The start measurements recorded at PATH for commit HEAD, both contexts present; an empty record for any other
-    commit or an unreadable file. What a measurement left in the folder ("left") is kept whatever the commit."""
+    commit or an unreadable file."""
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         record = {}
     record = record if isinstance(record, dict) else {}
-    left = record.get("left") if isinstance(record.get("left"), dict) else {}
     if record.get("head") != head or not isinstance(record.get("checks"), dict):
         record = {"head": head, "checks": {}}
     if not isinstance(record.get("apart"), dict):
         record["apart"] = {}
-    record["left"] = left
     return record
 
 
@@ -3459,7 +3374,6 @@ def start_checks(run: Path, project: Path, commands: "list[str]", onto: "str | N
     drop_folder_entries(record, apart)
     root = (repository(project) or (project,))[0]
     leftovers = read_leftovers(project, run)
-    migrate_left(record, leftovers, run)
     settle_left(leftovers, project, root)
     logs = run / "checks"
     logs.mkdir(exist_ok=True)
@@ -3716,7 +3630,7 @@ def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=
     check short}). A result is {command, class, exit, seconds, log, reason}, reason None for a pass. ON_START is called
     with each check's process as it starts and with None as it ends. DETACHED prints nothing: `test` shows each one."""
     results, aborted = [], {}
-    commands, classes = candidate["checks"], classes_of(candidate)
+    commands, classes = candidate["checks"], candidate["classes"]
     for index, command in enumerate(commands):
         remaining = deadline - time.monotonic()
         if remaining <= 0:

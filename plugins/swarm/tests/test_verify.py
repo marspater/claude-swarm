@@ -4164,20 +4164,10 @@ class DiffHygiene(unittest.TestCase):
             moved = {}
             assert verify.removed_public_symbols("diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\n@@ -1 +0,0 @@\n-def go():\ndiff --git a/n.py b/n.py\n--- /dev/null\n+++ b/n.py\n@@ -0,0 +1 @@\n+def go():\n", moved) == {}
             assert moved == {"go": ["m.py"]}
-            said = verify.declared("- REWRITE: src/a.py (the task asks for it)\nsee REWRITE: no.py", "```\nopen", "NEWLINE: cfg")
-            assert said["REWRITE"] == {"src/a.py (the task asks for it"} and said["NEWLINE"] == {"cfg"}, said
-            assert verify.meant(said["REWRITE"] | {"cfg test.txt", "b.py, see above"}, {"src/a.py", "cfg", "cfg test.txt", "b.py"}) == {
-                "src/a.py", "cfg test.txt", "b.py"}
-            assert verify.declared("REWRITE: ./a/b.py\n`REFORMAT: c.ts`\nREMOVED: Thing, REWRITE:\nnext") == {
-                "REWRITE": {"a/b.py"}, "REFORMAT": {"c.ts"}, "REMOVED": {"Thing"}, "NEWLINE": set()}
-            assert verify.declared("REMOVED: helper: unused\nREMOVED: `other`: legacy") == {
-                "REWRITE": set(), "REFORMAT": set(), "REMOVED": {"helper", "other"}, "NEWLINE": set()}
-            # A READY with the ready action's fields declares its declares alone, whatever its text says; an older
-            # READY, which has no answers field, still declares by its lines.
-            fields = {"text": "READY\nREWRITE: words.py", "answers": {}, "declares": ["REMOVED: helper", "NEWLINE: ./cfg"]}
-            older = {"text": "READY\nREWRITE: old.py"}
-            assert verify.declared(fields, older) == {
-                "REWRITE": {"old.py"}, "REFORMAT": set(), "REMOVED": {"helper"}, "NEWLINE": {"cfg"}}
+            # a READY declares by its `declares` field, whatever its text says
+            fields = {"text": "READY\nREWRITE: words.py", "declares": ["REMOVED: helper", "NEWLINE: ./cfg"]}
+            assert verify.declared(fields, {"text": "READY\nREWRITE: old.py"}) == {
+                "REWRITE": set(), "REFORMAT": set(), "REMOVED": {"helper"}, "NEWLINE": {"cfg"}}
         finally:
             sys.path.remove(str(SCRIPTS))
 
@@ -4508,11 +4498,9 @@ class AnalysisGaps(unittest.TestCase):
         import verify
         self.verify = verify
 
-    def test_declarations_and_failure_counts_are_read_in_linear_time(self):
-        # Both patterns took seconds on these inputs before SonarQube's S8786 rewrite.
+    def test_a_failure_is_normalized_in_linear_time(self):
+        # The pattern took seconds on this input before SonarQube's S8786 rewrite.
         started = time.monotonic()
-        assert self.verify.declared("REWRITE: a" + " " * 40000 + "b")["REWRITE"] == {"a" + " " * 40000 + "b"}
-        assert self.verify.declared("REWRITE: a.py \t ")["REWRITE"] == {"a.py"}
         assert self.verify.normalized_failure("1" * 40000 + " x", []) == "1" * 40000 + " x"
         assert time.monotonic() - started < 2
 
@@ -5845,10 +5833,10 @@ class DetachedChecks(unittest.TestCase):
         # quick checks come first as compile checks, never parsed; each command once, its first class kept
         self.assertEqual(verify.planned_checks(["lint", "unit:q"], ["unit:lint", "unit:a", "hygiene:a", "b", "b"]),
                          (["lint", "unit:q", "a", "b"], ["compile", "compile", "unit", "integration"]))
-        # the plan is compared by commands and classes; a record from before classes reads as integration checks
+        # the plan is compared by commands and classes
         self.assertTrue(verify.same_plan(["shared", "--check=unit:x"], {"mode": "shared", "checks": ["x"], "classes": ["unit"]}))
         self.assertFalse(verify.same_plan(["shared", "--check=x"], {"mode": "shared", "checks": ["x"], "classes": ["unit"]}))
-        self.assertTrue(verify.same_plan(["shared", "--check=x"], {"mode": "shared", "checks": ["x"]}))
+        self.assertFalse(verify.same_plan(["shared", "--check=x"], {"mode": "shared", "checks": ["x"]}))
         board, cand = self._run("unit:echo u", "echo i", "hygiene:echo u", quick=("echo q",))
         record = json.loads((board / "verification.json").read_text())
         self.assertEqual(record["checks"], ["echo q", "echo u", "echo i"])
@@ -6594,7 +6582,7 @@ class GateChecks(unittest.TestCase):
         verify = self._verify()
         proj, board = self._project()
         self._commit(proj, "tracked.txt", "kept\n")
-        start, exclude = board / verify.START_FILE, proj / ".git" / "info" / "exclude"
+        exclude = proj / ".git" / "info" / "exclude"
         ignores = exclude.read_text()
 
         def git(*args):
@@ -6612,16 +6600,15 @@ class GateChecks(unittest.TestCase):
         ]
         for label, name, change, since, held in cases:
             change(proj / name)
-            # Recorded as `note_left` records it, under another commit: what is in the folder is the folder's.
+            # Recorded as `note_left` records it: what is in the folder is the folder's.
             left = {name: {"digest": verify.left_digest(proj / name), "command": "probe"}}
-            start.write_text(json.dumps({"head": "0" * 40, "checks": {}, "left": left}))
+            verify.write_leftovers(proj, board, {"left": left, "pending": {}})
             since(proj / name)
             self.assertEqual(name in verify.probe_output_left(board, proj), held, label)
             exclude.write_text(ignores)
             (proj / "junk.txt").unlink(missing_ok=True)
             git("checkout", "--", "tracked.txt")
-        self.assertEqual(verify.read_start_record(start, "1" * 40)["left"], left, "a new commit keeps what was left")
-        start.write_text("{")
+        verify.leftovers_path(proj, board).write_text("{")
         with self.assertRaises(ValueError, msg="an unreadable record is refused, never read as nothing left"):
             verify.probe_output_left(board, proj)
         self.assertIsNone(verify.refuse_probe_output(board, proj, "isolated"), "an isolated candidate is built from commits")
@@ -6631,7 +6618,6 @@ class GateChecks(unittest.TestCase):
         verify = self._verify()
         proj, board = self._project()
         self._commit(proj, "tracked.txt", "kept\n")
-        start = board / verify.START_FILE
         built = verify.hashlib.sha256(b"built\n").hexdigest()
         cases = [  # (label, file, digest recorded, what it holds now (None: deleted), bytes budget, held back)
             ("recorded unreadable, readable now", "junk.txt", verify.UNREADABLE, "built\n", None, True),
@@ -6646,8 +6632,7 @@ class GateChecks(unittest.TestCase):
                 path.unlink()
             else:
                 path.write_text(now)
-            start.write_text(json.dumps({"head": "0" * 40, "checks": {}, "left": {name: {"digest": recorded,
-                                                                                         "command": "probe"}}}))
+            verify.write_leftovers(proj, board, {"left": {name: {"digest": recorded, "command": "probe"}}, "pending": {}})
             with mock.patch.object(verify, "LEFT_DIGEST_BYTES", small or verify.LEFT_DIGEST_BYTES):
                 self.assertEqual(name in verify.probe_output_left(board, proj), held, label)
             (proj / "junk.txt").unlink(missing_ok=True)
@@ -6681,7 +6666,7 @@ class GateChecks(unittest.TestCase):
         ended, _ = self._unblocked(lambda: verify.note_left(record, proj, proj, "probe"), fifo)
         self.assertTrue(ended, "fingerprinting the FIFO blocked")
         self.assertEqual(record["left"].get("tracked.txt", {}).get("digest"), verify.UNREADABLE, "unreadable: %s" % record)
-        (board / verify.START_FILE).write_text(json.dumps({"head": "0" * 40, "checks": {}, "left": record["left"]}))
+        verify.write_leftovers(proj, board, {"left": record["left"], "pending": {}})
         ended, standing = self._unblocked(lambda: verify.probe_output_left(board, proj), fifo)
         self.assertTrue(ended, "reading what stands blocked")
         self.assertIn("tracked.txt", standing, "the FIFO is held back")
@@ -6816,7 +6801,7 @@ class GateChecks(unittest.TestCase):
         proj, board = self._project()
         (proj / "junk.txt").write_text("built\n")
         left = {"junk.txt": {"digest": verify.left_digest(proj / "junk.txt"), "command": "probe"}}
-        (board / verify.START_FILE).write_text(json.dumps({"head": "0" * 40, "checks": {}, "left": left}))
+        verify.write_leftovers(proj, board, {"left": left, "pending": {}})
         record = {"left": dict(left), "pending": {}}
         with mock.patch.object(verify, "git", self._times_out_when_bounded(verify, proj)):
             with self.assertRaises(ValueError, msg="a shared candidate was let through") as refused:
@@ -6852,18 +6837,6 @@ class GateChecks(unittest.TestCase):
         verify.settle_left(settled, proj, proj)
         self.assertEqual(settled["left"], {}, "the other run's entry outlived its file")
         self.assertIsNone(verify.refuse_probe_output(other, proj, "shared"), "a clean folder is refused")
-        # A record written before the checkout kept them is still read, and moved into it by the next plan.
-        (proj / "legacy.txt").write_text("old\n")
-        (other / verify.START_FILE).write_text(json.dumps(
-            {"head": "0" * 40, "checks": {},
-             "left": {"legacy.txt": {"digest": verify.left_digest(proj / "legacy.txt"), "command": "old-probe"}}}))
-        with self.assertRaises(ValueError, msg="a run's own leftover record was not read") as old:
-            verify.refuse_probe_output(other, proj, "shared")
-        self.assertIn("legacy.txt (by `old-probe`)", str(old.exception), "the old record names it")
-        verify.start_checks(other, proj, ["true"])
-        self.assertNotIn("left", json.loads((other / verify.START_FILE).read_text()), "the run keeps its own copy")
-        self.assertEqual(verify.read_leftovers(proj, other)["left"]["legacy.txt"]["run"], str(other),
-                         "moved into the checkout's record")
 
     def test_a_probe_cut_short_refuses_a_shared_candidate_until_a_plan_names_its_files(self):
         from unittest import mock
@@ -8106,12 +8079,12 @@ class M4VerifyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "symlinked dependencies changed after acceptance"):
             verify.check_current(board_d, accepted_cand)
 
-        # e. Backward compatibility: missing symlink_digest or empty symlinks does not fail
-        self.assertFalse(verify.symlink_digest_changed({"project": str(proj_d), "symlinks": ["node_modules"]}))
+        # e. a candidate that links a folder and records no fingerprint of it is refused; one that links none has none
+        self.assertTrue(verify.symlink_digest_changed({"project": str(proj_d), "symlinks": ["node_modules"]}))
         self.assertFalse(verify.symlink_digest_changed({"project": str(proj_d), "symlinks": [], "symlink_digest": "abc"}))
 
         # f. Local package symlink to project_root skips .swarm/, regular-file symlink targets are fingerprinted,
-        #    and unchanged_since() refuses to reuse legacy candidates missing symlink_digest.
+        #    and unchanged_since() refuses to reuse a candidate missing symlink_digest.
         with tempfile.TemporaryDirectory() as tmp_s:
             proj_s = Path(tmp_s) / "proj"
             ext_s = Path(tmp_s) / "ext"
@@ -8135,7 +8108,7 @@ class M4VerifyTests(unittest.TestCase):
             d3 = verify.symlink_digest(["node_modules"], proj_s)
             self.assertNotEqual(d3, d2)
 
-            # unchanged_since() refuses legacy isolated candidate with symlinks but no symlink_digest
+            # unchanged_since() refuses an isolated candidate with symlinks but no symlink_digest
             proj_l, board_l, cand_l = setup_linked("legacy-keep", "true")
             vjson = board_l / "verification.json"
             prev_rec = json.loads(vjson.read_text())
@@ -8161,7 +8134,7 @@ class M4VerifyTests(unittest.TestCase):
 
     def test_a_linked_file_edited_to_its_own_size_with_its_mtime_restored_is_seen(self):
         """The fingerprint held path, mode, size and mtime: a same-size edit with the mtime put back was invisible. Its
-        ctime and inode are not restorable that way, and a record written before them still answers on what it held."""
+        ctime and inode are not restorable that way."""
         sys.path.insert(0, str(SCRIPTS))
         self.addCleanup(sys.path.remove, str(SCRIPTS))
         import verify  # noqa: E402
@@ -8173,18 +8146,13 @@ class M4VerifyTests(unittest.TestCase):
             dep.write_text("aaaa\n")
             before = verify.symlink_digest(["node_modules"], proj)
             assert verify.symlink_digest(["node_modules"], proj) == before  # an unchanged tree is unchanged
-            legacy = verify.symlink_digest(["node_modules"], proj, 1)
-            assert legacy != before and not legacy.startswith("v2:")
             st = dep.stat()
             dep.write_text("bbbb\n")
             os.utime(dep, ns=(st.st_atime_ns, st.st_mtime_ns))
             after = dep.stat()
             assert (after.st_size, after.st_mtime_ns) == (st.st_size, st.st_mtime_ns)
             assert verify.symlink_digest(["node_modules"], proj) != before
-            assert verify.symlink_digest(["node_modules"], proj, 1) == legacy
-            # A record from before the inode and ctime were kept compares on the fields it measured.
             changed = {"project": str(proj), "symlinks": ["node_modules"]}
-            assert not verify.symlink_digest_changed(dict(changed, symlink_digest=legacy))
             assert verify.symlink_digest_changed(dict(changed, symlink_digest=before))
             # Replacing the file with another of the same bytes and times still moves its inode, and so its digest.
             replaced = verify.symlink_digest(["node_modules"], proj)
