@@ -31,7 +31,10 @@ jobs:
 
   plugin:
     name: Plugin validation and host tests
-    runs-on: macos-15
+    # Linux: a hosted macOS runner was not handed out within GitHub's 15 minutes in every run of 22 December 2026, and
+    # the job ended cancelled with no step run. Nothing here is the Mac's: the host tests answer every file and process
+    # call themselves. The engine keeps its macOS job, since its tests touch the real file system.
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
       run:
