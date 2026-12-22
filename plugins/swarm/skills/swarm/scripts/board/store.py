@@ -54,7 +54,7 @@ def hold_checks(d, state):
             member.pop("after_brief", None)
             member["start_now"] = "1"
             changed = True
-        if member.get("start_on") is not None:
+        if member.get("start_on") is not None and not member.get("killed"):
             # A blocked verdict's successor, released onto that candidate alone: one reworked or superseded since is no
             # work, and the slot waits as any verifier does.
             stands = (isinstance(table, dict) and table.get("candidate") == member["start_on"]
