@@ -286,7 +286,8 @@ def unparsed(folder):
 def pinned(tool: str, version: str) -> "list[str] | None":
     """TOOL at exactly VERSION: the one on PATH, else uvx's, else None."""
     found = shutil.which(tool)
-    if found and version in subprocess.run([found, "--version"], capture_output=True, text=True).stdout.split():
+    # A fixed argument list with no shell: the tool `which` found, asked for its version.
+    if found and version in subprocess.run([found, "--version"], capture_output=True, text=True).stdout.split():  # nosec B603
         return [found]
     uvx = shutil.which("uvx")
     return [uvx, "%s@%s" % (tool, version)] if uvx else None
@@ -328,7 +329,7 @@ def pyright() -> "tuple[dict | None, str]":
     tool = pinned("pyright", PYRIGHT)
     if tool is None:
         return None, not_found("pyright", PYRIGHT)
-    done = subprocess.run([*tool, "--outputjson"], cwd=ROOT, capture_output=True, text=True)
+    done = subprocess.run([*tool, "--outputjson"], cwd=ROOT, capture_output=True, text=True)  # nosec B603: the pinned tool, no shell
     try:
         report = json.loads(done.stdout)
     except ValueError:
