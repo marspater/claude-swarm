@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { Post, Swarm } from '../types'
-import { SVG_LIMIT, drawGraph, edgesOf, graphHeight, graphSvg, graphWidth, isBroadcast, labelPx, labelWidth, orderOuterMembers, visibleMembers } from './graph'
+import { SVG_LIMIT, drawGraph, edgesOf, graphHeight, graphWidth, isBroadcast, labelPx, labelWidth, orderOuterMembers, visibleMembers } from './graph'
 import { hexDivider, memberHex, sectionHex, semanticIcon, statusDot, swarmEmblem } from './palette'
 import { hiveArt } from './hive'
 import { statusLabel } from './text'
@@ -25,9 +25,9 @@ test('the graph counts posts the pane no longer keeps', async () => {
     ],
   }
   // five posts each way in all, although only two each way are kept
-  expect(graphSvg(swarm, 10, new Set(), false, false)).toMatch(/class="count"[^>]*>5</)
+  expect(drawGraph(swarm, 10, new Set(), false, false, false, 0, false, Infinity).svg!).toMatch(/class="count"[^>]*>5</)
   // a state stored by an older version has no totals: the kept posts are counted alone
-  expect(graphSvg({ ...swarm, earlierEdges: undefined }, 10, new Set(), false, false)).toMatch(/class="count"[^>]*>2</)
+  expect(drawGraph({ ...swarm, earlierEdges: undefined }, 10, new Set(), false, false, false, 0, false, Infinity).svg!).toMatch(/class="count"[^>]*>2</)
 })
 
 test('the coordinator sits at the center with members around it', async () => {
@@ -46,20 +46,20 @@ test('the coordinator sits at the center with members around it', async () => {
       { ...member, name: 'verifier', role: 'worker', type: 'worker' },
     ],
   }
-  const graph = graphSvg(swarm, 3, new Set(), false, true, true)
+  const graph = drawGraph(swarm, 3, new Set(), false, true, true, 0, false, Infinity).svg!
   expect(graph).toContain('<g class="node waiting" transform="translate(280.0 165.0)"><title>coordinator')
   expect(graph).toContain('<g class="node waiting" transform="translate(280.0 36.0)"><title>parser')
   expect(graph).toContain('<g class="node waiting" transform="translate(280.0 294.0)"><title>verifier')
   expect(graph).toContain('parser to verifier')
   expect(graph).toContain('repeatCount="indefinite"')
   expect(graph).toContain('prefers-reduced-motion')
-  const first = graphSvg(swarm, 1, new Set(), false, false)
+  const first = drawGraph(swarm, 1, new Set(), false, false, false, 0, false, Infinity).svg!
   expect(first).toContain('<g class="node" transform="translate(280.0 36.0)"><title>parser')
   expect(first).not.toContain('<title>verifier')
-  const filtered = graphSvg(swarm, 3, new Set(['verifier']), false, true)
+  const filtered = drawGraph(swarm, 3, new Set(['verifier']), false, true, false, 0, false, Infinity).svg!
   expect(filtered).toContain('<g class="node waiting" transform="translate(280.0 36.0)"><title>parser')
   expect(filtered).not.toContain('parser to verifier')
-  expect(graphSvg({ ...swarm, earlierEdges: { 'parser>parser': 2 } }, 3, new Set(), false, true)).not.toMatch(/NaN|Infinity/)
+  expect(drawGraph({ ...swarm, earlierEdges: { 'parser>parser': 2 } }, 3, new Set(), false, true, false, 0, false, Infinity).svg!).not.toMatch(/NaN|Infinity/)
   const peerRoute = graph.match(/d="M([\d.]+) ([\d.]+) Q([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+)"[^>]*><title>parser to verifier/)
   expect(peerRoute).toBeDefined()
   const [x1, y1, cx, cy, x2, y2] = peerRoute!.slice(1).map(Number) as [number, number, number, number, number, number]
@@ -70,7 +70,7 @@ test('the coordinator sits at the center with members around it', async () => {
     expect(Math.abs(x - 280) >= 22 + 'coordinator'.length * 4.7 + 8 || Math.abs(y - 165) >= 27).toBe(true)
   }
 
-  const single = graphSvg({ ...swarm, members: [swarm.members[0]!] }, 3, new Set(), false, true)
+  const single = drawGraph({ ...swarm, members: [swarm.members[0]!] }, 3, new Set(), false, true, false, 0, false, Infinity).svg!
   expect(single).toContain('<g class="node waiting" transform="translate(280.0 165.0)"><title>parser')
   expect(single).not.toContain('NaN')
 })
@@ -91,7 +91,7 @@ test('replay keeps a member whose only posts are older than the ones kept', asyn
     ],
   }
   for (const live of [true, false]) {
-    const graph = graphSvg(swarm, 3, new Set(), false, live)
+    const graph = drawGraph(swarm, 3, new Set(), false, live, false, 0, false, Infinity).svg!
     expect(graph).toContain('<title>scout')
     expect(graph).toContain('scout to coordinator')
   }
@@ -117,7 +117,7 @@ test('an @all post is counted on its sender, drawn dashed only when expanded, an
       { ...member, name: 'lexer', role: 'worker', type: 'worker' },
     ],
   }
-  const collapsed = graphSvg(swarm, 3, new Set(), true, true)
+  const collapsed = drawGraph(swarm, 3, new Set(), true, true, false, 0, false, Infinity).svg!
   expect(collapsed).not.toContain('coordinator to lexer')
   expect(collapsed).toContain('coordinator to parser · 2 mentions')
   expect(collapsed).toMatch(/class="chip on"[^>]*><rect[^>]*\/><text[^>]*>@all 1</)
@@ -130,7 +130,7 @@ test('an @all post is counted on its sender, drawn dashed only when expanded, an
   expect(collapsed).toContain('class="pill quiet" x="350"')
   expect(drawGraph(swarm, 3, new Set(), true, true).key).toContain('Dashed outline: posted with no mention')
 
-  const expanded = graphSvg(swarm, 3, new Set(), true, true, false, 0, true)
+  const expanded = drawGraph(swarm, 3, new Set(), true, true, false, 0, true, Infinity).svg!
   expect(expanded).toMatch(/class="route via-all[^"]*"[^>]*><title>coordinator to lexer · 1 via @all/)
   expect(expanded).not.toContain('class="motion ripple"')
   expect(expanded).toContain('@all posts, drawn as dashed arrows')
@@ -138,20 +138,20 @@ test('an @all post is counted on its sender, drawn dashed only when expanded, an
   // a member named before and reached through @all later gets both lines, side by side
   const later = { ...swarm, posts: [...posts, { seq: 4, agent: 'coordinator', to: ['parser', 'lexer'], text: '@all wrap up', time: '' },
     { seq: 5, agent: 'coordinator', to: ['all-hands'], text: '@all-hands report', time: '' }] }
-  const both = graphSvg(later, 4, new Set(), false, true, false, 0, true)
+  const both = drawGraph(later, 4, new Set(), false, true, false, 0, true, Infinity).svg!
   expect(both).toMatch(/class="edge"[^>]*><title>coordinator to parser · 2 mentions/)
   expect(both).toMatch(/class="route via-all"[^>]*><title>coordinator to parser · 1 via @all/)
   expect(both).toMatch(/class="route via-all"[^>]*><title>coordinator to lexer · 2 via @all/)
-  expect(graphSvg(later, 4, new Set(), false, true)).not.toContain(' via @all</title>')
+  expect(drawGraph(later, 4, new Set(), false, true, false, 0, false, Infinity).svg!).not.toContain(' via @all</title>')
   expect(edgesOf(later.posts)['coordinator>@all']).toBe(2)
   // before the @all post the key counts none, and replay does not show what has not happened yet
-  const before = graphSvg(swarm, 2, new Set(), false, false, false, 0, true)
+  const before = drawGraph(swarm, 2, new Set(), false, false, false, 0, true, Infinity).svg!
   expect(before).toContain('no @all posts yet')
   expect(drawGraph(swarm, 2, new Set(), false, false, false, 0, true).key).toContain('No @all posts yet')
   expect(before.split('via-all" d=').length - 1).toBe(1)
   expect(before).not.toContain('coordinator to lexer')
   // posts the pane no longer keeps still count
-  const kept = graphSvg({ ...swarm, posts: [], earlierEdges: edgesOf(posts) }, 0, new Set(), false, true, false, 0, true)
+  const kept = drawGraph({ ...swarm, posts: [], earlierEdges: edgesOf(posts) }, 0, new Set(), false, true, false, 0, true, Infinity).svg!
   expect(kept).toContain('coordinator to lexer · 1 via @all')
   expect(kept).toContain('>@all 1<')
   for (const svg of [collapsed, expanded, before, kept]) expect(svg).not.toMatch(/NaN|Infinity|undefined/)
@@ -167,7 +167,7 @@ test('a member level with the coordinator leaves room for its arrow, and every h
     members: [{ ...member, name: 'coordinator', role: 'coordinator', type: 'coordinator' },
       ...names.map(name => ({ ...member, name, role: 'worker', type: 'worker' }))],
   }
-  const graph = graphSvg(swarm, 5, new Set(), false, true)
+  const graph = drawGraph(swarm, 5, new Set(), false, true, false, 0, false, Infinity).svg!
   const at = (name: string) => graph.match(new RegExp(`translate\\(([\\d.]+) ([\\d.]+)\\)"><title>${name}`))!.slice(1).map(Number) as [number, number]
   const half = (name: string) => 22 + Math.min(15, name.length) * 4.7
   const [cx] = at('coordinator')
@@ -207,7 +207,7 @@ test('arrowheads point into destination pills without overlap or clipping across
         title: 'Scale', dir: '/project/.swarm/scale-20261116-101010', isClosed: false, attention: [], budget: 0, tokens: {},
         total: posts.length, earlierEdges: {}, posts, members,
       }
-      const svg = graphSvg(swarm, posts[posts.length - 1]!.seq, new Set(), false, true)
+      const svg = drawGraph(swarm, posts[posts.length - 1]!.seq, new Set(), false, true, false, 0, false, Infinity).svg!
       const vb = svg.match(/viewBox="0 0 ([\d.]+) ([\d.]+)"/)!
       const vw = Number(vb[1]), vh = Number(vb[2])
       const boxes = members.map(m => {
@@ -277,7 +277,7 @@ test('peer detours separate solid and @all edges, badges expand for 3 digits and
     posts,
     members,
   }
-  const svg = graphSvg(swarm, 2, new Set(), false, true, false, 0, true)
+  const svg = drawGraph(swarm, 2, new Set(), false, true, false, 0, true, Infinity).svg!
   const solidPath = svg.match(/d="([^"]+)"[^>]*><title>parser to verifier · 120 mentions/)?.[1]
   const dashedPath = svg.match(/d="([^"]+)"[^>]*><title>parser to verifier · 5 via @all/)?.[1]
   expect(solidPath).toBeDefined()
@@ -307,7 +307,7 @@ test('the graph frame takes the shape of the drawing, so no band of empty space 
   ] as never
   const many = team(['marker-key', 'lane-focus', 'feed-export', 'verifier', 'images', 'license', 'ci-audit', 'issue-dump', 'architect', 'tracker'])
   for (const members of [team(['a', 'b']), team(['a', 'b', 'c', 'd', 'e', 'f']), many]) {
-    const [, width = 0, height = 0] = /viewBox="0 0 (\d+) (\d+)"/.exec(graphSvg({ members, posts: [], dir: '/r' } as never, 0, new Set(), false, true))?.map(Number) ?? []
+    const [, width = 0, height = 0] = /viewBox="0 0 (\d+) (\d+)"/.exec(drawGraph({ members, posts: [], dir: '/r' } as never, 0, new Set(), false, true, false, 0, false, Infinity).svg!)?.map(Number) ?? []
     // 8.77 px a column: the frame the pane asks for has the drawing's own proportions
     expect(Math.abs(graphHeight(60, members) - 60 * 8.77 * height / width)).toBeLessThan(1)
   }
@@ -321,7 +321,7 @@ test('a large team is drawn in two arcs: names keep their size and no two overla
     { name: 'coordinator', role: 'coordinator', status: 'coordinating', posts: 0 },
     ...names.map(name => ({ name, role: 'worker', status: 'working', posts: 0 })),
   ] as never
-  const svg = graphSvg({ members, posts: [], dir: '/r' } as never, 0, new Set(), false, true)
+  const svg = drawGraph({ members, posts: [], dir: '/r' } as never, 0, new Set(), false, true, false, 0, false, Infinity).svg!
   const [, width = 0, height = 0] = /viewBox="0 0 (\d+) (\d+)"/.exec(svg)?.map(Number) ?? []
   // a ring of twenty such names is over 1300 wide and is scaled to less than half its size in the pane
   expect(width).toBeLessThan(760)
@@ -451,7 +451,7 @@ test('hiding inactive workers dynamically re-layouts visible members symmetrical
   expect(visible.map(m => m.name)).toEqual(['coordinator', ...wave2])
   expect(visible).toHaveLength(8)
 
-  const svg = graphSvg(swarm, lastSeq, hidden, false, true)
+  const svg = drawGraph(swarm, lastSeq, hidden, false, true, false, 0, false, Infinity).svg!
   for (const inactive of wave1) expect(svg).not.toContain(`<title>${inactive}`)
 
   const { vw, vh, posMap } = assertCleanGraphLayout(svg, visible.map(m => m.name), 60)
@@ -497,7 +497,7 @@ test('large active swarms (N=15 and N=24) with dense hub, mutual, and peer edges
       title: `Dense-${n}`, dir: `/project/.swarm/dense-${n}-20261116-101010`, isClosed: false, attention: [], budget: 0, tokens: {},
       total: posts.length, earlierEdges: {}, posts, members,
     }
-    const svg = graphSvg(swarm, posts[posts.length - 1]!.seq, new Set(), false, true)
+    const svg = drawGraph(swarm, posts[posts.length - 1]!.seq, new Set(), false, true, false, 0, false, Infinity).svg!
     const { edgeCount } = assertCleanGraphLayout(svg, members.map(m => m.name), 260)
     expect(edgeCount).toBeGreaterThanOrEqual(n * 2)
   }
@@ -542,7 +542,7 @@ test('topology-aware peer ordering clusters communicating outer peers adjacent t
   expect(orderOuterMembers(outer, new Map([['worker-a>verifier-z', 2], ['verifier-z>worker-a', 1]])).map(m => m.name))
     .toEqual(['worker-a', 'verifier-z', 'worker-b', 'worker-c', 'worker-d', 'worker-e'])
 
-  const svg = graphSvg(swarm, posts[posts.length - 1]!.seq, new Set(), false, true)
+  const svg = drawGraph(swarm, posts[posts.length - 1]!.seq, new Set(), false, true, false, 0, false, Infinity).svg!
   const { posMap } = assertCleanGraphLayout(svg, members.map(m => m.name), 120)
   const posA = posMap.get('worker-a')!
   const posZ = posMap.get('verifier-z')!
@@ -565,9 +565,9 @@ test('topology-aware peer ordering clusters communicating outer peers adjacent t
     { seq: 14, agent: 'worker-a', to: ['verifier-z'], text: '@verifier-z verify', time: '' },
     { seq: 15, agent: 'verifier-z', to: ['worker-a'], text: '@worker-a ok', time: '' },
   ]
-  const largeSvg = graphSvg({
+  const largeSvg = drawGraph({
     ...swarm, members: largeMembers, posts: largePosts, total: largePosts.length,
-  }, 15, new Set(), false, true)
+  }, 15, new Set(), false, true, false, 0, false, Infinity).svg!
   const largeLayout = assertCleanGraphLayout(largeSvg, largeMembers.map(m => m.name), 180)
   const largeA = largeLayout.posMap.get('worker-a')!
   const largeZ = largeLayout.posMap.get('verifier-z')!
@@ -589,13 +589,13 @@ const teamOf = (names: string[], status = 'working') => names.map((name, index) 
 
 test('long names that share a start stay told apart, and a narrow pane is too small for a large graph', () => {
   const members = teamOf(['coordinator', 'input-normalization', 'input-normalizer', 'article-search'])
-  const svg = graphSvg({ title: 'T', dir: '/r', isClosed: false, attention: [], budget: 0, tokens: {}, posts: [], members }, 0, new Set(), false, true)
+  const svg = drawGraph({ title: 'T', dir: '/r', isClosed: false, attention: [], budget: 0, tokens: {}, posts: [], members }, 0, new Set(), false, true, false, 0, false, Infinity).svg!
   const labels = [...svg.matchAll(/<text class="name"[^>]*>([^<]+)</g)].map(match => match[1])
   expect(labels).toContain('input-n…ization')
   expect(labels).toContain('input-n…malizer')
   expect(new Set(labels).size).toBe(labels.length)
   // a name cut inside a character outside the basic plane keeps no half of it
-  const bee = graphSvg({ title: 'T', dir: '/r', isClosed: false, attention: [], budget: 0, tokens: {}, posts: [], members: teamOf(['coordinator', 'aaaaaaaa🐝bbbbbb']) }, 0, new Set(), false, true)
+  const bee = drawGraph({ title: 'T', dir: '/r', isClosed: false, attention: [], budget: 0, tokens: {}, posts: [], members: teamOf(['coordinator', 'aaaaaaaa🐝bbbbbb']) }, 0, new Set(), false, true, false, 0, false, Infinity).svg!
   expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(bee)).toBe(false)
   // eleven members in a 316 px pane draw names near 5 px; at 737 px they are readable
   const eleven = teamOf(['coordinator', ...Array.from({ length: 10 }, (_, i) => `metadata-index-${i}`)])
@@ -636,7 +636,7 @@ test('a closed run shows no live state on its graph, only who was closed or reti
   const members = teamOf(['coordinator', 'parser', 'old'], 'closed')
   members[2]!.status = 'killed'
   const posts: Post[] = [{ seq: 1, agent: 'coordinator', to: ['parser'], text: '@parser go', time: '' }]
-  const svg = graphSvg({ title: 'T', dir: '/r', isClosed: true, attention: [], budget: 0, tokens: {}, posts, members }, 1, new Set(), false, true, true)
+  const svg = drawGraph({ title: 'T', dir: '/r', isClosed: true, attention: [], budget: 0, tokens: {}, posts, members }, 1, new Set(), false, true, true, 0, false, Infinity).svg!
   expect(svg).toContain('<title>parser · run closed</title>')
   expect(svg).toContain('class="presence closed"')
   expect(svg).not.toMatch(/<title>[^<]*(?:waiting|working)|class="presence[^"]*(?:waiting|working)"/)
@@ -657,7 +657,7 @@ const swarmOf = (names: string[], posts: Post[]): Swarm =>
 test('long names alike at both ends still read apart, and other names keep their cut', () => {
   // five cuts serve five such names; the sixth used to read as the first
   const alike = ['one', 'two', 'three', 'four', 'five', 'six'].map(word => `abcdefghijkl-${word}-uvwxyzabcdef`)
-  const svg = graphSvg(swarmOf(['coordinator', ...alike, 'input-normalization'], []), 0, new Set(), false, true)
+  const svg = drawGraph(swarmOf(['coordinator', ...alike, 'input-normalization'], []), 0, new Set(), false, true, false, 0, false, Infinity).svg!
   const labels = [...svg.matchAll(/<text class="name"[^>]*>([^<]+)</g)].map(match => match[1]!)
   expect(new Set(labels).size).toBe(8)
   expect(labels.every(label => label.length <= 15)).toBe(true)
@@ -780,10 +780,10 @@ test('graph regression: scoped .node hover, UTF-8 byte SVG_LIMIT, clamped badges
   expect(pausedRun.svg).toContain('class="node killed"')
 
   // Count badges are clamped inside the stage bounds
-  const badgeSvg = graphSvg(
+  const badgeSvg = drawGraph(
     { ...swarm, posts: [{ seq: 1, agent: 'coordinator', to: ['w-work'], text: '@w-work hi', time: '' }], earlierEdges: { 'coordinator>w-work': 999 } },
-    1, new Set(), false, true,
-  )
+    1, new Set(), false, true, false, 0, false, Infinity
+).svg!
   const vb = badgeSvg.match(/viewBox="0 0 ([\d.]+) ([\d.]+)"/)!
   const vw = Number(vb[1]), vh = Number(vb[2])
   const badgePos = badgeSvg.match(/<g transform="translate\(([\d.]+) ([\d.]+)\)"><rect class="badge" x="[^"]+" y="-10" width="([\d.]+)"/)
@@ -851,7 +851,7 @@ test('Bug 9 & Bug 10: closed renders inline on Row 2 right-aligned, legendHeight
   // Bug 10: 2.6s loop is active on latest post across live, paused, and closed runs, and dark-mode CSS is emitted
   const liveSwarm: Swarm = { ...closedOnly, isClosed: false, members: teamOf(['coordinator', 'parser', 'verifier'], 'working') }
   for (const variant of [liveSwarm, { ...liveSwarm, isPaused: true }, closedOnly]) {
-    const svg = graphSvg(variant, 1, new Set(), false, true, true, 0, false)
+    const svg = drawGraph(variant, 1, new Set(), false, true, true, 0, false, Infinity).svg!
     expect(svg).toContain('repeatCount="indefinite"')
     expect(svg).toContain('dur="2.6s"')
     expect(svg).toContain('svg[data-mode=dark]')
@@ -878,7 +878,7 @@ test('the key\'s closed entry says what statusLabel says, and its glyph stands c
 
 test('wide-panel graphBox scales up to MAX_GRAPH_SCALE (1.2) via graphWidth, graphHeight, and labelPx', () => {
   const members = teamOf(['coordinator', 'parser', 'verifier'], 'working')
-  const svg = graphSvg({ title: 'Wide', dir: '/r', isClosed: false, attention: [], budget: 0, tokens: {}, posts: [], members }, 0, new Set(), false, true)
+  const svg = drawGraph({ title: 'Wide', dir: '/r', isClosed: false, attention: [], budget: 0, tokens: {}, posts: [], members }, 0, new Set(), false, true, false, 0, false, Infinity).svg!
   const [, vw = 0, vh = 0] = /viewBox="0 0 (\d+) (\d+)"/.exec(svg)?.map(Number) ?? []
   // On wide panels (e.g. 160 columns = ~1403px), width & height cap at 1.2x viewBox instead of stretching indefinitely
   expect(graphWidth(160, members)).toBe(Math.round(vw * 1.2))
@@ -892,7 +892,7 @@ test('wide-panel graphBox scales up to MAX_GRAPH_SCALE (1.2) via graphWidth, gra
 test('hexagonal beehive design: z-order, honeycomb grid, sockets, hex packets, palette helpers, and hiveArt highlights', () => {
   const members = teamOf(['coordinator', 'parser', 'verifier'], 'working')
   const posts: Post[] = [{ seq: 1, agent: 'coordinator', to: ['parser'], text: '@parser go', time: '' }]
-  const svg = graphSvg({ title: 'Hex', dir: '/r', isClosed: false, attention: [], budget: 0, tokens: {}, posts, members }, 1, new Set(), true, true, true, 0, false)
+  const svg = drawGraph({ title: 'Hex', dir: '/r', isClosed: false, attention: [], budget: 0, tokens: {}, posts, members }, 1, new Set(), true, true, true, 0, false, Infinity).svg!
 
   // Forbidden contracts
   expect(svg).not.toContain('id="hub"')
@@ -949,7 +949,7 @@ test('graph polish: unreachable glyph stays inside hex, symmetric hex dashes, ti
   const posts: Post[] = [{ seq: 1, agent: 'coordinator', to: ['parser'], text: '@parser go', time: '' }]
   const swarm: Swarm = { title: 'Polish', dir: '/r', isClosed: false, attention: [], budget: 0, tokens: {}, posts, members }
 
-  const live = graphSvg(swarm, 1, new Set(), true, true, true, 0, false)
+  const live = drawGraph(swarm, 1, new Set(), true, true, true, 0, false, Infinity).svg!
   // Unreachable signal glyph sits centered inside its hex (cy="1.3"), never jutting above y=-4.6.
   expect(live).toContain('cy="1.3" r=".9"')
   expect(live).not.toContain('M-2.2 -4.6')
@@ -967,7 +967,7 @@ test('graph polish: unreachable glyph stays inside hex, symmetric hex dashes, ti
   expect(live).toContain('.route-base{animation:none;opacity:.15}')
 
   // Replay mode (loopRoutes=false) omits the continuous route-base loop.
-  const replay = graphSvg(swarm, 1, new Set(), true, true, false, 0, true)
+  const replay = drawGraph(swarm, 1, new Set(), true, true, false, 0, true, Infinity).svg!
   expect(replay).not.toContain('@keyframes gr')
 })
 
@@ -997,7 +997,7 @@ test('a chain of three retired members draws as its successor alone, badged with
   // The live member is the node, and it is the roster's own: @mentions of any generation land on it.
   expect(visibleMembers(swarm, 2).map(member => member.name)).toEqual(['coordinator', 'w-4', 'v'])
   expect(visibleMembers(swarm, 2).find(member => member.name === 'w-4')).toBe(roster[4])
-  const graph = graphSvg(swarm, 2, new Set(), false, true)
+  const graph = drawGraph(swarm, 2, new Set(), false, true, false, 0, false, Infinity).svg!
   expect([...graph.matchAll(/<g class="node/g)]).toHaveLength(3)
   expect(graph).not.toContain('<title>w-2')
   expect(graph).toContain('w · gen 3')
@@ -1013,7 +1013,7 @@ test('a chain of two retired members renders as it always did', () => {
   const posts: Post[] = [{ seq: 1, agent: 'coordinator', to: ['w'], text: '@w', time: '' }]
   const swarm = handoverSwarm(posts, roster)
   expect(visibleMembers(swarm, 1).map(member => member.name)).toEqual(['coordinator', 'w', 'w-2', 'w-3'])
-  const graph = graphSvg(swarm, 1, new Set(), false, true)
+  const graph = drawGraph(swarm, 1, new Set(), false, true, false, 0, false, Infinity).svg!
   expect([...graph.matchAll(/<g class="node/g)]).toHaveLength(4)
   expect(graph).not.toContain('gen ')
   expect(graph).toContain('coordinator to w')
@@ -1062,7 +1062,7 @@ test('a chain whose successor is hidden stays whole rather than folding its memb
   const swarm = handoverSwarm(posts, roster)
   // w-4 is hidden: the three left are each someone's predecessor, so none of them may stand for the others.
   expect(visibleMembers(swarm, 1, new Set(['w-4'])).map(member => member.name)).toEqual(['coordinator', 'w', 'w-2', 'w-3'])
-  const graph = graphSvg(swarm, 1, new Set(['w-4']), false, true)
+  const graph = drawGraph(swarm, 1, new Set(['w-4']), false, true, false, 0, false, Infinity).svg!
   expect([...graph.matchAll(/<g class="node/g)]).toHaveLength(4)
   expect(graph).not.toContain('gen ')
   expect(graph).toContain('coordinator to w')
@@ -1079,7 +1079,7 @@ test('a replay that has not reached the live end of a chain draws the members it
   const swarm = handoverSwarm(posts, roster)
   // A cursor before w-4's own post: the three retired members took part, their successor has not yet.
   expect(visibleMembers(swarm, 3, new Set(), false).map(member => member.name)).toEqual(['coordinator', 'w', 'w-2', 'w-3'])
-  const graph = graphSvg(swarm, 3, new Set(), false, false)
+  const graph = drawGraph(swarm, 3, new Set(), false, false, false, 0, false, Infinity).svg!
   expect([...graph.matchAll(/<g class="node/g)]).toHaveLength(4)
   expect(graph).not.toContain('gen ')
   expect(graph).toContain('w-3 to coordinator')

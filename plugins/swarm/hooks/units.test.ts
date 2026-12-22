@@ -5,8 +5,8 @@ import { expect, test } from 'claude-code/testing'
 import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneBoundary, Policy, Post } from '../types'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
-import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
-import { edgesOf, graphSvg, isBroadcast } from './graph'
+import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
+import { drawGraph, edgesOf, isBroadcast } from './graph'
 import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, fallbackBashDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
@@ -116,7 +116,7 @@ test('the roster is read with its posts cleaned and its tokens summed', async ()
   expect(shown.members.find(member => member.name === 'parser')?.effort).toBe('high')
   expect([shown.budget, tokensUsed(shown.tokens)]).toEqual([100, 15])
   // a member that has not started is drawn with one class, not two
-  const svg = graphSvg(shown, 1, new Set(), false, true)
+  const svg = drawGraph(shown, 1, new Set(), false, true, false, 0, false, Infinity).svg!
   expect(svg).not.toMatch(/class="presence not started"/)
 })
 
@@ -590,7 +590,7 @@ test('the hive reads a lookup by its command, and draws whatever mood and time i
     expect(art).not.toMatch(/NaN|Infinity|--\d|\d\.\d+ms/)
   }
   expect(hiveArt('unknown' as never)).toBe(hiveArt('sleep'))
-  expect(graphSvg({ title: 'T', dir: 'd', isClosed: false, posts: [post('@coordinator hi', ['coordinator'])], members: [], attention: [], budget: 0, tokens: {} }, 1, new Set(), true, true, true, NaN)).not.toContain('NaN')
+  expect(drawGraph({ title: 'T', dir: 'd', isClosed: false, posts: [post('@coordinator hi', ['coordinator'])], members: [], attention: [], budget: 0, tokens: {} }, 1, new Set(), true, true, true, NaN, false, Infinity).svg!).not.toContain('NaN')
 })
 
 test('@verifiers reaches every live verifier and @dependents whoever waits for the sender, as board.py reads them', () => {
@@ -1658,7 +1658,7 @@ test('visual polish: animated emblems, progress bars, semantic icons, status dot
       { name: 'verifier', role: 'verifier', type: 'verifier', model: 'sonnet', effort: 'medium', status: 'waiting', detail: '', owns: '', depends: [], posts: 0, unread: 0 },
     ],
   }
-  const liveGraph = graphSvg(sample, 1, new Set(), false, true, true, 250)
+  const liveGraph = drawGraph(sample, 1, new Set(), false, true, true, 250, false, Infinity).svg!
   expect(liveGraph).toContain('packet-tail')
   expect(liveGraph).toContain('p-ping')
   expect(liveGraph).toContain('filter id="sh"')
@@ -1666,22 +1666,22 @@ test('visual polish: animated emblems, progress bars, semantic icons, status dot
   expect(liveGraph).not.toContain('url(#hub)')
   expect(liveGraph).not.toContain('pattern')
   expect(liveGraph).not.toContain('class="surface"')
-  const replayGraph = graphSvg(sample, 1, new Set(), true, false, false, 0)
+  const replayGraph = drawGraph(sample, 1, new Set(), true, false, false, 0, false, Infinity).svg!
   expect(replayGraph).toContain('packet-tail')
   expect(replayGraph).not.toContain('indefinite')
   expect(replayGraph).not.toContain('p-ping')
-  const remounted = graphSvg(sample, 1, new Set(), true, false, false, 370)
+  const remounted = drawGraph(sample, 1, new Set(), true, false, false, 370, false, Infinity).svg!
   expect(remounted).toContain('animateMotion begin="-370ms" dur="0.84s"')
   expect(remounted).toContain('stroke-dashoffset" from="102" to="0" begin="-370ms" dur="0.84s"')
   expect(remounted).toContain('begin="436ms" dur="0.34s"')
 
   // Graph SVG legend reflects @all post counts and Expand @all toggle state
-  expect(graphSvg(sample, 1, new Set(), false, true, false, 0, false)).toContain('no @all posts yet')
+  expect(drawGraph(sample, 1, new Set(), false, true, false, 0, false, Infinity).svg!).toContain('no @all posts yet')
   const withAll = { ...sample, posts: [...sample.posts, { seq: 2, agent: 'coordinator', to: ['parser', 'verifier'], text: '@all sync', time: 't' }] }
-  expect(graphSvg(withAll, 2, new Set(), false, true, false, 0, false)).toContain('>@all 1<')
-  expect(graphSvg(withAll, 2, new Set(), false, true, false, 0, false)).toContain('@all posts, drawn by Expand @all')
-  expect(graphSvg(withAll, 2, new Set(), false, true, false, 0, true)).toContain('@all posts, drawn as dashed arrows')
-  expect(graphSvg(withAll, 1, new Set(), false, false, false, 0, false)).toContain('no @all posts yet')
+  expect(drawGraph(withAll, 2, new Set(), false, true, false, 0, false, Infinity).svg!).toContain('>@all 1<')
+  expect(drawGraph(withAll, 2, new Set(), false, true, false, 0, false, Infinity).svg!).toContain('@all posts, drawn by Expand @all')
+  expect(drawGraph(withAll, 2, new Set(), false, true, false, 0, true, Infinity).svg!).toContain('@all posts, drawn as dashed arrows')
+  expect(drawGraph(withAll, 1, new Set(), false, false, false, 0, false, Infinity).svg!).toContain('no @all posts yet')
 })
 
 test('member bees keep their wings, antennae, and striped body across statuses and energize when working', () => {
@@ -2884,30 +2884,30 @@ test('a coordinator turn is decided, relayed or noop by the calls that ran, neve
 
 test('a verify.py command is read for its action as the guard reads it, and only one that runs the script', () => {
   const run = '/project/.swarm/demo-20261116-101010'
-  expect(verifyCalls(`python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
-  expect(verifyCalls(`python3 -B /p/verify.py "${run}" /project prepare shared --check='make test' && python3 /p/verify.py ${run} /project commit c1 -m done`)).toEqual(['prepare', 'commit'])
+  expect(turnCalls(`python3 /p/verify.py ${run} /project accept c1`)).toEqual(['verify accept'])
+  expect(turnCalls(`python3 -B /p/verify.py "${run}" /project prepare shared --check='make test' && python3 /p/verify.py ${run} /project commit c1 -m done`)).toEqual(['verify prepare', 'verify commit'])
   // reading or copying the script runs nothing
-  expect(verifyCalls(`cat /p/verify.py; cp /p/verify.py /tmp/x`)).toEqual([])
-  expect(verifyCalls(`grep accept /p/verify.py`)).toEqual([])
-  expect(verifyCalls(`python3 /p/board.py ${run} read coordinator`)).toEqual([])
+  expect(turnCalls(`cat /p/verify.py; cp /p/verify.py /tmp/x`)).toEqual([])
+  expect(turnCalls(`grep accept /p/verify.py`)).toEqual([])
+  expect(turnCalls(`python3 /p/board.py ${run} read coordinator`)).toEqual(['board read'])
   // a substitution runs its command, once, at any depth; quoted text runs nothing
-  expect(verifyCalls(`X=$(python3 /p/verify.py ${run} /project accept c1)`)).toEqual(['accept'])
-  expect(verifyCalls('X=`python3 /p/verify.py ' + run + ' /project accept c1`')).toEqual(['accept'])
-  expect(verifyCalls(`echo "$(echo $(python3 /p/verify.py ${run} /project commit c1))"`)).toEqual(['commit'])
-  expect(verifyCalls(`echo '$(python3 /p/verify.py ${run} /project accept c1)'`)).toEqual([])
+  expect(turnCalls(`X=$(python3 /p/verify.py ${run} /project accept c1)`)).toEqual(['verify accept'])
+  expect(turnCalls('X=`python3 /p/verify.py ' + run + ' /project accept c1`')).toEqual(['verify accept'])
+  expect(turnCalls(`echo "$(echo $(python3 /p/verify.py ${run} /project commit c1))"`)).toEqual(['verify commit'])
+  expect(turnCalls(`echo '$(python3 /p/verify.py ${run} /project accept c1)'`)).toEqual([])
   // after `||` it runs when the left failed, which a successful line cannot rule out; after `true` or `:` never
-  expect(verifyCalls(`false || python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
-  expect(verifyCalls(`python3 /p/board.py ${run} status || python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
-  expect(verifyCalls(`: || python3 /p/verify.py ${run} /project accept c1`)).toEqual([])
-  expect(verifyCalls(`true || python3 /p/verify.py ${run} /project accept c1`)).toEqual([])
-  expect(verifyCalls(`true || X=$(python3 /p/verify.py ${run} /project accept c1)`)).toEqual([])
-  expect(verifyCalls(`cd /project && python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
-  expect(verifyCalls(`true || echo no; python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
+  expect(turnCalls(`false || python3 /p/verify.py ${run} /project accept c1`)).toEqual(['verify accept'])
+  expect(turnCalls(`python3 /p/board.py ${run} status || python3 /p/verify.py ${run} /project accept c1`)).toEqual(['board status', 'verify accept'])
+  expect(turnCalls(`: || python3 /p/verify.py ${run} /project accept c1`)).toEqual([])
+  expect(turnCalls(`true || python3 /p/verify.py ${run} /project accept c1`)).toEqual([])
+  expect(turnCalls(`true || X=$(python3 /p/verify.py ${run} /project accept c1)`)).toEqual([])
+  expect(turnCalls(`cd /project && python3 /p/verify.py ${run} /project accept c1`)).toEqual(['verify accept'])
+  expect(turnCalls(`true || echo no; python3 /p/verify.py ${run} /project accept c1`)).toEqual(['verify accept'])
   expect(turnCalls(`false || python3 /p/verify.py ${run} /project accept c1`)).toEqual(['verify accept'])
   // the script is the word python runs, not an assignment before it that names the script too
-  expect(verifyCalls(`SCRIPT=/tmp/verify.py python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
-  expect(verifyCalls(`/p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
-  expect(verifyCalls(`python3 -B -W ignore /p/verify.py ${run} /project accept c1 >/dev/null`)).toEqual(['accept'])
+  expect(turnCalls(`SCRIPT=/tmp/verify.py python3 /p/verify.py ${run} /project accept c1`)).toEqual(['verify accept'])
+  expect(turnCalls(`/p/verify.py ${run} /project accept c1`)).toEqual(['verify accept'])
+  expect(turnCalls(`python3 -B -W ignore /p/verify.py ${run} /project accept c1 >/dev/null`)).toEqual(['verify accept'])
   // a turn's record reads board.py by the same rule
   // a statement before `;`, `|`, `&&` or `||` ran, and counts; one after `||` counts unless the left never fails
   expect(turnCalls(`R=$(python3 /p/board.py ${run} status) && python3 /p/verify.py ${run} /project prepare shared || python3 /p/board.py ${run} post coordinator`))
@@ -3622,7 +3622,7 @@ test('unified visual polish: 51x34 member bees, detailIconOf mapping, smooth bee
       { name: 'verifier', role: 'verifier', type: 'verifier', model: 'sonnet', effort: 'medium', status: 'waiting', detail: '', owns: '', depends: [], posts: 0, unread: 0 },
     ],
   }
-  const liveGraph = graphSvg(sample, 1, new Set(), false, true, true, 120)
+  const liveGraph = drawGraph(sample, 1, new Set(), false, true, true, 120, false, Infinity).svg!
   expect(liveGraph).toContain('packet-trail')
   expect(liveGraph).toContain('@keyframes coord-breath')
   expect(liveGraph).toContain('.coord-hex-outer{animation:none}')
