@@ -923,6 +923,11 @@ def main(argv):
                       % (len(owed), sender, owed[0], sender))
             return post
 
+        # Said in the brief, which only such a successor reads, not in the verifier's file, which every verifier loads: a
+        # verifier that an ordinary `replace` put in another's place keeps its rework rounds.
+        ONE_VERDICT = ("You give one verdict and end your turn: after a fail or a blocked verdict the board retires you "
+                       "too and registers a fresh verifier.")
+
         def successor_verifier(old, after, word):
             """Retire verifier OLD once its verdict is on the board and register its successor with the findings still
             open to rule on: a fresh verifier per candidate, in the engine (Mode B), so the spawn stays the
@@ -966,8 +971,8 @@ def main(argv):
             if "after_candidate" in entry:  # the brief about to be posted: a later one starts it early
                 entry["after_brief"] = len(posts) + 1
             posts.append(post_message(
-                COORDINATOR, "@%s BRIEF (replaces %s)\n@%s gave %s on candidate %s and is retired: %s%s"
-                % (new, old, old, word, after or "none", waits, held),
+                COORDINATOR, "@%s BRIEF (replaces %s)\n@%s gave %s on candidate %s and is retired: %s %s%s"
+                % (new, old, old, word, after or "none", waits, ONE_VERDICT, held),
                 [new], save_roster=True, brief=new))
             save(d, state)
             event(d, "transition", what="verifier-successor", member=new, replaces=old, candidate=after,

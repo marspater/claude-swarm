@@ -12707,6 +12707,10 @@ class FreshVerifier(unittest.TestCase):
         assert brief["to"] == ["v-2"], brief
         assert "BRIEF (replaces v)" in brief["text"], brief
         assert "F1" in brief["text"], brief  # the open id it rules on in its one pass
+        # Its own rule comes with the brief: the verifier's file, which an ordinary replacement reads too, says none.
+        assert "one verdict and end your turn" in brief["text"], brief
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "agents", "verifier.md"), encoding="utf-8") as text:
+            assert "fresh verifier" not in text.read()
         # Held: the candidate its predecessor rejected is still the actionable one, and nothing is started for it.
         assert table(d)["candidate"] == "c1", table(d)
         assert self._unstarted(d) == [], self._unstarted(d)
