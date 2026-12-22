@@ -12826,6 +12826,73 @@ class FreshVerifier(unittest.TestCase):
         assert "start_now" not in saved(d)["members"]["v-2"], saved(d)["members"]["v-2"]
         assert self._unstarted(d) == [], self._unstarted(d)
 
+    def _cut(self, d: str, name: str, fails: int, outcome: str, candidate: str = "c1") -> str:
+        """@v's verdict on CANDIDATE, cut short by the FAILS-th call of the engine's NAME, before it writes anything."""
+        module, calls = board_module(), []
+        real = next(vars(mod)[name] for key, mod in sorted(sys.modules.items())
+                    if key.split(".")[0] == "board" and name in vars(mod))
+
+        def cut(*args, **kwargs):
+            calls.append(1)
+            if len(calls) >= fails:
+                raise OSError("disk full")
+            return real(*args, **kwargs)
+
+        typed = json.dumps({"outcome": outcome, "candidate": candidate, **(
+            {"rejects": ["w"], "findings": [{"evidence": "broken", "cause": "unit"}]} if outcome == "fail" else {"note": "no boot"})})
+        with engine.patched(name, cut), mock.patch.object(sys, "stdin", io.StringIO(typed)), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(OSError):
+            module.main(["board.py", d, "verdict", "v"])
+        return typed
+
+    def test_a_verdict_cut_short_anywhere_is_followed_by_one_successor_with_its_brief(self):
+        # The verdict's command writes: roster with the verdict pending, verdict, roster, roster with the rotation and
+        # its brief pending, brief, roster, roster. Each is cut in turn, and `attention` or the retry comes next.
+        for outcome in ("fail", "blocked"):
+            for name, fails in (("append_post", 1), ("save", 2), ("save", 3), ("append_post", 2), ("save", 4)):
+                for retried in (False, True):
+                    with self.subTest(outcome=outcome, cut=name, at=fails, retried=retried):
+                        d, _ = self._fresh()
+                        typed = self._cut(d, name, fails, outcome)
+                        if retried:
+                            engine.board(d, "verdict", "v", stdin=typed)
+                        else:
+                            json.loads(run(d, "attention", "--json"))  # nothing else is printed among its JSON
+                        run(d, "status")
+                        engine.board(d, "verdict", "v", stdin=typed)
+                        members, posts = saved(d)["members"], board_posts(d)
+                        assert sorted(members) == ["coordinator", "v", "v-2", "w"], members
+                        assert (members["v"].get("killed"), members["v"].get("replaced_by")) == ("1", "v-2"), members["v"]
+                        assert "rotating" not in members["v"], members["v"]
+                        assert [p["outcome"] for p in posts if "outcome" in p] == [outcome], posts
+                        assert [p["to"] for p in posts if p.get("brief") == "v-2"] == [["v-2"]], posts
+
+    def test_a_verdict_on_a_replaced_candidate_is_never_on_the_board_without_its_rotation(self):
+        # It voids no pass, so nothing but the rotation it owes puts its roster on disk before it.
+        for name, fails in (("save", 1), ("append_post", 1), ("save", 2), ("save", 3), ("append_post", 2), ("save", 4)):
+            with self.subTest(cut=name, at=fails):
+                d, _ = self._fresh()
+                put_table(d, {**table(d), "superseded": [{"candidate": "c0", "inputs": {}}]})
+                self._cut(d, name, fails, "blocked", "c0")
+                run(d, "attention")
+                given = [p for p in board_posts(d) if "outcome" in p]
+                assert len(given) == ((name, fails) != ("save", 1)), given
+                assert ("v-2" in saved(d)["members"]) == bool(given), saved(d)["members"]
+
+    def test_a_recovered_verdict_typed_again_is_acknowledged_though_its_author_is_retired(self):
+        d, _ = self._fresh()
+        typed = self._cut(d, "append_post", 1, "blocked")
+        run(d, "attention")  # the hooks' next poll, before the verifier types again
+        assert saved(d)["members"]["v"]["replaced_by"] == "v-2"
+        count = len(board_posts(d))
+        assert "posted #2" in run(d, "verdict", "v", stdin=typed)
+        run(d, "verdict", "v", stdin=typed, ok=False)  # acknowledged once: its author is retired
+        assert len(board_posts(d)) == count
+        d, _ = self._fresh()
+        self._cut(d, "append_post", 1, "blocked")
+        verdict(d, "v", "blocked", candidate="c1", note="another", ok=False)  # not the one that was cut short
+        assert [p["outcome"] for p in board_posts(d) if "outcome" in p] == ["blocked"]
+
     def test_a_held_successor_given_other_work_is_not_released_by_the_brief_for_it(self):
         d, project = self._fresh()
         fail(d, "v", ["w"], "the retry sends two fetches")
