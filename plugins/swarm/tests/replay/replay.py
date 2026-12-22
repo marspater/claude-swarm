@@ -726,6 +726,8 @@ def host_of(args: argparse.Namespace) -> Dict[str, Any]:
     if not found:
         raise ReplayError("%s is not on PATH and is no executable file: a live arm needs the host binary (--claude PATH), "
                           "a --dry-run one does not" % args.claude)
+    if not args.model:  # the machine's default can move between two arms, and nothing would record that it did
+        raise ReplayError("a live arm needs --model: two arms on an unnamed default cannot be shown to match")
     found = os.path.abspath(found)  # the session starts in the arm's checkout
     try:
         version = run([found, "--version"])
@@ -995,7 +997,7 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--repo", default=REPO, help="the checkout that holds the arms' plugin")
     one.add_argument("--claude", default=CLAUDE, metavar="PATH",
                      help="the host binary a live arm runs (default %s on PATH)" % CLAUDE)
-    one.add_argument("--model", default="", help="the session's model, recorded")
+    one.add_argument("--model", default="", help="the session's model, recorded (a live arm needs it)")
     one.add_argument("--timeout", type=int, default=3600, help="seconds before the session is killed")
     one.add_argument("--claude-args", default="", help="extra arguments for claude, shlex-split")
     both = subs.add_parser("report", help="compare every arm's figures against the baseline")

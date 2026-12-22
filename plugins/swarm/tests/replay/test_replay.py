@@ -701,7 +701,8 @@ class Live(unittest.TestCase):
 
     def live(self, does, *extra):
         with mock.patch.dict(os.environ, FAKE_CLAUDE=does):
-            return called("run", "--arm", "0.7.0", "--ref", "HEAD", "--home", self.home, "--claude", self.claude, *extra)
+            return called("run", "--arm", "0.7.0", "--ref", "HEAD", "--home", self.home, "--claude", self.claude,
+                          "--model", "opus", *extra)
 
     def record(self):
         with open(os.path.join(self.folder, "stats.json"), encoding="utf-8") as handle:
@@ -829,6 +830,9 @@ class Live(unittest.TestCase):
         code, said, _ = self.live("works", "--claude-args", "'open")
         self.assertEqual(code, 2)
         self.assertIn("--claude-args", said)
+        code, said, _ = self.live("works", "--model", "")
+        self.assertEqual(code, 2)
+        self.assertIn("needs --model", said)
         self.assertFalse(os.path.exists(self.home))
 
 
