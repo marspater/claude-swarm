@@ -27,7 +27,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import GIT_ENV_STRIP, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import COORDINATOR, FAILING, accept_policy, claims, close_by_policy, detached, event, land_milestone, retire_pass_verifier, verdict_word, dependencies, latest_reports, ledger, load, load_state, planned, private, readiness, route_of, save, shown, successor, unfenced, withdrawn_in, writes
+from board import COORDINATOR, FAILING, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, planned, private, readiness, route_of, save, shown, successor, unfenced, withdrawn_in, writes
 
 RUN_CLOSED = "the run is closed"
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
@@ -4865,15 +4865,6 @@ def _accept_locked(run, project, identifier):
         print(f"Already accepted {identifier}")
         if found is not None:
             print(landing(run, project, identifier))
-        # A retry repairs the retirement the first acceptance may not have written: the pass is spent either way, and
-        # this is the last place the write can still be made. It is idempotent, and a failure here says so without
-        # failing an acceptance that already happened.
-        try:
-            if retire_pass_verifier(run, state, posts, candidate):
-                save(run, state)
-        except (OSError, ValueError) as error:
-            print(f"note: the candidate is accepted, but the verifier that passed it could not be retired ({error})",
-                  file=sys.stderr)
         return candidate, None, "", True
     passing_verifier(run, candidate)
     check_current(run, candidate)  # its inputs, and the exact checkout `test` read, as the verdict route asks too
@@ -4941,15 +4932,6 @@ def _accept_locked(run, project, identifier):
     save(run, state)
     candidate["accepted"] = True
     save_candidate(run, candidate)
-    # The verifier whose pass this was has nothing left to test: a kill, never a replace, since a successor inheriting
-    # the milestone just accepted could never start. Milestone landings retire it from `land_milestone` too (idempotent).
-    # The acceptance is durable already, so a failed retirement write is reported, never raised: a retry repairs it.
-    try:
-        if retire_pass_verifier(run, state, posts, candidate):
-            save(run, state)
-    except (OSError, ValueError) as error:
-        print(f"note: the candidate is accepted, but the verifier that passed it could not be retired ({error}); "
-              f"accepting it again retires it", file=sys.stderr)
     milestone_note = ""
     if candidate.get("mode") == "isolated" and candidate.get("commit"):
         try:

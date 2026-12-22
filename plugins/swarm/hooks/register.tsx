@@ -460,22 +460,13 @@ function contextCeiling(agentId: string, tool: string, command?: string): string
   if (contextTold.get(agentId) !== 'stop') {
     contextTold.set(agentId, 'stop')
     const recHint = ownedRoster?.dir ? ` Its handover record is under ${ownedRoster.dir}/handovers/.` : ''
-    const next = found[1].role === 'verifier'
-      ? 'It was told to end its pass with a blocked verdict: the board registers the verifier that takes the candidate next.'
-      : 'Its report is partial: start a fresh member for what its READY lists in uncovered, on a narrower scope.'
-    notesOwed.push(`@${found[0]} reached the context ceiling (${compact(held)} tokens, re-read at every step) and was told to report. ${next}${recHint}`)
+    notesOwed.push(`@${found[0]} reached the context ceiling (${compact(held)} tokens, re-read at every step) and was told to report. Its report is partial: start a fresh member for what its READY lists in uncovered, on a narrower scope.${recHint}`)
   }
   const handoverLead = policy?.handover === 'on'
     ? 'First, if something you tried failed, record it with the board tool\'s handover action: dead_ends, at most three entries of at most 280 characters each, what you tried and why it failed, so your successor does not repeat it. Leave it out if nothing failed. The board writes the rest of your handover (revision, open findings, remaining scope) itself. '
     : ''
-  const spent = `${handoverLead}Your context holds about ${compact(held)} tokens, past the ceiling of ${compact(stop)}: every further step reads all of it again, so this tool call was not run.`
-  // A verifier has no ready to give: its ceiling exit is a blocked verdict, which is the one report its role takes and
-  // the one the board reads a cap from, so routing it to ready would deadlock the pass it was testing.
-  if (found[1].role === 'verifier') {
-    return `${spent} End this pass now: give the board tool's verdict action with outcome "blocked", the candidate you were testing, and in text what you did not reach (the verdict's note: the tool takes no note field). A post you must leave behind goes as post with handback true. Then end your turn: the board registers the verifier that takes the candidate next.`
-  }
   const writerTail = isReadOnly ? '' : capLanding(found[1], agentId)
-  return `${spent} Report now with the board tool's ready action: your findings and what you covered in text, ask false (true only if it needs an answer), and uncovered listing what you did not reach, such as ["the settings sheet"], or [] if you finished your scope. Then end your turn. The coordinator starts a fresh member for the rest.${writerTail}`
+  return `${handoverLead}Your context holds about ${compact(held)} tokens, past the ceiling of ${compact(stop)}: every further step reads all of it again, so this tool call was not run. Report now with the board tool's ready action: your findings and what you covered in text, ask false (true only if it needs an answer), and uncovered listing what you did not reach, such as ["the settings sheet"], or [] if you finished your scope. Then end your turn. The coordinator starts a fresh member for the rest.${writerTail}`
 }
 /** What a member is told once with a tool result: its context is getting dear, or the run is near its budget. */
 function spendNotes(agentId: string): string[] {
@@ -657,36 +648,6 @@ function agentIdsOf(members: Roster, agents: AgentInfo[], pick: (member: Roster[
     }
   }
   return ids
-}
-/**
- * Stop the agents the board itself retired (`retired_by`): a verifier whose pass or verdict is on the board has said
- * everything it will say, and its tools are refused from here on, so leaving it alive holds a context nothing reads
- * again. A member still working is left to the guard, which ends its turn at its next tool call, and a later poll
- * stops it once the host reports it at rest.
- */
-const stoppedRetired = new Set<string>()
-const stoppingRetired = new Set<string>()
-async function stopRetired($: EngineInterface, members: Roster, agents: AgentInfo[]): Promise<void> {
-  for (const [name, member] of Object.entries(members)) {
-    if (name === 'coordinator' || !member.killed || !member.retired_by || !member.id) continue
-    if (stoppedRetired.has(member.id) || stoppingRetired.has(member.id)) continue
-    const live = findAgent(agents, member.id)
-    if (live && !AGENT_AT_REST.has(live.status)) continue
-    // Remembered only once the stop lands: a refusal here is the next poll's to retry, not a retirement to forget.
-    stoppingRetired.add(member.id)
-    try {
-      // The built-in stop, kept separate from the overloads for every installed MCP tool.
-      const stop = await ($.tool.call as unknown as (input: { tool: 'TaskStop'; task_id: string }) => Promise<ToolCallResult>)(
-        { tool: 'TaskStop', task_id: member.id },
-      )
-      // A refusal resolves rather than throwing: only a stop the host answered without denying it counts as landed.
-      if (!stop.deny && !stop.isError) stoppedRetired.add(member.id)
-    } catch {
-      // Thrown or dropped: the member stays out of `stoppedRetired`, so the next poll asks again.
-    } finally {
-      stoppingRetired.delete(member.id)
-    }
-  }
 }
 /** Whom the roster stops: retired members, and members paused on their own budget, whose notice is owed again once resumed. */
 function rosterIds(members: Roster, agents: AgentInfo[], read: number) {
@@ -2459,7 +2420,6 @@ async function refresh($: EngineInterface): Promise<void> {
       const stops = drove ? rosterIds(state.members, agents, rosterRead) : undefined
       retired = stops?.retired ?? new Set()
       memberPaused = owned && !state.closed ? stops?.memberPaused ?? new Set() : new Set()
-      if (drove) void stopRetired($, state.members, agents)
       // Read anew on every poll, so a resume or a raised budget lets the members' tools through again.
       halted = owned && !state.closed && (state.paused || isSpent)
         ? { dir, why: state.paused ? `paused (${state.paused})` : 'over its token budget' }

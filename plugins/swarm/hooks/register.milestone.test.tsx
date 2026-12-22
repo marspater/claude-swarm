@@ -242,46 +242,6 @@ test('a known member is refused its edits and commands while its run\'s roster c
   expect(ran).toEqual([])
 })
 
-// The board retired it and the agent is at rest: the poll stops it. A TaskStop the host refuses is no stop, so the
-// member must stay retryable instead of being remembered as done.
-test('a retired agent whose stop the host refused is stopped on the next poll', async ($, on) => {
-  const state = { title: 'Retired swarm', members: {
-    coordinator: { role: 'coordinator', last_read_seq: 3 },
-    v: { role: 'verifier', id: 'v-1', killed: '1', retired_at: 3, retired_by: 'verdict', why: 'gave NOT PASSED', last_read_seq: 3 },
-  } }
-  const { answer, board } = owning(on, { board: () => BOARD, roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
-  on('agent.list', () => ({ value: [{ id: 'v-1', description: '@v: parser', type: 'swarm:verifier', status: 'waiting' }] as never }))
-  const stops: string[] = []
-  const refused = { left: 2 }
-  on('tool.call', (_, e) => {
-    if (e.tool !== 'TaskStop') return { result: {} }
-    stops.push(String(e.task_id))
-    if (refused.left > 0) {
-      refused.left -= 1
-      throw new Error('the host refused this stop')
-    }
-    return { result: {} }
-  })
-  const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  // The board command this conversation runs is what makes the run its own: only the run it drives stops retirements.
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
-  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
-  await clock.advance(2000)
-  const asked = stops.length
-  expect(asked).toBeGreaterThan(0)
-  expect(stops.every(id => id === 'v-1')).toBe(true)
-  // Refused, asked again: the retirement is not remembered as done.
-  await clock.advance(2000)
-  expect(stops.length).toBeGreaterThan(asked)
-  // Once a stop lands, nobody asks again.
-  for (const poll of [1, 2, 3]) await clock.advance(2000 * poll)
-  const settled = stops.length
-  await clock.advance(10_000)
-  expect(stops.length).toBe(settled)
-})
-
 test('a member whose run is paused or spent while it starts or resumes is stopped, not retired', async ($, on) => {
   const state = { title: 'Held swarm', limits: { budget: '1000' }, usage: { tokens: {} as Record<string, number> }, paused: undefined as string | undefined,
     members: {

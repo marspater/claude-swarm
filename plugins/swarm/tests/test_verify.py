@@ -58,17 +58,6 @@ def run(*args, cwd=None, text=None, ok=True, env=None):
     return result.stdout.strip()
 
 
-def verifier_now(board, name="v"):
-    """NAME, or the successor the board registered in its place: since 0.8.0 a verifier is fresh for one candidate, and
-    its fail or blocked verdict retires it with the next one's slot standing in its place."""
-    members = json.loads((Path(board) / "members.json").read_text())["members"]
-    seen = set()
-    while name in members and members[name].get("killed") and members[name].get("replaced_by") and name not in seen:
-        seen.add(name)
-        name = members[name]["replaced_by"]
-    return name
-
-
 def scenario():
     with tempfile.TemporaryDirectory() as temp:
         project = Path(temp)
@@ -92,21 +81,6 @@ def scenario():
 
         def gate(*args, ok=True):
             return run(sys.executable, SCRIPTS / "verify.py", board, project, *args, ok=ok)
-
-        def verifier():
-            """The verifier the run holds now: a landing retires the one that passed, so the next review takes a fresh
-            one, under the successor the board registered or a name of its own."""
-            members = json.loads(Path(board, "members.json").read_text())["members"]
-            live = [name for name, entry in members.items()
-                    if entry.get("role") == "verifier" and not entry.get("killed")]
-            if live:
-                return live[-1]
-            number = 2
-            while "verifier-%d" % number in members:
-                number += 1
-            name = "verifier-%d" % number
-            post("member", name, "role=verifier")
-            return name
 
         def commit_change(branch, filename, content, start):
             git("switch", "-C", branch, start)
@@ -157,9 +131,9 @@ def scenario():
         # The integration merges are the repository's own commits: its identity, never one of Swarm's.
         assert git("log", "-1", "--format=%an <%ae>", good["commit"]) == "Swarm Test <swarm@example.invalid>"
         # the checks print the line naming the candidate's commit; the pass names the candidate, and the board its commit
-        line = gate("test", good["candidate"], verifier()).splitlines()[-1]
+        line = gate("test", good["candidate"], "verifier").splitlines()[-1]
         assert line == "VERIFIED %s %s" % (good["candidate"], good["commit"]) and len(good["commit"]) == 40
-        post("verdict", verifier(), text=passing(line))
+        post("verdict", "verifier", text=passing(line))
         passed = json.loads(post("show", "--post=%d" % (len(Path(board, "board.jsonl").read_text().splitlines())), "--json"))
         assert (passed["outcome"], passed["candidate"], passed["digest"]) == ("pass", good["candidate"], good["commit"]), passed
         assert passed["text"].startswith("@coordinator VERIFIED %s %s" % (good["candidate"], good["commit"])), passed
@@ -194,8 +168,15 @@ def scenario():
         gate("accept", good["candidate"])
         assert git("rev-parse", "HEAD") == good["commit"]
         # a retest that cannot run (the candidate's checkout is gone) leaves the record of the pass alone
-        gate("test", good["candidate"], verifier(), ok=False)
+        gate("test", good["candidate"], "verifier", ok=False)
         gate("accept", good["candidate"])
+        # an accepted pass is still rechecked when its line is posted
+        post("verdict", "verifier", text=passing(line))
+        (project / "left").write_text("9")
+        assert "void" in subprocess.run([sys.executable, SCRIPTS / "board.py", board, "verdict", "verifier"],
+                                        input=passing(line), capture_output=True, text=True).stderr
+        git("checkout", "--", "left")
+        post("verdict", "verifier", text=passing(line))
 
         # a .swarm folder that is not the project's own is source: it is fingerprinted and blocks acceptance
         fixture = project / "fixtures" / ".swarm" / "sample"
@@ -226,23 +207,23 @@ def scenario():
         post("ready", "right", text="right is ready in shared workspace")
         (project / "new-input").write_text("before")
         shared = json.loads(gate("prepare", "shared", "--check", check))
-        gate("test", shared["candidate"], verifier())
+        gate("test", shared["candidate"], "verifier")
         (project / "new-input").write_text("after")
         gate("accept", shared["candidate"], ok=False)
         shared = json.loads(gate("prepare", "shared", "--check", check))
         # a shared candidate has no commit: its line names the source digest
-        line = gate("test", shared["candidate"], verifier()).splitlines()[-1]
+        line = gate("test", shared["candidate"], "verifier").splitlines()[-1]
         (project / "new-input").write_text("changed after the pass")  # the pass no longer describes the sources
-        assert "void" in subprocess.run([sys.executable, SCRIPTS / "board.py", board, "verdict", verifier()],
+        assert "void" in subprocess.run([sys.executable, SCRIPTS / "board.py", board, "verdict", "verifier"],
                                         input=passing(line), capture_output=True, text=True).stderr
         (project / "new-input").write_text("after")
-        post("verdict", verifier(), text=passing(line))
+        post("verdict", "verifier", text=passing(line))
         post("revise", "left", "another pass")
         assert "[stale]" in post("attention")  # a change reported after VERIFIED is flagged with the VERIFIED post
         gate("accept", shared["candidate"], ok=False)
         post("ready", "left", text="ready again")
         mutating = json.loads(gate("prepare", "shared", "--check", "echo changed > new-input"))
-        gate("test", mutating["candidate"], verifier(), ok=False)
+        gate("test", mutating["candidate"], "verifier", ok=False)
         gate("accept", mutating["candidate"], ok=False)
 
         post("member", "investigator", "profile=investigator", "writes=0")
@@ -250,8 +231,8 @@ def scenario():
         gate("prepare", "shared", "--check", check, ok=False)
         post("confirm", "investigator", finding)
         reviewed = json.loads(gate("prepare", "shared", "--check", check))
-        line = gate("test", reviewed["candidate"], verifier()).splitlines()[-1]
-        post("verdict", verifier(), text=passing(line))
+        line = gate("test", reviewed["candidate"], "verifier").splitlines()[-1]
+        post("verdict", "verifier", text=passing(line))
         # a consultant asked mid-verification neither blocks nor voids the candidate
         post("member", "advisor", "profile=architect", "writes=0", "consult=1")
         gate("accept", reviewed["candidate"])
@@ -262,9 +243,9 @@ def scenario():
             gate("prepare", "shared", "--check", check, ok=False)
             gate("accept", reviewed["candidate"], ok=False)
         # Board commands can run while the checks do. A reviewer retired mid-check cannot supply a pass.
-        retire = shlex.join([sys.executable, str(SCRIPTS / "board.py"), board, "member", verifier(), "killed=1"])
+        retire = shlex.join([sys.executable, str(SCRIPTS / "board.py"), board, "member", "verifier", "killed=1"])
         retired = json.loads(gate("prepare", "shared", "--check", retire))
-        gate("test", retired["candidate"], verifier(), ok=False)
+        gate("test", retired["candidate"], "verifier", ok=False)
         gate("accept", retired["candidate"], ok=False)
 
 
@@ -290,11 +271,7 @@ def scenario():
         for args in (("member", "w"), ("member", "verifier", "role=verifier")):
             run(sys.executable, SCRIPTS / "board.py", board, *args)
         gate = [sys.executable, SCRIPTS / "verify.py", board, project]
-        for index, mode in enumerate(("shared", "isolated")):
-            # The first landing retires the verifier that passed it: the second mode reviews under a fresh one.
-            verifier = "verifier" if index == 0 else "verifier-2"
-            if index:
-                run(sys.executable, SCRIPTS / "board.py", board, "member", verifier, "role=verifier")
+        for mode in ("shared", "isolated"):
             git("switch", "-C", "work", "main")
             (project / "value").write_text(mode)
             git("commit", "-am", "Change value")
@@ -303,8 +280,8 @@ def scenario():
                 git("switch", "main")
             run(sys.executable, SCRIPTS / "board.py", board, "ready", "w", *([change] if mode == "isolated" else []), text="done")
             candidate = json.loads(run(*gate, "prepare", mode, "--check", "test -s value"))
-            line = run(*gate, "test", candidate["candidate"], verifier).splitlines()[-1]
-            run(sys.executable, SCRIPTS / "board.py", board, "verdict", verifier, text=passing(line))
+            line = run(*gate, "test", candidate["candidate"], "verifier").splitlines()[-1]
+            run(sys.executable, SCRIPTS / "board.py", board, "verdict", "verifier", text=passing(line))
             run(*gate, "accept", candidate["candidate"])
             git("switch", "main")
             git("merge", "--ff-only", "work")
@@ -323,8 +300,6 @@ def scenario():
         line = run(*gate, "test", candidate["candidate"], "verifier", env=env).splitlines()[-1]
         run(*post, "verdict", "verifier", text=passing(line), env=env)
         run(*gate, "accept", candidate["candidate"], env=env)
-        # The landing retired the verifier that passed it: the next candidate's review is another's.
-        run(*post, "member", "verifier-2", "role=verifier", env=env)
         # A run with nothing a command could test says so. An empty list it did not ask for is still refused.
         run(*gate, "prepare", "shared", ok=False)
         run(*gate, "prepare", "shared", "--check", "true", "--no-checks", ok=False)
@@ -333,9 +308,8 @@ def scenario():
         run(*gate, "prepare", "shared", "--no-checks", env=env, ok=False)
         run(*post, "ready", "worker", text="design checked")
         bare = json.loads(run(*gate, "prepare", "shared", "--no-checks", env=env))
-        assert run(*gate, "test", bare["candidate"], "verifier-2", env=env) == "VERIFIED %s %s" % (bare["candidate"],
-                                                                                                bare["digest"])
-        run(*post, "verdict", "verifier-2", text=passing("VERIFIED %s %s" % (bare["candidate"], bare["digest"])), env=env)
+        assert run(*gate, "test", bare["candidate"], "verifier", env=env) == "VERIFIED %s %s" % (bare["candidate"], bare["digest"])
+        run(*post, "verdict", "verifier", text=passing("VERIFIED %s %s" % (bare["candidate"], bare["digest"])), env=env)
         record = Path(board) / "verification.json"
         passed = record.read_text()
         record.write_text(json.dumps(dict(json.loads(passed), no_checks=False)))
@@ -593,13 +567,13 @@ class VerifyRegressions(unittest.TestCase):
             run(*post, "verdict", "v", text=passing(line))
         if blocked:
             run(*post, "verdict", "v", text=verdict("blocked", cand, note="the retest is still needed"))
-            line = run(*gate, "test", cand, verifier_now(board)).splitlines()[-1]
+            line = run(*gate, "test", cand, "v").splitlines()[-1]
         if legacy:
             record = json.loads((board / "verification.json").read_text())
             del record["verifier_active"]
             (board / "verification.json").write_text(json.dumps(record))
         if replace:
-            run(*post, "replace", verifier_now(board), "v2")
+            run(*post, "replace", "v", "v2")
         return post, gate, cand
 
     def _verified_line(self, post, cand):
@@ -1533,40 +1507,6 @@ class VerifyRegressions(unittest.TestCase):
             run(*gate, "accept", cand["candidate"])
             assert "accepted_seq" in json.loads(members_path.read_text())
 
-    def test_accept_retires_the_verifier_whose_pass_it_landed(self):
-        with tempfile.TemporaryDirectory() as t:
-            proj = Path(t).resolve()
-            (proj / "app.txt").write_text("ok")
-            board = run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Landed pass", "detached_checks=off")
-            post = [sys.executable, SCRIPTS / "board.py", board]
-            gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
-            run(*post, "member", "w")
-            run(*post, "member", "v", "role=verifier")
-            run(*post, "ready", "w", text="done")
-            cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))
-            passed = run(*gate, "test", cand["candidate"], "v").splitlines()[-1]
-            run(*post, "verdict", "v", text=passing(passed))
-
-            def members():
-                return json.loads((Path(board) / "members.json").read_text())["members"]
-            assert "killed" not in members()["v"], members()["v"]
-            run(*gate, "accept", cand["candidate"])
-            # The landing retires it with no successor: a `replace` would carry the accepted milestone and never start.
-            landed = members()["v"]
-            assert landed.get("killed") == "1", landed
-            assert landed.get("retired_by") == "landed", landed
-            assert "replaced_by" not in landed, landed
-            # A retry of an acceptance whose retirement write was lost repairs it: "Already accepted" is the last place
-            # the write can still be made, and it is idempotent.
-            roster = json.loads((Path(board) / "members.json").read_text())
-            for key in ("killed", "retired_at", "retired_by", "why"):
-                roster["members"]["v"].pop(key, None)
-            (Path(board) / "members.json").write_text(json.dumps(roster))
-            assert "Already accepted" in run(*gate, "accept", cand["candidate"])
-            repaired = members()["v"]
-            assert repaired.get("killed") == "1", repaired
-            assert repaired.get("retired_by") == "landed", repaired
-
     def test_accept_keeps_the_landed_commit_as_the_runs_start_with_no_ready_between(self):
         for mode in ("isolated", "shared"):
             with tempfile.TemporaryDirectory() as t:
@@ -1654,21 +1594,20 @@ class VerifyRegressions(unittest.TestCase):
             assert "verification failed: false; test -e missing" in res.stderr, res.stderr
             # a source review and the test results that follow it are one failed cycle for the worker
             members_path = Path(board) / "members.json"
-            run(*post, "verdict", verifier_now(board), text=verdict("fail", None, ["w"], "source review"))
-            run(*post, "verdict", verifier_now(board),
-                text=verdict("fail", None, ["w"], "and the test results (adds to the above)"))
-            run(*post, "verdict", verifier_now(board), text=verdict("fail", None, ["w"], "one more note on the same candidate"))
+            run(*post, "verdict", "v", text=verdict("fail", None, ["w"], "source review"))
+            run(*post, "verdict", "v", text=verdict("fail", None, ["w"], "and the test results (adds to the above)"))
+            run(*post, "verdict", "v", text=verdict("fail", None, ["w"], "one more note on the same candidate"))
             assert "paused" not in json.loads(members_path.read_text())
             # new work reviewed before the next candidate exists is a new cycle too, though the old candidate is on the table
             run(*post, "revise", "w", "fixing")
             run(*post, "ready", "w", ANSWERS, text="done again")
-            run(*post, "verdict", verifier_now(board), text=verdict("fail", None, ["w"], "the fix is wrong, seen in review"))
+            run(*post, "verdict", "v", text=verdict("fail", None, ["w"], "the fix is wrong, seen in review"))
             assert "paused" not in json.loads(members_path.read_text())
             # a new candidate that fails is a new cycle
             run(*post, "revise", "w", "fixing")
             run(*post, "ready", "w", ANSWERS, text="done a third time")
             run(*gate, "prepare", "shared", "--check", "false")
-            run(*post, "verdict", verifier_now(board), text=verdict("fail", None, ["w"], "still failing"))
+            run(*post, "verdict", "v", text=verdict("fail", None, ["w"], "still failing"))
             assert json.loads(members_path.read_text())["paused"] == "@w failed verification 3 times in a row"
 
     def test_negative_verdict_voids_the_pass_until_a_fresh_test(self):
@@ -1701,20 +1640,20 @@ class VerifyRegressions(unittest.TestCase):
             # A blocked verdict on the candidate is no pass.
             run(*post, "verdict", "v", text=verdict("blocked", cand["candidate"]))
             run(*gate, "accept", cand["candidate"], ok=False)
-            line = run(*gate, "test", cand["candidate"], verifier_now(board)).splitlines()[-1]
-            run(*post, "verdict", verifier_now(board), text=passing(line))
+            line = run(*gate, "test", cand["candidate"], "v").splitlines()[-1]
+            run(*post, "verdict", "v", text=passing(line))
             # Any active verifier's later rejection voids the pass, and posting the old line again does not restore it.
-            run(*post, "verdict", verifier_now(board, "v2"), text=verdict("fail", None, ["w"], "regression identified; reject this candidate"))
+            run(*post, "verdict", "v2", text=verdict("fail", None, ["w"], "regression identified; reject this candidate"))
             run(*gate, "accept", cand["candidate"], ok=False)
-            run(*post, "verdict", verifier_now(board), text=passing(line), ok=False)
+            run(*post, "verdict", "v", text=passing(line), ok=False)
             run(*gate, "accept", cand["candidate"], ok=False)
             # The candidate rests on the refused report, so it cannot be tested again either: the worker reports, and a
             # new candidate is prepared.
-            run(*gate, "test", cand["candidate"], verifier_now(board), ok=False)
+            run(*gate, "test", cand["candidate"], "v", ok=False)
             run(*post, "ready", "w", ANSWERS, text="regression fixed")
             cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))
-            line = run(*gate, "test", cand["candidate"], verifier_now(board)).splitlines()[-1]
-            run(*post, "verdict", verifier_now(board), text=passing(line))
+            line = run(*gate, "test", cand["candidate"], "v").splitlines()[-1]
+            run(*post, "verdict", "v", text=passing(line))
             run(*gate, "accept", cand["candidate"])
 
     def test_timed_out_check_leaves_no_descendant_running(self):
@@ -1885,20 +1824,19 @@ class VerifyRegressions(unittest.TestCase):
             run(*post, "verdict", "v", text=passing(line))
             run(*post, "verdict", "v", text=verdict("blocked", note="recheck needed"))
             # Re-running test restores verified_by, but accept must still require a new VERIFIED post after the rejection.
-            line2 = run(*gate, "test", cand["candidate"], verifier_now(board)).splitlines()[-1]
+            line2 = run(*gate, "test", cand["candidate"], "v").splitlines()[-1]
             run(*gate, "accept", cand["candidate"], ok=False)
-            run(*post, "verdict", verifier_now(board), text=passing(line2))
+            run(*post, "verdict", "v", text=passing(line2))
             run(*gate, "accept", cand["candidate"])
 
             # --timeout overrides SWARM_VERIFY_TIMEOUT and validates finite positive numbers
-            run(*post, "member", "v3", "role=verifier")  # the pass landed, and took its verifier with it
             cand2 = json.loads(run(*gate, "prepare", "shared", "--check", "sleep 1"))
             env = dict(os.environ, SWARM_VERIFY_TIMEOUT="invalid")
-            res = subprocess.run([*gate, "test", cand2["candidate"], "v3", "--timeout", "0.2"],
+            res = subprocess.run([*gate, "test", cand2["candidate"], "v", "--timeout", "0.2"],
                                  capture_output=True, text=True, env=env)
             assert res.returncode != 0 and "timed out" in res.stderr, res.stderr
             for bad in ("", "0", "-1", "nan", "inf", "abc"):
-                run(*gate, "test", cand2["candidate"], "v3", "--timeout", bad, ok=False)
+                run(*gate, "test", cand2["candidate"], "v", "--timeout", bad, ok=False)
 
             # pending_changes outside a git repository raises ValueError, not TypeError
             sys.path.insert(0, str(SCRIPTS))
@@ -2115,10 +2053,6 @@ class VerifyRegressions(unittest.TestCase):
             run(*post, "member", "v", "role=verifier")
 
             def last_post():
-                posts = [json.loads(line) for line in (board / "board.jsonl").read_text().splitlines() if line.strip()]
-                return [post for post in posts if not post.get("brief")][-1]
-
-            def last_line():
                 return json.loads((board / "board.jsonl").read_text().splitlines()[-1])
             assert run(sys.executable, SCRIPTS / "verify.py", board, proj, "prepare", "shared", "--check", "true", "--when-ready").startswith("planned:")
             run(*post, "ready", "a", text="done a")
@@ -2136,8 +2070,7 @@ class VerifyRegressions(unittest.TestCase):
             assert given["to"] == ["b"], given
             assert "@a is not woken" in said, said
             # The verdict killed the candidate, and its author knows: the REVISE that answers it wakes nobody.
-            before = last_line()["seq"]
-            assert run(*post, "revise", "b", "fixing F1").startswith("posted #%d -> nobody" % (before + 1))
+            assert run(*post, "revise", "b", "fixing F1").startswith("posted #%d -> nobody" % (given["seq"] + 1))
             # A worker the verdict did not reject still withdraws work the candidate holds: the verifier hears.
             assert "@v" in run(*post, "revise", "a", "one more thing")
             # And once the rejected worker has reported again, its next withdrawal is news to the verifier again.
@@ -2159,8 +2092,7 @@ class VerifyRegressions(unittest.TestCase):
                 return json.loads((board / "verification.json").read_text())["candidate"]
 
             def last_post():
-                posts = [json.loads(line) for line in (board / "board.jsonl").read_text().splitlines() if line.strip()]
-                return [post for post in posts if not post.get("brief")][-1]
+                return json.loads((board / "board.jsonl").read_text().splitlines()[-1])
             # Recorded while nobody is ready: nothing is prepared, and nothing fails.
             assert run(*gate, "prepare", "shared", "--check", "test -d .git", "--when-ready").startswith("planned:")
             assert not (board / "verification.json").exists()
@@ -2185,9 +2117,7 @@ class VerifyRegressions(unittest.TestCase):
             # A NOT PASSED against the follow-up worker holds the candidate up: a pass would close its finding unseen.
             run(*post, "verdict", "v", text=verdict("fail", None, ["late"], "F1 the triage missed a thread"))
             def held():
-                # A NOT PASSED spends the verifier: the command comes back under the verifier in its place.
-                live = command[: -len(" v")] + " " + verifier_now(board)
-                done = subprocess.run(live, shell=True, capture_output=True, text=True, cwd=proj)
+                done = subprocess.run(command, shell=True, capture_output=True, text=True, cwd=proj)
                 return done.returncode and done.stderr
             assert "waiting for READY from @late" in held(), held()
             run(*post, "revise", "late", "looking at the thread")  # withdrawing its report answers nothing
@@ -2197,7 +2127,7 @@ class VerifyRegressions(unittest.TestCase):
             # Retiring the last worker that is not ready completes the team: the plan runs then too.
             assert first in run(*post, "member", "late2", "killed=1")
             # After a rework the next READY prepares the next one, again with no word from the coordinator.
-            run(*post, "verdict", verifier_now(board), text=verdict("fail", None, ["a"], "F2 the file is missing a line"))
+            run(*post, "verdict", "v", text=verdict("fail", None, ["a"], "F2 the file is missing a line"))
             assert candidate() == first
             (proj / "added.txt").write_text("the missing work\n")
             assert "candidate" in run(*post, "ready", "a", ANSWERS, text="added the line, test -d .git passes")
@@ -2207,7 +2137,7 @@ class VerifyRegressions(unittest.TestCase):
             assert "source_entries" not in json.loads((board / "verification.json").read_text())
             # A plan that cannot be prepared is the coordinator's to hear of, from the member whose READY met it.
             (board / "verification-plan.json").write_text(json.dumps(["shared", "--check", "true", "--base", "main"]))
-            run(*post, "verdict", verifier_now(board), text=verdict("fail", None, ["b"], "F3 one more"))
+            run(*post, "verdict", "v", text=verdict("fail", None, ["b"], "F3 one more"))
             run(*post, "ready", "b", ANSWERS, text="done")
             failed = last_post()
             assert failed["agent"] == "b" and failed["to"] == ["coordinator"] and "--base is for an isolated candidate" in failed["text"], failed
@@ -2216,7 +2146,7 @@ class VerifyRegressions(unittest.TestCase):
             before = candidate()
             again = run(*gate, "prepare", "shared", "--check", "test -d .git", "--check", "true", "--when-ready")
             request = last_post()
-            assert candidate() != before and candidate() in again and request["to"] == [verifier_now(board), "v2"], (again, request)
+            assert candidate() != before and candidate() in again and request["to"] == ["v", "v2"], (again, request)
             assert request["text"].endswith("test %s <you>" % candidate()), request["text"]
             json.loads(run(*post, "attention", "--json"))  # the journal still reads: one post, one number
 
@@ -3199,8 +3129,7 @@ class VerifyRegressions(unittest.TestCase):
                 return json.loads((board / "verification.json").read_text())
 
             def last():
-                posts = [json.loads(line) for line in (board / "board.jsonl").read_text().splitlines() if line.strip()]
-                return [post for post in posts if not post.get("brief")][-1]
+                return json.loads(run(*post, "tail").splitlines()[-1])
 
             run(*post, "ready", "w", text="done")
             a = json.loads(run(*gate, "prepare", "shared", "--check", "true"))["candidate"]
@@ -3219,25 +3148,15 @@ class VerifyRegressions(unittest.TestCase):
             # nor is B's review finished: a resumed run wakes v for it
             run(*post, "pause", "decision")
             run(*post, "resume")
-            # Only what the resume wrote counts: an earlier coordinator request addressed to the verifier would match
-            # the same filter and prove nothing about the resume.
-            posts_now = [json.loads(line) for line in (board / "board.jsonl").read_text().splitlines() if line.strip()]
-            successor = verifier_now(board)
-            # The successor the late verdict registered is held for the candidate after the one it rejected, so a resume
-            # owes it no wake at all: an earlier request or the verdict's own BRIEF is not what a resume wrote.
-            after_resume = [post for post in posts_now
-                            if post["seq"] > late["seq"] and successor in post.get("to", []) and not post.get("brief")]
-            assert after_resume == [], after_resume  # the verdict's own BRIEF is not a resume wake
+            assert "@v " in last()["text"] and "v" in last()["to"], last()
             # a verdict on the candidate on the table still ends its review and withdraws its pass
-            run(*post, "post", "coordinator", "@v please review candidate %s again" % b)
-            run(*post, "read", verifier_now(board))  # the verifier in v's place takes the review over
-            run(*post, "verdict", verifier_now(board), text=verdict("blocked", note="the check skips the tab case"))
-            assert last()["candidate"] == b, last()
-            assert "verified_by" not in table(), table().get("verified_by")
+            run(*post, "read", "v")
+            run(*post, "verdict", "v", text=verdict("blocked", note="the check skips the tab case"))
+            assert last()["candidate"] == b and "verified_by" not in table()
             run(*gate, "accept", b, ok=False)
             run(*post, "verdict", "v2", text=passing(run(*gate, "test", b, "v2").splitlines()[-1]))
             # one naming a superseded candidate leaves the table alone, and so does acceptance
-            run(*post, "verdict", verifier_now(board), text=verdict("blocked", a, note="never mind"))
+            run(*post, "verdict", "v", text=verdict("blocked", a, note="never mind"))
             assert last()["candidate"] == a and table()["verified_by"] == "v2"
             assert "ACCEPTED" in run(*gate, "accept", b)
 
@@ -3252,8 +3171,7 @@ class VerifyRegressions(unittest.TestCase):
             run(*post, "member", "v", "role=verifier")
 
             def last():
-                posts = [json.loads(line) for line in (board / "board.jsonl").read_text().splitlines() if line.strip()]
-                return [post for post in posts if not post.get("brief")][-1]
+                return json.loads(run(*post, "tail").splitlines()[-1])
 
             run(*post, "ready", "w", ANSWERS, text="done")
             a = json.loads(run(*gate, "prepare", "shared", "--check", "true"))["candidate"]
@@ -3263,65 +3181,60 @@ class VerifyRegressions(unittest.TestCase):
             run(*post, "ready", "w", ANSWERS, text="fixed")
             run(*post, "read", "v")  # v has read w's new READY
             json.loads(run(*gate, "prepare", "shared", "--check", "true"))
-            next_candidate = json.loads((board / "verification.json").read_text())["candidate"]
             run(*post, "post", "coordinator", "@v please test the next candidate")  # not read yet
-            # The NOT PASSED answers the READY its verifier reviewed, which the candidate on the table holds.
-            run(*post, "verdict", verifier_now(board), text=verdict("fail", None, ["w"], "still drops tabs"))
-            assert last()["candidate"] == next_candidate and last()["rejects"] == ["w"], last()
+            # the request v read last names A, yet the NOT PASSED answers the READY it reviewed, which B holds
+            run(*post, "verdict", "v", text=verdict("fail", None, ["w"], "still drops tabs"))
+            assert last()["candidate"] == a and last()["rejects"] == ["w"], last()
             run(*gate, "prepare", "shared", "--check", "true", ok=False)  # w is no longer ready
-            # A verifier that read no READY answers the candidate on the table, and names the workers it rejects.
+            # a READY v has not read is no work its verdict saw
             run(*post, "ready", "w", ANSWERS, text="fixed again")
-            third = json.loads(run(*gate, "prepare", "shared", "--check", "true"))["candidate"]
-            run(*post, "verdict", verifier_now(board), text=verdict("fail", None, ["w"], "the old build also leaked"))
-            assert last()["candidate"] == third and last()["rejects"] == ["w"], last()
-            # The rejection withdrew w's READY, so the next candidate waits for the answer it owes.
-            run(*gate, "prepare", "shared", "--check", "true", ok=False)
+            json.loads(run(*gate, "prepare", "shared", "--check", "true"))
+            run(*post, "verdict", "v", text=verdict("fail", None, ["w"], "the old build also leaked"))
+            assert last()["candidate"] == a and last()["rejects"] == [], last()
+            json.loads(run(*gate, "prepare", "shared", "--check", "true"))  # w is still ready
 
     def test_a_verdict_naming_no_candidate_answers_the_one_its_verifier_tested_or_was_asked_to(self):
-        def fresh(check="true"):
-            """A board with one worker and one verifier, the worker READY, and the candidate its READY made."""
-            t = tempfile.TemporaryDirectory()
-            self.addCleanup(t.cleanup)
-            proj = Path(t.name).resolve()
+        with tempfile.TemporaryDirectory() as t:
+            proj = Path(t).resolve()
             self._init_git(proj)
             board = Path(run(sys.executable, SCRIPTS / "board.py", proj / ".swarm" / "reg", "init", "Bound", "detached_checks=off"))
             post = [sys.executable, SCRIPTS / "board.py", board]
             gate = [sys.executable, SCRIPTS / "verify.py", board, proj]
             run(*post, "member", "w")
-            run(*post, "member", "v", "role=verifier")
+            for verifier in ("v", "v2"):
+                run(*post, "member", verifier, "role=verifier")
+
+            def last():
+                return json.loads(run(*post, "tail").splitlines()[-1])
+
+            def tested(name):
+                return json.loads((board / "members.json").read_text())["members"][name].get("tested")
+
             run(*post, "ready", "w", text="done")
-            return board, post, gate, json.loads(run(*gate, "prepare", "shared", "--check", check))["candidate"]
-
-        def last(board):
-            posts = [json.loads(line) for line in (board / "board.jsonl").read_text().splitlines() if line.strip()]
-            return [post for post in posts if not post.get("brief")][-1]
-
-        # A post that only mentions a candidate asks for no test: the verdict answers the READY it reviewed.
-        board, post, gate, a = fresh()
-        run(*post, "post", "coordinator", "@v candidate %s is on the table, more soon" % a)
-        run(*post, "read", "v")
-        run(*post, "ready", "w", text="again")
-        b = json.loads(run(*gate, "prepare", "shared", "--check", "true"))["candidate"]
-        run(*post, "verdict", "v", text=verdict("blocked", note="the suite cannot start"))
-        assert last(board)["candidate"] == b, last(board)
-
-        # One that asks for the candidate does bind the verdict to it, over the newer READY on the table.
-        board, post, gate, a = fresh()
-        run(*post, "post", "coordinator", "@v please test candidate %s" % a)
-        run(*post, "read", "v")
-        run(*post, "ready", "w", text="again")
-        json.loads(run(*gate, "prepare", "shared", "--check", "true"))
-        run(*post, "verdict", "v", text=verdict("blocked", note="the suite cannot start"))
-        assert last(board)["candidate"] == a, last(board)
-
-        # The candidate the verifier tested answers it too, with a newer one on the table: a pass it has not posted is
-        # no verdict, so the newer candidate leaves it alive to file this one.
-        board, post, gate, a = fresh()
-        run(*gate, "test", a, "v")
-        run(*post, "ready", "w", text="again")
-        json.loads(run(*gate, "prepare", "shared", "--check", "true"))
-        run(*post, "verdict", "v", text=verdict("blocked", note="what I tested never built"))
-        assert last(board)["candidate"] == a, last(board)
+            a = json.loads(run(*gate, "prepare", "shared", "--check", "true"))["candidate"]
+            # a post that only mentions a candidate asks for no test: a later verdict is not bound to it
+            run(*post, "post", "coordinator", "@v candidate %s is on the table, more soon" % a)
+            run(*post, "read", "v")
+            run(*post, "ready", "w", text="again")
+            b = json.loads(run(*gate, "prepare", "shared", "--check", "true"))["candidate"]
+            run(*post, "verdict", "v", text=verdict("blocked", note="the suite cannot start"))
+            assert last()["candidate"] == b, last()
+            # v tests B; C replaces it; v2 passes C. v's rejection that names C leaves v's own test of B open
+            run(*gate, "test", b, "v")
+            assert tested("v") == b
+            run(*post, "ready", "w", text="third")
+            c = json.loads(run(*gate, "prepare", "shared", "--check", "true"))["candidate"]
+            run(*post, "verdict", "v", text=verdict("blocked", c, note="named on purpose"))
+            assert last()["candidate"] == c and tested("v") == b, (last(), tested("v"))
+            run(*post, "verdict", "v2", text=passing(run(*gate, "test", c, "v2").splitlines()[-1]))
+            # the verdict that names none answers B, the one v tested, and v2's pass of C stands
+            run(*post, "verdict", "v", text=verdict("blocked", note="what I tested never built"))
+            assert last()["candidate"] == b and tested("v") is None, (last(), tested("v"))
+            assert "ACCEPTED" in run(*gate, "accept", c)
+            # once C is accepted, a verdict on B still answers B, and withdraws nothing C was made of
+            run(*post, "verdict", "v", text=verdict("fail", b, ["w"], "the old build leaked"))
+            assert last()["candidate"] == b and last()["rejects"] == [], last()
+            assert "Already accepted" in run(*gate, "accept", c)
 
     def test_shared_accept_counts_only_a_registration_the_commit_will_hold(self):
         with tempfile.TemporaryDirectory() as t_sub, tempfile.TemporaryDirectory() as t:
