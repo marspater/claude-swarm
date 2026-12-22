@@ -12810,7 +12810,7 @@ class FreshVerifier(unittest.TestCase):
     def test_a_released_slot_given_other_work_waits_for_that_works_dependencies(self):
         members = {"u": {"role": "worker"}, "x": {"role": "worker", "start_now": "1", "depends": "u", "id": ""}}
         posts = [{"seq": 1, "agent": "coordinator", "to": ["x"], "text": "@x BRIEF", "brief": "x"}]
-        from board.posts import runnable
+        runnable = board_module().posts.runnable
         as_worker = runnable("x", members, posts, set())
         members["x"]["role"] = "verifier"
         assert (as_worker, runnable("x", members, posts, set())) == (False, True)
