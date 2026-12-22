@@ -1567,7 +1567,7 @@ test('TS audit regressions (#1, #2, #7, #12, #13, #16, #17, Task 5): board limit
   let agents: Record<string, unknown>[] = [
     { id: 'a1', description: '@w1', type: 'swarm:worker', status: 'completed' },
     { id: 'a2', description: '@w2', type: 'swarm:worker', status: 'completed' },
-    { id: 'a3', description: '@w3', type: 'swarm:worker', status: 'running', usage: [{ model: 'claude-opus-5-5', input_tokens: advisorInput, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }] },
+    { id: 'a3', description: '@w3', type: 'swarm:worker', status: 'running', usage: [{ model: 'claude-opus-5-6', input_tokens: advisorInput, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }] },
   ]
   on('command.register', (_, spec) => ({ value: { command: spec.name } }))
   on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
@@ -1580,7 +1580,7 @@ test('TS audit regressions (#1, #2, #7, #12, #13, #16, #17, Task 5): board limit
   on('ui.panes', () => ({ value: [] }))
   on('ui.toast', () => ({ value: undefined }))
   on('settings.read', () => ({ value: advisorSetting ? { advisorModel: advisorSetting } : {} }))
-  on('agent.list', () => ({ value: agents.map(a => a.id === 'a3' ? { ...a, usage: [{ model: 'claude-opus-5-5', input_tokens: advisorInput, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }] } : a) as never }))
+  on('agent.list', () => ({ value: agents.map(a => a.id === 'a3' ? { ...a, usage: [{ model: 'claude-opus-5-6', input_tokens: advisorInput, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }] } : a) as never }))
   on('agent.spawn', (_, e) => ({ model: e.model ?? 'sonnet', agentId: e.resume?.agentId ?? 'spawned-1' }))
   on('fs.exists', () => ({ value: true }))
   on('fs.list', () => ({ value: [{ name: 'run-b-20261125-110000', kind: 'dir' }, { name: 'run-a-20261125-100000', kind: 'dir' }] as never }))
@@ -1616,7 +1616,7 @@ test('TS audit regressions (#1, #2, #7, #12, #13, #16, #17, Task 5): board limit
     return {
       turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
       serverToolUses: consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 500 }] : [],
-      usage: { model: 'claude-sonnet-5-5', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      usage: { model: 'claude-sonnet-5-6', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
     } as never
   })
   const clock = mock.clock(on)
@@ -1656,7 +1656,7 @@ test('TS audit regressions (#1, #2, #7, #12, #13, #16, #17, Task 5): board limit
   // resume keeps its prompt and the Messages hook applies the current advisor limits.
   const resumeBase = {
     tool_use_id: 'res-1', prompt: 'continue', subagentType: 'swarm:worker',
-    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'claude-sonnet-5-5', background: true, fork: false,
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'claude-sonnet-5-6', background: true, fork: false,
   }
   expect((await $.agent.spawn({ ...resumeBase, description: '@w1: resume', resume: { agentId: 'a1' } })).deny).toContain('is paused')
   expect((await $.agent.spawn({ ...resumeBase, description: '@w2: resume', resume: { agentId: 'a2' } })).deny).toContain('allows opus only for: none')
@@ -1669,12 +1669,12 @@ test('TS audit regressions (#1, #2, #7, #12, #13, #16, #17, Task 5): board limit
 
   // Bug #12: final-step advisor accounting on turn.complete under `${turnId}:end:advisor`
   advisorSetting = 'opus'
-  for await (const _ of $.turn.step({ turnId: 'adv-t1', index: 0, model: 'claude-sonnet-5-5', messageCount: 1, agentId: 'a3' })) { /* */ }
+  for await (const _ of $.turn.step({ turnId: 'adv-t1', index: 0, model: 'claude-sonnet-5-6', messageCount: 1, agentId: 'a3' })) { /* */ }
   await clock.advance(1)
   // Advisor usage arrives AFTER the final turn.step, before turn.complete
   advisorInput = 250
   consulted = false
-  await $.turn.complete({ answer: 'done', durationMs: 50, isAborted: false, reason: 'answer', turnId: 'adv-t1', agentId: 'a3', usage: { model: 'claude-sonnet-5-5', input_tokens: 10, output_tokens: 5, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } })
+  await $.turn.complete({ answer: 'done', durationMs: 50, isAborted: false, reason: 'answer', turnId: 'adv-t1', agentId: 'a3', usage: { model: 'claude-sonnet-5-6', input_tokens: 10, output_tokens: 5, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } })
   const advisorAccount = boardCallsSeen.filter(c => c.argv[0] === 'account' && c.argv[4]?.startsWith('advisor:'))
   expect(advisorAccount.length).toBe(1)
   expect(advisorAccount[0]!.argv[4]).toBe('advisor:250,0,0,0')
@@ -2995,7 +2995,7 @@ test('an advisor on the member\'s own model is logged with the reason, and a ste
   on('settings.read', () => ({ value: { advisorModel } }))
   on('agent.list', () => ({ value: [{
     id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running',
-    usage: [{ model: 'claude-opus-5-5', input_tokens: 100, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }],
+    usage: [{ model: 'claude-opus-5-6', input_tokens: 100, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }],
   }] as never }))
   on('tool.call', () => ({ result: {} }))
   let consulted = false
@@ -3003,11 +3003,11 @@ test('an advisor on the member\'s own model is logged with the reason, and a ste
   on('turn.step', async function* (_, e) {
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
       serverToolUses: consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [],
-      usage: { model: 'claude-opus-5-5', input_tokens: 4, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: read } } as never
+      usage: { model: 'claude-opus-5-6', input_tokens: 4, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: read } } as never
   })
   const clock = mock.clock(on)
   const step = async (index: number) => {
-    for await (const _ of $.turn.step({ turnId: 'member-turn', index, model: 'claude-opus-5-5', messageCount: 1, agentId: 'a1' })) { /* no chunks */ }
+    for await (const _ of $.turn.step({ turnId: 'member-turn', index, model: 'claude-opus-5-6', messageCount: 1, agentId: 'a1' })) { /* no chunks */ }
     await clock.advance(1)
   }
   await settle(clock, $)
@@ -3017,12 +3017,12 @@ test('an advisor on the member\'s own model is logged with the reason, and a ste
   consulted = true
   read = 121_000
   await step(1)
-  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-5', seconds: 1, reason: 'same model as the member' }])
+  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-6', seconds: 1, reason: 'same model as the member' }])
   expect(stepDetails.map(detail => detail.split(',').at(-1))).toEqual(['60004', '60004'])
   // an advisor of another family is read off the agent's own usage, and says nothing of the kind
   advisorModel = 'sonnet'
   await step(2)
-  expect(advisorLines.at(-1)).toEqual({ member: 'parser', model: 'claude-sonnet-5-5', seconds: 1 })
+  expect(advisorLines.at(-1)).toEqual({ member: 'parser', model: 'claude-sonnet-5-6', seconds: 1 })
 })
 
 test('CR4899284427: identical ids say the same-model limitation even when the host reported no usage at all', async ($, on) => {
@@ -3042,7 +3042,7 @@ test('CR4899284427: identical ids say the same-model limitation even when the ho
   on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' }] as never }))
   on('tool.call', () => ({ result: {} }))
   let consulted = false
-  let ownModel = 'claude-opus-5-5'
+  let ownModel = 'claude-opus-5-6'
   on('turn.step', async function* (_, e) {
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
       serverToolUses: consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [],
@@ -3055,14 +3055,14 @@ test('CR4899284427: identical ids say the same-model limitation even when the ho
     await clock.advance(1)
   }
   await settle(clock, $)
-  await step(0, 'claude-opus-5-5')
+  await step(0, 'claude-opus-5-6')
   consulted = true
-  await step(1, 'claude-opus-5-5')
-  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-5', seconds: 1, reason: 'same model as the member' }])
+  await step(1, 'claude-opus-5-6')
+  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-6', seconds: 1, reason: 'same model as the member' }])
   // Resumed on another model, the advisor's earlier id is still one the member ran on: the host keeps one entry for
   // both, and nothing an upgrade does can split it, so the same-model reason stands there too.
-  await step(2, 'claude-sonnet-5-5')
-  expect(advisorLines.at(-1)).toEqual({ member: 'parser', model: 'claude-opus-5-5', seconds: 1, reason: 'same model as the member' })
+  await step(2, 'claude-sonnet-5-6')
+  expect(advisorLines.at(-1)).toEqual({ member: 'parser', model: 'claude-opus-5-6', seconds: 1, reason: 'same model as the member' })
 })
 
 // A host with no per-agent usage and an advisor on a model the member never ran: nothing of the call can be read, and
@@ -3085,18 +3085,18 @@ test('an advisor on a model the member never ran keeps the host\'s reason when i
   on('turn.step', async function* (_, e) {
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
       serverToolUses: consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [],
-      usage: { model: 'claude-sonnet-5-5', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
+      usage: { model: 'claude-sonnet-5-6', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
   })
   const clock = mock.clock(on)
   const step = async (index: number) => {
-    for await (const _ of $.turn.step({ turnId: 'sonnet-turn', index, model: 'claude-sonnet-5-5', messageCount: 1, agentId: 'a8' })) { /* no chunks */ }
+    for await (const _ of $.turn.step({ turnId: 'sonnet-turn', index, model: 'claude-sonnet-5-6', messageCount: 1, agentId: 'a8' })) { /* no chunks */ }
     await clock.advance(1)
   }
   await settle(clock, $)
   await step(0)
   consulted = true
   await step(1)
-  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-5', seconds: 1, usage: 'not reported', reason: 'host reported none' }])
+  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-6', seconds: 1, usage: 'not reported', reason: 'host reported none' }])
 })
 
 // Seen live: a member resumed on another model keeps its earlier id's usage entry, and an advisor of that family charged
@@ -3117,12 +3117,12 @@ test('an advisor is not charged the member\'s own tokens from a model id it has 
   on('agent.list', () => ({ value: [{
     id: 'a9', description: '@parser', type: 'swarm:worker', status: 'running',
     usage: [
-      { model: 'claude-opus-5-5', input_tokens: 900, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      { model: 'claude-opus-5-6', input_tokens: 900, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
       { model: 'claude-opus-5-4', input_tokens: 40, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
     ],
   }] as never }))
   on('tool.call', () => ({ result: {} }))
-  let ownModel = 'claude-opus-5-5'
+  let ownModel = 'claude-opus-5-6'
   let consulted = false
   on('turn.step', async function* (_, e) {
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
@@ -3136,10 +3136,10 @@ test('an advisor is not charged the member\'s own tokens from a model id it has 
     await clock.advance(1)
   }
   await settle(clock, $)
-  await step(0, 'claude-opus-5-5')
+  await step(0, 'claude-opus-5-6')
   // resumed on another model, it consults the Opus advisor: only that other id's 40 can be the advisor's
   consulted = true
-  await step(1, 'claude-sonnet-5-5')
+  await step(1, 'claude-sonnet-5-6')
   expect(advisorDetails).toEqual(['advisor:40,0,0,0'])
 })
 
@@ -3165,11 +3165,11 @@ test('a turn\'s end charge names the model the host reported, and its retry name
   await settle(clock, $)
   const usage = (model: string, input_tokens: number) => ({ model, input_tokens, output_tokens: 3, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 })
   await $.turn.start({ text: 'work', turnId: 'lost' })
-  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId: 'lost', usage: usage('claude-opus-5-5', 10) })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId: 'lost', usage: usage('claude-opus-5-6', 10) })
   await $.turn.start({ text: 'work', turnId: 'next' })
-  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId: 'next', usage: usage('claude-sonnet-5-5', 5) })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId: 'next', usage: usage('claude-sonnet-5-6', 5) })
   // its own end first, then the turn the board never took, under that turn's own model
-  expect(endModels).toEqual(['claude-sonnet-5-5', 'claude-opus-5-5'])
+  expect(endModels).toEqual(['claude-sonnet-5-6', 'claude-opus-5-6'])
 })
 
 test('a step charge the board lost is settled under the model its first try named, and one the host left unnamed stays so', async ($, on) => {
@@ -3190,7 +3190,7 @@ test('a step charge the board lost is settled under the model its first try name
   })
   on('tool.call', () => ({ result: {} }))
   on('agent.list', () => ({ value: [] as never }))
-  let ownModel = 'claude-opus-5-5'
+  let ownModel = 'claude-opus-5-6'
   on('turn.step', async function* (_, e) {
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
       usage: { model: ownModel, input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
@@ -3201,15 +3201,15 @@ test('a step charge the board lost is settled under the model its first try name
   // hands the hook still holds the member's model, so only the usage can say the report named none.
   const stepThenEnd = async (turnId: string, stepModel: string, endModel: string, endInput: number) => {
     ownModel = stepModel
-    for await (const _ of $.turn.step({ turnId, index: 0, model: 'claude-opus-5-5', messageCount: 1 })) { /* no chunks */ }
+    for await (const _ of $.turn.step({ turnId, index: 0, model: 'claude-opus-5-6', messageCount: 1 })) { /* no chunks */ }
     await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId, usage: { model: endModel, input_tokens: endInput, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } })
   }
-  await stepThenEnd('named', 'claude-opus-5-5', 'claude-opus-5-5', 10)
+  await stepThenEnd('named', 'claude-opus-5-6', 'claude-opus-5-6', 10)
   // A host that named no model for the step leaves it unnamed through the retry too, though the turn's own report does
   // name one: the step's report is refused first, so the retry is the path under test, and the end's charge beyond it.
   lost = true
-  await stepThenEnd('unnamed', '', 'claude-sonnet-5-5', 30)
-  expect(settled).toEqual(['claude-opus-5-5', '', 'claude-sonnet-5-5'])
+  await stepThenEnd('unnamed', '', 'claude-sonnet-5-6', 30)
+  expect(settled).toEqual(['claude-opus-5-6', '', 'claude-sonnet-5-6'])
 })
 
 // A post's `ask` decides whether it needs the coordinator now: a FINDING that asks with no question mark wakes it after

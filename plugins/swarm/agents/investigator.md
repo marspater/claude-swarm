@@ -2,7 +2,7 @@
 name: investigator
 description: "Read-only Swarm diagnostician for subtle bugs and design flaws. Traces the failing path, challenges competing causes, and hands the owner evidence and a regression check. Only as a member the coordinator registered in a Swarm run the user authorized; never for general delegation."
 tools: Read, Grep, Glob, LSP, mcp__swarm__board
-model: claude-opus-5-5
+model: claude-opus-5-6
 effort: medium
 color: orange
 background: true

@@ -1299,7 +1299,7 @@ test('a member starts only on the model the roster and the limits allow', async 
   expect((await $.agent.spawn({ ...probe, model: 'opus' })).deny).toContain('model: "sonnet"')
   expect((await $.agent.spawn(probe)).agentId).toBe('started')
   // a family name on the roster or call starts the newest model of that family
-  expect(startedOn).toEqual(['claude-sonnet-5-5'])
+  expect(startedOn).toEqual(['claude-sonnet-5-6'])
   // fable is reserved for the architect
   expect((await $.agent.spawn({ ...spawn, description: '@design: storage plan', subagentType: 'swarm:architect' })).agentId).toBe('started')
   expect(startedOn.at(-1)).toBe('claude-fable-5-2')
@@ -1316,7 +1316,7 @@ test('a member starts only on the model the roster and the limits allow', async 
   expect((await $.agent.spawn({ ...art, model: 'sonnet' })).deny).toContain('model: "opus"')
   expect((await $.agent.spawn(art)).agentId).toBe('started')
   // a call that names no model starts the newest model of the type's family
-  expect(startedOn.at(-1)).toBe('claude-opus-5-5')
+  expect(startedOn.at(-1)).toBe('claude-opus-5-6')
   // a member the roster does not know would start outside the limits
   expect((await $.agent.spawn({ ...parser, description: '@ghost: anything' })).deny).toContain('Register the member')
   expect((await $.agent.spawn({ ...parser, description: 'no name' })).deny).toContain('Register the member')
@@ -2361,7 +2361,7 @@ test('an advisor charge whose response was lost is not charged again under the n
   let advisorInput = 0
   on('agent.list', () => ({ value: [{
     id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running',
-    usage: [{ model: 'claude-opus-5-5', input_tokens: advisorInput, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+    usage: [{ model: 'claude-opus-5-6', input_tokens: advisorInput, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
       { model: 'claude-fable-5-2', input_tokens: fableInput }],
   }] as never }))
   on('tool.call', () => ({ result: {} }))
@@ -2369,10 +2369,10 @@ test('an advisor charge whose response was lost is not charged again under the n
   on('turn.step', async function* (_, e) {
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
       serverToolUses: consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [],
-      usage: { model: 'claude-sonnet-5-5', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
+      usage: { model: 'claude-sonnet-5-6', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
   })
   const step = async (index: number) => {
-    for await (const _ of $.turn.step({ turnId: 'member-turn', index, model: 'claude-sonnet-5-5', messageCount: 1, agentId: 'a1' })) { /* no chunks */ }
+    for await (const _ of $.turn.step({ turnId: 'member-turn', index, model: 'claude-sonnet-5-6', messageCount: 1, agentId: 'a1' })) { /* no chunks */ }
     await clock.advance(1)
   }
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
@@ -2427,16 +2427,16 @@ test('advisor tokens the roster already holds are not charged again by the first
   let advisorInput = 100
   on('agent.list', () => ({ value: [{
     id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running',
-    usage: [{ model: 'claude-opus-5-5', input_tokens: advisorInput, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }],
+    usage: [{ model: 'claude-opus-5-6', input_tokens: advisorInput, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }],
   }] as never }))
   on('tool.call', () => ({ result: {} }))
   on('turn.step', async function* (_, e) {
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
       serverToolUses: [{ name: 'advisor', startedAt: 0, endedAt: 1000 }],
-      usage: { model: 'claude-sonnet-5-5', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
+      usage: { model: 'claude-sonnet-5-6', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
   })
   const step = async (index: number) => {
-    for await (const _ of $.turn.step({ turnId: 'member-turn', index, model: 'claude-sonnet-5-5', messageCount: 1, agentId: 'a1' })) { /* no chunks */ }
+    for await (const _ of $.turn.step({ turnId: 'member-turn', index, model: 'claude-sonnet-5-6', messageCount: 1, agentId: 'a1' })) { /* no chunks */ }
     await clock.advance(1)
   }
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
@@ -3050,7 +3050,7 @@ test('agent.spawn handles model=inherit, exact older IDs, spawnEfforts, parallel
     if (e.tool === 'Agent') {
       const res = await $.agent.spawn({
         tool_use_id: e.tool_use_id ?? 'eff-1', prompt: 'Use the board.', description: '@w1: test', subagentType: 'swarm:worker',
-        provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'claude-sonnet-5-5', background: false, fork: false,
+        provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'claude-sonnet-5-6', background: false, fork: false,
       })
       effortDeny = res.deny
     }
@@ -3079,7 +3079,7 @@ test('agent.spawn handles model=inherit, exact older IDs, spawnEfforts, parallel
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
   const base = {
     tool_use_id: 't1', prompt: 'Use the board.', subagentType: 'swarm:worker',
-    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'claude-sonnet-5-5', background: false, fork: false,
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'claude-sonnet-5-6', background: false, fork: false,
   }
   // `opus=none` is enforced even for a member literally named `none`
   expect((await $.agent.spawn({ ...base, description: '@none: test', model: 'opus' })).deny).toContain('allows opus only for: none')
@@ -3089,7 +3089,7 @@ test('agent.spawn handles model=inherit, exact older IDs, spawnEfforts, parallel
   // `model=inherit` rewrites to parentModel and `background: true` when !isTeammate
   expect((await $.agent.spawn({ ...base, description: '@inh: test' })).agentId).toBe('id-2')
   expect(prompts.at(-1)).toStartWith('Use the board.')
-  expect(spawned.at(-1)).toEqual({ model: 'claude-sonnet-5-5', background: true })
+  expect(spawned.at(-1)).toEqual({ model: 'claude-sonnet-5-6', background: true })
   // F7: the docs say to omit model or pass the matching family. A coordinator on an older model of that family
   // still starts the member on its own model, and a refusal never advises model: "inherit", which Agent does not take.
   const olderParent = { ...base, parentModel: 'claude-sonnet-4-5' }
@@ -3529,7 +3529,7 @@ test('wave 3 fixes: multi-word kind filter, non-round budget pause dedup, specia
   // 1. Conflicting exact model ID of the same family on agent.spawn is denied rather than silently overwritten
   const baseSpawn = {
     tool_use_id: 't1', prompt: 'Use the board.', subagentType: 'swarm:worker',
-    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'claude-sonnet-5-5', background: false, fork: false,
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'claude-sonnet-5-6', background: false, fork: false,
   }
   const conflict = await $.agent.spawn({ ...baseSpawn, description: '@exact: test', model: 'claude-opus-4-5' })
   expect(conflict.deny).toContain('The roster has @exact on claude-opus-4-6, but this call would start it on claude-opus-4-5')

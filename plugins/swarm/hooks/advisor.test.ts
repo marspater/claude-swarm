@@ -12,7 +12,7 @@ import { LATEST } from './models'
 const FABLE = LATEST.fable!
 const OPUS = LATEST.opus!
 const adviser = (advisor: string) =>
-  JSON.stringify({ model: 'claude-sonnet-5-5', tools: [{ name: 'advisor', model: advisor }], messages: [{ role: 'user', content: 'go' }] })
+  JSON.stringify({ model: 'claude-sonnet-5-6', tools: [{ name: 'advisor', model: advisor }], messages: [{ role: 'user', content: 'go' }] })
 const advisorOf = (sent: string) => (JSON.parse(sent) as { tools?: { name?: string; model?: string }[] }).tools?.[0]
 
 test('a coordinator request carries the pin and a member request never does', () => {

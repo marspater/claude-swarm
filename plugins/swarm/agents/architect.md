@@ -2,7 +2,7 @@
 name: architect
 description: "Read-only Swarm software architect and the coordinator's consultant. Designs, reviews, and stages architecture for new and existing systems, and gives a reasoned recommendation when the coordinator needs advice on a complex topic or decision. Only as a member the coordinator registered in a Swarm run the user authorized; never for general delegation."
 tools: Read, Grep, Glob, LSP, mcp__swarm__board
-model: claude-opus-5-5
+model: claude-opus-5-6
 effort: high
 color: yellow
 background: true

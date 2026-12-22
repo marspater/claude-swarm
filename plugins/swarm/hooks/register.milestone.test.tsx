@@ -917,7 +917,7 @@ test('M3: with no handover a stopped member is not asked for dead_ends, and a wo
   let input = 0
   on('turn.step', async function* (_, e) {
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const, serverToolUses: [],
-      usage: { model: 'claude-sonnet-5-5', input_tokens: input, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
+      usage: { model: 'claude-sonnet-5-6', input_tokens: input, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
   })
   on('process.run', (_, e) => answer(e.argv[3] === 'attention' ? JSON.stringify({ items: [], members: {}, policy, quiet: null }) : board(e)))
   const clock = mock.clock(on)
@@ -931,7 +931,7 @@ test('M3: with no handover a stopped member is not asked for dead_ends, and a wo
   policy.context_cap = '120000'
   await clock.advance(2000)
   const step = async (index: number) => {
-    for await (const _ of $.turn.step({ turnId: 'w-turn', index, model: 'claude-sonnet-5-5', messageCount: 1, agentId: 'w1' })) { /* no chunks */ }
+    for await (const _ of $.turn.step({ turnId: 'w-turn', index, model: 'claude-sonnet-5-6', messageCount: 1, agentId: 'w1' })) { /* no chunks */ }
   }
   input = 89_000
   await step(0)

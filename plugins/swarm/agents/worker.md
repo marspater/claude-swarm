@@ -2,7 +2,7 @@
 name: worker
 description: "Swarm implementer for a bounded change, its tests, or an assigned synthesis. Owns the assigned files or question and hands off work with observed verification evidence. Only as a member the coordinator registered in a Swarm run the user authorized; never for general delegation."
 tools: Read, Edit, Write, NotebookEdit, Bash, Grep, Glob, LSP, WebFetch, WebSearch, mcp__swarm__board
-model: claude-sonnet-5-5
+model: claude-sonnet-5-6
 effort: medium
 color: blue
 background: true
