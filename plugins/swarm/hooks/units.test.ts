@@ -55,11 +55,11 @@ test('a board command is recognised in the forms a coordinator types it', async 
 
 test('every member type starts on the newest model of its family', async () => {
   expect([latestOf('opus'), latestOf('haiku'), latestOf('claude-opus-4-6'), latestOf(undefined)])
-    .toEqual(['claude-opus-5-5', 'claude-haiku-5-5', 'claude-opus-4-6', undefined])
+    .toEqual(['claude-opus-5-6', 'claude-haiku-5-5', 'claude-opus-4-6', undefined])
   expect(familyOf('claude-fable-5-2')).toBe('fable')
   // a family name is read in any case, as familyOf reads it
-  expect([latestOf('Opus'), familyOf('Opus')]).toEqual(['claude-opus-5-5', 'opus'])
-  expect([DEFAULT_MODEL.verifier, DEFAULT_EFFORT.verifier]).toEqual(['claude-sonnet-5-5', 'medium'])
+  expect([latestOf('Opus'), familyOf('Opus')]).toEqual(['claude-opus-5-6', 'opus'])
+  expect([DEFAULT_MODEL.verifier, DEFAULT_EFFORT.verifier]).toEqual(['claude-sonnet-5-6', 'medium'])
   for (const type of SWARM_AGENTS) expect(DEFAULT_MODEL[type.slice('swarm:'.length)]).toMatch(/^claude-/)
 })
 
@@ -2007,7 +2007,7 @@ test('an indented `+` is code, not an empty list item: the clip keeps it', () =>
 test('a family the run keeps a member off bars a session advisor of that family, and its tokens are counted apart', async () => {
   const limits = { budget: '2568000', opus: 'none', fable: 'none' }
   expect(advisorBarred(limits, 'fable', 'worker', 'core')).toEqual({ family: 'fable', allowed: [] })
-  expect(advisorBarred(limits, 'claude-opus-5-5', 'worker', 'core')).toEqual({ family: 'opus', allowed: [] })
+  expect(advisorBarred(limits, 'claude-opus-5-6', 'worker', 'core')).toEqual({ family: 'opus', allowed: [] })
   expect(advisorBarred({ opus: 'investigator' }, 'opus', 'worker', 'core')).toEqual({ family: 'opus', allowed: ['investigator'] })
   expect([
     advisorBarred({ opus: 'investigator,core' }, 'opus', 'worker', 'core'), advisorBarred({ opus: 'investigator' }, 'opus', 'investigator', 'inv'),
@@ -2015,32 +2015,32 @@ test('a family the run keeps a member off bars a session advisor of that family,
     advisorBarred(undefined, 'fable', 'worker', 'core'), advisorBarred({ budget: '1' }, 'fable', 'worker', 'core'),
   ]).toEqual([undefined, undefined, undefined, undefined, undefined, undefined, undefined])
   const usage = [
-    { model: 'claude-sonnet-5-5', input_tokens: 30, output_tokens: 11_429, cache_creation_input_tokens: 130_395, cache_read_input_tokens: 1_361_019 },
+    { model: 'claude-sonnet-5-6', input_tokens: 30, output_tokens: 11_429, cache_creation_input_tokens: 130_395, cache_read_input_tokens: 1_361_019 },
     { model: 'claude-fable-5-2', input_tokens: 117_096, output_tokens: 18_544, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
     { model: 'claude-haiku-5-5', input_tokens: 500, output_tokens: 50 },  // a summary or a classifier call: nobody's advisor
   ]
-  const spent = advisorSpent(usage, 'fable', 'claude-sonnet-5-5', familyOf)
+  const spent = advisorSpent(usage, 'fable', 'claude-sonnet-5-6', familyOf)
   expect(spent).toEqual({ input_tokens: 117_096, output_tokens: 18_544, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, model: 'claude-fable-5-2' })
   expect(owedOf(spent, undefined)).toEqual({ amount: 135_640, detail: '117096,0,0,18544' })
   expect(owedOf(spent, { ...spent, input_tokens: 100_000, output_tokens: 18_544 })).toEqual({ amount: 17_096, detail: '17096,0,0,0' })
   expect(owedOf(spent, spent).amount).toBe(0)
   // No advisor set, or one of the member's own family: nothing can be told apart, so nothing is charged twice.
-  expect(advisorSpent(usage, '', 'claude-sonnet-5-5', familyOf).input_tokens).toBe(0)
-  expect(advisorSpent(usage, 'sonnet', 'claude-sonnet-5-5', familyOf).input_tokens).toBe(0)
-  expect(advisorSpent(undefined, 'fable', 'claude-sonnet-5-5', familyOf).input_tokens).toBe(0)
+  expect(advisorSpent(usage, '', 'claude-sonnet-5-6', familyOf).input_tokens).toBe(0)
+  expect(advisorSpent(usage, 'sonnet', 'claude-sonnet-5-6', familyOf).input_tokens).toBe(0)
+  expect(advisorSpent(undefined, 'fable', 'claude-sonnet-5-6', familyOf).input_tokens).toBe(0)
 })
 
 // Seen live (2026-12-12): @trust ran claude-opus-5-5 and its advisor answered on claude-opus-5-5, which the host's
 // per-model usage cannot tell from the member's own tokens.
 test('an advisor is charged apart by model id, not family: the same id is inseparable and another id of that family is not', () => {
   const usage = [
-    { model: 'claude-sonnet-5-5', input_tokens: 1_000 },  // the member's own model, holding its own tokens too
+    { model: 'claude-sonnet-5-6', input_tokens: 1_000 },  // the member's own model, holding its own tokens too
     { model: 'claude-sonnet-5', input_tokens: 400 },  // the advisor, another id of the member's own family
-    { model: 'claude-opus-5-5', input_tokens: 50 },
+    { model: 'claude-opus-5-6', input_tokens: 50 },
   ]
-  expect(advisorSpent(usage, 'sonnet', 'claude-sonnet-5-5', familyOf)).toEqual({ input_tokens: 400, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, model: 'claude-sonnet-5' })
-  expect(advisorSpent([{ model: 'claude-opus-5-5', input_tokens: 900 }], 'opus', 'claude-opus-5-5', familyOf).input_tokens).toBe(0)
-  expect(advisorSpent(usage, 'opus', 'claude-sonnet-5-5', familyOf).input_tokens).toBe(50)
+  expect(advisorSpent(usage, 'sonnet', 'claude-sonnet-5-6', familyOf)).toEqual({ input_tokens: 400, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, model: 'claude-sonnet-5' })
+  expect(advisorSpent([{ model: 'claude-opus-5-6', input_tokens: 900 }], 'opus', 'claude-opus-5-6', familyOf).input_tokens).toBe(0)
+  expect(advisorSpent(usage, 'opus', 'claude-sonnet-5-6', familyOf).input_tokens).toBe(50)
   // a member's model the host did not report skips nothing: its own family's entries cannot be told apart
   expect(advisorSpent(usage, 'sonnet', '', familyOf).input_tokens).toBe(1_400)
 })
@@ -2048,19 +2048,19 @@ test('an advisor is charged apart by model id, not family: the same id is insepa
 // Seen live (2026-12-12): an Opus member's Opus advisor was logged with no word of why, and the same ids answer that
 // question on their own whether or not the host reported the usage that time.
 test('an advisor call\'s reason is the same-model one whenever the id is one the member ran on, and the host\'s otherwise', () => {
-  const opus = new Set(['claude-opus-5-5'])
-  const moved = new Set(['claude-opus-5-5', 'claude-sonnet-5-5'])
-  expect(advisorGap('claude-opus-5-5', opus, true)).toEqual({ reason: 'same model as the member', noFigure: false })
+  const opus = new Set(['claude-opus-5-6'])
+  const moved = new Set(['claude-opus-5-6', 'claude-sonnet-5-6'])
+  expect(advisorGap('claude-opus-5-6', opus, true)).toEqual({ reason: 'same model as the member', noFigure: false })
   // the overlapping case: no usage at all, and the ids still say what no upgrade can change
-  expect(advisorGap('claude-opus-5-5', opus, false)).toEqual({ reason: 'same model as the member', noFigure: false })
+  expect(advisorGap('claude-opus-5-6', opus, false)).toEqual({ reason: 'same model as the member', noFigure: false })
   // a member that changed model keeps its earlier id: the advisor on that one shares the entry all the same
-  expect(advisorGap('claude-opus-5-5', moved, true)).toEqual({ reason: 'same model as the member', noFigure: false })
-  expect(advisorGap('claude-opus-5-5', new Set(['claude-sonnet-5-5']), false)).toEqual({ reason: 'host reported none', noFigure: true })
-  expect(advisorGap('', new Set(['claude-sonnet-5-5']), false)).toEqual({ reason: 'host reported none', noFigure: true })
-  expect(advisorGap('', new Set(['claude-sonnet-5-5']), true)).toEqual({ reason: 'advisor model unknown', noFigure: true })
-  expect(advisorGap('claude-opus-5-5', new Set(), true)).toEqual({ reason: 'member model unknown', noFigure: true })
+  expect(advisorGap('claude-opus-5-6', moved, true)).toEqual({ reason: 'same model as the member', noFigure: false })
+  expect(advisorGap('claude-opus-5-6', new Set(['claude-sonnet-5-6']), false)).toEqual({ reason: 'host reported none', noFigure: true })
+  expect(advisorGap('', new Set(['claude-sonnet-5-6']), false)).toEqual({ reason: 'host reported none', noFigure: true })
+  expect(advisorGap('', new Set(['claude-sonnet-5-6']), true)).toEqual({ reason: 'advisor model unknown', noFigure: true })
+  expect(advisorGap('claude-opus-5-6', new Set(), true)).toEqual({ reason: 'member model unknown', noFigure: true })
   // the figure can be read: another known id with usage reported is charged, and says nothing of the kind
-  expect(advisorGap('claude-fable-5-2', new Set(['claude-sonnet-5-5']), true)).toBeUndefined()
+  expect(advisorGap('claude-fable-5-2', new Set(['claude-sonnet-5-6']), true)).toBeUndefined()
   expect(advisorGap('', new Set(), true)).toEqual({ reason: 'advisor model unknown', noFigure: true })
 })
 
@@ -2068,14 +2068,14 @@ test('an advisor call\'s reason is the same-model one whenever the id is one the
 // charged the member's own tokens a second time under the new one.
 test('advisor spend skips every id the member ran on, not only the one it runs on now', () => {
   const usage = [
-    { model: 'claude-opus-5-5', input_tokens: 900 },  // the member's own, before it moved to sonnet
-    { model: 'claude-sonnet-5-5', input_tokens: 1_000 },  // the member's own now
+    { model: 'claude-opus-5-6', input_tokens: 900 },  // the member's own, before it moved to sonnet
+    { model: 'claude-sonnet-5-6', input_tokens: 1_000 },  // the member's own now
     { model: 'claude-opus-5-4', input_tokens: 40 },  // the advisor, another opus id
   ]
-  const own = new Set(['claude-opus-5-5', 'claude-sonnet-5-5'])
+  const own = new Set(['claude-opus-5-6', 'claude-sonnet-5-6'])
   expect(advisorSpent(usage, 'opus', own, familyOf)).toEqual({ input_tokens: 40, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, model: 'claude-opus-5-4' })
   // the current id alone would have billed the member's earlier 900 as the advisor's
-  expect(advisorSpent(usage, 'opus', 'claude-sonnet-5-5', familyOf).input_tokens).toBe(940)
+  expect(advisorSpent(usage, 'opus', 'claude-sonnet-5-6', familyOf).input_tokens).toBe(940)
   expect(advisorSpent(usage, 'sonnet', own, familyOf).input_tokens).toBe(0)
 })
 
@@ -2349,7 +2349,7 @@ test('advisor limits remove active and deferred declarations while preserving me
   const found = { type: 'tool_result', tool_use_id: 'lookup', content: [{ type: 'tool_reference', tool_name: 'advisor' }, text] }
   const kept = { ...found, content: [text] }
   const input = {
-    model: 'claude-sonnet-5-5', tools: [read, advisor], tool_choice: choice,
+    model: 'claude-sonnet-5-6', tools: [read, advisor], tool_choice: choice,
     messages: [
       { role: 'system', content: [{ type: 'tool_addition', tool: reference }] },
       { role: 'system', content: [text, { type: 'tool_addition', tool: { type: 'tool_definition', definition: advisor } }] },
@@ -2363,15 +2363,15 @@ test('advisor limits remove active and deferred declarations while preserving me
     ],
   })
   let actual = ''
-  const rewritten = filterAdvisor(original, [], 'claude-opus-5-5', undefined, undefined, model => { actual = model })
-  expect(JSON.parse(rewritten).tools[1].model).toBe('claude-opus-5-5')
-  expect(advisorSpent([{ model: actual, input_tokens: 123 }], familyOf(actual), 'claude-sonnet-5-5', familyOf).input_tokens).toBe(123)
+  const rewritten = filterAdvisor(original, [], 'claude-opus-5-6', undefined, undefined, model => { actual = model })
+  expect(JSON.parse(rewritten).tools[1].model).toBe('claude-opus-5-6')
+  expect(advisorSpent([{ model: actual, input_tokens: 123 }], familyOf(actual), 'claude-sonnet-5-6', familyOf).input_tokens).toBe(123)
   expect(filterAdvisor(original, [], 'claude-fable-5-2')).toBe(original)
-  const strict = JSON.parse(filterAdvisor(original.replaceAll('claude-fable-5-2', 'claude-sonnet-5-5'), ['sonnet', 'haiku', 'opus', 'fable'], 'claude-opus-5-5', 'claude-sonnet-5-5'))
+  const strict = JSON.parse(filterAdvisor(original.replaceAll('claude-fable-5-2', 'claude-sonnet-5-6'), ['sonnet', 'haiku', 'opus', 'fable'], 'claude-opus-5-6', 'claude-sonnet-5-6'))
   expect(strict.tools).toEqual([read])
-  const offeredSonnet = original.replaceAll('claude-fable-5-2', 'claude-sonnet-5-5')
-  expect(JSON.parse(filterAdvisor(offeredSonnet, ['opus', 'fable'], 'claude-opus-5-5', undefined, 'medium')).tools[1].model).toBe('claude-sonnet-5-5')
-  expect(JSON.parse(filterAdvisor(original, ['opus', 'fable'], 'claude-opus-5-5', undefined, 'medium')).output_config.effort).toBe('medium')
+  const offeredSonnet = original.replaceAll('claude-fable-5-2', 'claude-sonnet-5-6')
+  expect(JSON.parse(filterAdvisor(offeredSonnet, ['opus', 'fable'], 'claude-opus-5-6', undefined, 'medium')).tools[1].model).toBe('claude-sonnet-5-6')
+  expect(JSON.parse(filterAdvisor(original, ['opus', 'fable'], 'claude-opus-5-6', undefined, 'medium')).output_config.effort).toBe('medium')
   expect(filterAdvisor(original, [])).toBe(original)
   expect(filterAdvisor(original, ['opus'])).toBe(original)
   const deferred = JSON.stringify({ messages: [input.messages[1], input.messages[2]] })
@@ -4318,9 +4318,9 @@ test('only a coordinator turn boundary refreshes or releases the pin: an open ru
 // The two ids the pin chooses between, and the advisor body Claude Code declares before a send: the one field the hook
 // edits. A model bump lands here as a failure of its own rather than passing with the old ids still written.
 const FABLE = 'claude-fable-5-2'
-const OPUS = 'claude-opus-5-5'
+const OPUS = 'claude-opus-5-6'
 const advised = (advisor: string) =>
-  JSON.stringify({ model: 'claude-sonnet-5-5', tools: [{ name: 'advisor', model: advisor }], messages: [{ role: 'user', content: 'go' }] })
+  JSON.stringify({ model: 'claude-sonnet-5-6', tools: [{ name: 'advisor', model: advisor }], messages: [{ role: 'user', content: 'go' }] })
 const advisorTool = (sent: string) => (JSON.parse(sent) as { tools?: { name?: string; model?: string }[] }).tools?.[0]
 
 test('a hard bar outranks the pinned advisor: fable=none writes it on Opus, and opus=none takes the tool away', () => {

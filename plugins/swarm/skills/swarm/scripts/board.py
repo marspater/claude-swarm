@@ -2513,7 +2513,7 @@ def readiness(members, posts):
 DEFAULTS = {"worker": ("sonnet", "medium"), "verifier": ("sonnet", "medium"), "explorer": ("haiku", "medium"),
             "investigator": ("opus", "medium"), "architect": ("opus", "high"), "designer": ("opus", "high")}
 # The newest model of each family, as hooks/models.ts (LATEST) holds it; tests/parity.json carries the one table both read.
-LATEST = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5", "fable": "claude-fable-5-2"}
+LATEST = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-6", "opus": "claude-opus-5-6", "fable": "claude-fable-5-2"}
 # Specialists read and report through the board tool. A designer is a profile that writes files, like a worker.
 READ_ONLY = {"explorer", "investigator", "architect"}
 PROFILES = {*READ_ONLY, "designer"}

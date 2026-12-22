@@ -76,7 +76,7 @@ When the run waits for you, the pane's header says so: "Ready to accept c1 · wa
 | --- | --- |
 | "at most three workers" | `max_workers=3`: a fourth worker is refused. Workers are all members except verifiers |
 | "use Fable only for architecture" | `fable=architect`: any other member on Fable is refused at registration and again at spawn |
-| "no higher than Sonnet, at most medium effort" | `opus=none fable=none max_effort=medium`. Haiku and Sonnet 5.5 members are eligible. For Sonnet 5.5 only, add `haiku=none`. The usual advisor is Opus. Under this ceiling only a host-offered Sonnet 5.5 advisor is eligible. |
+| "no higher than Sonnet, at most medium effort" | `opus=none fable=none max_effort=medium`. Haiku and Sonnet 5.6 members are eligible. For Sonnet 5.6 only, add `haiku=none`. The usual advisor is Opus. Under this ceiling only a host-offered Sonnet 5.6 advisor is eligible. |
 | "no Opus" | `opus=none`. A limit on a model also covers your session's advisor: Swarm removes a restricted advisor from outgoing Messages requests on hosts that expose them to the plugin. It checks the current limits on resumed members too |
 | "stay under two million tokens" | `budget=2000000`: when it is spent the run pauses, so no member is woken again, and the coordinator asks you what to do. A member that is mid-turn is refused its next tool call and told to end its turn, as on any pause, and no new member can be started until you raise the budget |
 

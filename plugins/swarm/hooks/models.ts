@@ -6,7 +6,7 @@ export const SWARM_AGENTS = new Set(['swarm:worker', 'swarm:verifier', 'swarm:de
 // The newest model of each family. Every Swarm member starts on one of these: a bare family name on the Agent
 // call resolves here. When a model ships, update this table and the `model:` line of each agents/*.md file.
 export const LATEST: Record<string, string> = {
-  haiku: 'claude-haiku-5-5', sonnet: 'claude-sonnet-5-5', opus: 'claude-opus-5-5', fable: 'claude-fable-5-2',
+  haiku: 'claude-haiku-5-5', sonnet: 'claude-sonnet-5-6', opus: 'claude-opus-5-6', fable: 'claude-fable-5-2',
 }
 // A family name in any case, as familyOf reads it: `Opus` is the newest opus, not a model of its own.
 export const latestOf = (model: string | undefined) => {
