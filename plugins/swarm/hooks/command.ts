@@ -1488,9 +1488,31 @@ export function scriptIndex(statementWords: readonly string[], file: string, inp
   return how === 'script' ? at : -1
 }
 
-/** Where a statement's own command starts: `rtk bypass` runs the command that follows it, with rtk's shaping off. */
+// rtk's words that run the command after them as it stands and only shape what it prints (`rtk err --help`:
+// "<COMMAND>... Command to run"), beside `bypass`.
+export const RTK_FILTERS: ReadonlySet<string> = new Set(['err', 'test', 'summary'])
+// rtk's words that are the command of that name with its own arguments (`rtk grep --help` prints grep's usage, `rtk git
+// --help` git's): with the word `rtk` gone the rest is that command. Only those: `rtk npm x` runs `npm run x`, and
+// `rtk lint`, `rtk format` and the like run tools of rtk's choosing.
+export const RTK_PROXIES: ReadonlySet<string> = new Set(['ls', 'tree', 'git', 'gh', 'grep', 'rg', 'find', 'diff', 'wc', 'curl', 'wget', 'bun', 'bunx', 'pnpm', 'cargo', 'tsc'])
+const RTK_BYPASS = 'bypass'
+// Every other word rtk keeps for a tool of its own (`rtk --help`, 0.40): what one runs, and what that writes, is not
+// read. A word that is none of rtk's runs as the command it names (`rtk xcodebuild -version`), and is read as it.
+export const RTK_OWN: ReadonlySet<string> = new Set(['read', 'smart', 'glab', 'aws', 'psql', 'json', 'deps', 'env', 'log', 'dotnet', 'docker', 'kubectl', 'oc', 'ast-grep', 'init', 'gain', 'pipeline', 'methods', 'plugins', 'tasks', 'cc-economics', 'config', 'jest', 'vitest', 'ctest', 'prisma', 'ng', 'next', 'nix', 'lint', 'prettier', 'format', 'playwright', 'npm', 'npx', 'discover', 'session', 'telemetry', 'llm-proxy', 'learn', 'run', 'proxy', 'recall', 'pipe', 'trust', 'untrust', 'help'])
+
+/**
+ * Where a statement's own command starts behind a leading rtk: after `rtk bypass`, which runs what follows with rtk's
+ * shaping off, after a filter word that names its command at once, and after `rtk` alone before a command it proxies
+ * or one that is no word of rtk's.
+ * 0 for any other form, which the readers take for a command they cannot place. Seen 2026-12-22: on a machine where
+ * every command goes through rtk, `rtk grep -nE "a|b" README.md` was refused as a hidden `verify.py checks`.
+ */
 function bypassed(words: readonly string[]): number {
-  return words.length > 2 && baseName(words[0]!) === 'rtk' && words[1] === 'bypass' ? 2 : 0
+  const sub = words[1]
+  if (words.length < 3 || sub === undefined || baseName(words[0]!) !== 'rtk') return 0
+  if (sub === RTK_BYPASS) return 2
+  if (RTK_FILTERS.has(sub)) return words[2]!.startsWith('-') ? 0 : 2
+  return RTK_OWN.has(sub) || sub.startsWith('-') ? 0 : 1
 }
 
 function launch(statementWords: readonly string[], file: string, input: string): Launch {

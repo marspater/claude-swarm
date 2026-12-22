@@ -891,8 +891,11 @@ test('rtk bypass hands the command after it to the readers, and any other rtk wo
   // the script's own index counts the two words it came behind, as a caller reading its statement words expects
   expect(scriptIndex(words('rtk bypass python3 /p/board.py /r post coordinator briefly'), 'board.py')).toBe(3)
   expect(launches(words('rtk bypass python3 /p/board.py /r approve accept'), 'board.py')).toBe('script')
-  // only `bypass` is read through: rtk's own subcommands run nothing this can place
+  // a word rtk keeps for a tool of its own runs nothing this can place
   expect(launches(words('rtk read /p/board.py'), 'board.py')).toBe('other')
+  // one it proxies, and one that is none of its own, is the command it names
+  expect(launches(words('rtk grep -n approve /p/board.py'), 'board.py')).toBeUndefined()
+  expect(launches(words('rtk python3 /p/board.py /r approve accept'), 'board.py')).toBe('script')
   expect(launches(words('rtk bypass'), 'board.py')).toBeUndefined()
   expect(launches(words('rtk bypass --help board.py'), 'board.py')).toBe('other')
   // a member reading the engine's own sources through it is no board command, and one running the board is judged
@@ -908,10 +911,24 @@ test('rtk bypass hands the command after it to the readers, and any other rtk wo
   // what stands before the wrapper stays in place, and so does rtk's own valueless option
   expect(bashWriteTargets('env T=1 rtk bypass rm -rf src', '/project').targets).toEqual(['/project/src'])
   expect(bashWriteTargets('rtk bypass --skip-env rm -rf src', '/project').targets).toEqual(['/project/src'])
-  // every other rtk word hands its line to a tool of its own: refused, never read as writing nothing
-  for (const command of ['rtk recall 3f2a', 'rtk err rm -rf src', 'rtk git rm -rf src', 'rtk frobnicate rm -rf src']) {
+  // a word rtk keeps for a tool of its own hands its line to that tool: refused, never read as writing nothing
+  for (const command of ['rtk recall 3f2a', 'rtk lint --fix src', 'rtk run -c "rm -rf src"', 'rtk err --shell sh "rm -rf src"', 'rtk -v git rm -rf src']) {
     expect([command, bashWriteTargets(command, '/project').unreadable]).toEqual([command, true])
   }
+  // a word that only shapes the output, a command rtk proxies under its own name, and a word that is none of rtk's
+  // each run the command they name: its writes are read as that command's
+  for (const command of ['rtk err rm -rf src', 'rtk git rm -rf src', 'rtk rm -rf src', 'env T=1 rtk summary rm -rf src']) {
+    expect([command, bashWriteTargets(command, '/project')]).toEqual([command, expect.objectContaining({ unreadable: false, trees: ['/project/src'] })])
+  }
+  // seen 2026-12-22, each refused to a member: reads behind rtk are reads, and no hidden `verify.py checks`
+  for (const command of [
+    'rtk grep -nE "free Apple|Manage Certificates|certificate" README.md VERIFICATION.md',
+    'rtk read README.md VERIFICATION.md AGENTS.md; security find-identity -v -p codesigning; rtk xcodebuild -version; bun -v',
+    'rtk ls "Shared (App)" "macOS (App)"; rtk read macOS*/*.entitlements',
+  ]) expect([command, bashWriteTargets(command, '/project').unreadable, runsVerifyChecks(command)]).toEqual([command, false, false])
+  // behind rtk a hidden engine call is still one
+  expect(runsVerifyChecks('rtk python3 /p/verify.py /r /p checks')).toBe(true)
+  expect(runsBoardApprove('rtk err python3 /p/board.py /r approve accept')).toBe(true)
   // an option where the command should stand may take it as its value, so the words it runs are not readable
   expect(bashWriteTargets('rtk bypass -e rm -rf src', '/project').unreadable).toBe(true)
   // rtk's own help runs nothing, and neither does a wrapper that names no command
