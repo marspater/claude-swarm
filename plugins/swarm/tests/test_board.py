@@ -4037,9 +4037,14 @@ class BoardRegressions(unittest.TestCase):
         out = json.loads(run(self.swarm, "stats", "--json"))
         mine = next(r for r in out["runs"] if r["name"] == os.path.basename(d))
         assert mine["causes"] == {"unit": 1, "unknown": 2}, mine["causes"]
-        assert mine["turns"] == {"decided": 2, "relayed": 1, "noop": 1, "by_wake": {
-            "post": {"decided": 1, "relayed": 1, "noop": 0}, "user": {"decided": 0, "relayed": 0, "noop": 1},
-            "unknown": {"decided": 1, "relayed": 0, "noop": 0}}}, mine["turns"]
+        assert mine["turns"] == {
+            "decided": 2, "relayed": 1, "noop": 1, "turns": 4, "tokens": 40, "tokens_per_turn": 10,
+            "by_wake": {
+                "post": {"decided": 1, "relayed": 1, "noop": 0, "turns": 2, "tokens": 20, "tokens_per_turn": 10},
+                "user": {"decided": 0, "relayed": 0, "noop": 1, "turns": 1, "tokens": 10, "tokens_per_turn": 10},
+                "unknown": {"decided": 1, "relayed": 0, "noop": 0, "turns": 1, "tokens": 10, "tokens_per_turn": 10}},
+            "action_sets": [{"calls": [], "turns": 4, "tokens": 40}],
+            "work_sets": [{"calls": [], "turns": 4, "tokens": 40}]}, mine["turns"]
         assert mine["candidates"] == 3, mine
         assert mine["verifier_starts"] == 2, mine
         assert mine["ready_to_verdict_seconds"] == [60, 20, 30, 50], mine
@@ -4054,7 +4059,9 @@ class BoardRegressions(unittest.TestCase):
         empty = next(r for r in out["runs"] if r["name"] == os.path.basename(bare))
         assert (empty["causes"], empty["candidates"], empty["verifier_starts"], empty["ready_to_verdict_seconds"],
                 empty["replaced"], empty["widened"]) == ({}, 0, 0, [], 0, 0), empty
-        assert empty["turns"] == {"decided": 0, "relayed": 0, "noop": 0, "by_wake": {}}, empty
+        assert empty["turns"] == {
+            "decided": 0, "relayed": 0, "noop": 0, "turns": 0, "tokens": 0, "tokens_per_turn": None,
+            "by_wake": {}, "action_sets": [], "work_sets": []}, empty
         assert {"detached_checks": "on", "gate": "off"}.items() <= empty["policy"].items(), empty  # what init writes from 0.5.1 on
         assert empty["check_failures"] == {}, empty
         assert empty["verifier_starts_saved"] == 0, empty
@@ -4062,6 +4069,87 @@ class BoardRegressions(unittest.TestCase):
         old = next(r for r in out["runs"] if r["name"] == os.path.basename(legacy_run))
         assert {"detached_checks": "off", "wake_on_ready": "on"}.items() <= old["policy"].items(), old
         assert "tokens by wake cause" in run(self.swarm, "stats")  # the table still prints
+
+    def test_stats_turn_ledger_groups_action_and_work_sets_by_wake(self):
+        d = self.init_run("ledger")
+        events = [
+            {"outcome": "decided", "wake": "user", "charged": 100,
+             "actions": {"board read": 1, "Agent": 1, "board post": 1}},
+            {"outcome": "noop", "wake": "user", "charged": 200, "actions": {"board status": 1}},
+            {"outcome": "decided", "wake": "unread", "charged": 300, "actions": {"board grant": 1, "board read": 2}},
+            {"outcome": "noop", "wake": "unread", "charged": 400, "actions": {"board read": 3, "board show": 1}},
+            {"outcome": "relayed", "wake": "idle", "charged": 500},  # an older log: no `actions`
+            {"outcome": "maybe", "wake": "user", "charged": 999, "actions": {"board post": 1}},  # not an outcome
+        ]
+        for n, line in enumerate(events):
+            run(d, "event", "coordinator-turn", json.dumps({"turn": str(n), **line}))
+        out = json.loads(run(self.swarm, "stats", "--json"))
+        mine = next(row for row in out["runs"] if row["name"] == os.path.basename(d))
+        assert (mine["turns"]["decided"], mine["turns"]["relayed"], mine["turns"]["noop"]) == (2, 1, 2), mine["turns"]
+        assert (mine["turns"]["turns"], mine["turns"]["tokens"], mine["turns"]["tokens_per_turn"]) == (5, 1500, 300), mine["turns"]
+        assert mine["turns"]["by_wake"] == {
+            "user": {"decided": 1, "relayed": 0, "noop": 1, "turns": 2, "tokens": 300, "tokens_per_turn": 150},
+            "unread": {"decided": 1, "relayed": 0, "noop": 1, "turns": 2, "tokens": 700, "tokens_per_turn": 350},
+            "idle": {"decided": 0, "relayed": 1, "noop": 0, "turns": 1, "tokens": 500, "tokens_per_turn": 500},
+        }, mine["turns"]["by_wake"]
+        assert mine["turns"]["action_sets"] == [
+            {"calls": [], "turns": 1, "tokens": 500},
+            {"calls": ["board read", "board show"], "turns": 1, "tokens": 400},
+            {"calls": ["board grant", "board read"], "turns": 1, "tokens": 300},
+            {"calls": ["board status"], "turns": 1, "tokens": 200},
+            {"calls": ["Agent", "board post", "board read"], "turns": 1, "tokens": 100},
+        ], mine["turns"]["action_sets"]
+        assert mine["turns"]["work_sets"] == [
+            {"calls": [], "turns": 3, "tokens": 1100},
+            {"calls": ["board grant"], "turns": 1, "tokens": 300},
+            {"calls": ["Agent", "board post"], "turns": 1, "tokens": 100},
+        ], mine["turns"]["work_sets"]
+        for field in ("action_sets", "work_sets"):
+            assert sum(one["turns"] for one in mine["turns"][field]) == mine["turns"]["turns"], (field, mine["turns"])
+            assert sum(one["tokens"] for one in mine["turns"][field]) == mine["turns"]["tokens"], (field, mine["turns"])
+        assert out["turns"]["turns"] == 5 and out["turns"]["tokens"] == 1500, out["turns"]
+        assert out["turns"]["work_sets"] == mine["turns"]["work_sets"], out["turns"]
+        text = run(self.swarm, "stats")
+        assert "coordinator turns: 5 turns, 1,500 tokens (decided 2, relayed 1, noop 2)" in text, text
+        assert "by wake:" in text and "work sets (calls besides board reads):" in text, text
+        assert "Agent, board post" in text, text
+        assert "limit budget changes: 0" in text, text
+
+    def test_stats_compaction_floors_budget_changes_and_first_step_context(self):
+        d = self.init_run("figures")
+        for name, extra in (("w", ["id=agent-w"]), ("w2", ["id=agent-w2"]),
+                            ("i", ["profile=investigator", "id=agent-i"]), ("v", ["role=verifier", "id=agent-v"])):
+            run(d, "member", name, *extra)
+        def key(name):
+            return hashlib.sha256(("swarm-agent:" + name).encode()).hexdigest()
+        def step(n, name, held):
+            run(d, "account", "%064x" % n, key(name), "100", "user:10,90,0,0,%d" % held, "claude-opus-5-6")
+        step(1, "agent-w", 20000)
+        step(2, "agent-w", 99999)  # not a first step
+        step(3, "agent-w2", 24000)
+        step(4, "agent-v", 18000)
+        step(5, "agent-i", 30000)
+        run(d, "event", "compaction", json.dumps({"stage": "owed", "held": 170000, "floor": 60000}))
+        run(d, "event", "compaction", json.dumps({"stage": "done"}))
+        run(d, "event", "compaction", json.dumps({"stage": "not-owed", "why": "would free too little", "floor": 60000}))
+        run(d, "event", "compaction", json.dumps({"stage": "owed", "held": 175000, "floor": 62000}))
+        run(d, "limit", "budget=1000")
+        run(d, "limit", "--raise", "budget=2000")
+        run(d, "limit", "member_budget=500")  # a member cap, not the run's budget
+        run(d, "limit", "fable=none")  # not a budget change
+        run(d, "limit", "--raise", "budget=")  # clearing the budget is a budget change too
+        st = json.loads(run(self.swarm, "stats", "--json"))["runs"][0]
+        assert st["first_step_context"] == [
+            {"kind": "investigator", "members": 1, "median": 30000, "min": 30000, "max": 30000},
+            {"kind": "verifier", "members": 1, "median": 18000, "min": 18000, "max": 18000},
+            {"kind": "worker", "members": 2, "median": 22000, "min": 20000, "max": 24000},
+        ], st["first_step_context"]
+        assert st["compaction_floors"] == [60000, 62000], st["compaction_floors"]
+        assert st["budget_changes"] == 3, st["budget_changes"]
+        text = run(self.swarm, "stats")
+        assert "coordinator turns: 0 turns, 0 tokens (decided 0, relayed 0, noop 0)" in text, text
+        assert "compaction floors:" in text and "60,000, 62,000" in text, text
+        assert "limit budget changes: 3" in text and "first-step context by kind (tokens):" in text, text
 
     def test_an_archived_run_still_exports_into_its_project(self):
         # prune moves a run to PROJECT/.swarm/archive/RUN: the project once read as PROJECT/.swarm, refusing PROJECT/x.md.

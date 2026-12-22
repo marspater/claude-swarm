@@ -294,6 +294,8 @@ def model_lines(log, members, keys, ran, cell):
 
 
 TURN_OUTCOMES = ("decided", "relayed", "noop")  # a `coordinator-turn` event's, as the hooks decide it from its tool calls
+# Board calls that only read the run: a turn's `work_sets` leave them out, as section 3.1 of the plan groups turns.
+TURN_READS = frozenset("board " + action for action in ("read", "show", "status", "attention", "plan"))
 
 
 def stamp_of(text):
@@ -303,15 +305,101 @@ def stamp_of(text):
     return None
 
 
+def median_of(values):
+    """The median of VALUES, or None when it is empty; halves divide evenly to an int and otherwise stay exact."""
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    total = ordered[mid - 1] + ordered[mid]
+    return total // 2 if total % 2 == 0 else total / 2
+
+
 def turn_outcomes(log):
-    """What the coordinator's turns did, in all and by the wake that started each: their `coordinator-turn` events."""
-    turns = {**dict.fromkeys(TURN_OUTCOMES, 0), "by_wake": {}}
+    """What the coordinator's turns did, in all and by the wake that started each: their `coordinator-turn` events.
+
+    Each turn's `charged` tokens and its `actions` (the calls that ran) are grouped into exact `action_sets` and into
+    `work_sets` with the board reads left out. A turn without `actions` is grouped under the empty set.
+    """
+    turns = {**dict.fromkeys(TURN_OUTCOMES, 0), "turns": 0, "tokens": 0, "tokens_per_turn": None, "by_wake": {},
+             "action_sets": {}, "work_sets": {}}
+    tokens = []
+    by_wake_tokens = {}
     for entry in log:
-        if entry["kind"] == "coordinator-turn" and entry.get("outcome") in TURN_OUTCOMES:
-            turns[entry["outcome"]] += 1
-            wake = turns["by_wake"].setdefault(str(entry.get("wake") or "unknown"), dict.fromkeys(TURN_OUTCOMES, 0))
-            wake[entry["outcome"]] += 1
+        if entry["kind"] != "coordinator-turn" or entry.get("outcome") not in TURN_OUTCOMES:
+            continue
+        outcome = entry["outcome"]
+        charged = entry.get("charged") if type(entry.get("charged")) is int else 0
+        turns[outcome] += 1
+        turns["turns"] += 1
+        turns["tokens"] += charged
+        tokens.append(charged)
+        wake_name = str(entry.get("wake") or "unknown")
+        wake = turns["by_wake"].setdefault(wake_name, {**dict.fromkeys(TURN_OUTCOMES, 0), "turns": 0, "tokens": 0,
+                                                       "tokens_per_turn": None})
+        wake[outcome] += 1
+        wake["turns"] += 1
+        wake["tokens"] += charged
+        by_wake_tokens.setdefault(wake_name, []).append(charged)
+        raw = entry.get("actions")
+        calls = tuple(sorted(raw)) if isinstance(raw, dict) else ()
+        work = tuple(call for call in calls if call not in TURN_READS)
+        for field, key in (("action_sets", calls), ("work_sets", work)):
+            got = turns[field].setdefault(key, {"turns": 0, "tokens": 0})
+            got["turns"] += 1
+            got["tokens"] += charged
+    turns["tokens_per_turn"] = median_of(tokens)
+    for wake_name, wake in turns["by_wake"].items():
+        wake["tokens_per_turn"] = median_of(by_wake_tokens[wake_name])
+    for field in ("action_sets", "work_sets"):
+        turns[field] = [{"calls": list(key), "turns": got["turns"], "tokens": got["tokens"]}
+                        for key, got in sorted(turns[field].items(),
+                                               key=lambda item: (-item[1]["turns"], -item[1]["tokens"], item[0]))]
     return turns
+
+
+def first_step_context(members, log):
+    """Each member's held context at its first step, grouped by kind: count, median, min and max."""
+    by_kind = {}
+    for name, ev, gap, first in member_steps(members, log):
+        if not first or type(ev.get("held")) is not int:
+            continue
+        kind = COORDINATOR if name == COORDINATOR else kind_of(members[name])
+        by_kind.setdefault(kind, []).append(ev["held"])
+    return [{"kind": kind, "members": len(values), "median": median_of(values), "min": min(values), "max": max(values)}
+            for kind, values in sorted(by_kind.items())]
+
+
+def compaction_floors(log):
+    """The floors logged on compaction decisions (0.8.0), in log order, with a repeat beside itself counted once."""
+    floors = []
+    for entry in log:
+        if entry.get("kind") != "compaction" or type(entry.get("floor")) is not int:
+            continue
+        if not floors or floors[-1] != entry["floor"]:
+            floors.append(entry["floor"])
+    return floors
+
+
+def budget_changes(log):
+    """How many `limit` commands changed the run's budget or its envelope (`budget=` / `budget_envelope=`, clearing too)."""
+    changes = 0
+    for entry in log:
+        if entry.get("kind") != "command" or entry.get("command") != "limit":
+            continue
+        args = entry.get("args")
+        if not isinstance(args, list):
+            continue
+        for arg in args:
+            if not isinstance(arg, str) or "=" not in arg:
+                continue
+            key, _, _value = arg.partition("=")
+            if key in {"budget", "budget_envelope"}:
+                changes += 1
+                break
+    return changes
 
 
 def finding_causes(posts):
@@ -624,6 +712,8 @@ def run_stats(path):
                   for e in log if e["kind"] in {"step", "wake"}],
         "causes": finding_causes(posts), "turns": turn_outcomes(log), "candidates": candidate_count(path),
         "verifier_starts": verifier_starts(members), "ready_to_verdict_seconds": ready_waits(posts),
+        "first_step_context": first_step_context(members, log), "compaction_floors": compaction_floors(log),
+        "budget_changes": budget_changes(log),
         # `replace` marks the member it retires; a restart on a new agent (`spent_as`) is no replacement.
         "replaced": sum(1 for m in members.values() if m.get("replaced_by")),
         "widened": sum(1 for e in log if (e["kind"] == "command" and e.get("widened") is True) or e["kind"] == "grant"),
@@ -778,6 +868,42 @@ def printed(heads, rows):
         print("  ".join(cell.ljust(width) for cell, width in zip(line, widths)).rstrip())
 
 
+def merged_turns(rows):
+    """Turn ledgers of ROWS summed across runs: outcomes, tokens and exact action/work sets. `tokens_per_turn` stays on
+    each run, since a median across runs is not a sum."""
+    merged = {**dict.fromkeys(TURN_OUTCOMES, 0), "turns": 0, "tokens": 0, "by_wake": {}, "action_sets": {}, "work_sets": {}}
+    for row in rows:
+        turns = row.get("turns") if isinstance(row.get("turns"), dict) else None
+        if not turns:
+            continue
+        for outcome in TURN_OUTCOMES:
+            merged[outcome] += turns.get(outcome, 0) if type(turns.get(outcome)) is int else 0
+        for field in ("turns", "tokens"):
+            merged[field] += turns.get(field, 0) if type(turns.get(field)) is int else 0
+        by_wake = turns.get("by_wake") if isinstance(turns.get("by_wake"), dict) else {}
+        for wake_name, wake in by_wake.items():
+            if not isinstance(wake, dict):
+                continue
+            got = merged["by_wake"].setdefault(wake_name, {**dict.fromkeys(TURN_OUTCOMES, 0), "turns": 0, "tokens": 0})
+            for outcome in TURN_OUTCOMES:
+                got[outcome] += wake.get(outcome, 0) if type(wake.get(outcome)) is int else 0
+            for field in ("turns", "tokens"):
+                got[field] += wake.get(field, 0) if type(wake.get(field)) is int else 0
+        for field in ("action_sets", "work_sets"):
+            for entry in turns.get(field) or []:
+                if not isinstance(entry, dict):
+                    continue
+                calls = tuple(entry.get("calls") or ())
+                got = merged[field].setdefault(calls, {"turns": 0, "tokens": 0})
+                got["turns"] += entry.get("turns", 0) if type(entry.get("turns")) is int else 0
+                got["tokens"] += entry.get("tokens", 0) if type(entry.get("tokens")) is int else 0
+    for field in ("action_sets", "work_sets"):
+        merged[field] = [{"calls": list(calls), "turns": got["turns"], "tokens": got["tokens"]}
+                         for calls, got in sorted(merged[field].items(),
+                                                  key=lambda item: (-item[1]["turns"], -item[1]["tokens"], item[0]))]
+    return merged
+
+
 def stats(root, args):
     """`stats`: a row per run of the project's .swarm folder, archived runs included, newest first. Reads only."""
     limits = [a.partition("=")[2] for a in args if re.fullmatch(r"--runs=[1-9][0-9]{0,5}", a)]
@@ -832,7 +958,8 @@ def stats(root, args):
               "gap": round(sum(gap * n for gap, n in got["gaps"]) / sum(n for _, n in got["gaps"])) if got["gaps"] else None}
              for band, got in sorted(cold.items(), key=lambda item: int(item[0].split("-")[0].rstrip("K+")))]
     result = {"runs": rows, "wake_causes": causes, "coordinator_steps": sum(r.get("coordinator_steps", 0) for r in rows),
-              "tools_by_role": tools_by_role, "cold_steps": bands, "peak_held": peak_held_share(ledgers)}
+              "turns": merged_turns(rows), "tools_by_role": tools_by_role, "cold_steps": bands,
+              "peak_held": peak_held_share(ledgers)}
     if "--json" in args:
         print(json.dumps(result, indent=1))
         return
@@ -883,3 +1010,43 @@ def stats(root, args):
     for cause, got in sorted(causes.items(), key=lambda item: -item[1]["tokens"]):
         print("  %-16s %5d steps %14s tokens %5d wakes" % (cause, got["steps"], f"{got['tokens']:,}", got["wakes"]))
     print("coordinator steps: %d" % result["coordinator_steps"])
+    turns = result["turns"]
+    print("\ncoordinator turns: %d turns, %s tokens (decided %d, relayed %d, noop %d)"
+          % (turns["turns"], f"{turns['tokens']:,}", turns["decided"], turns["relayed"], turns["noop"]))
+    if turns["turns"]:
+        turn_rows = [row for row in rows if isinstance(row.get("turns"), dict) and row["turns"].get("turns")]
+        printed(("run", "turns", "decided", "relayed", "noop", "tokens", "median tokens/turn"),
+                ([[row["name"], str(row["turns"]["turns"]), str(row["turns"]["decided"]),
+                   str(row["turns"]["relayed"]), str(row["turns"]["noop"]), f"{row['turns']['tokens']:,}",
+                   "-" if row["turns"]["tokens_per_turn"] is None else f"{row['turns']['tokens_per_turn']:,}"]
+                  for row in turn_rows]))
+        print("by wake:")
+        printed(("wake", "turns", "tokens"),
+                ([[wake, str(got["turns"]), f"{got['tokens']:,}"]
+                  for wake, got in sorted(turns["by_wake"].items(), key=lambda item: (-item[1]["tokens"], item[0]))]))
+        if turns["work_sets"]:
+            print("work sets (calls besides board reads):")
+            printed(("work set", "turns", "tokens"),
+                    ([[", ".join(one["calls"]) or "(no calls)", str(one["turns"]), f"{one['tokens']:,}"]
+                      for one in turns["work_sets"][:12]]))
+    floors = [(row["name"], row["compaction_floors"]) for row in rows if row.get("compaction_floors")]
+    if floors:
+        print("compaction floors:")
+        printed(("run", "floor after compaction (tokens)"),
+                ([[name, ", ".join(f"{value:,}" for value in values)] for name, values in floors]))
+    changes = sum(row.get("budget_changes", 0) for row in rows if type(row.get("budget_changes")) is int)
+    print("limit budget changes: %d" % changes)
+    first_steps = [(row["name"], one) for row in rows for one in row.get("first_step_context") or []]
+    if first_steps:
+        print("first-step context by kind (tokens):")
+        printed(("run", "kind", "members", "median", "min", "max"),
+                ([[run, one["kind"], str(one["members"]), f"{one['median']:,}", f"{one['min']:,}", f"{one['max']:,}"]
+                  for run, one in first_steps]))
+    if result["tools_by_role"]:
+        print("\ntools by role (calls/bytes):")
+        printed(("role", "steps", "with tools", "without tools", "tools"),
+                ([[role, str(bucket.get("steps_with_tools", 0) + bucket.get("steps_without_tools", 0)),
+                   str(bucket.get("steps_with_tools", 0)), str(bucket.get("steps_without_tools", 0)),
+                   ", ".join(f"{name} {counts.get('calls', 0)}/{counts.get('bytes', 0):,} B"
+                             for name, counts in (bucket.get("tools") or {}).items()) or "-"]
+                  for role, bucket in sorted(result["tools_by_role"].items())]))
