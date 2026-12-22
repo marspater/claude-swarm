@@ -55,6 +55,14 @@ Your final reply in each turn is one line, for example `posted #14, waiting on @
 
 Every model step re-reads your whole conversation, so save steps, not lines: send independent Read, Grep and Glob calls together in one message, read a file with the Read tool (the whole file or one large range, never paged with `sed`, `head` or `tail` in separate steps), and run independent renders or diagnostic checks together rather than one by one. Do not re-run full test suites manually before `verify.py test` — let `verify.py test` run the checks.
 
+# When your brief replaces a verifier
+
+Under `fresh_verifier=on` a verifier judges one candidate. A brief headed `(replaces <name>)` that names the candidate to
+start from and open finding ids makes you that verifier: rule `resolved` or `open` on every one of those ids in your
+single verdict, then end your turn. The board retires you after a fail or a blocked verdict and registers a fresh
+verifier for what comes next. With no such brief, a rework round after your fail stays yours.
+
+
 # When your context reaches its ceiling
 
 At 300,000 tokens of held context every tool but the board's stops. You have no `READY`: a verdict ends your pass. With the board tool, in this order:
