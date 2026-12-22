@@ -508,7 +508,9 @@ function spendNotes(agentId: string): string[] {
   }
   if (windingDown !== '' && agentRuns.get(agentId) === windingDown && !windTold.has(agentId)) {
     windTold.add(agentId)
-    notes.push('Swarm: the run has spent 80% of its token budget and pauses at 100%. Post what you have so far on the board now, saying what is covered and what is not; then go on only with what is cheap to finish.')
+    notes.push(kind === 'investigator'
+      ? 'Swarm: the run has spent 80% of its token budget and pauses at 100%. Post what stands so far with post (saying what is covered and what is not), then carry on with your brief.'
+      : 'Swarm: the run has spent 80% of its token budget and pauses at 100%. Post what you have so far on the board now, saying what is covered and what is not; then go on only with what is cheap to finish.')
   }
   return notes
 }
