@@ -7021,7 +7021,7 @@ class PieceHandover(unittest.TestCase):
         """@w's READY left nothing over and its candidate was accepted: the roster says so as `verify accept` does."""
         run(d, "ready", "w", "--uncovered=[]", stdin="done")
         state = saved(d)
-        state["accepted_seq"] = len(board_posts(d))
+        state["accepted_seq"] = state["members"]["w"]["last_landed_seq"] = len(board_posts(d))
         with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
             json.dump(state, f)
 
@@ -7105,14 +7105,15 @@ class PieceHandover(unittest.TestCase):
         assert due(verifier, role="verifier") == "" and due(verifier, role="verifier", **cold) == "cold"
         # heavy and warm: only a writer whose newest READY is accepted, at the READY figure or over it
         ready_at = next(post["seq"] for post in covered if post.get("kind") == "ready")
-        accepted = {"accepted_seq": ready_at}
-        assert due(covered, top=accepted) == "heavy" and due(covered, top=accepted, held=125_000) == "heavy"
-        assert due(covered, top=accepted, **cold) == "heavy"
+        accepted = {"last_landed_seq": ready_at}
+        assert due(covered, **accepted) == "heavy" and due(covered, **accepted, held=125_000) == "heavy"
+        assert due(covered, **accepted, **cold) == "heavy"
         again = [*covered, {**covered[ready_at - 1], "seq": len(covered) + 1}]  # a READY since, in no accepted candidate
         light = {
-            "under the READY figure": due(covered, top=accepted, held=124_999), "accepted before its READY": due(covered, top={"accepted_seq": ready_at - 1}),
-            "only told something": due([*finished, later[-1]], top=accepted), "a READY since": due(again, top=accepted),
-            "a verifier": due(verifier, top=accepted, role="verifier"), "policy off": due(covered, top=accepted, policy={"auto_handover": "off"}),
+            "under the READY figure": due(covered, **accepted, held=124_999), "accepted before its READY": due(covered, last_landed_seq=ready_at - 1),
+            "accepted without it, or by an older version": due(covered, top={"accepted_seq": len(covered)}),
+            "only told something": due([*finished, later[-1]], **accepted), "a READY since": due(again, **accepted),
+            "a verifier": due(verifier, **accepted, role="verifier"), "policy off": due(covered, **accepted, policy={"auto_handover": "off"}),
         }
         assert not any(light.values()), {why: said for why, said in light.items() if said}
 
@@ -12831,10 +12832,68 @@ class FreshVerifier(unittest.TestCase):
     def test_a_released_slot_given_other_work_waits_for_that_works_dependencies(self):
         members = {"u": {"role": "worker"}, "x": {"role": "worker", "start_now": "1", "depends": "u", "id": ""}}
         posts = [{"seq": 1, "agent": "coordinator", "to": ["x"], "text": "@x BRIEF", "brief": "x"}]
-        from board.posts import runnable
+        runnable = board_module().posts.runnable
         as_worker = runnable("x", members, posts, set())
         members["x"]["role"] = "verifier"
         assert (as_worker, runnable("x", members, posts, set())) == (False, True)
+
+    def test_a_released_verifier_given_other_work_is_released_no_more(self):
+        d, project = self._fresh()
+        fail(d, "v", ["w"], "the retry sends two fetches")
+        run(d, "post", "coordinator", "--brief=v-2", stdin="@v-2 BRIEF\nF1 is no defect: check it and rule it resolved")
+        run(d, "member", "v-2", "effort=high")  # the same work
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+        run(d, "member", "v-2", "owns=the parser")  # @w, which it now waits for as any verifier does, is not READY
+        assert "start_now" not in saved(d)["members"]["v-2"], saved(d)["members"]["v-2"]
+        assert self._unstarted(d) == [], self._unstarted(d)
+
+    def test_a_held_successor_given_other_work_is_not_released_by_the_brief_for_it(self):
+        d, project = self._fresh()
+        fail(d, "v", ["w"], "the retry sends two fetches")
+        run(d, "member", "v-2", "owns=the parser")  # before any release: it waits for the next candidate still
+        run(d, "post", "coordinator", "--brief=v-2", stdin="@v-2 BRIEF\nCheck the parser")
+        run(d, "status")
+        assert "start_now" not in saved(d)["members"]["v-2"], saved(d)["members"]["v-2"]
+        assert self._unstarted(d) == [], self._unstarted(d)
+        run(d, "ready", "w", answers(F1=("fixed", "retry.py:4 dedupes")), stdin="fixed")
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+
+    def _blocked_early(self, **record):
+        """A blocked verdict on a partial candidate of @w, given while @late has not reported."""
+        d, project = self._fresh()
+        run(d, "member", "late", "id=l1")
+        seq = next(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
+        put_table(d, {"candidate": "c1", "path": project, "mode": "shared", "digest": "0" * 64, "partial": True,
+                      "members": ["w"], "inputs": {"w": [seq, None]}, "detached": False, **record})
+        verdict(d, "v", "blocked", candidate="c1", note="the simulator would not boot")
+        return d, project
+
+    def test_a_blocked_verdict_on_a_partial_candidate_starts_the_successor_before_every_worker_is_ready(self):
+        d, project = self._blocked_early()
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+        # A second blocked verdict passes the same release on, not a lasting one.
+        run(d, "member", "v-2", "id=v2")
+        verdict(d, "v-2", "blocked", candidate="c1", note="still would not boot")
+        assert [i["member"] for i in self._unstarted(d)] == ["v-3"], self._unstarted(d)
+        # Reworked, the candidate stands no more: the slot waits for the team, as any verifier does.
+        run(d, "revise", "w", "one more case")
+        run(d, "status")
+        assert self._unstarted(d) == [], self._unstarted(d)
+        run(d, "ready", "w", stdin="done")
+        assert self._unstarted(d) == [], self._unstarted(d)  # @late is still at work
+        run(d, "ready", "late", stdin="done")
+        assert [i["member"] for i in self._unstarted(d)] == ["v-3"], self._unstarted(d)
+
+    def test_a_successor_released_onto_the_candidate_still_waits_for_its_checks(self):
+        d, project = self._blocked_early(detached=True, check={"state": "running"})
+        assert self._unstarted(d) == [], self._unstarted(d)
+        put_table(d, {**table(d), "check": {"state": "green"}})
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+
+    def test_a_blocked_successor_given_other_work_is_not_released_onto_the_old_candidate(self):
+        d, project = self._blocked_early()
+        run(d, "member", "v-2", "owns=the parser")
+        assert self._unstarted(d) == [], self._unstarted(d)
 
     def test_a_blocked_verdict_passes_an_early_release_on_to_the_successor(self):
         d, project = self._fresh()

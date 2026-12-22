@@ -27,6 +27,14 @@ def actionable_candidate(table):
     return None
 
 
+def candidate_stands(table: "dict | None", ready: dict) -> bool:
+    """Whether the candidate on the table, a partial one included, is unaccepted and every report it holds still counts,
+    by READY, what `readiness` finds."""
+    return (isinstance(table, dict) and not table.get("accepted") and isinstance(table.get("inputs"), dict)
+            and all(isinstance(seen, list) and seen and ready.get(name, {}).get("seq") == seen[0]
+                    for name, seen in table["inputs"].items()))
+
+
 # verify.py's refusal while another verification action holds the checkout, and how long a waiter waits it out.
 BUSY = "another verification action is already running"
 

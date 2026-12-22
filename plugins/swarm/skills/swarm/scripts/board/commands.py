@@ -54,7 +54,7 @@ run has its own folder. A run folder holds board.jsonl, one {"seq","agent","text
 per line (a coordinator's brief adds "brief", the member it is for, from 0.4.13 on; every post of 0.4.12 on
 "ask", and "re" when it answers posts; a member's closing report "handback": true), and members.json: {"title","closed","killed","binding","limits","usage","accepted_seq","pending_post","members":{name:{role,group,model,id,
 last_read_seq,last_nudged_seq,wake_claim,told,killed,replaced_by,retired_at,stood,after,budget,paused,synced_deps,start,tested,
-delivered,clipped,generation,last_step_at,room_told,predecessor_commit,handed_over}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
+delivered,clipped,generation,last_step_at,room_told,predecessor_commit,handed_over,last_landed_seq,start_on}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
 `read` has shown it in full ("clipped" those it could show only in part); "ceiling" marks a member whose context
 reached its stop (context_stop), and "why" says why a member was retired. "generation" is how many replacements back a member is: 0
@@ -62,7 +62,9 @@ for one started under its own name, and one more for each `replace` that made it
 has none, and reads as 0). "last_step_at" is the UTC epoch second of the member's last charged step, which tells a wake
 that found its prompt cache warm from one that found it cold. "room_told" marks an investigator whose `ready` was refused once
 for leaving part of its brief out far below every bound (ROOM_SHARE). "predecessor_commit" is the commit a successor builds on, and
-"handed_over" on a retired member why the engine itself replaced it (`handover_due`). A run's "policy" {"detached_checks": "on"|"off", "compact_at": TOKENS|"", ...} says where the plan's checks run (no policy, as before 0.5.0, is off),
+"handed_over" on a retired member why the engine itself replaced it (`handover_due`). "last_landed_seq" is the READY of the
+member's that the last accepted candidate to hold it held, and "start_on" the candidate a blocked verdict's successor is
+released onto for as long as it stands. A run's "policy" {"detached_checks": "on"|"off", "compact_at": TOKENS|"", ...} says where the plan's checks run (no policy, as before 0.5.0, is off),
 a candidate's "check" in verification.json is their outcome). A run's "killed" is the reason `kill` closed it, and
 "partial" {"reason","gaps":[[name,seq]]} what `close --partial` closed it with. A verdict records "outcome", "candidate",
 "rejects", "raised" [{id,evidence,revision,cause}], "rulings" {id: resolved|open}, "findings" (the ids it gave), and a fail "survived"
@@ -96,7 +98,7 @@ from .budget import (
 )
 from .candidate import (
     BUSY, CHECKS_RUNNING, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_PASSED, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX,
-    JSON_EXT, LIVE_CHECK, NO_RECOVERY, RERUNNABLE, ROUTE_WHY, UNPOSTED, check_of, detached_for, gate_file,
+    JSON_EXT, LIVE_CHECK, NO_RECOVERY, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
     gate_running_record, gate_waiter_running, gated_ready, held_verifiers, holding, open_gates, queued_check,
     ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured, stale_candidate_refusal,
     stale_pass, start_note, superseded_checks, table_of, verified_pass, void_pass, waiter_running, waiting_verifiers,
@@ -958,10 +960,14 @@ def main(argv):
                 # A fail rejected work nobody has reworked yet. A blocked verdict rejected none: the candidate on the
                 # table is still the one to test, so its successor starts on it as soon as its checks allow.
                 entry["after_candidate"] = after
-            elif members[old].get("start_now") == "1":
+            elif members[old].get("start_now") == "1" and "start_on" not in members[old]:
                 # The coordinator released the retired one onto the candidate that stands, and a blocked verdict
                 # rejected nothing: its successor is released onto it too, whoever is ready.
                 entry["start_now"] = "1"
+            elif after:
+                # Released onto it while it stands (`hold_checks`): one that holds only some of the workers was reviewed
+                # before the rest were ready, and is to be again.
+                entry["start_on"] = after
             members[new] = entry
             members[old]["killed"] = "1"
             members[old]["replaced_by"] = new
@@ -2133,6 +2139,9 @@ def main(argv):
                 print(f"note: @{name} has model=inherit, which cannot be checked against family limits here", file=sys.stderr)
             if not created and not member.get("killed") and assignment_scope(previous) != assignment_scope(member):
                 member["assigned_at"] = len(posts)  # what it reported before is the old assignment's: see `assigned`
+                # Its release onto the old work, or its wait for one: the new work has its own to wait for.
+                for release in ("start_now", "start_on", "after_candidate", "after_brief"):
+                    member.pop(release, None)
             if (not member.get("killed") and assignment_scope(previous) != assignment_scope(member)
                     and latest_reports(posts).get(name, {}).get("kind") in {"ready", "finding"}):
                 recipients = [name] + [n for n, entry in team_of(members).items() if n != name and (
@@ -3997,9 +4006,7 @@ def main(argv):
                         candidate = json.load(f)
                 except (OSError, ValueError):
                     candidate = None
-                live = (isinstance(candidate, dict) and not candidate.get("accepted") and isinstance(candidate.get("inputs"), dict)
-                        and all(isinstance(seen, list) and seen and ready.get(n, {}).get("seq") == seen[0]
-                                for n, seen in candidate["inputs"].items()))
+                live = candidate_stands(candidate, ready)
 
                 def reviewing(name):  # answered only by a verdict after the latest request: a re-test is asked anew
                     tested = str(candidate.get("candidate")) if live else None

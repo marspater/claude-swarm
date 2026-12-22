@@ -4838,6 +4838,15 @@ def commit(run, project, identifier, message):
         close_landed(run)
 
 
+def mark_accepted(state: dict, posts: list, candidate: dict) -> None:
+    """Record on roster STATE that CANDIDATE is accepted: where the board counts failed verification cycles from again,
+    and on each member it holds the READY of its that landed (`landed_ready`)."""
+    state["accepted_seq"] = len(posts)
+    for name, value in candidate["inputs"].items():
+        if name in state["members"]:
+            state["members"][name]["last_landed_seq"] = input_seq(value)
+
+
 def _accept_locked(run, project, identifier):
     candidate = candidate_for(run, project, identifier)
     if candidate.get("partial"):
@@ -4855,7 +4864,7 @@ def _accept_locked(run, project, identifier):
         check_current(run, candidate)
         state, posts = load(run)
         if "accepted_seq" not in state:
-            state["accepted_seq"] = len(posts)
+            mark_accepted(state, posts, candidate)
             save(run, state)
         # The index may have changed since the first acceptance, and the fingerprint leaves run data out: the
         # commit this retry prints the command for is guarded as the first one was.
@@ -4923,7 +4932,7 @@ def _accept_locked(run, project, identifier):
     if accept_policy(state) == "user" and (state.get("approved") or {}).get("accept") != identifier:
         raise ValueError(f"accept is the user's under this run's policy: tell them candidate {identifier} passed; "
                          f"they approve it by typing /swarm-approve accept")
-    state["accepted_seq"] = len(posts)  # the board counts failed verification cycles from here again
+    mark_accepted(state, posts, candidate)
     # What landed is where the run's work starts now, as `ready` keeps it; no READY may come before the next `prepare`.
     landed = candidate["commit"] if candidate["mode"] == "isolated" else (
         candidate.get("landed") or (git(project, "rev-parse", "--verify", "-q", "HEAD", optional=True) or b"").decode().strip())
