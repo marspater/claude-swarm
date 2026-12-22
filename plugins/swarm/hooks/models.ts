@@ -2,7 +2,8 @@
 
 // Read-only profiles that reach the board through its tool. The designer is a profile too, but writes files and uses the shell board like a worker.
 export const SPECIALISTS = ['explorer', 'investigator', 'architect']
-export const SWARM_AGENTS = new Set(['swarm:worker', 'swarm:verifier', 'swarm:designer', ...SPECIALISTS.map(role => `swarm:${role}`)])
+// Every type the plugin ships, the coordinator included: what `agent.offer` hides until /swarm:swarm is typed.
+export const SWARM_AGENTS = new Set(['swarm:coordinator', 'swarm:worker', 'swarm:verifier', 'swarm:designer', ...SPECIALISTS.map(role => `swarm:${role}`)])
 // The newest model of each family. Every Swarm member starts on one of these: a bare family name on the Agent
 // call resolves here. When a model ships, update this table and the `model:` line of each agents/*.md file.
 export const LATEST: Record<string, string> = {
@@ -15,9 +16,9 @@ export const latestOf = (model: string | undefined) => {
 }
 // The model each agent type starts on when the Agent call names none; board.py holds the same table.
 export const DEFAULT_MODEL: Record<string, string> = {
-  worker: LATEST.sonnet!, verifier: LATEST.sonnet!, explorer: LATEST.haiku!, investigator: LATEST.opus!, architect: LATEST.opus!, designer: LATEST.opus!,
+  coordinator: LATEST.sonnet!, worker: LATEST.sonnet!, verifier: LATEST.sonnet!, explorer: LATEST.haiku!, investigator: LATEST.opus!, architect: LATEST.opus!, designer: LATEST.opus!,
 }
-export const DEFAULT_EFFORT: Record<string, string> = { worker: 'medium', verifier: 'medium', explorer: 'medium', investigator: 'medium', architect: 'high', designer: 'high' }
+export const DEFAULT_EFFORT: Record<string, string> = { coordinator: 'medium', worker: 'medium', verifier: 'medium', explorer: 'medium', investigator: 'medium', architect: 'high', designer: 'high' }
 // As board.py's sized_effort: with no effort named, a small piece runs a step under its type's default and a large
 // one a step over, never past high.
 const EFFORT_STEPS = ['low', 'medium', 'high']
