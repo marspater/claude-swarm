@@ -393,6 +393,10 @@ const rateLimitsLogged = new Set<string>()
 const API_LIMIT_FAILURES: ReadonlySet<string> = new Set(['rate_limit', 'overloaded'])
 // The coordinator's own: its steps carry it in the debug log as a member's do.
 let coordinatorHeld = 0
+// What the coordinator's conversation holds right after a compaction, the least one can bring it back to: read off its
+// first step after one, undefined before the session's first.
+let floor: number | undefined
+let awaitingFloor = false
 const contextTold = new Map<string, 'note' | 'stop'>()
 let windingDown = ''
 // The budget the wind-down was told at: a raised one ends it, so 80% of the new budget is told again.
@@ -403,6 +407,8 @@ function forgetSpend(): void {
   postTold.clear()
   heldBy.clear()
   coordinatorHeld = 0
+  floor = undefined
+  awaitingFloor = false
   contextTold.clear()
   windTold.clear()
   windingDown = ''
@@ -481,6 +487,11 @@ function spendNotes(agentId: string): string[] {
   // Every agent's context is measured, but only a member of the open run driven here is told anything: an ordinary
   // agent in a conversation with no run has no board to post on.
   if (ownedRoster?.closed !== false || !memberOfAgent(agentId)) return notes
+  const mention = mentionHolds.get(`${ownedRoster.dir}/${memberOfAgent(agentId)?.[0]}`)
+  if (mention && mention.told !== mention.seq) {
+    mention.told = mention.seq
+    notes.push(`Swarm: post #${mention.seq} on the board mentions you. Read the board now, unless you already have: left unread for a minute, it costs the coordinator a turn to pass on.`)
+  }
   const held = heldBy.get(agentId) ?? 0
   // A read-only member is told early to post as it goes: what is on the board outlives a pause and the ceiling, and
   // costs no wake of its whole context to recover.
@@ -498,11 +509,16 @@ function spendNotes(agentId: string): string[] {
     const stopTail = stop !== undefined
       ? `at ${compact(stop)} your tools stop and you must report.`
       : `at ${compact(CONTEXT_STOP)} a read-only member's tools stop and it must report.`
-    notes.push(`Swarm: your context holds about ${compact(held)} tokens, and every step reads all of it again. Search and read slices, not whole files. Post what you have on the board as soon as it stands; ${stopTail}`)
+    const readTip = kind === 'investigator'
+      ? 'Send the Read calls for the ranges you still need together in one message, not one read per step.'
+      : 'Search and read slices, not whole files.'
+    notes.push(`Swarm: your context holds about ${compact(held)} tokens, and every step reads all of it again. ${readTip} Post what you have on the board as soon as it stands; ${stopTail}`)
   }
   if (windingDown !== '' && agentRuns.get(agentId) === windingDown && !windTold.has(agentId)) {
     windTold.add(agentId)
-    notes.push('Swarm: the run has spent 80% of its token budget and pauses at 100%. Post what you have so far on the board now, saying what is covered and what is not; then go on only with what is cheap to finish.')
+    notes.push(kind === 'investigator'
+      ? 'Swarm: the run has spent 80% of its token budget and pauses at 100%. Post what stands so far with post (saying what is covered and what is not), then carry on with your brief.'
+      : 'Swarm: the run has spent 80% of its token budget and pauses at 100%. Post what you have so far on the board now, saying what is covered and what is not; then go on only with what is cheap to finish.')
   }
   return notes
 }
@@ -698,8 +714,15 @@ const NATIVE_TEAMS_FLAG = /--native-teams\b/
 // A conversation is read again at every wake of its run, so it is compacted once it is this large: measured, a step at
 // 100-125k costs about twice a step at 50-75k, and the coordinators of the runs on this Mac averaged 155k held.
 const HEAVY_CONVERSATION = 100_000
+// What a conversation compacted before must have grown past its floor to be compacted again: measured, the first step
+// after a compaction reads 57-78k back, so one that frees less costs more than it saves.
+const COMPACT_GAIN = 60_000
 // The share of the model's window a conversation may fill before it is compacted, when that is under HEAVY_CONVERSATION.
 const WINDOW_SHARE = 0.75
+/** The most of WINDOW a conversation may fill before it is compacted; undefined when the host names no usable window. */
+function windowCap(window: number | undefined): number | undefined {
+  return typeof window === 'number' && Number.isFinite(window) && window > 0 ? Math.floor(window * WINDOW_SHARE) : undefined
+}
 /**
  * The context this conversation is compacted at: the run's `compact_at` when it names one, else HEAVY_CONVERSATION, and
  * never past WINDOW_SHARE of the model's window (`usage.context.window`, when the host names it). A run may raise the
@@ -707,7 +730,7 @@ const WINDOW_SHARE = 0.75
  */
 function leastContext(window: number | undefined, policy: { compact_at?: string }): number {
   const asked = Number(policy.compact_at) || HEAVY_CONVERSATION
-  return typeof window === 'number' && Number.isFinite(window) && window > 0 ? Math.min(asked, Math.floor(window * WINDOW_SHARE)) : asked
+  return Math.min(asked, windowCap(window) ?? asked)
 }
 // How long a run's compaction waits for posts the coordinator has not read, or a wake to relay, before it goes ahead
 // anyway: one of its turns, or a minute while no turn comes. The board holds those posts, so a compaction first costs a
@@ -847,16 +870,31 @@ async function holdNotices($: EngineInterface): Promise<() => void> {
     if (noticeHold === hold.until) noticeHold = Math.max(base, ...[...noticeHolds].map(other => other.until))
   }
 }
-/** A prompt the person sends from the pane, held as a notice is: the coordinator is not yet busy, and a poll would add a second. */
-async function submitHeld($: EngineInterface, text: string, failed: () => void): Promise<void> {
+/**
+ * A prompt the person sends from the pane, held as a notice is: the coordinator is not yet busy, and a poll would add a
+ * second. WAKE names the turn it starts, else the user's; one sent mid-turn or behind another wake names none.
+ */
+async function submitHeld($: EngineInterface, text: string, failed: () => void, wake?: string): Promise<void> {
   noticeHold = (await $.clock.now()) + NOTICE_HOLD_MS
-  const fail = () => { noticeHold = 0; failed() }
+  const isNamed = wake !== undefined && !isCoordinatorBusy && wakeNext === ''
+  if (isNamed) {
+    wakeNext = wake
+    wakeSource = ''
+  }
+  const fail = () => {
+    noticeHold = 0
+    if (isNamed && wakeNext === wake) wakeNext = wakeSource = ''
+    failed()
+  }
   void $.prompt.submit({ text }).then(result => { if (result.drop) fail() }).catch(fail)
 }
 type SpecialistWake = { name: string; id: string; seq: number; attempts: number; told: number; native: boolean }
 let specialistWakes: SpecialistWake[] = []
 // The posts a fresh specialist is expected to see when it reads the board at startup.
 const startupReads = new Map<string, { address: string; through: number }>()
+// A running specialist's owed mention is hinted on its next tool result; the coordinator relays it only once this has passed.
+const MENTION_HOLD_MS = 60_000
+const mentionHolds = new Map<string, { seq: number; at: number; told: number }>()
 // Specialists owed a mention with no agent address on the roster: named in a relay notice, never the cause of one.
 let unaddressed: { name: string; seq: number }[] = []
 let relayRun = ''
@@ -1037,6 +1075,7 @@ function resetMonitoring(): void {
   unaddressed = []
   specialistWakes = []
   startupReads.clear()
+  mentionHolds.clear()
   relayRun = relayHinted = relayPrompted = ''
   windingDown = ''
   windTold.clear()
@@ -2141,6 +2180,7 @@ async function deliver(
       continue
     }
     if (seq === undefined) {
+      mentionHolds.delete(`${dir}/${name}`)
       const told = member.told
       const agent = findAgent(agents, id)
       if (told && member.last_read_seq < told.seq && told.seq === member.last_nudged_seq && told.times < WAKE_ATTEMPTS &&
@@ -2168,10 +2208,19 @@ async function deliver(
     // Claude skips the sending plugin's tool hooks in a plugin-origin wake,
     // even when the plugin calls SendMessage. These roles need a model-origin send.
     if (SPECIALISTS.includes(member.profile ?? '')) {
+      const status = findAgent(agents, id)?.status
       const startup = startupReads.get(`${dir}/${name}`)
-      if (startup?.address === id && seq <= startup.through) {
-        const status = findAgent(agents, id)?.status
-        if (status === 'pending' || status === 'running') continue
+      if (startup?.address === id && seq <= startup.through && (status === 'pending' || status === 'running')) continue
+      let hold = mentionHolds.get(`${dir}/${name}`)
+      if (!hold && status === 'running') {
+        hold = { seq, at: now, told: 0 }
+        mentionHolds.set(`${dir}/${name}`, hold)
+      }
+      if (hold) {
+        hold.seq = seq
+        if (status === 'running' && now - hold.at < MENTION_HOLD_MS) continue
+        // The relay carries the mention from here on: no hint follows it.
+        hold.told = seq
       }
       results.relay.push({ name, id, seq, attempts: claim?.attempts ?? 0, told: member.told?.times ?? 0, native: false })
       continue
@@ -3240,7 +3289,7 @@ type Route = (typeof Route)[keyof typeof Route]
 // session; `temporary` (no event by the time limit, or a coordinator turn running) is asked once more after a pause.
 const Failure = { unsupported: 'unsupported', temporary: 'temporary' } as const
 type Failure = (typeof Failure)[keyof typeof Failure]
-type CompactionLine = { readonly stage: Stage; readonly why?: string; readonly held?: number; readonly least?: number; readonly route?: Route; readonly failure?: Failure; readonly stopped?: boolean; readonly milestone?: string }
+type CompactionLine = { readonly stage: Stage; readonly why?: string; readonly held?: number; readonly least?: number; readonly floor?: number; readonly route?: Route; readonly failure?: Failure; readonly stopped?: boolean; readonly milestone?: string }
 // The last decision logged, so a reason asked many times a minute is one line. Cleared by each outcome and by a new
 // run: the next decision after either is news even when it repeats the one before.
 let compactionDecision = ''
@@ -3436,7 +3485,8 @@ async function bashLimitDenial($: EngineInterface, command: string, calls: Parse
  * its own brief on the board. Never with a mention unread, a wake to relay or a pause to answer: those are what the
  * next turn is for. Asked at each end of the coordinator's turn and at each poll while it is idle. Seen live: checked
  * at a turn's end alone, a conversation went from 106k to 180k tokens over two runs and 43 steps with a team deployed
- * and was never compacted, five idle minutes included.
+ * and was never compacted, five idle minutes included. After the session's first compaction it must also have grown by
+ * COMPACT_GAIN past its floor, or have reached that 75%: a run on a floor above the threshold compacted at every wake.
  */
 const NOT_BRIEFED = 'no member has started, and not every member has its own brief on the board'
 /**
@@ -3498,7 +3548,8 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
   const pendingWhy = waiting()
   const now = pendingWhy ? await $.clock.now() : 0
   const late = blocked()
-  const least = leastContext(usage?.context.window, currentPolicy(dir))
+  const window = usage?.context.window
+  const least = leastContext(window, currentPolicy(dir))
   if (late) {
     decided({ stage: Stage.notOwed, why: late })
     return false
@@ -3506,6 +3557,13 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
   if (held === undefined || held < least) {
     compactionHeld = undefined
     decided({ stage: Stage.notOwed, why: shortOfThreshold(held), held, least })
+    return false
+  }
+  // The window's cap stands above the gain: `least` is the lower of the two figures, so it cannot say the cap is reached.
+  const cap = windowCap(window)
+  if (floor !== undefined && held < floor + COMPACT_GAIN && (cap === undefined || held < cap)) {
+    compactionHeld = undefined
+    decided({ stage: Stage.notOwed, why: 'would free too little', held, least, floor })
     return false
   }
   if (pendingWhy) {
@@ -3523,7 +3581,7 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
   compactionHeld = undefined
   // Owed: nothing is carried into a prompt from here to its end (see `compactionPending`), so no page is read into a
   // conversation that is about to be thrown away.
-  decided({ stage: Stage.owed, held, least, ...(pendingWhy ? { why: pendingWhy } : {}) })
+  decided({ stage: Stage.owed, held, least, floor, ...(pendingWhy ? { why: pendingWhy } : {}) })
   owedCompaction = { epoch: sessionEpoch, tries: 0, askSeq: 0, unsettled: 0, isAsked: false, run: dir, turns: coordinatorTurnsEnded, instructions: runCompact(dir, snapshot?.title ?? '', $.plugin.root) }
   $.ui.toast(`Swarm: compacting the coordinator's conversation (about ${compact(held)} tokens). The board holds the briefs, so every later wake reads less.`)
   return true
@@ -3794,6 +3852,8 @@ function compacted($: EngineInterface, owed: OwedCompaction, route: Route, skip:
   settledCompaction(owed)
   // One that stood clears an earlier failure that may pass: a later one is asked once more again.
   if (skip === undefined && compactionRetry?.epoch === owed.epoch) compactionRetry = undefined
+  // The session's own call does not reach this plugin's `session.compact` hook in the test host, which arms /compact's.
+  if (skip === undefined && route === Route.session) awaitingFloor = true
   // Only a kill's compaction ends the run's hold on the conversation: one made mid-run keeps coordinating.
   if (skip === undefined && owed.epoch === sessionEpoch && owed.instructions === undefined) {
     sawSwarmCommand = false
@@ -6293,6 +6353,7 @@ export const register: Register = on => {
     const summarised = (result: { readonly skip?: string }): void => {
       if (e.agentId !== undefined || e.trigger === 'precompute' || result.skip !== undefined || sEpoch !== sessionEpoch) return
       phaseTold = new Set<Phase>()
+      awaitingFloor = true
     }
     const watched = commandCompaction
     // A member compacting its own transcript meanwhile is no answer to the coordinator's command, nor is the main
@@ -6373,8 +6434,13 @@ export const register: Register = on => {
       // A step that consulted the advisor reports the advisor's read of the context beside the member's own: seen live,
       // 121k for a member that held 58k before it and 62k after. Its figure is no measure of what the member holds.
       if (spent && !consults.length) {
-        if (e.agentId === undefined) coordinatorHeld = heldAt(spent)
-        else heldBy.set(e.agentId, heldAt(spent))
+        if (e.agentId === undefined) {
+          coordinatorHeld = heldAt(spent)
+          if (coordinatorHeld > 0 && (awaitingFloor || (floor !== undefined && coordinatorHeld < floor))) {
+            floor = coordinatorHeld
+            awaitingFloor = false
+          }
+        } else heldBy.set(e.agentId, heldAt(spent))
       }
       const delta = spent ? stepped.charge(e.turnId, spent, e.index, e.agentId, now) : 0
       const turn = delta > 0 ? stepped.of(e.turnId) : undefined
@@ -7772,7 +7838,7 @@ export const register: Register = on => {
       const isSpent = shown.budget > 0 && total >= shown.budget
       // What the paused item offers: a run that is not paused but spent is the budget's to raise too.
       const pausedAction = PAUSED_ACTIONS[shown.pauseCause ?? (isSpent ? 'budget' : 'other')]
-      const ask = (text: string) => submitHeld($, text, () => $.ui.toast('Swarm could not send that request to the coordinator.'))
+      const ask = (text: string) => submitHeld($, text, () => $.ui.toast('Swarm could not send that request to the coordinator.'), 'attention')
       const seenKeys = new Map<string, number>()
       // The live run's report is read again on the next poll; a browsed run's only on Retry.
       const isAttentionIssue = Boolean(shown.attentionUnavailable || browsed?.boardUnavailable)

@@ -1,8 +1,8 @@
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { wakeMessage } from './command'
 import { semanticIcon } from './palette'
 import { INVALIDATE_SITES, RENDER_CAUSES, type RenderCause, type RenderTally } from './render-log'
-import { BOARD, OWNED, PANE, ROSTER, demoPane, ends, gate, killCommand, nearBudget, owning, posts, swarmCommand, toolCall, type ToolInput } from './register.fixtures'
+import { BOARD, OWNED, PANE, ROSTER, demoPane, ends, gate, killCommand, nearBudget, owning, posts, settle, swarmCommand, toolCall, type On, type ToolInput } from './register.fixtures'
 
 test('with no swarm the pane says how to start one', async $ => {
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -1941,7 +1941,7 @@ test('specialists read posts from before their launch without a wake, and later 
   expect(seen.prompts).toHaveLength(0)
 
   board = posts(...briefs, { agent: 'coordinator', to: ['storage'], text: '@storage Include recovery.' })
-  await clock.advance(2000)
+  await clock.advance(62_000)  // a running specialist is given a minute to read it first
   expect(seen.prompts).toHaveLength(1)
   expect(seen.prompts[0]).toContain(wakeMessage(4))
   expect(seen.prompts[0]).not.toContain('@views')
@@ -2145,6 +2145,102 @@ test('one relay notice names every specialist with its address, an exhausted one
   // the turn those prompts start is not told again on its first tool call
   await $.turn.start({ text: relay, turnId: 'c2' })
   expect((await toolCall($, { tool: 'Read', file_path: '/project/a.ts' })).context).toBeUndefined()
+})
+
+// A run whose one specialist, @probe (p1), has read its brief. MENTION posts a peer's mention of it, HINTS makes one of
+// its tool calls and gives the posts the result names, and PROBE.status undefined lists no agent for it.
+function mentionRun(on: On) {
+  const probe: { status?: string; read: number } = { status: 'running', read: 1 }
+  const list = [{ agent: 'coordinator', to: ['probe'], text: '@probe BRIEF' }]
+  const { seen, answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify({ title: 'Demo', members: {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    peer: { role: 'worker', last_read_seq: 1 },
+    probe: { role: 'worker', profile: 'investigator', writes: '0', id: 'p1', last_read_seq: probe.read },
+  } }) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({ value: (probe.status ? [{ id: 'p1', description: '@probe', type: 'swarm:investigator', status: probe.status }] : []) as never }))
+  const mention = () => list.push({ agent: 'peer', to: ['probe'], text: '@probe see src/a.ts' })
+  const hints = async ($: Parameters<typeof toolCall>[0]) => {
+    const { context = [] } = await toolCall($, { tool: 'Read', file_path: '/project/a.ts', agentId: 'p1' })
+    return [context].flat().flatMap(text => /post #(\d+) on the board mentions you/.exec(text)?.[1] ?? [])
+  }
+  return { seen, probe, mention, hints, clock: mock.clock(on) }
+}
+
+test('a running specialist is hinted once per mention, and the coordinator relays only what is unread a minute after the first', async ($, on) => {
+  const { seen, mention, hints, clock } = mentionRun(on)
+  await settle(clock, $)
+  expect(await hints($)).toEqual([])
+  mention()
+  await clock.advance(2000)
+  expect(await hints($)).toEqual(['2'])
+  await clock.advance(40_000)
+  expect(await hints($)).toEqual([])
+  // a newer mention is hinted too, and does not start the minute again
+  mention()
+  await clock.advance(2000)
+  expect(await hints($)).toEqual(['3'])
+  await clock.advance(16_000)
+  expect(seen.prompts).toEqual([])
+  await clock.advance(2000)
+  expect(seen.prompts).toHaveLength(1)
+  expect(seen.prompts[0]).toContain(wakeMessage(3))
+  // one that comes after the relay is relayed at once, with neither a new minute nor a hint
+  mention()
+  await clock.advance(14_000)
+  expect(seen.prompts).toHaveLength(2)
+  expect(seen.prompts[1]).toContain(wakeMessage(4))
+  expect(await hints($)).toEqual([])
+})
+
+test('a running specialist that reads its mention costs no relay, and its next mention has a minute of its own', async ($, on) => {
+  const { seen, probe, mention, hints, clock } = mentionRun(on)
+  await settle(clock, $)
+  mention()
+  await clock.advance(2000)
+  probe.read = 2
+  await clock.advance(70_000)
+  expect(seen.prompts).toEqual([])
+  // the entry went with the read: nothing is left to hint
+  expect(await hints($)).toEqual([])
+  mention()
+  await clock.advance(58_000)
+  expect(seen.prompts).toEqual([])
+  expect(await hints($)).toEqual(['3'])
+  await clock.advance(4000)
+  expect(seen.prompts).toHaveLength(1)
+})
+
+for (const status of ['idle', undefined]) {
+  test(`a held mention is relayed at once when its specialist is ${status ?? 'no longer listed'}, and no hint follows`, async ($, on) => {
+    const { seen, probe, mention, hints, clock } = mentionRun(on)
+    await settle(clock, $)
+    mention()
+    await clock.advance(2000)
+    expect(seen.prompts).toEqual([])
+    probe.status = status
+    await clock.advance(2000)
+    expect(seen.prompts).toHaveLength(1)
+    expect(seen.prompts[0]).toContain(wakeMessage(2))
+    probe.status = 'running'
+    expect(await hints($)).toEqual([])
+    await clock.advance(2000)
+    expect(await hints($)).toEqual([])
+  })
+}
+
+test('a new session on the run starts a held mention\'s minute and its hint again', async ($, on) => {
+  const { seen, mention, hints, clock } = mentionRun(on)
+  await settle(clock, $)
+  mention()
+  await clock.advance(2000)
+  expect(await hints($)).toEqual(['2'])
+  await clock.advance(40_000)
+  await settle(clock, $)
+  expect(await hints($)).toEqual(['2'])
+  await clock.advance(40_000)
+  expect(seen.prompts).toEqual([])
 })
 
 test('a poll during /clear does not look the next session\'s run up under the old session', async ($, on) => {
@@ -2775,6 +2871,90 @@ test('the pane pauses, resumes and answers attention items on the board itself, 
   await clock.advance(2000)
   expect(await ui.find({ type: 'Text', text: /^NOT READING$/ })).toBeDefined()
   for (const key of ['run-pause', 'run-budget', 'attention-budget-paused-coordinator-0', 'attention-retry-ignored-parser-2', 'attention-review-review-parser-2', 'attention-rework-rework-parser-2', 'attention-recover-unreachable-parser-2']) expect(await ui.find({ key })).toBeUndefined()
+  await ui.unmount()
+})
+
+// The pane of a driven run whose coordinator is idle, one item in Attention. `wakeOf` runs the coordinator's next turn
+// and answers what its event says woke it; `held.submit` holds the next prompts.
+async function attentionPane($: Engine, on: On) {
+  const held: { submit?: () => Promise<void> } = {}
+  const { seen, answer, board } = owning(on, { board: () => BOARD, roster: () => ROSTER, submit: () => held.submit?.() })
+  on('process.run', (_, e) => {
+    const stdout = board(e)
+    return answer(e.argv[3] === 'attention' ? JSON.stringify({ items: [{ kind: 'spend', member: 'parser', seq: 2, text: '@parser used more than half the tokens' }], members: {} }) : stdout)
+  })
+  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ ...ends, turnId: 'c0' })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ask = async () => {
+    await ui.press({ key: 'tab-attention' })
+    await ui.press({ key: 'attention-ask-spend-parser-2' })
+    await clock.advance(0)
+  }
+  const wakeOf = async (turnId: string, during?: () => Promise<void>) => {
+    await $.turn.start({ text: '', turnId })
+    await during?.()
+    await $.turn.complete({ ...ends, turnId })
+    await clock.advance(0)
+    const line = seen.commands.findLast(command => command.startsWith('event coordinator-turn '))
+    const { turn, wake, source } = JSON.parse(line?.slice('event coordinator-turn '.length) ?? '{}') as Record<string, string>
+    return [turn, wake, source]
+  }
+  const memberEnds = () => $.prompt.submit({ text: 'Another Claude session sent a message:\n<agent-message from="a1">\nthe build broke</agent-message>', origin: { kind: 'peer' }, wait: false })
+  return { seen, held, clock, ui, ask, wakeOf, memberEnds }
+}
+
+test('a turn an Attention button starts is logged as attention, one a board post or the person starts as the user\'s', async ($, on) => {
+  const { seen, ui, ask, wakeOf, memberEnds } = await attentionPane($, on)
+  await ask()
+  expect(seen.prompts.at(-1)).toContain('Swarm: Needs your attention')
+  expect(await wakeOf('t1')).toEqual(['t1', 'attention', ''])
+  // the label is the one turn's, and a press mid-turn names no later one
+  expect(await wakeOf('t2', ask)).toEqual(['t2', 'user', ''])
+  expect(await wakeOf('t3')).toEqual(['t3', 'user', ''])
+  // a wake already on its way keeps its name
+  await memberEnds()
+  await ask()
+  expect(await wakeOf('t4')).toEqual(['t4', 'member', 'turn-end:@parser'])
+  await ui.press({ key: 'tab-board' })
+  await ui.input({ key: 'board-compose', text: 'Please also cover leap years' })
+  expect(seen.prompts.at(-1)).toContain('The user posted to the board in your name')
+  expect(await wakeOf('t5')).toEqual(['t5', 'user', ''])
+  await ui.unmount()
+})
+
+test('an Attention request that is not taken names no turn, and takes no other wake\'s name with it', async ($, on) => {
+  const { seen, held, clock, ui, ask, wakeOf, memberEnds } = await attentionPane($, on)
+  seen.isDropped = true
+  await ask()
+  expect(seen.toasts).toEqual(['Swarm could not send that request to the coordinator.'])
+  expect(await wakeOf('t1')).toEqual(['t1', 'user', ''])
+  // a second press that fails leaves the first one's turn its name
+  seen.isDropped = false
+  await ask()
+  seen.isDropped = true
+  await ask()
+  expect(seen.toasts).toHaveLength(2)
+  expect(await wakeOf('t2')).toEqual(['t2', 'attention', ''])
+  // one refused only after its label was used up leaves the wake that came since alone
+  seen.isDropped = false
+  const late = gate()
+  held.submit = late.wait
+  await ask()
+  await late.held
+  held.submit = undefined
+  await wakeOf('t3')
+  await memberEnds()
+  seen.isDropped = true
+  late.open()
+  await clock.advance(0)
+  expect(seen.toasts).toHaveLength(3)
+  expect(await wakeOf('t4')).toEqual(['t4', 'member', 'turn-end:@parser'])
   await ui.unmount()
 })
 
