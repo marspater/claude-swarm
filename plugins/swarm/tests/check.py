@@ -168,6 +168,35 @@ def references_missing():
     return missing
 
 
+# Bytes each text may hold. A coordinator reads the skill, and a member its agent file, again at every model step, so a
+# rule goes to a reference instead. Raise a figure only for a rule that text cannot do without.
+BYTE_CEILINGS = {
+    "skills/swarm/SKILL.md": 38000,
+    "agents/architect.md": 13500,
+    "agents/designer.md": 24500,
+    "agents/explorer.md": 8500,
+    "agents/investigator.md": 10000,
+    "agents/verifier.md": 22000,
+    "agents/worker.md": 17500,
+}
+
+
+def over_ceiling():
+    """The texts of `BYTE_CEILINGS` that are too long or missing, and each agent file that has no ceiling."""
+    wrong = ["%s has no byte ceiling" % path for path in
+             sorted(os.path.relpath(found, ROOT).replace(os.sep, "/") for found in glob.glob(os.path.join(ROOT, "agents/*.md")))
+             if path not in BYTE_CEILINGS]
+    for path, ceiling in BYTE_CEILINGS.items():
+        try:
+            size = os.path.getsize(os.path.join(ROOT, path))
+        except OSError:
+            wrong.append("%s is missing" % path)
+            continue
+        if size > ceiling:
+            wrong.append("%s holds %d bytes, over its ceiling of %d" % (path, size, ceiling))
+    return wrong
+
+
 def host_version(binary):
     host = re.search(r"\d+\.\d+\.\d+\S*", subprocess.run([binary, "--version"], capture_output=True, text=True).stdout)
     return host[0] if host else "unknown"
@@ -699,6 +728,19 @@ def selector():
             main(["--list", "--only", "py"])
         if "lint" in out.getvalue().split("\n"):
             wrong.append("a text-only edit picked lint: listed %r" % out.getvalue())
+        # A text past its ceiling, an agent file with none, and a missing text are each named.
+        with tempfile.TemporaryDirectory() as repo:
+            globals()["ROOT"] = repo
+            os.makedirs(os.path.join(repo, "agents"))
+            for name, size in (("worker", 17500), ("explorer", 8501), ("scout", 1)):
+                with open(os.path.join(repo, "agents/%s.md" % name), "w", encoding="utf-8") as file:
+                    file.write("x" * size)
+            found = over_ceiling()
+        globals()["ROOT"] = held["ROOT"]
+        named = {"agents/scout.md has no byte ceiling", "agents/explorer.md holds 8501 bytes, over its ceiling of 8500",
+                 "skills/swarm/SKILL.md is missing"}
+        if not named <= set(found) or any("worker" in line for line in found):
+            wrong.append("over_ceiling() found %r" % found)
         # A rename keeps its old path, and a name git would quote arrives as it is on disk.
         globals()["changed"] = held["changed"]
         with tempfile.TemporaryDirectory() as repo:
@@ -876,7 +918,7 @@ def main(argv):
             # A type error against the host's current API is printed as a warning and still exits 0 (CI runs --strict).
             passed = passed and "not type-checked" not in output.lower() and "error TS" not in output
             # The plugin's own text: a later phase whose reference is not in the plugin opens a wake that carries nothing.
-            gaps = references_missing()
+            gaps = references_missing() + over_ceiling()
             if gaps:
                 passed = False
                 output = (output + "\n" + "\n".join(gaps)).strip()

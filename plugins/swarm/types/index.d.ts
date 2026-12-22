@@ -43,6 +43,7 @@ export type Policy = {
   milestone_compact?: 'on' | 'off'
   /** The context the hooks compact the coordinator's conversation at, when the window allows no lower one ('' = theirs). */
   compact_at?: string
+  fresh_verifier?: 'on' | 'off'
 }
 
 export type Milestone = {
@@ -241,6 +242,8 @@ export type Swarm = {
   attentionUnavailable?: boolean
   /** The run's token budget; 0 for none. */
   budget: number
+  /** The total the user let the budget rise to by itself; absent when that is no more than the budget. */
+  budgetEnvelope?: number
   tokens: Record<string, number>
   /** The current unaccepted candidate's detached checks; null for none. Absent in a state stored by an older version. */
   check?: CandidateCheck | null

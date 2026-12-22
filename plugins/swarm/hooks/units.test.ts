@@ -11,14 +11,14 @@ import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, fam
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, checkLabel, checkOf, contextStop, availableToAct, coldWake, failOwned, idleComplete, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, memberGeneration, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
+import { CONTEXT_STOP, DEFAULT_BUDGET, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, contextStop, availableToAct, coldWake, failOwned, idleComplete, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, memberGeneration, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
 import { sameSnapshot } from './snapshot'
 import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './turns'
 import { attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, NEXT_ACTION, STATUS_LINES } from './text'
-import { asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
+import { asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, milestoneCompact, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, time: '2026-11-16T14:03:22+0100' })
 
@@ -676,6 +676,8 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     ready?: { post: { agent: string; to: string[]; uncovered?: string[] }; members: Record<string, { killed?: string; replaced_by?: string; milestone_held?: string; ceiling?: string; paused?: string; depends?: string; id?: string }>; startable?: string[]; expect: boolean }[]
     rejects_ready?: { rejects: string[]; members: Record<string, { killed?: string; replaced_by?: string; milestone_held?: string; ceiling?: string; paused?: string; depends?: string; id?: string; wake_claim?: { seq: number; attempts: number; until: number } }>; startable?: string[]; expect: boolean }[]
     generations?: { member: { generation?: unknown }; expect: number }[]
+    budget_bound?: { limits: Record<string, string>; expect: number }[]
+    new_run?: { budget: number }
     cold_wakes?: { member: { last_step_at?: unknown }; now: number; expect: boolean }[]
     idle_complete?: {
       name: string
@@ -693,7 +695,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'generations', 'idle_complete', 'kind', 'kinds', 'latest', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'generations', 'idle_complete', 'kind', 'kinds', 'latest', 'new_run', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   // who a wake for a piece reaches, as the board reads it: the successor registered in its place, else the member itself
@@ -730,6 +732,9 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   // how many replacements back a member is: board.py's member_generation, read the same off a hand-edited roster
   for (const one of parity.generations ?? []) expect([one.member, memberGeneration(one.member)]).toEqual([one.member, one.expect])
   // whether a wake found the prompt cache gone: board.py's cold_wake, off the roster's own last step and nothing else
+  for (const one of parity.budget_bound ?? []) expect([one.limits, budgetBound(one)]).toEqual([one.limits, one.expect])
+  // what a run holds before anyone names a budget: board/budget.py's DEFAULT_BUDGET
+  expect(DEFAULT_BUDGET).toBe(parity.new_run?.budget)
   for (const one of parity.cold_wakes ?? []) expect([one.member, one.now, coldWake(one.member, one.now)]).toEqual([one.member, one.now, one.expect])
   if (parity.context) expect(CONTEXT_STOP).toBe(parity.context.stop)
   if (parity.latest) expect(LATEST).toEqual(parity.latest)
@@ -886,8 +891,11 @@ test('rtk bypass hands the command after it to the readers, and any other rtk wo
   // the script's own index counts the two words it came behind, as a caller reading its statement words expects
   expect(scriptIndex(words('rtk bypass python3 /p/board.py /r post coordinator briefly'), 'board.py')).toBe(3)
   expect(launches(words('rtk bypass python3 /p/board.py /r approve accept'), 'board.py')).toBe('script')
-  // only `bypass` is read through: rtk's own subcommands run nothing this can place
+  // a word rtk keeps for a tool of its own runs nothing this can place
   expect(launches(words('rtk read /p/board.py'), 'board.py')).toBe('other')
+  // one it proxies, and one that is none of its own, is the command it names
+  expect(launches(words('rtk grep -n approve /p/board.py'), 'board.py')).toBeUndefined()
+  expect(launches(words('rtk python3 /p/board.py /r approve accept'), 'board.py')).toBe('script')
   expect(launches(words('rtk bypass'), 'board.py')).toBeUndefined()
   expect(launches(words('rtk bypass --help board.py'), 'board.py')).toBe('other')
   // a member reading the engine's own sources through it is no board command, and one running the board is judged
@@ -903,10 +911,24 @@ test('rtk bypass hands the command after it to the readers, and any other rtk wo
   // what stands before the wrapper stays in place, and so does rtk's own valueless option
   expect(bashWriteTargets('env T=1 rtk bypass rm -rf src', '/project').targets).toEqual(['/project/src'])
   expect(bashWriteTargets('rtk bypass --skip-env rm -rf src', '/project').targets).toEqual(['/project/src'])
-  // every other rtk word hands its line to a tool of its own: refused, never read as writing nothing
-  for (const command of ['rtk recall 3f2a', 'rtk err rm -rf src', 'rtk git rm -rf src', 'rtk frobnicate rm -rf src']) {
+  // a word rtk keeps for a tool of its own hands its line to that tool: refused, never read as writing nothing
+  for (const command of ['rtk recall 3f2a', 'rtk lint --fix src', 'rtk run -c "rm -rf src"', 'rtk err --shell sh "rm -rf src"', 'rtk -v git rm -rf src', 'rtk pnpm exec rm -rf src', 'rtk uv run rm.py', 'rtk rewrite rm -rf src', 'rtk hook rm -rf src', 'rtk diff a b']) {
     expect([command, bashWriteTargets(command, '/project').unreadable]).toEqual([command, true])
   }
+  // a word that only shapes the output, a command rtk proxies under its own name, and a word that is none of rtk's
+  // each run the command they name: its writes are read as that command's
+  for (const command of ['rtk err rm -rf src', 'rtk git rm -rf src', 'rtk rm -rf src', 'env T=1 rtk summary rm -rf src', "rtk err sh -c 'rm -rf src'", "rtk sh -c 'rm -rf src'"]) {
+    expect([command, bashWriteTargets(command, '/project')]).toEqual([command, expect.objectContaining({ unreadable: false, trees: ['/project/src'] })])
+  }
+  // seen 2026-12-22, each refused to a member: reads behind rtk are reads, and no hidden `verify.py checks`
+  for (const command of [
+    'rtk grep -nE "free Apple|Manage Certificates|certificate" README.md VERIFICATION.md',
+    'rtk read README.md VERIFICATION.md AGENTS.md; security find-identity -v -p codesigning; rtk xcodebuild -version; bun -v',
+    'rtk ls "Shared (App)" "macOS (App)"; rtk read macOS*/*.entitlements',
+  ]) expect([command, bashWriteTargets(command, '/project').unreadable, runsVerifyChecks(command)]).toEqual([command, false, false])
+  // behind rtk a hidden engine call is still one
+  expect(runsVerifyChecks('rtk python3 /p/verify.py /r /p checks')).toBe(true)
+  expect(runsBoardApprove('rtk err python3 /p/board.py /r approve accept')).toBe(true)
   // an option where the command should stand may take it as its value, so the words it runs are not readable
   expect(bashWriteTargets('rtk bypass -e rm -rf src', '/project').unreadable).toBe(true)
   // rtk's own help runs nothing, and neither does a wrapper that names no command
@@ -2463,6 +2485,14 @@ test('the fallback refuses a command its readers cannot read where a run is driv
   // the default readers read a typed approve in either case
   expect(['default readers, no run', fallbackBashDenial(ENGINE_APPROVE, false, true)]).toEqual(['default readers, no run', 'approve'])
   expect(['default readers, ordinary', fallbackBashDenial('git status', true, true)]).toEqual(['default readers, ordinary', undefined])
+  // an init that names an envelope is the budget guard's to read, typed out or hidden; one that names none is not
+  for (const [command, expected] of [
+    ['python3 /p/board.py /p/.swarm/next init Sweep budget_envelope=8000000', 'limit'],
+    ['S=/p/board.py; python3 $S /p/.swarm/next init Sweep budget_envelope=8000000', 'limit'],
+    // the word split by quotes is the same word to the shell
+    ["python3 /p/board.py /p/.swarm/next init Sweep budget_env'elope'=8000000", 'limit'],
+    ['python3 /p/board.py /p/.swarm/next init Sweep', undefined],
+  ] as const) expect([command, fallbackBashDenial(command, true, true)]).toEqual([command, expected])
 })
 
 test('a command too long to read whole is refused by every guard, and quickly', async () => {
@@ -2524,8 +2554,11 @@ test('a plain command at the cap is read as before, and every guard takes it qui
 
 // Under the cap a run of openers grows with its length, not its square (a square would be four times): the fastest of
 // three runs at each size, so a busy machine moves both alike; below 50 ms the timer and JIT decide, not the reader.
+// The six reads of `${` took 5.8 s on a hosted Linux runner, past the 5 s a test gets by default: the ratio is what is
+// asked, not the machine's speed. Not at smaller sizes: under a quarter of the cap `"${` is not yet in its linear range.
+const LINEAR_READS_MS = 30_000
 for (const opener of ['${', '$(', '$((', '"$(', '"${']) {
-  test(`a run of \`${opener}\` is read in linear time`, () => {
+  test(`a run of \`${opener}\` is read in linear time`, { timeoutMs: LINEAR_READS_MS }, () => {
     const fastest = (command: string): number => Math.min(...[1, 2, 3].map(() => {
       const start = performance.now()
       runsBoardApprove(command)
@@ -3250,6 +3283,14 @@ test('formatToolCounts sorts largest bytes first and caps at 12 entries', () => 
   expect(parts.length).toBe(12)
   expect(parts[0]).toBe('Tool15:15:1500')
   expect(parts[11]).toBe('Tool4:4:400')
+})
+
+test('a milestone compaction keeps the record and does not tell the coordinator to read the skill again', () => {
+  const text = milestoneCompact('{"milestone":"2"}', '/run/handovers/a-1.json', '2', '1')
+  expect(text).toContain('Keep the handover record at /run/handovers/a-1.json verbatim:')
+  expect(text).toContain('{"milestone":"2"}')
+  expect(text).toContain('read the board, then the record at /run/handovers/a-1.json')
+  expect(text).not.toContain('SKILL.md')
 })
 
 test('bashWriteTargets extracts repository writes and ignores caches, /tmp, $TMPDIR, and board calls', () => {

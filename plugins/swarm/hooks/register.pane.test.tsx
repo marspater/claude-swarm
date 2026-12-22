@@ -1229,6 +1229,14 @@ test('attention items open their post, members say what they wait for, and a spe
   await clock.advance(1)
   expect(state.paused).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: /700 of 1k tokens/ })).toBeDefined()
+  // an envelope the user named stands beside the budget, and one the budget has reached says nothing more
+  for (const [envelope, isShown] of [['5000', true], ['1000', false]] as const) {
+    Object.assign(state.limits, { budget_envelope: envelope })
+    await clock.advance(2000)
+    expect([envelope, Boolean(await ui.find({ type: 'Text', text: /of 1k tokens · envelope 5k/ }))]).toEqual([envelope, isShown])
+  }
+  Object.assign(state.limits, { budget_envelope: undefined })
+  await clock.advance(2000)
   expect(await ui.find({ type: 'Text', text: /700 tokens/ })).toBeDefined()
   await spend('second')
   await spend('second')

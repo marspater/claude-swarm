@@ -390,7 +390,7 @@ test('spend guards: a read-only member past the context ceiling may only report,
 
 // A run of a 1M budget with one member of each kind that is told its spend. `noteAfter` is what NAME hears with its next
 // tool result after a step that held HELD tokens and answered in OUTPUT, which its context does not count.
-async function kindsRun($: Engine, on: On) {
+async function kindsRun($: Engine, on: On, limits: Readonly<Record<string, string>> = { budget: '1000000' }) {
   const profiles: Record<string, string | undefined> = { inv: 'investigator', exp: 'explorer', arch: 'architect', des: 'designer', wrk: undefined, ver: undefined }
   const members = Object.fromEntries(Object.entries(profiles).map(([name, profile]) => [name, { role: name === 'ver' ? 'verifier' : 'worker', profile, id: `${name}-1`, last_read_seq: 1 }]))
   let usage = { held: 0, output: 0 }
@@ -399,7 +399,7 @@ async function kindsRun($: Engine, on: On) {
       usage: { model: 'm', input_tokens: 2, output_tokens: usage.output, cache_creation_input_tokens: 0, cache_read_input_tokens: usage.held } }
   })
   await drivenRun($, on, {
-    roster: () => ({ title: 'Kinds', limits: { budget: '1000000' }, usage: { tokens: { coordinator: 100 } }, members: { coordinator: { role: 'coordinator', last_read_seq: 3 }, ...members } }),
+    roster: () => ({ title: 'Kinds', limits, usage: { tokens: { coordinator: 100 } }, members: { coordinator: { role: 'coordinator', last_read_seq: 3 }, ...members } }),
     report: () => ({ items: [], members: {} }),
     agents: Object.keys(profiles).map(name => ({ id: `${name}-1`, description: `@${name}`, type: `swarm:${profiles[name] ?? 'worker'}`, status: 'running' })),
   })
@@ -419,6 +419,21 @@ test('at 80% of the run budget an investigator is told to post and carry on with
   for (const name of ['wrk', 'ver', 'des', 'exp', 'arch']) {
     expect([name, await noteAfter(name, 1000)]).toEqual([name, ['Swarm: the run has spent 80% of its token budget and pauses at 100%. Post what you have so far on the board now, saying what is covered and what is not; then go on only with what is cheap to finish.']])
   }
+})
+
+// The board raises a spent budget to the envelope in the same save: nothing pauses, or is told to stop, before that total.
+test('with an envelope nobody winds down or is halted at the first budget, and both are judged by the envelope', async ($, on) => {
+  const noteAfter = await kindsRun($, on, { budget: '1000000', budget_envelope: '2000000' })
+  const isTold = (context: readonly string[]) => context.some(text => text.includes('spent 80% of its token budget'))
+  await noteAfter('inv', 1000)  // the run is known from the first step on
+  expect(isTold(await noteAfter('inv', 1000, 850_000))).toBe(false)
+  // past the first budget by the hooks' own count, before a poll reads the raised one: the call still runs
+  await noteAfter('inv', 1000, 1_100_000)
+  expect((await toolCall($, { tool: 'Read', file_path: '/project/src/a.ts', agentId: 'inv-1' })).deny).toBeUndefined()
+  expect(isTold(await noteAfter('inv', 1000, 1_700_000))).toBe(true)
+  expect(String((await toolCall($, { tool: 'Bash', command: 'true' })).context)).toContain('spent 80% of its token budget of 2.0M (the user\'s envelope)')
+  await noteAfter('inv', 1000, 2_100_000)
+  expect((await toolCall($, { tool: 'Read', file_path: '/project/src/a.ts', agentId: 'inv-1' })).deny).toContain('token budget of 2.0M spent')
 })
 
 test('past 150k of its context an investigator is told to send its reads together, every other kind to read slices', async ($, on) => {
@@ -787,6 +802,8 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   expect(compactions.length).toBe(1)
   expect(compactions[0]).toContain(`coordinates the Swarm run "Economy swarm" at ${OWNED}, and goes on coordinating it`)
   expect(compactions[0]).toContain('the board is the memory of this run')
+  // the session's own call: no transcript shows the host attaching the skill again after one
+  expect(compactions[0]).toContain('/skills/swarm/SKILL.md again')
   // each stage is in the run's debug log: a run that was never compacted says why
   // every decision is there with its reason, once per change of it: asked from the first poll on and for seconds after, one line says so
   expect(stages.filter(one => one.why === 'the conversation is under the threshold')).toEqual([{ stage: 'not-owed', why: 'the conversation is under the threshold', held: 10_000, least: 100_000 }])
@@ -3002,6 +3019,8 @@ for (const works of [true, false]) test(`a compaction the session's own call can
   // asked of the session three times, then of the command once
   expect([refusals, compactions.length]).toEqual([3, 1])
   expect(compactions[0]).toContain(`coordinates the Swarm run "Economy swarm" at ${OWNED}`)
+  // after the command the host attaches the skill again itself: a second copy is about 14k tokens
+  expect(compactions[0]).not.toContain('SKILL.md')
   const finished = stages.filter(line => line.stage !== 'not-owed' && line.stage !== 'owed')
   const failures = seen.toasts.filter(text => text.includes('could not be compacted'))
   if (works) {

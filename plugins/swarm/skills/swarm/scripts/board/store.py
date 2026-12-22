@@ -5,10 +5,25 @@ import os
 from common import atomic_write
 
 from .budget import allocate
-from .candidate import actionable_candidate, detached_for, holding, table_of, void_pass
+from .candidate import actionable_candidate, candidate_stands, detached_for, holding, table_of, void_pass
 from .journal import COORDINATOR, LOADED_POSTS, SHARED_LOCK, append_post, is_post, load_state, loaded_posts
-from .posts import unanswered
+from .posts import readiness, unanswered
 from .roster import CONTEXT_STOP, READ_ONLY, hold_milestones, kind_of, targets
+
+
+def waits_for_next_candidate(name, member, candidate, posts):
+    """Whether NAME, a verifier's successor, still waits for its candidate: the one its predecessor's verdict rejected,
+    which reads as `actionable_candidate` while its workers rework it. It is released by another candidate on the
+    table, and by a coordinator post addressed to it after the brief that registered it — a coordinator that owes no
+    rework (a finding it rules no defect, a check it means to have re-taken) starts the successor on the candidate that
+    stands, instead of a slot nothing ever releases (member.after_candidate, member.after_brief)."""
+    after = member.get("after_candidate")
+    if after is None:
+        return False
+    if candidate is not None and candidate.get("candidate") != after:
+        return False
+    since = member.get("after_brief") or 0
+    return not any(p["seq"] > since and p["agent"] == COORDINATOR and name in p["to"] for p in posts)
 
 
 def hold_checks(d, state):
@@ -27,6 +42,29 @@ def hold_checks(d, state):
     for name, member in members.items():
         if not isinstance(member, dict):
             continue
+        if member.get("after_candidate") is not None:
+            if waits_for_next_candidate(name, member, candidate, loaded_posts(d)):
+                if member.get("checks_held") != "1":
+                    member["checks_held"] = "1"
+                    changed = True
+                continue
+            # Released for what is on the table now, and called by the board to review it: a coordinator's own brief
+            # starts a successor whose candidate the rework never changed, even while no worker is ready to say so.
+            member.pop("after_candidate")
+            member.pop("after_brief", None)
+            member["start_now"] = "1"
+            changed = True
+        if member.get("start_on") is not None and not member.get("killed"):
+            # A blocked verdict's successor, released onto that candidate alone: one reworked or superseded since is no
+            # work, and the slot waits as any verifier does.
+            stands = (isinstance(table, dict) and table.get("candidate") == member["start_on"]
+                      and candidate_stands(table, readiness(members, loaded_posts(d))))
+            if stands != (member.get("start_now") == "1"):
+                changed = True
+                if stands:
+                    member["start_now"] = "1"
+                else:
+                    member.pop("start_now", None)
         if name in waiting and name not in asked and not (candidate and candidate.get("verified_by") != name):
             if member.get("checks_held") != "1":
                 member["checks_held"] = "1"

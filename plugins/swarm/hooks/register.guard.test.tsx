@@ -828,7 +828,7 @@ test('S2: the commit guard follows escapes, case arms, env options and clustered
   }
 })
 
-test('F3: a command behind rtk reads as the command it runs, and any other rtk word is refused', async ($, on) => {
+test('F3: a command behind rtk reads as the command it runs, and a word rtk keeps for a tool of its own is refused', async ($, on) => {
   const state = {
     title: 'Guard swarm',
     members: {
@@ -856,11 +856,24 @@ test('F3: a command behind rtk reads as the command it runs, and any other rtk w
   expect((await bash('rtk bypass git checkout -- .')).deny).toContain('instead')
   // a path the member may write still passes behind the wrapper
   expect((await bash('rtk bypass git add src/bob/b.ts')).deny).toBeUndefined()
-  // any other rtk word hands the rest of its line to a tool no reader can place: the commit it may run is refused
+  // a word that only shapes the output runs the command after it: the commit is refused as the commit it is
   expect((await bash('rtk err git commit -m x')).deny).toContain('Shared-checkout writers')
-  // and in a worktree of its own, the write it hides is refused for what cannot be named
-  expect((await bash('rtk frobnicate rm -rf src', 'cara-1')).deny).toContain('writes a file the guard cannot name')
-  expect((await bash('rtk err rm -rf src', 'cara-1')).deny).toContain('writes a file the guard cannot name')
+  // a word rtk keeps for a tool of its own hands its line to that tool: in a worktree of its own, the write it may
+  // hide is refused for what cannot be named
+  expect((await bash('rtk lint --fix src', 'cara-1')).deny).toContain('writes a file the guard cannot name')
+  // behind a filter word, a proxied command or a word that is none of rtk's, the write is the command's own
+  expect((await bash('rtk err rm -rf src', 'cara-1')).deny).toContain('claimed by @')
+  expect((await bash('rtk git rm -rf src/bob/b.ts')).deny).toContain('instead')
+  expect((await bash('rtk rm -rf src/bob')).deny).toContain('claimed by @bob')
+  // a board call behind rtk is the board call it is: another member's post, a raise, an envelope at init, an approval
+  expect((await bash(`rtk python3 /p/board.py "${OWNED}" post bob --no-ask`)).deny).toBeDefined()
+  const coordinator = (command: string) => toolCall($, { tool: 'Bash', command })
+  expect((await coordinator(`rtk python3 /p/board.py "${OWNED}" limit --raise budget=9000000`)).deny).toBeDefined()
+  expect((await coordinator(`rtk err python3 /p/board.py "${OWNED}" limit --raise budget=9000000`)).deny).toBeDefined()
+  expect((await coordinator('rtk err python3 /p/board.py /project/.swarm/next init Sweep budget_envelope=8000000')).deny).toBeDefined()
+  expect((await coordinator(`rtk python3 /p/board.py "${OWNED}" approve accept`)).deny).toBeDefined()
+  // and a read behind rtk is a read (seen 2026-12-22: refused to three members as a write nobody could name)
+  expect((await bash('rtk read README.md; rtk grep -nE "a|b" README.md; rtk xcodebuild -version')).deny).toBeUndefined()
 })
 
 test('S3: a member name that is only "@" is refused rather than read as no name', async ($, on) => {
@@ -2793,6 +2806,7 @@ for (const compaction of ['done', 'skipped'] as const) test(`/swarm-kill retires
   await clock.advance(10)
   expect(compacted.length).toBe(1)
   expect(compacted[0]).toContain('no longer a Swarm coordinator')
+  expect(compacted[0]).not.toContain('SKILL.md')
   expect(seen.toasts.some(text => text.includes('Run /compact'))).toBe(compaction === 'skipped')
 
 

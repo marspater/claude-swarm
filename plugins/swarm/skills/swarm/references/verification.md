@@ -27,6 +27,6 @@ Prepare refuses a whole-file rewrite, a lost newline, mixed formatting, or a rem
 
 ## The verifier
 
-Post the candidate, its path and the full test command, `VERIFY ... test <candidate> <verifier> [--timeout <seconds>]` (or `SWARM_VERIFY_TIMEOUT`), mentioning it. It reviews, runs it, and answers with the board's `verdict`: `outcome` `pass`, `fail` or `blocked`, numbered findings, rulings on the open ones. It never passes skipped checks; a retired verifier's pass is stale, so its successor runs `test`.
+Post the candidate, its path and the full test command, `VERIFY ... test <candidate> <verifier> [--timeout <seconds>]` (or `SWARM_VERIFY_TIMEOUT`; pass one for a suite that can hang: a check that outlives it is ended with everything it started), mentioning it. It reviews, runs it, and answers with the board's `verdict`: `outcome` `pass`, `fail` or `blocked`, numbered findings, rulings on the open ones. It never passes skipped checks; a retired verifier's pass is stale, so its successor runs `test`.
 
 Then `finishing.md`, judging from the `READY` posts and the report, not the repo.

@@ -3,7 +3,7 @@ import type { EngineInterface } from 'claude-code'
 
 import { RUN, TRAILING_SLASHES, runsNamed } from './command'
 import { normalizePath, resolveRealPath } from './guard'
-import { budgetOf, tokensUsed, type Report } from './roster'
+import { budgetOf, envelopeOf, tokensUsed, type Report } from './roster'
 import { clean, clipPlain, compact, head } from './text'
 import { BOARD_READS, COMMIT_ID, PAGE, type BoardInput } from './board-tool'
 
@@ -299,17 +299,54 @@ export function headOf($: EngineInterface, checkout: string) {
     .then(answer => answer.exitCode === 0 && COMMIT_ID.test(answer.stdout.trim()) ? answer.stdout.trim() : '', () => '')
 }
 
-/** The standing budget of the run TARGET names, as its caller chose it; 0 when none is set or it cannot be read. */
-export async function standingBudget($: EngineInterface, target: Promise<string>): Promise<number> {
+/** The two run figures only the user may raise, as they stand; 0 where none is set. */
+export interface StandingBudget { readonly budget: number; readonly envelope: number }
+export const NO_BUDGET = Object.freeze({ budget: 0, envelope: 0 } as const satisfies StandingBudget)
+/**
+ * What a run's roster says of it as a conversation takes it. `made`: nothing was spent in it and nobody was started,
+ * which is how a run just made reads, with its two figures and whether its budget is still the board's to set (`limit
+ * budget=` ends that, for good). `under-way`: an older run. `unread`: its roster could not be read.
+ */
+export type TakenRun =
+  | ({ readonly state: 'made'; readonly isAllocated: boolean } & StandingBudget)
+  | { readonly state: 'under-way' }
+  | { readonly state: 'unread' }
+const UNREAD_RUN = Object.freeze({ state: 'unread' } as const satisfies TakenRun)
+const RUN_UNDER_WAY = Object.freeze({ state: 'under-way' } as const satisfies TakenRun)
+/**
+ * Apart from `standingBudget`, where an unread roster stands for no budget: here the caller holds the run to the user's
+ * word, and must not take an unread one for a run that names no figure. IS_OWED: its hold is still owed from when it
+ * was made, so it is read as made whatever it has spent or started since.
+ */
+export async function takenRun($: EngineInterface, dir: string, isOwed = false): Promise<TakenRun> {
+  try {
+    const parsed: unknown = JSON.parse(await $.fs.read(`${dir}/members.json`))
+    if (!isObject(parsed)) return UNREAD_RUN
+    if (!isOwed && tokensUsed(isObject(parsed.usage) && isObject(parsed.usage.tokens) ? parsed.usage.tokens : {})) return RUN_UNDER_WAY
+    // A member that was started has an agent: the run is under way, whatever was charged to it yet. Its id alone is a
+    // word `member id=` takes from anyone, so only one the host started an agent under counts, by its id or its teammate address (the roster keeps the address where there is one); a host that cannot be
+    // asked vouches for none, and the run is held to the user's word.
+    const ids = Object.values(isObject(parsed.members) ? parsed.members : {}).flatMap(member => isObject(member) && typeof member.id === 'string' && member.id ? [member.id] : [])
+    if (!isOwed && ids.length && (await $.agent.list().catch(() => [])).some(agent => ids.includes(agent.id) || (agent.teammateId !== undefined && ids.includes(agent.teammateId)))) return RUN_UNDER_WAY
+    const limits = isObject(parsed.limits) ? parsed.limits : {}
+    return { state: 'made', budget: budgetOf({ limits }), envelope: envelopeOf({ limits }), isAllocated: Boolean(parsed.auto_budget) }
+  } catch {
+    return UNREAD_RUN
+  }
+}
+/** What stands in the run TARGET names, as its caller chose it; NO_BUDGET when it cannot be read. */
+export async function standingBudget($: EngineInterface, target: Promise<string>): Promise<StandingBudget> {
   const dir = await target.catch(() => '')
-  if (!dir) return 0
+  if (!dir) return NO_BUDGET
   // The board's own word, never the pane's snapshot: that is as old as the last poll, and a raise judged against it
   // could pass a figure the saved budget does not allow. A roster this cannot read stands for no budget, so only a
   // figure the user wrote passes. Seen in a test: a budget raised to 3M while the snapshot still held 1M refused a cut
   // to 2M.
   try {
-    return Number((JSON.parse(await $.fs.read(`${dir}/members.json`)) as { limits?: { budget?: string } } | null)?.limits?.budget ?? 0) || 0
+    const parsed: unknown = JSON.parse(await $.fs.read(`${dir}/members.json`))
+    const limits = isObject(parsed) && isObject(parsed.limits) ? parsed.limits : {}
+    return { budget: budgetOf({ limits }), envelope: envelopeOf({ limits }) }
   } catch {
-    return 0
+    return NO_BUDGET
   }
 }

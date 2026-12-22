@@ -639,7 +639,7 @@ export function formatToolCounts(counts: ReadonlyMap<string, readonly [number, n
 }
 
 /** Compaction instructions for a milestone boundary, keeping the record JSON verbatim (clipped at 8k). */
-export function milestoneCompact(recordJson: string, recordPath: string, nextName: string, acceptedName: string, pluginRoot: string): string {
+export function milestoneCompact(recordJson: string, recordPath: string, nextName: string, acceptedName: string): string {
   const clipped = recordJson.length > RECORD_CLIP ? `${recordJson.slice(0, RECORD_CLIP - 1)}…` : recordJson
   return [
     `Compact for milestone ${nextName} after milestone ${acceptedName} landed.`,
@@ -647,6 +647,6 @@ export function milestoneCompact(recordJson: string, recordPath: string, nextNam
     `Keep the handover record at ${recordPath} verbatim:`,
     clipped,
     `Leave out milestone ${acceptedName}'s work beyond the record, file contents, tool output and whatever the board holds.`,
-    `on the next wake read the board, then the record at ${recordPath}, and Read ${pluginRoot}/skills/swarm/SKILL.md again`,
+    `on the next wake read the board, then the record at ${recordPath}`,
   ].join('\n\n')
 }

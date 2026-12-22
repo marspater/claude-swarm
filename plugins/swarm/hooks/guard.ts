@@ -2,7 +2,7 @@
 // as the shell runs it. Needs the engine only for the file system and git.
 import type { EngineInterface } from 'claude-code'
 
-import { ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMAND_CAP, COMMITTING, heldBoardNames, isOverlong, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, QUOTED_CHAR, QUOTED_LITERALS, guardedQuoteEnd, RUNNERS, runsHeldInitStatement, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, suCommand, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
+import { RTK_FILTERS, RTK_OWN, ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMAND_CAP, COMMITTING, heldBoardNames, isOverlong, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, QUOTED_CHAR, QUOTED_LITERALS, guardedQuoteEnd, RUNNERS, runsHeldInitStatement, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, suCommand, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
 import { pathCovers, type Roster } from './roster'
 
 export function normalizePath(p: string): string {
@@ -826,8 +826,12 @@ function executableIndex(words: readonly string[]): number {
 
 /** A statement's words once a leading rtk is read: `words` are what runs, or `unknown` when rtk hands them to a tool of its own. */
 type RtkWords = { readonly unknown: false; readonly words: readonly string[] } | { readonly unknown: true }
-// rtk's own word before a command it runs as itself: `bypass`, and `proxy`, the deprecated alias `rtk bypass --help` names.
-const RTK_WRAPPERS = new Set(['bypass', 'proxy'])
+// rtk's own word before a command it runs as itself: `bypass`, `proxy` (the deprecated alias `rtk bypass --help`
+// names), and the words that only shape what that command prints.
+const RTK_WRAPPERS = new Set(['bypass', 'proxy', ...RTK_FILTERS])
+// `rtk read <files>` prints files as cat does and has no option that writes one: read as cat, which every reader knows.
+const RTK_READ = 'read'
+const CAT = 'cat'
 // rtk's own options that take no value, which stand between that word and the command.
 const RTK_VALUELESS = new Set(['--skip-env'])
 const RTK_OWN_HELP = new Set(['-h', '--help'])
@@ -836,9 +840,11 @@ const RTK_OWN_HELP = new Set(['-h', '--help'])
  * WORDS once a leading rtk is read, with what stands before it kept in place (`env FOO=1 rtk …`, `time rtk …`).
  * `rtk bypass <command>` runs the command after it as itself — the wrapper rtk's hook puts on a call it rewrote — and
  * so does `rtk proxy`, its deprecated alias: a write behind either is that same write, and rtk's own help runs nothing.
- * Every other form is `unknown`: rtk hands the rest of its line to a tool of its own (`rtk err <command>`,
- * `rtk git status`, `rtk recall <id>`), so what runs, and what that writes, cannot be read here, and a reader refuses
- * it rather than read it as writing nothing.
+ * A word that only shapes the command's output (`rtk err <command>`) is read the same way, a word that is none of rtk's
+ * own (`rtk git status`, `rtk grep …`, `rtk xcodebuild …`) is read as the command it names, and `rtk read` as `cat`.
+ * Every other form is `unknown`: rtk hands the rest of its line to a tool of its own (`rtk lint`, `rtk recall <id>`,
+ * `rtk run -c …`), so what runs, and what that writes, cannot be read here, and a reader refuses it rather than read it
+ * as writing nothing.
  */
 function withoutRtk(words: readonly string[]): RtkWords {
   const at = executableIndex(words)
@@ -846,6 +852,9 @@ function withoutRtk(words: readonly string[]): RtkWords {
   const sub = words[at + 1]
   // Bare `rtk`, and rtk's own help: no command of its runs, and no reader here knows the name `rtk`.
   if (sub === undefined || RTK_OWN_HELP.has(sub)) return { unknown: false, words: [...words] }
+  // A word that is none of rtk's own runs as the command it names: `rtk git rm x` writes what `git rm x` writes.
+  if (!RTK_WRAPPERS.has(sub) && !RTK_OWN.has(sub) && !sub.startsWith('-')) return { unknown: false, words: [...words.slice(0, at), ...words.slice(at + 1)] }
+  if (sub === RTK_READ) return { unknown: false, words: [...words.slice(0, at), CAT, ...words.slice(at + 2)] }
   if (!RTK_WRAPPERS.has(sub)) return { unknown: true }
   let run = at + 2
   while (words[run] === END_OF_OPTIONS || RTK_VALUELESS.has(words[run] ?? '')) run++
@@ -985,12 +994,27 @@ export function hasHiddenBoardMilestone(command: string): boolean {
   return hasHiddenBoardAction(command, 'milestone', MILESTONE_WORD)
 }
 
+// Matches "init t budget_envelope=5000000"; rejects "init t budget=5000000".
+// https://regex101.com/?flavor=javascript&regex=envelope&flags=g&testString=init%20t%20budget_envelope%3D5000000%0Ainit%20t%20budget%3D5000000
+const ENVELOPE_WORD = /envelope/
+// Quotes and backslashes, taken out before a word is looked for: "budget_env'elope'=5" → "budget_envelope=5"; "a=5" is unchanged.
+// https://regex101.com/?flavor=javascript&regex=%5B%27%22%5C%5C%5D&flags=g&testString=budget_env%27elope%27%3D5%0Aa%3D5
+const QUOTING = /['"\\]/g
+// The word init alone. Matches "board.py /r init t"; rejects "initial".
+// https://regex101.com/?flavor=javascript&regex=%5Cbinit%5Cb&flags=g&testString=board.py%20%2Fr%20init%20t%0Ainitial
+const INIT_WORD = /\binit\b/
+/** Whether a command makes a run in a way that cannot be read (`$S … init …`, a wrapper, a substitution) and names an envelope. */
+export function hidesInitEnvelope(command: string): boolean {
+  return ENVELOPE_WORD.test(command.replace(QUOTING, '')) && hasHiddenBoardAction(command, 'init', INIT_WORD)
+}
+
 /**
- * Whether a command could be a board `limit` or `milestone` call, hidden or typed out, for a guard that could not run:
- * read loosely. The fallback takes a throw here for a call.
+ * Whether a command could be a board `limit` or `milestone` call, hidden or typed out, or an `init` that names an
+ * envelope, for a guard that could not run: read loosely. The fallback takes a throw here for a call.
  */
 export function mayLimit(command: string): boolean {
-  return hasHiddenBoardLimit(command) || hasHiddenBoardMilestone(command) || boardCalls(command).some(call => call.action === 'limit' || call.action === 'milestone')
+  return hidesInitEnvelope(command) || (ENVELOPE_WORD.test(command.replace(QUOTING, '')) && boardCalls(command).some(call => call.action === 'init')) ||
+    hasHiddenBoardLimit(command) || hasHiddenBoardMilestone(command) || boardCalls(command).some(call => call.action === 'limit' || call.action === 'milestone')
 }
 
 // The engine's file name part as a word of its own, read off the raw text. Matches "python3 /p/board.py /r x" and

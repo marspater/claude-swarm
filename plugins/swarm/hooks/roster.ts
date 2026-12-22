@@ -65,6 +65,7 @@ export const LEGACY_POLICY: Policy = {
   context_cap: '',
   milestone_compact: 'off',
   compact_at: '',
+  fresh_verifier: 'off',
 }
 
 const onOff = (val: unknown, fallback: 'on' | 'off'): 'on' | 'off' =>
@@ -103,6 +104,7 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
     context_cap: cap,
     milestone_compact: onOff(raw?.milestone_compact, LEGACY_POLICY.milestone_compact ?? 'off'),
     compact_at: tokenPolicy(raw?.compact_at, COMPACT_FLOOR),
+    fresh_verifier: onOff(raw?.fresh_verifier, LEGACY_POLICY.fresh_verifier ?? 'off'),
   }
   if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'off')
   if (raw?.gate !== undefined) result.gate = onOff(raw.gate, 'off')
@@ -569,6 +571,21 @@ export function unreadWake(pending: readonly Pick<Post, 'seq' | 'check' | 'route
 
 export function budgetOf(state: { readonly limits?: Readonly<Record<string, unknown>> }): number {
   return positive(state.limits?.budget)
+}
+
+/** What a new run may spend before anyone names a budget. Mirrors board/budget.py `DEFAULT_BUDGET`. */
+export const DEFAULT_BUDGET = 3_000_000
+
+/** The total the user let the budget rise to by itself; 0 when they named none. */
+export const envelopeOf = (state: { readonly limits?: Readonly<Record<string, unknown>> }): number => positive(state.limits?.budget_envelope)
+
+/**
+ * What the run may spend before its budget pauses it: the budget, or the envelope above it; 0 with no budget. What is
+ * judged ahead of the board, the 80% note and an estimated halt, is judged by this. Mirrors board/budget.py `budget_bound`.
+ */
+export function budgetBound(state: { readonly limits?: Readonly<Record<string, unknown>> }): number {
+  const budget = budgetOf(state)
+  return budget && Math.max(budget, envelopeOf(state))
 }
 
 // A map read from the roster: a value that is no plain object, a string or a list, holds no entries.
@@ -1280,6 +1297,7 @@ export function parse(
     // Unread posts that owe the coordinator no turn are nothing to act on. An older board does not say: they stay.
     attention: [...(report?.items ?? []).filter(item => item.kind !== UNREAD_ITEM || report?.coordinator_wake !== null), ...zombieAttention],
     budget: budgetOf(state),
+    ...(budgetBound(state) > budgetOf(state) ? { budgetEnvelope: budgetBound(state) } : {}),
     tokens: Object.fromEntries(entriesOf(state.usage?.tokens).map(([actor, count]) => [actor, positive(count)])),
     check: checkOf(report?.check),
     gates: isClosed || !Array.isArray(report?.gates) ? [] : report.gates.filter(isRecord).flatMap(g =>

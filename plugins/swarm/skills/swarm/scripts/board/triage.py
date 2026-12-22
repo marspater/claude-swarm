@@ -4,11 +4,11 @@ import os
 import time
 
 from .budget import (
-    LOOP_STEPS, LOOP_TOKENS, PAIR_SHARE, SPEND_FLOOR, SPEND_SHARE, budget_usage, heavy, spent, usage_key, usage_keys,
+    LOOP_STEPS, LOOP_TOKENS, PAIR_SHARE, SPEND_FLOOR, SPEND_SHARE, budget_usage, envelope_note, heavy, spent, usage_key, usage_keys,
     used_by,
 )
 from .candidate import (
-    check_view, checks_item, checks_running, gate_item, gate_waiter_running, open_gates, ready_to_accept,
+    QUEUED_STALE_S, check_view, checks_item, checks_running, gate_item, gate_waiter_running, open_gates, ready_to_accept,
     recent_stale_pass, resting, table_of, verification_running, waiter_running, waiting_verifiers,
 )
 from .commits import project_is_repo
@@ -37,13 +37,14 @@ def attention(state, posts, d=None):
     team, ready = team_of(members), readiness(members, posts)
     items, asked = [], {}
     held = waiting_verifiers(d, state)
-    if state.get("paused"):
-        items.append({"kind": "paused", "member": COORDINATOR, "seq": 0, "text": "The run is paused: " + state["paused"]})
     budget, total = budget_usage(state)
+    if state.get("paused"):
+        items.append({"kind": "paused", "member": COORDINATOR, "seq": 0, "text": "The run is paused: " + state["paused"]
+                      + (envelope_note(state) if state["paused"] == spent(budget) else "")})
     if budget and total >= budget and state.get("paused") != spent(budget):  # nobody is woken, whatever the pause says
         items.append({"kind": "paused", "member": COORDINATOR, "seq": 0,
-                      "text": "The token budget is spent (%s of %s), so nobody is woken. Ask the user for a higher budget; once they name a figure, run limit --raise budget=<tokens>, then resume"
-                              % (f"{total:,}", f"{budget:,}")})
+                      "text": "The token budget is spent (%s of %s)%s, so nobody is woken. Ask the user for a higher budget; once they name a figure, run limit --raise budget=<tokens>, then resume"
+                              % (f"{total:,}", f"{budget:,}", envelope_note(state))})
     if not state.get("closed"):
         owed = unread_of(COORDINATOR, members, posts)
         if owed:  # a coordinator that follows the run some other way leaves reports and questions unseen
@@ -186,7 +187,9 @@ def attention(state, posts, d=None):
     if (gate := gate_item(d, state, posts)):
         items.append(gate)
     owed = state.get("owed_dispatch")
-    if isinstance(owed, dict) and (owed.get("failed") or (d is not None and not waiter_running(d))):
+    # One owed to a verifier's successor (`queued`) has a waiter starting, or started again by the next command.
+    starting = isinstance(owed, dict) and time.time() - owed.get("queued", 0) < 2 * QUEUED_STALE_S
+    if isinstance(owed, dict) and (owed.get("failed") or (d is not None and not starting and not waiter_running(d))):
         items.append({"kind": "dispatch", "member": COORDINATOR, "seq": 0,
                       "text": "The planned candidate was never prepared: %s. Run dispatch to prepare it now" % (
                           owed.get("failed") or "the background step that waits for the verification lock ended before "

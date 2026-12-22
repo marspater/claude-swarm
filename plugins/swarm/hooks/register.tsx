@@ -4,18 +4,18 @@ import type { AgentInfo, EngineInterface, Register, SessionMessage, Timer, ToolC
 
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
-import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
+import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
-import { boardAnswer, boardCommand, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
+import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardCommand, takenRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { countRender, forgetRenders, invalidateRender, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -397,6 +397,9 @@ let coordinatorHeld = 0
 // first step after one, undefined before the session's first.
 let floor: number | undefined
 let awaitingFloor = false
+// What the host said the conversation's messages hold, and the context that answer was counted over: asked again only
+// once the context moved.
+let messagesAt: MessagesHeld | undefined
 // The `session.compact` hook heard the compaction the session's own call is making, so its answer arms nothing again.
 let isCompactionHeard = false
 const contextTold = new Map<string, 'note' | 'stop'>()
@@ -411,10 +414,13 @@ function forgetSpend(): void {
   coordinatorHeld = 0
   floor = undefined
   awaitingFloor = false
+  messagesAt = undefined
   contextTold.clear()
   windTold.clear()
   windingDown = ''
 }
+/** What a shown run may spend before it pauses, as `budgetBound` reads the roster. */
+const boundOf = (shown: Swarm): number => shown.budgetEnvelope ?? shown.budget
 /** A run whose budget was changed and is no longer near it is no longer winding down. */
 function windUp(dir: string, used: number, budget: number): void {
   if (windingDown !== dir || budget === windBudget || isWindingDown(used, budget)) return
@@ -2020,11 +2026,98 @@ async function bindOnce($: EngineInterface, dir: string): Promise<boolean> {
     const out = saved.stdout.trim()
     const boundDir = RUN.test(out) ? out : canonical
     if (await read($, run) === boundDir) return true
+    claimFigures(boundDir)
+    const held = await holdFreshRun($, boundDir)
+    // A /clear during the hold: the run is the ended conversation's, not this one's.
+    if (sEpoch !== sessionEpoch || isEnding) return false
     await own($, boundDir)
+    // After `own`, which drops what the run before was owed.
+    if (held) notesOwed.push(held)
     return true
   } catch {
     return false
   }
+}
+
+/** Whether the hooks' own `limit` with OPTIONS was saved. A board that did not answer saved nothing, which the caller says. */
+async function ranLimit($: EngineInterface, dir: string, options: readonly string[]): Promise<boolean> {
+  try {
+    return (await boardCommand($, dir, ['limit', ...options])).exitCode === 0
+  } catch {
+    return false
+  }
+}
+
+/** A figure of a run just made that is no word of the user's: the `limit` option that takes it back, and what it was. */
+interface Unnamed { readonly option: string; readonly was: string }
+const CLEAR_ENVELOPE = 'budget_envelope='
+/** An unread roster is taken for one whose envelope nobody named: the one figure that can be cleared unseen. */
+const UNREAD_ENVELOPE: readonly Unnamed[] = [{ option: CLEAR_ENVELOPE, was: 'a budget envelope' }]
+
+/**
+ * The figures a run just made holds that the user did not name. The board's own allocation and a cut are nobody's word
+ * to give: only a budget set above a new run's, or lifted, and an envelope.
+ */
+function unnamedFigures(made: Extract<TakenRun, { state: 'made' }>): readonly Unnamed[] {
+  const isBudgetNamed = made.isAllocated || (made.budget ? made.budget <= DEFAULT_BUDGET || userFigures.has(made.budget) : userLiftedBudget)
+  return [
+    ...(isBudgetNamed ? [] : [{ option: `budget=${DEFAULT_BUDGET}`, was: made.budget ? `a budget of ${compact(made.budget)}` : 'no budget' }]),
+    ...(!made.envelope || userFigures.has(made.envelope) ? [] : [{ option: CLEAR_ENVELOPE, was: `a budget envelope of ${compact(made.envelope)}` }]),
+  ]
+}
+
+// The run whose figures nobody named are still to be taken back: the board refused or did not answer.
+let holdOwed = ''
+let holdRetry: Promise<void> | undefined
+/** Tries an owed hold again, one attempt at a time, and tells the coordinator once it lands. Only for the run this conversation drives. */
+function retryHold($: EngineInterface): Promise<void> {
+  const dir = holdOwed
+  if (!dir || dir !== ownedPath) return Promise.resolve()
+  holdRetry ??= (async () => {
+    try {
+      const said = await holdFreshRun($, dir)
+      if (said && holdOwed !== dir) notesOwed.push(said)
+    } finally {
+      holdRetry = undefined
+    }
+  })()
+  return holdRetry
+}
+
+/**
+ * Holds a run nothing was spent in, which is how one just made reads, to the user's word on its budget and its
+ * envelope, by its roster: a command that held the script and the option's name in variables is read by no guard before
+ * it runs, and a script file by none at all, so a `limit --raise` beside the `init` that made the run met nobody. Only
+ * once the board has bound the run to this conversation: one that only read another conversation's run changes nothing
+ * in it. A run under way is an older one resumed, whose user's figures this conversation never saw. Answers with what
+ * to tell the coordinator, '' for nothing.
+ */
+async function holdFreshRun($: EngineInterface, dir: string): Promise<string> {
+  // One whose hold is still owed is judged by its figures though it has spent since: it was made here.
+  const taken = await takenRun($, dir, holdOwed === dir)
+  if (taken.state === 'under-way') return ''
+  const unnamed = taken.state === 'made' ? unnamedFigures(taken) : UNREAD_ENVELOPE
+  if (!unnamed.length) {
+    if (holdOwed === dir) holdOwed = ''
+    return ''
+  }
+  const options = unnamed.map(one => one.option)
+  // The board ends an envelope with the cut that sets the budget back, the user's own too: theirs is set again.
+  const kept = taken.state === 'made' && taken.envelope && !options.includes(CLEAR_ENVELOPE) && options.length ? [`budget_envelope=${taken.envelope}`] : []
+  const isHeld = await ranLimit($, dir, options)
+  const isKept = isHeld && (!kept.length || await ranLimit($, dir, ['--raise', ...kept]))
+  logEvent($, dir, 'budget-held', { options, kept, held: isHeld, restored: isKept })
+  const was = unnamed.map(one => one.was).join(' and ')
+  // The run is taken either way, since a run nobody drives is guarded by nothing; a hold that failed is owed, and tried
+  // again at each poll and before each charge (`retryHold`), so the board never raises to a figure nobody named. An
+  // increment the user named for a run made in the same command (`init`, then `limit --raise budget=+N`) is taken back
+  // too: the sum is no figure they wrote.
+  holdOwed = isHeld ? '' : dir
+  if (!isHeld) return `Swarm could not take back ${was} this run was made with, which the user did not name. Do it before anything else: limit ${options.join(' ')}`
+  // The cut stands and took the user's envelope with it: said as that, since repeating the cut would set nothing right.
+  if (!isKept) return `Swarm took back ${was} this run was made with (limit ${options.join(' ')}). That cut ended the envelope the user named, and Swarm could not set it again. Do it before anything else: limit --raise ${kept.join(' ')}`
+  // Nothing is said of a roster that could not be read: what it held is not known.
+  return taken.state === 'made' ? `Swarm took back ${was} this run was made with (limit ${options.join(' ')}): each is a total the user writes in this conversation. Once they name one, set it with limit --raise.${kept.length ? ` The envelope they named stands: ${kept.join(' ')}.` : ''}` : ''
 }
 
 /**
@@ -2396,6 +2489,7 @@ async function refresh($: EngineInterface): Promise<void> {
   const epoch = generation
   try {
     const now = await $.clock.now()
+    await retryHold($)
     const owned = await read($, run)
     let dir = owned
     if (dir === '') {
@@ -2498,7 +2592,7 @@ async function refresh($: EngineInterface): Promise<void> {
       if (drove) ownedRoster = { dir, closed: state.closed === true, policy: state.policy, members: state.members }
       else ownedRoster = undefined
     }
-    windUp(dir, tokensUsed(state.usage?.tokens), budgetOf(state))
+    windUp(dir, tokensUsed(state.usage?.tokens), budgetBound(state))
     const agentStates = JSON.stringify(agents.map(a => [a.id, a.teammateId, a.status]))
     const progress = JSON.stringify([dir, board.length, agentStates, state.paused, state.closed,
       Object.entries(state.members).map(([name, m]) => [name, m.id, m.killed, m.last_read_seq, m.last_nudged_seq ?? 0, m.wake_claim?.attempts ?? 0, (m.wake_claim?.attempts ?? 0) >= WAKE_ATTEMPTS])])
@@ -2777,7 +2871,7 @@ async function refresh($: EngineInterface): Promise<void> {
               isAsked: false,
               run: dir,
               turns: coordinatorTurnsEnded,
-              instructions: milestoneCompact(recText, recAbs, boundary.next, boundary.accepted, $.plugin.root),
+              instructions: milestoneCompact(recText, recAbs, boundary.next, boundary.accepted),
               milestone: { accepted: boundary.accepted, next: boundary.next, record: boundary.record, owner: epoch },
             }
             if (!isCoordinatorBusy) compactOwed($)
@@ -3284,14 +3378,20 @@ async function released($: EngineInterface, dir: string): Promise<void> {
  * the board, written from the whole conversation, so nothing a member gets can lose by a compaction after that
  * point; before it, one could. Seen live: a coordinator that started at 132k tokens spent 1.2M of a 6.7M run.
  */
-const runCompact = (dir: string, title: string, root: string) =>
+const runCompact = (dir: string, title: string) =>
   `This conversation coordinates the Swarm run "${title}" at ${dir}, and goes on coordinating it. Summarize it for the ` +
   'same coordinator. Keep, in the user\'s own words, the task and every later instruction, limit and preference; the ' +
   'verification checks and commands agreed for the run; decisions made and why; anything a member reported to you ' +
   'that is in no board post; questions still open with the user; uncommitted or unlanded work. Leave out file contents ' +
   'you read, tool output, and whatever the board holds (briefs, reports, the roster, usage). End with: the board is ' +
-  `the memory of this run; on every wake read it first (the board tool's read action), and Read ${root}/skills/swarm/SKILL.md ` +
-  'again before the next step whose rules are no longer in view.'
+  "the memory of this run; on every wake read it first (the board tool's read action)."
+/**
+ * Added for the session's own call alone. After /compact the host attaches the invoked skill again (33 of 33 recorded
+ * ones, to 22 December 2026), and a second copy is paid for at every later turn. No transcript holds a compaction the
+ * session's own call made, so there the coordinator is still told where its rules are.
+ */
+const rereadSkill = (root: string): string =>
+  ` Then Read ${root}/skills/swarm/SKILL.md again before the next step whose rules are no longer in view.`
 let compactedAt = -1
 // The run's compaction in its debug log, by stage: not-owed (with the reason), owed, done, skipped, failed.
 const COMPACTION = 'compaction'
@@ -3355,18 +3455,64 @@ const WHY_CHARS = 300
 const TOLD_CHARS = 120
 // The token figures the user has written in this conversation: the only budgets the coordinator may set above the
 // one that stands. Seen live: a coordinator whose team was estimated past the budget set 3,000,000 by itself.
-const userFigures = new Set<number>()
+// Each with the run this conversation drove when it was written, '' with none: a figure named for one run is no word
+// on the next (`claimFigures`).
+const userFigures = new Map<number, string>()
 // The amounts the user asked to add ("raise it by 500k"): the only increments `budget=+N` may carry, never a total.
-const userIncrements = new Set<number>()
+const userIncrements = new Map<number, string>()
 let userLiftedBudget = false
+let liftedUnder = ''
+/** Keeps what the user's TEXT says of the budget, for the run this conversation drives now or else the next it takes. */
+function heedBudgetWords(text: string): void {
+  for (const figure of figuresIn(text)) userFigures.set(figure, ownedPath)
+  incrementsIn(text).forEach(amount => userIncrements.set(amount, ownedPath))
+  if (asksLiftBudget(text)) {
+    userLiftedBudget = true
+    liftedUnder = ownedPath
+  }
+}
+/**
+ * As this conversation takes the run DIR: what the user said of the budget while it drove another run was said of that
+ * one and is dropped, and what they said while it drove none is this run's from here on.
+ */
+function claimFigures(dir: string): void {
+  for (const said of [userFigures, userIncrements]) {
+    for (const [figure, under] of said) {
+      if (under && under !== dir) said.delete(figure)
+      else said.set(figure, dir)
+    }
+  }
+  if (liftedUnder && liftedUnder !== dir) userLiftedBudget = false
+  liftedUnder = dir
+}
 const BUDGET_IS_USERS = 'Nothing changed: the budget is the user\'s to set, and no message of theirs names this figure. Tell them what the run has used and what the plan estimates, and ask for the new total as a figure. Once they write one, set it. Lowering the budget needs no word from them.'
 const BUDGET_NEEDS_PLAIN_ARGS = 'Nothing ran: set run limits with the board tool or a direct board command with literal options.'
 const SHELL_LIMIT_EXPANSION = /[$`*?\[\]{}]/
 const allowsBudgetFigure = (asked: number, plus = false) => asked === 0 ? userLiftedBudget : (plus ? userIncrements : userFigures).has(asked)
+// A run budget option and what it asks: "budget=3000000" → (no group, "3000000"), "budget_envelope=5000000" →
+// ("_envelope", "5000000"); rejects "member_budget=1" and "budget".
+// https://regex101.com/?flavor=javascript&regex=%5Ebudget%28_envelope%29%3F%3D%28.%2A%29%24&flags=gm&testString=budget%3D3000000%0Abudget_envelope%3D5000000%0Amember_budget%3D1%0Abudget
+const BUDGET_OPTION = /^budget(_envelope)?=(.*)$/s
+// The one form the board takes for an envelope. Matches "5000000"; rejects "+500000", "5e6" and "".
+// https://regex101.com/?flavor=javascript&regex=%5E%5B0-9%5D%2B%24&flags=gm&testString=5000000%0A%2B500000%0A5e6
+const PLAIN_COUNT = /^[0-9]+$/
+interface BudgetAsk { readonly isEnvelope: boolean; readonly figure: number; readonly isIncrement: boolean }
+/** An envelope's figure from its text: 0 clears it, and what is no plain count is NaN, which nobody named. */
+function envelopeFigure(text: string): number {
+  if (!text) return 0
+  return PLAIN_COUNT.test(text) ? Number(text) : NaN
+}
+/** What OPTION asks of the run's budget or of its envelope; undefined for any other option. */
+function budgetAsked(option: string): BudgetAsk | undefined {
+  const [, envelope, text] = BUDGET_OPTION.exec(option.trim()) ?? []
+  if (text === undefined) return undefined
+  if (envelope) return { isEnvelope: true, figure: envelopeFigure(text), isIncrement: false }
+  return { isEnvelope: false, figure: text === '' ? 0 : Number(text), isIncrement: text.trim().startsWith('+') }
+}
 /** The increments (`budget=+N`) a `limit` call's OPTIONS add, each once: the board applies only the last `budget=`. */
 const incrementsAsked = (options: string[]) => [...new Set(options.flatMap(option => {
-  const asked = /^budget=(.*)$/s.exec(option.trim())?.[1]
-  return asked?.trim().startsWith('+') ? [Number(asked)] : []
+  const asked = budgetAsked(option)
+  return asked?.isIncrement ? [asked.figure] : []
 }))]
 /**
  * Takes the user's word for each increment ASKED as it is used: "raise it by 500k" is one raise, not every later one
@@ -3379,7 +3525,7 @@ function takeIncrements(asked: number[]): boolean {
   asked.forEach(amount => userIncrements.delete(amount))
   return true
 }
-const giveIncrements = (taken: number[]) => taken.forEach(amount => userIncrements.add(amount))
+const giveIncrements = (taken: number[]) => taken.forEach(amount => userIncrements.set(amount, ownedPath))
 /**
  * Whether the coordinator may set this budget: one no higher than the one that stands, or the total the user wrote.
  * "Raise it by 500k" names no total, so the coordinator asks for one: a raise it could apply would apply again.
@@ -3394,13 +3540,23 @@ const mayBudget = (asked: number, standing: number, plus = false) => Number.isSa
  */
 // With --raise the board writes the figure whatever the budget is by then, so only one the user wrote passes. Without
 // it, a cut passes here and the board refuses it if, by the time it writes, it would be a raise.
-const breaksBudget = (options: string[], standing: number) => options.some(option => {
-  const asked = /^budget=(.*)$/s.exec(option.trim())?.[1]
-  if (asked === undefined) return false
-  const figure = asked === '' ? 0 : Number(asked)
-  const plus = asked.trim().startsWith('+')
-  return options.some(word => word.trim() === '--raise') ? !allowsBudgetFigure(figure, plus) : !mayBudget(figure, standing, plus)
+const breaksBudget = (options: string[], standing: StandingBudget) => options.some(option => {
+  const asked = budgetAsked(option)
+  if (!asked) return false
+  const isRaise = options.some(word => word.trim() === '--raise')
+  if (asked.isEnvelope) return !mayEnvelope(asked.figure, isRaise ? 0 : standing.envelope)
+  return isRaise ? !allowsBudgetFigure(asked.figure, asked.isIncrement) : !mayBudget(asked.figure, standing.budget, asked.isIncrement)
 })
+/** Whether the coordinator may set this envelope: none at all, one no higher than the one that stands, or a total the user wrote. */
+const mayEnvelope = (figure: number, standing: number): boolean => figure === 0 || figure <= standing || userFigures.has(figure)
+// Each envelope a text for `init` names, wherever it stands: "Sweep budget_envelope=5000000" → "5000000"; "Sweep" has none.
+// The board takes one only at the end; one elsewhere is judged too, since the two languages split words at other spaces.
+// https://regex101.com/?flavor=javascript&regex=budget_envelope%3D%28%5CS%2A%29&flags=g&testString=Sweep%20budget_envelope%3D5000000%0ASweep
+const INIT_ENVELOPE = /budget_envelope=(\S*)/g
+/** Whether a run's TITLE, options at its end included, names an envelope the user did not. */
+const breaksInitEnvelope = (title: string): boolean =>
+  Array.from(title.matchAll(INIT_ENVELOPE), found => envelopeFigure(found[1] ?? '')).some(figure => !mayEnvelope(figure, 0))
+const INIT_NEEDS_PLAIN_ARGS = 'Nothing ran: start the run with the board tool\'s init, or a direct board command whose title and options are literal, so the token envelope it names can be read.'
 const limitOptions = (call: ParsedBoardCall) => withoutRedirects(shellWords(call.rest)).words.slice(1)
 
 const MILESTONE_NEXT_NEEDS_ABSOLUTE = 'Nothing ran: milestone --next names the run by the absolute path init printed.'
@@ -3450,7 +3606,7 @@ async function milestoneBudgetDenial($: EngineInterface, target: string | undefi
   const ms = parsed?.milestones?.find(m => m.name === mName)
   const standing = ms?.stage === 'started' ? (ms.budget ?? 0) : 0
   // Only a raise of a started milestone's budget is the user's: a new, planned or unbudgeted one is the plan's.
-  return (standing > 0 || options.includes('--raise')) && breaksBudget(options, standing) ? BUDGET_IS_USERS : undefined
+  return (standing > 0 || options.includes('--raise')) && breaksBudget(options, { ...NO_BUDGET, budget: standing }) ? BUDGET_IS_USERS : undefined
 }
 
 async function bashLimitDenial($: EngineInterface, command: string, calls: ParsedBoardCall[]): Promise<string | undefined> {
@@ -3465,8 +3621,15 @@ async function bashLimitDenial($: EngineInterface, command: string, calls: Parse
   if (hasHiddenBoardMilestone(command) && (/--(?:next|raise)|budget=/.test(command.replace(/['"\\]/g, '')) || await read($, run))) {
     return 'A milestone --next or budget change must be a plain top-level board.py <dir> milestone call.'
   }
+  if (hidesInitEnvelope(command)) return INIT_NEEDS_PLAIN_ARGS
   let hasRelative = false
   for (const call of calls) {
+    if (call.action === 'init') {
+      // What can be read is refused here, early and in words. A title the shell still changes (`"$T"`, `{a,b}`) is not
+      // guessed at: the run it makes is held to the user's word by its roster, as this conversation takes it.
+      if (breaksInitEnvelope(limitOptions(call).join(' '))) return BUDGET_IS_USERS
+      continue
+    }
     if (call.action === 'milestone') {
       const denial = await milestoneCallDenial($, call)
       if (denial) return denial
@@ -3488,7 +3651,7 @@ async function bashLimitDenial($: EngineInterface, command: string, calls: Parse
   if (!hasRelative) return
   let denial: string | undefined
   const blocked = await blocksRelativeBoardLimit($, command, async (call, target) => {
-    const standing = target === undefined ? 0 : await standingBudget($, resolveRunDir($, target))
+    const standing = target === undefined ? NO_BUDGET : await standingBudget($, resolveRunDir($, target))
     if (!breaksBudget(limitOptions(call), standing)) return false
     denial = target === undefined ? BUDGET_NEEDS_PLAIN_ARGS : BUDGET_IS_USERS
     return true
@@ -3517,6 +3680,27 @@ function awaitsBriefs(dir: string, members: Roster): boolean {
   const live = team.filter(([, member]) => member.killed !== '1')
   return !live.length || !live.every(([name]) => board.some(post => briefOf(post) === name))
 }
+const MESSAGES_CATEGORY = 'messages'
+const CONTEXT_MOVED = 'the context moved while it was read'
+/** What the host's breakdown says the messages hold (undefined when it gives none), and the context it counted them over. */
+interface MessagesHeld { readonly held: number; readonly messages: number | undefined }
+/**
+ * What the conversation's messages hold, as the host's own breakdown estimates it with no request sent, beside the
+ * context that same answer reports: a turn may end while it is asked, and its figure belongs to no other total. Kept for
+ * as long as the context stays at HELD, since a coordinator at rest is asked at every poll. A host that cannot be asked
+ * answers for HELD with no figure, and the threshold decides as before.
+ */
+async function messagesHeld($: EngineInterface, held: number): Promise<MessagesHeld> {
+  if (messagesAt?.held === held) return messagesAt
+  try {
+    const { context } = await $.session.usage({ breakdown: 'summary' })
+    messagesAt = { held: context.tokens ?? held, messages: context.breakdown?.categories.find(one => 'id' in one && one.id === MESSAGES_CATEGORY)?.tokens }
+  } catch {
+    messagesAt = { held, messages: undefined }
+  }
+  return messagesAt
+}
+
 async function owesRunCompaction($: EngineInterface, dir: string): Promise<boolean> {
   const epoch = sessionEpoch
   // Why no compaction is owed now, or '' when one may be. Asked again after the usage is read: the run may have
@@ -3582,6 +3766,25 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
     decided({ stage: Stage.notOwed, why: COMPACTION_TOO_LITTLE, held, least, floor })
     return false
   }
+  // Before the session's first compaction no floor is measured, and the threshold alone decided. A compaction frees
+  // only what the messages hold: the system prompt, the tools, every listing and the skill come back with it. Seen
+  // 2026-12-22: a run started in a fresh conversation, 100k before its first word, was compacted at 126k and came back
+  // at 111k, for 60k written again.
+  if (floor === undefined && (cap === undefined || held < cap)) {
+    const counted = await messagesHeld($, held)
+    // One snapshot for the total, the cap and the messages: a newer total is judged whole at the next poll.
+    const moved = blocked() || (counted.held === held ? '' : CONTEXT_MOVED)
+    if (moved) {
+      decided({ stage: Stage.notOwed, why: moved })
+      return false
+    }
+    const { messages } = counted
+    if (messages !== undefined && messages < COMPACT_GAIN) {
+      compactionHeld = undefined
+      decided({ stage: Stage.notOwed, why: COMPACTION_TOO_LITTLE, held, least, floor: held - messages })
+      return false
+    }
+  }
   if (pendingWhy) {
     let from = compactionHeld
     if (from?.epoch !== epoch || from.dir !== dir) {
@@ -3598,7 +3801,7 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
   // Owed: nothing is carried into a prompt from here to its end (see `compactionPending`), so no page is read into a
   // conversation that is about to be thrown away.
   decided({ stage: Stage.owed, held, least, floor, ...(pendingWhy ? { why: pendingWhy } : {}) })
-  owedCompaction = { epoch: sessionEpoch, tries: 0, askSeq: 0, unsettled: 0, isAsked: false, run: dir, turns: coordinatorTurnsEnded, instructions: runCompact(dir, snapshot?.title ?? '', $.plugin.root) }
+  owedCompaction = { epoch: sessionEpoch, tries: 0, askSeq: 0, unsettled: 0, isAsked: false, run: dir, turns: coordinatorTurnsEnded, instructions: runCompact(dir, snapshot?.title ?? '') }
   $.ui.toast(`Swarm: compacting the coordinator's conversation (about ${compact(held)} tokens). The board holds the briefs, so every later wake reads less.`)
   return true
 }
@@ -3772,7 +3975,8 @@ function compactOwed($: EngineInterface): void {
     return
   }
   isCompactionHeard = false
-  void $.session.compact({ instructions }).then(
+  const reread = owed.instructions === undefined ? '' : rereadSkill($.plugin.root)
+  void $.session.compact({ instructions: `${instructions}${reread}` }).then(
     done => compacted($, owed, Route.session, done.skip),
     () => {
       // Cancelled meanwhile, by a new run or another session: nothing is owed.
@@ -3975,6 +4179,7 @@ function forgetKills(): void {
   userFigures.clear()  // the budget one conversation's user named is not another's
   userIncrements.clear()
   userLiftedBudget = false
+  liftedUnder = holdOwed = ''
 }
 
 // A denial in the run's debug log: which member, which tool, and the first line of why.
@@ -4162,6 +4367,8 @@ async function account(
     address ? digest(`swarm-agent:${address}`) : Promise.resolve('coordinator'),
   ])
   if (expectedEpoch !== sessionEpoch || isEnding) return undefined
+  // Before the charge: the board raises a spent budget to the envelope while it counts one.
+  await retryHold($)
   const wake = wakeAs || (turnWakes.get(turnId) ?? (agentId ? 'wake' : 'user'))
   // The model is a label on the charge: one the board would refuse is left off, never the reason the charge fails.
   const label = /^[A-Za-z0-9._:@/[\]-]{1,100}$/.test(model) ? [model] : []
@@ -5084,7 +5291,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
       ? 'options are key=value strings (or "--raise"), such as "budget=3000000" or "max_workers=4".'
       : 'options are key=value strings, such as "role=verifier" or "paths=src/a,src/b".' }
   }
-  let standing = 0
+  let standing: StandingBudget = NO_BUDGET
   if (action === 'limit') standing = await standingBudget($, read($, run))
   else if (action === 'milestone') {
     standing = await (async () => {
@@ -5092,19 +5299,20 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
       const raw = rDir ? await $.fs.read(`${rDir}/members.json`).catch(() => '') : ''
       try {
         const ms = (JSON.parse(raw) as { milestones?: Milestone[] }).milestones?.find(m => m.name === name)
-        return ms?.stage === 'started' ? (ms.budget ?? 0) : 0
-      } catch { return 0 }
+        return { ...NO_BUDGET, budget: ms?.stage === 'started' ? (ms.budget ?? 0) : 0 }
+      } catch { return NO_BUDGET }
     })()
   }
   // Only a raise of a started milestone's budget is the user's: a new, planned or unbudgeted one is the plan's.
-  const isMilestonePlan = action === 'milestone' && standing === 0 && !options.some(option => option.trim() === '--raise')
+  const isMilestonePlan = action === 'milestone' && standing.budget === 0 && !options.some(option => option.trim() === '--raise')
   if ((action === 'limit' || action === 'milestone') && !isMilestonePlan && breaksBudget(options, standing)) return { deny: BUDGET_IS_USERS }
+  if (action === 'init' && breaksInitEnvelope(String(e.title ?? ''))) return { deny: BUDGET_IS_USERS }
   const needsRaise = (action === 'limit' || action === 'milestone') && !isMilestonePlan && !options.some(option => option.trim() === '--raise') && options.some(option => {
-    const asked = /^budget=(.*)$/s.exec(option.trim())?.[1]
-    if (asked === undefined) return false
-    const figure = asked === '' ? 0 : Number(asked)
+    const asked = budgetAsked(option)
+    if (!asked) return false
+    if (asked.isEnvelope) return asked.figure > standing.envelope
     // An increment always raises, whatever it adds.
-    return asked.trim().startsWith('+') || figure > standing || (figure === 0 && standing > 0)
+    return asked.isIncrement || asked.figure > standing.budget || (asked.figure === 0 && standing.budget > 0)
   })
   if (e.seq !== undefined && (!Number.isSafeInteger(e.seq) || e.seq < 1)) return { deny: 'seq is a positive post number.' }
   const asked = questionArgs(e)
@@ -5526,7 +5734,7 @@ export const register: Register = on => {
         if (increments.length) {
           pendingIncrement = { amounts: increments, epoch: incrementEpoch, settled: false }
           if (typeof e.tool_use_id === 'string') pendingIncrements.set(e.tool_use_id, pendingIncrement)
-          budgetBefore = await standingBudget($, read($, run))
+          budgetBefore = (await standingBudget($, read($, run))).budget
         }
       }
       const isCoordinatorEdit = e.agentId === undefined && (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit')
@@ -5793,7 +6001,7 @@ export const register: Register = on => {
       increments.length &&
       !pendingIncrement?.settled &&
       sessionEpoch === incrementEpoch &&
-      (answer.deny !== undefined || (answer.isError && (await standingBudget($, read($, run))) === budgetBefore && sessionEpoch === incrementEpoch))
+      (answer.deny !== undefined || (answer.isError && (await standingBudget($, read($, run))).budget === budgetBefore && sessionEpoch === incrementEpoch))
     ) giveIncrements(increments)
     if (answer.deny === undefined) recordToolCall(e.agentId ?? 'coordinator', e.tool, toolResultBytes(answer))
     logRefusal($, e.agentId, e.tool, answer)
@@ -6489,15 +6697,15 @@ export const register: Register = on => {
               stepped.landed(turn, landed ?? 0, e.index)
             }
           })
-        if (snapshot && !snapshot.isClosed && at === snapshot.dir && windingDown !== snapshot.dir && isWindingDown(tokensUsed(snapshot.tokens) + delta, snapshot.budget)) {
+        if (snapshot && !snapshot.isClosed && at === snapshot.dir && windingDown !== snapshot.dir && isWindingDown(tokensUsed(snapshot.tokens) + delta, boundOf(snapshot))) {
           windingDown = snapshot.dir
-          windBudget = snapshot.budget
+          windBudget = boundOf(snapshot)
           windTold.clear()
-          notesOwed.push(`The run has spent 80% of its token budget of ${compact(snapshot.budget)} and pauses at 100%. Its members are being told to post what they have. Decide now what the rest is worth: narrow the remaining work, or ask the user about the budget before the pause.`)
+          notesOwed.push(`The run has spent 80% of its token budget of ${compact(boundOf(snapshot))}${snapshot.budgetEnvelope ? ' (the user\'s envelope)' : ''} and pauses at 100%. Its members are being told to post what they have. Decide now what the rest is worth: narrow the remaining work, or ask the user about the budget before the pause.`)
         }
-        if (snapshot && !snapshot.isClosed && at === snapshot.dir && snapshot.budget > 0 && tokensUsed(snapshot.tokens) + delta >= snapshot.budget && !halted) {
+        if (snapshot && !snapshot.isClosed && at === snapshot.dir && snapshot.budget > 0 && tokensUsed(snapshot.tokens) + delta >= boundOf(snapshot) && !halted) {
           appliedRev = ++rosterRev
-          halted = { dir: snapshot.dir, why: `paused (token budget of ${compact(snapshot.budget)} spent)`, isEstimate: true }
+          halted = { dir: snapshot.dir, why: `paused (token budget of ${compact(boundOf(snapshot))} spent)`, isEstimate: true }
         }
       }
       // Every step names the id its member ran on, consulted or not: an advisor on any of them shares that id's usage
@@ -6867,9 +7075,7 @@ export const register: Register = on => {
     // What the user typed: not a member's words, and not a notice of Swarm's own, which names budgets too.
     const origin = (e as { origin?: { kind?: string } }).origin?.kind ?? ''
     if (from === undefined && origin === 'composer' && !/^\s*Swarm:/.test(e.text)) {
-      for (const figure of figuresIn(e.text)) userFigures.add(figure)
-      incrementsIn(e.text).forEach(amount => userIncrements.add(amount))
-      if (asksLiftBudget(e.text)) userLiftedBudget = true
+      heedBudgetWords(e.text)
     }
     // Held from its arrival, not awaited: a poll may run while it is settled below, and `turnEnd` reads the member's
     // flags before any await. Its turn end starts such a poll itself (turn.complete).
@@ -6986,11 +7192,7 @@ export const register: Register = on => {
     if (/^(?:swarm:)?(?:swarm|plan)$/.test(e.command)) commandArgs = e.args
     if ((e as { origin?: { kind?: string } }).origin?.kind === 'composer') {
       const argsText = e.args ?? ''
-      if (!/^\s*Swarm:/.test(argsText)) {
-        for (const figure of figuresIn(argsText)) userFigures.add(figure)
-        incrementsIn(argsText).forEach(amount => userIncrements.add(amount))
-        if (asksLiftBudget(argsText)) userLiftedBudget = true
-      }
+      if (!/^\s*Swarm:/.test(argsText)) heedBudgetWords(argsText)
     }
     if (!/^(?:swarm:)?(?:swarm|plan)$/.test(e.command) || e.args.length < TASK_CHARS) return next(e)
     let args = e.args
@@ -8604,6 +8806,7 @@ export const register: Register = on => {
               {MilestoneLine($, e, { milestones: shown.milestones, boundary: shown.milestoneBoundary, compacting: Boolean(owedCompaction?.milestone), mode: 'header' })}
               {` · ${counted(shown.total ?? shown.posts.length, 'post')}`}
               {total > 0 ? ` · ${compact(total)}${shown.budget > 0 ? ` of ${compact(shown.budget)}` : ''} tokens` : ''}
+              {shown.budgetEnvelope ? ` · envelope ${compact(shown.budgetEnvelope)}` : ''}
               {!HeaderArt && shown.budget > 0 && (
                 <Text color={budgetRatio >= 0.9 ? 'error' : budgetRatio >= 0.75 ? 'warning' : undefined} dimColor={budgetRatio < 0.75}>
                   {` (${Math.round(budgetRatio * 100)}%)`}

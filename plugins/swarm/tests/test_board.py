@@ -4037,9 +4037,14 @@ class BoardRegressions(unittest.TestCase):
         out = json.loads(run(self.swarm, "stats", "--json"))
         mine = next(r for r in out["runs"] if r["name"] == os.path.basename(d))
         assert mine["causes"] == {"unit": 1, "unknown": 2}, mine["causes"]
-        assert mine["turns"] == {"decided": 2, "relayed": 1, "noop": 1, "by_wake": {
-            "post": {"decided": 1, "relayed": 1, "noop": 0}, "user": {"decided": 0, "relayed": 0, "noop": 1},
-            "unknown": {"decided": 1, "relayed": 0, "noop": 0}}}, mine["turns"]
+        assert mine["turns"] == {
+            "decided": 2, "relayed": 1, "noop": 1, "turns": 4, "tokens": 40, "tokens_per_turn": 10,
+            "by_wake": {
+                "post": {"decided": 1, "relayed": 1, "noop": 0, "turns": 2, "tokens": 20, "tokens_per_turn": 10},
+                "user": {"decided": 0, "relayed": 0, "noop": 1, "turns": 1, "tokens": 10, "tokens_per_turn": 10},
+                "unknown": {"decided": 1, "relayed": 0, "noop": 0, "turns": 1, "tokens": 10, "tokens_per_turn": 10}},
+            "action_sets": [{"calls": [], "turns": 4, "tokens": 40}],
+            "work_sets": [{"calls": [], "turns": 4, "tokens": 40}]}, mine["turns"]
         assert mine["candidates"] == 3, mine
         assert mine["verifier_starts"] == 2, mine
         assert mine["ready_to_verdict_seconds"] == [60, 20, 30, 50], mine
@@ -4054,7 +4059,9 @@ class BoardRegressions(unittest.TestCase):
         empty = next(r for r in out["runs"] if r["name"] == os.path.basename(bare))
         assert (empty["causes"], empty["candidates"], empty["verifier_starts"], empty["ready_to_verdict_seconds"],
                 empty["replaced"], empty["widened"]) == ({}, 0, 0, [], 0, 0), empty
-        assert empty["turns"] == {"decided": 0, "relayed": 0, "noop": 0, "by_wake": {}}, empty
+        assert empty["turns"] == {
+            "decided": 0, "relayed": 0, "noop": 0, "turns": 0, "tokens": 0, "tokens_per_turn": None,
+            "by_wake": {}, "action_sets": [], "work_sets": []}, empty
         assert {"detached_checks": "on", "gate": "off"}.items() <= empty["policy"].items(), empty  # what init writes from 0.5.1 on
         assert empty["check_failures"] == {}, empty
         assert empty["verifier_starts_saved"] == 0, empty
@@ -4062,6 +4069,111 @@ class BoardRegressions(unittest.TestCase):
         old = next(r for r in out["runs"] if r["name"] == os.path.basename(legacy_run))
         assert {"detached_checks": "off", "wake_on_ready": "on"}.items() <= old["policy"].items(), old
         assert "tokens by wake cause" in run(self.swarm, "stats")  # the table still prints
+
+    def test_stats_turn_ledger_groups_action_and_work_sets_by_wake(self):
+        d = self.init_run("ledger")
+        events = [
+            {"outcome": "decided", "wake": "user", "charged": 100,
+             "actions": {"board read": 1, "Agent": 1, "board post": 1}},
+            {"outcome": "noop", "wake": "user", "charged": 200, "actions": {"board status": 1}},
+            {"outcome": "decided", "wake": "unread", "charged": 300, "actions": {"board grant": 1, "board read": 2}},
+            {"outcome": "noop", "wake": "unread", "charged": 400, "actions": {"board read": 3, "board show": 1}},
+            {"outcome": "relayed", "wake": "idle", "charged": 500},  # an older log: no `actions`
+            {"outcome": "maybe", "wake": "user", "charged": 999, "actions": {"board post": 1}},  # not an outcome
+        ]
+        for n, line in enumerate(events):
+            run(d, "event", "coordinator-turn", json.dumps({"turn": str(n), **line}))
+        out = json.loads(run(self.swarm, "stats", "--json"))
+        mine = next(row for row in out["runs"] if row["name"] == os.path.basename(d))
+        assert (mine["turns"]["decided"], mine["turns"]["relayed"], mine["turns"]["noop"]) == (2, 1, 2), mine["turns"]
+        assert (mine["turns"]["turns"], mine["turns"]["tokens"], mine["turns"]["tokens_per_turn"]) == (5, 1500, 300), mine["turns"]
+        assert mine["turns"]["by_wake"] == {
+            "user": {"decided": 1, "relayed": 0, "noop": 1, "turns": 2, "tokens": 300, "tokens_per_turn": 150},
+            "unread": {"decided": 1, "relayed": 0, "noop": 1, "turns": 2, "tokens": 700, "tokens_per_turn": 350},
+            "idle": {"decided": 0, "relayed": 1, "noop": 0, "turns": 1, "tokens": 500, "tokens_per_turn": 500},
+        }, mine["turns"]["by_wake"]
+        assert mine["turns"]["action_sets"] == [
+            {"calls": [], "turns": 1, "tokens": 500},
+            {"calls": ["board read", "board show"], "turns": 1, "tokens": 400},
+            {"calls": ["board grant", "board read"], "turns": 1, "tokens": 300},
+            {"calls": ["board status"], "turns": 1, "tokens": 200},
+            {"calls": ["Agent", "board post", "board read"], "turns": 1, "tokens": 100},
+        ], mine["turns"]["action_sets"]
+        assert mine["turns"]["work_sets"] == [
+            {"calls": [], "turns": 3, "tokens": 1100},
+            {"calls": ["board grant"], "turns": 1, "tokens": 300},
+            {"calls": ["Agent", "board post"], "turns": 1, "tokens": 100},
+        ], mine["turns"]["work_sets"]
+        for field in ("action_sets", "work_sets"):
+            assert sum(one["turns"] for one in mine["turns"][field]) == mine["turns"]["turns"], (field, mine["turns"])
+            assert sum(one["tokens"] for one in mine["turns"][field]) == mine["turns"]["tokens"], (field, mine["turns"])
+        assert out["turns"]["turns"] == 5 and out["turns"]["tokens"] == 1500, out["turns"]
+        assert out["turns"]["work_sets"] == mine["turns"]["work_sets"], out["turns"]
+        text = run(self.swarm, "stats")
+        assert "coordinator turns: 5 turns, 1,500 tokens (decided 2, relayed 1, noop 2)" in text, text
+        assert "by wake:" in text and "work sets (calls besides board reads):" in text, text
+        assert "Agent, board post" in text and "(board reads or nothing)" in text, text
+        assert "limit commands on the budget: 0" in text, text
+        assert "more work sets" not in text, text
+        for n in range(11):
+            run(d, "event", "coordinator-turn", json.dumps({"turn": "s%d" % n, "outcome": "decided", "wake": "user", "charged": 1,
+                                                            "actions": {"tool%d" % n: 1}}))
+        assert "2 more work sets are in --json" in run(self.swarm, "stats")
+
+    def test_stats_compaction_floors_budget_commands_and_first_step_context(self):
+        d = self.init_run("figures")
+        for name, extra in (("w", ["id=agent-w"]), ("w2", ["id=agent-w2"]),
+                            ("i", ["profile=investigator", "id=agent-i"]), ("v", ["role=verifier", "id=agent-v"])):
+            run(d, "member", name, *extra)
+        def key(name):
+            return hashlib.sha256(("swarm-agent:" + name).encode()).hexdigest()
+        def step(n, name, held):
+            run(d, "account", "%064x" % n, key(name), "100", "user:10,90,0,0,%d" % held, "claude-opus-5-6")
+        step(1, "agent-w", 20000)
+        step(2, "agent-w", 99999)  # not a first step
+        step(3, "agent-w2", 24000)
+        step(4, "agent-v", 18000)
+        step(5, "agent-i", 30000)
+        # Three compactions, the first two to one floor. The floor logged with a decision is the one before it, or has
+        # drifted down since, and the last compaction is followed by no decision at all.
+        def compaction(**fields):
+            run(d, "event", "compaction", json.dumps(fields))
+        def coordinator(n, held):
+            run(d, "account", "%064x" % n, "coordinator", "100", "user:10,90,0,0,%d" % held, "claude-opus-5-6")
+        coordinator(6, 170000)
+        compaction(stage="owed", held=170000)
+        compaction(stage="done")
+        run(d, "account", "%064x" % 7, "coordinator", "100", "advisor:10,90,0,0,150000", "claude-opus-5-6")  # not its context
+        coordinator(8, 60000)
+        coordinator(9, 175000)
+        compaction(stage="not-owed", why="would free too little", floor=59000)
+        compaction(stage="owed", held=175000, floor=59000)
+        compaction(stage="done")
+        coordinator(10, 60000)
+        compaction(stage="owed", held=180000, floor=60000)
+        compaction(stage="failed")
+        coordinator(11, 180000)  # a compaction that failed left no floor
+        compaction(stage="done")
+        coordinator(12, 62000)
+        run(d, "limit", "budget=1000", ok=False)  # refused, and still a command that was asked
+        run(d, "limit", "budget=100000")
+        run(d, "limit", "--raise", "budget=200000")
+        run(d, "limit", "member_budget=50000")  # a member cap, not the run's budget
+        run(d, "limit", "fable=none")  # nor is this
+        run(d, "limit", "--raise", "budget=")  # clearing it is a command on the budget too
+        st = json.loads(run(self.swarm, "stats", "--json"))["runs"][0]
+        assert st["first_step_context"] == [
+            {"kind": "coordinator", "members": 1, "median": 170000, "min": 170000, "max": 170000},
+            {"kind": "investigator", "members": 1, "median": 30000, "min": 30000, "max": 30000},
+            {"kind": "verifier", "members": 1, "median": 18000, "min": 18000, "max": 18000},
+            {"kind": "worker", "members": 2, "median": 22000, "min": 20000, "max": 24000},
+        ], st["first_step_context"]
+        assert st["compaction_floors"] == [60000, 60000, 62000], st["compaction_floors"]
+        assert st["budget_commands"] == 4, st["budget_commands"]
+        text = run(self.swarm, "stats")
+        assert "coordinator turns: 0 turns, 0 tokens (decided 0, relayed 0, noop 0)" in text, text
+        assert "compaction floors:" in text and "60,000, 60,000, 62,000" in text, text
+        assert "limit commands on the budget: 4" in text and "first-step context by kind (tokens):" in text, text
 
     def test_an_archived_run_still_exports_into_its_project(self):
         # prune moves a run to PROJECT/.swarm/archive/RUN: the project once read as PROJECT/.swarm, refusing PROJECT/x.md.
@@ -5039,6 +5151,237 @@ class BoardRegressions(unittest.TestCase):
         assert json.loads(open(os.path.join(d, "members.json")).read())["limits"]["budget"] == "2500000"
         run(d, "limit", "budget=1000000")  # a cut needs no flag
 
+    def enveloped(self, envelope="5000000", *more):
+        """A run whose budget of 3,000,000 may rise to ENVELOPE."""
+        return run(os.path.join(self.swarm, "env"), "init", "Regression", *more, "budget_envelope=" + envelope).strip()
+
+    def charge(self, d, n, tokens):
+        """What the board answers a coordinator turn of TOKENS, the N-th of the run."""
+        return json.loads(run(d, "account", "%064x" % n, "coordinator", str(tokens)))
+
+    def rises(self, d):
+        return [(e["was"], e["budget"], e["used"]) for e in board_events(d) if e["kind"] == "budget-auto"]
+
+    def test_init_records_the_envelope_the_user_named(self):
+        d = self.enveloped("5000000", "close=coordinator")
+        state = saved(d)
+        assert (state["title"], state["limits"]) == ("Regression", {"budget": "3000000", "budget_envelope": "5000000"}), state
+        assert (state["policy"]["close"], state["auto_budget"]) == ("coordinator", True), state
+        assert "budget_envelope" not in saved(self.enveloped(""))["limits"]
+        before = sorted(os.listdir(self.swarm))
+        for figures in (["2999999"], ["5M"], ["+5000000"], ["5000000", "budget_envelope=9000000"]):
+            code, _, err = engine.board(os.path.join(self.swarm, "env"), "init", "Regression", "budget_envelope=" + figures[0], *figures[1:])
+            assert code == 1 and "budget_envelope" in err, (figures, err)
+        assert sorted(os.listdir(self.swarm)) == before  # refused before any folder was made
+
+    def test_a_spent_budget_rises_once_to_the_envelope_and_the_run_pauses_there(self):
+        d = self.enveloped()
+        under = self.charge(d, 1, 2_999_999)
+        assert (under["budget"], under["budget_envelope"], under["paused"]) == (3_000_000, 5_000_000, False), under
+        assert self.rises(d) == []
+        crossed = self.charge(d, 2, 1)  # the step that spends the budget lands under the new one
+        assert (crossed["total"], crossed["budget"], crossed["budget_envelope"], crossed["paused"]) == (3_000_000, 5_000_000, 5_000_000, False), crossed
+        assert not saved(d).get("paused") and saved(d)["limits"]["budget"] == "5000000", saved(d)
+        assert self.charge(d, 2, 1)["budget"] == 5_000_000  # a retried report raises nothing again
+        assert not self.charge(d, 3, 1_999_999)["paused"]
+        spent = self.charge(d, 4, 1)
+        assert spent["paused"] and spent["budget"] == 5_000_000, spent
+        assert (saved(d)["paused"], saved(d)["paused_by"]) == ("token budget of 5000000 spent", "budget"), saved(d)
+        assert self.rises(d) == [(3_000_000, 5_000_000, 3_000_000)]
+
+    def test_a_step_that_spends_the_envelope_too_pauses_the_run(self):
+        d = self.enveloped()
+        spent = self.charge(d, 1, 5_000_000)
+        assert spent["paused"] and saved(d)["paused"] == "token budget of 5000000 spent", saved(d)
+        assert len(self.rises(d)) == 1
+
+    def test_a_run_with_no_envelope_reports_none_and_pauses_at_its_budget(self):
+        d = self.init_run()
+        assert "budget_envelope" not in self.charge(d, 1, 10)
+        spent = self.charge(d, 2, 3_000_000)
+        assert spent["paused"] and "budget_envelope" not in spent, spent
+        assert saved(d)["paused"] == "token budget of 3000000 spent" and self.rises(d) == []
+
+    def test_an_envelope_lifts_no_pause_the_budget_did_not_set(self):
+        d = self.enveloped()
+        run(d, "pause", "the user is away")
+        self.charge(d, 1, 3_000_000)
+        assert (saved(d)["paused"], saved(d)["paused_by"]) == ("the user is away", "pause"), saved(d)
+        assert saved(d)["limits"]["budget"] == "5000000"  # and the resume that follows is not refused as spent
+        run(d, "resume")
+        # A member's own budget stays a hard stop, in the very step that raises the run's.
+        d = self.enveloped()
+        run(d, "member", "w", "id=agent-w", "budget=1000")
+        key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
+        assert json.loads(run(d, "account", "%064x" % 1, key, "3000000"))["member_paused"] == "w"
+        assert saved(d)["members"]["w"]["paused"] == "token budget of 1000 spent" and not saved(d).get("paused"), saved(d)
+
+    def test_the_hooks_take_back_unnamed_figures_of_a_new_run_without_raise(self):
+        # What the hooks run when a run just made holds a raise or an envelope the user did not name (`holdFreshRun`):
+        # both are cuts, so neither may ever need --raise, which only the user's figure passes.
+        d = run(os.path.join(self.swarm, "env"), "init", "Regression").strip()
+        run(d, "limit", "--raise", "budget=9000000", "budget_envelope=12000000")
+        run(d, "limit", "budget=3000000", "budget_envelope=")
+        assert saved(d)["limits"] == {"budget": "3000000"}, saved(d)["limits"]
+        run(d, "limit", "--raise", "budget=")  # lifted: no budget at all
+        assert "budget" not in saved(d)["limits"]
+        run(d, "limit", "budget=3000000")
+        assert saved(d)["limits"] == {"budget": "3000000"}, saved(d)["limits"]
+
+    def test_plan_says_when_a_verifier_has_no_recorded_check_plan(self):
+        # Seen 2026-12-22: with none recorded the coordinator prepared three candidates by hand, a turn each.
+        d = run(os.path.join(self.swarm, "env"), "init", "Regression").strip()
+        run(d, "member", "w", "owns=src")
+        assert "no check plan is recorded" not in run(d, "plan")  # no verifier: no candidate to prepare
+        run(d, "member", "v", "role=verifier")
+        assert "no check plan is recorded" in run(d, "plan")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as plan:
+            json.dump(["shared", "--check=unit:true"], plan)
+        assert "no check plan is recorded" not in run(d, "plan")  # recorded: said no more
+        os.remove(os.path.join(d, "verification-plan.json"))
+        run(d, "member", "w", "id=w1")
+        assert "no check plan is recorded" not in run(d, "plan")  # somebody started: the time for it has passed
+
+    def test_clearing_an_envelope_never_lets_the_allocation_rise_past_it(self):
+        # The envelope capped what the board allocates to an unstarted team. Cleared, which takes nobody's word, the
+        # allocation would rise to what the team is estimated at: the budget stays where it is saved instead.
+        d = self.enveloped("3500000")
+        for name in "abcde":
+            run(d, "member", name, "owns=src/" + name, "size=l")
+        assert saved(d)["limits"]["budget"] == "3500000", saved(d)["limits"]
+        run(d, "limit", "budget_envelope=")
+        assert saved(d)["limits"] == {"budget": "3500000"}, saved(d)["limits"]
+        run(d, "member", "f", "owns=src/f", "size=l")  # a later member moves it no more
+        assert saved(d)["limits"] == {"budget": "3500000"}, saved(d)["limits"]
+
+    def test_the_hooks_set_the_users_envelope_again_after_taking_back_a_budget(self):
+        d = run(os.path.join(self.swarm, "env"), "init", "Regression").strip()
+        run(d, "limit", "--raise", "budget=9000000", "budget_envelope=12000000")
+        run(d, "limit", "budget=3000000")  # the cut ends the envelope
+        run(d, "limit", "--raise", "budget_envelope=12000000")
+        assert saved(d)["limits"] == {"budget": "3000000", "budget_envelope": "12000000"}, saved(d)["limits"]
+
+    def test_limit_takes_an_envelope_with_raise_and_never_under_the_budget(self):
+        d = self.init_run()
+        def refused(*args):
+            code, _, err = engine.board(d, "limit", *args)
+            assert code == 1, args
+            return err
+        assert "--raise" in refused("budget_envelope=5000000")
+        assert "under the run's budget" in refused("--raise", "budget_envelope=2999999")
+        assert "limits are" in refused("--raise", "budget_envelope=5M") and "limits are" in refused("--raise", "budget_envelope=+5")
+        assert "budget_envelope" not in saved(d)["limits"]
+        assert "budget_envelope=5000000" in run(d, "limit", "--raise", "budget_envelope=5000000")
+        assert saved(d)["auto_budget"] is True  # the budget still follows the team
+        assert "--raise" in refused("budget_envelope=5000001")
+        run(d, "limit", "budget_envelope=4000000")  # lowering it needs no figure of the user's
+        assert saved(d)["limits"]["budget_envelope"] == "4000000"
+        run(d, "limit", "budget_envelope=")
+        assert "budget_envelope" not in saved(d)["limits"]
+        run(d, "limit", "--raise", "budget=")
+        assert "name both" in refused("--raise", "budget_envelope=5000000")  # nothing there to rise
+        run(d, "limit", "budget=4000000", "--raise", "budget_envelope=6000000")
+        assert saved(d)["limits"] == {"budget": "4000000", "budget_envelope": "6000000"}
+
+    def test_a_budget_cut_ends_the_envelope_and_a_raise_past_it_takes_it_along(self):
+        d = self.enveloped()
+        assert "cleared the envelope of 5,000,000" in run(d, "limit", "budget=2000000")
+        assert saved(d)["limits"] == {"budget": "2000000"}
+        assert self.charge(d, 1, 2_000_000)["paused"]  # no raise undoes the cut
+        d = self.enveloped()
+        run(d, "limit", "--raise", "budget=")
+        assert saved(d)["limits"] == {}
+        d = self.enveloped()
+        run(d, "limit", "--raise", "budget=+500000")
+        assert saved(d)["limits"] == {"budget": "3500000", "budget_envelope": "5000000"}
+        run(d, "limit", "--raise", "budget=+2000000")
+        assert saved(d)["limits"] == {"budget": "5500000", "budget_envelope": "5500000"}
+        code, _, err = engine.board(d, "limit", "budget=2000000", "budget_envelope=5500000")
+        assert code == 1 and "--raise" in err, err  # the cut ended the one that stood, so this one is new
+        run(d, "limit", "--raise", "budget=2000000", "budget_envelope=6000000")
+        assert saved(d)["limits"] == {"budget": "2000000", "budget_envelope": "6000000"}
+
+    def test_an_envelope_named_after_the_budget_was_spent_raises_it_for_the_resume(self):
+        d = self.init_run()
+        self.charge(d, 1, 3_000_000)
+        out = run(d, "limit", "--raise", "budget_envelope=5000000")
+        assert "rose to the envelope of 5,000,000. Run resume to lift its pause" in out, out
+        assert self.rises(d) == [(3_000_000, 5_000_000, 3_000_000)]
+        assert "(the user's envelope)" not in self.items(d, "paused")[0]["text"]  # the pause is still the first budget's
+        run(d, "resume", "--budget")  # as after a budget raise: resume tells the members it stopped
+        assert not saved(d).get("paused")
+        d = self.init_run("other")
+        run(d, "pause", "the user is away")
+        self.charge(d, 1, 3_000_000)
+        out = run(d, "limit", "--raise", "budget_envelope=5000000")
+        assert "rose to the envelope" in out and "Run resume" not in out, out
+        assert saved(d)["paused"] == "the user is away"
+
+    def test_the_teams_allocation_stays_inside_the_envelope(self):
+        d = self.enveloped("3500000")
+        for name in ("a", "b", "c", "d", "e"):
+            run(d, "member", name, "size=l")
+        assert saved(d)["limits"]["budget"] == "3500000", saved(d)["limits"]
+        plan = run(d, "plan")
+        assert "budget: 3,500,000 tokens, the user's envelope" in plan and "the budget is 3,500,000" in plan, plan
+        # Risen with nobody started, the budget is no longer the team's to set, and a member still gets its share.
+        d = self.enveloped()
+        self.charge(d, 1, 3_000_000)
+        for name in ("w", "x"):  # planned at 3,740,000 with the coordinator and the reserve: under what it rose to
+            run(d, "member", name, "size=l")
+        assert saved(d)["limits"]["budget"] == "5000000" and saved(d)["members"]["x"]["alloc"] == 1_400_000, saved(d)
+
+    def test_the_envelope_shows_wherever_the_budget_does(self):
+        d = self.enveloped()
+        run(d, "member", "w")
+        budget = int(saved(d)["limits"]["budget"])
+        assert "a spent budget rises once to the user's 5,000,000 tokens" in run(d, "plan")
+        self.charge(d, 1, 10)
+        ahead = " (rises once to the user's envelope of 5,000,000)"
+        assert "Usage: 10 of %d tokens%s" % (budget, ahead) in run(d, "status")
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            assert "of a %s budget%s" % (f"{budget:,}", ahead) in f.read()
+        text = run(self.swarm, "stats")
+        assert "budget envelopes:" in text and re.search(r"%s +5,000,000 +no" % f"{budget:,}", text), text
+        self.charge(d, 2, 5_000_000)
+        assert "The run is paused: token budget of 5000000 spent (the user's envelope)" in [i["text"] for i in self.items(d, "paused")]
+        assert "envelope:" not in run(d, "plan")
+        code, _, err = engine.board(d, "resume")
+        assert code == 1 and "of 5000000) (the user's envelope), so the run stays paused" in err, err
+        row = json.loads(run(self.swarm, "stats", "--json"))["runs"][0]
+        assert (row["budget"], row["budget_envelope"], row["budget_raises"]) == (5_000_000, 5_000_000, 1), row
+        run(d, "resume", ok=False)
+        run(d, "limit", "--raise", "budget=6000000")
+        run(d, "resume")
+        run(d, "pause", "the user is away")
+        self.charge(d, 3, 2_000_000)
+        assert any("is spent (7,000,010 of 6,000,000) (the user's envelope), so nobody is woken" in i["text"] for i in self.items(d, "paused"))
+        bare = self.init_run("bare")
+        self.charge(bare, 1, 10)
+        assert run(bare, "status").splitlines()[1] == "Usage: 10 of 3000000 tokens" and "envelope" not in run(bare, "plan")
+
+    def test_nearly_spent_is_measured_against_the_envelope(self):
+        sys.path.insert(0, os.path.dirname(BOARD))
+        import board
+        for limits, expect in (({}, 0), ({"budget": "3000000"}, 3_000_000),
+                               ({"budget": "3000000", "budget_envelope": "5000000"}, 5_000_000),
+                               ({"budget": "5000000", "budget_envelope": "5000000"}, 5_000_000),
+                               ({"budget": "6000000", "budget_envelope": "5000000"}, 6_000_000),
+                               ({"budget_envelope": "5000000"}, 0), ({"budget": "0", "budget_envelope": "5000000"}, 0)):
+            assert board.budget_bound({"limits": limits}) == expect, limits
+        # An investigator at 80% of a budget about to rise has room: its first gap is refused as far below every bound.
+        for envelope, has_room in (("", False), ("9000000", True)):
+            d = self.enveloped(envelope)
+            run(d, "limit", "--raise", "budget=3000000")
+            run(d, "member", "i", "profile=investigator", "owns=a", "id=agent-i")
+            run(d, "post", "coordinator", stdin="@i BRIEF look at a")
+            key = hashlib.sha256(b"swarm-agent:agent-i").hexdigest()
+            run(d, "account", "%064x" % 1, key, "10", "user:1,2,3,4,50000")
+            self.charge(d, 2, 2_400_000)
+            code, _, err = engine.board(d, "ready", "i", '--uncovered=["b"]', stdin="FINDING one")
+            assert (code != 0) == has_room, (envelope, err)
+            assert not has_room or "run budget 2,400,010/9,000,000" in err, err
+
     def test_attention_names_each_members_last_report_and_every_route_over_the_whole_journal(self):
         d = self.init_run()
         run(d, "member", "art")
@@ -5097,11 +5440,15 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "brief", "policy", "wakes", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run"}, sorted(vectors)
+        # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
+        assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
         for case in vectors["generations"]:  # how many replacements back a member is, read by replace and by the hooks
             assert board.member_generation(case["member"]) == case["expect"], case
         for case in vectors["cold_wakes"]:  # whether a wake found the prompt cache gone, off the roster field alone
             assert board.cold_wake(case["member"], case["now"]) == case["expect"], case
+        for case in vectors["budget_bound"]:  # what the run may spend before its budget pauses it, an envelope counted
+            assert board.budget_bound({"limits": case["limits"]}) == case["expect"], case
         for case in vectors["context_stop"]:
             assert board.context_stop(case["kind"], case["cap"]) == case["stop"], case
         for case in vectors["accept_policy"]:
@@ -6649,6 +6996,48 @@ class PieceHandover(unittest.TestCase):
         assert len(board_posts(d)) == count
         assert [item["member"] for item in json.loads(run(d, "attention", "--json"))["items"] if item["kind"] == "unstarted"] == ["w-2"]
 
+    def landed(self, d: str) -> None:
+        """@w's READY left nothing over and its candidate was accepted: the roster says so as `verify accept` does."""
+        run(d, "ready", "w", "--uncovered=[]", stdin="done")
+        state = saved(d)
+        state["accepted_seq"] = state["members"]["w"]["last_landed_seq"] = len(board_posts(d))
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(state, f)
+
+    def test_a_finished_heavy_writer_given_more_work_is_succeeded_though_its_cache_is_warm(self):
+        # Seen 2026-12-22: a worker whose work was accepted took three follow-up tasks at 150k to 180k held, 418k
+        # tokens at about 20k a step, its cache warm throughout, so no cold wake ever handed the piece on.
+        d = self.crew(held=150_000)
+        self.landed(d)
+        run(d, "post", "coordinator", "--ask", "@w One more case")
+        seq = board_posts(d)[-1]["seq"]
+        code, _, err = engine.board(d, "claim", "w", "a1", str(seq))
+        assert code != 0 and "@w is not woken: @w-2 takes over its piece" in err, (code, err)
+        assert saved(d)["members"]["w"]["handed_over"] == "heavy", saved(d)["members"]["w"]
+        assert [e["trigger"] for e in board_events(d) if e["kind"] == "transition" and e.get("what") == "handover"] == ["heavy"]
+
+    def test_a_writer_whose_work_is_not_accepted_yet_keeps_its_piece_while_warm(self):
+        d = self.crew(held=150_000)
+        run(d, "ready", "w", "--uncovered=[]", stdin="done")  # in a candidate nobody accepted: its context is the rework's
+        run(d, "post", "coordinator", "--ask", "@w One more case")
+        assert re.fullmatch(r"[a-f0-9]{32}\n", run(d, "claim", "w", "a1", str(board_posts(d)[-1]["seq"])))
+        assert set(saved(d)["members"]) == {"coordinator", "w"}
+
+    def test_with_the_flag_off_the_coordinator_is_told_what_the_task_will_cost(self):
+        d = self.crew("auto_handover=off", held=150_000)
+        self.landed(d)
+        said = run(d, "post", "coordinator", "--ask", "@w One more case")
+        assert "@w holds 150,000 tokens" in said and "about 15,000 a step" in said and "replace w w-2" in said, said
+        assert set(saved(d)["members"]) == {"coordinator", "w"}  # told, not done
+        # one whose cache has run out is told as that, and a light one or a plain note is told nothing
+        self.hold(d, "w", last_step_at=int(time.time()) - 301, held=110_000)
+        assert "buys all 110,000 again" in run(d, "post", "coordinator", "--ask", "@w And another")
+        self.hold(d, "w", last_step_at=int(time.time()), held=90_000)
+        assert "holds" not in run(d, "post", "coordinator", "--ask", "@w A third")
+        on = self.crew(held=150_000)
+        self.landed(on)
+        assert "holds" not in run(on, "post", "coordinator", "--ask", "@w One more case")  # the board does it at the wake
+
     def test_a_cold_verifier_is_succeeded_at_its_claim(self):
         d = self.crew()
         run(d, "ready", "w", stdin="done")
@@ -6693,6 +7082,19 @@ class PieceHandover(unittest.TestCase):
         assert not any(reasons.values()), {why: said for why, said in reasons.items() if said}
         verifier = [{**post, "outcome": "blocked"} if post.get("kind") == "ready" else post for post in posts]
         assert due(verifier, role="verifier") == "" and due(verifier, role="verifier", **cold) == "cold"
+        # heavy and warm: only a writer whose newest READY is accepted, at the READY figure or over it
+        ready_at = next(post["seq"] for post in covered if post.get("kind") == "ready")
+        accepted = {"last_landed_seq": ready_at}
+        assert due(covered, **accepted) == "heavy" and due(covered, **accepted, held=125_000) == "heavy"
+        assert due(covered, **accepted, **cold) == "heavy"
+        again = [*covered, {**covered[ready_at - 1], "seq": len(covered) + 1}]  # a READY since, in no accepted candidate
+        light = {
+            "under the READY figure": due(covered, **accepted, held=124_999), "accepted before its READY": due(covered, last_landed_seq=ready_at - 1),
+            "accepted without it, or by an older version": due(covered, top={"accepted_seq": len(covered)}),
+            "only told something": due([*finished, later[-1]], **accepted), "a READY since": due(again, **accepted),
+            "a verifier": due(verifier, **accepted, role="verifier"), "policy off": due(covered, **accepted, policy={"auto_handover": "off"}),
+        }
+        assert not any(light.values()), {why: said for why, said in light.items() if said}
 
     def test_a_held_or_claimed_member_is_refused_before_a_handover(self):
         for fields in ({"paused": "spent"}, {"milestone_held": "1"},
@@ -6772,6 +7174,20 @@ class PieceHandover(unittest.TestCase):
             else:
                 assert "killed" not in saved(d)["members"]["w"]
                 assert "@w-2 takes over" in engine.board(d, "claim", "w", "a1", str(seq))[2]  # the next poll does it whole
+
+    def test_a_new_run_hands_pieces_on_by_itself_unless_it_keeps_no_records(self):
+        # On by default since the measurement of 2026-12-22 (`handover_due`): it follows `handover`, whose records it needs.
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        swarm = os.path.join(os.path.realpath(folder.name), ".swarm")
+        plain = run(os.path.join(swarm, "plain"), "init", "Plain").strip()
+        assert saved(plain)["policy"]["auto_handover"] == "on"
+        bare = run(os.path.join(swarm, "bare"), "init", "Bare", "handover=off").strip()  # no error: the default follows
+        assert (saved(bare)["policy"]["handover"], saved(bare)["policy"]["auto_handover"]) == ("off", "off")
+        run(plain, "limit", "handover=off")  # and so does a run that drops its records later
+        assert (saved(plain)["policy"]["handover"], saved(plain)["policy"]["auto_handover"]) == ("off", "off")
+        run(plain, "limit", "handover=on")  # back on, it is the user's to ask for again
+        assert saved(plain)["policy"]["auto_handover"] == "off"
 
     def test_with_the_flag_off_nothing_changes_hands(self):
         d = self.crew("auto_handover=off")
@@ -8107,6 +8523,24 @@ class DetachedChecks(unittest.TestCase):
         del found["check"]  # a 0.4.13 candidate that `test` passed
         put_table(d, found)
         verdict(d, "v", "pass", candidate=cand)
+
+    def test_a_pass_retires_no_verifier_until_the_candidate_lands(self):
+        """0.8.0: the engine retires a verifier after a fail or a blocked verdict, never after a pass. The one that
+        passed a candidate is the only one that can answer for it until it lands (`land_milestone` retires the
+        milestone's members) or a newer candidate supersedes it."""
+        d, project = self._fresh("fresh_verifier=on")
+        run(d, "member", "w", "id=w1")
+        run(d, "member", "v", "role=verifier", "id=v1")
+        run(d, "ready", "w", stdin="done")
+        cand = self._prepare(d, project)
+        self._hold(d)
+        self._check(d, "green")
+        verdict(d, "v", "pass", candidate=cand)
+        assert table(d)["verified_by"] == "v", table(d)
+        roster = saved(d)
+        assert not roster["members"]["v"].get("killed"), roster["members"]["v"]
+        assert "replaced_by" not in roster["members"]["v"], roster["members"]["v"]
+        assert "v-2" not in roster["members"], sorted(roster["members"])
 
     def test_a_candidate_prepared_with_no_checks_is_passed_without_test(self):
         d, project = self._fresh()
@@ -11384,7 +11818,7 @@ class M3BoardTests(unittest.TestCase):
         assert code2 != 0
         assert "context_cap needs handover=on" in err2
 
-        d = self._init("detached_checks=off", "context_cap=120000")
+        d = self._init("detached_checks=off", "context_cap=120000", "auto_handover=off")  # the supervised path: reported, not replaced
         assert saved(d)["policy"]["handover"] == "on"
         assert saved(d)["policy"]["context_cap"] == "120000"
         import hashlib
@@ -11529,6 +11963,13 @@ class M4BoardTests(unittest.TestCase):
         assert "milestone_boundary" not in saved(d)
         assert saved(d)["milestones"][1]["stage"] == "started", saved(d)["milestones"]
         assert [p["milestone"]["name"] for p in board_posts(d) if p.get("milestone", {}).get("stage") == "started"] == ["b"]
+
+    def test_a_milestone_budget_still_pauses_in_the_step_that_raises_the_run_to_its_envelope(self):
+        d, _ = self._git_init("budget_envelope=5000000")
+        run(d, "milestone", "a", "scope=first", "budget=3000000")
+        answer = json.loads(run(d, "account", "1" * 64, "coordinator", "3000000"))
+        assert (answer["milestone_paused"], answer["budget"]) == ("a", 5_000_000), answer
+        assert saved(d)["paused_by"] == "milestone-budget", saved(d)
 
     def test_milestone_overrun_resume_and_next(self):
         import hashlib
@@ -12320,6 +12761,333 @@ class M4BoardTests(unittest.TestCase):
                 assert "(lines 3)" in ev, ev
             else:
                 assert "(lines " not in ev, ev
+
+
+class FreshVerifier(unittest.TestCase):
+    """0.8.0: a verifier is fresh for each candidate (`fresh_verifier=on`). A fail or blocked verdict retires it in the
+    engine, and the hooks stop its agent from the roster; the successor slot takes its place with the open finding ids
+    and nobody starts it until a candidate prepared after the rejected one is actionable. The board then asks the
+    coordinator to start it, once (Mode B: spawning stays the coordinator's)."""
+
+    def _fresh(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        d = run(os.path.join(temp.name, ".swarm", "fv"), "init", "Fresh", "fresh_verifier=on").strip()
+        run(d, "member", "w", "id=w1")
+        run(d, "member", "v", "role=verifier", "id=v1")
+        run(d, "ready", "w", stdin="done")
+        # No check record: the configuration where detached checks hold nobody, and a candidate reads as actionable
+        # the moment it is on the table.
+        put_table(d, {"candidate": "c1", "path": temp.name, "mode": "shared", "digest": "0" * 64, "detached": False})
+        return d, temp.name
+
+    def _successor(self, d, held=True):
+        """The registered slot: no agent, and held when the verdict rejected work nobody has reworked yet."""
+        roster, old = saved(d), saved(d)["members"]["v"]
+        assert old["killed"] == "1", old
+        assert old["replaced_by"] == "v-2", old
+        new = roster["members"]["v-2"]
+        assert new["role"] == "verifier", new
+        assert "id" not in new, new
+        if held:
+            assert new["checks_held"] == "1", new
+            assert new["after_candidate"] == "c1", new
+        else:
+            assert "checks_held" not in new, new
+            assert "after_candidate" not in new, new
+        return new
+
+    def _unstarted(self, d):
+        return [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "unstarted"]
+
+    def test_a_successor_is_pointed_at_the_briefs_its_predecessor_was_given(self):
+        d, project = self._fresh()
+        run(d, "post", "coordinator", "--no-ask", "--brief=v", stdin="@v BRIEF\nRun the retry suite twice, on a cold cache.")
+        asked = board_posts(d)[-1]["seq"]
+        fail(d, "v", ["w"], "the retry sends two fetches")
+        brief = board_posts(d)[-1]["text"]
+        assert "read its briefs first (#%d)" % asked in brief, brief
+
+    def test_a_released_slot_given_other_work_waits_for_that_works_dependencies(self):
+        members = {"u": {"role": "worker"}, "x": {"role": "worker", "start_now": "1", "depends": "u", "id": ""}}
+        posts = [{"seq": 1, "agent": "coordinator", "to": ["x"], "text": "@x BRIEF", "brief": "x"}]
+        runnable = board_module().posts.runnable
+        as_worker = runnable("x", members, posts, set())
+        members["x"]["role"] = "verifier"
+        assert (as_worker, runnable("x", members, posts, set())) == (False, True)
+
+    def test_a_released_verifier_given_other_work_is_released_no_more(self):
+        d, project = self._fresh()
+        fail(d, "v", ["w"], "the retry sends two fetches")
+        run(d, "post", "coordinator", "--brief=v-2", stdin="@v-2 BRIEF\nF1 is no defect: check it and rule it resolved")
+        run(d, "member", "v-2", "effort=high")  # the same work
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+        run(d, "member", "v-2", "owns=the parser")  # @w, which it now waits for as any verifier does, is not READY
+        assert "start_now" not in saved(d)["members"]["v-2"], saved(d)["members"]["v-2"]
+        assert self._unstarted(d) == [], self._unstarted(d)
+
+    def _cut(self, d: str, name: str, fails: int, outcome: str, candidate: str = "c1") -> str:
+        """@v's verdict on CANDIDATE, cut short by the FAILS-th call of the engine's NAME, before it writes anything."""
+        module, calls = board_module(), []
+        real = next(vars(mod)[name] for key, mod in sorted(sys.modules.items())
+                    if key.split(".")[0] == "board" and name in vars(mod))
+
+        def cut(*args, **kwargs):
+            calls.append(1)
+            if len(calls) >= fails:
+                raise OSError("disk full")
+            return real(*args, **kwargs)
+
+        typed = json.dumps({"outcome": outcome, "candidate": candidate, **(
+            {"rejects": ["w"], "findings": [{"evidence": "broken", "cause": "unit"}]} if outcome == "fail" else {"note": "no boot"})})
+        with engine.patched(name, cut), mock.patch.object(sys, "stdin", io.StringIO(typed)), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(OSError):
+            module.main(["board.py", d, "verdict", "v"])
+        return typed
+
+    def test_a_verdict_cut_short_anywhere_is_followed_by_one_successor_with_its_brief(self):
+        # The verdict's command writes: roster with the verdict pending, verdict, roster, roster with the rotation and
+        # its brief pending, brief, roster, roster. Each is cut in turn, and `attention` or the retry comes next.
+        for outcome in ("fail", "blocked"):
+            for name, fails in (("append_post", 1), ("save", 2), ("save", 3), ("append_post", 2), ("save", 4)):
+                for retried in (False, True):
+                    with self.subTest(outcome=outcome, cut=name, at=fails, retried=retried):
+                        d, _ = self._fresh()
+                        typed = self._cut(d, name, fails, outcome)
+                        if retried:
+                            engine.board(d, "verdict", "v", stdin=typed)
+                        else:
+                            json.loads(run(d, "attention", "--json"))  # nothing else is printed among its JSON
+                        run(d, "status")
+                        engine.board(d, "verdict", "v", stdin=typed)
+                        members, posts = saved(d)["members"], board_posts(d)
+                        assert sorted(members) == ["coordinator", "v", "v-2", "w"], members
+                        assert (members["v"].get("killed"), members["v"].get("replaced_by")) == ("1", "v-2"), members["v"]
+                        assert "rotating" not in members["v"], members["v"]
+                        assert [p["outcome"] for p in posts if "outcome" in p] == [outcome], posts
+                        assert [p["to"] for p in posts if p.get("brief") == "v-2"] == [["v-2"]], posts
+
+    def test_a_verdict_on_a_replaced_candidate_is_never_on_the_board_without_its_rotation(self):
+        # It voids no pass, so nothing but the rotation it owes puts its roster on disk before it.
+        for name, fails in (("save", 1), ("append_post", 1), ("save", 2), ("save", 3), ("append_post", 2), ("save", 4)):
+            with self.subTest(cut=name, at=fails):
+                d, _ = self._fresh()
+                put_table(d, {**table(d), "superseded": [{"candidate": "c0", "inputs": {}}]})
+                self._cut(d, name, fails, "blocked", "c0")
+                run(d, "attention")
+                given = [p for p in board_posts(d) if "outcome" in p]
+                assert len(given) == ((name, fails) != ("save", 1)), given
+                assert ("v-2" in saved(d)["members"]) == bool(given), saved(d)["members"]
+
+    def test_a_recovered_verdict_typed_again_is_acknowledged_though_its_author_is_retired(self):
+        d, _ = self._fresh()
+        typed = self._cut(d, "append_post", 1, "blocked")
+        run(d, "attention")  # the hooks' next poll, before the verifier types again
+        assert saved(d)["members"]["v"]["replaced_by"] == "v-2"
+        count = len(board_posts(d))
+        assert "posted #2" in run(d, "verdict", "v", stdin=typed)
+        run(d, "verdict", "v", stdin=typed, ok=False)  # acknowledged once: its author is retired
+        assert len(board_posts(d)) == count
+        d, _ = self._fresh()
+        self._cut(d, "append_post", 1, "blocked")
+        verdict(d, "v", "blocked", candidate="c1", note="another", ok=False)  # not the one that was cut short
+        assert [p["outcome"] for p in board_posts(d) if "outcome" in p] == ["blocked"]
+
+    COMMAND = "python3 verify.py /run /project test c1 v"
+
+    def _by_hand(self, plan=None, **record):
+        """A candidate prepared by hand, its command sent to @v alone, and @v's blocked verdict on it."""
+        d, project = self._fresh()
+        run(d, "post", "coordinator", "--no-ask", "@v an older word")
+        run(d, "revise", "w", "one more case")
+        run(d, "ready", "w", stdin="done")
+        put_table(d, {"candidate": "c1", "path": project, "mode": "shared", "digest": "0" * 64, "detached": False,
+                      "inputs": {"w": [board_posts(d)[-1]["seq"], None]}, **record})
+        if plan:
+            with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+                json.dump(plan, f)
+        run(d, "post", "coordinator", "--no-ask", "@v Candidate c1 stands:\n" + self.COMMAND)
+        seq = board_posts(d)[-1]["seq"]
+        verdict(d, "v", "blocked", candidate="c1", note="no boot")
+        return d, seq
+
+    def test_a_successor_reads_the_command_its_predecessor_was_sent_by_hand(self):
+        for plan, record in ((None, {}), (["shared", "--check=true"], {"partial": True, "members": ["w"]})):
+            with self.subTest(plan=plan):
+                d, seq = self._by_hand(plan, **record)
+                first = run(d, "read", "v-2")
+                assert self.COMMAND in first and "#%d: @v Candidate c1" % seq in first, first
+                assert "put your name, v-2, for the retired one's" in first and "an older word" not in first, first
+                assert "owed_dispatch" not in saved(d), saved(d)
+                verdict(d, "v-2", "blocked", candidate="c1", note="no boot again")
+                assert self.COMMAND in run(d, "read", "v-3")  # and the one after it
+        d, project = self._fresh()  # a fail: the candidate is rejected, and its command tests nothing any more
+        run(d, "post", "coordinator", "--no-ask", "@v " + self.COMMAND)
+        fail(d, "v", ["w"], "the retry sends two fetches", candidate="c1")
+        assert self.COMMAND not in run(d, "read", "v-2")
+
+    def _planned(self):
+        """A plan's candidate, its command posted to @v by the engine, before any verdict."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        d = run(os.path.join(temp.name, ".swarm", "fv"), "init", "Fresh", "fresh_verifier=on", "detached_checks=off").strip()
+        run(d, "member", "w", "id=w1")
+        run(d, "member", "v", "role=verifier", "id=v1")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as f:
+            json.dump(["shared", "--check=true"], f)
+        run(d, "ready", "w", stdin="done")
+        cand = table(d)["candidate"]
+        assert last_post(d, requests=cand)["to"] == ["v"]
+        return d, cand
+
+    def test_the_plan_sends_a_successor_the_command_with_no_turn_of_the_coordinators(self):
+        d, cand = self._planned()
+        started = []
+        with engine.patched("spawn_dispatch", started.append):
+            verdict(d, "v", "blocked", candidate=cand, note="no boot")
+            assert started == [d], started
+            # Until the command is there nobody starts the successor, and nobody is asked to run anything.
+            report = json.loads(run(d, "attention", "--json"))
+            assert not {"unstarted", "dispatch"} & {item["kind"] for item in report["items"]}, report["items"]
+            assert "@v-2" not in woken(d)
+            # Cut short before the waiter was started: a later command starts it.
+            state = saved(d)
+            state["owed_dispatch"]["queued"] -= 61
+            with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+                json.dump(state, f)
+            run(d, "status")
+            assert started == [d, d], started
+        run(d, "dispatch", "--owed")  # what the waiter runs
+        assert "owed_dispatch" not in saved(d), saved(d)
+        assert [p["to"] for p in board_posts(d) if p.get("requests") == cand] == [["v"], ["v-2"]]
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+        assert "test %s v-2" % cand in run(d, "read", "v-2")
+
+    def test_the_waiter_a_blocked_verdict_starts_posts_the_command(self):
+        d, cand = self._planned()
+        verdict(d, "v", "blocked", candidate=cand, note="no boot")
+        until(lambda: any(p.get("requests") == cand and p["to"] == ["v-2"] for p in board_posts(d)))
+        until(lambda: not board_module().lock_held(os.path.join(d, ".dispatch-waiter")))
+        assert "owed_dispatch" not in saved(d), saved(d)
+
+    def test_a_held_successor_given_other_work_is_not_released_by_the_brief_for_it(self):
+        d, project = self._fresh()
+        fail(d, "v", ["w"], "the retry sends two fetches")
+        run(d, "member", "v-2", "owns=the parser")  # before any release: it waits for the next candidate still
+        run(d, "post", "coordinator", "--brief=v-2", stdin="@v-2 BRIEF\nCheck the parser")
+        run(d, "status")
+        assert "start_now" not in saved(d)["members"]["v-2"], saved(d)["members"]["v-2"]
+        assert self._unstarted(d) == [], self._unstarted(d)
+        run(d, "ready", "w", answers(F1=("fixed", "retry.py:4 dedupes")), stdin="fixed")
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+
+    def _blocked_early(self, **record):
+        """A blocked verdict on a partial candidate of @w, given while @late has not reported."""
+        d, project = self._fresh()
+        run(d, "member", "late", "id=l1")
+        seq = next(p["seq"] for p in board_posts(d) if p.get("kind") == "ready")
+        put_table(d, {"candidate": "c1", "path": project, "mode": "shared", "digest": "0" * 64, "partial": True,
+                      "members": ["w"], "inputs": {"w": [seq, None]}, "detached": False, **record})
+        verdict(d, "v", "blocked", candidate="c1", note="the simulator would not boot")
+        return d, project
+
+    def test_a_blocked_verdict_on_a_partial_candidate_starts_the_successor_before_every_worker_is_ready(self):
+        d, project = self._blocked_early()
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+        # A second blocked verdict passes the same release on, not a lasting one.
+        run(d, "member", "v-2", "id=v2")
+        verdict(d, "v-2", "blocked", candidate="c1", note="still would not boot")
+        assert [i["member"] for i in self._unstarted(d)] == ["v-3"], self._unstarted(d)
+        # Reworked, the candidate stands no more: the slot waits for the team, as any verifier does.
+        run(d, "revise", "w", "one more case")
+        run(d, "status")
+        assert self._unstarted(d) == [], self._unstarted(d)
+        run(d, "ready", "w", stdin="done")
+        assert self._unstarted(d) == [], self._unstarted(d)  # @late is still at work
+        run(d, "ready", "late", stdin="done")
+        assert [i["member"] for i in self._unstarted(d)] == ["v-3"], self._unstarted(d)
+
+    def test_a_successor_released_onto_the_candidate_still_waits_for_its_checks(self):
+        d, project = self._blocked_early(detached=True, check={"state": "running"})
+        assert self._unstarted(d) == [], self._unstarted(d)
+        put_table(d, {**table(d), "check": {"state": "green"}})
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+
+    def test_a_blocked_successor_given_other_work_is_not_released_onto_the_old_candidate(self):
+        d, project = self._blocked_early()
+        run(d, "member", "v-2", "owns=the parser")
+        assert self._unstarted(d) == [], self._unstarted(d)
+
+    def test_a_blocked_verdict_passes_an_early_release_on_to_the_successor(self):
+        d, project = self._fresh()
+        state = saved(d)
+        state["members"]["v"]["start_now"] = "1"  # as hold_checks leaves a successor the coordinator released
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as roster:
+            json.dump(state, roster)
+        verdict(d, "v", "blocked", candidate="c1", note="the simulator would not boot")
+        assert saved(d)["members"]["v-2"].get("start_now") == "1", saved(d)["members"]["v-2"]
+
+    def test_a_fail_retires_the_verifier_and_holds_its_successor_for_the_next_candidate(self):
+        d, project = self._fresh()
+        fail(d, "v", ["w"], "the retry sends two fetches")
+        new = self._successor(d)
+        assert new["after_candidate"] == "c1", new
+        brief = board_posts(d)[-1]
+        assert brief["to"] == ["v-2"], brief
+        assert "BRIEF (replaces v)" in brief["text"], brief
+        assert "F1" in brief["text"], brief  # the open id it rules on in its one pass
+        # Its own rule comes with the brief: the verifier's file, which an ordinary replacement reads too, says none.
+        assert "one verdict and end your turn" in brief["text"], brief
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "agents", "verifier.md"), encoding="utf-8") as text:
+            assert "fresh verifier" not in text.read()
+        # Held: the candidate its predecessor rejected is still the actionable one, and nothing is started for it.
+        assert table(d)["candidate"] == "c1", table(d)
+        assert self._unstarted(d) == [], self._unstarted(d)
+
+    def test_a_blocked_verdict_leaves_the_candidate_on_the_table_to_its_successor(self):
+        """A blocked verdict rejected no work: `prepare` hands back the standing candidate with its own id, so a slot
+        held for a "next" one would wait for a candidate nothing prepares. The successor starts on the one that stands."""
+        d, project = self._fresh()
+        verdict(d, "v", "blocked", candidate="c1", note="the checkout would not build")
+        self._successor(d, held=False)
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+        assert table(d)["candidate"] == "c1", table(d)
+
+    def test_a_brief_to_a_held_successor_starts_it_on_the_candidate_that_stands(self):
+        """A fail whose findings the coordinator rules no defect: nobody reworks, so no candidate is prepared and the
+        slot would wait for one forever. The coordinator's own brief is the release."""
+        d, project = self._fresh()
+        fail(d, "v", ["w"], "the retry sends two fetches")
+        self._successor(d)
+        assert self._unstarted(d) == [], self._unstarted(d)
+        run(d, "post", "coordinator", "--brief=v-2", stdin="@v-2 BRIEF\nF1 is no defect: check it and rule it resolved")
+        run(d, "status")  # a derived hold is written by the next command that saves, as checks_held always is
+        released = saved(d)["members"]["v-2"]
+        assert "after_candidate" not in released, released
+        assert "checks_held" not in released, released
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+
+    def test_the_successor_starts_only_for_a_candidate_prepared_after_the_one_it_judged(self):
+        d, project = self._fresh()
+        fail(d, "v", ["w"], "the retry sends two fetches")
+        put_table(d, {"candidate": "c2", "path": project, "mode": "shared", "digest": "1" * 64, "detached": False})
+        run(d, "ready", "w", answers(F1=("fixed", "retry.py:4 dedupes")), stdin="fixed")
+        assert "checks_held" not in saved(d)["members"]["v-2"], saved(d)["members"]["v-2"]
+        assert "after_candidate" not in saved(d)["members"]["v-2"], saved(d)["members"]["v-2"]
+        # One wake, naming the successor and nothing else: the spawn stays the coordinator's.
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+
+    def test_a_run_with_the_legacy_loop_keeps_its_verifier(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        d = run(os.path.join(temp.name, ".swarm", "legacy-fv"), "init", "Legacy").strip()
+        run(d, "member", "w", "id=w1")
+        run(d, "member", "v", "role=verifier", "id=v1")
+        run(d, "ready", "w", stdin="done")
+        fail(d, "v", ["w"], "the retry sends two fetches")
+        roster = saved(d)
+        assert not roster["members"]["v"].get("killed"), roster["members"]["v"]
+        assert "v-2" not in roster["members"], sorted(roster["members"])
 
 
 if __name__ == "__main__":

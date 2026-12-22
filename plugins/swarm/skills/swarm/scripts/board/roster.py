@@ -160,9 +160,15 @@ POLICY = {
     # with but a new team reading from zero (seen 2026-12-07: 610k tokens of member context dropped at the close).
     "close": (("user", "coordinator", "preapproved"), "user", "coordinator"),
     "handover": (("on", "off"), "on", "off"),
-    "auto_handover": (("on", "off"), "off", "off"),  # see `handover_due`
+    # On in a new run since the measurement `handover_due` names: a member woken with its cache gone bought 100k to 220k
+    # of context again, 5 to 10% of each build run recorded.
+    "auto_handover": (("on", "off"), "on", "off"),
     "context_cap": (None, "", ""),
     "milestone_compact": (("on", "off"), "off", "off"),
+    # A verifier is fresh for each candidate: one that gave a fail or blocked verdict is retired and a successor slot
+    # registered in its place, started only once the next candidate is actionable. Off until a measured run says it
+    # saves (0.8.0 Phase 4): on, it retires a verifier the rework rounds used to keep, and every run's loop changes.
+    "fresh_verifier": (("on", "off"), "off", "off"),
     # The context the hooks compact the coordinator's conversation at, when the model's window allows no lower one: unset
     # reads as their own floor (hooks/register.tsx HEAVY_CONVERSATION), so a run may raise it and no run need set it.
     "compact_at": (None, "", ""),
@@ -176,6 +182,7 @@ COMPACT_FLOOR = 50000
 INIT_ONLY_POLICY = {"accept", "close"}
 POLICY_ARG = re.compile(r"(%s)=(\S*)" % "|".join(POLICY))
 POLICY_TAIL = re.compile(r"(?<!\S)(%s)=(\S*)\Z" % "|".join(POLICY))
+INIT_TAIL = re.compile(r"(?<!\S)(%s)=(\S*)\Z" % "|".join([*POLICY, "budget_envelope"]))  # what may follow `init`'s title
 PROTECTED_ROOT_SEGMENTS = {".git", ".github", SWARM_DIR}
 PROTECTED_BASENAMES = {"claude.md", "agents.md"}
 PROTECTED_ROOT_FILES = {
@@ -368,7 +375,7 @@ LATEST = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-6", "opus": "c
 READ_ONLY = {"explorer", "investigator", "architect"}
 PROFILES = {*READ_ONLY, "designer"}
 FAMILIES = ("haiku", "sonnet", "opus", "fable")
-LIMITS = {"max_effort", "advisor", "max_workers", "max_members", "budget", "member_budget", *FAMILIES}
+LIMITS = {"max_effort", "advisor", "max_workers", "max_members", "budget", "budget_envelope", "member_budget", *FAMILIES}
 INHERITED = ("role", "group", "profile", "writes", "depends", "after", "owns", "paths", "model", "effort", "consult", "size", "reviews",
              "after_checks", "milestone")
 MEMBER_FIELDS = {*INHERITED, "id", "killed", "isolated", "budget", "why", "apart"}  # why: the reason it was retired
