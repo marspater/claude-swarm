@@ -654,7 +654,8 @@ def heal_succession(d, state, posts):
             continue
         if said.get("candidate") and said["candidate"] in capped_successions(state):
             continue  # a second cap spends the candidate's one succession: the coordinator decides, not the board
-        heir, _ = register_successor(d, state, posts, name, said.get("candidate"), "NOT VERIFIED")
+        heir, _ = register_successor(d, state, posts, name, said.get("candidate"),
+                                      "NOT PASSED" if said.get("outcome") == "fail" else "NOT VERIFIED")
         if heir:
             members[heir]["needs_brief"] = "1"  # the BRIEF the interrupted verdict never posted
             healed = True
@@ -4717,8 +4718,11 @@ def open_gaps(members, posts):
                 return True
             name = members[name].get("replaced_by")
         return False
+    # A verifier gives no READY and therefore no `uncovered`: its scope is the candidate it was on, which the verdict
+    # that capped it spent. Only a member that reports can leave scope unfinished.
     return [(name, (newest.get(name) or {}).get("seq")) for name, member in members.items()
-            if isinstance(member, dict) and member.get("ceiling") and not covered(name)]
+            if isinstance(member, dict) and member.get("ceiling") and kind_of(member) != "verifier"
+            and not covered(name)]
 
 
 def owes_uncovered(name, members):
