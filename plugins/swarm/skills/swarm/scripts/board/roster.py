@@ -172,6 +172,8 @@ POLICY = {
     # The context the hooks compact the coordinator's conversation at, when the model's window allows no lower one: unset
     # reads as their own floor (hooks/register.tsx HEAVY_CONVERSATION), so a run may raise it and no run need set it.
     "compact_at": (None, "", ""),
+    # Who coordinates: the user's conversation, or an agent of its own whose id the coordinator's entry then holds.
+    "coordinator": (("session", "agent"), "session", "session"),
 }
 CONTEXT_CAP = re.compile(r"[1-9]\d{4,6}", re.ASCII)
 # The policy keys that hold a token figure, written as the count or "" for none. Mirrors hooks/roster.ts TOKEN_POLICY.
@@ -179,7 +181,8 @@ TOKEN_POLICY = ("context_cap", "compact_at")
 # The lowest `compact_at` a run may name: a coordinator holds more than this straight after a compaction, so a lower
 # trigger owes a new one at every turn end and the diet becomes a loop. Mirrors hooks/roster.ts COMPACT_FLOOR.
 COMPACT_FLOOR = 50000
-INIT_ONLY_POLICY = {"accept", "close"}
+# Set by `init` alone. `accept` and `close` are the user's terms; `coordinator` decides who may write to the board.
+INIT_ONLY_POLICY = {"accept", "close", "coordinator"}
 POLICY_ARG = re.compile(r"(%s)=(\S*)" % "|".join(POLICY))
 POLICY_TAIL = re.compile(r"(?<!\S)(%s)=(\S*)\Z" % "|".join(POLICY))
 INIT_TAIL = re.compile(r"(?<!\S)(%s)=(\S*)\Z" % "|".join([*POLICY, "budget_envelope"]))  # what may follow `init`'s title

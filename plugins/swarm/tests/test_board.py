@@ -12887,5 +12887,27 @@ class FreshVerifier(unittest.TestCase):
         assert "v-2" not in roster["members"], sorted(roster["members"])
 
 
+
+class AgentCoordinator(unittest.TestCase):
+    """`coordinator=agent`: the run's coordinator is an agent of its own, one at a time, by the address on its entry."""
+
+    def _fresh(self, *policy):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        return run(os.path.join(temp.name, ".swarm", "lead"), "init", "Lead", *policy).strip()
+
+    def test_who_coordinates_is_set_at_init_and_never_changes(self):
+        for policy, expected in (((), "session"), (("coordinator=session",), "session"), (("coordinator=agent",), "agent")):
+            d = self._fresh(*policy)
+            assert saved(d)["policy"]["coordinator"] == expected, (policy, saved(d)["policy"])
+            for value in ("session", "agent"):
+                code, _, err = engine.board(d, "limit", "coordinator=" + value)
+                assert code and "coordinator= is set at init" in err, (value, err)
+            assert saved(d)["policy"]["coordinator"] == expected, saved(d)["policy"]
+        with tempfile.TemporaryDirectory() as temp:
+            code, _, err = engine.board(os.path.join(temp, ".swarm", "bad"), "init", "Bad", "coordinator=lead")
+            assert code and "coordinator" in err, err
+
+
 if __name__ == "__main__":
     unittest.main()

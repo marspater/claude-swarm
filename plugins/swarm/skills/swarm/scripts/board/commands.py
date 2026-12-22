@@ -2225,6 +2225,8 @@ def main(argv):
             # Beside the limits: policy keys, no --raise.
             policy_raw = [(match[1], match[2]) for match in map(POLICY_ARG.fullmatch, args) if match]
             for key, val in policy_raw:
+                if key == "coordinator":
+                    sys.exit("coordinator= is set at init, for the whole run: it does not change with limit")
                 if key in INIT_ONLY_POLICY:
                     sys.exit("accept= and close= are the user's terms for this run, set at init: they do not change with limit")
             policy = []

@@ -44,6 +44,8 @@ export type Policy = {
   /** The context the hooks compact the coordinator's conversation at, when the window allows no lower one ('' = theirs). */
   compact_at?: string
   fresh_verifier?: 'on' | 'off'
+  /** Who coordinates: the user's conversation, or an agent of its own. Set by init alone. */
+  coordinator?: 'session' | 'agent'
 }
 
 export type Milestone = {

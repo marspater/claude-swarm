@@ -66,6 +66,7 @@ export const LEGACY_POLICY: Policy = {
   milestone_compact: 'off',
   compact_at: '',
   fresh_verifier: 'off',
+  coordinator: 'session',
 }
 
 const onOff = (val: unknown, fallback: 'on' | 'off'): 'on' | 'off' =>
@@ -105,6 +106,7 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
     milestone_compact: onOff(raw?.milestone_compact, LEGACY_POLICY.milestone_compact ?? 'off'),
     compact_at: tokenPolicy(raw?.compact_at, COMPACT_FLOOR),
     fresh_verifier: onOff(raw?.fresh_verifier, LEGACY_POLICY.fresh_verifier ?? 'off'),
+    coordinator: raw?.coordinator === 'agent' ? 'agent' : 'session',
   }
   if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'off')
   if (raw?.gate !== undefined) result.gate = onOff(raw.gate, 'off')
