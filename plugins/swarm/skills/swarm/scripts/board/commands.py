@@ -2407,6 +2407,14 @@ def main(argv):
                 print("  note: no token budget is set. `limit budget=<tokens>` pauses the run when it is spent")
             if len(team) > 1:
                 print("  note: a post to @all wakes all %d members for a turn each. Mention a name or a group when fewer need it" % len(team))
+            # Seen 2026-12-22: with no plan recorded the coordinator prepared three candidates by hand, a turn of 90k
+            # to 140k tokens each, for a step the board's own state decides.
+            if (any(m.get("role") == "verifier" for m in team.values()) and planned(d) is None and not table_of(d)
+                    and not any(m.get("id") for m in team.values())):
+                print("  note: no check plan is recorded, so each READY that completes the team will wake you to prepare its "
+                      "candidate by hand. Record the checks now, before anyone starts: verify.py <run> <project> prepare "
+                      "<shared|isolated> --when-ready --quick-check '<cmd>' --check=<class>:'<cmd>'. The board then "
+                      "prepares each candidate, runs its checks and hands it to the verifier with no turn of yours")
             for ms in (state.get("milestones") if isinstance(state.get("milestones"), list) else ()):
                 if not isinstance(ms, dict):
                     continue

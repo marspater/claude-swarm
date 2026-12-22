@@ -5228,6 +5228,20 @@ class BoardRegressions(unittest.TestCase):
         run(d, "limit", "budget=3000000")
         assert saved(d)["limits"] == {"budget": "3000000"}, saved(d)["limits"]
 
+    def test_plan_says_when_a_verifier_has_no_recorded_check_plan(self):
+        # Seen 2026-12-22: with none recorded the coordinator prepared three candidates by hand, a turn each.
+        d = run(os.path.join(self.swarm, "env"), "init", "Regression").strip()
+        run(d, "member", "w", "owns=src")
+        assert "no check plan is recorded" not in run(d, "plan")  # no verifier: no candidate to prepare
+        run(d, "member", "v", "role=verifier")
+        assert "no check plan is recorded" in run(d, "plan")
+        with open(os.path.join(d, "verification-plan.json"), "w", encoding="utf-8") as plan:
+            json.dump(["shared", "--check=unit:true"], plan)
+        assert "no check plan is recorded" not in run(d, "plan")  # recorded: said no more
+        os.remove(os.path.join(d, "verification-plan.json"))
+        run(d, "member", "w", "id=w1")
+        assert "no check plan is recorded" not in run(d, "plan")  # somebody started: the time for it has passed
+
     def test_clearing_an_envelope_never_lets_the_allocation_rise_past_it(self):
         # The envelope capped what the board allocates to an unstarted team. Cleared, which takes nobody's word, the
         # allocation would rise to what the team is estimated at: the budget stays where it is saved instead.
