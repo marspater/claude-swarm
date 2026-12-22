@@ -12815,6 +12815,16 @@ class FreshVerifier(unittest.TestCase):
         members["x"]["role"] = "verifier"
         assert (as_worker, runnable("x", members, posts, set())) == (False, True)
 
+    def test_a_released_verifier_given_other_work_is_released_no_more(self):
+        d, project = self._fresh()
+        fail(d, "v", ["w"], "the retry sends two fetches")
+        run(d, "post", "coordinator", "--brief=v-2", stdin="@v-2 BRIEF\nF1 is no defect: check it and rule it resolved")
+        run(d, "member", "v-2", "effort=high")  # the same work
+        assert [i["member"] for i in self._unstarted(d)] == ["v-2"], self._unstarted(d)
+        run(d, "member", "v-2", "owns=the parser")  # @w, which it now waits for as any verifier does, is not READY
+        assert "start_now" not in saved(d)["members"]["v-2"], saved(d)["members"]["v-2"]
+        assert self._unstarted(d) == [], self._unstarted(d)
+
     def test_a_blocked_verdict_passes_an_early_release_on_to_the_successor(self):
         d, project = self._fresh()
         state = saved(d)

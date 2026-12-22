@@ -2107,6 +2107,7 @@ def main(argv):
                 print(f"note: @{name} has model=inherit, which cannot be checked against family limits here", file=sys.stderr)
             if not created and not member.get("killed") and assignment_scope(previous) != assignment_scope(member):
                 member["assigned_at"] = len(posts)  # what it reported before is the old assignment's: see `assigned`
+                member.pop("start_now", None)  # it was released onto the old work: the new has its own to wait for
             if (not member.get("killed") and assignment_scope(previous) != assignment_scope(member)
                     and latest_reports(posts).get(name, {}).get("kind") in {"ready", "finding"}):
                 recipients = [name] + [n for n, entry in team_of(members).items() if n != name and (
