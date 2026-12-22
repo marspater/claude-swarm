@@ -83,6 +83,13 @@ def verdict(d, name, outcome, ok=True, **fields):
     return run(d, "verdict", name, stdin=json.dumps({"outcome": outcome, **fields}), ok=ok)
 
 
+def last_post(d, **fields):
+    """The newest board post whose FIELDS match."""
+    found = [post for post in board_posts(d) if all(post.get(key) == value for key, value in fields.items())]
+    assert found, (fields, [(post["seq"], sorted(post)) for post in board_posts(d)])
+    return found[-1]
+
+
 def fail(d, name, rejects, *defects, ok=True, **fields):
     """A fail of REJECTS raising DEFECTS: a string is a new defect, (id, evidence) raises one again."""
     findings = [{"evidence": one, "cause": "unit"} if isinstance(one, str) else {"id": one[0], "evidence": one[1]} for one in defects]
