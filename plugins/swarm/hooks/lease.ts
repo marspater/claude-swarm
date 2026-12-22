@@ -2,7 +2,7 @@
 
 import type { ParsedBoardCall } from './command'
 import type { CoordinatorState, ReturnReason } from './lead'
-import type { Post } from '../types'
+import type { AttentionItem, Post, Swarm } from '../types'
 import type { Roster } from './roster'
 
 /** The agent type that may hold a run's coordinator role. */
@@ -98,6 +98,23 @@ export function standingOf(entry: Pick<Roster[string], 'id' | 'revoked' | 'handi
   if (!isBusy && (entry.told?.times ?? 0) > 1) return { kind: 'unanswered' }
   if (entry.held === undefined) return { kind: entry.former?.length ? 'succeeding' : 'starting' }
   return { kind: isBusy ? 'working' : 'waiting' }
+}
+
+/**
+ * What a led RUN's Attention tab adds to the board's own items, for the person: what waits on them, and a run that came
+ * back to its leader. Drawn by the pane alone: the hooks decide on the board's items, never on these.
+ */
+export function leadItems(run: Pick<Swarm, 'lead' | 'isClosed' | 'readyToAccept' | 'policy' | 'posts'>): AttentionItem[] {
+  if (!run.lead || run.isClosed) return []
+  const item = (kind: string, member = LEAD, seq = 0): AttentionItem => ({ kind: `lead-${kind}`, member, seq, text: '' })
+  const { state } = run.lead
+  const landed = run.policy?.close === 'user' ? run.posts.findLast(post => post.approval?.what === 'close') : undefined
+  return [
+    ...(state.kind === 'returned' ? [item(state.why)] : []),
+    ...(run.readyToAccept && run.policy?.accept === 'user' ? [item('accept')] : []),
+    ...(landed ? [item('close', LEAD, landed.seq)] : []),
+    ...openAsks(run.posts).map(post => item('question', post.agent, post.seq)),
+  ]
 }
 
 /** The questions put to the leader that no later post of its own cites, oldest first. */

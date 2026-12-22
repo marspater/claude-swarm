@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 import { withinLimit } from './pace'
-import { standingOf } from './lease'
+import { leadItems, standingOf } from './lease'
 import { expect, test } from 'claude-code/testing'
 import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneBoundary, Policy, Post } from '../types'
@@ -4546,4 +4546,13 @@ test('where a led run\'s coordinator stands is read off its roster entry and its
     ['a former holder and no reason', { former: ['c1'] }, undefined, { kind: 'returned', why: 'unknown' }],
   ]
   for (const [name, entry, status, standing] of rows) expect([name, standingOf(entry, status)]).toEqual([name, standing])
+})
+
+test('a led run adds to Attention what waits on the person and a run that came back, and any other run adds nothing', () => {
+  const post = (seq: number, more: Partial<Post>): Post => ({ seq, agent: 'coordinator', to: ['lead'], text: '', time: '', ...more } as Post)
+  const posts = [post(3, { agent: 'parser', ask: true }), post(4, { ask: true }), post(5, { agent: 'lead', to: ['coordinator'], re: [4] }), post(6, { approval: { what: 'close', candidate: 'ab12' } } as Partial<Post>)]
+  const run = { lead: { state: { kind: 'returned', why: 'unreachable' } as const }, isClosed: false, readyToAccept: 'ab12', policy: { accept: 'user', close: 'user' } as Policy, posts }
+  expect(leadItems(run).map(item => [item.kind, item.member, item.seq])).toEqual([['lead-unreachable', 'lead', 0], ['lead-accept', 'lead', 0], ['lead-close', 'lead', 6], ['lead-question', 'parser', 3]])
+  expect(leadItems({ ...run, policy: { accept: 'coordinator', close: 'coordinator' } as Policy, lead: { state: { kind: 'working' } } }).map(item => item.kind)).toEqual(['lead-question'])
+  expect([leadItems({ ...run, isClosed: true }), leadItems({ ...run, lead: undefined })]).toEqual([[], []])
 })
