@@ -11,7 +11,7 @@ import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, fam
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, DEFAULT_BUDGET, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, contextStop, availableToAct, coldWake, failOwned, idleComplete, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, memberGeneration, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
+import { CONTEXT_STOP, DEFAULT_BUDGET, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, contextStop, availableToAct, coldWake, failOwned, idleComplete, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, memberGeneration, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
@@ -663,6 +663,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief' | 'addressed'>; expect: string }[]
     policy?: { new: Policy; legacy: Policy; cases?: Array<{ name: string; raw: Record<string, unknown>; expect: Policy }> }
     wakes?: { name: string; occasion: WakeOccasion; expect: string | null }[]
+    wakes_lead: { name: string; occasion: LeadOccasion; expect: string | null }[]
     tools?: { counts: [string, number, number][] | null; detail: string }[]
     peeked?: { through: number; new: number; remaining: number; line: string }[]
     context_stop?: { kind: string; cap: number | null; stop: number | null }[]
@@ -695,7 +696,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'generations', 'idle_complete', 'kind', 'kinds', 'latest', 'new_run', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'generations', 'idle_complete', 'kind', 'kinds', 'latest', 'new_run', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes', 'wakes_lead'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   // who a wake for a piece reaches, as the board reads it: the successor registered in its place, else the member itself
@@ -755,6 +756,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     for (const one of parity.policy.cases ?? []) expect([one.name, normalizePolicy(one.raw)]).toEqual([one.name, one.expect])
   }
   for (const one of parity.wakes ?? []) expect([one.name, wakesCoordinator(one.occasion)]).toEqual([one.name, one.expect])
+  for (const one of parity.wakes_lead) expect([one.name, wakesLead(one.occasion)]).toEqual([one.name, one.expect])
   // The board parses what this writes: a detail it refuses (counts null) is one the hooks never produce.
   for (const one of parity.tools ?? []) {
     if (one.counts) expect(formatToolCounts(new Map(one.counts.map(([name, calls, bytes]) => [name, [calls, bytes]])))).toBe(one.detail)

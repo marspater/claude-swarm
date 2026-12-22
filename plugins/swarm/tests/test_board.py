@@ -5439,7 +5439,7 @@ class BoardRegressions(unittest.TestCase):
         # A kind of vector added to the file and checked here by nobody would let drift through unseen.
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
-                                "relayed_actions", "brief", "policy", "wakes", "tools", "idle_complete", "available",
+                                "relayed_actions", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
                                 "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
@@ -5473,6 +5473,8 @@ class BoardRegressions(unittest.TestCase):
             assert actual == case["expect"], case
         for case in vectors["wakes"]:
             assert board.wakes_coordinator(case["occasion"]) == case["expect"], case
+        for case in vectors["wakes_lead"]:  # what reaches the user's conversation while an agent coordinates
+            assert board.wakes_lead(case["occasion"]) == case["expect"], case
         # the hooks write a step's tool counts, the board parses them: one format on both sides
         for case in vectors["tools"]:
             expect = None if case["counts"] is None else {name: {"calls": calls, "bytes": size} for name, calls, size in case["counts"]}
@@ -12935,6 +12937,35 @@ class AgentCoordinator(unittest.TestCase):
         self._refused("holds the coordinator's role", d, "started", "coordinator", "agent-c2", "agent-c1")
         self._refused("unique within the run", d, "started", "coordinator", "agent-parser", "agent-c1")
         self._refused("the coordinator is the conversation itself", d, "member", "coordinator", "id=agent-c2")
+
+    def test_a_coordinators_wake_is_claimed_and_answered_like_a_members(self):
+        """Any post up to the newest may carry one, since an idle run wakes it too: only the agent that holds the role claims."""
+        d = self._team()
+        run(d, "post", "parser", "--ask", stdin="@coordinator Which grammar?")
+        for address, seq in (("agent-parser", "1"), ("agent-c1", "0"), ("agent-c1", "2")):
+            assert run(d, "claim", "coordinator", address, seq) == "", (address, seq)
+        token = run(d, "claim", "coordinator", "agent-c1", "1").strip()
+        assert re.fullmatch("[a-f0-9]{32}", token), token
+        assert run(d, "claim", "coordinator", "agent-c1", "1") == ""  # one at a time, until it runs out
+        run(d, "woke", "coordinator", "1", token)
+        told = saved(d)["members"]["coordinator"]["told"]
+        assert (told["seq"], told["times"]) == (1, 1), told
+        run(d, "rearm", "5", "agent-parser")
+        assert "told" in saved(d)["members"]["coordinator"]
+        run(d, "rearm", "5", "agent-c1")  # its turn ended: that wake was answered, the post read or not
+        assert "told" not in saved(d)["members"]["coordinator"]
+        for _ in range(3):  # sends that failed: past the last one nothing more is claimed for it
+            assert run(d, "claim", "coordinator", "agent-c1", "1").strip()
+            state = saved(d)
+            state["members"]["coordinator"]["wake_claim"]["until"] = 0
+            with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+                json.dump(state, f)
+        assert run(d, "claim", "coordinator", "agent-c1", "1") == ""
+        run(d, "revoke", "agent-c1", "unreachable")
+        assert not {"wake_claim", "told", "id"} & set(saved(d)["members"]["coordinator"])
+        session = self._fresh()
+        run(session, "post", "coordinator", "--no-ask", stdin="on my own")
+        assert run(session, "claim", "coordinator", "", "1") == ""  # the conversation itself is claimed for by nobody
 
     def test_a_revoked_agent_never_coordinates_again_and_stays_known(self):
         d = self._team()

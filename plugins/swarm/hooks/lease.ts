@@ -1,6 +1,7 @@
 // Who coordinates a run with `coordinator=agent`, read off the roster's coordinator entry (board/lease.py writes it): pure.
 
 import type { ParsedBoardCall } from './command'
+import type { Post } from '../types'
 import type { Roster } from './roster'
 
 /** The agent type that may hold a run's coordinator role. */
@@ -8,6 +9,11 @@ export const COORDINATOR_TYPE = 'swarm:coordinator'
 export const COORDINATOR = 'coordinator'
 /** The user's conversation in such a run: no member, it posts and is asked under this name. */
 export const LEAD = 'lead'
+
+/** Why a lease ended when a successor is on its way (board/lease.py writes the reason). */
+export const ROLLOVER = 'rollover'
+/** Why it ended when its agent could not be reached. */
+export const UNREACHABLE = 'unreachable'
 
 /** The part of a cached roster this reads. */
 interface LeasedRun {
@@ -40,3 +46,35 @@ export const LEADER_DENIAL = `Nothing ran: an agent coordinates this run, and th
 export const leaderMay = (action: string, name = ''): boolean => LEADER_ACTIONS.includes(action) && !(action === 'resume' && name)
 /** The same of a board command typed in Bash, where a post names its sender. */
 export const leaderMayRun = (call: ParsedBoardCall): boolean => leaderMay(call.action, call.subarg) && (call.action !== 'post' || call.subarg === LEAD)
+
+/** The most characters of one board page the agent that coordinates reads, and of one Bash output: a full page is a tenth of what it may hold. */
+export const ROLE_PAGE = 16_000
+// Of a clipped output, the share kept from its start: an exit error or a stack trace ends it.
+const CLIP_HEAD = 0.5
+/** OUTPUT at most LIMIT characters long, its middle left out and said to be. */
+export function clipMiddle(output: string, limit: number): string {
+  if (output.length <= limit) return output
+  const note = `\n[Swarm: ${output.length - limit} or more characters are left out here. Narrow the command, or read the part you need from a file.]\n`
+  const room = Math.max(0, limit - note.length)
+  const start = Math.ceil(room * CLIP_HEAD)
+  return `${output.slice(0, start)}${note}${output.slice(output.length - (room - start))}`
+}
+
+/**
+ * How the agent that holds the role stands to its last wake: `open` for another one, `waiting` while one is on its way,
+ * `unanswered` once a delivered one has started no turn for QUIET ms, `lost` once ATTEMPTS sends or deliveries came to nothing.
+ */
+export type Reach = 'open' | 'waiting' | 'unanswered' | 'lost'
+export function reachOf(entry: Roster[string] | undefined, now: number, attempts: number, quiet: number): Reach {
+  const claim = entry?.wake_claim
+  if (claim && claim.until * 1000 > now) return 'waiting'
+  if (claim && claim.attempts >= attempts) return 'lost'
+  const told = entry?.told
+  if (!told) return 'open'
+  if (now - told.at * 1000 < quiet) return 'waiting'
+  return told.times >= attempts ? 'lost' : 'unanswered'
+}
+
+/** The questions put to the leader that no later post of its own cites, oldest first. */
+export const openAsks = (posts: readonly Post[]): readonly Post[] => posts.filter(post => post.ask === true && post.to.includes(LEAD) &&
+  !posts.some(answer => answer.agent === LEAD && answer.seq > post.seq && answer.re?.includes(post.seq)))

@@ -43,7 +43,7 @@ from .triage import attention, next_action
 from .waiters import end_gate, foreign_group, gate_event, queue_checks, stop_gate
 from .wakes import (
     SUPPRESSED_EVENTS, SUPPRESSED_FILE, WAKE_ATTEMPTS, available_to_act, can_receive_turn, fail_owned,
-    ready_successor, record_suppressed, rejects_ready, suppression_of, wakes_coordinator,
+    ready_successor, record_suppressed, rejects_ready, suppression_of, wakes_coordinator, wakes_lead,
 )
 
 # Every name above is a re-export: listed, so a linter does not read them as unused imports.
@@ -65,6 +65,6 @@ __all__ = [
     "rework", "route_of", "rulings_in", "running_record", "sameness_measured", "save", "shown", "sized_effort",
     "start_note", "stop_gate", "successor", "superseded_checks", "suppression_of", "table_of", "targets",
     "unaddressed_gaps", "unfenced", "unquoted", "usage_key", "validate_member", "verdict_word", "verifier_gone",
-    "verifier_rework", "waiter_running", "wakes_coordinator", "warm_over_ttl", "withdrawn_in", "work_apart",
+    "verifier_rework", "waiter_running", "wakes_coordinator", "wakes_lead", "warm_over_ttl", "withdrawn_in", "work_apart",
     "write_handover", "writes",
 ]

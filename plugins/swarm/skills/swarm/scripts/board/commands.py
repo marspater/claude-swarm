@@ -3814,8 +3814,10 @@ def main(argv):
             seq = int(args[2])
             previous = member.get("wake_claim", {})
             now = time.time()
-            if (name == COORDINATOR or not waiting(member) or member.get("id") != args[1]
-                    or seq not in unwoken(name) or previous.get("until", 0) > now):
+            # A coordinator is woken for more than its posts (an idle run, a member to start), so its claim names any
+            # post up to the newest, and only an agent that holds the role has one to give.
+            owes = not state.get("closed") and 0 < seq <= len(posts) if name == COORDINATOR else waiting(member) and seq in unwoken(name)
+            if not member.get("id") or member["id"] != args[1] or not owes or previous.get("until", 0) > now:
                 return
             # Failed attempts belong to the member, not to one post: a newer mention does not start the count
             # again, or a member that cannot be reached would never be reported while posts keep arriving.
@@ -3826,7 +3828,7 @@ def main(argv):
                     member["wake_claim"] = dict(previous, seq=seq)
                     save(d, state)
                 return
-            taken = hand_over(name)
+            taken = None if name == COORDINATOR else hand_over(name)
             if taken:  # no token, so the hooks send nothing; the successor's BRIEF brings the coordinator to start it
                 sys.exit("@%s is not woken: @%s takes over its piece" % (name, taken))
             member = members[name]
@@ -3875,6 +3877,9 @@ def main(argv):
             started = time.time() - duration / 1000
             changed = False
             for name, member in members.items():
+                if name == COORDINATOR:  # a turn it ended answers every wake it was sent, read or not
+                    changed |= member.get("id") in args[1:] and member.pop("told", None) is not None
+                    continue
                 if (member.get("killed") or member.get("paused") or member.get("id") not in args[1:] or not unread(name) or unwoken(name)
                         or ignored(name, members, posts)):
                     continue

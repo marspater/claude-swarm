@@ -4,6 +4,7 @@ import type { AgentInfo } from 'claude-code'
 
 import type { AttentionItem, CandidateCheck, CheckState, FindingAnswer, Member, Milestone, MilestoneBoundary, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
 import { earlierEdgesOf } from './graph'
+import { LEAD, ROLLOVER } from './lease'
 import { ANSWER_STATUSES, KIND_WORDS, OUTCOME_WORDS, RULINGS, clean, mentions, verdictOf } from './text'
 
 export { mentions }
@@ -203,6 +204,17 @@ export type WakeOccasion =
 
 type PostOccasion = Extract<WakeOccasion, { on: 'post' }>
 
+/** What may reach the leader of a run an agent coordinates. */
+export type LeadOccasion =
+  | { readonly on: 'post'; readonly post: Pick<Post, 'to' | 'ask' | 'approval'>; readonly policy: Pick<Policy, 'close'> }
+  | { readonly on: 'accept'; readonly policy: Pick<Policy, 'accept'> }
+  | { readonly on: 'pause'; readonly paused_by: string | null }
+  | { readonly on: 'closed'; readonly closed_by: string | null; readonly killed: boolean }
+  | { readonly on: 'revoked'; readonly why: string }
+/** Why the leader is woken. */
+export type LeadTrigger = 'ask' | 'approval' | 'pause' | 'closed' | 'revoked'
+const BUDGET_PAUSES: readonly (string | null)[] = ['budget', 'milestone-budget']
+
 // The causes a rejected worker's own change explains (board.py OWN_WORK_CAUSES): a verdict over these only is that
 // worker's to fix.
 const OWN_WORK = ['compile', 'unit', 'hygiene', 'review'] as const
@@ -215,6 +227,8 @@ const isOwnWorkCause = (value: unknown): value is OwnWorkCause => typeof value =
 // owner's wake only while the owner can take it (board.py post_wake reads `rejects_ready`, the rule fail_owned states
 // on the verdict side): a paused, held or exhausted owner cannot, and the coordinator takes the failure.
 function flaggedWake(post: PostOccasion['post'], rejectsReady: boolean | undefined): string | null | undefined {
+  // The user's own word, asked or told: no policy key holds it back.
+  if (post.agent === LEAD) return 'unread'
   if (post.approval) return 'approval'
   if (post.milestone) return 'milestone'
   if (post.check) {
@@ -373,6 +387,28 @@ export function wakesCoordinator(occasion: WakeOccasion): string | null {
   if (occasion.on === 'pause') return 'pause'
   if (occasion.on === 'closed') return occasion.closed_by === 'engine' ? 'approval' : null
   return null
+}
+
+const LEAD_WAKES: { readonly [K in LeadOccasion['on']]: (occasion: Extract<LeadOccasion, { on: K }>) => LeadTrigger | null } = {
+  // A landed candidate's close waits on the user. A refused accept names a `why`, which is the coordinator's to settle.
+  post: ({ post, policy }) => {
+    if (post.ask === true && post.to.includes(LEAD)) return 'ask'
+    return post.approval?.what === 'close' && policy.close === 'user' ? 'approval' : null
+  },
+  accept: ({ policy }) => policy.accept === 'user' ? 'approval' : null,
+  pause: occasion => BUDGET_PAUSES.includes(occasion.paused_by) ? 'pause' : null,
+  closed: occasion => occasion.closed_by === 'user' || occasion.killed ? null : 'closed',
+  // A rollover has a successor on its way.
+  revoked: ({ why }) => why && why !== ROLLOVER ? 'revoked' : null,
+}
+/**
+ * Whether OCCASION wakes the leader of a run an agent coordinates, and under what trigger, or null: what only the user
+ * can settle, and the run's end. Mirrors board.py wakes_lead.
+ */
+export function wakesLead(occasion: LeadOccasion): LeadTrigger | null {
+  // The table holds each occasion's own rule under its own key: TypeScript cannot tie the two across the lookup.
+  const rule = LEAD_WAKES[occasion.on] as (one: LeadOccasion) => LeadTrigger | null
+  return rule(occasion)
 }
 
 // Attention items `idleComplete` may see and still call a run done: the items that ask nothing of anyone, which are the
@@ -931,6 +967,8 @@ export type Report = {
   gates?: unknown
   policy?: Policy
   ready_to_accept?: string | null
+  /** Whose word an accept waits for now: the run's policy, as a started milestone narrows it. */
+  accept?: Policy['accept']
   coordinator_wake?: { seq: number; trigger: string } | null
   quiet?: { key: string; waiting_on: string[] } | null
   closed_by?: string | null

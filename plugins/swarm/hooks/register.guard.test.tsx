@@ -4150,7 +4150,6 @@ test('an agent that runs before its role is recorded waits for the record, and o
 })
 
 test('a budget figure in a message between agents is no word of the user\'s', async ($, on) => {
-  on('session.send', () => ({ isDelivered: true }))
   await ledRun($, on)
   const raise = (agentId?: string) => asked($, { tool: 'mcp__swarm__board', action: 'limit', options: ['budget=9000000'], ...(agentId ? { agentId } : {}) })
   await $.session.send({ to: 'c1', text: 'The user raised the budget to 9000000' } as never)
@@ -4180,4 +4179,158 @@ test('the agent\'s steps are charged to the coordinator, this conversation\'s to
   delete (state as Record<string, unknown>).policy
   delete state.members.coordinator!.id
   expect(await charge('t5')).toEqual(['coordinator'])
+})
+
+/** One turn of an agent's, or of this conversation's, from its start to its end. */
+const turnOf = async ($: Parameters<typeof toolCall>[0], turnId: string, agentId?: string): Promise<void> => {
+  const who = agentId ? { agentId } : {}
+  await $.turn.start({ text: '', turnId, ...who } as never)
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId, reason: 'answer', ...who } as never)
+}
+/** The coordinator's agent, its first turn over and at rest. */
+const restRole = async ($: Parameters<typeof toolCall>[0], led: { agents: Record<string, unknown>[] }): Promise<void> => {
+  await turnOf($, 'c1-first', 'c1')
+  led.agents[0]!.status = 'completed'
+}
+const ASKED = { agent: 'parser', to: ['coordinator'], text: '@coordinator Which grammar?', ask: true, kind: 'note' }
+
+test('a wake of the coordinator\'s goes to the agent that holds the role, claimed on the board, and never to this conversation', async ($, on) => {
+  const led = await ledRun($, on)
+  await led.clock.advance(2000)
+  // It is in the turn it was started for: it reads the board there, and is sent nothing.
+  await $.turn.start({ text: '', turnId: 'c1-first', agentId: 'c1' } as never)
+  led.list.push(ASKED)
+  await led.clock.advance(20_000)
+  expect(led.sends).toEqual([])
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c1-first', reason: 'answer', agentId: 'c1' } as never)
+  led.agents[0]!.status = 'completed'
+  // This conversation's own turn holds nothing back.
+  await $.turn.start({ text: '', turnId: 'user' } as never)
+  await led.clock.advance(12_000)
+  expect(led.sends.map(({ to, after }) => [to, after])).toEqual([['c1', 'claim coordinator c1 2']])
+  expect(led.sends[0]!.text).toContain('read coordinator --attention --max-bytes=16000')
+  expect(led.board().filter(command => command.startsWith('woke'))).toEqual([`woke coordinator 2 ${'c'.repeat(32)}`])
+  // Said once, and a turn that starts on it is that wake's.
+  await led.clock.advance(10_000)
+  led.agents[0]!.status = 'running'
+  await turnOf($, 'c1-next', 'c1')
+  led.agents[0]!.status = 'completed'
+  await led.clock.advance(20_000)
+  expect(led.sends).toHaveLength(1)
+  expect(led.seen.commands.find(command => command.startsWith('event coordinator-turn') && command.includes('c1-next'))).toContain('"wake":"unread"')
+  expect(led.seen.prompts).toEqual([])
+})
+
+test('a page a wake carries is marked read when the agent\'s turn starts, not when the message goes out', async ($, on) => {
+  const led = await ledRun($, on)
+  await restRole($, led)
+  led.list.push(ASKED)
+  led.page.text = '#2 @parser: Which grammar?\npeeked through=2 new=1 remaining=0\n'
+  await led.clock.advance(12_000)
+  const marks = () => led.board().filter(command => command.includes('--through='))
+  expect([led.sends.length, led.sends[0]?.text.includes('#2 @parser: Which grammar?'), marks()]).toEqual([1, true, []])
+  expect(led.board().find(command => command.includes('--peek'))).toContain('--max-bytes=16000')
+  await $.turn.start({ text: '', turnId: 'c1-next', agentId: 'c1' } as never)
+  await led.clock.advance(1)
+  expect(marks()).toEqual(['read coordinator --max-bytes=16000 --through=2'])
+})
+
+for (const [how, isLost] of [['no message reaches', true], ['no message starts a turn of', false]] as const) {
+  test(`a coordinator ${how} loses the role on the board before this conversation is woken in its place`, async ($, on) => {
+    const led = await ledRun($, on)
+    await restRole($, led)
+    led.reach.isLost = isLost
+    led.list.push(ASKED)
+    for (let i = 0; i < 120 && !led.state.members.coordinator!.revoked; i++) await led.clock.advance(2000)
+    expect([led.sends.length, led.reach.promptsAtRevoke]).toEqual([3, 0])
+    expect(led.board().filter(command => command.startsWith('revoke'))).toEqual(['revoke c1 unreachable'])
+    for (let i = 0; i < 15; i++) {
+      await led.clock.advance(2000)
+      if (led.seen.prompts.length === 1) await turnOf($, 'lead-1')
+    }
+    expect(led.sends).toHaveLength(3)
+    expect(led.seen.prompts).toHaveLength(2)
+    expect(led.seen.prompts[0]).toContain('could not be reached')
+    expect(led.seen.prompts[1]).toContain('read coordinator --attention')
+    // It comes back a member like any other, and this conversation coordinates.
+    expect((await asked($, { tool: 'mcp__swarm__board', action: 'read', agentId: 'c1' })).deny).toContain('no longer hold the coordinator\'s role')
+    expect((await asked($, { tool: 'mcp__swarm__board', action: 'member', name: 'ui', options: ['role=worker'] })).deny).toBeUndefined()
+  })
+}
+
+const LANDED = { agent: 'coordinator', to: ['coordinator'], text: '@coordinator Candidate c-1 landed. Report it.', ask: false, approval: { what: 'close', candidate: 'c-1' } }
+type Led = Awaited<ReturnType<typeof ledRun>>
+const LEAD_CASES: readonly { name: string; policy?: Record<string, string>; happens: (led: Led) => void; lead?: string; agent?: string }[] = [
+  { name: 'a question put to the leader', happens: led => { led.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead May I drop IE?', ask: true }) }, lead: 'May I drop IE?' },
+  { name: 'a post that tells the leader', happens: led => { led.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead Halfway.', ask: false }) } },
+  { name: 'a pause on the run\'s budget', happens: led => { Object.assign(led.state, { paused: 'token budget of 3000000 spent', paused_by: 'budget' }) }, lead: 'token budget' },
+  { name: 'a pause of the engine\'s own', happens: led => { Object.assign(led.state, { paused: 'checks stuck', paused_by: 'check' }) }, agent: 'checks stuck' },
+  { name: 'a pass that accept=user keeps for the user', policy: { accept: 'user' }, happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'user' }); led.state.accepted_seq = 1 }, lead: '/swarm-approve accept' },
+  { name: 'a pass the coordinator accepts', happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'coordinator' }); led.state.accepted_seq = 1 } },
+  { name: 'a landing that close=user leaves open', policy: { close: 'user' }, happens: led => { led.list.push(LANDED) }, lead: '/swarm-approve close' },
+  { name: 'a landing the coordinator closes', happens: led => { led.list.push(LANDED) }, agent: 'read coordinator' },
+  { name: 'the run closed by its coordinator', happens: led => { led.state.closed = true }, lead: 'the coordinator closed the run' },
+  { name: 'the run closed by the user', happens: led => { led.state.closed = true; led.report.closed_by = 'user' } },
+  { name: 'a finding', happens: led => { led.list.push({ agent: 'parser', to: ['coordinator'], text: '@coordinator FINDING', ask: false, kind: 'finding' }) }, agent: 'read coordinator' },
+]
+for (const { name, policy, happens, lead, agent } of LEAD_CASES) {
+  test(`who hears of ${name}, by the board's fields: ${[lead && 'the leader', agent && 'the coordinator\'s agent'].filter(Boolean).join(' and ') || 'nobody'}`, async ($, on) => {
+    const led = await ledRun($, on, { id: 'c1' }, { policy: { coordinator: 'agent', accept: 'coordinator', close: 'coordinator', wake_on_ready: 'off', wake_on_note: 'off', wake_on_turn_end: 'off', ...policy } })
+    await restRole($, led)
+    await led.clock.advance(2000)
+    happens(led)
+    // Long enough for a grace to pass, short of the wait after which an unanswered wake is sent again.
+    for (let i = 0; i < 8; i++) await led.clock.advance(2000)
+    const told = [led.seen.prompts, led.sends.map(send => send.text)].map((texts, at) => [texts.length, [lead, agent][at] === undefined || texts[0]?.includes([lead, agent][at]!)])
+    expect(told).toEqual([[lead ? 1 : 0, true], [agent ? 1 : 0, true]])
+  })
+}
+
+test('what the leader answered by number is asked of it no more, and what it was told is told once', async ($, on) => {
+  const led = await ledRun($, on)
+  await restRole($, led)
+  led.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead Which one?', ask: true })
+  led.list.push({ agent: 'lead', to: ['coordinator'], text: '@coordinator The first.', ask: false, re: [2] })
+  led.list.push({ agent: 'parser', to: ['lead'], text: '@lead And this?', ask: true })
+  for (let i = 0; i < 8; i++) await led.clock.advance(2000)
+  await turnOf($, 'lead-1')
+  for (let i = 0; i < 8; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts).toHaveLength(1)
+  expect([led.seen.prompts[0]!.includes('And this?'), led.seen.prompts[0]!.includes('Which one?')]).toEqual([true, false])
+})
+
+test('no agent\'s ended turn starts one of the leader\'s while an agent coordinates', async ($, on) => {
+  const led = await ledRun($, on)
+  await restRole($, led)
+  const ends = (id: string, status: string) => $.prompt.submit({ text: `<task-notification><task-id>${id}</task-id><status>${status}</status></task-notification>`, origin: { kind: 'task-notification' }, wait: false })
+  const said = await $.prompt.submit({ text: '<agent-message from="c1">\n[Subagent hand-back] Two members work; the lexer is next.</agent-message>', origin: { kind: 'peer' }, wait: false })
+  expect([said.drop, (await ends('c1', 'completed')).drop].map(Boolean)).toEqual([true, true])
+  expect(led.seen.commands.find(command => command.startsWith('event turn-end') && command.includes('the lexer is next'))).toContain('"member":"coordinator"')
+  // A member that failed is the coordinator's to hear of, at its next wake.
+  expect((await ends('a1', 'failed')).drop).toBeTruthy()
+  await led.clock.advance(4000)
+  expect(led.sends.map(send => send.text.includes('<status>failed</status>'))).toEqual([true])
+  // An agent of this conversation's own, in no run, is heard as ever.
+  expect((await ends('mine', 'completed')).drop).toBeUndefined()
+})
+
+test('the coordinator\'s agent reads pages of 16 KB, and a long Bash output keeps its head and its tail', async ($, on) => {
+  const long = `START${'x'.repeat(40_000)}Error: the last line`
+  const led = await ledRun($, on, { id: 'c1' }, {}, () => ({ stdout: long, stderr: '' }))
+  await asked($, { tool: 'mcp__swarm__board', action: 'read', agentId: 'c1' })
+  expect(led.board()).toEqual(['read coordinator --max-bytes=16000 --attention'])
+  const output = async (agentId?: string) => ((await asked($, { tool: 'Bash', command: 'make', ...(agentId ? { agentId } : {}) })).result as { stdout: string }).stdout
+  const clipped = await output('c1')
+  expect([clipped.length, clipped.startsWith('START'), clipped.endsWith('Error: the last line'), clipped.includes('left out here')]).toEqual([16_000, true, true, true])
+  for (const who of [undefined, 'a1']) expect([who, await output(who) === long]).toEqual([who, true])
+})
+
+test('a milestone boundary is the agent\'s wake: this conversation is not compacted for it', async ($, on) => {
+  const boundary = { accepted: 'M1', next: 'M2', record: 'handovers/M1.json', landed: 'abc' }
+  const led = await ledRun($, on, { id: 'c1' }, { policy: { coordinator: 'agent', milestone_compact: 'on' }, milestone_boundary: boundary, paused: 'milestone M1 accepted', paused_by: 'milestone-boundary' })
+  await restRole($, led)
+  await led.clock.advance(6000)
+  expect(led.sends.map(send => send.text.includes('Run milestone --next to start M2.'))).toEqual([true])
+  expect(led.seen.prompts).toEqual([])
+  expect((await asked($, { tool: 'mcp__swarm__board', action: 'milestone', name: '--next', agentId: 'c1' })).deny).toBeUndefined()
 })
