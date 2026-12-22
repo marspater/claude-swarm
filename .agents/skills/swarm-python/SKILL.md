@@ -1,6 +1,6 @@
 ---
 name: swarm-python
-description: Edit or review Swarm's Python board, verifier, persisted state, dispatch, locks, and engine tests.
+description: Use when editing or reviewing Swarm's Python board, verifier, persisted state, dispatch, locks or engine tests.
 ---
 
 # Swarm Python

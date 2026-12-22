@@ -173,10 +173,7 @@ export function pauseCause(state: BudgetState & { readonly paused?: unknown; rea
 
 /** Token ceiling for KIND under optional CAP, or undefined. Mirrors board.py context_stop. */
 export function contextStop(kind: string, cap?: number): number | undefined {
-  // A verifier stops where the read-only specialists do (200k, measured: verifier peak context is 213,370 at the p50
-  // over 19 runs, and a 100k stop cuts four passes of five mid-flight). Its exit is a blocked verdict or a hand-back,
-  // and a cap set for writers' handovers does not lower it: a pass spends more than a writer's ceiling.
-  if (kind === 'verifier') return CONTEXT_STOP
+  if (kind === 'verifier') return VERIFIER_STOP  // no context_cap lowers it
   const stops: number[] = []
   if (READ_ONLY_KINDS.has(kind)) stops.push(CONTEXT_STOP)
   if (typeof cap === 'number' && Number.isFinite(cap) && cap > 0) stops.push(cap)
@@ -185,7 +182,7 @@ export function contextStop(kind: string, cap?: number): number | undefined {
 const READ_ONLY_KINDS: ReadonlySet<string> = new Set(['explorer', 'architect', 'investigator'])
 
 export type WakeOccasion =
-  | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'partial' | 'milestone' | 'rejects' | 'findings' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode' | 'reason' | 'succession'>; consult: boolean; ceiling?: boolean;
+  | { on: 'post'; post: Pick<Post, 'agent' | 'to' | 'ask' | 'kind' | 'outcome' | 'handback' | 'uncovered' | 'check' | 'route' | 'approval' | 'granted' | 'notice' | 'owes_prepare' | 'partial' | 'milestone' | 'rejects' | 'findings' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode'>; consult: boolean; ceiling?: boolean;
     /** A milestone started: a plan standing to route a rejected worker's rework (attention's `plan`). */
     plan?: boolean;
     /** A member registered in this post's author's place that can take a turn, and that the post reached: who carries
@@ -242,9 +239,6 @@ function outcomeWake(post: PostOccasion['post'], occasion: PostOccasion): string
   if (post.outcome === 'pass' && occasion.policy.accept === 'preapproved' && post.partial !== true
     && post.mode === 'isolated') return null
   if (post.outcome === 'fail' && failOwned(post, occasion.plan, occasion.rejects_ready)) return null
-  // A verifier that stopped at its ceiling and whose successor the board registered: the slot carries the review, so
-  // a turn here would only relay it. A second cap on one candidate registers none and wakes, as any other blocked one.
-  if (post.outcome === 'blocked' && post.reason === 'ceiling' && post.succession === true) return null
   return 'unread'
 }
 
@@ -458,7 +452,8 @@ const hasUnaddressedGap = (members: Readonly<Record<string, IdleMember>>, posts:
 /** Each ceiling scope nobody covered: the member, and the number of the statement it left the work at, if one. */
 const openGapStatements = (members: Readonly<Record<string, IdleMember>>, posts: readonly IdlePost[]): readonly { readonly name: string; readonly member: IdleMember; readonly seq: number | undefined }[] =>
   Object.entries(members).flatMap(([name, member]) => {
-    if (!member.ceiling || coveredBy(members, posts, name)) return []
+    // A verifier gives no READY, so it leaves no gap (board.py open_gaps).
+    if (!member.ceiling || member.role === 'verifier' || coveredBy(members, posts, name)) return []
     return [{ name, member, seq: newestStatement(member, posts.filter(post => post.agent === name))?.seq }]
   })
 
@@ -592,6 +587,8 @@ export function tokensUsed(tokens?: Record<string, unknown> | null): number {
 export const CONTEXT_EARLY = 90_000
 export const CONTEXT_NOTE = 150_000
 export const CONTEXT_STOP = 200_000
+/** A verifier's own stop, above the four peaks measured in one run (n=4, 268k the highest): board.py VERIFIER_STOP. */
+export const VERIFIER_STOP = 300_000
 /** How long a conversation's prompt cache stays warm with no read of it, in seconds: mirrors board.py CACHE_TTL_SECONDS. */
 export const CACHE_TTL_SECONDS = 300
 /** What one model step read to answer: the context its member holds now. */
@@ -848,11 +845,6 @@ export type Roster = Record<
     /** Why it was retired, and the post count the roster had at that moment (`board.py` writes both). */
     why?: string
     retired_at?: number
-    /** Who retired it: the board at its own verdict (`verdict`), or at the landing of the candidate it passed
-     * (`landed`). Either way its agent has nothing left to do, and the poll stops it. */
-    retired_by?: string
-    /** `1` once the board released a held successor to be started now (its candidate is on the table). */
-    start_now?: string
     /** The members whose READY it waits for, comma-separated. */
     depends?: string
     after?: string
@@ -1259,6 +1251,8 @@ export function parse(
       ...(Array.isArray(member.spent_as) ? { spentAs: member.spent_as.filter((key): key is string => typeof key === 'string') } : {}),
       ...(positive(member.retired_at) > 0 ? { retiredAt: Number(member.retired_at) } : {}),
       ...(typeof member.why === 'string' && member.why.trim() !== '' ? { why: clean(member.why) } : {}),
+      // The link a handover leaves behind: the graph folds a chain of them into the one member standing in its place.
+      ...(typeof member.replaced_by === 'string' && member.replaced_by !== '' ? { replaced_by: member.replaced_by } : {}),
       ...(positive(member.last_nudged_seq) > 0 ? { lastNudged: Number(member.last_nudged_seq) } : {}),
       // The board counts over its whole journal; the posts read here are only the newest of a long board.
       unread: report?.unread ? countIn(report.unread, name) : counts(name).unread,
