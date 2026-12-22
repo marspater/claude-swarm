@@ -53,13 +53,14 @@ run has its own folder. A run folder holds board.jsonl, one {"seq","agent","text
 per line (a coordinator's brief adds "brief", the member it is for, from 0.4.13 on; every post of 0.4.12 on
 "ask", and "re" when it answers posts; a member's closing report "handback": true), and members.json: {"title","closed","killed","binding","limits","usage","accepted_seq","pending_post","members":{name:{role,group,model,id,
 last_read_seq,last_nudged_seq,wake_claim,told,killed,replaced_by,retired_at,stood,after,budget,paused,synced_deps,start,tested,
-delivered,clipped,generation,last_step_at,predecessor_commit,handed_over}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
+delivered,clipped,generation,last_step_at,room_told,predecessor_commit,handed_over}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
 `read` has shown it in full ("clipped" those it could show only in part); "ceiling" marks a member whose context
 reached its stop (context_stop), and "why" says why a member was retired. "generation" is how many replacements back a member is: 0
 for one started under its own name, and one more for each `replace` that made it a successor (a roster from before 0.8.0
 has none, and reads as 0). "last_step_at" is the UTC epoch second of the member's last charged step, which tells a wake
-that found its prompt cache warm from one that found it cold. "predecessor_commit" is the commit a successor builds on, and
+that found its prompt cache warm from one that found it cold. "room_told" marks an investigator whose `ready` was refused once
+for leaving part of its brief out far below every bound (ROOM_SHARE). "predecessor_commit" is the commit a successor builds on, and
 "handed_over" on a retired member why the engine itself replaced it (`handover_due`). A run's "policy" {"detached_checks": "on"|"off", "compact_at": TOKENS|"", ...} says where the plan's checks run (no policy, as before 0.5.0, is off),
 a candidate's "check" in verification.json is their outcome). A run's "killed" is the reason `kill` closed it, and
 "partial" {"reason","gaps":[[name,seq]]} what `close --partial` closed it with. A verdict records "outcome", "candidate",
@@ -117,7 +118,8 @@ SPEND_SHARE, PAIR_SHARE = 1 / 2, 3 / 4  # of the run's tokens with three or more
 # so a long stretch of honest edits stays well under it. Each step re-reads the member's conversation, some 14,000
 # charged tokens at 100,000 held, so the token count catches heavy spinning earlier too.
 LOOP_STEPS, LOOP_TOKENS = 150, 750_000
-AGENT_STATE = ("wake_claim", "last_nudged_seq", "told", "delivered", "clipped", "tested", "held", "last_step_at")  # what one agent read, was told, holds and last stepped: not its successor's
+AGENT_STATE = ("wake_claim", "last_nudged_seq", "told", "delivered", "clipped", "tested", "held", "last_step_at", "room_told")  # what one agent read, was told, holds and last stepped: not its successor's
+ROOM_SHARE = 0.75  # of its context stop and of each budget set: below it an investigator still has room to go on
 # No run is without a bound: one made with no budget named pauses here and the user is asked. Seen live: a run nobody
 # had capped spent 7.8M tokens before the user looked. Five members on a task of a few files use about this much.
 DEFAULT_BUDGET = 3_000_000
@@ -8686,6 +8688,19 @@ def main(argv):
                              "that shows it>\"}}, or status \"disputed\" with the evidence that it is no defect. Nothing "
                              "was posted" % ("; ".join("%s (%s)" % (name, owed[name]["text"][:120] or "post #%d" % owed[name]["seq"])
                                                        for name in silent), silent[0]))
+                # Refused once: an investigator far from every bound that leaves part of its brief out may go on.
+                if (kind_of(member) == "investigator" and uncovered and not member.get("room_told") and not member.get("ceiling")
+                        and not state.get("paused") and not member.get("paused") and type(member.get("held")) is int):
+                    stop, own, used = context_stop("investigator", cap(state)), member_budget(state, member), used_by(state, member)
+                    run_budget, total = budget_usage(state)
+                    if (member["held"] < int(ROOM_SHARE * stop) and (own == 0 or used < ROOM_SHARE * own)
+                            and (run_budget == 0 or total < ROOM_SHARE * run_budget)):
+                        member["room_told"] = "1"
+                        save(d, state)
+                        spend = f", member budget {used:,}/{own:,}" if own > 0 else ""
+                        spend += f", run budget {total:,}/{run_budget:,}" if run_budget > 0 else ""
+                        sys.exit("@%s still has room: held %s of %s stop%s; no time limit applies. Continue your brief, or send "
+                                 "ready again to stop here. Nothing was posted" % (sender, f"{member['held']:,}", f"{stop:,}", spend))
                 if kind_of(member) == "investigator":
                     # A new finding withdraws the one the coordinator confirmed: whoever built on that one hears,
                     # as it would of a `revise`.
