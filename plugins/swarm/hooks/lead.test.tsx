@@ -57,7 +57,7 @@ const MESSAGES: Readonly<Record<Phase, readonly [CoordinatorState, { held?: numb
   'changing-bare': [{ kind: 'changing', hasNotes: false }, SOME, 'being replaced', 'left no notes; a new coordinator is starting', 'The run is passing to a new coordinator'],
   succeeding: [{ kind: 'succeeding' }, { restartAt: RESTART }, 'starting', 'new coordinator, no step taken yet', 'A new coordinator has the run · starting'],
   'succeeding-notes': [{ kind: 'succeeding', hasNotes: true }, { restartAt: RESTART }, 'starting', "new coordinator, starts from the last one's notes", 'A new coordinator has the run · starting'],
-  'succeeding-bare': [{ kind: 'succeeding', hasNotes: false }, { restartAt: RESTART }, 'starting', 'new coordinator, starts from its brief and the board: the last one left no notes', 'A new coordinator has the run · starting without notes'],
+  'succeeding-bare': [{ kind: 'succeeding', hasNotes: false }, { restartAt: RESTART }, 'starting', 'starts from the board; the last one left no notes', 'A new coordinator has the run · starting without notes'],
   'returned-unreachable': [{ kind: 'returned', why: 'unreachable' }, SOME, 'unreachable', 'could not be reached; no longer has the run', `${L} has the run again · the coordinator could not be reached`],
   'returned-replaced': [{ kind: 'returned', why: 'replaced' }, SOME, 'replaced', 'replaced; no new coordinator has started', `${L} has the run again · the coordinator was replaced and no new one has started`],
   'returned-unknown': [{ kind: 'returned', why: 'unknown' }, SOME, 'gone', 'no longer has the run; no reason was recorded', `${L} has the run again · the coordinator lost it, and no reason was recorded`],
@@ -65,6 +65,7 @@ const MESSAGES: Readonly<Record<Phase, readonly [CoordinatorState, { held?: numb
 
 test('every state of the coordinator says its own words on its card and in the header', () => {
   expect(Object.keys(MESSAGES).sort()).toEqual(Object.keys(PHASE_VIEWS).sort())
+  // Object.entries widens the keys to string: they are the table's own, a Phase each.
   for (const [phase, [state, room, word, detail, header]] of Object.entries(MESSAGES)) {
     expect(phaseOf(state, room)).toBe(phase as Phase)
     const card = coordinatorCard({ state, room })
@@ -102,13 +103,17 @@ test("what waits for the person outranks the leader's own state, and is asked on
     ['accept', 'the work is verified: /swarm-approve accept', 'the work is ready to accept'],
     ['close', 'the last work landed: /swarm-approve close', 'the run is ready to close'],
     ['question', 'a question for you is on the board', 'a question for the user is on the board'],
-    ['complete', 'the run is complete', 'the run is complete'],
   ]
   for (const [wait, here, away] of waits) {
     // A spent budget pauses the run: the reason is said, not the pause.
     expect(leaderRow('working', 'paused', [wait], true)).toMatchObject({ word: 'waiting for you', detail: here })
     expect(leaderRow('working', 'open', [wait], false)).toMatchObject({ word: 'waiting for the user', detail: away })
   }
+  // The run back with the leader takes nothing from what is asked of the person.
+  expect(leaderRow('returned-unreachable', 'open', ['question'], true).detail).toBe('a question for you is on the board')
+  // A complete run is a closed one.
+  expect(leaderRow('waiting', 'closed', ['complete'], true)).toMatchObject({ word: 'run closed', detail: 'the run is complete; the leader reports it in the chat' })
+  expect(leaderRow('waiting', 'closed', ['complete'], false).detail).toBe('the run is complete')
   expect(leaderRow('working', 'open', ['accept', 'question', 'close'], true).detail).toBe('the work is verified: /swarm-approve accept · 2 more')
 })
 
@@ -262,9 +267,9 @@ test('every line fits its row at every width: words wrap or are cut only where n
       const card = coordinatorCard({ columns, state, room })
       expect(textsOf(card).find(text => wordsOf(text) === detail)?.props?.wrap).toBe('wrap')
       expect(textsOf(HolderLine($, DESKTOP, { ...COMMON, columns, state, room }))[0]?.props?.wrap).toBe('wrap')
-      // From 80 columns a card's line is one row, so both cards are a member card's height; from 120 the header's is too.
+      // From 60 columns a card's line is one row, so both cards are a member card's height; from 120 the header's is too.
       if (columns >= 120) expect(estimateRows(header, Math.floor((columns - 14) / CAPTION))).toBe(1)
-      if (columns >= 80) expect(estimateRows(detail, Math.floor((inner - 2) / CAPTION))).toBe(1)
+      if (columns >= 60) expect(estimateRows(detail, Math.floor((inner - 2) / CAPTION))).toBe(1)
     }
   }
 })
@@ -280,6 +285,7 @@ test("both cards share the member card's frame, bee and columns, and their icons
   await ui.press({ key: 'tab-members' })
   const member = await ui.find({ key: 'parser' })
   const bee = await ui.find({ key: 'bee-parser' })
+  // A drawing and the kit's own node are both an element's name, props and children, which is all a Drawn is.
   const pick = (node: Drawn | undefined, keys: readonly string[]) => Object.fromEntries(keys.map(key => [key, node?.props?.[key]]))
   expect([member?.type, bee?.type]).toEqual(['Box', 'Box'])
   for (const [card, name] of [[leaderCard(), 'leader'], [coordinatorCard(), 'coordinator']] as const) {
@@ -297,7 +303,8 @@ test('no card shows an internal word or a missing value, at any width or stage, 
   const stages: readonly RunStage[] = ['open', 'paused', 'closed']
   for (const e of [DESKTOP, TERMINAL]) {
     for (const stage of stages) {
-      for (const columns of WIDTHS) {
+      // One width on each side of the compact layout: the words change nowhere else.
+      for (const columns of [27, 60]) {
         for (const [state, room] of Object.values(MESSAGES)) {
           const drawn = [leaderCard({ state, room, stage, columns, stackIdentity: columns < 42 }, e), coordinatorCard({ state, room, stage, columns, stackIdentity: columns < 42 }, e)]
           for (const word of ['undefined', 'NaN', 'lease', 'revoked', 'agentId']) expect(wordsOf(drawn)).not.toContain(word)

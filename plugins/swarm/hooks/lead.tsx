@@ -22,7 +22,10 @@ export type CoordinatorState =
 export type RunStage = 'open' | 'paused' | 'closed'
 /** What waits for the person; the first is named on the leader's card and the rest are counted. */
 export type LeadWait = keyof typeof WAIT_WORDS
-/** The context the coordinator holds now (its last step's, not its spend) and the figure it restarts at. */
+/**
+ * The context the coordinator holds now (its last step's, not its spend) and the figure it restarts at. The card says it
+ * hands over next once HELD is RESTART_AT or more: the hooks' own rule must be that comparison, or the words are false.
+ */
 export interface ContextRoom { readonly held?: number; readonly restartAt: number }
 
 /** A value the pane saw change: what it was, and when. With no SINCE it is as it was first seen, and nothing moves. */
@@ -118,7 +121,7 @@ export const PHASE_VIEWS = {
   },
   'succeeding-bare': {
     holder: 'coordinator', word: 'starting', status: 'waiting', icon: 'warn',
-    detail: 'new coordinator, starts from its brief and the board: the last one left no notes',
+    detail: 'starts from the board; the last one left no notes',
     header: () => 'A new coordinator has the run · starting without notes',
   },
   'returned-unreachable': {
@@ -152,7 +155,8 @@ export const WAIT_WORDS = {
   accept: { here: 'the work is verified: /swarm-approve accept', away: 'the work is ready to accept' },
   close: { here: 'the last work landed: /swarm-approve close', away: 'the run is ready to close' },
   question: { here: 'a question for you is on the board', away: 'a question for the user is on the board' },
-  complete: { here: 'the run is complete', away: 'the run is complete' },
+  // The run is complete when it is closed, so this one is said on a closed run's card alone.
+  complete: { here: 'the run is complete; the leader reports it in the chat', away: 'the run is complete' },
 } as const satisfies Record<string, { readonly here: string; readonly away: string }>
 
 export const LEADER = 'Leader'
@@ -165,7 +169,7 @@ const NOTES_SUFFIX = { true: '-notes', false: '-bare' } as const
 const FULL_PHASES = { working: 'working-full', waiting: 'waiting-full' } as const
 
 /** Whether the coordinator's context reached the figure it restarts at; an unknown context never has. */
-export const isFull = (room: ContextRoom): boolean => room.held !== undefined && room.restartAt > 0 && room.held >= room.restartAt
+export const isFull = (room: ContextRoom): boolean => room.held !== undefined && Boolean(room.restartAt) && room.held >= room.restartAt
 
 export function phaseOf(state: CoordinatorState, room: ContextRoom): Phase {
   if (state.kind === 'returned') return `returned-${state.why}`
@@ -180,7 +184,7 @@ export const holderOf = (state: CoordinatorState, room: ContextRoom): HolderSpot
 
 /** What a card says of its state. */
 interface RowView { readonly word: string; readonly status: MemberStatus | 'paused'; readonly icon: SemanticIconKind; readonly detail: string }
-const CLOSED_ROW: RowView = { word: 'run closed', status: 'closed', icon: 'info', detail: 'the run closed' }
+const CLOSED_ROW = { word: 'run closed', status: 'closed', icon: 'info', detail: 'the run closed' } as const satisfies RowView
 
 export function coordinatorRow(phase: Phase, stage: RunStage): RowView {
   if (stage === 'closed') return CLOSED_ROW
@@ -192,13 +196,14 @@ export function coordinatorRow(phase: Phase, stage: RunStage): RowView {
 
 /** The leader's own state: what waits for the person first, then a pause, then whether it has the run. */
 export function leaderRow(phase: Phase, stage: RunStage, waits: readonly LeadWait[], isDriven: boolean): RowView {
-  if (stage === 'closed') return CLOSED_ROW
+  const place = isDriven ? 'here' : 'away'
+  if (stage === 'closed') return waits.includes('complete') ? { ...CLOSED_ROW, detail: WAIT_WORDS.complete[place] } : CLOSED_ROW
   const [first, ...rest] = waits
   if (first) {
     const more = rest.length ? ` · ${rest.length} more` : ''
     return {
       word: isDriven ? 'waiting for you' : 'waiting for the user', status: 'waiting', icon: 'warn',
-      detail: `${WAIT_WORDS[first][isDriven ? 'here' : 'away']}${more}`,
+      detail: `${WAIT_WORDS[first][place]}${more}`,
     }
   }
   if (stage === 'paused') return { word: 'paused', status: 'paused', icon: 'paused', detail: 'the run is paused' }
@@ -237,7 +242,7 @@ export function meterText({ held, restartAt }: ContextRoom, columns: number): st
 // Under this the long words no longer fit beside the bar (the hive's own step to its small size).
 const METER_WORDS_COLUMNS = 48
 const PERCENT = 100
-export const meterRatio = ({ held = 0, restartAt }: ContextRoom): number => restartAt > 0 ? held / restartAt : 0
+export const meterRatio = ({ held = 0, restartAt }: ContextRoom): number => restartAt ? held / restartAt : 0
 
 /** What both cards and the header line share. NOW is the pane's clock, read at the draw. */
 interface LeadProps {
@@ -302,7 +307,8 @@ interface CardParts {
   readonly actions?: Drawing
 }
 
-// One layout for both, the member card's: identity and status beside the bee, two lines of body, then the footer.
+// One layout for both, the member card's: identity and status beside the bee, two lines of body, then the footer. Its
+// line wraps where a member's is cut: under about 60 columns a card may stand a row taller, and still says it all.
 function leadCard($: EngineInterface, e: AnyRenderEvent, props: CardProps, parts: CardParts): Drawing {
   const { Box, Text } = $.ui.resolve(e)
   const { row, hue, name } = parts
@@ -326,7 +332,7 @@ function leadCard($: EngineInterface, e: AnyRenderEvent, props: CardProps, parts
         : <Text color={ink}>{terminalStatusGlyph(row.status, row.status === 'paused')}</Text>}
       <Box flexShrink={1} minWidth={0}>
         <Text tabular size={caption} dimColor wrap={isCompact ? 'wrap' : 'truncate-end'}>
-          {`${row.word}${props.tokens > 0 ? ` ·${unitSpace}${compact(props.tokens)}${unitSpace}tokens` : ''}`}
+          {`${row.word}${props.tokens ? ` ·${unitSpace}${compact(props.tokens)}${unitSpace}tokens` : ''}`}
         </Text>
       </Box>
     </Box>
