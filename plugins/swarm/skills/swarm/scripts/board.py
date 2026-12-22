@@ -6178,7 +6178,7 @@ def room_left(state: dict, member: dict) -> "str | None":
         return None
     stop, own, used = context_stop("investigator", cap(state)), member_budget(state, member), used_by(state, member)
     run_budget, total = budget_usage(state)
-    if (member["held"] >= int(ROOM_SHARE * stop) or (own != 0 and used >= ROOM_SHARE * own)
+    if (stop is None or member["held"] >= int(ROOM_SHARE * stop) or (own != 0 and used >= ROOM_SHARE * own)
             or (run_budget != 0 and total >= ROOM_SHARE * run_budget)):
         return None
     spend = f", member budget {used:,}/{own:,}" if own > 0 else ""
