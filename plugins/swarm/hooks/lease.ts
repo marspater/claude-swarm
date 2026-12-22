@@ -1,6 +1,7 @@
 // Who coordinates a run with `coordinator=agent`, read off the roster's coordinator entry (board/lease.py writes it): pure.
 
 import type { ParsedBoardCall } from './command'
+import type { CoordinatorState, ReturnReason } from './lead'
 import type { Post } from '../types'
 import type { Roster } from './roster'
 
@@ -74,6 +75,28 @@ export function reachOf(entry: Roster[string] | undefined, now: number, attempts
   if (!told) return 'open'
   if (now - told.at * 1000 < quiet) return 'waiting'
   return told.times >= attempts ? 'lost' : 'unanswered'
+}
+
+/** An agent's statuses while a turn of its runs. `waiting` is one whose turn ended while members it started still run: at rest. */
+export const AGENT_BUSY: ReadonlySet<string> = new Set(['running', 'pending'])
+// Why a coordinator lost the run, in the pane's words: one whose successor could not be started was replaced by nobody.
+const RETURNED: Readonly<Record<string, ReturnReason>> = { [UNREACHABLE]: 'unreachable', 'start-failed': 'replaced' }
+const FILED = 'filed'
+/**
+ * Where the coordinator of a run made with `coordinator=agent` stands, for the pane: off the roster's coordinator ENTRY
+ * and the STATUS the host gives its agent, and nothing else. One that took no step yet holds no context (`held`).
+ */
+export function standingOf(entry: Pick<Roster[string], 'id' | 'revoked' | 'handing' | 'former' | 'told' | 'held'> | undefined, status: string | undefined): CoordinatorState {
+  if (!entry?.id) {
+    if (entry?.revoked === ROLLOVER) return { kind: 'changing', ...(entry.handing && { hasNotes: entry.handing === FILED }) }
+    if (entry?.revoked || entry?.former?.length) return { kind: 'returned', why: RETURNED[entry.revoked ?? ''] ?? 'unknown' }
+    return { kind: 'unstarted' }
+  }
+  if (entry.handing) return { kind: 'handing-over' }
+  // A wake sent a second time: the first started no turn.
+  if ((entry.told?.times ?? 0) > 1) return { kind: 'unanswered' }
+  if (entry.held === undefined) return { kind: entry.former?.length ? 'succeeding' : 'starting' }
+  return { kind: status !== undefined && AGENT_BUSY.has(status) ? 'working' : 'waiting' }
 }
 
 /** The questions put to the leader that no later post of its own cites, oldest first. */

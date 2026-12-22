@@ -10,9 +10,10 @@ import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advis
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
 import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
-import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
+import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type HolderSpot, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
-import { COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, lostRole, openAsks, reachOf, successorPrompt } from './lease'
+import { CoordinatorCard, HolderLine, LeaderCard, RETURN_TOASTS, holderOf as holderSpotOf, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
+import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, lostRole, openAsks, reachOf, successorPrompt } from './lease'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
@@ -428,6 +429,10 @@ function windUp(dir: string, used: number, budget: number): void {
   windingDown = ''
   windTold.clear()
 }
+// What the pane last saw of a led run's coordinator, so that a change is drawn as one: who has the run, its state, its context.
+let leadSeen: { dir: string; holder?: Seen<HolderSpot>; kind?: Seen<Standing['kind']>; held?: Seen<number | undefined> } = { dir: '' }
+// The return of a run to its leader that was toasted, by run, coordinators so far and reason: each is said once.
+let returnToasted = ''
 // The cache lifetime the run's log holds for each loop, by run folder and name: `stats` prices a loop's cache writes by it.
 const cacheLifetimes = new Map<string, string>()
 // What is left of a five-minute cache at most: a conversation's that has longer to run is kept an hour.
@@ -1037,8 +1042,6 @@ function isRoleBusy(agents: readonly AgentInfo[], holder: string): boolean {
   const isSeen = coordinatorTurn?.agentId !== undefined || roleWake?.isSent === true || newHolder === holder
   return isSeen && AGENT_BUSY.has(status)
 }
-// `waiting` is an agent whose turn ended while members it started still run: at rest, and to be woken.
-const AGENT_BUSY: ReadonlySet<string> = new Set(['running', 'pending'])
 /** Sends the wake kept for HOLDER, claimed on the board first as a member's is. One that fails leaves its claim to run out, and the poll tries again. */
 async function sendRoleWake($: EngineInterface): Promise<void> {
   const wake = roleWake
@@ -3085,6 +3088,12 @@ async function refresh($: EngineInterface): Promise<void> {
     const unread = allUnread.filter(post => wakeTriggerOf(post) !== null &&
       (holder === undefined ? post.agent !== LEAD : wakesLead({ on: 'post', post, policy }) === null))
     const role = state.members.coordinator
+    const standing = full.lead?.state
+    const returned = owned && standing?.kind === 'returned' ? `${dir}\n${role?.former?.length ?? 0}\n${standing.why}` : ''
+    if (returned && standing?.kind === 'returned' && returned !== returnToasted) {
+      returnToasted = returned
+      $.ui.toast(RETURN_TOASTS[standing.why])
+    }
     // Between two coordinators: the last one handed over and its successor is on its way, so nobody else is woken. A paused
     // or spent run starts nobody: this conversation hears of that, and the successor comes with the resume.
     const isChanging = owned !== '' && !state.closed && holder === undefined && role?.revoked === ROLLOVER && !state.paused && !isSpent
@@ -8023,6 +8032,18 @@ export const register: Register = on => {
 
     // The buttons that change a run act on the one this conversation owns, while it is open: never on a run only looked at.
     const isDriven = !browsed && !shown.isClosed && (await read($, run)) === shown.dir
+    // A run an agent coordinates: who has it, on the header and on two cards of their own. No other run has `lead`.
+    const led = shown.lead
+    const room = { held: led?.held, restartAt: RESTART_AT }
+    const stageOf = (): RunStage => {
+      if (shown.isClosed) return 'closed'
+      return shown.isPaused ? 'paused' : 'open'
+    }
+    if (led) {
+      const was = leadSeen.dir === shown.dir ? leadSeen : { dir: shown.dir }
+      leadSeen = { dir: shown.dir, holder: seenChange(was.holder, holderSpotOf(led.state, room), now), kind: seenChange(was.kind, led.state.kind, now), held: seenChange(was.held, led.held, now) }
+    }
+    const leadProps = led && { mode: 'agent' as const, state: led.state, room, stage: stageOf(), isDriven, columns, now }
     // A run looked at is read once, so what could not be read is read again only on a press, in place.
     const retry = browsed && pillButton($, e, {
       key: 'run-retry',
@@ -8750,16 +8771,18 @@ export const register: Register = on => {
       const byName = (a: Member, b: Member) =>
         Number(b.role === 'coordinator') - Number(a.role === 'coordinator') ||
         a.name.localeCompare(b.name)
-      const needsAttn = shown.members.filter(needsMemberAttention)
+      // The coordinator's agent has a card of its own beside the leader's: the groups below are the team's.
+      const team = led ? shown.members.filter(member => member.role !== 'coordinator') : shown.members
+      const needsAttn = team.filter(needsMemberAttention)
       const needsAttnNames = new Set(needsAttn.map(m => m.name))
       const knownStatuses = new Set(['failed', 'unreachable', 'stopped', 'working', 'coordinating', IDLE, 'waiting', NOT_IN_SESSION, 'not started', 'closed', 'killed'])
       const groups: [string, Member[]][] = [
         ['Needs attention', needsAttn],
-        ['Active', shown.members.filter(m => !needsAttnNames.has(m.name) && ['working', 'coordinating'].includes(m.status))],
-        ['Standing by', shown.members.filter(m => !needsAttnNames.has(m.name) && [IDLE, 'waiting', NOT_IN_SESSION, 'not started'].includes(m.status) && !(hiding && inactive.has(m.name)))],
-        ['At close', hiding ? [] : shown.members.filter(m => !needsAttnNames.has(m.name) && m.status === 'closed')],
-        ['Retired', hidingRetired ? [] : shown.members.filter(m => !needsAttnNames.has(m.name) && m.status === 'killed')],
-        ['Other', shown.members.filter(m => !needsAttnNames.has(m.name) && !knownStatuses.has(m.status))],
+        ['Active', team.filter(m => !needsAttnNames.has(m.name) && ['working', 'coordinating'].includes(m.status))],
+        ['Standing by', team.filter(m => !needsAttnNames.has(m.name) && [IDLE, 'waiting', NOT_IN_SESSION, 'not started'].includes(m.status) && !(hiding && inactive.has(m.name)))],
+        ['At close', hiding ? [] : team.filter(m => !needsAttnNames.has(m.name) && m.status === 'closed')],
+        ['Retired', hidingRetired ? [] : team.filter(m => !needsAttnNames.has(m.name) && m.status === 'killed')],
+        ['Other', team.filter(m => !needsAttnNames.has(m.name) && !knownStatuses.has(m.status))],
       ]
       const visibleGroups = groups.filter(([, list]) => list.length > 0)
       // Stack identity uniformly across all visible cards so every member card keeps the exact same border height on resize.
@@ -8962,6 +8985,37 @@ export const register: Register = on => {
           </Box>
         )
       }
+      const agentOf = shown.members.find(member => member.role === 'coordinator')
+      const leadWaits = (): LeadWait[] => {
+        if (shown.isClosed) return shown.closedBy === 'user' ? [] : ['complete']
+        const asks: readonly (readonly [unknown, LeadWait])[] = [
+          [shown.pauseCause === 'budget' || shown.pauseCause === 'milestone-budget', 'budget'],
+          [shown.readyToAccept && shown.policy?.accept === 'user', 'accept'],
+          [shown.policy?.close === 'user' && shown.posts.some(post => post.approval?.what === 'close'), 'close'],
+          [openAsks(shown.posts).length, 'question'],
+        ]
+        return asks.filter(([waits]) => waits).map(([, what]) => what)
+      }
+      const leadActions = agentOf && (agentOf.id !== undefined || agentOf.posts > 0) ? (
+        <Box key="lead-actions" flexDirection="row" columnGap="xs" rowGap="xs" flexWrap="wrap" alignItems="center" flexShrink={0}>
+          {agentOf.id !== undefined && !shown.isClosed && pillButton($, e, {
+            key: 'view-coordinator',
+            label: 'Open conversation',
+            // Its conversation is an agent's, opened as a member's is: the main one is the leader's.
+            onPress: async () => { if (!(await viewAgent($, { ...agentOf, role: 'agent' }))) await feedOf(COORDINATOR) },
+          })}
+          {agentOf.posts > 0 && pillButton($, e, { key: 'feed-coordinator', label: 'Posts', onPress: () => feedOf(COORDINATOR) })}
+        </Box>
+      ) : undefined
+      const leadCards = leadProps && (
+        <Box key="lead-cards" flexDirection="column" gap="sm" minWidth={0}>
+          {LeaderCard($, e, { ...leadProps, tokens: tokens[LEAD] ?? 0, stackIdentity, motionOffset: memberOffset, waits: leadWaits() })}
+          {CoordinatorCard($, e, {
+            ...leadProps, tokens: tokens[COORDINATOR] ?? 0, stackIdentity, motionOffset: memberOffset + 173, hue: hueOf(COORDINATOR),
+            model: agentOf ? `${agentOf.model} ${agentOf.effort}`.trim() : '', held: leadSeen.held, kind: leadSeen.kind, actions: leadActions,
+          })}
+        </Box>
+      )
       body = (
         <Box flexDirection="column" marginTop="sm" gap="md">
           {MilestoneLine($, e, { milestones: shown.milestones, boundary: shown.milestoneBoundary, tokensUsed: total, mode: 'list' })}
@@ -8971,7 +9025,8 @@ export const register: Register = on => {
               {retiredToggle(retired.size)}
             </Box>
           )}
-          {shown.members.length === 0 ? (
+          {leadCards}
+          {team.length === 0 ? (
             <Box flexDirection="row" alignItems="center" columnGap="xs" borderStyle="round" borderColor="subtle" borderDimColor paddingX="sm" paddingY="xs" minWidth={0}>
               {HeaderArt && imageSlot($, e, { source: semanticIcon('info'), alt: 'Info', width: 12, height: 12 })}
               <Box flexShrink={1} minWidth={0}>
@@ -9261,6 +9316,7 @@ export const register: Register = on => {
             </Text>
             {/* Its own line, wrapped whole: the only word on why the Run row's resume is disabled. */}
             {pauseReason && <Text size="caption" color="warning" wrap="wrap">{pauseReason}</Text>}
+            {leadProps && HolderLine($, e, { ...leadProps, holder: leadSeen.holder })}
             {HeaderArt && shown.budget > 0 && (
               <Box flexDirection="row" alignItems="center" columnGap="xs">
                 {imageSlot($, e, {

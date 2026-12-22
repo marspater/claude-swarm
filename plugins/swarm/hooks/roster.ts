@@ -4,7 +4,7 @@ import type { AgentInfo } from 'claude-code'
 
 import type { AttentionItem, CandidateCheck, CheckState, FindingAnswer, Member, Milestone, MilestoneBoundary, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
 import { earlierEdgesOf } from './graph'
-import { LEAD, ROLLOVER } from './lease'
+import { LEAD, ROLLOVER, standingOf } from './lease'
 import { ANSWER_STATUSES, KIND_WORDS, OUTCOME_WORDS, RULINGS, clean, mentions, verdictOf } from './text'
 
 export { mentions }
@@ -1355,7 +1355,16 @@ export function parse(
     closedBy: report?.closed_by ?? null,
     ...(Array.isArray((state as { milestones?: Milestone[] }).milestones) ? { milestones: (state as { milestones?: Milestone[] }).milestones } : {}),
     milestoneBoundary: (state as { milestone_boundary?: MilestoneBoundary | null }).milestone_boundary ?? null,
+    ...leadOf(state as { policy?: Partial<Policy>; members?: Roster }, report, agents),
   }
+}
+
+/** The snapshot's `lead`, for a run an agent coordinates: none in any other, so nothing of theirs is drawn differently. */
+function leadOf(state: { policy?: Partial<Policy>; members?: Roster }, report: Report | undefined, agents: AgentInfo[]): Pick<Swarm, 'lead'> {
+  if (normalizePolicy(report?.policy ?? state.policy).coordinator !== 'agent') return {}
+  const entry = state.members?.coordinator
+  const held = typeof entry?.held === 'number' && entry.id ? entry.held : undefined
+  return { lead: { state: standingOf(entry, findAgent(agents, entry?.id)?.status), ...(held !== undefined && { held }) } }
 }
 
 const INACTIVE_STATUSES = new Set(['waiting', NOT_IN_SESSION, IDLE, 'not started', 'killed', 'closed'])

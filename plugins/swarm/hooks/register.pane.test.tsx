@@ -4587,3 +4587,42 @@ test('a card with no detail of its own inks its line by the state it is in, neve
   expect(await arts('retired')).toContain(semanticIcon('info'))
   await ui.unmount()
 })
+
+test('a run an agent coordinates draws its leader and its coordinator on cards of their own and says who has the run; any other run draws neither', async ($, on) => {
+  const state = {
+    title: 'Demo', policy: { coordinator: 'agent' } as Record<string, string>, usage: { tokens: { coordinator: 9000, lead: 4000 } },
+    members: {
+      coordinator: { role: 'coordinator', id: 'c1', held: 71_000, last_read_seq: 0 } as Record<string, unknown>,
+      parser: { role: 'worker', id: 'a1', last_read_seq: 0 },
+    },
+  }
+  const { answer, board } = owning(on, { board: () => BOARD, roster: () => JSON.stringify(state) })
+  on('process.run', (_, e) => answer(board(e)))
+  on('agent.list', () => ({ value: [{ id: 'c1', description: '@coordinator: runs the board', type: 'swarm:coordinator', status: 'waiting' }, { id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' }] as never }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" plan` })
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-members' })
+  const drawn = async (text: RegExp): Promise<boolean> => await ui.find({ type: 'Text', text }) !== undefined
+  // At its restart size and at rest: the header and its card say the handover comes next, and the meter says against what.
+  expect(await drawn(/^The coordinator has the run · hands over next$/)).toBe(true)
+  expect([await drawn(/^Leader$/), await drawn(/^@coordinator$/), await drawn(/^hands over to a fresh coordinator next$/)]).toEqual([true, true, true])
+  expect(await drawn(/^context 71k · restarts at 70k$/)).toBe(true)
+  expect([await drawn(/^standing by · 4k tokens$/), await drawn(/^waiting · 9k tokens$/)]).toEqual([true, true])
+  // The team's groups hold the team alone: the coordinator is on no second card.
+  expect((await ui.findAll({ type: 'Text', text: /^@?coordinator$/ })).length).toBe(1)
+  // Its agent could not be reached: the leader has the run again, on the header and on both cards.
+  Object.assign(state.members.coordinator, { id: undefined, held: undefined, former: ['c1'], revoked: 'unreachable' })
+  await clock.advance(2000)
+  expect(await drawn(/^The leader \(this conversation\) has the run again · the coordinator could not be reached$/)).toBe(true)
+  expect([await drawn(/^has the run/), await drawn(/^could not be reached; no longer has the run$/), await drawn(/^context /)]).toEqual([true, true, false])
+  // The same run, coordinated by this conversation: nothing of the two cards or the line.
+  state.policy = {}
+  Object.assign(state.members.coordinator, { former: undefined, revoked: undefined })
+  await clock.advance(2000)
+  expect([await drawn(/^Leader$/), await drawn(/has the run/), await drawn(/^context /)]).toEqual([false, false, false])
+  await ui.unmount()
+})

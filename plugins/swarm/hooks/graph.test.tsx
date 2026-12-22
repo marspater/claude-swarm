@@ -703,7 +703,7 @@ test('a route left out for size takes every quieter one with it', () => {
   expect(namedLeftOut).toBeGreaterThan(0)
 })
 
-test('a redraw of an unchanged layout reuses its routes, and another layout in between changes nothing drawn', () => {
+test('a redraw of an unchanged layout reuses its routes, and another layout in between changes nothing drawn', { timeoutMs: DENSE_LAYOUTS_MS }, () => {
   const names = ['coordinator', ...Array.from({ length: 17 }, (_, i) => `member-${i}`)]
   const posts: Post[] = names.flatMap((agent, i) => [
     { seq: i * 2 + 1, agent, to: [names[(i + 1) % 18]!, names[(i + 5) % 18]!], text: `@${names[(i + 1) % 18]} @${names[(i + 5) % 18]}`, time: '' },

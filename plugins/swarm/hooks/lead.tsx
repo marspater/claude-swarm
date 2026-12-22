@@ -2,23 +2,16 @@
 // who has the run. Everything is drawn from props; a run with `coordinator=session` gets null from every component here.
 import type { EngineInterface } from 'claude-code'
 
-import type { MemberStatus } from '../types'
+import type { CoordinatorStanding, MemberStatus, ReturnReason } from '../types'
 import { MEMBER_BEE_PX, memberBee, terminalStatusGlyph } from './hive'
 import { HOLDER_MARK_PX, holderMark, memberAccents, progressBar, semanticIcon, statusDot, statusInk, successionMark, type HolderSpot, type SemanticIconKind } from './palette'
 import { compact } from './text'
 import { imageSlot, slotFloors, type AnyRenderEvent, type HUES } from './view'
 
 export type CoordinatorMode = 'session' | 'agent'
-/** Why the leader has the run again. `unknown` is for a run whose record names no reason: it is never guessed. */
-export type ReturnReason = 'unreachable' | 'replaced' | 'unknown'
-/**
- * Where the coordinator stands, from the roster's own fields. HAS_NOTES says whether the old coordinator's handover
- * record was written; absent, the pane says nothing about it.
- */
-export type CoordinatorState =
-  | { readonly kind: 'unstarted' | 'starting' | 'working' | 'waiting' | 'unanswered' | 'handing-over' }
-  | { readonly kind: 'changing' | 'succeeding'; readonly hasNotes?: boolean }
-  | { readonly kind: 'returned'; readonly why: ReturnReason }
+export type { ReturnReason }
+/** Where the coordinator stands: the pane snapshot's own type, so the cards and the roster's reader cannot drift apart. */
+export type CoordinatorState = CoordinatorStanding
 export type RunStage = 'open' | 'paused' | 'closed'
 /** What waits for the person; the first is named on the leader's card and the rest are counted. */
 export type LeadWait = keyof typeof WAIT_WORDS

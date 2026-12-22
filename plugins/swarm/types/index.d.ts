@@ -256,7 +256,20 @@ export type Swarm = {
   closedBy?: string | null
   milestones?: Milestone[]
   milestoneBoundary?: MilestoneBoundary | null
+  /** In a run made with `coordinator=agent`: where its coordinator stands and the context it holds (hooks/lease.ts `standingOf`). */
+  lead?: { state: CoordinatorStanding; held?: number }
 }
+
+/** Why the leader has a run again. `unknown` is for a run whose record names no reason: it is never guessed. */
+export type ReturnReason = 'unreachable' | 'replaced' | 'unknown'
+/**
+ * Where the coordinator of a run made with `coordinator=agent` stands, from the roster's own fields. `hasNotes` says
+ * whether the last coordinator's handover record was written; absent, the pane says nothing about it.
+ */
+export type CoordinatorStanding =
+  | { readonly kind: 'unstarted' | 'starting' | 'working' | 'waiting' | 'unanswered' | 'handing-over' }
+  | { readonly kind: 'changing' | 'succeeding'; readonly hasNotes?: boolean }
+  | { readonly kind: 'returned'; readonly why: ReturnReason }
 
 export type Tab = 'board' | 'attention' | 'members' | 'graph'
 

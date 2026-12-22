@@ -596,7 +596,8 @@ def priced_loops(log):
     loops = {}
     for actor, got in sums.items():
         at = {life: round(got["rest"] + price * got["written"]) for life, price in PRICE_WRITE.items()}
-        loops[actor] = {"steps": got["steps"], "lifetime": lifetimes.get(actor), **at, "priced": at.get(lifetimes.get(actor))}
+        kept = lifetimes.get(actor)
+        loops[actor] = {"steps": got["steps"], "lifetime": kept, **at, "priced": at[kept] if kept else None}
     return loops
 
 

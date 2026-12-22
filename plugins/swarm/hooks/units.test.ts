@@ -1,5 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 import { withinLimit } from './pace'
+import { standingOf } from './lease'
 import { expect, test } from 'claude-code/testing'
 import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneBoundary, Policy, Post } from '../types'
@@ -4521,4 +4522,27 @@ test('a FAIL whose findings are its rejected worker\'s own wakes nobody, read st
   if (unknown === undefined) throw new Error('the board line did not parse')
   expect(unknown.raised).toEqual([{ id: 'F1', evidence: 'x' }])
   expect(wakesCoordinator({ ...occasion, post: unknown })).toBe('unread')
+})
+
+test('where a led run\'s coordinator stands is read off its roster entry and its agent\'s status alone', () => {
+  const rows: readonly (readonly [string, Parameters<typeof standingOf>[0], string | undefined, ReturnType<typeof standingOf>])[] = [
+    ['no entry', undefined, undefined, { kind: 'unstarted' }],
+    ['never started', {}, undefined, { kind: 'unstarted' }],
+    ['started, no step yet', { id: 'c1' }, 'running', { kind: 'starting' }],
+    ['in a turn', { id: 'c1', held: 30_000 }, 'running', { kind: 'working' }],
+    ['at rest', { id: 'c1', held: 30_000 }, 'waiting', { kind: 'waiting' }],
+    ['its agent is not listed', { id: 'c1', held: 30_000 }, undefined, { kind: 'waiting' }],
+    ['a wake sent once', { id: 'c1', held: 30_000, told: { seq: 4, at: 1, times: 1 } }, 'waiting', { kind: 'waiting' }],
+    ['a wake sent again', { id: 'c1', held: 30_000, told: { seq: 4, at: 1, times: 2 } }, 'waiting', { kind: 'unanswered' }],
+    ['asked for its record', { id: 'c1', held: 71_000, handing: 'asked' }, 'running', { kind: 'handing-over' }],
+    ['handed over with a record', { former: ['c1'], revoked: 'rollover', handing: 'filed' }, undefined, { kind: 'changing', hasNotes: true }],
+    ['handed over with none', { former: ['c1'], revoked: 'rollover', handing: 'asked' }, undefined, { kind: 'changing', hasNotes: false }],
+    ['its successor, no step yet', { id: 'c2', former: ['c1'] }, 'running', { kind: 'succeeding' }],
+    ['its successor at work', { id: 'c2', former: ['c1'], held: 31_000 }, 'running', { kind: 'working' }],
+    ['unreachable', { former: ['c1'], revoked: 'unreachable' }, undefined, { kind: 'returned', why: 'unreachable' }],
+    ['no successor could start', { former: ['c1'], revoked: 'start-failed' }, undefined, { kind: 'returned', why: 'replaced' }],
+    ['a reason this version does not know', { former: ['c1'], revoked: 'later-word' }, undefined, { kind: 'returned', why: 'unknown' }],
+    ['a former holder and no reason', { former: ['c1'] }, undefined, { kind: 'returned', why: 'unknown' }],
+  ]
+  for (const [name, entry, status, standing] of rows) expect([name, standingOf(entry, status)]).toEqual([name, standing])
 })
