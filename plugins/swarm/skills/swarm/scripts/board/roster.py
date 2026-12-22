@@ -163,6 +163,10 @@ POLICY = {
     "auto_handover": (("on", "off"), "off", "off"),  # see `handover_due`
     "context_cap": (None, "", ""),
     "milestone_compact": (("on", "off"), "off", "off"),
+    # A verifier is fresh for each candidate: one that gave a fail or blocked verdict is retired and a successor slot
+    # registered in its place, started only once the next candidate is actionable. Off until a measured run says it
+    # saves (0.8.0 Phase 4): on, it retires a verifier the rework rounds used to keep, and every run's loop changes.
+    "fresh_verifier": (("on", "off"), "off", "off"),
     # The context the hooks compact the coordinator's conversation at, when the model's window allows no lower one: unset
     # reads as their own floor (hooks/register.tsx HEAVY_CONVERSATION), so a run may raise it and no run need set it.
     "compact_at": (None, "", ""),

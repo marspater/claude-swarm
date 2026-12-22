@@ -923,6 +923,58 @@ def main(argv):
                       % (len(owed), sender, owed[0], sender))
             return post
 
+        def successor_verifier(old, after, word):
+            """Retire verifier OLD once its verdict is on the board and register its successor with the findings still
+            open to rule on: a fresh verifier per candidate, in the engine (Mode B), so the spawn stays the
+            coordinator's (`$.agent.spawn` is nobody's). After a fail the slot waits under `after_candidate` for the
+            candidate the rework prepares; after a blocked verdict it starts on the candidate that stands."""
+            new = next_name(old, members)
+            entry = {key: value for key, value in members[old].items() if key in INHERITED}
+            entry["generation"] = member_generation(members[old]) + 1
+            if members[old].get("sized"):  # an effort its size gave it: the successor takes its own from the size
+                entry.pop("effort", None)
+            if members[old].get("budget"):  # a cap named for the piece stays on it
+                entry["budget"] = members[old]["budget"]
+            if "alloc" in members[old]:  # the piece changes hands, and its share with it
+                entry["alloc"] = members[old]["alloc"]
+            entry["last_read_seq"] = len(posts)
+            entry["checks_held"] = "1"
+            if after and word == "NOT PASSED":
+                # A fail rejected work nobody has reworked yet. A blocked verdict rejected none: the candidate on the
+                # table is still the one to test, so its successor starts on it as soon as its checks allow.
+                entry["after_candidate"] = after
+            members[new] = entry
+            members[old]["killed"] = "1"
+            members[old]["replaced_by"] = new
+            members[old]["why"] = "replaced by @%s after its %s" % (new, word)
+            for pop_k in ("checks_held", "paused", "told", "wake_claim", "last_nudged_seq"):
+                members[old].pop(pop_k, None)
+            for member in members.values():  # whoever waited for the old verifier waits for the successor
+                for key in ("depends", "after"):
+                    if member.get(key):
+                        member[key] = ",".join(dict.fromkeys(
+                            new if dep == old else dep for dep in member[key].split(",") if dep))
+            stop_gate(d, state, old, "killed", persist=False)
+            open_findings = [(name, found) for name, found in ledger(state, posts).items() if found.get("open")]
+            held = ("\nRule on every open one in your verdict on that candidate, {\"F1\": \"resolved\"} or "
+                    "{\"F1\": \"open\"}:\n" + "\n".join(
+                        "- %s (#%d): %s" % (name, found["seq"], found["text"] or SEE_POST) for name, found in open_findings)
+                    ) if open_findings else "\nNo finding is open: the candidate after this one is yours to review whole."
+            waits = ("you verify the candidate prepared after it, whole, and no earlier one. You start when that "
+                     "candidate exists and its checks are green: the coordinator launches your agent then.") if entry.get(
+                "after_candidate") else "you verify the candidate still on the table, whole, once its checks allow."
+            if "after_candidate" in entry:  # the brief about to be posted: a later one starts it early
+                entry["after_brief"] = len(posts) + 1
+            posts.append(post_message(
+                COORDINATOR, "@%s BRIEF (replaces %s)\n@%s gave %s on candidate %s and is retired: %s%s"
+                % (new, old, old, word, after or "none", waits, held),
+                [new], save_roster=True, brief=new))
+            save(d, state)
+            event(d, "transition", what="verifier-successor", member=new, replaces=old, candidate=after,
+                  held=entry.get("after_candidate") or "")
+            print("verifier @%s retired after %s; @%s registered and started by the coordinator once its candidate is "
+                  "actionable, or at once if the coordinator posts it a brief" % (old, word, new))
+
         def close_run(by="engine"):
             """Close the run under the already-held board lock. The engine's close waits for open context-ceiling gaps;
             the user's ends the run with them, recorded as the partial end it is: their word is not asked for twice."""
@@ -2961,6 +3013,12 @@ def main(argv):
                       verifier=sender, accept=eff_accept)
                 if eff_accept == "preapproved" and not passed.get("partial"):
                     land(passed["candidate"], by="engine")
+            if (given and word in {"NOT PASSED", "NOT VERIFIED"} and not stuck and not state.get("closed")
+                    and policy_of(state)["fresh_verifier"] == "on"):
+                # A fresh verifier for the next candidate: this one has spent its pass on the work it just judged, and
+                # a paused or closed run asks for no successor. The spawn is the coordinator's, once the next candidate
+                # is actionable (Mode B): nothing is started, and no candidate is prepared while its workers rework.
+                successor_verifier(sender, verdict.get("candidate") or current, word)
             # An answer that cites nothing closes nothing: said now, it is corrected in the same step.
             still = [(seq, asker) for seq, asker, asked in unanswered(members, posts)
                      if not word and asked == sender and asker in post["to"]]

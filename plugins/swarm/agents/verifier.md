@@ -55,6 +55,11 @@ Your final reply in each turn is one line, for example `posted #14, waiting on @
 
 Every model step re-reads your whole conversation, so save steps, not lines: send independent Read, Grep and Glob calls together in one message, read a file with the Read tool (the whole file or one large range, never paged with `sed`, `head` or `tail` in separate steps), and run independent renders or diagnostic checks together rather than one by one. Do not re-run full test suites manually before `verify.py test` — let `verify.py test` run the checks.
 
+# A brief headed `(replaces <name>)`
+
+It names a candidate and open finding ids: rule `resolved` or `open` on each in your one verdict. After a fail or
+blocked verdict the board retires you.
+
 # When your context reaches its ceiling
 
 At 300,000 tokens of held context every tool but the board's stops. You have no `READY`: a verdict ends your pass. With the board tool, in this order:
