@@ -5151,6 +5151,192 @@ class BoardRegressions(unittest.TestCase):
         assert json.loads(open(os.path.join(d, "members.json")).read())["limits"]["budget"] == "2500000"
         run(d, "limit", "budget=1000000")  # a cut needs no flag
 
+    def enveloped(self, envelope="5000000", *more):
+        """A run whose budget of 3,000,000 may rise to ENVELOPE."""
+        return run(os.path.join(self.swarm, "env"), "init", "Regression", *more, "budget_envelope=" + envelope).strip()
+
+    def charge(self, d, n, tokens):
+        """What the board answers a coordinator turn of TOKENS, the N-th of the run."""
+        return json.loads(run(d, "account", "%064x" % n, "coordinator", str(tokens)))
+
+    def rises(self, d):
+        return [(e["was"], e["budget"], e["used"]) for e in board_events(d) if e["kind"] == "budget-auto"]
+
+    def test_init_records_the_envelope_the_user_named(self):
+        d = self.enveloped("5000000", "close=coordinator")
+        state = saved(d)
+        assert (state["title"], state["limits"]) == ("Regression", {"budget": "3000000", "budget_envelope": "5000000"}), state
+        assert (state["policy"]["close"], state["auto_budget"]) == ("coordinator", True), state
+        assert "budget_envelope" not in saved(self.enveloped(""))["limits"]
+        before = sorted(os.listdir(self.swarm))
+        for figures in (["2999999"], ["5M"], ["+5000000"], ["5000000", "budget_envelope=9000000"]):
+            code, _, err = engine.board(os.path.join(self.swarm, "env"), "init", "Regression", "budget_envelope=" + figures[0], *figures[1:])
+            assert code == 1 and "budget_envelope" in err, (figures, err)
+        assert sorted(os.listdir(self.swarm)) == before  # refused before any folder was made
+
+    def test_a_spent_budget_rises_once_to_the_envelope_and_the_run_pauses_there(self):
+        d = self.enveloped()
+        under = self.charge(d, 1, 2_999_999)
+        assert (under["budget"], under["budget_envelope"], under["paused"]) == (3_000_000, 5_000_000, False), under
+        assert self.rises(d) == []
+        crossed = self.charge(d, 2, 1)  # the step that spends the budget lands under the new one
+        assert (crossed["total"], crossed["budget"], crossed["budget_envelope"], crossed["paused"]) == (3_000_000, 5_000_000, 5_000_000, False), crossed
+        assert not saved(d).get("paused") and saved(d)["limits"]["budget"] == "5000000", saved(d)
+        assert self.charge(d, 2, 1)["budget"] == 5_000_000  # a retried report raises nothing again
+        assert not self.charge(d, 3, 1_999_999)["paused"]
+        spent = self.charge(d, 4, 1)
+        assert spent["paused"] and spent["budget"] == 5_000_000, spent
+        assert (saved(d)["paused"], saved(d)["paused_by"]) == ("token budget of 5000000 spent", "budget"), saved(d)
+        assert self.rises(d) == [(3_000_000, 5_000_000, 3_000_000)]
+
+    def test_a_step_that_spends_the_envelope_too_pauses_the_run(self):
+        d = self.enveloped()
+        spent = self.charge(d, 1, 5_000_000)
+        assert spent["paused"] and saved(d)["paused"] == "token budget of 5000000 spent", saved(d)
+        assert len(self.rises(d)) == 1
+
+    def test_a_run_with_no_envelope_reports_none_and_pauses_at_its_budget(self):
+        d = self.init_run()
+        assert "budget_envelope" not in self.charge(d, 1, 10)
+        spent = self.charge(d, 2, 3_000_000)
+        assert spent["paused"] and "budget_envelope" not in spent, spent
+        assert saved(d)["paused"] == "token budget of 3000000 spent" and self.rises(d) == []
+
+    def test_an_envelope_lifts_no_pause_the_budget_did_not_set(self):
+        d = self.enveloped()
+        run(d, "pause", "the user is away")
+        self.charge(d, 1, 3_000_000)
+        assert (saved(d)["paused"], saved(d)["paused_by"]) == ("the user is away", "pause"), saved(d)
+        assert saved(d)["limits"]["budget"] == "5000000"  # and the resume that follows is not refused as spent
+        run(d, "resume")
+        # A member's own budget stays a hard stop, in the very step that raises the run's.
+        d = self.enveloped()
+        run(d, "member", "w", "id=agent-w", "budget=1000")
+        key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
+        assert json.loads(run(d, "account", "%064x" % 1, key, "3000000"))["member_paused"] == "w"
+        assert saved(d)["members"]["w"]["paused"] == "token budget of 1000 spent" and not saved(d).get("paused"), saved(d)
+
+    def test_limit_takes_an_envelope_with_raise_and_never_under_the_budget(self):
+        d = self.init_run()
+        def refused(*args):
+            code, _, err = engine.board(d, "limit", *args)
+            assert code == 1, args
+            return err
+        assert "--raise" in refused("budget_envelope=5000000")
+        assert "under the run's budget" in refused("--raise", "budget_envelope=2999999")
+        assert "limits are" in refused("--raise", "budget_envelope=5M") and "limits are" in refused("--raise", "budget_envelope=+5")
+        assert "budget_envelope" not in saved(d)["limits"]
+        assert "budget_envelope=5000000" in run(d, "limit", "--raise", "budget_envelope=5000000")
+        assert saved(d)["auto_budget"] is True  # the budget still follows the team
+        assert "--raise" in refused("budget_envelope=5000001")
+        run(d, "limit", "budget_envelope=4000000")  # lowering it needs no figure of the user's
+        assert saved(d)["limits"]["budget_envelope"] == "4000000"
+        run(d, "limit", "budget_envelope=")
+        assert "budget_envelope" not in saved(d)["limits"]
+        run(d, "limit", "--raise", "budget=")
+        assert "name both" in refused("--raise", "budget_envelope=5000000")  # nothing there to rise
+        run(d, "limit", "budget=4000000", "--raise", "budget_envelope=6000000")
+        assert saved(d)["limits"] == {"budget": "4000000", "budget_envelope": "6000000"}
+
+    def test_a_budget_cut_ends_the_envelope_and_a_raise_past_it_takes_it_along(self):
+        d = self.enveloped()
+        assert "cleared the envelope of 5,000,000" in run(d, "limit", "budget=2000000")
+        assert saved(d)["limits"] == {"budget": "2000000"}
+        assert self.charge(d, 1, 2_000_000)["paused"]  # no raise undoes the cut
+        d = self.enveloped()
+        run(d, "limit", "--raise", "budget=")
+        assert saved(d)["limits"] == {}
+        d = self.enveloped()
+        run(d, "limit", "--raise", "budget=+500000")
+        assert saved(d)["limits"] == {"budget": "3500000", "budget_envelope": "5000000"}
+        run(d, "limit", "--raise", "budget=+2000000")
+        assert saved(d)["limits"] == {"budget": "5500000", "budget_envelope": "5500000"}
+        code, _, err = engine.board(d, "limit", "budget=2000000", "budget_envelope=5500000")
+        assert code == 1 and "--raise" in err, err  # the cut ended the one that stood, so this one is new
+        run(d, "limit", "--raise", "budget=2000000", "budget_envelope=6000000")
+        assert saved(d)["limits"] == {"budget": "2000000", "budget_envelope": "6000000"}
+
+    def test_an_envelope_named_after_the_budget_was_spent_raises_it_for_the_resume(self):
+        d = self.init_run()
+        self.charge(d, 1, 3_000_000)
+        out = run(d, "limit", "--raise", "budget_envelope=5000000")
+        assert "rose to the envelope of 5,000,000. Run resume to lift its pause" in out, out
+        assert self.rises(d) == [(3_000_000, 5_000_000, 3_000_000)]
+        assert "(the user's envelope)" not in self.items(d, "paused")[0]["text"]  # the pause is still the first budget's
+        run(d, "resume", "--budget")  # as after a budget raise: resume tells the members it stopped
+        assert not saved(d).get("paused")
+        d = self.init_run("other")
+        run(d, "pause", "the user is away")
+        self.charge(d, 1, 3_000_000)
+        out = run(d, "limit", "--raise", "budget_envelope=5000000")
+        assert "rose to the envelope" in out and "Run resume" not in out, out
+        assert saved(d)["paused"] == "the user is away"
+
+    def test_the_teams_allocation_stays_inside_the_envelope(self):
+        d = self.enveloped("3500000")
+        for name in ("a", "b", "c", "d", "e"):
+            run(d, "member", name, "size=l")
+        assert saved(d)["limits"]["budget"] == "3500000", saved(d)["limits"]
+        plan = run(d, "plan")
+        assert "budget: 3,500,000 tokens, the user's envelope" in plan and "the budget is 3,500,000" in plan, plan
+        # Risen with nobody started, the budget is no longer the team's to set, and a member still gets its share.
+        d = self.enveloped()
+        self.charge(d, 1, 3_000_000)
+        for name in ("w", "x"):  # planned at 3,740,000 with the coordinator and the reserve: under what it rose to
+            run(d, "member", name, "size=l")
+        assert saved(d)["limits"]["budget"] == "5000000" and saved(d)["members"]["x"]["alloc"] == 1_400_000, saved(d)
+
+    def test_the_envelope_shows_wherever_the_budget_does(self):
+        d = self.enveloped()
+        run(d, "member", "w")
+        budget = int(saved(d)["limits"]["budget"])
+        assert "a spent budget rises once to the user's 5,000,000 tokens" in run(d, "plan")
+        self.charge(d, 1, 10)
+        ahead = " (rises once to the user's envelope of 5,000,000)"
+        assert "Usage: 10 of %d tokens%s" % (budget, ahead) in run(d, "status")
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            assert "of a %s budget%s" % (f"{budget:,}", ahead) in f.read()
+        text = run(self.swarm, "stats")
+        assert "budget envelopes:" in text and re.search(r"%s +5,000,000 +no" % f"{budget:,}", text), text
+        self.charge(d, 2, 5_000_000)
+        assert "The run is paused: token budget of 5000000 spent (the user's envelope)" in [i["text"] for i in self.items(d, "paused")]
+        assert "envelope:" not in run(d, "plan")
+        code, _, err = engine.board(d, "resume")
+        assert code == 1 and "of 5000000) (the user's envelope), so the run stays paused" in err, err
+        row = json.loads(run(self.swarm, "stats", "--json"))["runs"][0]
+        assert (row["budget"], row["budget_envelope"], row["budget_raises"]) == (5_000_000, 5_000_000, 1), row
+        run(d, "resume", ok=False)
+        run(d, "limit", "--raise", "budget=6000000")
+        run(d, "resume")
+        run(d, "pause", "the user is away")
+        self.charge(d, 3, 2_000_000)
+        assert any("is spent (7,000,010 of 6,000,000) (the user's envelope), so nobody is woken" in i["text"] for i in self.items(d, "paused"))
+        bare = self.init_run("bare")
+        self.charge(bare, 1, 10)
+        assert run(bare, "status").splitlines()[1] == "Usage: 10 of 3000000 tokens" and "envelope" not in run(bare, "plan")
+
+    def test_nearly_spent_is_measured_against_the_envelope(self):
+        sys.path.insert(0, os.path.dirname(BOARD))
+        import board
+        for limits, expect in (({}, 0), ({"budget": "3000000"}, 3_000_000),
+                               ({"budget": "3000000", "budget_envelope": "5000000"}, 5_000_000),
+                               ({"budget": "5000000", "budget_envelope": "5000000"}, 5_000_000),
+                               ({"budget": "6000000", "budget_envelope": "5000000"}, 6_000_000),
+                               ({"budget_envelope": "5000000"}, 0), ({"budget": "0", "budget_envelope": "5000000"}, 0)):
+            assert board.budget_bound({"limits": limits}) == expect, limits
+        # An investigator at 80% of a budget about to rise has room: its first gap is refused as far below every bound.
+        for envelope, has_room in (("", False), ("9000000", True)):
+            d = self.enveloped(envelope)
+            run(d, "limit", "--raise", "budget=3000000")
+            run(d, "member", "i", "profile=investigator", "owns=a", "id=agent-i")
+            run(d, "post", "coordinator", stdin="@i BRIEF look at a")
+            key = hashlib.sha256(b"swarm-agent:agent-i").hexdigest()
+            run(d, "account", "%064x" % 1, key, "10", "user:1,2,3,4,50000")
+            self.charge(d, 2, 2_400_000)
+            code, _, err = engine.board(d, "ready", "i", '--uncovered=["b"]', stdin="FINDING one")
+            assert (code != 0) == has_room, (envelope, err)
+            assert not has_room or "run budget 2,400,010/9,000,000" in err, err
+
     def test_attention_names_each_members_last_report_and_every_route_over_the_whole_journal(self):
         d = self.init_run()
         run(d, "member", "art")
@@ -11641,6 +11827,13 @@ class M4BoardTests(unittest.TestCase):
         assert "milestone_boundary" not in saved(d)
         assert saved(d)["milestones"][1]["stage"] == "started", saved(d)["milestones"]
         assert [p["milestone"]["name"] for p in board_posts(d) if p.get("milestone", {}).get("stage") == "started"] == ["b"]
+
+    def test_a_milestone_budget_still_pauses_in_the_step_that_raises_the_run_to_its_envelope(self):
+        d, _ = self._git_init("budget_envelope=5000000")
+        run(d, "milestone", "a", "scope=first", "budget=3000000")
+        answer = json.loads(run(d, "account", "1" * 64, "coordinator", "3000000"))
+        assert (answer["milestone_paused"], answer["budget"]) == ("a", 5_000_000), answer
+        assert saved(d)["paused_by"] == "milestone-budget", saved(d)
 
     def test_milestone_overrun_resume_and_next(self):
         import hashlib

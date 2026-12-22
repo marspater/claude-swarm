@@ -4,7 +4,7 @@ import os
 import time
 
 from .budget import (
-    LOOP_STEPS, LOOP_TOKENS, PAIR_SHARE, SPEND_FLOOR, SPEND_SHARE, budget_usage, heavy, spent, usage_key, usage_keys,
+    LOOP_STEPS, LOOP_TOKENS, PAIR_SHARE, SPEND_FLOOR, SPEND_SHARE, budget_usage, envelope_note, heavy, spent, usage_key, usage_keys,
     used_by,
 )
 from .candidate import (
@@ -37,13 +37,14 @@ def attention(state, posts, d=None):
     team, ready = team_of(members), readiness(members, posts)
     items, asked = [], {}
     held = waiting_verifiers(d, state)
-    if state.get("paused"):
-        items.append({"kind": "paused", "member": COORDINATOR, "seq": 0, "text": "The run is paused: " + state["paused"]})
     budget, total = budget_usage(state)
+    if state.get("paused"):
+        items.append({"kind": "paused", "member": COORDINATOR, "seq": 0, "text": "The run is paused: " + state["paused"]
+                      + (envelope_note(state) if state["paused"] == spent(budget) else "")})
     if budget and total >= budget and state.get("paused") != spent(budget):  # nobody is woken, whatever the pause says
         items.append({"kind": "paused", "member": COORDINATOR, "seq": 0,
-                      "text": "The token budget is spent (%s of %s), so nobody is woken. Ask the user for a higher budget; once they name a figure, run limit --raise budget=<tokens>, then resume"
-                              % (f"{total:,}", f"{budget:,}")})
+                      "text": "The token budget is spent (%s of %s)%s, so nobody is woken. Ask the user for a higher budget; once they name a figure, run limit --raise budget=<tokens>, then resume"
+                              % (f"{total:,}", f"{budget:,}", envelope_note(state))})
     if not state.get("closed"):
         owed = unread_of(COORDINATOR, members, posts)
         if owed:  # a coordinator that follows the run some other way leaves reports and questions unseen

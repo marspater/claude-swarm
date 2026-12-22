@@ -9,7 +9,8 @@ import sys
 from collections import Counter
 
 from .budget import (
-    CACHE_TTL_SECONDS, COLD_BAND, COLD_BANDS, COLD_READ_SHARE, COLD_WRITE_SHARE, keys_by_name, usage_keys,
+    CACHE_TTL_SECONDS, COLD_BAND, COLD_BANDS, COLD_READ_SHARE, COLD_WRITE_SHARE, budget_envelope, budget_usage,
+    keys_by_name, usage_keys,
 )
 from .candidate import LIVE_CHECK
 from .journal import COORDINATOR, RUN_NAME, SWARM_DIR, VERIFICATION_FILE, events_of, is_post, load_state
@@ -713,6 +714,8 @@ def run_stats(path):
         "verifier_starts": verifier_starts(members), "ready_to_verdict_seconds": ready_waits(posts),
         "first_step_context": first_step_context(members, log), "compaction_floors": compaction_floors(log),
         "budget_commands": budget_commands(log),
+        "budget": budget_usage(state)[0], "budget_envelope": budget_envelope(state),
+        "budget_raises": sum(1 for e in log if e["kind"] == "budget-auto"),
         # `replace` marks the member it retires; a restart on a new agent (`spent_as`) is no replacement.
         "replaced": sum(1 for m in members.values() if m.get("replaced_by")),
         "widened": sum(1 for e in log if (e["kind"] == "command" and e.get("widened") is True) or e["kind"] == "grant"),
@@ -1021,6 +1024,12 @@ def stats(root, args):
         printed(("run", "coordinator's first step after each (tokens)"),
                 ([[name, ", ".join(f"{value:,}" for value in values)] for name, values in floors]))
     print("limit commands on the budget: %d" % sum(row.get("budget_commands", 0) for row in rows))
+    enveloped = [row for row in rows if row.get("budget_envelope")]
+    if enveloped:
+        print("budget envelopes:")
+        printed(("run", "budget", "envelope", "raised to it"),
+                ([[row["name"], f"{row['budget']:,}", f"{row['budget_envelope']:,}", "yes" if row["budget_raises"] else "no"]
+                  for row in enveloped]))
     first_steps = [(row["name"], one) for row in rows for one in row.get("first_step_context") or []]
     if first_steps:
         print("first-step context by kind (tokens):")
