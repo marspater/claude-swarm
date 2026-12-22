@@ -2098,6 +2098,58 @@ test('pane visual consistency: uniform member card structure across coordinator 
   await term.unmount()
 })
 
+test('a verifier is stopped at 300k whatever context_cap says, told its verdict exit, and keeps the board tool', async ($, on) => {
+  const state = {
+    title: 'Verifier stop',
+    policy: { wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '', accept: 'coordinator', close: 'coordinator', handover: 'on', context_cap: '120000' },
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      u: { role: 'verifier', id: 'u1', held: 299_999, last_read_seq: 1 },
+      v: { role: 'verifier', id: 'v1', held: 300_000, last_read_seq: 1 },
+    },
+  }
+  const { answer, board } = owning(on, {
+    board: () => posts({ agent: 'coordinator', to: ['v'], text: '@v BRIEF' }),
+    roster: () => JSON.stringify(state),
+  })
+  on('tool.call', () => ({ result: {} }))
+  on('agent.list', () => ({
+    value: [
+      { id: 'u1', description: '@u', type: 'swarm:verifier', status: 'running' },
+      { id: 'v1', description: '@v', type: 'swarm:verifier', status: 'running' },
+    ] as never,
+  }))
+  const written: string[] = []
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {}, policy: state.policy, quiet: null }))
+    if (['handover', 'post', 'verdict'].includes(e.argv[3] ?? '')) {
+      written.push(`${e.argv[3]} ${e.argv[4]}`)
+      return answer('posted #2 -> @coordinator\n')
+    }
+    return answer(board(e))
+  })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+  await clock.advance(2000)
+
+  expect((await toolCall($, { tool: 'Read', file_path: '/project/a.ts', agentId: 'u1' })).deny).toBeUndefined()
+  for (const call of [{ tool: 'Read', file_path: '/project/a.ts' }, { tool: 'Bash', command: 'git diff' }]) {
+    const deny = (await toolCall($, { ...call, agentId: 'v1' } as never)).deny ?? ''
+    expect(deny).toMatch(/dead_ends.*past the ceiling of 300k.*handback true.*fail verdict for each owner.*outcome "blocked".*in text/s)
+    expect(deny).not.toContain('ready action')
+  }
+  for (const call of [
+    { action: 'handover', dead_ends: ['tried x: y failed'] },
+    { action: 'post', text: '@coordinator the fixture is stale', ask: false, handback: true },
+    { action: 'verdict', outcome: 'fail', candidate: 'c1', rejects: ['w'], findings: [{ cause: 'unit', evidence: 'a.ts:1' }] },
+    { action: 'verdict', outcome: 'blocked', candidate: 'c1', text: 'the seam was not reached' },
+  ]) expect([call.action, (await toolCall($, { tool: 'mcp__swarm__board', ...call, agentId: 'v1' } as never)).deny]).toEqual([call.action, undefined])
+  expect(written).toEqual(['handover v', 'post v', 'verdict v', 'verdict v'])
+  expect(String((await toolCall($, { tool: 'Bash', command: 'true' })).context)).toContain('Replace it once its closing verdict is on the board')
+})
+
 test('contextCeiling treats writes=0 non-specialist workers as read-only without capLanding instructions', async ($, on) => {
   const state = {
     title: 'RO-Worker',

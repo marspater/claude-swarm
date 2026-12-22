@@ -55,8 +55,8 @@ per line (a coordinator's brief adds "brief", the member it is for, from 0.4.13 
 last_read_seq,last_nudged_seq,wake_claim,told,killed,replaced_by,retired_at,stood,after,budget,paused,synced_deps,start,tested,
 delivered,clipped,generation,last_step_at}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
-`read` has shown it in full ("clipped" those it could show only in part); "ceiling" marks a read-only member whose context
-reached CONTEXT_STOP, and "why" says why a member was retired. "generation" is how many replacements back a member is: 0
+`read` has shown it in full ("clipped" those it could show only in part); "ceiling" marks a member whose context
+reached its stop (context_stop), and "why" says why a member was retired. "generation" is how many replacements back a member is: 0
 for one started under its own name, and one more for each `replace` that made it a successor (a roster from before 0.8.0
 has none, and reads as 0). "last_step_at" is the UTC epoch second of the member's last charged step, which tells a wake
 that found its prompt cache warm from one that found it cold. A run's "policy" {"detached_checks": "on"|"off", "compact_at": TOKENS|"", ...} says where the plan's checks run (no policy, as before 0.5.0, is off),
@@ -892,7 +892,7 @@ def answer_boundary(member, posts, name):
 def context_stop(kind, cap_val=None):
     """Token ceiling for KIND under optional integer CAP_VAL, or None. Mirrors hooks/roster.ts contextStop."""
     if kind == "verifier":
-        return None
+        return VERIFIER_STOP  # no context_cap lowers it
     stops = []
     if kind in READ_ONLY:
         stops.append(CONTEXT_STOP)
@@ -3964,8 +3964,11 @@ def attention(state, posts, d=None):
             rec_note = (" Its handover record: %s." % handover_path(d, name, member["handover"])) if d is not None and type(member.get("handover")) is int else ""
             items.append({"kind": "heavy", "member": name, "seq": report,
                           "text": "@%s holds %s tokens of context and is not woken any more: each wake would read all of it "
-                                  "again, at full price once its cache is cold. Its report is #%d.%s For more work on its piece, "
-                                  "replace it: replace %s %s-2" % (name, f"{int(member['held']):,}", report, rec_note, name, name)})
+                                  "again, at full price once its cache is cold. Its report is #%d.%s %s, "
+                                  "replace it: replace %s %s-2" % (
+                                      name, f"{int(member['held']):,}", report, rec_note,
+                                      "For any candidate still without a pass" if member.get("role") == "verifier"
+                                      else "For more work on its piece", name, name)})
     for name, member in team.items():
         if member.get("paused"):
             items.append({"kind": "member_paused", "member": name, "seq": 0,
@@ -4432,6 +4435,8 @@ TOOLS_DETAIL = re.compile(r"tools=([A-Za-z0-9_-]{1,80}:[1-9][0-9]{0,9}:[0-9]{1,1
 # once its cache has gone cold. Seen live: three investigators resumed at 290k cost about 0.9M before one tool call.
 # The hooks hold the same figure (CONTEXT_STOP) and stop such a member's tools there.
 CONTEXT_STOP = 200_000
+# A verifier's own stop. Four verifiers of one run (n=4) peaked at 68k, 115k, 213k and 268k: this is above every one.
+VERIFIER_STOP = 300_000
 # How long a conversation's prompt cache stays warm with no read of it, in seconds: five minutes, the default TTL
 # (the extended one is an hour and costs more to write). A step that resumes a member after a longer gap has to read
 # its whole context again at full input price, which `stats` counts as a cold wake and prices as the reread tax.
@@ -4476,10 +4481,15 @@ def is_handback(post):
 
 def heavy(name, member, posts, cap_val=None):
     """Whether waking NAME would only pay for its context again: a member past its context stop whose report is
-    on the board. With no report it is woken once more, to write one: its tools are stopped, its work is not lost."""
+    on the board. With no report it is woken once more, to write one: its tools are stopped, its work is not lost.
+    A verifier's report is the verdict that ended its pass past the stop (`reason`), never a fail: more may follow it."""
     stop = context_stop(kind_of(member), cap_val)
-    return (stop is not None and not member.get("killed") and int(member.get("held", 0)) >= stop
-            and own_report(name, assigned(member, posts)) is not None)
+    if stop is None or member.get("killed") or int(member.get("held", 0)) < stop:
+        return False
+    mine = assigned(member, posts)
+    if member.get("role") == "verifier":
+        return any(post["agent"] == name and post.get("reason") == "ceiling" for post in mine)
+    return own_report(name, mine) is not None
 
 
 def assignment_start(member):
@@ -4515,7 +4525,8 @@ def open_gaps(members, posts):
     """[(name, its newest statement's number or None)] for each member stopped at the context ceiling, live or retired,
     whose scope nobody finished: neither it nor a successor down its `replaced_by` chain has, as its newest statement
     on its current assignment, a report whose `uncovered` field is []. A REVISE, a report with outstanding items or
-    with no `uncovered` field, and a hand-back (work ran after the report, and it carries no `uncovered`) leave it open."""
+    with no `uncovered` field, and a hand-back (work ran after the report, and it carries no `uncovered`) leave it open.
+    A verifier gives no READY, so it leaves no gap: the candidate still waits for its verdict."""
     mine = {}
     for post in posts:  # indexed once: a long chain of replacements reads each member's posts once
         mine.setdefault(post["agent"], []).append(post)
@@ -4536,7 +4547,7 @@ def open_gaps(members, posts):
             name = members[name].get("replaced_by")
         return False
     return [(name, (newest.get(name) or {}).get("seq")) for name, member in members.items()
-            if isinstance(member, dict) and member.get("ceiling") and not covered(name)]
+            if isinstance(member, dict) and member.get("ceiling") and member.get("role") != "verifier" and not covered(name)]
 
 
 def owes_uncovered(name, members):
@@ -4956,7 +4967,7 @@ def account(d, args):
                             member["ceiling"] = "1"
                             if pol_handover:
                                 _, acc_posts = load(d, repair=False)
-                                reason = "ceiling" if kind_of(member) in READ_ONLY and member["held"] >= CONTEXT_STOP else "cap"
+                                reason = "ceiling" if member["held"] >= (context_stop(kind_of(member)) or math.inf) else "cap"
                                 write_handover(d, state, acc_posts, m_name, reason, swallow_error=True)
         if model:
             # What each actor really ran on, counted in reports: the roster names a family, and the coordinator none.
@@ -7830,6 +7841,11 @@ def main(argv):
                 # it as sent: the plan runs again, keeps that candidate and sends its command to the successor. An
                 # accepted candidate asks for no test.
                 run_plan(COORDINATOR)
+                import verify  # late: verify.py imports this module
+                table = table_of(d)
+                if table and not planned(d) and not verify.superseded(verify.Path(os.path.abspath(d)), table):
+                    print("no plan is recorded, so nothing sent @%s candidate %s: post it the test command or the green "
+                          "checks yourself" % (new, table.get("candidate")))
 
         elif cmd == "grant":
             name = known(args[0])
@@ -8069,6 +8085,8 @@ def main(argv):
                 verdict.update(partial=True, members=passed.get("members", []))
             if word == "NOT PASSED" and given:
                 verdict["rejects"] = list(given["rejects"])
+            elif given and members[sender].get("ceiling"):
+                verdict["reason"] = "ceiling"  # its pass ended at the context stop: `heavy` wakes it no more
             answer = why = current = None
             should_void = False
             if word in {"NOT PASSED", "NOT VERIFIED"} and given:
