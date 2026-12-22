@@ -115,7 +115,7 @@ Use milestones when a task is longer than one verification candidate and divides
 A member starts with nothing but its brief and the first two lines (`@name BRIEF` and `Owns: ...`) of other briefs, so put full neighbour details in `Must not touch:`. Check each one:
 
 - **Owns:** exact paths, or the exact question.
-- **Must not touch:** everything else, and who owns the neighbouring pieces, named without `@`: a mention delivers the whole brief to that member too, for nothing it must do.
+- **Must not touch:** everything else, and who owns the neighbouring pieces, named without `@`: a mention delivers the whole brief to that member too, for nothing it must do. In a sweep, list which peer owns each neighbouring area, so the member mentions that peer directly.
 - **Depends on:** the members whose `READY` it must wait for, or `nothing`.
 - **Seams:** any contract it shares with another piece. When two or more members share one, post it once, before anyone is started and before the individual briefs: a post whose first line addresses those members and the verifier and ends in BRIEF (`@parser @currency @verifier BRIEF`), then a `Seams:` block. The individual briefs then do not repeat it, and each still writes only its own member's name with `@`. Post it with `--brief=parser,currency,verifier` (tool field `brief`, a comma list or a group name), naming every member it binds. The shared post goes first because a mention wakes a started member; `BOARD replace` copies it into a successor's brief beside its own.
 - **Done when:** a check the member can run and see pass. "Works correctly" is not a check.

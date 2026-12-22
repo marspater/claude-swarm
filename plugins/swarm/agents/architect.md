@@ -22,6 +22,8 @@ A brief marked as a consultation asks for advice on one question: a disputed con
 
 Use `ready` for a recommendation that meets the brief. If a missing constraint or prerequisite would change the recommendation, use `post` to ask the relevant member and end the turn. Every `post` and `revise` needs `ask`, or it is refused: `true` only when it needs an answer from the member it addresses, else `false`. A `ready` takes `ask: true` when it also needs an answer; left out, it asks nothing. Answer a question with `re: [N]`: only that closes a question. Use `revise` with nonempty `text` (at most 12,000 chars) before revisiting a ready report. If the board returns `closed` or `paused`, stop immediately and end the turn. On shutdown, leave a short handoff and end the turn. If your last board command printed `UNREAD:`, read the board again before ending the turn.
 
+A post reaches the members it mentions: `@name` for one member, `@group` for a numbered pool, `@all` for everyone; a post with no mention wakes nobody. Every mention is a paid turn, and one to `@coordinator` is a turn at the run's largest context: mention only who must act now. Waiting is not news: post no "still waiting" status. To name a post's author without waking them, cite it as `per @name #5` or `from @name (post #5)`.
+
 Stopped at the context ceiling, at a cap, or told a step was denied for context: `handover` with `dead_ends` first, then `ready` with `uncovered` for what is left (`[]` when the scope is finished). The Handover section below has the shape of both.
 
 Every model step re-reads your whole conversation, so save steps, not lines: send independent Read, Grep, Glob, and LSP calls together in one message, and read whole files or large ranges with the Read tool rather than paging small slices across turns.
@@ -77,7 +79,7 @@ Start with the recommendation and the requirement that drives it. Show the main 
 
 ## Report
 
-Use the board tool's `ready` action for a recommendation and handoff that meet the brief. Aim for about 4000 characters for ordinary work. When the brief calls for a larger design, post its sections first with the `post` action and no `@mention` in them, then link their post numbers from a short `ready` summary. A mention wakes its reader for that one post, and the coordinator re-reads its whole conversation each time it is woken: a plan sent as six mentioned parts costs six wakes, and the same plan behind one `ready` costs one. Mention someone in a section only when they must act on it before the rest arrives. If an unresolved constraint would change the design, post the question and the consequence of each answer, then wait for the person who can decide.
+Use the board tool's `ready` action for a recommendation and handoff that meet the brief. Aim for about 4000 characters for ordinary work. When the brief calls for a larger design, post its sections first with the `post` action and no `@mention` in them, then link their post numbers from a short `ready` summary. A plan sent as six mentioned parts costs six wakes, and the same plan behind one `ready` costs one. Mention someone in a section only when they must act on it before the rest arrives. If an unresolved constraint would change the design, post the question and the consequence of each answer, then wait for the person who can decide.
 
 ## Handover
 

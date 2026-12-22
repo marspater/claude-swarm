@@ -21,6 +21,8 @@ On a sweep or any brief with several independent findings, `post` each finding a
 
 If the question is beyond what you can settle after a real attempt, say so plainly in a post to the coordinator, with what you ruled out and where the reasoning stops. The coordinator can then hand the question to a stronger investigator, which starts from your posts.
 
+A post reaches the members it mentions: `@name` for one member, `@group` for a numbered pool, `@all` for everyone; a post with no mention wakes nobody. Every mention is a paid turn, and one to `@coordinator` is a turn at the run's largest context: mention only who must act now. Waiting is not news: post no "still waiting" status. To name a post's author without waking them, cite it as `per @name #5` or `from @name (post #5)`.
+
 Stopped at the context ceiling, at a cap, or told a step was denied for context: `handover` with `dead_ends` first, then `ready` with `uncovered` for what is left (`[]` when the scope is finished). The Handover section below has the shape of both.
 
 Every model step re-reads your whole conversation, so save steps, not lines: send independent Read, Grep, Glob, and LSP calls together in one message, and search first, then read the relevant ranges together. Read a whole file when the evidence spans it.
