@@ -9,7 +9,7 @@ export type Mood = NonNullable<Swarm['mood']>
 // The board's subcommands, as tests/parity.json lists them: a word after `board.py <folder>` that is none of these
 // names a file, not a board call.
 export const BOARD_ACTIONS = new Set(['init', 'event', 'member', 'limit', 'grant', 'approve', 'handover', 'milestone', 'dispatch', 'plan', 'attention', 'retry', 'replace', 'post', 'read', 'show', 'ready', 'confirm',
-  'revise', 'wake', 'claim', 'unclaim', 'woke', 'rearm', 'pause', 'resume', 'bind', 'restore', 'adopt', 'locate', 'agent-run', 'started', 'revoke', 'close', 'kill',
+  'revise', 'wake', 'claim', 'unclaim', 'woke', 'rearm', 'pause', 'resume', 'bind', 'restore', 'adopt', 'locate', 'agent-run', 'started', 'revoke', 'handing', 'close', 'kill',
   'account', 'status', 'prune', 'tail', 'sync', 'export', 'verdict', 'checks'])
 /** The board subcommand a Bash command runs, if it runs one. */
 const boardAction = (command: string) => {

@@ -78,3 +78,25 @@ export function reachOf(entry: Roster[string] | undefined, now: number, attempts
 /** The questions put to the leader that no later post of its own cites, oldest first. */
 export const openAsks = (posts: readonly Post[]): readonly Post[] => posts.filter(post => post.ask === true && post.to.includes(LEAD) &&
   !posts.some(answer => answer.agent === LEAD && answer.seq > post.seq && answer.re?.includes(post.seq)))
+
+/** What the coordinator's agent may hold before a fresh one takes its place, at rest: read again at each step, more costs more than a start. */
+export const RESTART_AT = 70_000
+/** What the hooks ask of an agent that holds HELD, in the one turn it gets for it. */
+export const handoffAsk = (held: string): string => 'Swarm: Hand over now\n' +
+  `Your context is at ${held}, so a fresh coordinator takes your place when this turn ends, whether or not you leave a record. ` +
+  'Call the board tool\'s handover with name "coordinator" and dead_ends: at most three entries of what was tried and why it failed. Start nothing new. ' +
+  'Then end your turn with what you were about to do next, and each decision the board does not show: those words are kept in the record.'
+/** The first message of a coordinator the hooks start in another's place: the lines the leader's own start gives, the leader's words, and the RECORD's path if one was filed. */
+export function successorPrompt(run: { readonly dir: string; readonly project: string; readonly scripts: string }, posts: readonly Post[], record: string): string {
+  const said = posts.filter(post => post.agent === LEAD)
+  const charter = said.findLast(post => post.brief === COORDINATOR)
+  const later = said.filter(post => post !== charter && post.seq > (charter?.seq ?? 0)).map(post => `#${post.seq}`)
+  return [
+    `Run folder: ${run.dir}`, `Project: ${run.project}`, `BOARD: python3 ${run.scripts}/board.py ${run.dir}`, `VERIFY: python3 ${run.scripts}/verify.py ${run.dir} ${run.project}`,
+    '', 'You succeed an earlier coordinator of this run: its team is at work, so register, brief and start nobody twice.',
+    record ? `Its handoff record: ${record}. Read that first.` : 'It left no handoff record.',
+    ...(later.length ? [`The leader's later posts to it, which stand: ${later.join(', ')}. Read them with show.`] : []),
+    'Then read the board: the board tool\'s read, attention included.',
+    '', charter ? `The charter, post #${charter.seq}, as the leader wrote it:\n\n${charter.text}` : 'The board holds no charter: ask @lead for it before anything else.',
+  ].join('\n')
+}

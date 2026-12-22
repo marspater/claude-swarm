@@ -922,6 +922,8 @@ export type Roster = Record<
     /** The coordinator's, with `coordinator=agent`: agents that had the role, and why the last one lost it, until another has it. */
     former?: readonly string[]
     revoked?: string
+    /** How far its handoff is: `asked` for its record, or `filed` (board/lease.py). */
+    handing?: string
     /** The usage keys of the addresses it ran under before this one (board.py `readdressed`). */
     spent_as?: unknown
   }

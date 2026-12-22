@@ -12,7 +12,7 @@ import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, L
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
-import { COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, UNREACHABLE, clipMiddle, holderOf, isAgentLed, leaderMay, leaderMayRun, lostRole, openAsks, reachOf } from './lease'
+import { COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, lostRole, openAsks, reachOf, successorPrompt } from './lease'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
@@ -691,10 +691,23 @@ async function coordinatorSpawn($: EngineInterface, e: AgentSpawnInput, next: (e
   const dir = await read($, run)
   if (!dir) return { deny: NO_RUN_AGENT }
   if (parseDescribedName(e.description) !== COORDINATOR || e.isTeammate === true) return { deny: 'Start the coordinator with a description that begins "@coordinator: ", and with no name.' }
+  return startRole($, dir, () => next({ ...e, model: COORDINATOR_MODEL, background: true }))
+}
+/**
+ * Starts a coordinator's agent with LAUNCH and gives it the role, for the leader's Agent call and for the hooks' own
+ * successor alike: the run must allow one, and an agent the board did not take is stopped, never left without a role.
+ */
+async function startRole($: EngineInterface, dir: string, launch: () => Promise<AgentSpawnResult>): Promise<AgentSpawnResult> {
   const epoch = sessionEpoch
   const owner = generation
   const isCurrent = (): boolean => epoch === sessionEpoch && owner === generation && !isEnding && killedRun !== dir
-  const state = await $.fs.read(`${dir}/members.json`).then(text => JSON.parse(text) as CoordinatorState).catch(() => undefined)
+  let state: CoordinatorState | undefined
+  try {
+    // The board's own file, read as every other reader here reads it; one with no members is refused below.
+    state = JSON.parse(await $.fs.read(`${dir}/members.json`)) as CoordinatorState
+  } catch {
+    state = undefined
+  }
   if (!state?.members) return { deny: 'Swarm could not read this run\'s roster, so no coordinator was started. Check the board, then start it again.' }
   const refused = coordinatorStartRefusal(state)
   if (refused) return { deny: refused }
@@ -704,7 +717,7 @@ async function coordinatorSpawn($: EngineInterface, e: AgentSpawnInput, next: (e
   const pending = Symbol(key)
   pendingStarts.set(key, pending)
   const start = (async (): Promise<AgentSpawnResult> => {
-    const started = await next({ ...e, model: COORDINATOR_MODEL, background: true })
+    const started = await launch()
     if (!started.agentId || (isCurrent() && await takeRole($, dir, started.agentId, started.teammateId))) return started
     await retireLateSpawn($, started.agentId, started.teammateId)
     return { model: started.model }
@@ -1005,7 +1018,8 @@ function isRoleBusy(agents: readonly AgentInfo[], holder: string): boolean {
   const isSeen = coordinatorTurn?.agentId !== undefined || roleWake?.isSent === true || newHolder === holder
   return isSeen && AGENT_BUSY.has(status)
 }
-const AGENT_BUSY: ReadonlySet<string> = new Set(['running', 'pending', 'waiting'])
+// `waiting` is an agent whose turn ended while members it started still run: at rest, and to be woken.
+const AGENT_BUSY: ReadonlySet<string> = new Set(['running', 'pending'])
 /** Sends the wake kept for HOLDER, claimed on the board first as a member's is. One that fails leaves its claim to run out, and the poll tries again. */
 async function sendRoleWake($: EngineInterface): Promise<void> {
   const wake = roleWake
@@ -1053,16 +1067,66 @@ async function loseRole($: EngineInterface, dir: string, holder: string, why: st
   return true
 }
 /** Whether the agent that coordinates is given nothing more in this poll: a wake of its is under way or sent again now, or it lost the role. */
-async function roleWaits($: EngineInterface, dir: string, holder: string, entry: Roster[string] | undefined, now: number): Promise<boolean> {
+async function roleWaits($: EngineInterface, dir: string, holder: string, entry: Roster[string] | undefined, now: number, through: number, mayRestart: boolean): Promise<boolean> {
+  if (entry?.handing) {
+    if (isHandoffOver(false, entry, now)) await loseRole($, dir, holder, ROLLOVER)
+    return true
+  }
   const reach = reachOf(entry, now, WAKE_ATTEMPTS, QUIET_MS)
   if (reach === 'waiting') return true
   if (reach === 'lost') {
     await loseRole($, dir, holder, UNREACHABLE)
     return true
   }
-  if (!roleWake) return false
-  await sendRoleWake($)
+  if (roleWake) {
+    await sendRoleWake($)
+    return true
+  }
+  const held = entry?.held ?? 0
+  return mayRestart && held >= RESTART_AT && askRecord($, dir, holder, held, through, now)
+}
+// How long an agent asked for its record may take over that one turn: past it the successor starts without waiting.
+const HANDOFF_MS = 300_000
+let handoffAt = 0
+/** Asks the agent HOLDER, at rest at its restart size, for its handoff record: once, by the roster's word. True when it was asked now. */
+async function askRecord($: EngineInterface, dir: string, holder: string, held: number, through: number, now: number): Promise<boolean> {
+  const asked = await boardCommand($, dir, ['handing', holder]).catch(() => undefined)
+  if (asked?.exitCode !== 0) return false
+  handoffAt = now
+  await syncOwnedState($, dir)
+  // Awaited, so that the next poll finds its claim on the board: with none, that turn would read as over.
+  await handWake($, handoffAsk(compact(held)), { dir, holder, through, trigger: 'handover', source: 'held' })
   return true
+}
+/** Whether an agent asked for its record has had its turn for it: one that never ends is not waited for. */
+function isHandoffOver(isBusy: boolean, entry: Roster[string] | undefined, now: number): boolean {
+  if (!isBusy) return reachOf(entry, now, WAKE_ATTEMPTS, QUIET_MS) !== 'waiting'
+  handoffAt ||= now
+  return now - handoffAt >= HANDOFF_MS
+}
+// The runs whose successor is being started by a poll: the next one starts no second.
+const succeeding = new Set<string>()
+/** Starts the next coordinator of a run whose last one handed over. One that cannot be started gives the run back to the leader. */
+async function succeed($: EngineInterface, dir: string, state: CoordinatorState, posts: readonly Post[]): Promise<void> {
+  const former = state.members[COORDINATOR]?.former?.at(-1)
+  if (!former || succeeding.has(dir)) return
+  succeeding.add(dir)
+  const epoch = generation
+  try {
+    const record = await boardCommand($, dir, ['revoke', former, ROLLOVER])
+    if (record.exitCode !== 0 || epoch !== generation || isEnding) return
+    const prompt = successorPrompt({ dir, project: dir.slice(0, dir.lastIndexOf('/.swarm/')), scripts: `${$.plugin.root}/skills/swarm/scripts` }, posts, record.stdout.trim())
+    const started = await startRole($, dir, () => $.agent.spawn({ prompt, description: '@coordinator: runs the board', subagentType: COORDINATOR_TYPE, model: COORDINATOR_MODEL }))
+      .catch((): AgentSpawnResult => ({ deny: 'the host started no agent' }))
+    if (epoch !== generation || isEnding || started.agentId) return
+    await boardCommand($, dir, ['revoke', former, 'start-failed'])
+    await syncOwnedState($, dir)
+    $.clock.after(0, () => void refresh($))
+  } catch {
+    // The board did not answer: the roster still says a successor is due, and the next poll tries again.
+  } finally {
+    succeeding.delete(dir)
+  }
 }
 interface LeadWake { readonly key: string; readonly trigger: LeadTrigger; readonly source: string; readonly text: string }
 /** Prompts this conversation, the run's leader, with what of WAKES it was not told yet. Mid-turn it waits for the turn's end. */
@@ -2995,12 +3059,21 @@ async function refresh($: EngineInterface): Promise<void> {
       plan: planStanding, successor: readyReachesSuccessor(post, state.members, startable),
       rejects_ready: rejectsWakeable(post, state.members, startable), policy: wakePolicy,
     })
+    const lastSeq = full.posts.at(-1)?.seq ?? 0
     // The leader's own posts are news to an agent alone, and what waits on the user is this conversation's to hear.
     const unread = allUnread.filter(post => wakeTriggerOf(post) !== null &&
       (holder === undefined ? post.agent !== LEAD : wakesLead({ on: 'post', post, policy }) === null))
-    const isHeld = holder !== undefined && isFresh() && !isRoleBusy(agents, holder) && await roleWaits($, dir, holder, state.members.coordinator, now)
+    const role = state.members.coordinator
+    // Between two coordinators: the last one handed over and its successor is on its way, so nobody else is woken. A paused
+    // or spent run starts nobody: this conversation hears of that, and the successor comes with the resume.
+    const isChanging = owned !== '' && !state.closed && holder === undefined && role?.revoked === ROLLOVER && !state.paused && !isSpent
+    if (isChanging && isFresh()) void succeed($, dir, state, full.posts)
+    const isHeld = holder !== undefined && isFresh() && !isRoleBusy(agents, holder) && await roleWaits($, dir, holder, role, now, lastSeq, !state.paused && !isSpent)
+    if (holder !== undefined && role?.handing && isFresh() && isRoleBusy(agents, holder) && isHandoffOver(true, role, now) && await loseRole($, dir, holder, ROLLOVER)) {
+      await retireLateSpawn($, holder)
+    }
     if (epoch !== generation || isEnding) return
-    const isBusy = (): boolean => holder === undefined ? isCoordinatorBusy : isHeld || isRoleBusy(agents, holder)
+    const isBusy = (): boolean => holder === undefined ? isCoordinatorBusy || isChanging : isHeld || isRoleBusy(agents, holder)
     // What the wakes below inline a phase reference from: the board's structured fields, and never a post's wording.
     const phaseSignal: PhaseSignal = {
       items: full.attention, checks: full.check, gates: full.gates, boundary: state.milestone_boundary,
@@ -3017,7 +3090,6 @@ async function refresh($: EngineInterface): Promise<void> {
     const beforeTail = (tailReport?.coordinator_wake === undefined ? tailReport?.unread_through?.coordinator : tailReport.coordinator_wake?.seq) ?? 0
     const unreadSeqs = [...(beforeTail > 0 && beforeTail < tailFrom ? [beforeTail] : []), ...unread.map(post => post.seq)]
     const last = unreadSeqs.at(-1) ?? 0
-    const lastSeq = full.posts.at(-1)?.seq ?? 0
     const firstPending = unreadSeqs.find(seq => seq > prompted)
     const since = firstPending !== undefined && owedSeqs.includes(firstPending) && owed.last > prompted
       ? owed.since : now
@@ -4111,7 +4183,8 @@ async function killRun($: EngineInterface, reason: string): Promise<{ text: stri
   const roster = committed?.members ?? await readRoster().then(state => state.members ?? {})
     .catch((): Roster => { unread.push('the run\'s roster'); return {} })
   for (const [name, member] of Object.entries(said)) roster[name] ??= member
-  const members = Object.entries(roster).filter(([, m]) => m.role !== 'coordinator' && m.id)
+  // The coordinator's entry has an id only where an agent coordinates: that agent is killed with its members.
+  const members = Object.entries(roster).filter(([, m]) => m.id)
   const killed = Object.fromEntries(members)
   // Both identities of a native teammate, as the tool guard knows them, the saved mapping of one gone from the list included.
   const retire = (agents: AgentInfo[]) => confirm(agentIdsOf(killed, agents, () => true))
@@ -5504,23 +5577,14 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
     if (!Array.isArray(e.uncovered) || e.uncovered.some(one => typeof one !== 'string')) return { deny: 'uncovered is a list of what the report left out, such as ["the settings sheet"], or [] when it covered everything.' }
     args.push(`--uncovered=${JSON.stringify(e.uncovered)}`)
   }
-  let handoverDeadEnds: string[] | undefined
-  if (action === 'handover' && e.dead_ends !== undefined) {
-    if (!Array.isArray(e.dead_ends) || e.dead_ends.some(one => typeof one !== 'string')) {
-      return { deny: 'dead_ends is at most three entries of at most 280 characters each, such as ["tried X: Y failed because Z"]' }
-    }
-    const trimmed = e.dead_ends.map(one => one.trim()).filter(Boolean)
-    if (trimmed.length > HANDOVER_DEAD_ENDS || trimmed.some(one => one.length > HANDOVER_DEAD_END_CHARS)) {
-      return { deny: 'dead_ends is at most three entries of at most 280 characters each, such as ["tried X: Y failed because Z"]' }
-    }
-    handoverDeadEnds = trimmed
-  }
+  const deadEnds = action === 'handover' && e.dead_ends !== undefined ? deadEndsOf(e.dead_ends) : undefined
+  if (deadEnds && 'deny' in deadEnds) return deadEnds
   // What each writing action reads on stdin: a verdict its fields as one JSON object, a post or a READY its text.
   const STDIN_OF: Readonly<Record<string, () => string>> = {
     verdict: () => JSON.stringify({ ...Object.fromEntries(VERDICT_FIELDS.filter(field => e[field] !== undefined).map(field => [field, e[field]])), ...(text && { note: text }) }),
     post: () => text,
     ready: () => text,
-    handover: () => JSON.stringify(handoverDeadEnds === undefined ? {} : { dead_ends: handoverDeadEnds }),
+    handover: () => JSON.stringify(deadEnds ?? {}),
   }
   const stdin = STDIN_OF[action]?.()
   const answer = await boardAnswer($, dir, args, stdin, e, () => void refresh($))
@@ -5528,6 +5592,14 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
   // Any other action ended the turn's reads alone where the board tool's hook took the call.
   if (BOARD_READS.includes(action) && 'result' in answer) readBoardIn(e.agentId)
   return answer
+}
+
+/** A handover's dead ends as the board takes them, or why it would not. */
+function deadEndsOf(given: unknown): { readonly dead_ends: readonly string[] } | { readonly deny: string } {
+  const refused = { deny: 'dead_ends is at most three entries of at most 280 characters each, such as ["tried X: Y failed because Z"]' }
+  if (!Array.isArray(given) || !given.every((one): one is string => typeof one === 'string')) return refused
+  const trimmed = given.map(one => one.trim()).filter(Boolean)
+  return trimmed.length > HANDOVER_DEAD_ENDS || trimmed.some(one => one.length > HANDOVER_DEAD_END_CHARS) ? refused : { dead_ends: trimmed }
 }
 
 // ITEMS when ON is truthy, else none: one place for the optional arguments of a board command.
@@ -5644,6 +5716,9 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   }
   const grantAsked = action === 'grant' ? questionArgs(e) : []
   if ('deny' in grantAsked) return grantAsked
+  const deadEnds = action === 'handover' && e.dead_ends !== undefined ? deadEndsOf(e.dead_ends) : undefined
+  if (deadEnds && 'deny' in deadEnds) return deadEnds
+  if (deadEnds && name !== COORDINATOR) return { deny: 'dead_ends are what you tried yourself: they go with name "coordinator" alone.' }
   const page = e.agentId === undefined ? PAGE : ROLE_PAGE
   const args = ((): string[] => {
     switch (action) {
@@ -5675,7 +5750,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
   // A write the board refused (an error exit) applied nothing: the user's word is kept for the retry.
   const done = await pauseAware($, [call], undefined, async () => {
     const postText = action === 'post' ? text : undefined
-    const answer = await boardAnswer($, dir, args, action === 'handover' ? '{}' : postText, e, () => void refresh($), page)
+    const answer = await boardAnswer($, dir, args, action === 'handover' ? JSON.stringify(deadEnds ?? {}) : postText, e, () => void refresh($), page)
     // A whole-board show cut to its newest page printed none of the older posts: they are not marked as seen.
     // Nor is a read that stopped at a page with more to come the end of what the coordinator is owed.
     const isCut = 'result' in answer && (answer.result.startsWith('Earlier posts are left out') || /^\d+ more post\(s\) remain\./m.test(answer.result))
@@ -7168,6 +7243,11 @@ export const register: Register = on => {
           }
         }
       }
+      const ending = ownedRoster
+      if (sEpoch === sessionEpoch && !isEnding && e.agentId !== undefined && ending && actsAsCoordinator(e) && ending.members[COORDINATOR]?.handing && e.answer.trim()) {
+        // Kept before the board is told the turn is over: the record its successor is started on takes them in then.
+        await boardCommand($, ending.dir, ['event', 'turn-end', JSON.stringify({ member: COORDINATOR, kept: head(clean(e.answer).trim(), ROLE_WORDS) })]).catch(() => undefined)
+      }
       const owner = turnRuns.get(e.turnId) ?? pinnedAt
       if (sEpoch === sessionEpoch && !isEnding && rGen === generation && e.agentId !== undefined &&
           (typeof owner === 'string' || owner === rGen)) {
@@ -7411,7 +7491,7 @@ export const register: Register = on => {
     // Another agent coordinates: how its own turn ended, or a former one's, is no turn of the leader's. Its words are
     // kept in the run's log, where its successor's handoff record reads them.
     const roleRun = ownedRoster
-    if (from !== undefined && roleRun && !roleRun.closed && (actsAsCoordinator({ agentId: from }) || lostRole(roleRun, [from, teammates.get(from)]))) {
+    if (from !== undefined && roleRun && (actsAsCoordinator({ agentId: from }) || lostRole(roleRun, [from, teammates.get(from)]))) {
       const said = origin === 'peer' ? unframed(HANDBACK.exec(e.text)?.[2] ?? '').trim() : ''
       logEvent($, roleRun.dir, 'turn-end', { member: COORDINATOR, origin, outcome: 'dropped: the coordinator\'s own turn', dropped: true, ...(said && { kept: head(clean(said), ROLE_WORDS) }) })
       return dropped({ drop: 'Swarm: the coordinator\'s turn ended. What needs you comes as a notice of its own.' })

@@ -19,7 +19,7 @@ EVENTS_FILE = "events.jsonl"
 # Commands polled or run many times a second by the pane, and the ones that record their own, richer event.
 UNLOGGED = {"tail", "wake", "show", "status", "plan", "attention", "account", "event", "locate", "agent-run", "restore"}
 # Their arguments are binding keys, claim tokens and agent addresses: the command is logged, its arguments are not.
-UNLOGGED_ARGS = {"bind", "adopt", "claim", "unclaim", "woke", "rearm", "started", "revoke"}
+UNLOGGED_ARGS = {"bind", "adopt", "claim", "unclaim", "woke", "rearm", "started", "revoke", "handing"}
 
 
 def event(d, kind, /, **fields):

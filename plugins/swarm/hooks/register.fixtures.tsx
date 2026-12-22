@@ -757,8 +757,16 @@ export async function ledRun($: Engine, on: On, entry: Record<string, unknown> =
     if (action === 'started' && args[0] === 'coordinator') {
       if (isRefusing.started) return { value: { exitCode: 1, stdout: '', stderr: 'no', isStdoutTruncated: false, isStderrTruncated: false } }
       delete lease.revoked
+      delete lease.handing
+      delete lease.held
       lease.id = args[1]
     }
+    if (action === 'handing') lease.handing = 'asked'
+    if (action === 'handover' && args[0] === 'coordinator') {
+      lease.handing = 'filed'
+      return engine.answer(`${OWNED}/handovers/coordinator-1.json`)
+    }
+    if (action === 'revoke' && lease.id !== args[0]) lease.revoked = args[1]
     if (action === 'revoke' && lease.id === args[0]) {
       reach.promptsAtRevoke = engine.seen.prompts.length
       delete lease.id
@@ -766,6 +774,7 @@ export async function ledRun($: Engine, on: On, entry: Record<string, unknown> =
       delete lease.wake_claim
       Object.assign(lease, { former: [...(lease.former as string[] | undefined ?? []), args[0]], revoked: args[1] })
     }
+    if (action === 'revoke' && args[1] === 'rollover' && lease.handing === 'filed') return engine.answer(`${OWNED}/handovers/coordinator-1.json\n`)
     return engine.answer(stdout)
   })
   on('agent.list', () => ({ value: agents as never }))

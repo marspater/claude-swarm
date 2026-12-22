@@ -4,6 +4,8 @@ from .roster import AGENT_STATE, policy_of
 
 # Why a lease ended: its agent could not be reached, it hands over to a successor, or that successor did not start.
 UNREACHABLE, ROLLOVER, START_FAILED = REVOKED = ("unreachable", "rollover", "start-failed")
+# How far a holder's handoff is (`handing`): asked for its record, or filed it. Gone with the lease its successor takes.
+ASKED, FILED = "asked", "filed"
 
 
 def led_by_agent(state: dict) -> bool:
@@ -27,9 +29,20 @@ def take(state: dict, address: str, expected: str) -> bool:
         return False
     if entry.get("id", "") != expected or entry.get("id"):
         raise ValueError("another agent holds the coordinator's role: it is revoked first")
-    for key in (*AGENT_STATE, "revoked"):
+    for key in (*AGENT_STATE, "revoked", "handing", "dead_ends"):
         entry.pop(key, None)
     entry["id"] = address
+    return True
+
+
+def ask_record(state: dict, address: str) -> bool:
+    """Marks that the holder at ADDRESS is asked for its handoff record. False when it was before: it is asked once."""
+    entry = state["members"][COORDINATOR]
+    if not address or entry.get("id") != address:
+        raise ValueError("that agent does not hold the coordinator's role")
+    if entry.get("handing"):
+        return False
+    entry["handing"] = ASKED
     return True
 
 

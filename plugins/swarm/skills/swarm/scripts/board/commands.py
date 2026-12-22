@@ -38,6 +38,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py .swarm locate KEY NAME [HINT]      find the one open run that has member NAME without binding it
        board.py .swarm agent-run KEY ID [ADDRESS]  find the run owning agent ID, or the address it was started under
        board.py DIR started NAME ID EXPECTED [isolated=0|1]  record a started agent's ID if it matches EXPECTED
+       board.py DIR handing ID                    mark that the coordinator's agent ID was asked for its handoff record: the hooks' own, with coordinator=agent
        board.py DIR revoke ID WHY                 take the coordinator's role from agent ID (unreachable, rollover or start-failed): the hooks' own, with coordinator=agent
        board.py DIR close [--partial=REASON]      mark the run finished; --partial ends it with a scope left unfinished at the context ceiling
        board.py DIR kill [REASON]                 end the run now, whatever its state: retire every member, close it, post SHUTDOWN
@@ -105,13 +106,13 @@ from .commits import (
     INTEGRATION, branch_starts, carried, changed_files, checkout_start, foreign_unpassed, fresh, is_ancestor, lineage,
     lineage_commits, own_range, predecessor_work, project_base, repeats_work, run_start, work_apart,
 )
-from .handover import HANDOVER_USAGE, START_FROM, handover_cause, handover_due, land_milestone, write_handover
+from .handover import HANDOVER_USAGE, START_FROM, close_record, handover_cause, handover_due, land_milestone, write_handover
 from .journal import (
     BIND_KEY, COMMIT, COORDINATOR, EVENTS_FILE, LEAD, LOCK_FILE, OWED_WAIT_S, RUN_NAME, SWARM_DIR, UNLOGGED,
     VERIFICATION_FILE, append_post, binding_file, event, events_of, load_state, lock_flag, logged_args, private,
     saved_runs, wait_for_gate,
 )
-from .lease import UNREACHABLE, leads, led_by_agent, revoke, take
+from .lease import FILED, ROLLOVER, UNREACHABLE, ask_record, leads, led_by_agent, revoke, take
 from .metrics import advisor_lines, closeout, compaction_lines, model_lines, refusal_lines, stats
 from .posts import (
     ANSWERS, BRIEF_FLAG, CAUSES, KIND_WORDS, NEEDS_FLAG, OUTCOMES, REQUEST, SEE_POST, answered, brief_target,
@@ -144,7 +145,7 @@ from .wakes import WAKE_ATTEMPTS, WAKE_LEASE_SECONDS, ignored, unwoken_of
 
 ARG_COUNTS = {
     "init": (1, None), "restore": (1, 1), "adopt": (2, None), "locate": (2, None),
-    "agent-run": (2, 3), "started": (3, 4), "revoke": (2, 2), "member": (1, None),
+    "agent-run": (2, 3), "started": (3, 4), "revoke": (2, 2), "handing": (1, 1), "member": (1, None),
     "limit": (0, None), "dispatch": (0, 1), "plan": (0, 0), "attention": (0, 1), "retry": (1, 1),
     "replace": (2, None), "post": (1, None), "verdict": (1, None), "ready": (1, None), "revise": (1, None),
     "confirm": (1, 2), "read": (1, 6), "show": (0, 2), "wake": (0, 0),
@@ -853,7 +854,7 @@ def main(argv):
         members = state["members"]
         budget, total = budget_usage(state)
         over_budget = bool(budget and total >= budget)
-        if state.get("closed") and cmd in {"member", "started", "revoke", "replace", "post", "verdict", "limit", "retry", "pause", "resume", "handover", "milestone", "grant", "approve"}:
+        if state.get("closed") and cmd in {"member", "started", "revoke", "handing", "replace", "post", "verdict", "limit", "retry", "pause", "resume", "handover", "milestone", "grant", "approve"}:
             sys.exit("the run is closed")
 
         def unread(name):
@@ -2004,6 +2005,13 @@ def main(argv):
             if revoke(state, args[0], args[1]):
                 save(d, state)
                 event(d, "transition", what="coordinator-revoked", why=args[1])
+            if args[1] == ROLLOVER:  # the handoff record its successor is started on, asked again after a reload too
+                print(close_record(d, state))
+
+        elif cmd == "handing":  # the hooks' own: the coordinator's agent is asked for its record, once
+            if ask_record(state, args[0]):
+                save(d, state)
+                event(d, "transition", what="coordinator-handing", held=members[COORDINATOR].get("held"))
 
         elif cmd == "member":
             name = args[0].lstrip("@").lower()
@@ -2614,10 +2622,12 @@ def main(argv):
             print("delivery to @%s will be tried again" % name)
 
         elif cmd == "handover":
-            if policy_of(state)["handover"] != "on":
-                sys.exit("handover records are off for this run: limit handover=on")
             target = known(args[0])
-            if target == COORDINATOR:
+            # An agent that coordinates leaves its successor a record whatever the key says, which is about the members'.
+            is_role = target == COORDINATOR and led_by_agent(state) and bool(members[COORDINATOR].get("id"))
+            if policy_of(state)["handover"] != "on" and not is_role:
+                sys.exit("handover records are off for this run: limit handover=on")
+            if target == COORDINATOR and not is_role:
                 sys.exit("handover takes a member name, not coordinator")
             fcntl.flock(lock, fcntl.LOCK_UN)
             raw_in = sys.stdin.read().strip()
@@ -2627,7 +2637,7 @@ def main(argv):
                 sys.exit("the run is closed")
             if target not in members:
                 sys.exit("unknown member @%s" % target)
-            if policy_of(state)["handover"] != "on":
+            if policy_of(state)["handover"] != "on" and not is_role:
                 sys.exit("handover records are off for this run: limit handover=on")
             if raw_in:
                 try:
@@ -2648,10 +2658,12 @@ def main(argv):
                     ]
             meta = {}
             try:
-                write_handover(d, state, posts, target, "request", out=meta)
+                write_handover(d, state, posts, target, "restart" if is_role else "request", out=meta)
             except OSError as err:
                 save(d, state)
                 sys.exit("could not write the handover record: %s" % err)
+            if is_role and members[COORDINATOR].get("handing"):
+                members[COORDINATOR]["handing"] = FILED
             save(d, state)
             print(meta["path"])
 

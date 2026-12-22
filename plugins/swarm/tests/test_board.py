@@ -11240,7 +11240,7 @@ class M3BoardTests(unittest.TestCase):
         # What a turn reads and decides nothing on (DECIDED_ACTIONS' own comment), and the calls no coordinator turn makes:
         # the hooks' and the pane's own bookkeeping, and a member's own report.
         read_only = {"read", "show", "status", "plan", "attention", "tail", "wake", "locate", "restore", "agent-run"}
-        not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "revoke", "ready", "revise", "verdict",
+        not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "revoke", "handing", "ready", "revise", "verdict",
                       "sync", "adopt", "approve"}
         actions = set(board_module().ARG_COUNTS)
         groups = {"decided": decided, "relayed": relayed, "read_only": read_only, "not_a_turn": not_a_turn}
@@ -12966,6 +12966,36 @@ class AgentCoordinator(unittest.TestCase):
         session = self._fresh()
         run(session, "post", "coordinator", "--no-ask", stdin="on my own")
         assert run(session, "claim", "coordinator", "", "1") == ""  # the conversation itself is claimed for by nobody
+
+    def test_a_coordinator_is_asked_once_for_the_record_its_successor_starts_on(self):
+        d = self._team()
+        self._refused("does not hold the coordinator's role", d, "handing", "agent-parser")
+        for _ in range(2):  # asked twice changes nothing
+            run(d, "handing", "agent-c1")
+            assert saved(d)["members"]["coordinator"]["handing"] == "asked"
+        run(d, "event", "turn-end", json.dumps({"member": "coordinator", "kept": "An earlier turn."}))
+        path = run(d, "handover", "coordinator", stdin=json.dumps({"dead_ends": ["pinned the grammar: two dialects"]})).strip()
+        run(d, "event", "turn-end", json.dumps({"member": "coordinator", "kept": "Next is the lexer."}))
+        assert saved(d)["members"]["coordinator"]["handing"] == "filed"
+        assert run(d, "revoke", "agent-c1", "rollover").strip() == path
+        assert run(d, "revoke", "agent-c1", "rollover").strip() == path  # and again, for hooks that were reloaded between
+        with open(path, encoding="utf-8") as f:
+            record = json.load(f)
+        assert (record["reason"], record["dead_ends"], record["closing_words"]) == (
+            "restart", ["pinned the grammar: two dialects"], ["Next is the lexer."]), record
+        run(d, "started", "coordinator", "agent-c2", "")
+        assert not {"handing", "revoked", "dead_ends", "held"} & set(saved(d)["members"]["coordinator"])
+        run(d, "handing", "agent-c2")  # this one files nothing, and its successor starts all the same
+        assert run(d, "revoke", "agent-c2", "rollover").strip() == ""
+        run(d, "started", "coordinator", "agent-c3", "")
+
+    def test_only_an_agent_that_coordinates_files_a_record_of_its_own(self):
+        session = self._fresh("handover=on")
+        self._refused("takes a member name", session, "handover", "coordinator", stdin="")
+        d = self._fresh("coordinator=agent", "handover=off")
+        self._refused("handover records are off", d, "handover", "coordinator", stdin="")  # nobody holds the role yet
+        run(d, "started", "coordinator", "agent-c1", "")
+        assert run(d, "handover", "coordinator", stdin="").strip().endswith("coordinator-1.json")
 
     def test_a_revoked_agent_never_coordinates_again_and_stays_known(self):
         d = self._team()

@@ -1017,13 +1017,13 @@ export function mayLimit(command: string): boolean {
     hasHiddenBoardLimit(command) || hasHiddenBoardMilestone(command) || boardCalls(command).some(call => call.action === 'limit' || call.action === 'milestone')
 }
 
-// The words revoke or started alone. Matches "board.py /r revoke a b"; rejects "revoked" and "restarted".
-// https://regex101.com/?flavor=javascript&regex=%5Cb%28%3F%3Arevoke%7Cstarted%29%5Cb&flags=g&testString=board.py%20%2Fr%20revoke%20a%20b%0Arevoked%0Arestarted
-const ROLE_WORD = /\b(?:revoke|started)\b/
-/** Whether a command records who coordinates the run (`revoke`, `started coordinator`), or may, hidden: the hooks' own. */
+// The words revoke, handing or started alone. Matches "board.py /r revoke a b"; rejects "revoked" and "restarted".
+// https://regex101.com/?flavor=javascript&regex=%5Cb%28%3F%3Arevoke%7Chanding%7Cstarted%29%5Cb&flags=g&testString=board.py%20%2Fr%20revoke%20a%20b%0Arevoked%0Arestarted
+const ROLE_WORD = /\b(?:revoke|handing|started)\b/
+/** Whether a command records who coordinates the run (`revoke`, `handing`, `started coordinator`), or may, hidden: the hooks' own. */
 export function runsRoleChange(command: string): boolean {
-  return ['revoke', 'started'].some(action => hasHiddenBoardAction(command, action, ROLE_WORD)) ||
-    boardCalls(command).some(call => call.action === 'revoke' || (call.action === 'started' && call.subarg === 'coordinator'))
+  return ['revoke', 'handing', 'started'].some(action => hasHiddenBoardAction(command, action, ROLE_WORD)) ||
+    boardCalls(command).some(call => call.action === 'revoke' || call.action === 'handing' || (call.action === 'started' && call.subarg === 'coordinator'))
 }
 
 /**
