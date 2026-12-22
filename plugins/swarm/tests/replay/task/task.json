@@ -1,0 +1,7 @@
+{
+  "acceptance": {
+    "command": ["python3", "-m", "unittest", "discover", "-q"],
+    "files": ["test_stats.py"],
+    "timeout": 60
+  }
+}

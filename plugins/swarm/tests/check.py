@@ -46,7 +46,7 @@ RULES = (
     (r"tests/test_board\.py$", ("board",)),
     (r"tests/test_verify\.py$", ("verify",)),
     (r"tests/parity\.json$", ("parity", "units")),
-    (r"tests/replay/", ("replay",)),  # the Phase 4 harness: its own suite, seconds long, no host binary
+    (r"tests/replay/", ("replay",)),  # the Phase 4 harness: its own suite, about a minute, no host binary
     (r"skills/swarm/scripts/.*\.py$", ("board", "verify")),
     (r"hooks/(?:units|advisor|phases|handback)\.test\.ts$|hooks/graph\.test\.tsx$", ("types", "units")),
     (r"hooks/register[\w.-]*\.test\.tsx$", ("types", "host", "validate")),  # validate type-checks test files too
