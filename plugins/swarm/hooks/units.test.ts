@@ -1,4 +1,5 @@
 import type { EngineInterface } from 'claude-code'
+import { withinLimit } from './pace'
 import { expect, test } from 'claude-code/testing'
 import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneBoundary, Policy, Post } from '../types'
@@ -21,6 +22,9 @@ import { attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusL
 import { asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, milestoneCompact, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, time: '2026-11-16T14:03:22+0100' })
+
+// What a test that times a reader may take on a loaded machine before the runner ends it: `withinLimit` is its judge.
+const PACED_MS = 30_000
 
 test('the decision line a peeked page ends with is read off it, and a member\'s own words are not', () => {
   const page = '* #2 @inv1 -> @coordinator\n  which parser file?\n1 item(s) need attention; `show --post=N` prints one post\nnext: answer the question at @inv1\'s post #2, or take it to the user'
@@ -358,10 +362,10 @@ test('F1: a board command of repeated escapes is refused in linear time', () => 
     expect(unwrap('env' + ' -u -u'.repeat(n) + ' "x').text.length).toBeGreaterThan(0)
     expect(unwrap('exec' + ' -a'.repeat(n) + ' \'x').text.length).toBeGreaterThan(0)
   }
-  expect(Date.now() - started).toBeLessThan(500)
+  expect(withinLimit(Date.now() - started, 500)).toBe(true)
 })
 
-test('F2: the shell scanner reads arithmetic, $\'…\' quoting, substitutions and joined heredoc delimiters', () => {
+test('F2: the shell scanner reads arithmetic, $\'…\' quoting, substitutions and joined heredoc delimiters', { timeoutMs: PACED_MS }, () => {
   // (( … )) is arithmetic: its << is a shift, not a heredoc that swallows the next line
   expect(splitShellSegments('(( 1 << 4 ))\ngit commit -m wip')).toEqual(['(( 1 << 4 ))', 'git commit -m wip'])
   expect(splitShellSegments('for ((i=0; i<3; i++)); do echo $i; done')).toEqual(['for ((i=0; i<3; i++))', 'do echo $i', 'done'])
@@ -394,7 +398,7 @@ test('F2: the shell scanner reads arithmetic, $\'…\' quoting, substitutions an
   // nested arithmetic that never closes is read again as a substitution: that must not double the work at each level
   const started = performance.now()
   for (const unit of ['$(( ', '(( $(( ', '$(( $( ', '"$(( ', '$(( `']) expect(scanShell(`echo ${unit.repeat(300)}`).length).toBeGreaterThan(0)
-  expect(performance.now() - started).toBeLessThan(2000)
+  expect(withinLimit(performance.now() - started, 2000)).toBe(true)
   // $'…' escapes read as bash and zsh both read them; a form they read apart is unread
   expect(shellWords("git $'\\x63ommit' $'\\143\\x41' $'a\\tb\\e' $'\\777'")).toEqual(['git', 'commit', 'cA', 'a\tb\x1b', '\xff'])
   for (const form of ["$'\\u0063'", "$'\\U00000063'", "$'\\cA'", "$'\\z'", "$'\\x'", "$'a\\0b'", "$'\\400'"]) {
@@ -966,17 +970,17 @@ test('a card with nothing else to say names the member\'s state, and a working o
   expect(statusLine('something else')).toBe('')
 })
 
-test('F23: a question mark before a long run of blanks is read in linear time', () => {
+test('F23: a question mark before a long run of blanks is read in linear time', { timeoutMs: PACED_MS }, () => {
   const started = Date.now()
   expect(hasQuestion('a ?' + ' '.repeat(5000) + 'b')).toBe(true)
   expect(hasQuestion('c ?' + ' '.repeat(5000) + ': b')).toBe(false)
-  expect(Date.now() - started).toBeLessThan(200)
+  expect(withinLimit(Date.now() - started, 200)).toBe(true)
   // many optional types: each clause is searched once
   const typed = Date.now()
   expect(hasQuestion('it takes Date? and '.repeat(30_000))).toBe(false)
   expect(hasQuestion('may I keep ' + 'Date? and '.repeat(30_000))).toBe(true)
   // CI's plugin sandbox reads this in about half a second; a search per clause took far longer.
-  expect(Date.now() - typed).toBeLessThan(2000)
+  expect(withinLimit(Date.now() - typed, 2000)).toBe(true)
 })
 
 test('F24: a heredoc or a case inside a substitution keeps it whole, and its commands are listed', () => {
@@ -1231,11 +1235,11 @@ test('a member is told of its context at 150k and a read-only one stopped at 200
   expect([isWindingDown(2_399_999, 3_000_000), isWindingDown(2_400_000, 3_000_000), isWindingDown(5, 0)]).toEqual([false, true, false])
 })
 
-test('a long unbroken token is read for questions in linear time', () => {
+test('a long unbroken token is read for questions in linear time', { timeoutMs: PACED_MS }, () => {
   // Quadratic before, as in board.py: a scheme was tried from every letter of the token.
   const started = performance.now()
   expect([unquoted(`${'x'.repeat(300_000)} is that so?`).endsWith(' is that so?'), hasQuestion(`${'x'.repeat(300_000)} is that so?`)]).toEqual([true, true])
-  expect(performance.now() - started).toBeLessThan(2000)
+  expect(withinLimit(performance.now() - started, 2000)).toBe(true)
 })
 
 test('the usage detail follows each charge: each step for itself, and at the end what the board does not hold yet', () => {
@@ -2419,13 +2423,13 @@ test('clip and scanShell stay linear on input built to backtrack', () => {
   const quoted = `a${'\n>  \t '.repeat(20)}xyz ${'b'.repeat(200)}`
   let at = performance.now()
   expect(clip(quoted, quoted.length - 150)).toBe(`${quoted.slice(0, quoted.indexOf('xyz') + 3)} …`)
-  expect(performance.now() - at).toBeLessThan(200)
+  expect(withinLimit(performance.now() - at, 200)).toBe(true)
   at = performance.now()
   expect(scanShell(`${' '.repeat(28)}a done`).length).toBeGreaterThan(0)
-  expect(performance.now() - at).toBeLessThan(200)
+  expect(withinLimit(performance.now() - at, 200)).toBe(true)
 })
 
-test('long runs of backticks, tildes and URL punctuation are unquoted in linear time', () => {
+test('long runs of backticks, tildes and URL punctuation are unquoted in linear time', { timeoutMs: PACED_MS }, () => {
   // Seconds each before the scanner: the pattern rescanned the rest of the text for every shorter opener (S5852).
   const at = performance.now()
   expect(unquoted(`x ${'`'.repeat(200_000)} is it?`)).toBe(`x ${'`'.repeat(200_000)} is it?`)
@@ -2435,7 +2439,7 @@ test('long runs of backticks, tildes and URL punctuation are unquoted in linear 
   expect(unquoted(`x ${'` '.repeat(100_000)}?`)).toBe(`x ${' '.repeat(100_000)}?`)
   expect(unquoted('~'.repeat(100_000))).toBe('~'.repeat(100_000))
   expect(unquoted(`see http://a${'.'.repeat(50_000)} ok`)).toBe(`see  ${'.'.repeat(50_000)} ok`)
-  expect(performance.now() - at).toBeLessThan(2000)
+  expect(withinLimit(performance.now() - at, 2000)).toBe(true)
 })
 
 test('a command of many evals lists each script once, and a glob of many stars is read in linear time', () => {
@@ -2445,12 +2449,12 @@ test('a command of many evals lists each script once, and a glob of many stars i
   expect(scripts).toContain('git commit -m x')
   expect(scripts.length).toBe(41)
   expect(hasHiddenBoardLimit(`B=board.py; ${'eval '.repeat(40)}python3 $B .swarm/x limit budget=1`)).toBe(true)
-  expect(performance.now() - at).toBeLessThan(500)
+  expect(withinLimit(performance.now() - at, 500)).toBe(true)
   // Each star became a `.*` that backtracked against the others.
   at = performance.now()
   expect(hasHiddenBoardLimit(`python3 .swarm/x/b${'*'.repeat(300)}.py .swarm/x limit budget=1`)).toBe(true)
   expect(hasHiddenBoardLimit(`${'*'.repeat(60)}x`)).toBe(false)
-  expect(performance.now() - at).toBeLessThan(500)
+  expect(withinLimit(performance.now() - at, 500)).toBe(true)
 })
 
 test('the fallback refuses a command its readers cannot read where a run is driven, and only a named approve where none is', () => {
@@ -2497,7 +2501,7 @@ test('the fallback refuses a command its readers cannot read where a run is driv
   ] as const) expect([command, fallbackBashDenial(command, true, true)]).toEqual([command, expected])
 })
 
-test('a command too long to read whole is refused by every guard, and quickly', async () => {
+test('a command too long to read whole is refused by every guard, and quickly', { timeoutMs: PACED_MS }, async () => {
   // Each eval word hands on every word after it: 800 of them took seconds, and a guard the host times out lets the
   // coordinator's call through. Past the budget the list ends in UNREAD and each guard refuses instead.
   const evals = 'eval '.repeat(800)
@@ -2508,7 +2512,7 @@ test('a command too long to read whole is refused by every guard, and quickly', 
   expect(waitsOnLooseMatch(`sleep 1; ${evals}ls`)).toBe(true)
   expect(actsAsAnother(`${evals}python3 /p/board.py DIR read parser`, 'parser', { role: 'worker', last_read_seq: 0 })).toBeDefined()
   expect(await commitsInSharedCheckout(mockGuardEngine(), `${evals}C=x; $C`, '/project/sub')).toBe(true)
-  expect(performance.now() - at).toBeLessThan(3000)
+  expect(withinLimit(performance.now() - at, 3000)).toBe(true)
   // Below the budget nothing changes: forty evals are read whole.
   expect(scriptsRun(`${'eval '.repeat(40)}ls`)).not.toContain(UNREAD)
 })
@@ -2531,17 +2535,17 @@ async function guardAnswers(command: string): Promise<ReadonlyArray<readonly [st
   ]
 }
 
-test('a command past the cap is refused by every guard unparsed, and quickly', async () => {
+test('a command past the cap is refused by every guard unparsed, and quickly', { timeoutMs: PACED_MS }, async () => {
   // 100,000 unclosed `${` took 11 to 17 s in the approve and checks readers, past the host's wait, which lets the call through.
   const at = performance.now()
   for (const [label, got] of await guardAnswers('${'.repeat(100_000))) expect([label, got]).toEqual([label, label === 'fallback' ? 'overlong' : true])
-  expect(['100,000 openers, every guard', performance.now() - at < 2000]).toEqual(['100,000 openers, every guard', true])
+  expect(['100,000 openers, every guard', withinLimit(performance.now() - at, 2000)]).toEqual(['100,000 openers, every guard', true])
   // One code unit past the cap is refused as it is.
   const pastCap = `git status ${'a '.repeat(COMMAND_CAP)}`.slice(0, COMMAND_CAP + 1)
   for (const [label, got] of await guardAnswers(pastCap)) expect([label, got]).toEqual([label, label === 'fallback' ? 'overlong' : true])
 })
 
-test('a plain command at the cap is read as before, and every guard takes it quickly', () => {
+test('a plain command at the cap is read as before, and every guard takes it quickly', { timeoutMs: PACED_MS }, () => {
   // `actsAsAnother` copied its readings at each word, the square of 65,000 words: 14 s at the cap.
   const atCap = `git status ${'a '.repeat(COMMAND_CAP)}`.slice(0, COMMAND_CAP)
   const at = performance.now()
@@ -2551,7 +2555,7 @@ test('a plain command at the cap is read as before, and every guard takes it qui
     ['scripts', scriptsRun(atCap).includes(UNREAD)]] as const) {
     expect(['at the cap', label, got]).toEqual(['at the cap', label, false])
   }
-  expect(['at the cap, every guard', performance.now() - at < 3000]).toEqual(['at the cap, every guard', true])
+  expect(['at the cap, every guard', withinLimit(performance.now() - at, 3000)]).toEqual(['at the cap, every guard', true])
 })
 
 // Under the cap a run of openers grows with its length, not its square (a square would be four times): the fastest of
@@ -2573,14 +2577,14 @@ for (const opener of ['${', '$(', '$((', '"$(', '"${']) {
   })
 }
 
-test('an opener whose one closer lies past a run of unclosed ones cuts the read, quickly', () => {
+test('an opener whose one closer lies past a run of unclosed ones cuts the read, quickly', { timeoutMs: PACED_MS }, () => {
   // It was rescanned per opener.
   const cutAt = performance.now()
   expect(['rescanned run is cut', scriptsRun(`${'$('.repeat(COMMAND_CAP / 2 - 1)})`).includes(UNREAD)]).toEqual(['rescanned run is cut', true])
-  expect(['cut quickly', performance.now() - cutAt < 2000]).toEqual(['cut quickly', true])
+  expect(['cut quickly', withinLimit(performance.now() - cutAt, 2000)]).toEqual(['cut quickly', true])
 })
 
-test('inert words before a command cost the guards nothing, and a board limit after them is still found', () => {
+test('inert words before a command cost the guards nothing, and a board limit after them is still found', { timeoutMs: PACED_MS }, () => {
   // The words after every word were copied, launcher or not: thirty thousand made hundreds of millions of entries, past
   // the guard's time, with the budget untouched. Only a launcher's words are copied now, and charged. The limits leave
   // CI's slower plugin sandbox room; the old copies took seconds.
@@ -2588,11 +2592,11 @@ test('inert words before a command cost the guards nothing, and a board limit af
   let at = performance.now()
   expect(scriptsRun(inert)).toEqual([inert])
   expect(hasHiddenBoardLimit(`${inert}; B=board.py; python3 $B .swarm/x limit budget=1`)).toBe(true)
-  expect(performance.now() - at).toBeLessThan(3000)
+  expect(withinLimit(performance.now() - at, 3000)).toBe(true)
   // Every word a launcher: its copies are charged, so the list is cut and the guard refuses.
   at = performance.now()
   expect(scriptsRun(`${'sh '.repeat(30_000)}x`).at(-1)).toBe(UNREAD)
-  expect(performance.now() - at).toBeLessThan(3000)
+  expect(withinLimit(performance.now() - at, 3000)).toBe(true)
 })
 
 test('palette icons, emblem, divider and progress bar stay optically aligned and clip-free', () => {

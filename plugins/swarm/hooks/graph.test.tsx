@@ -465,7 +465,9 @@ test('hiding inactive workers dynamically re-layouts visible members symmetrical
   expect(rightWorkers.length).toBeGreaterThanOrEqual(2)
 })
 
-test('large active swarms (N=15 and N=24) with dense hub, mutual, and peer edges route cleanly without overlap or clipping', async () => {
+// Two dense layouts: about two seconds alone, past the runner's five beside the other test files on a busy machine.
+const DENSE_LAYOUTS_MS = 30_000
+test('large active swarms (N=15 and N=24) with dense hub, mutual, and peer edges route cleanly without overlap or clipping', { timeoutMs: DENSE_LAYOUTS_MS }, async () => {
   const baseMember = { id: undefined, profile: undefined, model: '', effort: '', depends: [], owns: '', detail: '', unread: 0, posts: 1 }
   for (const n of [15, 24]) {
     const workers = Array.from({ length: n - 1 }, (_, i) => `worker-${String(i + 1).padStart(2, '0')}`)
