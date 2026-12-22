@@ -4,7 +4,7 @@ import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Reg
 
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
-import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
+import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
@@ -12,7 +12,7 @@ import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, L
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
-import { COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, lostRole, openAsks, reachOf, successorPrompt } from './lease'
+import { COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, lostRole, openAsks, reachOf, successorPrompt } from './lease'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
@@ -4849,12 +4849,15 @@ const COORDINATOR_BASH_UNCHECKED = `Swarm could not check this command against t
 
 const FALLBACK_DENIALS: Readonly<Record<FallbackDenial, string>> = { limit: BUDGET_NEEDS_PLAIN_ARGS, checks: VERIFY_CHECKS_DENIAL, approve: APPROVE_DENIAL, overlong: OVERLONG_DENIAL }
 
-/** Whether a Bash command changes who coordinates, or is this conversation's and does what its agent coordinator does. A reader that throws refuses. */
-function deniesRole(e: Caller, command: string): boolean {
+/** Why a Bash command is refused in a run an agent coordinates: it changes who coordinates, is this conversation's and does what the agent does, or is the agent's and posts as another. A reader that throws refuses. */
+function roleDenial(e: Caller, command: string): string | undefined {
   try {
-    return runsRoleChange(command) || (isLeading(e) && runsEngineBeyond(command, leaderMayRun))
+    if (isLeading(e)) return runsRoleChange(command) || runsEngineBeyond(command, leaderMayRun) ? LEADER_DENIAL : undefined
+    if (runsRoleChange(command)) return ROLE_COMMANDS_DENIAL
+    // The leader's word wakes the coordinator past every policy key and is its successor's charter: no agent writes it.
+    return e.agentId !== undefined && actsAsCoordinator(e) && postsAsOther(command, COORDINATOR) ? POSTS_AS_ITSELF : undefined
   } catch {
-    return true
+    return isLeading(e) ? LEADER_DENIAL : ROLE_COMMANDS_DENIAL
   }
 }
 
@@ -4864,7 +4867,8 @@ function toolCallFallbackDeny(
   const memberId = memberIdOf(e)
   if (e.tool === 'Bash') {
     const command = String(e.command)
-    if (isAgentLed(ownedRoster) && deniesRole(e, command)) return { deny: isLeading(e) ? LEADER_DENIAL : ROLE_COMMANDS_DENIAL }
+    const role = isAgentLed(ownedRoster) ? roleDenial(e, command) : undefined
+    if (role) return { deny: role }
     // A conversation with no run has no limit to set and no checks to run by hand: the main path refuses neither
     // there, so its fallback does not. `approve` is refused to everyone.
     const denial = fallbackBashDenial(String(e.command), Boolean(isRestoreOwed || closedRun || ownedPath), memberId === undefined)
@@ -5729,7 +5733,7 @@ async function coordinatorBoard($: EngineInterface, e: BoardInput) {
       case 'milestone': return isMilestoneNext ? [action, '--next'] : [action, name, ...when(needsRaise, '--raise'), ...options]
       case 'grant': return [action, name, `paths=${e.paths!.trim()}`, ...grantAsked]
       // The charter comes before its reader: a brief for the coordinator is the leader's, whoever holds the role yet.
-      case 'post': return [action, isLeader || (briefed === COORDINATOR && isAgentLed(ownedRoster)) ? LEAD : COORDINATOR, ...asked, ...when(briefed, `--brief=${briefed}`)]
+      case 'post': return [action, isLeader || (e.agentId === undefined && briefed === COORDINATOR && isAgentLed(ownedRoster)) ? LEAD : COORDINATOR, ...asked, ...when(briefed, `--brief=${briefed}`)]
       case 'read': return [action, 'coordinator', `--max-bytes=${page}`, '--attention', ...options]
       case 'show': return shown
       case 'confirm': return [action, ...when(name, name), String(e.seq)]
@@ -6106,7 +6110,8 @@ export const register: Register = on => {
       // session that only edited the plugin).
       if (command && runsVerifyChecks(command) && (isRestoreOwed || closedRun || await read($, run))) return { deny: VERIFY_CHECKS_DENIAL }
       if (memberId === undefined && command && runsBoardApprove(command)) return { deny: APPROVE_DENIAL }
-      if (command && isAgentLed(ownedRoster) && deniesRole(e, command)) return { deny: isLeading(e) ? LEADER_DENIAL : ROLE_COMMANDS_DENIAL }
+      const role = command && isAgentLed(ownedRoster) ? roleDenial(e, command) : undefined
+      if (role) return { deny: role }
       if (command && e.agentId !== undefined && memberId === undefined && (hiddenInit(command) || submitsInit(command, calls) || calls.some(c => c.action === 'init'))) return { deny: INIT_IS_THE_LEADERS }
       if (memberId === undefined && e.tool === 'Bash') {
         const deny = await bashLimitDenial($, command, calls)

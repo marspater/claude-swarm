@@ -1026,6 +1026,14 @@ export function runsRoleChange(command: string): boolean {
     boardCalls(command).some(call => call.action === 'revoke' || call.action === 'handing' || (call.action === 'started' && call.subarg === 'coordinator'))
 }
 
+// The word post alone. Matches "board.py /r post lead hi"; rejects "posts" and "repost".
+// https://regex101.com/?flavor=javascript&regex=%5Cbpost%5Cb&flags=g&testString=board.py%20%2Fr%20post%20lead%20hi%0Aposts%0Arepost
+const POST_WORD = /\bpost\b/
+/** Whether a command posts to the board under a name other than SENDER, or may, hidden. */
+export function postsAsOther(command: string, sender: string): boolean {
+  return hasHiddenBoardAction(command, 'post', POST_WORD) || boardCalls(command).some(call => call.action === 'post' && call.subarg !== sender)
+}
+
 /**
  * Whether a command runs the board's or the verifier's script for anything but board calls ALLOWS takes. One whose
  * script or action cannot be read counts: a refusal costs a retyped command, a miss would write as another role.

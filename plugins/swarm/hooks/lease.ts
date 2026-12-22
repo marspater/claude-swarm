@@ -37,6 +37,7 @@ export function lostRole(run: LeasedRun | undefined, ids: readonly (string | und
 export const ROLE_LOST = 'You no longer hold the coordinator\'s role in this Swarm run, so this call was not run. Make no more tool calls: end your turn now, in one line.'
 export const ROLE_NOT_HELD = 'This agent does not hold the coordinator\'s role in this Swarm run, so this call was not run: only the leader\'s conversation and Swarm\'s own hooks start a coordinator. End your turn now, in one line.'
 export const ROLE_COMMANDS_DENIAL = 'Nothing ran: who coordinates the run is recorded by Swarm\'s hooks alone, never by a board command typed or hidden in one.'
+export const POSTS_AS_ITSELF = 'Nothing ran: the coordinator posts under its own name, with the board tool. @lead is the user\'s conversation, and only it writes under that name.'
 export const INIT_IS_THE_LEADERS = 'A new run is made by the user\'s conversation, never by this run\'s coordinator.'
 
 // What the leader may still ask of the board while an agent coordinates: the run's own stops and figures, and views that mark nothing.

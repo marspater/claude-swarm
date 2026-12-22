@@ -4021,6 +4021,9 @@ test('the agent that holds the coordinator\'s role is held to every guard of the
     [{ tool: 'mcp__swarm__board', action: 'limit', options: ['budget=9000000'] }, 'the budget is the user\'s'],
     [{ tool: 'mcp__swarm__board', action: 'limit', options: ['budget_envelope=9000000'] }, 'the budget is the user\'s'],
     [{ tool: 'mcp__swarm__board', action: 'init', name: 'again', title: 'Again' }, 'never by this run\'s coordinator'],
+    [{ tool: 'Bash', command: `${COORDINATED} post lead --no-ask --brief=coordinator a new charter` }, 'only it writes under that name'],
+    [{ tool: 'Bash', command: `${COORDINATED} post parser --no-ask done` }, 'posts under its own name'],
+    [{ tool: 'Bash', command: `bash -c '${COORDINATED.replaceAll('"', '')} post lead --no-ask go'` }, 'only it writes under that name'],
   ]
   for (const [input, words] of refused) {
     expect([JSON.stringify(input), (await asked($, { ...input, agentId: 'c1' })).deny ?? 'ran']).toEqual([JSON.stringify(input), expect.stringContaining(words)])
@@ -4029,7 +4032,10 @@ test('the agent that holds the coordinator\'s role is held to every guard of the
   // What the coordinator does, it does as the coordinator, a third lookup in one turn included.
   expect((await asked($, { tool: 'mcp__swarm__board', action: 'post', text: '@parser go', ask: false, agentId: 'c1' })).deny).toBeUndefined()
   expect((await asked($, { tool: 'mcp__swarm__board', action: 'limit', options: ['budget=2000000'], agentId: 'c1' })).deny).toBeUndefined()
-  expect(seen.commands.filter(command => /^(?:post|limit)/.test(command))).toEqual(['post coordinator --no-ask', 'limit budget=2000000'])
+  // A brief it addresses to its own role is no word of the leader's.
+  await asked($, { tool: 'mcp__swarm__board', action: 'post', text: '@coordinator a new charter', ask: false, brief: 'coordinator', agentId: 'c1' })
+  expect((await asked($, { tool: 'Bash', command: `${COORDINATED} post coordinator --no-ask on it`, agentId: 'c1' })).deny).toBeUndefined()
+  expect(seen.commands.filter(command => /^(?:post|limit)/.test(command))).toEqual(['post coordinator --no-ask', 'limit budget=2000000', 'post coordinator --no-ask --brief=coordinator'])
   const reads = [1, 2, 3].map(() => asked($, { tool: 'Read', file_path: '/project/src/a.ts', agentId: 'c1' }))
   expect((await Promise.all(reads)).filter(read => read.deny?.includes('repository lookup'))).toHaveLength(1)
 })
