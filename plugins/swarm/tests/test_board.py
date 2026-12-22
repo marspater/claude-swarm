@@ -5134,8 +5134,9 @@ class BoardRegressions(unittest.TestCase):
         run(d, "read", "ongoing")
         run(d, "pause", "hold")
         out = run(d, "resume")
-        assert "@%s" % verifier_now(d, "v") not in out and "@ongoing" in out, out
-        assert "@%s" % verifier_now(d, "v") in woken(d)
+        assert "@%s" % verifier_now(d, "v") not in out, out
+        assert "@ongoing" in out, out
+        assert woken(d) == ["@ongoing", "@%s" % verifier_now(d, "v")], woken(d)
 
     def test_a_not_passed_outside_the_candidate_spends_its_verifier_and_holds_the_successor(self):
         d = self.init_run()
@@ -5965,8 +5966,13 @@ class FindingLedger(unittest.TestCase):
         assert not [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
         run(d, "ready", "w", answers(F1=("disputed", "on second thought it re-raises already, handler.py:52")), stdin="no")
         assert not [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
-        # A third fail in a row pauses for that reason, as before; the dispute it also keeps open is listed.
-        assert "paused: @w failed verification 3 times in a row" in fail(d, "v", ["w"], ("F1", "Swallowed: see the log."))
+        # A third fail in a row pauses for that reason, as before; the dispute it also keeps open is listed. The pause
+        # names the verifier that issued it, which the same verdict retires: its successor is not who paused the run.
+        # The pause names the verifier that issued it, and a paused run retires nothing: the same member keeps it.
+        pausing = verifier_now(d, "v")
+        stated = fail(d, "v", ["w"], ("F1", "Swallowed: see the log."))
+        assert "paused: @w failed verification 3 times in a row" in stated, stated
+        assert verifier_now(d, "v") == pausing
         run(d, "resume")
         assert [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "dispute"]
         verdict(d, "v", "blocked", findings=[{"id": "F1", "status": "resolved", "evidence": "the coordinator showed the retry path re-raises"}])

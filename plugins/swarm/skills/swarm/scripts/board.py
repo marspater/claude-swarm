@@ -617,6 +617,10 @@ def register_successor(d, state, posts, old, after, word):
         # A fail rejected work nobody has reworked yet. A blocked verdict rejected none: the candidate on the table is
         # still the one to test, so its successor starts on it as soon as its checks allow.
         entry["after_candidate"] = after
+    # The predecessor is retired before the slot is counted: it leaves the roster as the successor joins it, so a run
+    # at its member limit still hands the piece on instead of refusing the slot and leaving the old verifier unretired.
+    retire_member(d, state, posts, old, members[old], "verdict",
+                  "gave %s on %s" % (word, ("candidate " + after) if after else "the candidate on the table"))
     before = roster_counts(state), set(family_limit_errors(state))
     members[new] = entry
     # The successor inherits the predecessor's model, and the run's limits are checked before the slot is kept: one
@@ -625,8 +629,6 @@ def register_successor(d, state, posts, old, after, word):
         del members[new]
         return None, None
     members[old]["replaced_by"] = new
-    retire_member(d, state, posts, old, members[old], "verdict",
-                  "gave %s on %s" % (word, ("candidate " + after) if after else "the candidate on the table"))
     for member in members.values():  # whoever waited for the old verifier waits for the successor
         for key in ("depends", "after"):
             if member.get(key):
