@@ -54,7 +54,7 @@ run has its own folder. A run folder holds board.jsonl, one {"seq","agent","text
 per line (a coordinator's brief adds "brief", the member it is for, from 0.4.13 on; every post of 0.4.12 on
 "ask", and "re" when it answers posts; a member's closing report "handback": true), and members.json: {"title","closed","killed","binding","limits","usage","accepted_seq","pending_post","members":{name:{role,group,model,id,
 last_read_seq,last_nudged_seq,wake_claim,told,killed,replaced_by,retired_at,stood,after,budget,paused,synced_deps,start,tested,
-delivered,clipped,generation,last_step_at,room_told,predecessor_commit,handed_over,last_landed_seq,start_on}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
+delivered,clipped,generation,last_step_at,room_told,predecessor_commit,handed_over,last_landed_seq,start_on,rotating}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
 `read` has shown it in full ("clipped" those it could show only in part); "ceiling" marks a member whose context
 reached its stop (context_stop), and "why" says why a member was retired. "generation" is how many replacements back a member is: 0
@@ -64,7 +64,8 @@ that found its prompt cache warm from one that found it cold. "room_told" marks 
 for leaving part of its brief out far below every bound (ROOM_SHARE). "predecessor_commit" is the commit a successor builds on, and
 "handed_over" on a retired member why the engine itself replaced it (`handover_due`). "last_landed_seq" is the READY of the
 member's that the last accepted candidate to hold it held, and "start_on" the candidate a blocked verdict's successor is
-released onto for as long as it stands. A run's "policy" {"detached_checks": "on"|"off", "compact_at": TOKENS|"", ...} says where the plan's checks run (no policy, as before 0.5.0, is off),
+released onto for as long as it stands. "rotating" is the number of the fail or blocked verdict a verifier still on the
+roster is to be succeeded for, there only while the command that posted it runs or was cut short. A run's "policy" {"detached_checks": "on"|"off", "compact_at": TOKENS|"", ...} says where the plan's checks run (no policy, as before 0.5.0, is off),
 a candidate's "check" in verification.json is their outcome). A run's "killed" is the reason `kill` closed it, and
 "partial" {"reason","gaps":[[name,seq]]} what `close --partial` closed it with. A verdict records "outcome", "candidate",
 "rejects", "raised" [{id,evidence,revision,cause}], "rulings" {id: resolved|open}, "findings" (the ids it gave), and a fail "survived"
@@ -98,7 +99,7 @@ from .budget import (
 )
 from .candidate import (
     BUSY, CHECKS_RUNNING, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_PASSED, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX,
-    JSON_EXT, LIVE_CHECK, NO_RECOVERY, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
+    JSON_EXT, LIVE_CHECK, NO_RECOVERY, QUEUED_STALE_S, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
     gate_running_record, gate_waiter_running, gated_ready, held_verifiers, holding, open_gates, queued_check,
     ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured, stale_candidate_refusal,
     stale_pass, start_note, superseded_checks, table_of, verified_pass, void_pass, waiter_running, waiting_verifiers,
@@ -940,11 +941,15 @@ def main(argv):
         ONE_VERDICT = ("You give one verdict and end your turn: after a fail or a blocked verdict the board retires you "
                        "too and registers a fresh verifier.")
 
-        def successor_verifier(old, after, word):
-            """Retire verifier OLD once its verdict is on the board and register its successor with the findings still
+        def successor_verifier(old):
+            """Retire verifier OLD once the verdict its `rotating` names is on the board and register its successor with the findings still
             open to rule on: a fresh verifier per candidate, in the engine (Mode B), so the spawn stays the
             coordinator's (`$.agent.spawn` is nobody's). After a fail the slot waits under `after_candidate` for the
-            candidate the rework prepares; after a blocked verdict it starts on the candidate that stands."""
+            candidate the rework prepares; after a blocked verdict it starts on the candidate that stands. `rotating` is
+            saved with the verdict and goes in the save that registers the successor, its brief pending there: cut short
+            anywhere between, the next command finishes it, once."""
+            verdict = posts[members[old].pop("rotating") - 1]
+            after, word = verdict.get("candidate"), verdict_word(verdict, members)
             new = next_name(old, members)
             entry = {key: value for key, value in members[old].items() if key in INHERITED}
             entry["generation"] = member_generation(members[old]) + 1
@@ -980,6 +985,26 @@ def main(argv):
                         member[key] = ",".join(dict.fromkeys(
                             new if dep == old else dep for dep in member[key].split(",") if dep))
             stop_gate(d, state, old, "killed", persist=False)
+            # What tests the candidate it starts on went to OLD by name, and dispatch counts that as sent. As in `replace`,
+            # the plan runs again and sends NEW its command: owed in the save that registers it, and served by the waiter.
+            # A candidate prepared by hand has the coordinator's own requests, which go along in the brief.
+            on_table = table_of(d) or {}
+            due = on_table.get("candidate") if not on_table.get("accepted") else None
+            if due == entry.get("after_candidate"):  # rejected: the next one brings its own request
+                due = None
+            again, requests = bool(due and planned(d) and not on_table.get("partial")), []
+            if again:
+                state["owed_dispatch"] = {"token": uuid.uuid4().hex, "author": old, "for": new, "queued": time.time()}
+            elif due:
+                import verify  # late: verify.py imports this module
+                # By fields alone: a request the engine wrote names its candidate; of the coordinator's, whatever it posted
+                # to the verifier once the last report in the candidate was on the board, before which it had no candidate.
+                since = max(map(verify.input_seq, (on_table.get("inputs") or {}).values()), default=0)
+                held_by = set(lineage(new, members))
+                requests = [p for p in posts if p["agent"] == COORDINATOR and held_by & set(p["to"]) and not briefed(p)
+                            and (p["requests"] == due if "requests" in p else p["seq"] > since and not p.get("kind"))]
+            sent = "\nWhat @%s was sent about candidate %s is yours now. In a command, put your name, %s, for the retired one's:\n%s" % (
+                old, due, new, "\n".join("#%d: %s" % (p["seq"], p["text"]) for p in requests)) if requests else ""
             open_findings = [(name, found) for name, found in ledger(state, posts).items() if found.get("open")]
             held = ("\nRule on every open one in your verdict on that candidate, {\"F1\": \"resolved\"} or "
                     "{\"F1\": \"open\"}:\n" + "\n".join(
@@ -997,9 +1022,11 @@ def main(argv):
                 entry["after_brief"] = len(posts) + 1
             posts.append(post_message(
                 COORDINATOR, "@%s BRIEF (replaces %s)\n@%s gave %s on candidate %s and is retired: %s %s%s"
-                % (new, old, old, word, after or "none", waits, ONE_VERDICT, earlier + held),
+                % (new, old, old, word, after or "none", waits, ONE_VERDICT, earlier + sent + held),
                 [new], save_roster=True, brief=new))
             save(d, state)
+            if again:
+                start_waiter()
             event(d, "transition", what="verifier-successor", member=new, replaces=old, candidate=after,
                   held=entry.get("after_candidate") or "")
             print("verifier @%s retired after %s; @%s registered and started by the coordinator once its candidate is "
@@ -1336,9 +1363,14 @@ def main(argv):
             # and a dispatch still waiting for the lock could then take a newer refusal's entry for the one it served.
             state["owed_dispatch"] = {"token": uuid.uuid4().hex, "author": author}
             save(d, state)
+            if not waiter:
+                start_waiter()
+
+        def start_waiter():
+            """Start the waiter that serves the owed dispatch, unless one runs."""
             # A waiter that still holds the waiter lock keeps serving it: one started now would only find that lock
             # taken and end. Told by the lock, not by a process id another process may have been given since.
-            if waiter or waiter_running(d):
+            if waiter_running(d):
                 return
             try:
                 spawn_dispatch(d)
@@ -1959,6 +1991,15 @@ def main(argv):
             event(d, "transition", what="handover" if new else "handover-refused", member=name, successor=new,
                   held=held, trigger=trigger, why=why[:300])
             return new
+
+        if lock_mode == fcntl.LOCK_EX and cmd not in NO_RECOVERY and not state.get("closed"):
+            for name in [name for name, member in members.items() if "rotating" in member and not member.get("killed")]:
+                with contextlib.redirect_stdout(sys.stderr):  # what this command prints may be read as JSON
+                    successor_verifier(name)
+            owed = state.get("owed_dispatch")
+            if (isinstance(owed, dict) and owed.get("for") and not owed.get("failed") and cmd != "dispatch"
+                    and time.time() - owed.get("queued", 0) > QUEUED_STALE_S):  # cut short before its waiter was started
+                start_waiter()
 
         if cmd == "started":
             name = known(args[0])
@@ -2815,7 +2856,15 @@ def main(argv):
                 post_message(LEAD, text, [COORDINATOR], told=False, **question)
                 return
             sender = known(args[0])
-            if members[sender].get("killed"):
+
+            def cut_short():
+                """The number of SENDER's post a load recovered, until it types again, or None. A verdict among them may
+                have retired its author since: typed again it is acknowledged all the same, and nothing else is taken."""
+                saved = state.get("recovered_post")
+                at = saved.get("seq") if isinstance(saved, dict) else None
+                return at if type(at) is int and 1 <= at <= len(posts) and posts[at - 1]["agent"] == sender else None
+
+            if members[sender].get("killed") and cut_short() is None:
                 sys.exit(f"@{sender} has been retired")
             if needs and (sender == COORDINATOR or not writes(members[sender])):
                 sys.exit("--needs is only for active writers. Nothing was posted")
@@ -2832,7 +2881,7 @@ def main(argv):
                 members = state["members"]
                 if state.get("closed"):
                     sys.exit("the run is closed")
-                if sender not in members or members[sender].get("killed"):
+                if sender not in members or (members[sender].get("killed") and cut_short() is None):
                     sys.exit(f"@{sender} has been retired")
                 if sender != COORDINATOR and members[sender].get("id") != sender_id:
                     sys.exit(f"@{sender}'s agent changed while reading stdin. Nothing was posted")
@@ -2855,10 +2904,9 @@ def main(argv):
                         sys.exit("@%s is no worker whose work a verdict rejects. Nothing was posted" % name)
             # Kept until its sender types again, however many posts others add meanwhile: by its saved number, not by
             # being the newest. Typed again it is acknowledged, once; anything else from that sender ends the wait.
-            recovered = state.get("recovered_post")
-            at = recovered.get("seq") if isinstance(recovered, dict) else None
-            if type(at) is int and 1 <= at <= len(posts) and posts[at - 1]["agent"] == sender:
-                del state["recovered_post"]
+            at = cut_short()
+            if at is not None:
+                recovered = state.pop("recovered_post")
                 # Saved here, not only on the path below: a plain post never saves the roster, and a record left in it
                 # outlives the post that ended the wait. Typed again later, the same words are then taken for the
                 # recovered post and print its number while nothing is posted.
@@ -2866,6 +2914,8 @@ def main(argv):
                 if recovered.get("from") == submitted:
                     print("posted #%d -> %s" % (at, " ".join("@" + t for t in posts[at - 1]["to"]) or "nobody"))
                     return
+                if members[sender].get("killed"):
+                    sys.exit(f"@{sender} has been retired")
             # A report typed as a post records no readiness: verification would wait for it forever.
             if given:
                 word = OUTCOMES[given["outcome"]]
@@ -3084,9 +3134,16 @@ def main(argv):
                             grant_added = list(dict.fromkeys(cleaned_needs))
                             members[sender]["paths"] = ",".join(dict.fromkeys([*own_claims, *grant_added]))
                             question["granted"] = True
+            # A fresh verifier for the next candidate: this one has spent its pass on the work it just judged, and
+            # a paused or closed run asks for no successor. The spawn is the coordinator's, once the next candidate
+            # is actionable (Mode B): nothing is started, and no candidate is prepared while its workers rework.
+            rotates = bool(given and word in {"NOT PASSED", "NOT VERIFIED"} and not stuck and not state.get("closed")
+                           and policy_of(state)["fresh_verifier"] == "on")
+            if rotates:
+                members[sender]["rotating"] = len(posts) + 1
             # An asking post changes who is held: a verifier with a question open to it is woken for it.
             post = post_message(sender, text, recipients,
-                                save_roster=bool(stuck) or done or should_void or bool(grant_added) or bool(question.get("ask")),
+                                save_roster=rotates or bool(stuck) or done or should_void or bool(grant_added) or bool(question.get("ask")),
                                 void_rejects=verdict.get("rejects", ()) if should_void else None, **verdict, **question)
             posts.append(post)  # on disk already: the plan below reads gates and readiness from posts
             if grant_added:
@@ -3103,12 +3160,8 @@ def main(argv):
                       verifier=sender, accept=eff_accept)
                 if eff_accept == "preapproved" and not passed.get("partial"):
                     land(passed["candidate"], by="engine")
-            if (given and word in {"NOT PASSED", "NOT VERIFIED"} and not stuck and not state.get("closed")
-                    and policy_of(state)["fresh_verifier"] == "on"):
-                # A fresh verifier for the next candidate: this one has spent its pass on the work it just judged, and
-                # a paused or closed run asks for no successor. The spawn is the coordinator's, once the next candidate
-                # is actionable (Mode B): nothing is started, and no candidate is prepared while its workers rework.
-                successor_verifier(sender, verdict.get("candidate") or current, word)
+            if rotates:
+                successor_verifier(sender)
             # An answer that cites nothing closes nothing: said now, it is corrected in the same step.
             still = [(seq, asker) for seq, asker, asked in unanswered(members, posts)
                      if not word and asked == sender and asker in post["to"]]

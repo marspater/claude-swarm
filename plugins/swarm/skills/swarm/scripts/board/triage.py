@@ -8,7 +8,7 @@ from .budget import (
     used_by,
 )
 from .candidate import (
-    check_view, checks_item, checks_running, gate_item, gate_waiter_running, open_gates, ready_to_accept,
+    QUEUED_STALE_S, check_view, checks_item, checks_running, gate_item, gate_waiter_running, open_gates, ready_to_accept,
     recent_stale_pass, resting, table_of, verification_running, waiter_running, waiting_verifiers,
 )
 from .commits import project_is_repo
@@ -187,7 +187,9 @@ def attention(state, posts, d=None):
     if (gate := gate_item(d, state, posts)):
         items.append(gate)
     owed = state.get("owed_dispatch")
-    if isinstance(owed, dict) and (owed.get("failed") or (d is not None and not waiter_running(d))):
+    # One owed to a verifier's successor (`queued`) has a waiter starting, or started again by the next command.
+    starting = isinstance(owed, dict) and time.time() - owed.get("queued", 0) < 2 * QUEUED_STALE_S
+    if isinstance(owed, dict) and (owed.get("failed") or (d is not None and not starting and not waiter_running(d))):
         items.append({"kind": "dispatch", "member": COORDINATOR, "seq": 0,
                       "text": "The planned candidate was never prepared: %s. Run dispatch to prepare it now" % (
                           owed.get("failed") or "the background step that waits for the verification lock ended before "

@@ -256,13 +256,17 @@ def waiting_verifiers(d: "str | None", state: dict) -> "set[str]":
     """The verifiers no one starts now: `held_verifiers`, and every holding one while a verification action runs for a
     plan that queues checks. The plan's `prepare` runs with the board lock let go and writes the check record only
     when it returns: a poll in between saw a ready team and no check, and the verifier was started with no candidate
-    to test (seen 2026-12-07: 204k tokens). The lock is the signal, so a `prepare` that failed holds nobody."""
-    held = held_verifiers(d, state)
-    if held or d is None or state.get("closed") or not detached(state):
+    to test (seen 2026-12-07: 204k tokens). The lock is the signal, so a `prepare` that failed holds nobody. Also a
+    verifier's successor, until the dispatch owed to it (`for`) has brought its command or failed."""
+    owed, held = state.get("owed_dispatch"), held_verifiers(d, state)
+    by_checks = bool(held)
+    if isinstance(owed, dict) and owed.get("for") and not owed.get("failed") and not state.get("closed"):
+        held = held | {owed["for"]}
+    if by_checks or d is None or state.get("closed") or not detached(state):
         return held
     # As `prepare --when-ready` records them: a quick check is a check of the candidate too.
     if any(arg.startswith(("--check=", "--quick-check=")) for arg in planned(d) or ()) and verification_running(d):
-        return holding(state["members"], True)
+        return held | holding(state["members"], True)
     return held
 
 

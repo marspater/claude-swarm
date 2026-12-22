@@ -315,18 +315,19 @@ const UNREAD_RUN = Object.freeze({ state: 'unread' } as const satisfies TakenRun
 const RUN_UNDER_WAY = Object.freeze({ state: 'under-way' } as const satisfies TakenRun)
 /**
  * Apart from `standingBudget`, where an unread roster stands for no budget: here the caller holds the run to the user's
- * word, and must not take an unread one for a run that names no figure.
+ * word, and must not take an unread one for a run that names no figure. IS_OWED: its hold is still owed from when it
+ * was made, so it is read as made whatever it has spent or started since.
  */
-export async function takenRun($: EngineInterface, dir: string): Promise<TakenRun> {
+export async function takenRun($: EngineInterface, dir: string, isOwed = false): Promise<TakenRun> {
   try {
     const parsed: unknown = JSON.parse(await $.fs.read(`${dir}/members.json`))
     if (!isObject(parsed)) return UNREAD_RUN
-    if (tokensUsed(isObject(parsed.usage) && isObject(parsed.usage.tokens) ? parsed.usage.tokens : {})) return RUN_UNDER_WAY
+    if (!isOwed && tokensUsed(isObject(parsed.usage) && isObject(parsed.usage.tokens) ? parsed.usage.tokens : {})) return RUN_UNDER_WAY
     // A member that was started has an agent: the run is under way, whatever was charged to it yet. Its id alone is a
     // word `member id=` takes from anyone, so only one the host started an agent under counts, by its id or its teammate address (the roster keeps the address where there is one); a host that cannot be
     // asked vouches for none, and the run is held to the user's word.
     const ids = Object.values(isObject(parsed.members) ? parsed.members : {}).flatMap(member => isObject(member) && typeof member.id === 'string' && member.id ? [member.id] : [])
-    if (ids.length && (await $.agent.list().catch(() => [])).some(agent => ids.includes(agent.id) || (agent.teammateId !== undefined && ids.includes(agent.teammateId)))) return RUN_UNDER_WAY
+    if (!isOwed && ids.length && (await $.agent.list().catch(() => [])).some(agent => ids.includes(agent.id) || (agent.teammateId !== undefined && ids.includes(agent.teammateId)))) return RUN_UNDER_WAY
     const limits = isObject(parsed.limits) ? parsed.limits : {}
     return { state: 'made', budget: budgetOf({ limits }), envelope: envelopeOf({ limits }), isAllocated: Boolean(parsed.auto_budget) }
   } catch {
