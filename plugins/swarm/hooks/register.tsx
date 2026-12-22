@@ -8,14 +8,14 @@ import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME,
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST, predecessorOf, successorName, handoverDue, handoverCapped, type HandoverState } from './roster'
+import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
-import { boardAnswer, boardCommand, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
+import { boardAnswer, boardCommand, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { countRender, forgetRenders, invalidateRender, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -601,8 +601,6 @@ async function retireLateSpawn($: EngineInterface, id: string, teammate?: string
     { tool: 'TaskStop', task_id: id },
   ).catch(() => undefined)
 }
-/** What each member's last READY left uncovered, by agent id: the piece a handover at that boundary carries. */
-const readyLeftOver = new Map<string, number>()
 const spawnEfforts = new Map<string, string | undefined>()
 const spawnIsolations = new Map<string, string | undefined>()
 const sharedAgents = new Set<string>()
@@ -2128,156 +2126,6 @@ async function viewAgent($: EngineInterface, member: Member | undefined): Promis
 }
 
 
-/** A count off a `--uncovered=` value, or undefined when the value is not a list: a READY the board would refuse. */
-function uncoveredCount(text: string): number | undefined {
-  try {
-    const parsed: unknown = JSON.parse(text)
-    return Array.isArray(parsed) ? parsed.length : undefined
-  } catch {
-    return undefined
-  }
-}
-
-/** Remember what a member's `ready` command left uncovered, keyed by the agent that ran it. */
-function noteReadyLeftOver(agentId: string, call: { action?: string; rest?: string }): void {
-  if (call.action !== 'ready' || typeof call.rest !== 'string') return
-  const found = /(?:^|\s)--uncovered=(\S+)/.exec(call.rest)
-  const count = found ? uncoveredCount(found[1] ?? '') : undefined
-  if (count !== undefined) readyLeftOver.set(agentId, count)
-}
-
-/**
- * One handover, from the decision to the successor's first turn: stop the predecessor, see its loop gone, let the board
- * retire it and register its successor with the brief, then start that successor from here. Spawned at the member's
- * turn end on purpose: a spawn inside a member's own tool call spends one nesting level and a chain of handovers issued
- * that way dies at the third generation (the CLAU-51 probe), while one issued at `turn.complete` is depth 1.
- *
- * ISSPAWN false is Mode B, for a handover decided at a wake rather than at a turn end: the successor is registered and
- * the coordinator is woken to start it, exactly as a verifier's successor is. Every path leaves the run with a member
- * somebody can start, and every failure lands on the board as a post that wakes the coordinator.
- */
-async function handOver($: EngineInterface, dir: string, name: string, member: Roster[string], trigger: 'ready' | 'cold',
-                        held: number, isSpawn: boolean): Promise<void> {
-  const epoch = sessionEpoch
-  const id = member.id ?? ''
-  const tell = async (text: string) => {
-    await boardCommand($, dir, ['post', 'coordinator', '--no-ask', text]).catch(() => undefined)
-  }
-  if (id) {
-    // The built-in stop, kept separate from the overloads for every installed MCP tool, as `retireLateSpawn` does.
-    await ($.tool.call as unknown as (input: { tool: 'TaskStop'; task_id: string }) => Promise<ToolCallResult>)(
-      { tool: 'TaskStop', task_id: id },
-    ).catch(() => undefined)
-    const still = findAgent(await $.agent.list().catch((): AgentInfo[] => []), id)
-    if (still && ['running', 'pending', 'waiting'].includes(still.status)) {
-      // Two writers in one piece: the successor would build on a loop still writing its predecessor's files. Nothing is
-      // retired, so nothing is lost: the next turn end or wake decides again.
-      await tell(`@coordinator @${name} reached its ${trigger} boundary holding ${held} tokens, but its agent is still `
-        + `${still.status} after being stopped, so no successor was registered. Stop it by hand (TaskStop ${id}) and the `
-        + `piece continues, or split it.`)
-      logEvent($, dir, 'transition', { what: 'handover-stopped-short', member: name, held, trigger, agent: id })
-      return
-    }
-  }
-  const roster = await $.fs.read(`${dir}/members.json`)
-    .then(text => JSON.parse(text) as { closed?: boolean; members?: Roster }, () => undefined)
-  if (epoch !== sessionEpoch || !roster || roster.closed) return
-  const next = successorName(roster.members ?? {}, name)
-  const replaced = await boardCommand($, dir, ['replace', name, next]).catch(() => undefined)
-  if (epoch !== sessionEpoch) return
-  const post = Number(/#(\d+)/.exec(replaced?.stdout ?? '')?.[1] ?? 0)
-  if (!replaced || replaced.exitCode !== 0 || !post) {
-    await tell(`@coordinator @${name} reached its ${trigger} boundary holding ${held} tokens, but its successor could not `
-      + `be registered: ${(replaced?.stderr ?? '').trim() || 'the board did not answer'}. The piece needs your decision.`)
-    logEvent($, dir, 'transition', { what: 'handover-refused', member: name, held, trigger, error: (replaced?.stderr ?? '').trim().slice(0, 300) })
-    return
-  }
-  logEvent($, dir, 'transition', { what: 'handover', member: name, successor: next, held, trigger, post })
-  // The one thing the coordinator is not woken for: it reads this when it next acts, as it reads the brief.
-  await boardCommand($, dir, ['post', 'coordinator', '--no-ask',
-    `${name}'s piece went to ${next} at ${held} tokens of context (${trigger} boundary); its brief and record are #${post}.`]).catch(() => undefined)
-  if (!isSpawn) {
-    await tell(`@coordinator @${next} is registered and waits: @${name} held ${held} tokens and its cache was gone, so the `
-      + `piece changed hands. Start it with Agent (@${next}: the piece), brief #${post}.`)
-    return
-  }
-  const shown = await boardCommand($, dir, ['show', `--post=${post}`, '--json']).catch(() => undefined)
-  const brief = ((): string => {
-    try {
-      const parsed: unknown = JSON.parse(shown?.stdout ?? '')
-      const text = parsed !== null && typeof parsed === 'object' && 'text' in parsed ? parsed.text : undefined
-      return typeof text === 'string' ? text : ''
-    } catch {
-      return ''
-    }
-  })()
-  if (!brief) {
-    await tell(`@coordinator @${next} is registered for @${name}'s piece but its brief could not be read back: start it with `
-      + `Agent (@${next}: the piece) after reading post #${post}.`)
-    return
-  }
-  const kind = member.profile || member.role || 'worker'
-  const model = agentModels.get(id) ?? latestOf(member.model) ?? DEFAULT_MODEL[kind]
-  let started: Awaited<ReturnType<EngineInterface['agent']['spawn']>> | undefined
-  try {
-    started = await $.agent.spawn({ subagentType: `swarm:${kind}`, description: `@${next}: the piece, handed over`,
-      prompt: brief, model })
-  } catch (error) {
-    await tell(`@coordinator @${next} is registered for @${name}'s piece but the start threw: `
-      + `${error instanceof Error ? error.message : String(error)}. Start it with Agent (@${next}: the piece).`)
-    logEvent($, dir, 'transition', { what: 'handover-error', member: name, successor: next, error: String(error).slice(0, 300) })
-    return
-  }
-  if (epoch !== sessionEpoch) return
-  const refusal = 'deny' in started ? started.deny : started.agentId ? '' : 'the host started no agent'
-  if (refusal) {
-    // Never retried here: the successor stands registered and `unstarted`, which attention already lists.
-    await tell(`@coordinator @${next} is registered for @${name}'s piece but was not started: ${refusal}. Start it with `
-      + `Agent (@${next}: the piece), brief #${post}.`)
-    logEvent($, dir, 'transition', { what: 'handover-denied', member: name, successor: next, reason: refusal.slice(0, 300) })
-    return
-  }
-  await boardCommand($, dir, ['member', next, `id=${started.agentId}`]).catch(() => undefined)
-  logEvent($, dir, 'transition', { what: 'handover-started', member: name, successor: next, agent: started.agentId, model: started.model })
-}
-
-/** A piece that already changed hands HANDOVER_SUCCESSIONS times, told to the coordinator once: it splits or rescopes. */
-const cappedTold = new Set<string>()
-
-/**
- * The handover a member's turn end owes, if any: decided off the roster, the context its last step read and what its
- * READY left uncovered. A run whose policy does not ask for one pays a roster read and nothing else.
- */
-async function handOverTurn($: EngineInterface, dir: string, agentId: string, rGen: number, sEpoch: number): Promise<void> {
-  const state = await $.fs.read(`${dir}/members.json`)
-    .then(text => JSON.parse(text) as { closed?: boolean; paused?: unknown; policy?: HandoverState['policy']; members?: Roster },
-      () => undefined)
-  if (sEpoch !== sessionEpoch || rGen !== generation || !state || state.closed) return
-  const pair = Object.entries(state.members ?? {}).find(([, member]) => member.id === agentId)
-  if (!pair) return
-  const [name, member] = pair
-  const held = heldBy.get(agentId) ?? 0
-  const uncovered = readyLeftOver.get(agentId) ?? 0
-  const now = Math.floor((await $.clock.now()) / 1000)
-  const run: HandoverState = { policy: state.policy, closed: state.closed, paused: state.paused }
-  const trigger = handoverDue(run, member, held, uncovered, now)
-  if (!trigger) {
-    // The piece is past its count: the coordinator splits or rescopes it, once, rather than the run paying for a
-    // boundary nobody acts on at every turn end.
-    const key = `${dir}\n${name}`
-    if (!handoverCapped(run, member, held, uncovered, now) || cappedTold.has(key)) return
-    cappedTold.add(key)
-    await boardCommand($, dir, ['post', 'coordinator', '--no-ask',
-      `@coordinator @${name}'s piece has already changed hands twice and holds ${held} tokens`
-      + `${uncovered > 0 ? ` with ${uncovered} item(s) uncovered` : ''}: it is not succeeded again. Split it, rescope it, or `
-      + `give it a member of its own (member ${name}-next paths=...).`]).catch(() => undefined)
-    logEvent($, dir, 'transition', { what: 'handover-capped', member: name, held, uncovered })
-    return
-  }
-  readyLeftOver.delete(agentId)
-  await handOver($, dir, name, member, trigger, held, true)
-}
-
 async function deliver(
   $: EngineInterface,
   dir: string,
@@ -2289,14 +2137,11 @@ async function deliver(
   older: ReadonlyMap<string, number> = new Map(),
   report?: Report,
   rev = rosterRev,
-  run?: HandoverState,
-): Promise<{ pending: boolean; exhausted: string[]; relay: SpecialistWake[]; unaddressed: typeof unaddressed
-  handovers: { name: string; member: Roster[string]; held: number }[] }> {
+): Promise<{ pending: boolean; exhausted: string[]; relay: SpecialistWake[]; unaddressed: typeof unaddressed }> {
   // The roster this was called with is older than a pause set since: nobody is woken into a paused run.
   const isStale = () => epoch !== generation || rev < appliedRev
   const script = `${$.plugin.root}/skills/swarm/scripts/board.py`
-  const results = { pending: false, exhausted: [] as string[], relay: [] as SpecialistWake[], unaddressed: [] as typeof unaddressed,
-    handovers: [] as { name: string; member: Roster[string]; held: number }[] }
+  const results = { pending: false, exhausted: [] as string[], relay: [] as SpecialistWake[], unaddressed: [] as typeof unaddressed }
   const toWake: { name: string; id: string; seq: number }[] = []
   for (const [name, member] of Object.entries(roster)) {
     if (epoch !== generation) break
@@ -2326,13 +2171,6 @@ async function deliver(
         await boardCommand($, dir, ['rearm', '0', id]).catch(() => undefined)
         results.pending = true
       }
-      continue
-    }
-    // A wake would buy this member's whole context again, its prompt cache long gone: the piece changes hands instead,
-    // registered here and started by the coordinator (Mode B, the wake below says so).
-    const held = heldBy.get(id) ?? (typeof member.held === 'number' ? member.held : 0)
-    if (run && handoverDue(run, member, held, 0, now / 1000) === 'cold') {
-      results.handovers.push({ name, member, held })
       continue
     }
     // The board refuses the claim of a read-only member past the context ceiling whose report it holds: asking the
@@ -2956,18 +2794,12 @@ async function refresh($: EngineInterface): Promise<void> {
       return
     }
     if (epoch !== generation) return
-    const { pending, exhausted, relay, unaddressed: unsent, handovers } = await deliver($, dir, state.members, full.posts, agents, now, epoch,
+    const { pending, exhausted, relay, unaddressed: unsent } = await deliver($, dir, state.members, full.posts, agents, now, epoch,
       (full.posts[0]?.seq ?? 1) > 1 ? await owedBeforeTail($, dir) : undefined,
-      lastReport?.dir === dir ? lastReport.report : undefined, rev,
-      { policy, closed: state.closed, paused: state.paused })
+      lastReport?.dir === dir ? lastReport.report : undefined, rev)
     if (epoch !== generation || rev < appliedRev) return
     specialistWakes = relay
     unaddressed = unsent
-    // A wake the cold gate turned into a handover: the piece changes hands now, and the coordinator starts it (Mode B).
-    for (const one of handovers) {
-      if (epoch !== generation) return
-      await handOver($, dir, one.name, one.member, 'cold', one.held, false)
-    }
     relayRun = dir
     const keyToRelay = relayKey(dir)
     if (keyToRelay === '') relayHinted = relayPrompted = ''
@@ -2977,15 +2809,19 @@ async function refresh($: EngineInterface): Promise<void> {
     if (isCoordinatorBusy || (now < noticeRetry && (noticeDroppedThrough === 0 || isDroppedPause)) || now < noticeHold) return
     const notices: string[] = []
     const askRelay = keyToRelay !== '' && keyToRelay !== relayPrompted
-    const answerThrough = owed.last > prompted && (askRelay || now - owed.since >= (isOwedRoutine ? ROUTINE_GRACE_MS : MENTION_GRACE_MS)) ? owed.last : 0
     // Before any member has an agent the coordinator may wait on the user's plan approval (no field records it): a
     // spawn or idle notice then would start members the user has not approved.
     const isTeamStarted = Object.entries(state.members).some(([name, m]) => name !== 'coordinator' && Boolean(m.id))
+    // Its start is refused while the member it takes over from still ends the turn it handed over in.
+    const isHandingOver = (name: string) => Object.values(state.members).some(one => one.handed_over && one.replaced_by === name &&
+      ['running', 'pending', 'waiting'].includes(findAgent(agents, one.id)?.status ?? ''))
     const unstartedItems = isTeamStarted && wakesCoordinator({ on: 'unstarted', policy }) === 'spawn'
-      ? full.attention.filter(item => item.kind === 'unstarted').sort((a, b) => a.member.localeCompare(b.member) || a.seq - b.seq)
+      ? full.attention.filter(item => item.kind === 'unstarted' && !isHandingOver(item.member)).sort((a, b) => a.member.localeCompare(b.member) || a.seq - b.seq)
       : []
     const spawnKey = unstartedItems.map(item => `${item.member}#${item.seq}`).join(',')
     const askSpawn = spawnKey !== '' && spawnKey !== spawnTold
+    // A wake sent anyway takes the unread posts along: the READY a piece changed hands at would be a second one.
+    const answerThrough = owed.last > prompted && (askRelay || askSpawn || now - owed.since >= (isOwedRoutine ? ROUTINE_GRACE_MS : MENTION_GRACE_MS)) ? owed.last : 0
     const quietReport = lastReport?.dir === dir ? lastReport.report.quiet : undefined
     // A compaction owed holds the idle wake back only until it is asked, which the poll does at once; one that failed
     // as temporary waits five minutes for its retry and must never hold it, so the run is not left waiting on it.
@@ -3201,7 +3037,7 @@ async function turnEnd($: EngineInterface, e: Delivery): Promise<TurnEnd | undef
   ])
   if (!fresh.members || fresh.closed) return undefined
   const address = teammates.get(from)
-  const found = Object.entries(fresh.members).find(([name, m]) => name !== 'coordinator' && m.id && m.killed !== '1' && (m.id === from || m.id === address))
+  const found = Object.entries(fresh.members).find(([name, m]) => name !== 'coordinator' && m.id && (m.killed !== '1' || m.handed_over) && (m.id === from || m.id === address))
   if (!found) return undefined
   return { dir: roster.dir, owner, from, name: found[0], member: found[1], posts: parsePosts(board, fresh.members), readsOnly, turn }
 }
@@ -5452,7 +5288,6 @@ export const register: Register = on => {
     commandArgs = ''
     spawnEfforts.clear()
     spawnIsolations.clear()
-    readyLeftOver.clear()
     sharedAgents.clear()
     isolatedAgents.clear()
     actorTools.clear()
@@ -5538,7 +5373,6 @@ export const register: Register = on => {
     // A member's write, refused or not, is work its turn tried: no longer a turn of board reads alone (see
     // `mirrorHandback`). Before anything can refuse or fail it.
     if (e.agentId !== undefined && !BOARD_READS.includes(e.action)) boardReadsOnly.delete(e.agentId)
-    if (e.agentId !== undefined && e.action === 'ready' && Array.isArray(e.uncovered)) readyLeftOver.set(e.agentId, e.uncovered.length)
     const actor = e.agentId ?? 'coordinator'
     moods.delete(actor)
     moods.set(actor, BOARD_READS.includes(e.action) ? 'inspect' : 'relay')
@@ -5619,8 +5453,6 @@ export const register: Register = on => {
         return { deny: 'Nothing ran: this command waits on a loose process match, which can match unrelated command lines. Match the process name exactly with `pgrep -x NAME`, or wait on the PID of a process you started.' }
       }
       const calls = e.tool === 'Bash' ? boardCalls(command) : []
-      // What a member's READY leaves uncovered is the piece a handover at that boundary carries (see `handOver`).
-      if (e.agentId !== undefined) for (const call of calls) noteReadyLeftOver(e.agentId, call)
       // Refused to every agent, member or not: the board's checks waiter alone runs it, and it calls no tool. Only in
       // a conversation that has, had or may yet be given back a run: one with none has no checks to run by hand, and
       // the refusal there met every command that named verify.py beside a glob or a variable (seen 2026-12-07, in a
@@ -5932,6 +5764,8 @@ export const register: Register = on => {
     if (member.last_read_seq >= seq) return alreadyRead
     const reserved = await boardCommand($, dir, ['claim', name, member.id, String(seq)]).catch(() => undefined)
     const token = reserved?.stdout.trim() ?? ''
+    // The board handed the piece over instead: its own words name the successor to start.
+    if (reserved && reserved.exitCode !== 0 && reserved.stderr.trim()) return { isDelivered: false, reason: clean(reserved.stderr).trim() }
     if (reserved?.exitCode !== 0 || !/^[a-f0-9]{32}$/.test(token)) {
       if (reserved?.exitCode === 0 && token === '') {
         const current = (await readState())?.members[name]
@@ -6157,16 +5991,19 @@ export const register: Register = on => {
       if (targetMsHeld?.milestone_held === '1') {
         return { deny: `@${named} belongs to milestone ${targetMsHeld.milestone}, which has not started: it starts with that milestone, after the current one lands. Start a member of the current milestone instead.` }
       }
-      // A successor is not started over a build its predecessor left running in that worktree: two writers on one
-      // branch, one of them a retired member's half-finished test, is a mess the new piece inherits and cannot see.
-      const predecessor = !e.resume ? predecessorOf(state.members, named) : undefined
-      if (predecessor?.id) {
-        const listing = await $.process.run(['lsof', '-b', '-w', '-a', '-d', 'cwd', '-Fpn'], { timeoutMs: 5000 })
-          .then(listed => listed.stdout, () => '')
-        const left = await leftRunning($, predecessor.id, listing)
-        if (left.length > 0) {
-          const still = left.map(one => `${one.pid} (${one.command})`).join(', ')
-          return { deny: `@${named} is not started over what @${predecessor.name} left running in its worktree: ${still}. Unless the user wants ${left.length === 1 ? 'it' : 'them'} to finish, stop ${left.length === 1 ? 'it' : 'them'} (kill ${left.map(one => one.pid).join(' ')}) and start @${named} again.` }
+      // Two writers on one piece: a build its predecessor left running still writes the work this member takes over.
+      const before = e.resume ? undefined : Object.entries(state.members).find(([, one]) => named && one.killed && one.replaced_by === named)
+      if (before?.[1].id && before[1].isolated !== '0') {
+        const [old, { id }] = before
+        try {
+          const listing = await workingFolders($)
+          if (listing === undefined) notesOwed.push(`lsof is not on this machine, so nothing checked whether @${old} left a build or test running in its worktree (agent-${id}) before @${named} started.`)
+          const left = await leftRunning($, id!, listing ?? '')
+          if (left.length > 0) {
+            return { deny: `@${named} is not started over what @${old} left running in its worktree: ${left.map(one => `${one.pid} (${one.command})`).join(', ')}. Unless the user wants it to finish, stop it (kill ${left.map(one => one.pid).join(' ')}), then start @${named} again.` }
+          }
+        } catch (error) {
+          return { deny: `@${named} is not started: lsof failed (${clean(error instanceof Error ? error.message : String(error))}), so what @${old} left running in its worktree is unknown. Look for a process whose working folder is under worktrees/agent-${id}, stop it, then start @${named} again.` }
         }
       }
       if (budget > 0 && total >= budget) {
@@ -6755,8 +6592,6 @@ export const register: Register = on => {
             rememberTurnRun(e.turnId, dir)
             const address = teammateOf($, e.agentId, agent)
             await boardCommand($, dir, ['rearm', String(Math.ceil(e.durationMs)), e.agentId, ...(address ? [address] : [])]).catch(() => undefined)
-            // A piece over its boundary changes hands from here, where a spawn costs no nesting level (see `handOver`).
-            if (sEpoch === sessionEpoch && !isEnding && rGen === generation) await handOverTurn($, dir, e.agentId, rGen, sEpoch)
           }
         }
       }
@@ -6841,7 +6676,6 @@ export const register: Register = on => {
     userLiftedBudget = false
     spawnEfforts.clear()
     spawnIsolations.clear()
-    readyLeftOver.clear()
     sharedAgents.clear()
     isolatedAgents.clear()
     actorTools.clear()

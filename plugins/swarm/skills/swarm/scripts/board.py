@@ -53,13 +53,14 @@ run has its own folder. A run folder holds board.jsonl, one {"seq","agent","text
 per line (a coordinator's brief adds "brief", the member it is for, from 0.4.13 on; every post of 0.4.12 on
 "ask", and "re" when it answers posts; a member's closing report "handback": true), and members.json: {"title","closed","killed","binding","limits","usage","accepted_seq","pending_post","members":{name:{role,group,model,id,
 last_read_seq,last_nudged_seq,wake_claim,told,killed,replaced_by,retired_at,stood,after,budget,paused,synced_deps,start,tested,
-delivered,clipped,generation,last_step_at}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
+delivered,clipped,generation,last_step_at,predecessor_commit,handed_over}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
 `read` has shown it in full ("clipped" those it could show only in part); "ceiling" marks a read-only member or a verifier whose
 context reached its stop, and "why" says why a member was retired. "generation" is how many replacements back a member is: 0
 for one started under its own name, and one more for each `replace` that made it a successor (a roster from before 0.8.0
 has none, and reads as 0). "last_step_at" is the UTC epoch second of the member's last charged step, which tells a wake
-that found its prompt cache warm from one that found it cold. A run's "policy" {"detached_checks": "on"|"off", "compact_at": TOKENS|"", ...} says where the plan's checks run (no policy, as before 0.5.0, is off),
+that found its prompt cache warm from one that found it cold. "predecessor_commit" is the commit a successor builds on, and
+"handed_over" on a retired member why the engine itself replaced it (`handover_due`). A run's "policy" {"detached_checks": "on"|"off", "compact_at": TOKENS|"", ...} says where the plan's checks run (no policy, as before 0.5.0, is off),
 a candidate's "check" in verification.json is their outcome). A run's "killed" is the reason `kill` closed it, and
 "partial" {"reason","gaps":[[name,seq]]} what `close --partial` closed it with. A verdict records "outcome", "candidate",
 "rejects", "raised" [{id,evidence,revision,cause}], "rulings" {id: resolved|open}, "findings" (the ids it gave), and a fail "survived"
@@ -725,9 +726,7 @@ POLICY = {
     # with but a new team reading from zero (seen 2026-12-07: 610k tokens of member context dropped at the close).
     "close": (("user", "coordinator", "preapproved"), "user", "coordinator"),
     "handover": (("on", "off"), "on", "off"),
-    # A piece that changes hands by itself at its context boundary (0.8.0 Phase 3A). Measured, not guessed: see
-    # HANDOVER_READY_HELD, and `handoffs/CLAU-52/measured-baselines.md` for what those figures buy.
-    "auto_handover": (("on", "off"), "off", "off"),
+    "auto_handover": (("on", "off"), "off", "off"),  # see `handover_due`
     "context_cap": (None, "", ""),
     "milestone_compact": (("on", "off"), "off", "off"),
     # The context the hooks compact the coordinator's conversation at, when the model's window allows no lower one: unset
@@ -795,7 +794,6 @@ def policy_of(state):
     stored = state.get("policy") if isinstance(state, dict) and isinstance(state.get("policy"), dict) else {}
     resolved = {key: policy_value(key, allowed, legacy, stored.get(key)) for key, (allowed, _new, legacy) in POLICY.items()}
     if resolved.get("handover") != "on":
-        # The successor's whole context is the handover record, so neither rule applies without one written.
         resolved["context_cap"] = ""
         resolved["auto_handover"] = "off"
     return resolved
@@ -856,68 +854,6 @@ def accept_policy(state):
 def landed_commit(candidate):
     """Return the landed commit of an accepted candidate dict, else None/False."""
     return isinstance(candidate, dict) and candidate.get("accepted") and (candidate.get("landed") or candidate.get("commit"))
-
-
-# Phase 3A: where a piece changes hands by itself. Both figures come from measurement, never from taste
-# (handoffs/CLAU-52/measured-baselines.md: worker peak context p50 93,780 and p75 149,384; the reread tax a handover
-# avoids at >=125k is 34% of the worker tax, against 64% at >=120k on three cold steps a 15-wake sample cannot carry).
-HANDOVER_READY_HELD = 125_000  # a READY that leaves work uncovered, from a member whose last step read this much
-HANDOVER_COLD_HELD = 100_000   # the wake of a member holding this much, its prompt cache already gone (CACHE_TTL_SECONDS)
-HANDOVER_SUCCESSIONS = 2       # a piece changes hands this often; after that the coordinator splits or rescopes it
-
-
-def handover_waives(member):
-    """Whether MEMBER is one no automatic handover touches: a member already gone, a verifier (no writer's context to
-    shed), or a read-only member, which has nothing to hand on but a report."""
-    if not isinstance(member, dict) or member.get("killed"):
-        return True
-    return member.get("role") == "verifier" or kind_of(member) == "verifier" or member.get("writes") == "0" or kind_of(member) in READ_ONLY
-
-
-def handover_figures(member, held, now):
-    """What MEMBER holds and how long ago it last stepped, as the rules below read them: (HELD, the gap) or None when
-    the figure is unknown. HELD is the context its last step read; the gap counts only where a step recorded one."""
-    if not isinstance(held, int) or isinstance(held, bool) or held <= 0:
-        return None
-    last = member.get("last_step_at")
-    gap = (now - last) if isinstance(last, (int, float)) and isinstance(now, (int, float)) else None
-    return held, gap
-
-
-def handover_would(state, member, held, uncovered, now):
-    """The trigger MEMBER's piece changes hands under, "ready", "cold" or "", as `handover_due` reads it before the count
-    of successions it has already had: a READY that leaves work uncovered past HANDOVER_READY_HELD is the natural
-    boundary; a wake of a member that holds HANDOVER_COLD_HELD or more after its prompt cache went cold would buy that
-    context again, so the piece moves rather than the member."""
-    if not isinstance(state, dict) or state.get("closed") or state.get("paused") or policy_of(state)["auto_handover"] != "on":
-        return ""
-    if handover_waives(member) or member.get("milestone_held") == "1":
-        return ""
-    figures = handover_figures(member, held, now)
-    if figures is None:
-        return ""
-    held, gap = figures
-    if isinstance(uncovered, int) and uncovered > 0 and held >= HANDOVER_READY_HELD:
-        return "ready"
-    if gap is not None and held >= HANDOVER_COLD_HELD and gap > CACHE_TTL_SECONDS:
-        return "cold"
-    return ""
-
-
-def handover_due(state, member, held, uncovered, now):
-    """The trigger MEMBER is succeeded under now, "ready" or "cold", or "" for none of the engine's making. Mirrors
-    hooks/roster.ts handoverDue: the policy, the run's state, the member's kind and the piece's history decide before
-    either figure does, and a piece that already changed hands HANDOVER_SUCCESSIONS times is `handover_capped`."""
-    if member_generation(member) >= HANDOVER_SUCCESSIONS:
-        return ""
-    return handover_would(state, member, held, uncovered, now)
-
-
-def handover_capped(state, member, held, uncovered, now):
-    """Whether MEMBER's piece would change hands now but already has HANDOVER_SUCCESSIONS times: the coordinator splits
-    or rescopes it instead, and no successor is registered. Mirrors hooks/roster.ts handoverCapped."""
-    return member_generation(member) >= HANDOVER_SUCCESSIONS and handover_would(state, member, held, uncovered, now) != ""
-
 
 
 # Attention items that tell of a state and ask nothing of anyone: a landed run that shows only these is at rest.
@@ -1410,7 +1346,8 @@ def wakes_coordinator(occasion):
     if on == "turn-end":
         return turn_end_wake(occasion, policy)
     if on == "unstarted":
-        return "spawn" if policy.get("wake_on_ready") == "off" else None
+        # With auto_handover the engine itself registers members nobody else tells the coordinator of.
+        return "spawn" if policy.get("wake_on_ready") == "off" or policy.get("auto_handover") == "on" else None
     if on == "idle":
         return "idle"
     if on == "pause":
@@ -2495,41 +2432,73 @@ def project_base(d, repo):
     return commit if git(repo, "cat-file", "-e", commit + "^{commit}", optional=True) is not None else None
 
 
-def carried(repo, name, members, posts, revision, base=None):
-    """What `withdrawn_in` finds in @NAME's commit REVISION among the members it waits for, directly or through
-    another, and among the members whose place it took (`replace`). What a retired member left unpassed must not ride into the candidate
-    on the commit of a member that came after it, however far down the chain: the report is waived by the retirement,
-    the work is not. A successor's own earlier READY stays exempt (`taken`), so the chain it built and reported is its
-    own; what its predecessor left unpassed is not."""
-    member = members.get(name, {})
-    return withdrawn_in(repo, upstream(member, members) | {name}, members, posts, revision, base)
+def carried(repo, member, members, posts, revision, base=None):
+    """What `withdrawn_in` finds in MEMBER's commit REVISION among the members it waits for, directly or through
+    another. What a retired member left unpassed must not ride into the candidate on the commit of a member that came
+    after it, however far down the chain: the report is waived by the retirement, the work is not."""
+    return withdrawn_in(repo, upstream(member, members), members, posts, revision, base)
 
 
-def predecessor_of(name, members):
-    """The member whose place @NAME took: the retired one whose `replaced_by` is NAME. '' when it took nobody's.
-
-    A chain hands over one link at a time (`replace` refuses an old member that was already replaced), so the first
-    match is the immediate predecessor."""
-    return next((old for old, entry in members.items() if entry.get("killed") and entry.get("replaced_by") == name), "")
+def lineage(name, members):
+    """@NAME and every member whose place it holds, in roster order."""
+    return [one for one in members if successor(one, members) == name]
 
 
-def worktree_head(repo, agent_id):
-    """HEAD of the checkout Git registers as `agent-<AGENT_ID>`: the commits a member made and never reported live
-    there, which nothing else in the roster can see. None when no such worktree exists or it holds no commit."""
-    if not isinstance(agent_id, str) or not agent_id:
-        return None
-    listed = git(repo, "worktree", "list", "--porcelain", optional=True)
-    if not listed:
-        return None
-    folder, head = None, None
-    for line in listed.decode("utf-8", "replace").splitlines() + [""]:
+def lineage_commits(name, members, posts):
+    """Every commit @NAME's piece was reported with or handed over at, by whoever held it."""
+    line = lineage(name, members)
+    return [commit for one in line for commit in earlier_commits(one, posts)] + [
+        members[one]["predecessor_commit"] for one in line if isinstance(members[one].get("predecessor_commit"), str)]
+
+
+def member_worktree(project, agent):
+    """(folder, HEAD) of the worktree Git registers as `agent-<AGENT>`, or None. Git failing is a ValueError."""
+    folder = head = None
+    for line in git(project, "worktree", "list", "--porcelain").decode(errors="replace").splitlines() + [""]:
         if line.startswith("worktree "):
-            folder, head = os.path.basename(os.path.realpath(line[len("worktree "):])), None
+            folder, head = line[len("worktree "):], None
         elif line.startswith("HEAD "):
-            head = line[len("HEAD "):].strip()
-        elif not line and folder == "agent-" + agent_id:
-            return head if head and git(repo, "cat-file", "-e", head + "^{commit}", optional=True) is not None else None
+            head = line[len("HEAD "):]
+        elif not line and folder and os.path.basename(folder) == "agent-" + agent:
+            return folder, head
     return None
+
+
+def predecessor_work(d, name, members, posts, stood):
+    """(the commit @NAME's successor builds on or None, the lines its BRIEF says of @NAME's work). Read before @NAME is
+    retired, from its own worktree first: that holds what it committed after its last READY. STOOD is its READY commit
+    that counts, or None."""
+    member, project = members[name], os.path.dirname(os.path.dirname(os.path.abspath(d)))
+    if (member.get("role") != "worker" or member.get("writes") == "0" or kind_of(member) in READ_ONLY
+            or not (member.get("isolated") == "1" or project_is_repo(d))):
+        return None, []
+    commit, notes = None, []
+    try:
+        found = member_worktree(project, member["id"]) if member.get("id") else None
+        if found:
+            folder, head = found
+            if head and not is_ancestor(project, head, "HEAD"):  # one the project holds is no work of its own
+                commit = head
+            import verify  # late: verify.py imports this module
+            repo = verify.repository(verify.Path(project))
+            loose = verify.pending_changes(verify.Path(folder), repo and repo[1], timeout=20)
+            if loose:
+                notes.append("%d uncommitted file(s), in no commit, are left in %s: %s%s. Take over what is still needed." % (
+                    len(loose), folder, ", ".join(map(shown, loose[:5])), " and more" if len(loose) > 5 else ""))
+    except (ValueError, OSError) as error:
+        notes.append("Git could not read @%s's worktree (%s), so later commits or uncommitted files of its own there are "
+                     "unknown: look before you build." % (name, " ".join(str(error).split())[:200]))
+    handed = member.get("predecessor_commit")
+    commit = commit or next(reversed(earlier_commits(name, posts)), None) or handed
+    if not commit:
+        return None, notes
+    failed = [one for held in lineage(name, members) for one in earlier_commits(held, posts) if one != stood
+              and is_ancestor(project, one, commit) and not (stood and is_ancestor(project, one, stood))]
+    notes.insert(0, "You build on its commit %s.%s" % (commit, " It holds %s, which had not passed: fix that work forward."
+                                                      % failed[-1][:12] if failed else ""))
+    if handed and handed != commit and not is_ancestor(project, handed, commit):
+        notes.append("That commit does not hold %s, which @%s was handed and never merged." % (handed[:12], name))
+    return commit, notes
 
 
 def merge_after(member, changes, before=""):
@@ -4681,6 +4650,48 @@ def heavy(name, member, posts, cap_val=None):
             and own_report(name, assigned(member, posts)) is not None)
 
 
+# Provisional figures, from few samples: one run with 15 cold steps. Measure again before auto_handover is on by default.
+HANDOVER_READY_HELD = 125_000  # held at a READY that leaves work uncovered
+HANDOVER_COLD_HELD = 100_000  # held at a wake whose prompt cache is gone
+HANDOVER_GENERATIONS = 2
+
+
+def at_rest(name, member, posts):
+    """Whether NAME answered all it was given: its last report (READY, finding, verdict or hand-back) comes after every
+    post to it that it was woken for or read. A member inside a ten-minute build looks as cold as one that ended."""
+    report = next((p["seq"] for p in reversed(posts) if p["agent"] == name and (
+        p.get("kind") in ("ready", "finding") or "outcome" in p or is_handback(p))), None)
+    given = max(member.get("last_read_seq", 0), member.get("last_nudged_seq", 0))
+    return report is not None and not any(report < p["seq"] <= given and name in p["to"] for p in posts)
+
+
+def handover_due(state, posts, name, now):
+    """Why NAME's piece changes hands before NAME is given anything more: "ready", its READY left work uncovered;
+    "cold", a wake would buy its context again; or "". The hooks ask nothing of this: `ready` and `claim` alone decide."""
+    member = state["members"].get(name)
+    if (name == COORDINATOR or not isinstance(member, dict) or policy_of(state)["auto_handover"] != "on"
+            or state.get("closed") or state.get("paused") or member.get("killed") or member.get("paused")
+            or member.get("milestone_held") == "1" or member.get("checks_held") == "1"
+            or member_generation(member) >= HANDOVER_GENERATIONS):
+        return ""
+    verifier, held, own = member.get("role") == "verifier", member.get("held"), member_budget(state, member)
+    if (not (verifier or writes(member)) or type(held) is not int or (own and used_by(state, member) >= own)
+            or not at_rest(name, member, posts)):
+        return ""
+    if not verifier and held >= HANDOVER_READY_HELD and handover_remaining(member, posts, name):
+        return "ready"
+    return "cold" if held >= HANDOVER_COLD_HELD and cold_wake(member, now) else ""
+
+
+def next_name(old, members):
+    """The name an automatic successor of OLD takes: w-2, then w-3, the first no member and no group has."""
+    base = re.sub(r"-[0-9]+$", "", old) if member_generation(members[old]) else old
+    number = 2
+    while (new := "%s-%d" % (base, number)) in members or not usable_name(new, members):
+        number += 1
+    return new
+
+
 def assignment_start(member):
     """The number MEMBER's assignment last changed after, or 0 for none: a whole positive number, that and no other
     shape. A hand edit writes `3.0`, which is the board's 3 (hooks/roster.ts reads a whole number the same way);
@@ -6055,7 +6066,7 @@ def init_args(args):
         if policy.get("handover") != "on":
             sys.exit("context_cap needs handover=on")
         policy["context_cap"] = found["context_cap"]
-    if found.get("auto_handover") == "on" and policy.get("handover") != "on":
+    if policy.get("auto_handover") == "on" and policy.get("handover") != "on":
         sys.exit("auto_handover needs handover=on")
     return title, policy
 
@@ -7277,6 +7288,238 @@ def main(argv):
             """The dependencies, of {name: READY post}, whose READY commit REVISION does not contain."""
             return [dep for dep, post in deps.items() if post.get("revision") and not is_ancestor(repo, post["revision"], revision)]
 
+        def replace_member(old, new, typed, trigger=""):
+            """Put NEW in @OLD's place with the TYPED fields, its BRIEF on the board. Every refusal comes before the first
+            write, and the roster is saved with the BRIEF pending in it: cut short before that save @OLD stands as it
+            was, after it the next load posts the BRIEF. TRIGGER is the `handover_due` reason when the engine does it."""
+            # A removed member can still be replaced: that is how the members waiting for it get a successor.
+            if old == COORDINATOR or new in members or not usable_name(new, members):
+                sys.exit("replace needs an existing member and a new, unused name that is not a group's")
+            if members[old].get("replaced_by"):
+                sys.exit("@%s was already replaced by @%s; replace @%s instead" % (old, members[old]["replaced_by"], members[old]["replaced_by"]))
+            before_counts, before_family = roster_counts(state), set(family_limit_errors(state))
+            entry = {key: value for key, value in members[old].items() if key in INHERITED}
+            if members[old].get("sized"):  # an effort its size gave it: the successor takes its own from the size
+                entry.pop("effort", None)
+            # One more generation than the member it succeeds; a roster from before 0.8.0 has none to count from.
+            entry["generation"] = member_generation(members[old]) + 1
+            given = assignments(typed, MEMBER_FIELDS - {"killed", "why"})
+            if members[old].get("budget"):  # a cap named for the piece stays on it: the default would be a raise nobody gave
+                entry["budget"] = members[old]["budget"]
+            entry.update(given)
+            if "milestone" not in given and keeps_accepted_milestone(entry, state):
+                sys.exit("@%s's milestone %s was accepted, so @%s would keep it and never start: give it an open one "
+                         "(milestone=NAME) or register a member for the piece (member NAME …); nothing was changed"
+                         % (old, entry["milestone"], new))
+            if "milestone" in given:  # as `member` takes it
+                why = milestone_refusal(new, given["milestone"], entry.get("role", "worker"), given.get("id"),
+                                        state.get("milestones") if isinstance(state.get("milestones"), list) else [])
+                if why:
+                    sys.exit(why + "; nothing was changed")
+                if not given["milestone"]:
+                    entry.pop("milestone", None)
+            if members[old].get("profile") in READ_ONLY and "profile" in given and given["profile"] not in READ_ONLY and "writes" not in given:
+                entry.pop("writes", None)  # as in `member`: a specialist turned worker or designer writes again unless told otherwise
+            if (kind_of(entry) == "investigator" and family(model_of(entry)) == "fable"
+                    and not (kind_of(members[old]) == "investigator" and family(model_of(members[old])) in {"opus", "fable"}
+                             and effort_of(entry) == "medium")):
+                sys.exit("Fable escalation requires replacing an Opus investigator with model=fable effort=medium")
+            entry["last_read_seq"] = len(posts)
+            if "alloc" in members[old]:  # the piece changes hands, and its share with it
+                entry["alloc"] = members[old]["alloc"]
+            # As at a retirement: the commit that counted when it left, so work built on a report that stood stays good.
+            ready_post = readiness(members, posts).get(old)
+            standing = (ready_post or {}).get("revision")
+            commit, work = predecessor_work(d, old, members, posts, standing or members[old].get("stood"))
+            if commit:
+                entry["predecessor_commit"] = commit
+                if isinstance(members[old].get("synced_deps"), dict):  # merged into that commit, so in the successor's too
+                    entry["synced_deps"] = dict(members[old]["synced_deps"])
+                if members[old].get("isolated") == "1" or given.get("isolated") == "1":  # `sync` refuses the shared checkout
+                    work.append("First, from your own worktree, run `board.py %s sync %s`: it merges that commit."
+                                % (os.path.abspath(d), new))
+            if standing:
+                members[old]["stood"] = standing
+            if trigger:
+                members[old]["handed_over"] = trigger
+            members[old]["killed"] = "1"
+            members[old]["replaced_by"] = new
+            members[old].pop("paused", None)
+            # Folded before it is validated, as `member` does: a verifier is refused a wait given as after= too. Only
+            # the names this command asks for are checked as new: an inherited wait for a retired member stays.
+            asked = ",".join(filter(None, [given.get("depends", ""), given.get("after", "")]))
+            named = {"depends", "after"} & given.keys()
+            merge_after(entry, given, members[old].get("after", ""))
+            if named:
+                given["depends"] = asked
+            if entry.get("role") != "verifier" and "after_checks" not in given:
+                entry.pop("after_checks", None)  # a verifier's own, dropped with its role as `reviews` is
+            validate_member(new, entry, given, members)
+            if "reviews" in given:
+                set_reviews(entry, given["reviews"], members)
+            elif entry.get("role") != "verifier":
+                entry.pop("reviews", None)
+            if given.get("id"):  # started as it is registered, as in `member`
+                started_as(entry)
+            if given.get("group") in {"", "-"}:
+                entry.pop("group", None)
+            if "depends" in given:
+                entry["depends"] = ",".join(dependencies(entry))
+            members[new] = entry
+            # Resolved through the chain: a question put to an earlier, already retired member is the successor's too.
+            open_questions = [seq for seq, _, recip in unanswered(members, posts) if successor(recip, members) == new]
+            for member in members.values():  # whoever waited for the old member now waits for the new one
+                if member.get("depends"):
+                    member["depends"] = ",".join(dict.fromkeys(new if dep == old else dep for dep in dependencies(member)))
+                if member.get("after"):
+                    member["after"] = ",".join(dict.fromkeys(new if dep == old else dep for dep in member["after"].split(",")))
+                if member.get("reviews"):  # and whoever reviewed its READY early reviews the successor's, if still a non-consultant worker
+                    if entry.get("role") == "worker" and entry.get("consult") != "1":
+                        updated = list(dict.fromkeys(new if dep == old else dep for dep in member["reviews"].split(",") if dep))
+                    else:
+                        updated = list(dict.fromkeys(dep for dep in member["reviews"].split(",") if dep and dep != old))
+                    if updated:
+                        member["reviews"] = ",".join(updated)
+                    else:
+                        member.pop("reviews", None)
+            stranded(new, members)
+            # Only what this command asks for: an inherited wait for a removed member is the blocked
+            # state Attention already lists, and replacing the waiter must stay possible.
+            if any(dep not in members or members[dep].get("role") != "worker" or members[dep].get("killed")
+                   or members[dep].get("consult") == "1" for dep in dependencies(given)):
+                sys.exit("dependencies must be registered, active non-consultant workers; nothing was changed")
+            looped = cyclic(members)
+            if looped:
+                sys.exit("dependency cycle through @%s: a member that waited for @%s would wait for itself; nothing was changed"
+                         % (looped, old))
+            # Whoever waited for the old member waits for the successor now: a milestone it names holds them all.
+            if ({"depends", "after", "milestone"} & given.keys()) and crosses_milestones(new, members):
+                sys.exit(CROSSED_MILESTONES + "; nothing was changed")
+            hold_milestones(state)
+            if given.get("id") and entry.get("milestone_held") == "1":
+                sys.exit(held_refusal(state, new, entry) + "; nothing was changed")
+            errors = added_limit_errors(state, before_counts, before_family)
+            if errors:
+                sys.exit("over the run's limits, nothing was changed: " + "; ".join(errors))
+            stop_gate(d, state, old, "killed", persist=False)
+            if model_of(entry).lower() == "inherit" and any(f in state.get("limits", {}) for f in FAMILIES):
+                print(f"note: @{new} has model=inherit, which cannot be checked against family limits here", file=sys.stderr)
+            briefs = [p for p in posts if p["agent"] == COORDINATOR and old in p["to"] and briefed(p)]
+            # A post with `ask` is the old member's brief by the members its fields name: its own when it names the old
+            # member alone, shared when it names others too. Legacy: an older one goes by its
+            # `to`, with the first line telling a brief addressed to the member from one that names it further down;
+            # one that reached others too is shared: it goes along, but never stands in for the member's own. When
+            # none was addressed to it, those that name it stand in.
+            def addressed(p):
+                head, _, rest = p["text"].partition("\n")
+                return old in targets(head, members, include_killed=True, sender=COORDINATOR) or old not in mentions(rest)
+            heads = [(p, [n for n in briefed(p) if n != new]) for p in briefs if "ask" in p and old in briefed(p)]
+            heads += [(p, [n for n in p["to"] if n != new]) for p in briefs if "ask" not in p and addressed(p)]
+            heads.sort(key=lambda head: head[0]["seq"])
+            own = [p for p, reached in heads if reached == [old]] or ([] if heads else [p for p in briefs if "ask" not in p])
+            shared = [p for p, reached in heads if len(reached) > 1]
+
+            def brief_body(post):  # a brief by its field may have no BRIEF word: its first line loses its mentions
+                lines = post["text"].split("\n")
+                head = REPORT_WORD.match(lines[0])
+                # Only the BRIEF heading goes: `SHUTDOWN handling must …` in a brief by its field is the task's own words.
+                first = (lines[0][head.end():] if head and head[1] == "BRIEF" else re.sub(r"^(?:@[\w-]+[ \t,:]*)*", "", lines[0], flags=re.A)).strip()
+                return "\n".join(([first] if first else []) + lines[1:])
+
+            parts = ["Shared brief #%d: %s" % (p["seq"], brief_body(p)) for p in shared] + [brief_body(p) for p in own[-1:]]
+            body = "\n".join(parts) or "(@%s had no brief on the board)" % old
+            history = " ".join("#%d" % p["seq"] for p in posts if p["agent"] == old) or "none"
+            # what the old member was sent and never read (or left unanswered) would otherwise be lost with it
+            owed_seqs = sorted({p["seq"] for p in posts if old in p["to"] and p["seq"] > members[old]["last_read_seq"]}
+                               | set(open_questions))
+            owed = " ".join("#%d" % seq for seq in owed_seqs)
+            if policy_of(state)["handover"] == "on":
+                meta = {}
+                rec = write_handover(d, state, posts, old, "replace", successor=new, ready=ready_post,
+                                     swallow_error=True, out=meta)
+                rec_line = "Handover record: " + (meta["path"] if meta.get("written") else "not written (%s)" % meta.get("error"))
+                if rec["revision"]:
+                    rev_line = "Revision: %s (%s; %s)" % (rec["revision"], rec["revision_from"], "verified" if rec["verified"] else "not verified")
+                else:
+                    rev_line = "Revision: none recorded"
+                scope_val = rec["remaining_scope"]
+                if scope_val is None:
+                    scope_line = "Remaining scope: not recorded"
+                elif not scope_val:
+                    scope_line = "Remaining scope: none"
+                else:
+                    scope_line = "Remaining scope:\n" + "\n".join("- " + str(item) for item in scope_val)
+                findings_block = ""
+                if rec["open_findings"]:
+                    f_lines = [
+                        "- %s (#%d%s): %s" % (
+                            f["id"], f["seq"], ", " + f["cause"] if f.get("cause") else "", f["text"] or SEE_POST)
+                        for f in rec["open_findings"]
+                    ]
+                    findings_block = (
+                        "\nThe verifier's open findings on this work are yours. Answer each in your READY's answers, "
+                        "{\"F1\": {\"status\": \"fixed\" or \"disputed\", \"evidence\": \"...\"}}:\n" + "\n".join(f_lines)
+                    )
+                nc = rec["next_check"]
+                if nc:
+                    if nc.get("exit") is not None or nc.get("log"):
+                        nc_detail = " (exit %s; log %s)" % (nc.get("exit"), nc.get("log"))
+                    else:
+                        nc_detail = ""
+                    nc_line = "Next check: %s `%s`%s" % (nc.get("class") or "integration", nc.get("command"), nc_detail)
+                else:
+                    nc_line = "Next check: none recorded"
+                de_block = ("\nDead ends @%s reported (do not repeat them):\n" % old
+                            + "\n".join("- " + entry for entry in rec["dead_ends"])) if rec["dead_ends"] else ""
+                cw_block = ("\nClosing words: " + ", ".join(rec["closing_words"])) if rec["closing_words"] else ""
+                tail = "\n%s\n%s\n%s%s\n%s%s%s" % (rec_line, rev_line, scope_line, findings_block, nc_line, de_block, cw_block)
+            else:
+                inherited = ["%s (#%d): %s" % (name, finding["seq"], finding["text"][:160] or SEE_POST)
+                             for name, finding in ledger(state, posts).items() if finding["open"] and new in finding["owners"]]
+                tail = ("\nThe verifier's open findings on this work are yours. Answer each in your READY's answers, "
+                        "{\"F1\": {\"status\": \"fixed\" or \"disputed\", \"evidence\": \"...\"}}:\n- " + "\n- ".join(inherited)) if inherited else ""
+            post_message(COORDINATOR, "@%s BRIEF (replaces %s)\n%s\nPredecessor: %s was retired. %sIts posts: %s. "
+                         "Read them before you start, with the show command for %s, and do not redo what they report as done.%s%s"
+                         % (new, old, body, old, "".join(one + " " for one in work), history, old,
+                            " It left these posts addressed to it unread or unanswered, which are now yours to answer: %s." % owed if owed else "",
+                            tail),
+                         [new], save_roster=True, told=not trigger, brief=new)
+            if not trigger:
+                print("spawn @%s as swarm:%s; the hooks record its id (run member %s id=<agent id> only if status still "
+                      "shows none)" % (new, kind_of(entry), new))
+            try:
+                with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
+                    landed = json.load(f).get("accepted")
+            except (OSError, ValueError, AttributeError):
+                landed = False
+            if entry.get("role") == "verifier" and not landed:
+                # The request for the candidate on the table went to the old verifier, by name, and dispatch counts
+                # it as sent: the plan runs again, keeps that candidate and sends its command to the successor. An
+                # accepted candidate asks for no test.
+                run_plan(COORDINATOR)
+
+        def hand_over(name):
+            """The member registered in @NAME's place when `handover_due` says so and it could be, else ''. Never ends the
+            command it runs in: a refused replacement has written nothing, and the roster is read back as it stands."""
+            nonlocal state, posts, members
+            trigger = handover_due(state, posts, name, time.time())
+            if not trigger:
+                return ""
+            member, held = members[name], members[name]["held"]
+            own = member_budget(state, member)
+            why = ""
+            try:
+                # What its predecessor had left of its budget, never a fresh cap.
+                replace_member(name, next_name(name, members), ["budget=%d" % (own - used_by(state, member))] if own else [], trigger)
+            except (SystemExit, ValueError, OSError) as error:
+                why = str(error)
+            state, posts = load(d)
+            members = state["members"]
+            new = members[name].get("replaced_by", "")
+            event(d, "transition", what="handover" if new else "handover-refused", member=name, successor=new,
+                  held=held, trigger=trigger, why=why[:300])
+            return new
+
         if cmd == "started":
             name = known(args[0])
             member = members[name]
@@ -7923,221 +8166,7 @@ def main(argv):
             print(meta["path"])
 
         elif cmd == "replace":
-            old, new = known(args[0]), args[1].lstrip("@").lower()
-            # A removed member can still be replaced: that is how the members waiting for it get a successor.
-            if old == COORDINATOR or new in members or not usable_name(new, members):
-                sys.exit("replace needs an existing member and a new, unused name that is not a group's")
-            if members[old].get("replaced_by"):
-                sys.exit("@%s was already replaced by @%s; replace @%s instead" % (old, members[old]["replaced_by"], members[old]["replaced_by"]))
-            before_counts, before_family = roster_counts(state), set(family_limit_errors(state))
-            entry = {key: value for key, value in members[old].items() if key in INHERITED}
-            if members[old].get("sized"):  # an effort its size gave it: the successor takes its own from the size
-                entry.pop("effort", None)
-            # One more generation than the member it succeeds; a roster from before 0.8.0 has none to count from.
-            entry["generation"] = member_generation(members[old]) + 1
-            given = assignments(args[2:], MEMBER_FIELDS - {"killed", "why"})
-            if members[old].get("budget"):  # a cap named for the piece stays on it: the default would be a raise nobody gave
-                entry["budget"] = members[old]["budget"]
-            entry.update(given)
-            if "milestone" not in given and keeps_accepted_milestone(entry, state):
-                sys.exit("@%s's milestone %s was accepted, so @%s would keep it and never start: give it an open one "
-                         "(milestone=NAME) or register a member for the piece (member NAME …); nothing was changed"
-                         % (old, entry["milestone"], new))
-            if "milestone" in given:  # as `member` takes it
-                why = milestone_refusal(new, given["milestone"], entry.get("role", "worker"), given.get("id"),
-                                        state.get("milestones") if isinstance(state.get("milestones"), list) else [])
-                if why:
-                    sys.exit(why + "; nothing was changed")
-                if not given["milestone"]:
-                    entry.pop("milestone", None)
-            if members[old].get("profile") in READ_ONLY and "profile" in given and given["profile"] not in READ_ONLY and "writes" not in given:
-                entry.pop("writes", None)  # as in `member`: a specialist turned worker or designer writes again unless told otherwise
-            if (kind_of(entry) == "investigator" and family(model_of(entry)) == "fable"
-                    and not (kind_of(members[old]) == "investigator" and family(model_of(members[old])) in {"opus", "fable"}
-                             and effort_of(entry) == "medium")):
-                sys.exit("Fable escalation requires replacing an Opus investigator with model=fable effort=medium")
-            entry["last_read_seq"] = len(posts)
-            if "alloc" in members[old]:  # the piece changes hands, and its share with it
-                entry["alloc"] = members[old]["alloc"]
-            # As at a retirement: the commit that counted when it left, so work built on a report that stood stays good.
-            ready_post = readiness(members, posts).get(old)
-            standing = (ready_post or {}).get("revision")
-            if standing:
-                members[old]["stood"] = standing
-            # What the successor builds on: the commit that stood, or the one the predecessor left in its own checkout,
-            # which nothing else on the roster can see. `sync` merges it and the brief makes that its first step.
-            project = os.path.dirname(os.path.dirname(os.path.abspath(d)))
-            inherited_commit = standing or worktree_head(project, members[old].get("id"))
-            # Not a checkout whose HEAD holds a commit of the predecessor's that had not passed: `carried` refuses that
-            # in a successor's commit and `sync` would refuse to merge it, so handing it on would only strand the piece.
-            if inherited_commit and not standing and any(
-                    is_ancestor(project, left, inherited_commit) for left in withdrawn_commits(old, members, posts)[0]):
-                inherited_commit = None
-            if inherited_commit:
-                entry["predecessor_commit"] = inherited_commit
-            members[old]["killed"] = "1"
-            members[old]["replaced_by"] = new
-            members[old].pop("paused", None)
-            # Folded before it is validated, as `member` does: a verifier is refused a wait given as after= too. Only
-            # the names this command asks for are checked as new: an inherited wait for a retired member stays.
-            asked = ",".join(filter(None, [given.get("depends", ""), given.get("after", "")]))
-            named = {"depends", "after"} & given.keys()
-            merge_after(entry, given, members[old].get("after", ""))
-            if named:
-                given["depends"] = asked
-            if entry.get("role") != "verifier" and "after_checks" not in given:
-                entry.pop("after_checks", None)  # a verifier's own, dropped with its role as `reviews` is
-            validate_member(new, entry, given, members)
-            if "reviews" in given:
-                set_reviews(entry, given["reviews"], members)
-            elif entry.get("role") != "verifier":
-                entry.pop("reviews", None)
-            if given.get("id"):  # started as it is registered, as in `member`
-                started_as(entry)
-            if given.get("group") in {"", "-"}:
-                entry.pop("group", None)
-            if "depends" in given:
-                entry["depends"] = ",".join(dependencies(entry))
-            members[new] = entry
-            # Resolved through the chain: a question put to an earlier, already retired member is the successor's too.
-            open_questions = [seq for seq, _, recip in unanswered(members, posts) if successor(recip, members) == new]
-            for member in members.values():  # whoever waited for the old member now waits for the new one
-                if member.get("depends"):
-                    member["depends"] = ",".join(dict.fromkeys(new if dep == old else dep for dep in dependencies(member)))
-                if member.get("after"):
-                    member["after"] = ",".join(dict.fromkeys(new if dep == old else dep for dep in member["after"].split(",")))
-                if member.get("reviews"):  # and whoever reviewed its READY early reviews the successor's, if still a non-consultant worker
-                    if entry.get("role") == "worker" and entry.get("consult") != "1":
-                        updated = list(dict.fromkeys(new if dep == old else dep for dep in member["reviews"].split(",") if dep))
-                    else:
-                        updated = list(dict.fromkeys(dep for dep in member["reviews"].split(",") if dep and dep != old))
-                    if updated:
-                        member["reviews"] = ",".join(updated)
-                    else:
-                        member.pop("reviews", None)
-            stranded(new, members)
-            # Only what this command asks for: an inherited wait for a removed member is the blocked
-            # state Attention already lists, and replacing the waiter must stay possible.
-            if any(dep not in members or members[dep].get("role") != "worker" or members[dep].get("killed")
-                   or members[dep].get("consult") == "1" for dep in dependencies(given)):
-                sys.exit("dependencies must be registered, active non-consultant workers; nothing was changed")
-            looped = cyclic(members)
-            if looped:
-                sys.exit("dependency cycle through @%s: a member that waited for @%s would wait for itself; nothing was changed"
-                         % (looped, old))
-            # Whoever waited for the old member waits for the successor now: a milestone it names holds them all.
-            if ({"depends", "after", "milestone"} & given.keys()) and crosses_milestones(new, members):
-                sys.exit(CROSSED_MILESTONES + "; nothing was changed")
-            hold_milestones(state)
-            if given.get("id") and entry.get("milestone_held") == "1":
-                sys.exit(held_refusal(state, new, entry) + "; nothing was changed")
-            errors = added_limit_errors(state, before_counts, before_family)
-            if errors:
-                sys.exit("over the run's limits, nothing was changed: " + "; ".join(errors))
-            stop_gate(d, state, old, "killed", persist=False)
-            if model_of(entry).lower() == "inherit" and any(f in state.get("limits", {}) for f in FAMILIES):
-                print(f"note: @{new} has model=inherit, which cannot be checked against family limits here", file=sys.stderr)
-            briefs = [p for p in posts if p["agent"] == COORDINATOR and old in p["to"] and briefed(p)]
-            # A post with `ask` is the old member's brief by the members its fields name: its own when it names the old
-            # member alone, shared when it names others too. Legacy: an older one goes by its
-            # `to`, with the first line telling a brief addressed to the member from one that names it further down;
-            # one that reached others too is shared: it goes along, but never stands in for the member's own. When
-            # none was addressed to it, those that name it stand in.
-            def addressed(p):
-                head, _, rest = p["text"].partition("\n")
-                return old in targets(head, members, include_killed=True, sender=COORDINATOR) or old not in mentions(rest)
-            heads = [(p, [n for n in briefed(p) if n != new]) for p in briefs if "ask" in p and old in briefed(p)]
-            heads += [(p, [n for n in p["to"] if n != new]) for p in briefs if "ask" not in p and addressed(p)]
-            heads.sort(key=lambda head: head[0]["seq"])
-            own = [p for p, reached in heads if reached == [old]] or ([] if heads else [p for p in briefs if "ask" not in p])
-            shared = [p for p, reached in heads if len(reached) > 1]
-
-            def brief_body(post):  # a brief by its field may have no BRIEF word: its first line loses its mentions
-                lines = post["text"].split("\n")
-                head = REPORT_WORD.match(lines[0])
-                # Only the BRIEF heading goes: `SHUTDOWN handling must …` in a brief by its field is the task's own words.
-                first = (lines[0][head.end():] if head and head[1] == "BRIEF" else re.sub(r"^(?:@[\w-]+[ \t,:]*)*", "", lines[0], flags=re.A)).strip()
-                return "\n".join(([first] if first else []) + lines[1:])
-
-            parts = ["Shared brief #%d: %s" % (p["seq"], brief_body(p)) for p in shared] + [brief_body(p) for p in own[-1:]]
-            body = "\n".join(parts) or "(@%s had no brief on the board)" % old
-            history = " ".join("#%d" % p["seq"] for p in posts if p["agent"] == old) or "none"
-            # what the old member was sent and never read (or left unanswered) would otherwise be lost with it
-            owed_seqs = sorted({p["seq"] for p in posts if old in p["to"] and p["seq"] > members[old]["last_read_seq"]}
-                               | set(open_questions))
-            owed = " ".join("#%d" % seq for seq in owed_seqs)
-            if policy_of(state)["handover"] == "on":
-                meta = {}
-                rec = write_handover(d, state, posts, old, "replace", successor=new, ready=ready_post,
-                                     swallow_error=True, out=meta)
-                rec_line = "Handover record: " + (meta["path"] if meta.get("written") else "not written (%s)" % meta.get("error"))
-                if rec["revision"]:
-                    rev_line = "Revision: %s (%s; %s)" % (rec["revision"], rec["revision_from"], "verified" if rec["verified"] else "not verified")
-                else:
-                    rev_line = "Revision: none recorded"
-                scope_val = rec["remaining_scope"]
-                if scope_val is None:
-                    scope_line = "Remaining scope: not recorded"
-                elif not scope_val:
-                    scope_line = "Remaining scope: none"
-                else:
-                    scope_line = "Remaining scope:\n" + "\n".join("- " + str(item) for item in scope_val)
-                findings_block = ""
-                if rec["open_findings"]:
-                    f_lines = [
-                        "- %s (#%d%s): %s" % (
-                            f["id"], f["seq"], ", " + f["cause"] if f.get("cause") else "", f["text"] or SEE_POST)
-                        for f in rec["open_findings"]
-                    ]
-                    findings_block = (
-                        "\nThe verifier's open findings on this work are yours. Answer each in your READY's answers, "
-                        "{\"F1\": {\"status\": \"fixed\" or \"disputed\", \"evidence\": \"...\"}}:\n" + "\n".join(f_lines)
-                    )
-                nc = rec["next_check"]
-                if nc:
-                    if nc.get("exit") is not None or nc.get("log"):
-                        nc_detail = " (exit %s; log %s)" % (nc.get("exit"), nc.get("log"))
-                    else:
-                        nc_detail = ""
-                    nc_line = "Next check: %s `%s`%s" % (nc.get("class") or "integration", nc.get("command"), nc_detail)
-                else:
-                    nc_line = "Next check: none recorded"
-                de_block = ("\nDead ends @%s reported (do not repeat them):\n" % old
-                            + "\n".join("- " + entry for entry in rec["dead_ends"])) if rec["dead_ends"] else ""
-                cw_block = ("\nClosing words: " + ", ".join(rec["closing_words"])) if rec["closing_words"] else ""
-                tail = "\n%s\n%s\n%s%s\n%s%s%s" % (rec_line, rev_line, scope_line, findings_block, nc_line, de_block, cw_block)
-            else:
-                inherited = ["%s (#%d): %s" % (name, finding["seq"], finding["text"][:160] or SEE_POST)
-                             for name, finding in ledger(state, posts).items() if finding["open"] and new in finding["owners"]]
-                tail = ("\nThe verifier's open findings on this work are yours. Answer each in your READY's answers, "
-                        "{\"F1\": {\"status\": \"fixed\" or \"disputed\", \"evidence\": \"...\"}}:\n- " + "\n- ".join(inherited)) if inherited else ""
-            # The piece's commit is not in the successor's branch yet, and every later rule (a READY holding what the
-            # piece builds on, the verifier reading one revision) rests on it being there: sync is its first step.
-            first_step = ""
-            if entry.get("predecessor_commit"):
-                first_step = ("\nFirst, from your worktree: run `board.py %s sync %s`. It merges @%s's commit %s, which this "
-                              "piece builds on (and any dependency's READY you lack) and says what it merged. Check the "
-                              "result before you build on it."
-                              % (os.path.basename(os.path.abspath(d)), new, old, entry["predecessor_commit"][:12]))
-            brief_post = post_message(COORDINATOR, "@%s BRIEF (replaces %s)\n%s%s\nPredecessor: %s was retired. Its posts: %s. "
-                         "Read them before you start, with the show command for %s, and do not redo what they report as done.%s%s"
-                         % (new, old, body, first_step, old, history, old,
-                            " It left these posts addressed to it unread or unanswered, which are now yours to answer: %s." % owed if owed else "",
-                            tail),
-                         [new], save_roster=True, brief=new)
-            # The post is named so whoever succeeds the piece can hand its own text on as the successor's prompt.
-            print("posted #%d; spawn @%s as swarm:%s; the hooks record its id (run member %s id=<agent id> only if "
-                  "status still shows none)" % (brief_post["seq"], new, kind_of(entry), new))
-            try:
-                with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
-                    landed = json.load(f).get("accepted")
-            except (OSError, ValueError, AttributeError):
-                landed = False
-            if entry.get("role") == "verifier" and not landed:
-                # The request for the candidate on the table went to the old verifier, by name, and dispatch counts
-                # it as sent: the plan runs again, keeps that candidate and sends its command to the successor. An
-                # accepted candidate asks for no test.
-                run_plan(COORDINATOR)
+            replace_member(known(args[0]), args[1].lstrip("@").lower(), args[2:])
 
         elif cmd == "grant":
             name = known(args[0])
@@ -8710,7 +8739,7 @@ def main(argv):
                              "text": "READY", "kind": "ready"}]).items() if n != sender and p.get("revision")}
                     synced = member.get("synced_deps") if isinstance(member.get("synced_deps"), dict) else {}
                     merged = [post.get("revision") for post in deps.values()] + [str(rev) for rev in synced.values()]
-                    earlier = earlier_commits(sender, posts)
+                    earlier = lineage_commits(sender, members, posts)
                     # Where the member's work began, as far as the board knows: the start its checkout recorded, and the
                     # base each READY of its own recorded (a fix on a new branch began inside the work it reported).
                     starts = [member["start"]] if isinstance(member.get("start"), str) else []
@@ -8731,7 +8760,7 @@ def main(argv):
                         sys.exit("%s is no commit in the project's repository. Commit your work in a worktree of the project "
                                  "(or fetch it into the project's repository) and give its full ID, or HEAD from your checkout"
                                  % revision)
-                    held = carried(home, sender, members, posts, revision, project_base(d, home))
+                    held = carried(home, member, members, posts, revision, project_base(d, home))
                     if held:
                         sys.exit("your commit still holds @%s's commit %s, which had not passed when @%s was retired. "
                                  "Rebuild your work without it, then report again. Nothing was posted"
@@ -8879,6 +8908,17 @@ def main(argv):
             for peer, clash in conflicts.items():
                 print("conflict: @%s's READY #%d and this commit both change %s. Agree with @%s who changes what before "
                       "the candidate is prepared" % (peer, clash["seq"], ", ".join(clash["files"]), peer))
+            taken = hand_over(sender) if cmd == "ready" else ""
+            if taken:
+                for name in posted["to"]:
+                    # Its READY no longer counts, so whoever waits for the piece is not woken for it: @TAKEN's READY will.
+                    if name != COORDINATOR and not ask and unwoken(name) == [posted["seq"]]:
+                        members[name]["last_nudged_seq"] = posted["seq"]
+                save(d, state)
+                print("@%s takes over what you left uncovered, and you are retired: make no more tool calls and end your turn"
+                      % taken)
+                return
+            member = members[sender]
             if cmd == "ready" and kind_of(member) in READ_ONLY:
                 # A read-only member's report is the background others would each read the sources for again: kept as
                 # a file a brief can name. Seen live: three workers each read the same protocol and tooling documents.
@@ -8918,7 +8958,7 @@ def main(argv):
                 sys.exit("waiting for " + ", ".join(blocked) + " to report READY first (your depends=): nothing to sync "
                          "yet. Sync again once they have")
             deps = {dep: through[dep] for dep in dependencies(member) if dep in through and through[dep].get("revision")}
-            earlier = earlier_commits(name, posts)
+            earlier = lineage_commits(name, members, posts)
             scope = assignment_scope(member)
             import verify  # late: verify.py imports this module
             # A merge may take long (a large repository, hooks): every other board command runs meanwhile, and the
@@ -8940,62 +8980,52 @@ def main(argv):
                 sys.exit("this is the project's own checkout, not your worktree: run `sync` from the worktree you work in")
             # Said here, before the member builds on it: `ready` would refuse the commit only once the work was done.
             base_commit = project_base(d, here)
-            held = carried(here, name, members, posts, head.decode().strip(), base_commit)
+            held = carried(here, member, members, posts, head.decode().strip(), base_commit)
             if held:
                 sys.exit("HEAD still holds @%s's commit %s, which had not passed when @%s was retired: `ready` will refuse a "
                          "commit built on it. Rebuild your branch without it before you go on" % (held[0], held[1][:12], held[0]))
             behind = unmerged(here, deps, head.decode().strip())
-            # What the piece builds on, handed over by `replace`: a successor syncs it like a dependency's READY, since
-            # nothing else on the roster would ever carry its predecessor's last commit into its own branch.
-            old = predecessor_of(name, members)
-            handed = member.get("predecessor_commit") if isinstance(member.get("predecessor_commit"), str) else ""
-            # Merged first: a predecessor's commit usually holds the dependencies' commits already.
-            missing = [(dep, deps[dep]["revision"], True) for dep in behind]
-            if handed and not is_ancestor(here, handed, head.decode().strip()):
-                missing.insert(0, (old, handed, False))
-
-            def label(dep, is_dep):
-                return "@%s's commit" % dep if dep else "the commit this piece builds on"
-
+            # The commit the piece was handed over at, merged first. Never in `synced_deps`: `ready` leaves what those
+            # commits change out of the claims check, and a predecessor's changes are the successor's to answer for.
+            old = next((one for one in lineage(name, members) if members[one].get("replaced_by") == name), "")
+            pieces = {dep: deps[dep]["revision"] for dep in behind}
+            if old and member.get("predecessor_commit") and not is_ancestor(here, member["predecessor_commit"], head.decode().strip()):
+                pieces = {old: member["predecessor_commit"], **pieces}
             if args[1:]:
-                for dep, revision, is_dep in missing:
-                    print("unmerged: %s %s%s" % (label(dep, is_dep), revision,
-                                                 " (READY #%d)" % deps[dep]["seq"] if is_dep else " (predecessor)"))
-                if missing:
+                for dep, revision in pieces.items():
+                    print("unmerged: @%s %s (%s)" % (dep, revision, "READY #%d" % deps[dep]["seq"] if dep in deps else "handed over"))
+                if pieces:
                     sys.exit(1)
-                print("in sync: HEAD contains every dependency's READY commit and the commit its piece builds on")
+                print("in sync: HEAD contains every dependency's READY commit")
                 return
-            for dep, revision, is_dep in missing:  # before the first merge: a dependency's commit may hold what HEAD does not
-                held = carried(here, name, members, posts, revision, base_commit)
+            for dep, revision in pieces.items():  # before the first merge: a dependency's commit may hold what HEAD does not
+                held = carried(here, member, members, posts, revision, base_commit)
                 if held:
-                    sys.exit("%s %s holds @%s's commit %s, which had not passed when @%s was retired: `ready` would refuse a "
-                             "commit built on it. Nothing was merged; %s"
-                             % (label(dep, is_dep), revision[:12], held[0], held[1][:12], held[0],
-                                ("ask @%s to drop that commit from its branch and report READY again" % dep) if is_dep
-                                else "rebuild your branch without it"))
-            if missing:
+                    sys.exit("@%s's commit %s holds @%s's commit %s, which had not passed when @%s was retired: `ready` would "
+                             "refuse a commit built on it. Nothing was merged; ask @%s to drop that commit from its branch and report READY again"
+                             % (dep, revision[:12], held[0], held[1][:12], held[0], dep))
+            if pieces:
                 checkout_head("a merge would mix them into its commit", "")
             # Where this checkout's branch began, before anything is merged: a later READY reports the work from there.
             start = fresh(here, checkout_start(here), earlier)
             synced = {dep: post["revision"] for dep, post in deps.items() if dep not in behind}
             try:
-                for dep, revision, is_dep in missing:
+                for dep, revision in pieces.items():
                     try:
                         verify.git(here, "merge", "--no-autostash", "--no-edit", "--no-ff", revision)
                     except ValueError as error:
                         verify.git(here, "merge", "--abort", optional=True)
                         if verify.git(here, "rev-parse", "-q", "--verify", "MERGE_HEAD", optional=True) is not None:
-                            sys.exit("merging %s %s failed and git could not abort it: %s. The checkout is in the "
+                            sys.exit("merging @%s's commit %s failed and git could not abort it: %s. The checkout is in the "
                                      "middle of that merge: finish it or run `git merge --abort`, then sync again"
-                                     % (label(dep, is_dep), revision[:12], error))
-                        sys.exit("merging %s %s failed, so it was aborted: %s. If it conflicts, %s; if Git asks for an "
-                                 "identity or a signing key, configure it for this repository. Then sync again"
-                                 % (label(dep, is_dep), revision[:12], error,
-                                    ("resolve it with @%s on the board or merge it yourself" % dep) if is_dep
-                                    else "merge it yourself, and tell @coordinator your predecessor's commit is not mergeable"))
-                    if dep:
+                                     % (dep, revision[:12], error))
+                        sys.exit("merging @%s's commit %s failed, so it was aborted: %s. If it conflicts, %smerge it "
+                                 "yourself; if Git asks for an identity or a signing key, configure "
+                                 "it for this repository. Then sync again" % (
+                                     dep, revision[:12], error, "resolve it with @%s on the board or " % dep if dep in deps else ""))
+                    if dep in deps:
                         synced[dep] = revision
-                    print("merged %s %s" % (label(dep, is_dep), revision[:12]))
+                    print("merged @%s's commit %s" % (dep, revision[:12]))
             finally:  # merges made before one failed are in the checkout, so the record holds them too
                 state, posts = relocked()
                 members = state["members"]
@@ -9015,13 +9045,12 @@ def main(argv):
                 sys.exit("@%s's assignment changed while sync ran. The merges it made are in the checkout and recorded: "
                          "read the board and check them against the new assignment before you report" % name)
             now = readiness(members, posts)
-            # A predecessor's commit is nobody's READY to move: only a dependency's own report can change under the merge.
-            moved = [dep for dep, revision in synced.items() if dep in deps and now.get(dep, {}).get("revision") != revision]
+            moved = [dep for dep, revision in synced.items() if now.get(dep, {}).get("revision") != revision]
             if moved:  # reported again, or withdrawn, while the merge ran
                 print("note: %s changed while sync ran, so HEAD may not hold the READY commit now on the board: "
                       "sync again" % ", ".join("@" + dep for dep in moved))
-            print("in sync: HEAD contains every dependency's READY commit and the commit its piece builds on"
-                  if not missing else "synced: check the merged work, then report with ready %s HEAD" % name)
+            print("in sync: HEAD contains every dependency's READY commit" if not pieces else
+                  "synced: check the merged work, then report with ready %s HEAD" % name)
 
         elif cmd == "confirm":
             if len(args) == 1:  # the finding's number alone: its `kind` and `agent` fields name the investigator
@@ -9280,6 +9309,10 @@ def main(argv):
                     member["wake_claim"] = dict(previous, seq=seq)
                     save(d, state)
                 return
+            taken = hand_over(name)
+            if taken:  # no token, so the hooks send nothing; the successor's BRIEF brings the coordinator to start it
+                sys.exit("@%s is not woken: @%s takes over its piece" % (name, taken))
+            member = members[name]
             token = uuid.uuid4().hex
             member["wake_claim"] = {"token": token, "seq": seq, "attempts": attempts + 1,
                                     "until": now + WAKE_LEASE_SECONDS}

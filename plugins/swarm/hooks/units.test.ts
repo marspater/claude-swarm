@@ -11,7 +11,7 @@ import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, fam
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, handoverDue, handoverCapped, type HandoverMember, type HandoverState, advisorGap, advisorSpent, checkLabel, checkOf, contextStop, availableToAct, coldWake, failOwned, idleComplete, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, memberGeneration, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, predecessorOf, successorName, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
+import { CONTEXT_STOP, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, checkLabel, checkOf, contextStop, availableToAct, coldWake, failOwned, idleComplete, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, memberGeneration, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
@@ -667,18 +667,6 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     rejects_ready?: { rejects: string[]; members: Record<string, { killed?: string; replaced_by?: string; milestone_held?: string; ceiling?: string; paused?: string; depends?: string; id?: string; wake_claim?: { seq: number; attempts: number; until: number } }>; startable?: string[]; expect: boolean }[]
     generations?: { member: { generation?: unknown }; expect: number }[]
     cold_wakes?: { member: { last_step_at?: unknown }; now: number; expect: boolean }[]
-    auto_handover?: {
-      cases: {
-        name: string
-        state: HandoverState
-        member: HandoverMember
-        held: number
-        uncovered: number
-        now: number
-        due: 'ready' | 'cold' | ''
-        capped: boolean
-      }[]
-    }
     idle_complete?: {
       name: string
       state: { closed?: unknown; milestone_boundary?: MilestoneBoundary | null; milestones?: Milestone[]; members?: unknown }
@@ -695,7 +683,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'auto_handover', 'available', 'brief', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'generations', 'idle_complete', 'kind', 'kinds', 'latest', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'generations', 'idle_complete', 'kind', 'kinds', 'latest', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   // who a wake for a piece reaches, as the board reads it: the successor registered in its place, else the member itself
@@ -733,11 +721,6 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   for (const one of parity.generations ?? []) expect([one.member, memberGeneration(one.member)]).toEqual([one.member, one.expect])
   // whether a wake found the prompt cache gone: board.py's cold_wake, off the roster's own last step and nothing else
   for (const one of parity.cold_wakes ?? []) expect([one.member, one.now, coldWake(one.member, one.now)]).toEqual([one.member, one.now, one.expect])
-  // where a piece changes hands by itself, and where a piece that already did is capped: board.py handover_due and handover_capped
-  for (const one of parity.auto_handover?.cases ?? []) {
-    expect([one.name, handoverDue(one.state, one.member, one.held, one.uncovered, one.now)]).toEqual([one.name, one.due])
-    expect([one.name, handoverCapped(one.state, one.member, one.held, one.uncovered, one.now)]).toEqual([one.name, one.capped])
-  }
   if (parity.context) expect(CONTEXT_STOP).toBe(parity.context.stop)
   if (parity.latest) expect(LATEST).toEqual(parity.latest)
   // a member's last report, as board.py's journal_view labels it
@@ -4481,24 +4464,4 @@ test('a FAIL whose findings are its rejected worker\'s own wakes nobody, read st
   if (unknown === undefined) throw new Error('the board line did not parse')
   expect(unknown.raised).toEqual([{ id: 'F1', evidence: 'x' }])
   expect(wakesCoordinator({ ...occasion, post: unknown })).toBe('unread')
-})
-
-test('the predecessor of a member is the retired one whose place it took', () => {
-  const members = {
-    coordinator: { role: 'coordinator', last_read_seq: 0 },
-    w: { role: 'worker', id: 'a1', killed: '1', replaced_by: 'w2', last_read_seq: 1 },
-    w2: { role: 'worker', id: 'a2', killed: '', last_read_seq: 1 },
-    lone: { role: 'worker', id: 'a3', last_read_seq: 1 },
-  }
-  expect(predecessorOf(members, 'w2')).toEqual({ name: 'w', id: 'a1' })
-  // a member that took nobody's place, a name the roster does not hold, and no name at all
-  expect(predecessorOf(members, 'lone')).toBeUndefined()
-  expect(predecessorOf(members, 'w')).toBeUndefined()
-  expect(predecessorOf(members, undefined)).toBeUndefined()
-})
-
-test('a successor takes the first free name after its predecessor', () => {
-  const members = { w: { role: 'worker', last_read_seq: 1 }, 'w-2': { role: 'worker', last_read_seq: 1 } }
-  expect(successorName(members, 'w')).toBe('w-3')
-  expect(successorName({ w: { role: 'worker', last_read_seq: 1 } }, 'w')).toBe('w-2')
 })

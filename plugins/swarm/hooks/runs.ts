@@ -106,6 +106,22 @@ export async function openRunHere($: EngineInterface): Promise<boolean> {
 }
 
 /**
+ * Every process's working folder, as `leftRunning` reads it; undefined where this machine has no lsof. Rejects when the
+ * scan itself failed. Exit 1 is no failure: nothing found, or some process could not be read and the rest is listed.
+ */
+export async function workingFolders($: EngineInterface): Promise<string | undefined> {
+  try {
+    const listed = await $.process.run(['lsof', '-b', '-w', '-a', '-d', 'cwd', '-Fpn'], { timeoutMs: 5000 })
+    if (!listed.stdout.trim() && (listed.exitCode > 1 || listed.stderr.trim())) throw new Error(listed.stderr.trim() || `exit ${listed.exitCode}`)
+    return listed.stdout
+  } catch (error) {
+    // A command that cannot start and one that ran out of time reject alike: only the first fails this too.
+    if (!await $.process.run(['lsof', '-v'], { timeoutMs: 5000 }).then(() => true, () => false)) return undefined
+    throw error
+  }
+}
+
+/**
  * What still runs inside a retired member's own worktree, whose folder carries the agent's id. A process started in
  * the shared folder is not found: nothing ties it to the member that started it.
  */
@@ -119,8 +135,11 @@ export async function leftRunning($: EngineInterface, id: string, listing: strin
     else if (line.startsWith('n') && /^\d+$/.test(pid) && (`${line}/`).includes(`/worktrees/agent-${id}/`)) pids.push(pid)
   }
   if (pids.length === 0) return []
-  const named = await $.process.run(['ps', '-o', 'pid=,comm=', '-p', [...new Set(pids)].join(',')]).catch(() => undefined)
-  return (named?.stdout ?? '').split('\n').flatMap(line => {
+  const found = [...new Set(pids)]
+  const named = await $.process.run(['ps', '-o', 'pid=,comm=', '-p', found.join(',')]).catch(() => undefined)
+  // `ps` only names them: when it fails, lsof has still found them. Exit 1 with nothing said is every one gone.
+  if (!named || (named.exitCode !== 0 && named.stderr.trim())) return found.slice(0, 12).map(one => ({ pid: one, command: 'name unknown' }))
+  return named.stdout.split('\n').flatMap(line => {
     // A `ps` line's pid and command: " 4242 /usr/bin/python3" → ("4242", "/usr/bin/python3"); " 4242 " has no command.
     // https://regex101.com/?flavor=javascript&regex=%5E%5Cs%2A%28%5Cd%2B%29%5Cs%2B%28%5CS.%2A%29%24&flags=gm&testString=%204242%20%2Fusr%2Fbin%2Fpython3%0A%204242%20
     const match = /^\s*(\d+)\s+(\S.*)$/.exec(line)
