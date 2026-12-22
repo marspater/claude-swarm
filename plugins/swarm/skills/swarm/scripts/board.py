@@ -2792,17 +2792,24 @@ def repeats_work(d: str, state: dict, name: str, member: dict) -> "str | None":
         return None
     known = {ref.strip() for ref in member.get("apart", "").split(",") if ref.strip()}
     project = os.path.dirname(os.path.dirname(os.path.abspath(d)))
+    hits = []
     for branch in work_apart(project, state["start"], state.get("started_at")):
         if branch["ref"] in known:
             continue
         hit = next((path for path in branch["files"] if path is not None and any(path_covers(c, path) for c in claims(member))), None)
         if hit:
-            return ("@%s claims %s, which %s has changed in %s this run's start does not hold (newest %s): the work may be done there "
-                    "already. Start the run from that branch or merge it first; or, if this work stands apart from it, register "
-                    "with apart=%s. Nothing was changed"
-                    % (name, hit, branch["ref"], "%d commit%s" % (branch["commits"], "" if branch["commits"] == 1 else "s"),
-                       time.strftime("%Y-%m-%d", time.localtime(branch["newest"])), ",".join(sorted(known | {branch["ref"]}))))
-    return None
+            hits.append((hit, branch["ref"], "%d commit%s" % (branch["commits"], "" if branch["commits"] == 1 else "s"),
+                         time.strftime("%Y-%m-%d", time.localtime(branch["newest"]))))
+    if not hits:
+        return None
+    apart = ",".join(sorted(known | {hit[1] for hit in hits}))
+    if len(hits) == 1:
+        return ("@%s claims %s, which %s has changed in %s this run's start does not hold (newest %s): the work may be done there "
+                "already. Start the run from that branch or merge it first; or, if this work stands apart from it, register "
+                "with apart=%s. Nothing was changed" % (name, *hits[0], apart))
+    return ("@%s claims paths that %d branches have changed in commits this run's start does not hold: %s. The work may be done "
+            "there already. Start the run from one of them or merge them first; or, if this work stands apart from them, register "
+            "with apart=%s. Nothing was changed" % (name, len(hits), "; ".join("%s in %s (%s, newest %s)" % hit for hit in hits), apart))
 
 
 def usable_name(name, members):

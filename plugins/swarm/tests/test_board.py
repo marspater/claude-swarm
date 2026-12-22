@@ -1742,6 +1742,10 @@ class BoardRegressions(unittest.TestCase):
             said = refused("member", "fixer", "paths=src")
             assert "@fixer claims src/a.py, which draft has changed in 1 commit" in said, said
             assert "apart=draft" in said, said
+            single = ("@%s claims %s, which %s has changed in 1 commit this run's start does not hold (newest %s): the work may be "
+                      "done there already. Start the run from that branch or merge it first; or, if this work stands apart from it, "
+                      "register with apart=%s. Nothing was changed")
+            self.assertIn(single % ("fixer", "src/a.py", "draft", earlier[:10], "draft"), said)
             assert "fixer" not in saved(d)["members"]
             run(d, "member", "writer", "paths=docs")  # the old branch is no work in flight, and nothing recent touched docs
             run(d, "member", "reader", "paths=src", "writes=0")  # a member that writes nothing repeats nothing
@@ -1761,6 +1765,27 @@ class BoardRegressions(unittest.TestCase):
             commit("lib/b.py", "1\n", when="2099-01-01T00:00:00")
             git("checkout", "-q", "main")
             run(d, "member", "second", "paths=lib/b.py")
+            # Several branches are named in one refusal: one per branch would cost the coordinator a turn each.
+            day = {}
+            for n in (1, 2, 3):  # b3 is the newest, so the listing's order is not the sorted one
+                when = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - (4 - n) * 86400))
+                day[n] = when[:10]
+                git("checkout", "-qb", "b%d" % n, "main")
+                for text in ("1\n", "2\n")[:2 if n == 2 else 1]:
+                    commit("many/f%d.py" % n, text, when=when)
+            git("checkout", "-q", "main")
+            d = run(os.path.join(t, ".swarm", "several"), "init", "Several").strip()
+            several = ("@sweep claims paths that %d branches have changed in commits this run's start does not hold: %s. The work may be "
+                       "done there already. Start the run from one of them or merge them first; or, if this work stands apart from "
+                       "them, register with apart=b1,b2,b3. Nothing was changed")
+            b1, b2, b3 = ("many/f%d.py in b%d (%s, newest %s)" % (n, n, "2 commits" if n == 2 else "1 commit", day[n]) for n in (1, 2, 3))
+            claim = ("member", "sweep", "paths=many/f1.py,many/f2.py,many/f3.py")
+            self.assertIn(several % (3, f"{b3}; {b2}; {b1}"), refused(*claim))
+            self.assertIn(several % (2, f"{b3}; {b1}"), refused(*claim, "apart=b2"))  # the known one stays in the list
+            self.assertIn(single % ("sweep", "many/f3.py", "b3", day[3], "b1,b2,b3"), refused(*claim, "apart=b2,b1"))
+            assert "sweep" not in saved(d)["members"]
+            run(d, *claim, "apart=b1,b2,b3")
+            assert saved(d)["members"]["sweep"]["apart"] == "b1,b2,b3"
 
     def test_work_apart_reads_no_branch_its_start_already_holds(self):
         with tempfile.TemporaryDirectory() as t:
