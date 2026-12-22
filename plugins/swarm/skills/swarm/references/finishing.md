@@ -2,7 +2,7 @@
 
 ## Accept and commit
 
-`VERIFY accept <candidate>` only after the verifier reports success. Under `accept=user` it is refused until the user approves: tell them the candidate passed and to type `/swarm-approve accept` (`approve` is hooks-only), which approves the candidate the pane shows and is refused when another has replaced it. Under `accept=preapproved` the engine accepts a non-partial pass itself: in a shared checkout the `approval` wake then asks only for the commit message, and in an isolated one it lands, closing too when `close=preapproved`.
+`VERIFY accept <candidate>` only after the verifier reports success. Under `accept=user` it is refused until the user approves: tell them the candidate passed and to type `/swarm-approve accept` (`approve` is hooks-only), which approves the candidate the pane shows and is refused when another has replaced it. Under `accept=preapproved` the engine accepts a non-partial pass itself: in a shared checkout the `approval` wake then asks only for the commit message, and in an isolated one it lands, closing too when `close=preapproved` (the unattended run: the `swarm` skill's step 1, Policy).
 
 Acceptance rechecks worker readiness and the source fingerprint. In isolated runs it fast-forwards the user's clean checkout to the exact tested commit. In shared Git runs whatever else is staged does not matter: the commit action stages the verified files anew. Commit with the printed `VERIFY commit <candidate> -m "<message>"`, never with `git add` and `git commit` by hand: the action refuses files edited since the pass and leaves out run data and linked worktrees that no check read. It is the coordinator's command, and a member running it is refused.
 
