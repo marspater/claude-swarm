@@ -2405,13 +2405,16 @@ async function holdFreshRun($: EngineInterface, dir: string): Promise<string> {
   const options = unnamed.map(one => one.option)
   // The board ends an envelope with the cut that sets the budget back, the user's own too: theirs is set again.
   const kept = taken.state === 'made' && taken.envelope && !options.includes(CLEAR_ENVELOPE) && options.length ? [`budget_envelope=${taken.envelope}`] : []
-  const isHeld = await ranLimit($, dir, options) && (!kept.length || await ranLimit($, dir, ['--raise', ...kept]))
-  logEvent($, dir, 'budget-held', { options, kept, held: isHeld })
+  const isHeld = await ranLimit($, dir, options)
+  const isKept = isHeld && (!kept.length || await ranLimit($, dir, ['--raise', ...kept]))
+  logEvent($, dir, 'budget-held', { options, kept, held: isHeld, restored: isKept })
   const was = unnamed.map(one => one.was).join(' and ')
   // shortcut: one attempt, and the run is taken either way, since a run nobody drives is guarded by nothing. Upgrade to
   // a retry at each poll if this is ever seen to fail. An increment the user named for a run made in the same command
   // (`init`, then `limit --raise budget=+N`) is taken back too: the sum is no figure they wrote.
   if (!isHeld) return `Swarm could not take back ${was} this run was made with, which the user did not name. Do it before anything else: limit ${options.join(' ')}`
+  // The cut stands and took the user's envelope with it: said as that, since repeating the cut would set nothing right.
+  if (!isKept) return `Swarm took back ${was} this run was made with (limit ${options.join(' ')}). That cut ended the envelope the user named, and Swarm could not set it again. Do it before anything else: limit --raise ${kept.join(' ')}`
   // Nothing is said of a roster that could not be read: what it held is not known.
   return taken.state === 'made' ? `Swarm took back ${was} this run was made with (limit ${options.join(' ')}): each is a total the user writes in this conversation. Once they name one, set it with limit --raise.${kept.length ? ` The envelope they named stands: ${kept.join(' ')}.` : ''}` : ''
 }
@@ -4052,7 +4055,7 @@ async function messagesHeld($: EngineInterface, held: number): Promise<MessagesH
   if (messagesAt?.held === held) return messagesAt
   try {
     const { context } = await $.session.usage({ breakdown: 'summary' })
-    messagesAt = { held: context.tokens ?? held, messages: context.breakdown?.categories.find(one => one.id === MESSAGES_CATEGORY)?.tokens }
+    messagesAt = { held: context.tokens ?? held, messages: context.breakdown?.categories.find(one => 'id' in one && one.id === MESSAGES_CATEGORY)?.tokens }
   } catch {
     messagesAt = { held, messages: undefined }
   }

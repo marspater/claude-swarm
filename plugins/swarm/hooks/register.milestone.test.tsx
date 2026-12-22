@@ -200,7 +200,7 @@ const NEXT_RUN = '/project/.swarm/next-20261117-101010'
 // Where the board's action stands in the hooks' own call: python3, the script, the run folder, then the action.
 const ACTION_AT = 3
 const HIDDEN_ENVELOPE = 'X=elope; S=/p/board.py; python3 $S /project/.swarm/next init "Sweep budget_env$X=8000000"'
-async function takesRunMade($: Parameters<typeof toolCall>[0], on: Parameters<typeof owning>[0], state: { roster: string; said?: string; isRefused?: boolean; commands?: readonly string[] }): Promise<{ limits: string[]; taken: string; context: string }> {
+async function takesRunMade($: Parameters<typeof toolCall>[0], on: Parameters<typeof owning>[0], state: { roster: string; said?: string; isRefused?: boolean | '--raise'; started?: readonly { id: string; teammateId?: string }[]; commands?: readonly string[] }): Promise<{ limits: string[]; taken: string; context: string }> {
   let pointer = 'old-20261116-101010'
   const { seen, answer, board } = owning(on, {
     exists: true,
@@ -208,8 +208,8 @@ async function takesRunMade($: Parameters<typeof toolCall>[0], on: Parameters<ty
     read: path => path === '/project/.swarm/current' ? `${pointer}\n` : undefined,
     roster: () => state.roster,
   })
-  on('process.run', (_, e) => e.argv[ACTION_AT] === 'limit' && state.isRefused ? { value: { exitCode: 1, stdout: '', stderr: 'locked', isStdoutTruncated: false, isStderrTruncated: false } } : answer(board(e)))
-  on('agent.list', () => ({ value: [] }))
+  on('process.run', (_, e) => e.argv[ACTION_AT] === 'limit' && (state.isRefused === true || (typeof state.isRefused === 'string' && e.argv.includes(state.isRefused))) ? { value: { exitCode: 1, stdout: '', stderr: 'locked', isStdoutTruncated: false, isStderrTruncated: false } } : answer(board(e)))
+  on('agent.list', () => ({ value: (state.started ?? []).map(agent => ({ ...agent, description: '@parser', type: 'swarm:worker', status: 'running' })) as never }))
   on('tool.call', () => {
     pointer = 'next-20261117-101010'
     return { result: { stdout: `${NEXT_RUN}\n`, stderr: '' } }
@@ -261,13 +261,35 @@ const BUDGET_WAYS: readonly (readonly [string, string, string | undefined, reado
   ['a cut stands', madeWith({ budget: '1000000' }, 0, false), undefined, []],
   ['the board\'s own allocation stands', madeWith({ budget: '7400000' }), undefined, []],
   ['a run that has spent keeps its raise', madeWith({ budget: '9000000' }, ALREADY_SPENT, false), undefined, []],
-  ['a run with a member started keeps its raise', JSON.stringify({ title: 'Sweep', limits: { budget: '9000000' }, members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 0 } } }), undefined, []],
+  ['a member id nobody started an agent under proves no run under way', JSON.stringify({ title: 'Sweep', limits: { budget: '9000000' }, members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 0 } } }), undefined, ['limit budget=3000000']],
 ]
 BUDGET_WAYS.forEach(([what, roster, said, expected]) => {
   test(`the budget of a run just made is the user's too: ${what}`, async ($, on) => {
     const { limits, taken } = await takesRunMade($, on, { roster, ...(said ? { said } : {}) })
     expect([limits, taken]).toEqual([[...expected], NEXT_RUN])
   })
+})
+
+const STARTED_ROSTER = JSON.stringify({ title: 'Sweep', limits: { budget: '9000000' }, members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 0 } } })
+const STARTED_AS: readonly (readonly [string, { id: string; teammateId?: string }])[] = [
+  ['under its agent id', { id: 'a1' }],
+  // the roster keeps a teammate's address, which is not the id the host lists it under
+  ['under its teammate address', { id: 'agent-7', teammateId: 'a1' }],
+]
+STARTED_AS.forEach(([how, agent]) => {
+  test(`a run with a member the host started ${how} keeps its raise`, async ($, on) => {
+    const { limits, taken } = await takesRunMade($, on, { roster: STARTED_ROSTER, started: [agent] })
+    expect([limits, taken]).toEqual([[], NEXT_RUN])
+  })
+})
+
+test('a cut that ended the user\'s envelope, which could not be set again, is said as that with the command that sets it', async ($, on) => {
+  const { limits, context } = await takesRunMade($, on, { roster: madeWith({ budget: '9000000', budget_envelope: '12000000' }, 0, false), said: 'it may rise to 12M', isRefused: '--raise' })
+  // the refused raise is answered before the board sees it
+  expect(limits).toEqual(['limit budget=3000000'])
+  expect(context).toContain('could not set it again')
+  expect(context).toContain('limit --raise budget_envelope=12000000')
+  expect(context).not.toContain('could not take back')
 })
 
 test('a run made with the envelope the user wrote keeps it', async ($, on) => {
