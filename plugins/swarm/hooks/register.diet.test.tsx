@@ -270,12 +270,13 @@ test('the deferral cap ends on its own: a compaction held for a pass goes ahead 
 
 // A diet run whose coordinator's turns read the context they are given: TURN runs one of a step per figure in HELD, each
 // read from the cache but for its last 2k, and ends it with the host naming the last. The session's own compaction call
-// is refused, as seen live, so a compaction Swarm owes runs as the /compact command. COMPACT raises the event that
-// command, the user's own /compact or the host's auto compaction raises; SKIP has the host skip it.
-async function floorRun($: Engine, on: Parameters<typeof owning>[0], options: { window?: number; skip?: string } = {}) {
+// is refused, as seen live, so a compaction Swarm owes runs as the /compact command, unless DIRECT has the host accept it.
+// COMPACT raises the event that command, the user's own /compact or the host's auto compaction raises; SKIP has the host
+// skip it.
+async function floorRun($: Engine, on: Parameters<typeof owning>[0], options: { window?: number; skip?: string; direct?: boolean } = {}) {
   let isRaised = false
   const run = dietRun(on, { window: options.window ?? 1_000_000, compact: () => {
-    if (!isRaised) throw new Error('not available in a headless (-p / SDK) session')
+    if (!isRaised && !options.direct) throw new Error('not available in a headless (-p / SDK) session')
     return options.skip === undefined ? undefined : { skip: options.skip }
   } })
   const compact = async (event: { trigger: string; agentId?: string }) => {
@@ -323,6 +324,23 @@ test('a conversation compacted once is compacted again only when it has grown 60
   await run.turn([171_000])
   expect(run.owed().slice(1)).toEqual([{ stage: 'owed', held: 171_000, least: 100_000, floor: 110_000 }])
   expect(run.done()).toBe(2)
+})
+
+test('a compaction the session\'s own call makes has the next step measure the floor', async ($, on) => {
+  const run = await floorRun($, on, { direct: true })
+  await run.turn([120_000])
+  expect(run.stages.at(-1)).toEqual({ stage: 'done', route: 'session' })
+  await run.turn([110_000, 112_000])
+  expect(run.stages.at(-1)).toEqual({ stage: 'not-owed', why: 'would free too little', held: 112_000, least: 100_000, floor: 110_000 })
+  expect(run.done()).toBe(1)
+})
+
+test('a compaction the session\'s own call has skipped sets no floor', async ($, on) => {
+  const run = await floorRun($, on, { direct: true, skip: 'not now' })
+  await run.turn([120_000])
+  expect(run.stages.at(-1)).toEqual({ stage: 'skipped', route: 'session', why: 'not now' })
+  await run.turn([110_000, 112_000])
+  expect(run.owed().slice(1)).toEqual([{ stage: 'owed', held: 112_000, least: 100_000 }])
 })
 
 test('75% of a narrow window compacts a conversation that has not grown 60k past its floor', async ($, on) => {

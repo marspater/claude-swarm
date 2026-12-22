@@ -3852,6 +3852,8 @@ function compacted($: EngineInterface, owed: OwedCompaction, route: Route, skip:
   settledCompaction(owed)
   // One that stood clears an earlier failure that may pass: a later one is asked once more again.
   if (skip === undefined && compactionRetry?.epoch === owed.epoch) compactionRetry = undefined
+  // The session's own call does not reach this plugin's `session.compact` hook in the test host, which arms /compact's.
+  if (skip === undefined && route === Route.session) awaitingFloor = true
   // Only a kill's compaction ends the run's hold on the conversation: one made mid-run keeps coordinating.
   if (skip === undefined && owed.epoch === sessionEpoch && owed.instructions === undefined) {
     sawSwarmCommand = false
