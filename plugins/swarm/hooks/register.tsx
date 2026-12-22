@@ -2026,6 +2026,7 @@ async function bindOnce($: EngineInterface, dir: string): Promise<boolean> {
     const out = saved.stdout.trim()
     const boundDir = RUN.test(out) ? out : canonical
     if (await read($, run) === boundDir) return true
+    claimFigures(boundDir)
     const held = await holdFreshRun($, boundDir)
     // A /clear during the hold: the run is the ended conversation's, not this one's.
     if (sEpoch !== sessionEpoch || isEnding) return false
@@ -2065,6 +2066,24 @@ function unnamedFigures(made: Extract<TakenRun, { state: 'made' }>): readonly Un
   ]
 }
 
+// The run whose figures nobody named are still to be taken back: the board refused or did not answer.
+let holdOwed = ''
+let holdRetry: Promise<void> | undefined
+/** Tries an owed hold again, one attempt at a time, and tells the coordinator once it lands. Only for the run this conversation drives. */
+function retryHold($: EngineInterface): Promise<void> {
+  const dir = holdOwed
+  if (!dir || dir !== ownedPath) return Promise.resolve()
+  holdRetry ??= (async () => {
+    try {
+      const said = await holdFreshRun($, dir)
+      if (said && holdOwed !== dir) notesOwed.push(said)
+    } finally {
+      holdRetry = undefined
+    }
+  })()
+  return holdRetry
+}
+
 /**
  * Holds a run nothing was spent in, which is how one just made reads, to the user's word on its budget and its
  * envelope, by its roster: a command that held the script and the option's name in variables is read by no guard before
@@ -2074,10 +2093,14 @@ function unnamedFigures(made: Extract<TakenRun, { state: 'made' }>): readonly Un
  * to tell the coordinator, '' for nothing.
  */
 async function holdFreshRun($: EngineInterface, dir: string): Promise<string> {
-  const taken = await takenRun($, dir)
+  // One whose hold is still owed is judged by its figures though it has spent since: it was made here.
+  const taken = await takenRun($, dir, holdOwed === dir)
   if (taken.state === 'under-way') return ''
   const unnamed = taken.state === 'made' ? unnamedFigures(taken) : UNREAD_ENVELOPE
-  if (!unnamed.length) return ''
+  if (!unnamed.length) {
+    if (holdOwed === dir) holdOwed = ''
+    return ''
+  }
   const options = unnamed.map(one => one.option)
   // The board ends an envelope with the cut that sets the budget back, the user's own too: theirs is set again.
   const kept = taken.state === 'made' && taken.envelope && !options.includes(CLEAR_ENVELOPE) && options.length ? [`budget_envelope=${taken.envelope}`] : []
@@ -2085,9 +2108,11 @@ async function holdFreshRun($: EngineInterface, dir: string): Promise<string> {
   const isKept = isHeld && (!kept.length || await ranLimit($, dir, ['--raise', ...kept]))
   logEvent($, dir, 'budget-held', { options, kept, held: isHeld, restored: isKept })
   const was = unnamed.map(one => one.was).join(' and ')
-  // shortcut: one attempt, and the run is taken either way, since a run nobody drives is guarded by nothing. Upgrade to
-  // a retry at each poll if this is ever seen to fail. An increment the user named for a run made in the same command
-  // (`init`, then `limit --raise budget=+N`) is taken back too: the sum is no figure they wrote.
+  // The run is taken either way, since a run nobody drives is guarded by nothing; a hold that failed is owed, and tried
+  // again at each poll and before each charge (`retryHold`), so the board never raises to a figure nobody named. An
+  // increment the user named for a run made in the same command (`init`, then `limit --raise budget=+N`) is taken back
+  // too: the sum is no figure they wrote.
+  holdOwed = isHeld ? '' : dir
   if (!isHeld) return `Swarm could not take back ${was} this run was made with, which the user did not name. Do it before anything else: limit ${options.join(' ')}`
   // The cut stands and took the user's envelope with it: said as that, since repeating the cut would set nothing right.
   if (!isKept) return `Swarm took back ${was} this run was made with (limit ${options.join(' ')}). That cut ended the envelope the user named, and Swarm could not set it again. Do it before anything else: limit --raise ${kept.join(' ')}`
@@ -2464,6 +2489,7 @@ async function refresh($: EngineInterface): Promise<void> {
   const epoch = generation
   try {
     const now = await $.clock.now()
+    await retryHold($)
     const owned = await read($, run)
     let dir = owned
     if (dir === '') {
@@ -3429,10 +3455,36 @@ const WHY_CHARS = 300
 const TOLD_CHARS = 120
 // The token figures the user has written in this conversation: the only budgets the coordinator may set above the
 // one that stands. Seen live: a coordinator whose team was estimated past the budget set 3,000,000 by itself.
-const userFigures = new Set<number>()
+// Each with the run this conversation drove when it was written, '' with none: a figure named for one run is no word
+// on the next (`claimFigures`).
+const userFigures = new Map<number, string>()
 // The amounts the user asked to add ("raise it by 500k"): the only increments `budget=+N` may carry, never a total.
-const userIncrements = new Set<number>()
+const userIncrements = new Map<number, string>()
 let userLiftedBudget = false
+let liftedUnder = ''
+/** Keeps what the user's TEXT says of the budget, for the run this conversation drives now or else the next it takes. */
+function heedBudgetWords(text: string): void {
+  for (const figure of figuresIn(text)) userFigures.set(figure, ownedPath)
+  incrementsIn(text).forEach(amount => userIncrements.set(amount, ownedPath))
+  if (asksLiftBudget(text)) {
+    userLiftedBudget = true
+    liftedUnder = ownedPath
+  }
+}
+/**
+ * As this conversation takes the run DIR: what the user said of the budget while it drove another run was said of that
+ * one and is dropped, and what they said while it drove none is this run's from here on.
+ */
+function claimFigures(dir: string): void {
+  for (const said of [userFigures, userIncrements]) {
+    for (const [figure, under] of said) {
+      if (under && under !== dir) said.delete(figure)
+      else said.set(figure, dir)
+    }
+  }
+  if (liftedUnder && liftedUnder !== dir) userLiftedBudget = false
+  liftedUnder = dir
+}
 const BUDGET_IS_USERS = 'Nothing changed: the budget is the user\'s to set, and no message of theirs names this figure. Tell them what the run has used and what the plan estimates, and ask for the new total as a figure. Once they write one, set it. Lowering the budget needs no word from them.'
 const BUDGET_NEEDS_PLAIN_ARGS = 'Nothing ran: set run limits with the board tool or a direct board command with literal options.'
 const SHELL_LIMIT_EXPANSION = /[$`*?\[\]{}]/
@@ -3473,7 +3525,7 @@ function takeIncrements(asked: number[]): boolean {
   asked.forEach(amount => userIncrements.delete(amount))
   return true
 }
-const giveIncrements = (taken: number[]) => taken.forEach(amount => userIncrements.add(amount))
+const giveIncrements = (taken: number[]) => taken.forEach(amount => userIncrements.set(amount, ownedPath))
 /**
  * Whether the coordinator may set this budget: one no higher than the one that stands, or the total the user wrote.
  * "Raise it by 500k" names no total, so the coordinator asks for one: a raise it could apply would apply again.
@@ -4127,6 +4179,7 @@ function forgetKills(): void {
   userFigures.clear()  // the budget one conversation's user named is not another's
   userIncrements.clear()
   userLiftedBudget = false
+  liftedUnder = holdOwed = ''
 }
 
 // A denial in the run's debug log: which member, which tool, and the first line of why.
@@ -4314,6 +4367,8 @@ async function account(
     address ? digest(`swarm-agent:${address}`) : Promise.resolve('coordinator'),
   ])
   if (expectedEpoch !== sessionEpoch || isEnding) return undefined
+  // Before the charge: the board raises a spent budget to the envelope while it counts one.
+  await retryHold($)
   const wake = wakeAs || (turnWakes.get(turnId) ?? (agentId ? 'wake' : 'user'))
   // The model is a label on the charge: one the board would refuse is left off, never the reason the charge fails.
   const label = /^[A-Za-z0-9._:@/[\]-]{1,100}$/.test(model) ? [model] : []
@@ -7020,9 +7075,7 @@ export const register: Register = on => {
     // What the user typed: not a member's words, and not a notice of Swarm's own, which names budgets too.
     const origin = (e as { origin?: { kind?: string } }).origin?.kind ?? ''
     if (from === undefined && origin === 'composer' && !/^\s*Swarm:/.test(e.text)) {
-      for (const figure of figuresIn(e.text)) userFigures.add(figure)
-      incrementsIn(e.text).forEach(amount => userIncrements.add(amount))
-      if (asksLiftBudget(e.text)) userLiftedBudget = true
+      heedBudgetWords(e.text)
     }
     // Held from its arrival, not awaited: a poll may run while it is settled below, and `turnEnd` reads the member's
     // flags before any await. Its turn end starts such a poll itself (turn.complete).
@@ -7139,11 +7192,7 @@ export const register: Register = on => {
     if (/^(?:swarm:)?(?:swarm|plan)$/.test(e.command)) commandArgs = e.args
     if ((e as { origin?: { kind?: string } }).origin?.kind === 'composer') {
       const argsText = e.args ?? ''
-      if (!/^\s*Swarm:/.test(argsText)) {
-        for (const figure of figuresIn(argsText)) userFigures.add(figure)
-        incrementsIn(argsText).forEach(amount => userIncrements.add(amount))
-        if (asksLiftBudget(argsText)) userLiftedBudget = true
-      }
+      if (!/^\s*Swarm:/.test(argsText)) heedBudgetWords(argsText)
     }
     if (!/^(?:swarm:)?(?:swarm|plan)$/.test(e.command) || e.args.length < TASK_CHARS) return next(e)
     let args = e.args
