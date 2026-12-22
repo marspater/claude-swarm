@@ -15,7 +15,7 @@ import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Moo
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
-import { boardAnswer, boardCommand, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
+import { boardAnswer, boardCommand, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { countRender, forgetRenders, invalidateRender, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -2786,15 +2786,19 @@ async function refresh($: EngineInterface): Promise<void> {
     if (isCoordinatorBusy || (now < noticeRetry && (noticeDroppedThrough === 0 || isDroppedPause)) || now < noticeHold) return
     const notices: string[] = []
     const askRelay = keyToRelay !== '' && keyToRelay !== relayPrompted
-    const answerThrough = owed.last > prompted && (askRelay || now - owed.since >= (isOwedRoutine ? ROUTINE_GRACE_MS : MENTION_GRACE_MS)) ? owed.last : 0
     // Before any member has an agent the coordinator may wait on the user's plan approval (no field records it): a
     // spawn or idle notice then would start members the user has not approved.
     const isTeamStarted = Object.entries(state.members).some(([name, m]) => name !== 'coordinator' && Boolean(m.id))
+    // Its start is refused while the member it takes over from still ends the turn it handed over in.
+    const isHandingOver = (name: string) => Object.values(state.members).some(one => one.handed_over && one.replaced_by === name &&
+      ['running', 'pending', 'waiting'].includes(findAgent(agents, one.id)?.status ?? ''))
     const unstartedItems = isTeamStarted && wakesCoordinator({ on: 'unstarted', policy }) === 'spawn'
-      ? full.attention.filter(item => item.kind === 'unstarted').sort((a, b) => a.member.localeCompare(b.member) || a.seq - b.seq)
+      ? full.attention.filter(item => item.kind === 'unstarted' && !isHandingOver(item.member)).sort((a, b) => a.member.localeCompare(b.member) || a.seq - b.seq)
       : []
     const spawnKey = unstartedItems.map(item => `${item.member}#${item.seq}`).join(',')
     const askSpawn = spawnKey !== '' && spawnKey !== spawnTold
+    // A wake sent anyway takes the unread posts along: the READY a piece changed hands at would be a second one.
+    const answerThrough = owed.last > prompted && (askRelay || askSpawn || now - owed.since >= (isOwedRoutine ? ROUTINE_GRACE_MS : MENTION_GRACE_MS)) ? owed.last : 0
     const quietReport = lastReport?.dir === dir ? lastReport.report.quiet : undefined
     // A compaction owed holds the idle wake back only until it is asked, which the poll does at once; one that failed
     // as temporary waits five minutes for its retry and must never hold it, so the run is not left waiting on it.
@@ -3010,7 +3014,7 @@ async function turnEnd($: EngineInterface, e: Delivery): Promise<TurnEnd | undef
   ])
   if (!fresh.members || fresh.closed) return undefined
   const address = teammates.get(from)
-  const found = Object.entries(fresh.members).find(([name, m]) => name !== 'coordinator' && m.id && m.killed !== '1' && (m.id === from || m.id === address))
+  const found = Object.entries(fresh.members).find(([name, m]) => name !== 'coordinator' && m.id && (m.killed !== '1' || m.handed_over) && (m.id === from || m.id === address))
   if (!found) return undefined
   return { dir: roster.dir, owner, from, name: found[0], member: found[1], posts: parsePosts(board, fresh.members), readsOnly, turn }
 }
@@ -5737,6 +5741,8 @@ export const register: Register = on => {
     if (member.last_read_seq >= seq) return alreadyRead
     const reserved = await boardCommand($, dir, ['claim', name, member.id, String(seq)]).catch(() => undefined)
     const token = reserved?.stdout.trim() ?? ''
+    // The board handed the piece over instead: its own words name the successor to start.
+    if (reserved && reserved.exitCode !== 0 && reserved.stderr.trim()) return { isDelivered: false, reason: clean(reserved.stderr).trim() }
     if (reserved?.exitCode !== 0 || !/^[a-f0-9]{32}$/.test(token)) {
       if (reserved?.exitCode === 0 && token === '') {
         const current = (await readState())?.members[name]
@@ -5961,6 +5967,21 @@ export const register: Register = on => {
       const targetMsHeld = !e.resume && named ? memberNamed(state.members, named) : undefined
       if (targetMsHeld?.milestone_held === '1') {
         return { deny: `@${named} belongs to milestone ${targetMsHeld.milestone}, which has not started: it starts with that milestone, after the current one lands. Start a member of the current milestone instead.` }
+      }
+      // Two writers on one piece: a build its predecessor left running still writes the work this member takes over.
+      const before = e.resume ? undefined : Object.entries(state.members).find(([, one]) => named && one.killed && one.replaced_by === named)
+      if (before?.[1].id && before[1].isolated !== '0') {
+        const [old, { id }] = before
+        try {
+          const listing = await workingFolders($)
+          if (listing === undefined) notesOwed.push(`lsof is not on this machine, so nothing checked whether @${old} left a build or test running in its worktree (agent-${id}) before @${named} started.`)
+          const left = await leftRunning($, id!, listing ?? '')
+          if (left.length > 0) {
+            return { deny: `@${named} is not started over what @${old} left running in its worktree: ${left.map(one => `${one.pid} (${one.command})`).join(', ')}. Unless the user wants it to finish, stop it (kill ${left.map(one => one.pid).join(' ')}), then start @${named} again.` }
+          }
+        } catch (error) {
+          return { deny: `@${named} is not started: lsof failed (${clean(error instanceof Error ? error.message : String(error))}), so what @${old} left running in its worktree is unknown. Look for a process whose working folder is under worktrees/agent-${id}, stop it, then start @${named} again.` }
+        }
       }
       if (budget > 0 && total >= budget) {
         return { deny: `This run has spent ${compact(total)} of its ${compact(budget)} token budget, so no member is started. Tell the user: they raise it with +500k & resume in the Swarm pane's Attention tab, or name a new total for you to set with the board's limit --raise budget=<tokens>; then resume the run.` }

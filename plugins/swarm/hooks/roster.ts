@@ -61,6 +61,7 @@ export const LEGACY_POLICY: Policy = {
   accept: 'coordinator',
   close: 'coordinator',
   handover: 'off',
+  auto_handover: 'off',
   context_cap: '',
   milestone_compact: 'off',
   compact_at: '',
@@ -98,6 +99,7 @@ export function normalizePolicy(raw?: Partial<Policy>): Policy {
     accept: approvalMode(raw?.accept, LEGACY_POLICY.accept),
     close: approvalMode(raw?.close, LEGACY_POLICY.close),
     handover,
+    auto_handover: handover === 'on' ? onOff(raw?.auto_handover, 'off') : 'off',
     context_cap: cap,
     milestone_compact: onOff(raw?.milestone_compact, LEGACY_POLICY.milestone_compact ?? 'off'),
     compact_at: tokenPolicy(raw?.compact_at, COMPACT_FLOOR),
@@ -361,7 +363,8 @@ export function rejectsWakeable(post: { readonly rejects?: readonly string[] }, 
 export function wakesCoordinator(occasion: WakeOccasion): string | null {
   if (occasion.on === 'post') return postWake(occasion)
   if (occasion.on === 'turn-end') return turnEndWake(occasion)
-  if (occasion.on === 'unstarted') return occasion.policy.wake_on_ready === 'off' ? 'spawn' : null
+  // With auto_handover the engine itself registers members nobody else tells the coordinator of.
+  if (occasion.on === 'unstarted') return occasion.policy.wake_on_ready === 'off' || occasion.policy.auto_handover === 'on' ? 'spawn' : null
   if (occasion.on === 'idle') return 'idle'
   if (occasion.on === 'pause') return 'pause'
   if (occasion.on === 'closed') return occasion.closed_by === 'engine' ? 'approval' : null
@@ -855,6 +858,8 @@ export type Roster = Record<
     /** The UTC epoch second of its last charged step: a wake over the cache's TTL after it reads its context cold. */
     last_step_at?: number
     replaced_by?: string
+    /** Set when the engine itself handed its piece to `replaced_by`: `ready` or `cold` (board.py `handover_due`). */
+    handed_over?: string
     last_read_seq: number
     last_nudged_seq?: number
     wake_claim?: { seq: number; attempts: number; until: number }

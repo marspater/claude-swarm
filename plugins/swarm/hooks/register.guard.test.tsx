@@ -3853,3 +3853,135 @@ test('A4: deliver sends nothing to a verifier held for a candidate', async ($, o
   await clock.advance(2000)
   expect(sends.some(text => text.includes('read v'))).toBe(true)
 })
+
+test('a successor starts only once its predecessor\'s worktree is known to run nothing', async ($, on) => {
+  const state = {
+    title: 'Handover',
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      w: { role: 'worker', id: 'w-1', killed: '1', replaced_by: 'w-2', isolated: '1', last_read_seq: 1 } as Record<string, unknown>,
+      'w-2': { role: 'worker', id: '', last_read_seq: 1 },
+    },
+  }
+  const { answer, board } = owning(on, {
+    board: () => posts({ agent: 'coordinator', to: ['w-2'], text: '@w-2 BRIEF', ask: false }),
+    roster: () => JSON.stringify(state),
+  })
+  const said = (exitCode: number, stdout: string, stderr: string) =>
+    ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } })
+  const listing = 'p4242\nn/project/.claude/worktrees/agent-w-1/sub\n'
+  let lsof: () => ReturnType<typeof said> = () => said(0, listing, '')
+  let ps: () => ReturnType<typeof said> = () => said(0, ' 4242 /usr/bin/node\n', '')
+  let isInstalled = true
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'lsof' && !isInstalled) throw new Error('spawn lsof ENOENT')
+    if (e.argv[0] === 'lsof') return e.argv[1] === '-v' ? said(0, '', 'lsof version') : lsof()
+    if (e.argv[0] === 'ps') return ps()
+    return answer(board(e))
+  })
+  on('agent.list', () => ({ value: [] as never }))
+  on('agent.spawn', () => ({ model: 'sonnet', agentId: 'w2-1' }))
+  on('tool.call', () => ({ result: {} }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await clock.advance(2000)
+  const start = () => $.agent.spawn({
+    tool_use_id: 'start-w2', prompt: 'Use the board.', description: '@w-2: the piece', subagentType: 'swarm:worker',
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
+  })
+  expect((await start()).deny).toContain('left running in its worktree: 4242 (node)')
+  // ps only names what lsof found: failing, it hides nothing
+  ps = () => { throw new Error('timed out') }
+  expect((await start()).deny).toContain('4242 (name unknown)')
+  // a scan that failed is no empty one, and the refusal says where to look
+  for (const failed of [() => said(1, '', 'lsof: illegal option'), (): ReturnType<typeof said> => { throw new Error('timed out') }]) {
+    lsof = failed
+    const { deny } = await start()
+    expect(deny).toContain('lsof failed')
+    expect(deny).toContain('worktrees/agent-w-1')
+  }
+  // exit 1 with nothing said is lsof's "nothing found"
+  lsof = () => said(1, '', '')
+  expect((await start()).agentId).toBe('w2-1')
+  // a member that worked in the shared checkout has no worktree to scan, and a machine without lsof starts with a note
+  lsof = () => { throw new Error('timed out') }
+  state.members.w!.isolated = '0'
+  expect((await start()).agentId).toBe('w2-1')
+  state.members.w!.isolated = '1'
+  isInstalled = false
+  expect((await start()).agentId).toBe('w2-1')
+  const told = await toolCall($, { tool: 'Bash', command: 'git status' })
+  expect(JSON.stringify((told as { context?: unknown }).context)).toContain('lsof is not on this machine')
+})
+
+test('a piece the board hands over costs the coordinator one wake, and a refused claim sends nothing', async ($, on) => {
+  const policy = {
+    wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '',
+    accept: 'coordinator', close: 'coordinator', handover: 'on', auto_handover: 'on', context_cap: '',
+  }
+  const members: Record<string, Record<string, unknown>> = {
+    coordinator: { role: 'coordinator', last_read_seq: 1 },
+    w: { role: 'worker', id: 'a1', last_read_seq: 1 },
+    k: { role: 'worker', id: 'a2', last_read_seq: 1 },
+  }
+  const list: Parameters<typeof posts>[number][] = [{ agent: 'coordinator', to: ['w'], text: '@w BRIEF', ask: false, brief: 'w' }]
+  let items: Record<string, unknown>[] = []
+  let handing = 'running'
+  const { seen, answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify({ title: 'Handover', policy, members }) })
+  on('process.run', (_, e) => {
+    if (e.argv[3] === 'attention') return answer(JSON.stringify({ items, members: {}, policy, quiet: null }))
+    if (e.argv[3] === 'claim') {
+      seen.commands.push('claim')
+      return { value: { exitCode: 1, stdout: '', stderr: '@k is not woken: @k-2 takes over its piece\n', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    return answer(board(e))
+  })
+  on('tool.call', (_, e) => {
+    // the member's own `ready` is the command in which the board hands its piece over
+    if (e.agentId !== 'a1') return { result: {} }
+    Object.assign(members.w!, { killed: '1', replaced_by: 'w-2', handed_over: 'ready' })
+    members['w-2'] = { role: 'worker', last_read_seq: 2, generation: 1 }
+    list.push({ agent: 'w', to: ['coordinator'], text: 'READY\ndone', ask: false, kind: 'ready', uncovered: ['the lexer'] },
+      { agent: 'coordinator', to: ['w-2'], text: '@w-2 BRIEF (replaces w)', ask: false, brief: 'w-2' })
+    items = [{ kind: 'unstarted', member: 'w-2', seq: 3, text: 'start w-2' }]
+    return { result: { stdout: 'posted #2 -> @coordinator\nposted #3 -> @w-2\n' } }
+  })
+  on('agent.list', () => ({ value: [
+    { id: 'a1', description: '@w', type: 'swarm:worker', status: handing },
+    { id: 'a2', description: '@k', type: 'swarm:worker', status: 'running' },
+  ] as never }))
+  on('fs.write', () => ({ value: undefined }))
+  const sends: string[] = []
+  on('session.send', (_, e) => {
+    sends.push(e.text)
+    return { isDelivered: true }
+  })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
+  await $.turn.start({ text: '', turnId: 'w1', agentId: 'a1' } as never)
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" ready w --uncovered='["the lexer"]'`, agentId: 'a1' })
+  // retired by its own command: from the next poll on the guard refuses what it tries
+  await clock.advance(2000)
+  expect((await toolCall($, { tool: 'Bash', command: 'npm test', agentId: 'a1' })).deny).toContain('has been retired')
+  // while it still ends that turn a start would be refused, so none is asked for
+  expect(seen.prompts).toEqual([])
+  handing = 'completed'
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'w1', reason: 'answer', agentId: 'a1' } as never)
+  const words = await $.prompt.submit({ text: '<agent-message from="a1">\n[Subagent hand-back] The parser is done and the lexer is left.</agent-message>', origin: { kind: 'peer' }, wait: false })
+  const ended = await $.prompt.submit({ text: '<task-notification><task-id>a1</task-id><status>completed</status></task-notification>', origin: { kind: 'task-notification' }, wait: false })
+  expect([words.drop, ended.drop].map(Boolean)).toEqual([true, true])
+  // the READY it closed on rides on the one notice that asks for the successor
+  list.push({ agent: 'coordinator', to: ['k'], text: '@k one more case', ask: false })
+  for (let i = 0; i < 10; i++) await clock.advance(2000)
+  const notices = seen.prompts.filter(text => text.startsWith('Swarm:'))
+  expect(notices).toHaveLength(1)
+  expect(notices[0]).toContain('@w-2: each has a brief')
+  expect(notices[0]).toContain('from #2 on')
+  // the board answered @k's claim with a handover of its own: nothing is sent and nothing is marked sent
+  expect(seen.commands).toContain('claim')
+  expect(sends).toEqual([])
+  expect(seen.commands.some(command => command.startsWith('woke') || command.startsWith('unclaim'))).toBe(false)
+})

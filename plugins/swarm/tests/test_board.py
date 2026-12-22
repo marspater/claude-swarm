@@ -83,6 +83,13 @@ def verdict(d, name, outcome, ok=True, **fields):
     return run(d, "verdict", name, stdin=json.dumps({"outcome": outcome, **fields}), ok=ok)
 
 
+def last_post(d, **fields):
+    """The newest board post whose FIELDS match."""
+    found = [post for post in board_posts(d) if all(post.get(key) == value for key, value in fields.items())]
+    assert found, (fields, [(post["seq"], sorted(post)) for post in board_posts(d)])
+    return found[-1]
+
+
 def fail(d, name, rejects, *defects, ok=True, **fields):
     """A fail of REJECTS raising DEFECTS: a string is a new defect, (id, evidence) raises one again."""
     findings = [{"evidence": one, "cause": "unit"} if isinstance(one, str) else {"id": one[0], "evidence": one[1]} for one in defects]
@@ -6468,6 +6475,388 @@ class SoftDependencies(unittest.TestCase):
             assert saved(d)["members"]["late"]["after"] == "y" and saved(d)["members"]["late"]["depends"] == "y"
             run(d, "member", "late", "depends=")
             assert "after" not in saved(d)["members"]["late"]
+
+
+class PieceHandover(unittest.TestCase):
+    """What a successor inherits, and `auto_handover`: a piece that changes hands at its READY or before a cold wake."""
+
+    def crew(self, *policy: str, **fields: object) -> str:
+        """A run of @w, started and holding FIELDS, its brief read and a READY of its own on the board."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        d = run(os.path.join(os.path.realpath(folder.name), ".swarm", "auto"), "init", "Auto",
+                *(policy or ("auto_handover=on",))).strip()
+        run(d, "member", "w", "id=a1", "paths=src")
+        run(d, "post", "coordinator", "--no-ask", "--brief=w", "@w Build the parser")
+        run(d, "read", "w")
+        self.hold(d, "w", **{"held": 130_000, "last_step_at": int(time.time()), **fields})
+        return d
+
+    def hold(self, d: str, name: str, **fields: object) -> None:
+        state = saved(d)
+        state["members"][name].update(fields)
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(state, f)
+
+    def cold(self, d: str, name: str = "w", **fields: object) -> int:
+        """@NAME has reported, went cold and is asked for more: the number of the post it would be woken for."""
+        run(d, "post", "coordinator", "--ask", "@%s One more case" % name)
+        self.hold(d, name, last_step_at=int(time.time()) - 301, **fields)
+        return board_posts(d)[-1]["seq"]
+
+    def test_a_ready_that_leaves_work_over_hands_the_piece_on(self):
+        for policy in (("auto_handover=on",), ("auto_handover=on", "wake_on_ready=on", "wake_on_note=off")):
+            d = self.crew(*policy)
+            run(d, "member", "n", "id=n1", "depends=w")
+            out = run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="parser done")
+            members, posts = saved(d)["members"], board_posts(d)
+            assert "@w-2 takes over" in out and "end your turn" in out and "spawn" not in out, out
+            assert (members["w"]["killed"], members["w"]["replaced_by"], members["w"]["handed_over"]) == ("1", "w-2", "ready")
+            assert members["w-2"]["generation"] == 1 and members["w-2"]["paths"] == "src" and "id" not in members["w-2"]
+            assert members["n"]["depends"] == "w-2"
+            ready, brief = posts[-2:]
+            assert ready["kind"] == "ready" and ready["uncovered"] == ["the lexer"]
+            assert brief["brief"] == "w-2" and "Build the parser" in brief["text"] and "- the lexer" in brief["text"]
+            # one item asks for the start, the dependent is not woken for a READY that no longer counts
+            report = json.loads(run(d, "attention", "--json"))
+            assert [item["member"] for item in report["items"] if item["kind"] == "unstarted"] == ["w-2"], report["items"]
+            assert report["coordinator_wake"]["seq"] == ready["seq"], report["coordinator_wake"]
+            assert board_module().wakes_coordinator({"on": "unstarted", "policy": report["policy"]}) == "spawn"
+            assert woken(d) == ["@w-2"]
+            assert "only an active worker" in engine.board(d, "ready", "w", stdin="again")[2]
+            moved = [event for event in board_events(d) if event.get("what") == "handover"]
+            assert [(event["member"], event["successor"], event["trigger"]) for event in moved] == [("w", "w-2", "ready")]
+
+    def test_a_cold_wake_becomes_a_handover_once(self):
+        d = self.crew(held=100_000)
+        run(d, "ready", "w", stdin="done")
+        assert "handed_over" not in saved(d)["members"]["w"]
+        seq = self.cold(d)
+        code, _, err = engine.board(d, "claim", "w", "a1", str(seq))
+        assert code != 0 and "@w is not woken: @w-2 takes over its piece" in err, (code, err)
+        members, count = saved(d)["members"], len(board_posts(d))
+        assert members["w"]["handed_over"] == "cold" and "wake_claim" not in members["w"]
+        assert "#%d" % seq in last_post(d, brief="w-2")["text"]  # what it was to be woken for is the successor's
+        assert engine.board(d, "claim", "w", "a1", str(seq))[:2] == (0, "")  # the next poll, off an older roster
+        assert len(board_posts(d)) == count
+        assert [item["member"] for item in json.loads(run(d, "attention", "--json"))["items"] if item["kind"] == "unstarted"] == ["w-2"]
+
+    def test_a_cold_verifier_is_succeeded_at_its_claim(self):
+        d = self.crew()
+        run(d, "ready", "w", stdin="done")
+        run(d, "member", "v", "role=verifier", "id=v1")
+        run(d, "post", "v", "--no-ask", "--handback", "reviewed so far")
+        seq = self.cold(d, "v", held=100_000)
+        code, _, err = engine.board(d, "claim", "v", "v1", str(seq))
+        assert code != 0 and "@v-2 takes over" in err, (code, err)
+        assert saved(d)["members"]["v-2"]["role"] == "verifier"
+        assert [item["member"] for item in json.loads(run(d, "attention", "--json"))["items"] if item["kind"] == "unstarted"] == ["v-2"]
+
+    def test_what_is_not_due_is_left_alone(self):
+        board, now = board_module(), time.time()
+        d = self.crew()
+        run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="done")
+        state, posts = saved(d), [post for post in board_posts(d) if post.get("brief") != "w-2"]
+        w = {key: value for key, value in state["members"]["w"].items() if key not in ("killed", "replaced_by", "handed_over", "retired_at")}
+
+        def due(posts=posts, top=None, policy=None, **fields):
+            found = json.loads(json.dumps({**state, **(top or {}), "policy": {**state["policy"], **(policy or {})}}))
+            found["members"] = {"coordinator": state["members"]["coordinator"], "w": {**w, **fields}}
+            return board.handover_due(found, posts, "w", now)
+        covered = [{**post, "uncovered": []} if post.get("kind") == "ready" else post for post in posts]
+        later = [*posts, {"seq": len(posts) + 1, "agent": "coordinator", "text": "@w fix it", "to": ["w"], "ask": False}]
+        cold = {"last_step_at": int(now) - 301}
+        finished, covered = covered, [*covered, {**later[-1], "ask": True}]
+        assert due() == "ready" and due(held=125_000) == "ready" and due(covered, held=100_000, **cold) == "cold"
+        assert due(generation=1) == "ready" and due(later) == "ready"
+        reasons = {
+            "policy off": due(policy={"auto_handover": "off"}), "no records": due(policy={"handover": "off"}),
+            "closed": due(top={"closed": True}), "run paused": due(top={"paused": "wait"}),
+            "retired": due(killed="1"), "paused": due(paused="spent"), "read-only": due(writes="0"),
+            "specialist": due(profile="architect"), "consultant": due(consult="1"),
+            "a later milestone's": due(milestone_held="1"), "held for checks": due(checks_held="1"),
+            "generation cap": due(generation=2), "held unknown": due(held=None), "under the READY figure": due(held=124_999),
+            "finished, and only told something": due([*finished, later[-1]], **cold), "covered and warm": due(covered), "under the cold figure": due(covered, held=99_999, **cold),
+            "never stepped": due(covered, last_step_at=None), "a scope set since": due(assigned_at=len(posts)),
+            "budget used": due(top={"usage": {"tokens": {"k": 10}}}, budget="10", spent_as=["k"]),
+            "no report": due(posts[:1], **cold), "woken since its report": due(later, last_nudged_seq=len(later), **cold),
+            "read more since its report": due(later, last_read_seq=len(later), **cold),
+        }
+        assert not any(reasons.values()), {why: said for why, said in reasons.items() if said}
+        verifier = [{**post, "outcome": "blocked"} if post.get("kind") == "ready" else post for post in posts]
+        assert due(verifier, role="verifier") == "" and due(verifier, role="verifier", **cold) == "cold"
+
+    def test_a_held_or_claimed_member_is_refused_before_a_handover(self):
+        for fields in ({"paused": "spent"}, {"milestone_held": "1"},
+                       {"wake_claim": {"token": "t", "seq": 1, "attempts": 1, "until": time.time() + 60}}):
+            d = self.crew()
+            run(d, "ready", "w", stdin="done")
+            seq = self.cold(d, **fields)
+            assert engine.board(d, "claim", "w", "a1", str(seq))[2] == "" and "w-2" not in saved(d)["members"], fields
+
+    def test_an_impossible_handover_leaves_the_ready_and_grants_the_claim(self):
+        d = self.crew()
+        run(d, "limit", "max_members=1", "max_workers=1", "opus=none", "fable=none", "sonnet=none", "haiku=none")
+        before = saved(d)["members"]["w"]
+        out = run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="done")
+        after = saved(d)["members"]
+        assert "w-2" not in after, out
+        assert {**before, "last_read_seq": 0} == {**after["w"], "last_read_seq": 0}
+        assert board_posts(d)[-1]["kind"] == "ready" and "takes over" not in out
+        seq, count = self.cold(d), len(board_posts(d))
+        assert re.fullmatch(r"[a-f0-9]{32}\n", run(d, "claim", "w", "a1", str(seq)))
+        for _ in range(3):
+            assert run(d, "claim", "w", "a1", str(seq)) == ""  # the claim stands: each later poll does nothing
+        assert len(board_posts(d)) == count
+        refused = [event["why"] for event in board_events(d) if event.get("what") == "handover-refused"]
+        assert len(refused) == 2 and all("nothing was changed" in why for why in refused), refused
+
+    def test_the_successor_gets_what_was_left_of_the_budget(self):
+        board = board_module()
+        d = self.crew()
+        run(d, "member", "w", "budget=1000")
+        state = saved(d)
+        state.setdefault("usage", {}).setdefault("tokens", {})[board.usage_key(state["members"]["w"])] = 400
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="done")
+        assert saved(d)["members"]["w-2"]["budget"] == "600"
+
+    def test_names_count_on_and_the_third_holder_keeps_the_piece(self):
+        d = self.crew()
+        run(d, "member", "x", "group=w-3")
+        run(d, "ready", "w", '--uncovered=["a"]', stdin="one")
+        for old, new in (("w-2", "w-4"), ("w-4", "")):
+            run(d, "member", old, "id=" + old)
+            run(d, "read", old)
+            self.hold(d, old, held=130_000, last_step_at=int(time.time()))
+            run(d, "ready", old, '--uncovered=["b"]', stdin="more")
+            assert saved(d)["members"][old].get("replaced_by", "") == new
+        # at the cap it is simply woken
+        assert re.fullmatch(r"[a-f0-9]{32}\n", run(d, "claim", "w-4", "w-4", str(self.cold(d, "w-4"))))
+
+    def test_a_handover_cut_short_leaves_the_old_member_or_a_briefed_successor(self):
+        board = board_module()
+        for step, successor in (("write_handover", False), ("save", False), ("append_post", True)):
+            d = self.crew()
+            run(d, "ready", "w", stdin="done")
+            seq, real = self.cold(d), getattr(board, step)
+
+            def dies(*args, step=step, real=real, **kwargs):
+                if step != "save" or "pending_post" in args[1]:
+                    os._exit(9)
+                return real(*args, **kwargs)
+            pid = os.fork()
+            if pid == 0:
+                with open(os.devnull, "w") as null:
+                    os.dup2(null.fileno(), 1)
+                    setattr(board, step, dies)
+                    try:
+                        board.main(["board.py", d, "claim", "w", "a1", str(seq)])
+                    finally:
+                        os._exit(0)
+            assert os.waitpid(pid, 0)[1] >> 8 == 9, step
+            items = json.loads(run(d, "attention", "--json"))["items"]  # the next command on the board
+            assert ("w-2" in saved(d)["members"]) is successor, step
+            assert [item["member"] for item in items if item["kind"] == "unstarted"] == (["w-2"] if successor else []), (step, items)
+            if successor:
+                assert last_post(d, brief="w-2")["text"].startswith("@w-2 BRIEF")
+            else:
+                assert "killed" not in saved(d)["members"]["w"]
+                assert "@w-2 takes over" in engine.board(d, "claim", "w", "a1", str(seq))[2]  # the next poll does it whole
+
+    def test_with_the_flag_off_nothing_changes_hands(self):
+        d = self.crew("auto_handover=off")
+        run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="done")
+        assert re.fullmatch(r"[a-f0-9]{32}\n", run(d, "claim", "w", "a1", str(self.cold(d))))
+        assert set(saved(d)["members"]) == {"coordinator", "w"}
+        for args, said in ((("handover=off", "auto_handover=on"), "auto_handover needs handover=on"),
+                           (("auto_handover=sometimes",), "auto_handover takes on/off")):
+            assert said in engine.board(os.path.join(os.path.dirname(d), "no"), "init", "X", *args)[2], args
+        assert "auto_handover needs handover=on" in engine.board(d, "limit", "handover=off", "auto_handover=on")[2]
+        run(d, "limit", "auto_handover=on")
+        assert saved(d)["policy"]["auto_handover"] == "on"
+
+    # What a successor inherits, whoever replaced its predecessor.
+
+    def ride(self) -> "Ride":
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        return Ride(os.path.realpath(folder.name))
+
+    def worktree(self, r: "Ride", agent: str, start: str = "main") -> str:
+        path = os.path.join(r.project, ".claude", "worktrees", "agent-" + agent)
+        r.git("worktree", "add", "-q", "-b", agent, path, start)
+        return path
+
+    def put(self, r: "Ride", folder: str, name: str) -> str:
+        os.makedirs(os.path.dirname(os.path.join(folder, name)), exist_ok=True)
+        with open(os.path.join(folder, name), "w") as f:
+            f.write(name)
+        for args in (("add", "-A"), ("commit", "-qm", name)):
+            subprocess.run(["git", "-C", folder, *args], check=True, capture_output=True, env=r.env)
+        return subprocess.run(["git", "-C", folder, "rev-parse", "HEAD"], check=True, capture_output=True, text=True, env=r.env).stdout.strip()
+
+    def at(self, r: "Ride", folder: str, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, BOARD, r.d, *args], cwd=folder, input="done", capture_output=True, text=True)
+
+    def test_a_successor_fixes_its_predecessors_rejected_commit_forward(self):
+        r = self.ride()
+        run(r.d, "member", "v", "role=verifier")
+        run(r.d, "member", "m", "id=a1", "isolated=1")
+        rejected = self.put(r, self.worktree(r, "a1"), "m.txt")
+        r.reported("m", rejected)
+        raised = re.search(r"recorded: (F\d+)", fail(r.d, "v", ["m"], "m.txt is wrong."))[1]
+        run(r.d, "replace", "m", "m2", "id=a2")
+        brief = last_post(r.d, brief="m2")["text"]
+        assert "commit %s. It holds %s, which had not passed" % (rejected, rejected[:12]) in brief and "sync m2" in brief, brief
+        folder = self.worktree(r, "a2")
+        synced = self.at(r, folder, "sync", "m2")
+        assert synced.returncode == 0 and "merged @m's commit" in synced.stdout, synced
+        self.put(r, folder, "fix.txt")
+        done = self.at(r, folder, "ready", "m2", "HEAD", answers(**{raised: ("fixed", "fix.txt:1")}))
+        assert done.returncode == 0, done.stderr
+
+    def test_a_successor_answers_for_the_paths_its_predecessor_changed(self):
+        r = self.ride()
+        run(r.d, "member", "u", "paths=up")
+        run(r.d, "member", "w", "paths=src", "id=a1", "isolated=1", "depends=u")
+        upstream = r.commit("u", "main", "up")
+        r.reported("u", upstream)
+        first = self.worktree(r, "a1")
+        assert self.at(r, first, "sync", "w").returncode == 0
+        self.put(r, first, "src/a.txt")
+        self.put(r, first, "other/b.txt")
+        assert "other/b.txt" in self.at(r, first, "ready", "w", "HEAD").stderr
+        run(r.d, "replace", "w", "w-2", "id=a2", "depends=")  # what @w synced stays @u's work, waited for or not
+        for agent, start in (("a2", "main"), ("a3", "a1")):  # its own worktree, or one begun at the predecessor's commit
+            run(r.d, "member", "w-2", "id=" + agent)
+            folder = self.worktree(r, agent, start)
+            assert self.at(r, folder, "sync", "w-2").returncode == 0
+            assert saved(r.d)["members"]["w-2"]["synced_deps"] == {"u": upstream}
+            self.put(r, folder, "src/%s.txt" % agent)
+            refused = self.at(r, folder, "ready", "w-2", "HEAD").stderr
+            assert "other/b.txt" in refused and "up (" not in refused, refused
+        subprocess.run(["git", "-C", folder, "rm", "-q", "other/b.txt"], check=True, env=r.env)
+        subprocess.run(["git", "-C", folder, "commit", "-qm", "drop"], check=True, env=r.env)
+        done = self.at(r, folder, "ready", "w-2", "HEAD")
+        assert done.returncode == 0, done.stderr
+
+    def test_the_handed_commit_is_the_worktrees_head_and_the_brief_names_what_is_loose(self):
+        r = self.ride()
+        run(r.d, "member", "m", "id=a1", "isolated=1")
+        folder = self.worktree(r, "a1")
+        r.reported("m", self.put(r, folder, "a.txt"))
+        head = self.put(r, folder, "b.txt")
+        with open(os.path.join(folder, "loose.txt"), "w") as f:
+            f.write("x")
+        run(r.d, "replace", "m", "m-2")
+        run(r.d, "replace", "m-2", "m-3")  # which never started: its successor builds on the same commit
+        assert [saved(r.d)["members"][name]["predecessor_commit"] for name in ("m-2", "m-3")] == [head, head]
+        brief = last_post(r.d, brief="m-2")["text"]
+        assert "1 uncommitted file(s), in no commit, are left in %s: loose.txt." % folder in brief, brief
+
+    def test_a_ready_that_counts_outranks_what_the_worktree_was_left_at(self):
+        for way in ("older", "older rejected", "side", "rebuilt"):
+            r = self.ride()
+            run(r.d, "member", "v", "role=verifier")
+            run(r.d, "member", "m", "id=a1", "isolated=1")
+            folder = self.worktree(r, "a1")
+            first = self.put(r, folder, "a.txt")
+            ready = self.put(r, folder, "b.txt")
+            r.reported("m", ready)
+            subprocess.run(["git", "-C", folder, "checkout", "-q", "--detach", first if "older" in way else "main"], check=True, env=r.env)
+            head = first if "older" in way else self.put(r, folder, "c.txt")
+            if way in ("older rejected", "rebuilt"):  # a rejected commit outranks nothing: this is the branch begun again without it
+                fail(r.d, "v", ["m"], "b.txt is wrong.")
+            run(r.d, "replace", "m", "m-2")
+            brief = last_post(r.d, brief="m-2")["text"]
+            built, other = (head, ready) if way == "rebuilt" else (ready, head)
+            assert saved(r.d)["members"]["m-2"]["predecessor_commit"] == built, way
+            assert "Start from: You build on its commit %s." % built in brief, (way, brief)
+            assert ("does not hold %s" % other in brief) is ("older" not in way), (way, brief)
+
+    def test_a_handed_commit_that_holds_anothers_rejected_work_is_not_merged(self):
+        for retired_first in (True, False):
+            r = self.ride()
+            run(r.d, "member", "v", "role=verifier")
+            run(r.d, "member", "x", "id=x1", "paths=x", "isolated=1")
+            run(r.d, "member", "w", "id=w1", "paths=w", "isolated=1", "depends=x")
+            bad = self.put(r, self.worktree(r, "x1"), "x/bad")
+            r.reported("x", bad)
+            mine = self.worktree(r, "w1")
+            assert self.at(r, mine, "sync", "w").returncode == 0
+            self.put(r, mine, "w/a")
+            assert self.at(r, mine, "ready", "w", "HEAD").returncode == 0
+            raised = re.search(r"recorded: (F\d+)", fail(r.d, "v", ["x"], "x/bad is wrong."))[1]
+            for old, new in (("x", "x-2"), ("w", "w-2"))[::1 if retired_first else -1]:
+                run(r.d, "replace", old, new)
+            run(r.d, "member", "x-2", "id=x2", "isolated=1")
+            run(r.d, "member", "w-2", "id=w2", "isolated=1")
+            brief = last_post(r.d, brief="w-2")["text"]
+            assert ("holds @x's commit %s" % bad[:12] in brief and "do not merge it" in brief) is retired_first, brief
+            assert ("Start from:" in brief) is not retired_first, brief
+            again = self.worktree(r, "x2")
+            good = self.put(r, again, "x/good")
+            assert self.at(r, again, "ready", "x-2", "HEAD", answers(**{raised: ("fixed", "x/good:1")})).returncode == 0
+            folder = self.worktree(r, "w2")
+            synced = self.at(r, folder, "sync", "w-2")
+            assert synced.returncode == 0 and "merged @x-2's commit %s" % good[:12] in synced.stdout, synced
+            assert ("not merged: @w's commit" in synced.stdout) is not retired_first, synced.stdout
+            assert not os.path.exists(os.path.join(folder, "x", "bad"))
+            self.put(r, folder, "w/a")
+            done = self.at(r, folder, "ready", "w-2", "HEAD")
+            assert done.returncode == 0, done.stderr
+
+    def test_a_successor_given_other_paths_starts_from_no_commit_and_a_wider_claim_does(self):
+        for paths, merges in (("q", False), ("w,q", True)):
+            r = self.ride()
+            run(r.d, "member", "w", "id=w1", "paths=w", "isolated=1")
+            r.reported("w", self.put(r, self.worktree(r, "w1"), "w/a"))
+            run(r.d, "replace", "w", "w-2", "id=w2", "paths=" + paths)
+            brief = last_post(r.d, brief="w-2")["text"]
+            assert ("Start from:" in brief) is merges and ("a paths= you do not hold" in brief) is not merges, brief
+            folder = self.worktree(r, "w2")
+            assert self.at(r, folder, "sync", "w-2").returncode == 0
+            assert os.path.exists(os.path.join(folder, "w", "a")) is merges
+            self.put(r, folder, "q/b")
+            done = self.at(r, folder, "ready", "w-2", "HEAD")
+            assert done.returncode == 0, done.stderr
+
+    def test_a_third_holder_is_given_one_commit_to_start_from(self):
+        r = self.ride()
+        run(r.d, "member", "w", "id=w1", "isolated=1")
+        run(r.d, "post", "coordinator", "--no-ask", "--brief=w", "@w Build the parser")
+        for old, new, agent in (("w", "w-2", "w1"), ("w-2", "w-3", "w2")):
+            run(r.d, "member", old, "id=" + agent, "isolated=1")
+            commit = self.put(r, self.worktree(r, agent, "main" if old == "w" else "w1"), agent + ".txt")
+            r.reported(old, commit)
+            run(r.d, "replace", old, new)
+        brief = last_post(r.d, brief="w-3")["text"]
+        assert "Build the parser" in brief and "Predecessor: w was retired" in brief, brief
+        assert brief.count("Start from:") == 1 and "commit %s." % commit in brief and "sync w-2" not in brief, brief
+
+    def test_a_shared_successor_is_sent_to_no_sync_and_nothing_left_says_nothing(self):
+        r = self.ride()
+        run(r.d, "member", "m", "id=a1", "isolated=0")
+        reported = r.commit("m", "main", "m.txt")
+        r.reported("m", reported)
+        run(r.d, "replace", "m", "m2")
+        brief = last_post(r.d, brief="m2")["text"]
+        assert reported in brief and "sync" not in brief, brief
+        run(r.d, "member", "k")
+        run(r.d, "replace", "k", "k2")
+        assert "predecessor_commit" not in saved(r.d)["members"]["k2"]
+        assert "Predecessor: k was retired. Its posts: none." in last_post(r.d, brief="k2")["text"]
+
+    def test_a_worktree_git_cannot_read_is_said_to_be_unknown(self):
+        r = self.ride()
+        run(r.d, "member", "m", "id=a1", "isolated=1")
+        self.put(r, self.worktree(r, "a1"), "a.txt")
+        board = board_module()
+        with mock.patch.object(board, "git", side_effect=lambda *args, optional=False, **more: None if optional else (_ for _ in ()).throw(ValueError("broken index"))):
+            commit, notes = board.predecessor_work(r.d, "m", saved(r.d)["members"], board_posts(r.d), None)
+        assert commit is None and "could not read @m's worktree (broken index)" in notes[0] and "unknown" in notes[0], notes
 
 
 class EngineRegressions(unittest.TestCase):

@@ -37,6 +37,8 @@ export type Policy = {
   accept: 'user' | 'coordinator' | 'preapproved'
   close: 'user' | 'coordinator' | 'preapproved'
   handover?: 'on' | 'off'
+  /** The engine hands a piece to a successor at a READY that leaves work over, or before a cold wake. */
+  auto_handover?: 'on' | 'off'
   context_cap?: string
   milestone_compact?: 'on' | 'off'
   /** The context the hooks compact the coordinator's conversation at, when the window allows no lower one ('' = theirs). */
