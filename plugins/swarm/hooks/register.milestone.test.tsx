@@ -199,8 +199,9 @@ test('an envelope takes a figure the user wrote, and lowering or clearing it tak
 const NEXT_RUN = '/project/.swarm/next-20261117-101010'
 // Where the board's action stands in the hooks' own call: python3, the script, the run folder, then the action.
 const ACTION_AT = 3
+const POLL_MS = 2000
 const HIDDEN_ENVELOPE = 'X=elope; S=/p/board.py; python3 $S /project/.swarm/next init "Sweep budget_env$X=8000000"'
-async function takesRunMade($: Parameters<typeof toolCall>[0], on: Parameters<typeof owning>[0], state: { roster: string; said?: string; isRefused?: boolean | '--raise'; started?: readonly { id: string; teammateId?: string }[]; commands?: readonly string[] }): Promise<{ limits: string[]; taken: string; context: string }> {
+async function takesRunMade($: Parameters<typeof toolCall>[0], on: Parameters<typeof owning>[0], state: { roster: string; said?: string; isRefused?: boolean | '--raise' | (() => boolean); started?: readonly { id: string; teammateId?: string }[]; commands?: readonly string[]; second?: { said: string; roster: string } }): Promise<{ limits: string[]; taken: string; context: string; commandsSeen: string[]; clock: ReturnType<typeof mock.clock> }> {
   let pointer = 'old-20261116-101010'
   const { seen, answer, board } = owning(on, {
     exists: true,
@@ -208,13 +209,18 @@ async function takesRunMade($: Parameters<typeof toolCall>[0], on: Parameters<ty
     read: path => path === '/project/.swarm/current' ? `${pointer}\n` : undefined,
     roster: () => state.roster,
   })
-  on('process.run', (_, e) => e.argv[ACTION_AT] === 'limit' && (state.isRefused === true || (typeof state.isRefused === 'string' && e.argv.includes(state.isRefused))) ? { value: { exitCode: 1, stdout: '', stderr: 'locked', isStdoutTruncated: false, isStderrTruncated: false } } : answer(board(e)))
+  on('process.run', (_, e) => e.argv[ACTION_AT] === 'limit' && (state.isRefused === true || (typeof state.isRefused === 'function' && state.isRefused()) || (typeof state.isRefused === 'string' && e.argv.includes(state.isRefused))) ? { value: { exitCode: 1, stdout: '', stderr: 'locked', isStdoutTruncated: false, isStderrTruncated: false } } : answer(board(e)))
   on('agent.list', () => ({ value: (state.started ?? []).map(agent => ({ ...agent, description: '@parser', type: 'swarm:worker', status: 'running' })) as never }))
+  let made = 'next-20261117-101010'
   on('tool.call', () => {
-    pointer = 'next-20261117-101010'
-    return { result: { stdout: `${NEXT_RUN}\n`, stderr: '' } }
+    pointer = made
+    return { result: { stdout: `/project/.swarm/${made}\n`, stderr: '' } }
   })
-  mock.clock(on)
+  const usage = { model: 'sonnet', input_tokens: 100, output_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const, usage }
+  })
+  const clock = mock.clock(on)
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
   if (state.said) await $.prompt.submit({ text: state.said, origin: { kind: 'composer' }, wait: false })
   const context = await (state.commands ?? [HIDDEN_ENVELOPE]).reduce<Promise<string>>(async (earlier, command) => {
@@ -223,7 +229,15 @@ async function takesRunMade($: Parameters<typeof toolCall>[0], on: Parameters<ty
     expect([command, made.deny]).toEqual([command, undefined])
     return `${said} ${(made.context ?? []).join(' ')}`
   }, Promise.resolve(''))
-  return { limits: seen.commands.filter(command => command.startsWith('limit')), taken: seen.restore, context }
+  if (state.second) {
+    // said while this conversation drives the run just made, and then it makes another
+    await $.prompt.submit({ text: state.second.said, origin: { kind: 'composer' }, wait: false })
+    state.roster = state.second.roster
+    made = 'third-20261118-101010'
+    const again = await toolCall($, { tool: 'Bash', command: 'python3 /p/board.py /project/.swarm/third init "Sweep budget_envelope=8000000"' })
+    expect(again.deny).toBeUndefined()
+  }
+  return { limits: seen.commands.filter(command => command.startsWith('limit')), taken: seen.restore, context, commandsSeen: seen.commands, clock }
 }
 const ALREADY_SPENT = 120_000
 const madeWith = (limits: Record<string, string>, used = 0, isAllocated = true): string =>
@@ -290,6 +304,33 @@ test('a cut that ended the user\'s envelope, which could not be set again, is sa
   expect(context).toContain('could not set it again')
   expect(context).toContain('limit --raise budget_envelope=12000000')
   expect(context).not.toContain('could not take back')
+})
+
+test('a figure the user named while this conversation drove one run is no word on the next run it makes', async ($, on) => {
+  const { limits, taken } = await takesRunMade($, on, {
+    roster: madeWith({ budget: '3000000' }),
+    second: { said: 'it may rise to 8M', roster: madeWith({ budget: '3000000', budget_envelope: '8000000' }) },
+  })
+  expect([limits, taken]).toEqual([['limit budget_envelope='], '/project/.swarm/third-20261118-101010'])
+})
+
+test('an envelope that could not be cleared is cleared at the next poll', async ($, on) => {
+  let isRefused = true
+  const { limits, clock, commandsSeen } = await takesRunMade($, on, { roster: madeWith({ budget: '3000000', budget_envelope: '8000000' }), isRefused: () => isRefused })
+  expect(limits).toEqual([])
+  isRefused = false
+  await clock.advance(POLL_MS)
+  expect(commandsSeen.filter(command => command.startsWith('limit'))).toEqual(['limit budget_envelope='])
+})
+
+test('an envelope still to be cleared is cleared before a step is charged, so the board cannot raise to it first', async ($, on) => {
+  let isRefused = true
+  const { commandsSeen } = await takesRunMade($, on, { roster: madeWith({ budget: '3000000', budget_envelope: '8000000' }), isRefused: () => isRefused })
+  isRefused = false
+  for await (const _ of $.turn.step({ turnId: 'c1', index: 0, model: 'sonnet', messageCount: 1 })) { /* no chunks */ }
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c1', reason: 'answer', usage: { model: 'sonnet', input_tokens: 100, output_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never)
+  const acted = commandsSeen.filter(command => command.startsWith('limit') || command.startsWith('account')).map(command => command.split(' ')[0])
+  expect(acted.slice(0, 2)).toEqual(['limit', 'account'])
 })
 
 test('a run made with the envelope the user wrote keeps it', async ($, on) => {
