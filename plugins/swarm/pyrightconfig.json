@@ -1,0 +1,6 @@
+{
+  "include": ["skills/swarm/scripts", "tests"],
+  "extraPaths": ["skills/swarm/scripts"],
+  "pythonVersion": "3.8",
+  "pythonPlatform": "Linux"
+}
