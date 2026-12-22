@@ -419,8 +419,8 @@ const memberOfAgent = (agentId: string) => {
 }
 /**
  * The refusal for a read-only member whose context passed the ceiling: its work is its report, and every further
- * step would read the whole context again. The board tool and its final report stay open; a writer is only told
- * (`spendNotes`), since a refused edit would leave its change half made.
+ * step would read the whole context again. The board tool and its final report stay open, a verifier's verdict
+ * among them; a writer with no `context_cap` is only told (`spendNotes`), since a refused edit would leave its change half made.
  */
 /** The folder a capped member's relative run path is read from: the shared checkout, as memberCall reads it; none for an isolated member. */
 function capCwd(member: Roster[string], agentId: string): string | undefined {
@@ -453,20 +453,27 @@ function contextCeiling(agentId: string, tool: string, command?: string): string
   // The hooks' own measure, or after a restart the board's: a resumed member is stopped at its first call, not its second.
   const held = Math.max(heldBy.get(agentId) ?? 0, Number(found[1].held) || 0)
   if (held < stop) return undefined
-  const isReadOnly = SPECIALISTS.includes(found[1].profile ?? '') || found[1].writes === '0'
+  const isVerifier = found[1].role === 'verifier'
+  const isReadOnly = isVerifier || SPECIALISTS.includes(found[1].profile ?? '') || found[1].writes === '0'
   if (!isReadOnly && tool === 'Bash' && command !== undefined && capAllows(command, found[0], ownedRoster?.dir, segment => isSafeMemberBoardBash(segment, found[0], found[1]), capCwd(found[1], agentId))) {
     return undefined
   }
   if (contextTold.get(agentId) !== 'stop') {
     contextTold.set(agentId, 'stop')
     const recHint = ownedRoster?.dir ? ` Its handover record is under ${ownedRoster.dir}/handovers/.` : ''
-    notesOwed.push(`@${found[0]} reached the context ceiling (${compact(held)} tokens, re-read at every step) and was told to report. Its report is partial: start a fresh member for what its READY lists in uncovered, on a narrower scope.${recHint}`)
+    notesOwed.push(`@${found[0]} reached the context ceiling (${compact(held)} tokens, re-read at every step) and was told to report. ${isVerifier
+      ? 'Replace it once its closing verdict is on the board: the successor takes its brief and the open candidate.'
+      : 'Its report is partial: start a fresh member for what its READY lists in uncovered, on a narrower scope.'}${recHint}`)
   }
   const handoverLead = policy?.handover === 'on'
     ? 'First, if something you tried failed, record it with the board tool\'s handover action: dead_ends, at most three entries of at most 280 characters each, what you tried and why it failed, so your successor does not repeat it. Leave it out if nothing failed. The board writes the rest of your handover (revision, open findings, remaining scope) itself. '
     : ''
+  const lead = `${handoverLead}Your context holds about ${compact(held)} tokens, past the ceiling of ${compact(stop)}: every further step reads all of it again, so this tool call was not run.`
+  if (isVerifier) {
+    return `${lead} End this pass now with the board tool, in this order: a post with handback true, only if the coordinator must keep something no verdict holds; a fail verdict for each owner whose defect you have already shown; last, a verdict with outcome "blocked", the candidate you were testing, and in text what you did not reach (or outcome "pass" if your review was complete). Then end your turn. The coordinator replaces you, and your successor takes the candidate.`
+  }
   const writerTail = isReadOnly ? '' : capLanding(found[1], agentId)
-  return `${handoverLead}Your context holds about ${compact(held)} tokens, past the ceiling of ${compact(stop)}: every further step reads all of it again, so this tool call was not run. Report now with the board tool's ready action: your findings and what you covered in text, ask false (true only if it needs an answer), and uncovered listing what you did not reach, such as ["the settings sheet"], or [] if you finished your scope. Then end your turn. The coordinator starts a fresh member for the rest.${writerTail}`
+  return `${lead} Report now with the board tool's ready action: your findings and what you covered in text, ask false (true only if it needs an answer), and uncovered listing what you did not reach, such as ["the settings sheet"], or [] if you finished your scope. Then end your turn. The coordinator starts a fresh member for the rest.${writerTail}`
 }
 /** What a member is told once with a tool result: its context is getting dear, or the run is near its budget. */
 function spendNotes(agentId: string): string[] {

@@ -8306,6 +8306,26 @@ class DetachedChecks(unittest.TestCase):
         assert all_cand[1]["check"]["token"] == token, all_cand[1]
         assert all_cand[1]["check"]["state"] == "green", all_cand[1]
 
+    def test_a_successor_passes_the_green_candidate_its_predecessor_left_at_the_ceiling(self):
+        d, project, git = self._git_project()
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier", "id=v-1")
+        run(d, "ready", "w", self._commit(git, project, "w", ["a.py"], "work"), stdin="done")
+        cand = self._prepare(d, project, "isolated", "--check", "true")
+        self._check(d, "green", [{"command": "true", "class": "integration", "exit": 0, "seconds": 0.1,
+                                  "log": "/tmp/ok.log", "reason": None}])
+        run(d, "checks", "--owed")
+        subprocess.run([sys.executable, VERIFY, d, project, "prepare", "isolated", "--when-ready", "--check", "true"],
+                       check=True, capture_output=True, text=True)
+        run(d, "account", "1" * 64, hashlib.sha256(b"swarm-agent:v-1").hexdigest(), "10", "start:1,1,1,1,300000")
+        verdict(d, "v", "blocked", candidate=cand, note="the seam was not reached")
+        run(d, "replace", "v", "v-2")
+        sent = [p for p in board_posts(d) if p.get("requests") == cand and "v-2" in p["to"]]
+        assert len(sent) == 1 and sent[0]["check"]["state"] == "green", sent
+        assert "@v-2" in woken(d), run(d, "wake")
+        verdict(d, "v-2", "pass", candidate=cand)
+        assert table(d)["verified_by"] == "v-2"
+
     def test_restart_recovery_stops_surviving_check_process_group(self):
         d, project = self._fresh()
         run(d, "member", "w")
@@ -11076,6 +11096,125 @@ class M4BoardTests(unittest.TestCase):
         assert len(mine["milestones"]) == 2
         assert mine["milestones"][0]["stage"] == "accepted"
         assert mine["milestones"][1]["started_context"] == 5000
+
+    def _verify(self, d, *args):
+        return subprocess.run([sys.executable, VERIFY, d, self.project, *args], check=True, capture_output=True, text=True).stdout
+
+    def _step(self, d, name, held):
+        """One model step of NAME, whose address is NAME-1, that read HELD tokens of context."""
+        run(d, "account", os.urandom(32).hex(), hashlib.sha256(("swarm-agent:%s-1" % name).encode()).hexdigest(), "10",
+            "start:1,1,1,1,%d" % held)
+
+    def _heavy(self, d):
+        return [item["text"] for item in json.loads(run(d, "attention", "--json"))["items"] if item["kind"] == "heavy"]
+
+    def test_two_owners_verdicts_on_one_candidate_both_land(self):
+        d, _ = self._git_init("detached_checks=off")
+        for name in ("a", "b"):
+            run(d, "member", name)
+        run(d, "member", "v", "role=verifier", "id=v-1")
+        for name in ("a", "b"):
+            run(d, "ready", name, stdin="done")
+        cand = json.loads(self._verify(d, "prepare", "shared", "--check", "true"))["candidate"]
+        fail(d, "v", ["a"], "a.py:1 drops the row", candidate=cand)
+        fail(d, "v", ["b"], "b.py:1 never retries", candidate=cand)
+        assert [p["rejects"] for p in board_posts(d) if p.get("outcome") == "fail"] == [["a"], ["b"]], board_posts(d)
+        assert not saved(d)["members"]["v"].get("killed"), saved(d)["members"]["v"]
+        # An ordinary verifier keeps its place, and the next candidate is its own to test.
+        for name, found in (("a", "F1"), ("b", "F2")):
+            run(d, "ready", name, "--answers=" + json.dumps({found: {"status": "fixed", "evidence": name + ".py:1"}}), stdin="fixed")
+        again = json.loads(self._verify(d, "prepare", "shared", "--check", "true"))["candidate"]
+        assert again != cand
+        self._verify(d, "test", again, "v")
+        verdict(d, "v", "pass", candidate=again, rulings={"F1": "resolved", "F2": "resolved"})
+        assert table(d)["verified_by"] == "v"
+
+    def test_a_verifier_survives_a_landing_and_serves_the_next_milestone(self):
+        d, _ = self._git_init("detached_checks=off")
+        run(d, "milestone", "a", "scope=phase a")
+        run(d, "milestone", "b", "scope=phase b")
+        run(d, "member", "wa", "milestone=a")
+        run(d, "member", "wb", "milestone=b")
+        run(d, "member", "v", "role=verifier", "id=v-1")
+        for worker, text in (("wa", "one\n"), ("wb", "two\n")):
+            with open(os.path.join(self.project, "a.py"), "w") as f:
+                f.write(text)
+            run(d, "ready", worker, stdin="done")
+            cand = json.loads(self._verify(d, "prepare", "shared", "--check", "true"))["candidate"]
+            self._verify(d, "test", cand, "v")
+            verdict(d, "v", "pass", candidate=cand)
+            self._verify(d, "accept", cand)
+            self._verify(d, "commit", cand, "-m", "land " + worker)
+            assert not saved(d)["members"]["v"].get("killed"), saved(d)["members"]["v"]
+            if worker == "wa":
+                run(d, "milestone", "--next")
+        assert [m["stage"] for m in saved(d)["milestones"]] == ["accepted", "accepted"]
+
+    def test_a_verifier_at_its_ceiling_hands_its_candidate_to_a_successor(self):
+        d, _ = self._git_init("detached_checks=off")
+        run(d, "member", "w")
+        run(d, "member", "v", "role=verifier", "id=v-1")
+        run(d, "post", "coordinator", "--no-ask", "--brief=w,v", "@w @v BRIEF\nSeams: rows are keyed by id")
+        run(d, "post", "coordinator", "--no-ask", "--brief=v", "@v BRIEF\nChecks: the retry path")
+        self._verify(d, "prepare", "shared", "--check", "true", "--when-ready")
+        run(d, "ready", "w", stdin="done")
+        cand = table(d)["candidate"]
+        run(d, "read", "v")
+        self._step(d, "v", 299_999)
+        assert "ceiling" not in saved(d)["members"]["v"]
+        run(d, "limit", "context_cap=120000")  # a cap is a writer's: it moves no verifier's stop
+        self._step(d, "v", 299_999)
+        assert "ceiling" not in saved(d)["members"]["v"]
+        self._step(d, "v", 300_000)
+        assert saved(d)["members"]["v"]["ceiling"] == "1"
+        with open(os.path.join(d, "handovers", "v-1.json"), encoding="utf-8") as f:
+            assert json.load(f)["reason"] == "ceiling"
+        # The exit, in the order it is told. A hand-back is no verdict: the verifier is still woken to give one.
+        run(d, "handover", "v", stdin=json.dumps({"dead_ends": ["replayed the retry by hand: needs a live queue"]}))
+        run(d, "post", "v", "--no-ask", "--handback", "@coordinator the queue fixture is stale")
+        run(d, "post", "coordinator", "--no-ask", "@v go on")
+        assert "@v" in woken(d) and not self._heavy(d)
+        run(d, "read", "coordinator")
+        verdict(d, "v", "blocked", candidate=cand, note="the retry path was not reached")
+        blocked = board_posts(d)[-1]
+        assert (blocked["outcome"], blocked["reason"]) == ("blocked", "ceiling"), blocked
+        report = json.loads(run(d, "attention", "--json"))
+        assert report["coordinator_wake"] == {"seq": blocked["seq"], "trigger": "unread"}, report["coordinator_wake"]
+        assert [text for text in self._heavy(d) if "replace v v-2" in text], report["items"]
+        assert report["members"]["v"]["heavy"], report["members"]["v"]  # what the hooks' `deliver` reads
+        run(d, "post", "coordinator", "--no-ask", "@v one more thing")
+        assert "@v" not in woken(d)
+        assert not run(d, "claim", "v", "v-1", str(len(board_posts(d)))).strip()
+        module = board_module()
+        assert module.open_gaps(saved(d)["members"], board_posts(d)) == []
+        # `replace` is the whole transition: the successor holds the briefs, the dead ends and the exact command.
+        run(d, "replace", "v", "v-2")
+        given = run(d, "read", "v-2")
+        for part in ("rows are keyed by id", "Checks: the retry path", "needs a live queue", "test %s v-2" % cand):
+            assert part in given, (part, given)
+        assert table(d)["candidate"] == cand and not self._heavy(d)
+        assert module.open_gaps(saved(d)["members"], board_posts(d)) == []
+        self._verify(d, "test", cand, "v-2")
+        verdict(d, "v-2", "pass", candidate=cand)
+        assert "reason" not in board_posts(d)[-1]
+        self._verify(d, "accept", cand)
+
+    def test_a_verifier_at_its_ceiling_files_every_owners_verdict_before_it_stops(self):
+        d, _ = self._git_init("detached_checks=off")
+        for name in ("a", "b"):
+            run(d, "member", name)
+            run(d, "ready", name, stdin="done")
+        run(d, "member", "v", "role=verifier", "id=v-1")
+        cand = json.loads(self._verify(d, "prepare", "shared", "--check", "true"))["candidate"]
+        assert "no plan is recorded, so nothing sent @u-2 candidate %s" % cand in (
+            run(d, "member", "u", "role=verifier") + run(d, "replace", "u", "u-2"))
+        self._step(d, "v", 310_000)
+        for name in ("a", "b"):
+            fail(d, "v", [name], name + ".py:1 is wrong", candidate=cand)
+            assert "reason" not in board_posts(d)[-1] and not self._heavy(d)  # another owner's verdict may follow
+        verdict(d, "v", "blocked", candidate=cand, note="the seam was not reached")
+        assert [p.get("rejects") for p in board_posts(d) if p.get("outcome")] == [["a"], ["b"], None]
+        assert self._heavy(d)
 
     def _accepted_shared(self, d):
         """Milestone a's candidate prepared, tested, passed and accepted in the shared checkout; its id. Not yet committed."""

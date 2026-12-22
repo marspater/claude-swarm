@@ -171,7 +171,7 @@ export function pauseCause(state: BudgetState & { readonly paused?: unknown; rea
 
 /** Token ceiling for KIND under optional CAP, or undefined. Mirrors board.py context_stop. */
 export function contextStop(kind: string, cap?: number): number | undefined {
-  if (kind === 'verifier') return undefined
+  if (kind === 'verifier') return VERIFIER_STOP  // no context_cap lowers it
   const stops: number[] = []
   if (READ_ONLY_KINDS.has(kind)) stops.push(CONTEXT_STOP)
   if (typeof cap === 'number' && Number.isFinite(cap) && cap > 0) stops.push(cap)
@@ -449,7 +449,8 @@ const hasUnaddressedGap = (members: Readonly<Record<string, IdleMember>>, posts:
 /** Each ceiling scope nobody covered: the member, and the number of the statement it left the work at, if one. */
 const openGapStatements = (members: Readonly<Record<string, IdleMember>>, posts: readonly IdlePost[]): readonly { readonly name: string; readonly member: IdleMember; readonly seq: number | undefined }[] =>
   Object.entries(members).flatMap(([name, member]) => {
-    if (!member.ceiling || coveredBy(members, posts, name)) return []
+    // A verifier gives no READY, so it leaves no gap (board.py open_gaps).
+    if (!member.ceiling || member.role === 'verifier' || coveredBy(members, posts, name)) return []
     return [{ name, member, seq: newestStatement(member, posts.filter(post => post.agent === name))?.seq }]
   })
 
@@ -583,6 +584,8 @@ export function tokensUsed(tokens?: Record<string, unknown> | null): number {
 export const CONTEXT_EARLY = 90_000
 export const CONTEXT_NOTE = 150_000
 export const CONTEXT_STOP = 200_000
+/** A verifier's own stop, above the four peaks measured in one run (n=4, 268k the highest): board.py VERIFIER_STOP. */
+export const VERIFIER_STOP = 300_000
 /** How long a conversation's prompt cache stays warm with no read of it, in seconds: mirrors board.py CACHE_TTL_SECONDS. */
 export const CACHE_TTL_SECONDS = 300
 /** What one model step read to answer: the context its member holds now. */
