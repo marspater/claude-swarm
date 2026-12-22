@@ -2792,7 +2792,7 @@ def repeats_work(d: str, state: dict, name: str, member: dict) -> "str | None":
         return None
     known = {ref.strip() for ref in member.get("apart", "").split(",") if ref.strip()}
     project = os.path.dirname(os.path.dirname(os.path.abspath(d)))
-    hits = []
+    hits: "list[tuple[str, str, str, str]]" = []
     for branch in work_apart(project, state["start"], state.get("started_at")):
         if branch["ref"] in known:
             continue
@@ -6170,6 +6170,22 @@ def close_by_policy(d):
         return True
 
 
+def room_left(state: dict, member: dict) -> "str | None":
+    """The figures of an investigator not yet told so that is far below every bound (ROOM_SHARE), or None: its context
+    stop, and each budget that is set. One at its ceiling, paused or with no held figure on record has none."""
+    if (kind_of(member) != "investigator" or member.get("room_told") or member.get("ceiling") or state.get("paused")
+            or member.get("paused") or type(member.get("held")) is not int):
+        return None
+    stop, own, used = context_stop("investigator", cap(state)), member_budget(state, member), used_by(state, member)
+    run_budget, total = budget_usage(state)
+    if (member["held"] >= int(ROOM_SHARE * stop) or (own != 0 and used >= ROOM_SHARE * own)
+            or (run_budget != 0 and total >= ROOM_SHARE * run_budget)):
+        return None
+    spend = f", member budget {used:,}/{own:,}" if own > 0 else ""
+    spend += f", run budget {total:,}/{run_budget:,}" if run_budget > 0 else ""
+    return f"held {member['held']:,} of {stop:,} stop{spend}"
+
+
 def main(argv):
     if len(argv) < 3:
         sys.exit(USAGE)
@@ -8696,18 +8712,12 @@ def main(argv):
                              "was posted" % ("; ".join("%s (%s)" % (name, owed[name]["text"][:120] or "post #%d" % owed[name]["seq"])
                                                        for name in silent), silent[0]))
                 # Refused once: an investigator far from every bound that leaves part of its brief out may go on.
-                if (kind_of(member) == "investigator" and uncovered and not member.get("room_told") and not member.get("ceiling")
-                        and not state.get("paused") and not member.get("paused") and type(member.get("held")) is int):
-                    stop, own, used = context_stop("investigator", cap(state)), member_budget(state, member), used_by(state, member)
-                    run_budget, total = budget_usage(state)
-                    if (member["held"] < int(ROOM_SHARE * stop) and (own == 0 or used < ROOM_SHARE * own)
-                            and (run_budget == 0 or total < ROOM_SHARE * run_budget)):
-                        member["room_told"] = "1"
-                        save(d, state)
-                        spend = f", member budget {used:,}/{own:,}" if own > 0 else ""
-                        spend += f", run budget {total:,}/{run_budget:,}" if run_budget > 0 else ""
-                        sys.exit("@%s still has room: held %s of %s stop%s; no time limit applies. Continue your brief, or send "
-                                 "ready again to stop here. Nothing was posted" % (sender, f"{member['held']:,}", f"{stop:,}", spend))
+                room = room_left(state, member) if uncovered else None
+                if room:
+                    member["room_told"] = "1"
+                    save(d, state)
+                    sys.exit("@%s still has room: %s; no time limit applies. Continue your brief, or send ready again to stop "
+                             "here. Nothing was posted" % (sender, room))
                 if kind_of(member) == "investigator":
                     # A new finding withdraws the one the coordinator confirmed: whoever built on that one hears,
                     # as it would of a `revise`.
