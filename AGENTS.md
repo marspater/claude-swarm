@@ -2,7 +2,7 @@
 
 Agent playbook for developing the Swarm Claude Code plugin. The plugin lives in `plugins/swarm`; run checks and commands from there unless noted.
 
-Read the relevant file in `.claude/skills/swarm-internals/references/` before editing (`testing.md`, `guards.md`, `pane.md`, `engine.md`, `verify.md`) — they own the detailed host/engine edge-case gotchas (verification lock, `owed_dispatch`, `holds_commits`, `mode_drift`, `start-checks.json`). `CLAUDE.md` holds the short rules and the release steps.
+Read the relevant file in `.claude/skills/swarm-internals/references/` before editing (`testing.md`, `guards.md`, `pane.md`, `engine.md`, `verify.md`) — they own the detailed host/engine edge-case gotchas (verification lock, `owed_dispatch`, `holds_commits`, `mode_drift`, `start-checks.json`). The rules and release steps are below; `CLAUDE.md` is their short form for Claude Code, so change a rule in both.
 
 Use `/swarm-python` for the board, verifier, locks, persisted state, and engine tests, and `/swarm-typescript` for hooks, guards, panes, and Claude Code host integration.
 
@@ -79,6 +79,9 @@ SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --only py
 
 ## Engineering Invariants
 
+### Plugin surface
+- **Nothing of Swarm is offered before the user types `/swarm:swarm`**: no agent, skill, tool, menu entry or shortcut. `invoke` and `dismiss` in `hooks/register.tsx` are the only switch, and it opens also for a conversation that drives a run. A skill the model may invoke is listed in every session, so a member's method goes in its file in `agents/`, never in a skill.
+
 ### Cross-Language & Policy Rules
 - **Decide on structured fields, never prose**: Engine and hook logic must read roster fields, post numbers, IDs, digests, and exit codes — never infer state from freeform post wording. A post says whether it asks (`ask`), what it answers (`re`) and what it left out (`uncovered`) in fields; a post without the `ask` key is a pre-0.4.12 post and the only thing still read by wording.
 - **Keep `tests/parity.json` in sync**: For any shared regex, parser rule, board action list, model default, effort mapping, or verdict/ruling/answer taxonomy, update both Python and TypeScript and append vectors to `tests/parity.json` as text (never rewrite with `json.dump`). Validate JSON before running checks.
@@ -110,6 +113,7 @@ SWARM_TEST_PROCESSES=1 python3 -B tests/check.py --all --only py
 
 ## Regression Verification & Live Testing
 
+- **A passing host test does not prove what Claude Code does**: check a change to what the model is offered (agents, skills, tools) in a real session.
 - **Prove every regression**: Verify a new regression test fails when its fix is reverted before calling it done. Test the revert in a scratch copy (`rsync` `plugins/swarm` and symlink `node_modules`) — never `git stash` in this checkout.
 - **Reloading local plugin edits**: Claude Code loads the plugin directly from `plugins/swarm` (not the cache path), but changes take effect only on session restart or `/reload-plugins`. If Bash calls are unexpectedly refused right after reloading, inspect uncommitted edits in `hooks/guard.ts` and `hooks/command.ts` first.
 - **Debugging runs**: Check `<run>/events.jsonl` (records board commands, posts, model steps/models, turn ends, advisor calls, compaction decisions, `verify.py` command events and the coordinator-turn event) and run `board.py <run> export` to inspect `summary.md`.
