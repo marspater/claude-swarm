@@ -1,0 +1,236 @@
+"""A run folder's files and locks: the journal of posts, the debug log, the raw roster and the saved runs."""
+import contextlib
+import fcntl  # ponytail: POSIX only; swap in msvcrt.locking if Windows support is needed
+import json
+import os
+import re
+import sys
+import time
+
+COORDINATOR = "coordinator"
+VERIFICATION_FILE = "verification.json"  # the candidate on the table, in a run folder
+SWARM_DIR = ".swarm"  # the project folder that holds every run
+LOCK_FILE = ".lock"
+COMMIT = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
+RUN_NAME = re.compile(r"[a-zA-Z0-9_.-]+-\d{8}-\d{6}x*")
+BIND_KEY = re.compile(r"[a-f0-9]{64}")
+EVENTS_FILE = "events.jsonl"
+# Commands polled or run many times a second by the pane, and the ones that record their own, richer event.
+UNLOGGED = {"tail", "wake", "show", "status", "plan", "attention", "account", "event", "locate", "agent-run", "restore"}
+# Their arguments are binding keys, claim tokens and agent addresses: the command is logged, its arguments are not.
+UNLOGGED_ARGS = {"bind", "adopt", "claim", "unclaim", "woke", "rearm", "started"}
+
+
+def event(d, kind, /, **fields):
+    """One line of the run's debug log: what happened and when, for whoever reads a run afterwards (`export` prints
+    it as the summary's timeline). Appended whole, under no lock, and never the reason a command fails."""
+    try:
+        if os.path.isfile(os.path.join(d, "members.json")):
+            line = json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "kind": kind, **fields})
+            with open(os.path.join(d, EVENTS_FILE), "a", encoding="utf-8") as f:
+                # On a line of its own even after a write a crash cut short: a blank line is skipped by the reader.
+                f.write("\n" + line + "\n")
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def logged_args(cmd, args):
+    return [] if cmd in UNLOGGED_ARGS else [arg if len(arg) <= 160 else arg[:160] + "…" for arg in args[:8]
+                                            if not arg.startswith("--binding=")]  # a conversation's key, as bind's
+
+
+def events_of(d):
+    try:
+        with open(os.path.join(d, EVENTS_FILE), "rb") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    found = []
+    for raw in lines:
+        try:
+            line = raw.decode("utf-8")
+            entry = json.loads(line)
+        except ValueError:  # a line cut by a crash, or one that is not UTF-8
+            continue
+        if isinstance(entry, dict) and isinstance(entry.get("kind"), str) and isinstance(entry.get("time"), str):
+            found.append(entry)
+    return found
+
+
+# The posts this process loaded, by run: `save` derives `checks_held` from them without reading board.jsonl again.
+LOADED_POSTS = {}
+
+
+def loaded_posts(d):
+    """The posts of run D as this process loaded them, with every one it appended since; [] for a run it never read."""
+    return LOADED_POSTS.get(os.path.abspath(str(d)), [])
+
+
+OWED_WAIT_S, OWED_POLL_S = 2 * 60 * 60, 0.2
+
+
+def lock_held(path):
+    """Whether another process holds the lock file PATH: told by the lock, never by a process id."""
+    try:
+        with open(path, "a") as probe:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+
+
+def run_closed(d):
+    """Whether run D's roster says it is closed, read with no lock: for a waiter polling while it holds none."""
+    try:
+        return bool(load_state(d).get("closed"))
+    except (OSError, ValueError):
+        return False
+
+
+def wait_for_gate(d, gate, deadline):
+    """Wait until no verification action holds the lock file GATE: True once it is free, False past DEADLINE or once
+    run D is closed (looked at about once a second), so a killed run's waiter does not wait out the deadline."""
+    look = time.monotonic() + 1
+    with open(gate, "a") as held:  # polled, so the deadline holds however long the action runs
+        while True:
+            try:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    return False
+            if time.monotonic() >= look:
+                if run_closed(d):
+                    return False
+                look = time.monotonic() + 1
+            time.sleep(OWED_POLL_S)
+
+
+# Attention items that tell of a state and ask nothing of anyone: a landed run that shows only these is at rest.
+INFORMATIONAL = ("spend", "heavy")
+# Attention items idle_complete may see and still call a run done: those two, and the coordinator's own review of a
+# report already on the board. The name says what the set is for: these are the items that ask nothing of anyone, and a
+# review item is advisory. `attention()` appends one for every member whose latest post is a FINDING with no later post
+# ever clearing it, so reading the plan's "no non-INFORMATIONAL item" literally would leave the predicate false on the
+# very run it was written from (2026-12-19: three investigators' findings, every one reported, nothing owed, and the
+# idle wake beside them ran `board pause`). Nothing blocks on a review, and an unread report still wakes the coordinator
+# through the `unread` item, which this does not tolerate. Mirrors hooks/roster.ts ASKS_NOTHING.
+ASKS_NOTHING = INFORMATIONAL + ("review",)
+# The post kinds that hold a member's report in its own words: own_report, open_gaps and idle_complete each read a
+# member's newest statement through them. Mirrors hooks/roster.ts REPORT_KINDS.
+REPORT_KINDS = frozenset(("finding", "ready", "revise"))
+
+
+def load_state(d):
+    with open(os.path.join(d, "members.json"), encoding="utf-8") as f:
+        state = json.load(f)
+    members = state.get("members") if isinstance(state, dict) else None
+    if not isinstance(members, dict) or COORDINATOR not in members or not isinstance(state.get("title"), str):
+        raise ValueError("invalid swarm roster")
+    return state
+
+
+def is_post(post):
+    if not (isinstance(post, dict) and type(post.get("seq")) is int
+            and all(isinstance(post.get(key), str) for key in ("agent", "text", "time"))
+            and ("to" not in post or (isinstance(post["to"], list) and all(isinstance(name, str) for name in post["to"])))):
+        return False
+    # Commits go on git's command line (`sync` merges them, the pane logs them): only full IDs. A post is kept without
+    # the ones that are not, since they only say more about a report that stands without them.
+    full = lambda commit: isinstance(commit, str) and COMMIT.fullmatch(commit) is not None
+    for key in ("revision", "base"):
+        if post.get(key) is not None and not full(post[key]):
+            del post[key]
+    if "except" in post and not ("base" in post and isinstance(post["except"], list) and post["except"]
+                                 and all(full(commit) for commit in post["except"])):
+        del post["except"]
+    return True
+
+
+SHARED_LOCK = "SWARM_BOARD_SHARED_LOCK"  # set while this process holds the board's lock shared, with other readers
+
+
+@contextlib.contextmanager
+def lock_flag(shared):
+    """SHARED_LOCK for as long as the lock is held, and what it was before once it is not: a caller in this process
+    (a test, verify.py) that loads a run afterwards holds no shared lock and repairs as usual."""
+    before = os.environ.get(SHARED_LOCK)
+    # In the environment, not a global: verify.py imports this file as another module than the one that runs.
+    os.environ[SHARED_LOCK] = "1" if shared else "0"
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop(SHARED_LOCK, None)
+        else:
+            os.environ[SHARED_LOCK] = before
+
+
+def append_post(d, post):
+    with open(os.path.join(d, "board.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(post) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    mine = LOADED_POSTS.get(os.path.abspath(str(d)))
+    if mine is not None:
+        mine.append(post)
+
+
+def run_file(d, name):
+    """NAME inside run folder D, which must be a folder holding a run: refuse anything that would walk out of it."""
+    folder = os.path.realpath(d)
+    if not os.path.isfile(os.path.join(folder, "members.json")):
+        raise OSError("not a run folder")
+    path = os.path.join(folder, name)
+    if not path.startswith(folder + os.sep) or os.path.dirname(path) != folder:
+        raise OSError("not a run file")
+    return path
+
+
+def saved_keys(stored):
+    """The decision keys a stored ledger (SUPPRESSED_FILE's contents) holds: {"keys": [...]} as written now, or the
+    list of "seq:why" keys older runs wrote."""
+    keys = stored.get("keys") if isinstance(stored, dict) else stored
+    return {key for key in keys if isinstance(key, str)} if isinstance(keys, list) else set()
+
+
+# How the hooks head a member's final report when they put it on the board for it (its turn ended with none there).
+HANDBACK = "HAND-BACK"
+
+
+def is_handback(post):
+    """Whether POST is a member's closing report, its own or the hooks' for it: its `handback` field (post
+    --handback). Legacy: a post written before 0.4.12 has no `ask` field and no `handback`, so its heading is read."""
+    return post.get("handback") is True if "ask" in post else HANDBACK in post["text"][:80]
+
+
+def binding_file(root, key):
+    if os.path.basename(os.path.abspath(root)) != SWARM_DIR or not BIND_KEY.fullmatch(key):
+        sys.exit("invalid run binding")
+    return os.path.join(root, ".bindings", key)
+
+
+def saved_runs(root):
+    if not os.path.isdir(root):
+        return
+    names = (name for name in os.listdir(root) if RUN_NAME.fullmatch(name))
+    for name in sorted(names, key=lambda name: (name.rstrip("x")[-15:], name), reverse=True):
+        try:
+            yield name, load_state(os.path.join(root, name))
+        except (OSError, ValueError):
+            continue
+
+
+def private(d):
+    """Run data holds code, check output and whatever a member printed: only its owner may open the run folder.
+    Everything inside it, the journal and the verification logs among them, is then out of other accounts' reach."""
+    if os.path.basename(os.path.dirname(os.path.abspath(d))) != SWARM_DIR:  # only a run folder, as `init` makes them
+        return
+    try:
+        status = os.stat(d)
+        if status.st_uid == os.getuid() and status.st_mode & 0o077:
+            os.chmod(d, 0o700)
+    except OSError:  # a read-only copy, or a folder another account owns: left as it is
+        pass

@@ -1,0 +1,885 @@
+"""What a run cost and how it went, read off its log and roster: the summary's tables and `stats`."""
+import contextlib
+import datetime
+import json
+import math
+import os
+import re
+import sys
+from collections import Counter
+
+from .budget import (
+    CACHE_TTL_SECONDS, COLD_BAND, COLD_BANDS, COLD_READ_SHARE, COLD_WRITE_SHARE, keys_by_name, usage_keys,
+)
+from .candidate import LIVE_CHECK
+from .journal import COORDINATOR, RUN_NAME, SWARM_DIR, VERIFICATION_FILE, events_of, is_post, load_state
+from .posts import CAUSES
+from .roster import assigned, detached, kind_of, own_report, policy_of
+
+
+def closeout(state, posts):
+    """The summary's `Run closeout` section: at most three lines, and one for each member whose last report left
+    something out, each only when the run holds its evidence. Read from the posts and the roster as recorded, so an
+    accepted candidate or a resumed run erases none of it."""
+    members, lines = state["members"], []
+
+    def one_line(text):
+        return " ".join(str(text).split())
+    survived = ["%s (@%s): reported fixed, kept open by @%s in #%d" % (name, owner, post["agent"], post["seq"])
+                for post in posts if isinstance(post.get("survived"), list)
+                for name, owner in (pair for pair in post["survived"] if isinstance(pair, list) and len(pair) == 2)]
+    if survived:
+        lines.append("- What survived a fix: %s." % "; ".join(survived))
+    partial = state.get("partial") if isinstance(state.get("partial"), dict) else {}
+    pause = next((post for post in reversed(posts) if post.get("paused_run")), None)
+    unstarted = [name for name, member in members.items() if name != COORDINATOR and member.get("killed")
+                 and not member.get("replaced_by") and not member.get("id") and not any(p["agent"] == name for p in posts)]
+    if partial.get("gaps"):
+        lines.append("- Closed with work left undone (%s): %s stopped at the context ceiling with scope not covered." % (
+            one_line(partial.get("reason", "")), " and ".join(
+                "@%s (report #%s)" % (name, seq) if seq else "@%s (no report)" % name for name, seq in partial["gaps"])))
+    elif pause:
+        lines.append("- The board paused the run at #%d: %s." % (pause["seq"], one_line(pause["paused_run"])))
+    elif unstarted:
+        lines.append("- Retired before starting: %s." % ", ".join("@" + name for name in unstarted))
+    # Seen live: an audit closed on two reports that each named five areas as not reached, and its summary held them
+    # only as a cut-off argument in the Timeline. A member a successor replaced is spoken for by that one's report.
+    for name, member in members.items():
+        report = None if name == COORDINATOR or member.get("replaced_by") else own_report(name, assigned(member, posts))
+        left = report.get("uncovered") if report else None
+        if isinstance(left, list) and left:
+            lines.append("- Not covered by @%s (report #%d): %s." % (name, report["seq"], "; ".join(one_line(one) for one in left)))
+    tokens = state.get("usage", {}).get("tokens", {})
+    keys = {name: ks for name, ks in keys_by_name(members).items() if name == COORDINATOR or members[name].get("id")}
+    by_name = {name: sum(tokens[key] for key in held) for name, ks in keys.items()
+               if (held := [key for key in ks if type(tokens.get(key)) is int])}
+    total = sum(count for count in tokens.values() if type(count) is int)
+    if by_name and total:
+        top = max(by_name, key=by_name.get)
+        line = "- Where the budget went: @%s, %s of %s tokens (%d%%)" % (
+            top, f"{by_name[top]:,}", f"{total:,}", round(100 * by_name[top] / total))
+        charged = state["usage"].get("charged", {})
+        parts = [charged[key] for key in keys[top] if key in charged]
+        wakes = {}
+        for part in parts if all(isinstance(part, dict) for part in parts) else ():
+            for wake, n in part.items():
+                wakes[wake] = wakes.get(wake, 0) + n if type(n) is int and type(wakes.get(wake, 0)) is int else None
+        # Only a member counted this way from its first report: a partial record would name the wrong share.
+        if (parts and wakes and all(type(n) is int for n in wakes.values())
+                and sum(wakes.values()) == by_name[top]):
+            wake = max(wakes, key=wakes.get)
+            line += ", most of it on `%s` wakes (%s)" % (wake, f"{wakes[wake]:,}")
+        lines.append(line + ".")
+    return ["## Run closeout", "", *lines, ""] if lines else []
+
+
+def compaction_lines(log, cell):
+    """The summary's `Compaction` section off the debug log: the coordinator's peak context, each decision, and whether
+    the conversation was ever compacted. Nothing when the log holds no compaction line."""
+    marks = [entry for entry in log if entry["kind"] == "compaction"]
+    if not marks:
+        return []
+    held = [entry["held"] for entry in log if type(entry.get("held")) is int
+            and (entry["kind"] == "compaction" or (entry["kind"] == "step" and entry.get("actor") == COORDINATOR))]
+    done, failed = (sum(1 for entry in marks if entry.get("stage") == stage) for stage in ("done", "failed"))
+    lines = ["## Compaction", ""]
+    if held:
+        lines += ["Peak coordinator context: %s tokens." % f"{max(held):,}", ""]
+    for entry in marks:
+        lines.append("- %s %s%s%s" % (entry["time"][11:19], cell(entry.get("stage") or "?"),
+                                      ": " + cell(entry["why"]) if entry.get("why") else "",
+                                      " (route: %s)" % cell(entry["route"]) if entry.get("route") else ""))
+    return lines + ["", ("The conversation was compacted (%d done)" % done if done else "The conversation was never compacted")
+                    + "; %d attempt(s) failed." % failed, ""]
+
+
+def refusal_lines(log, cell):
+    """The summary's `Refusals` section: what the guards turned away, by member, tool and the first line of why."""
+    counts = Counter((str(entry.get("member", "")), str(entry.get("tool", "")), str(entry.get("why", entry.get("reason", ""))))
+                     for entry in log if entry["kind"] == "refused")
+    if not counts:
+        return []
+    return ["## Refusals", "", "| Member | Tool | Count | Reason |", "| --- | --- | --- | --- |", *(
+        "| %s |" % " | ".join(cell(v) for v in ("@" + member if member else "", tool, count, why))
+        for (member, tool, why), count in counts.most_common()), ""]
+
+
+# What the hooks write on an advisor call whose charge they could not read (register.tsx `advised`): `usage: not
+# reported` from 0.4.13 on, and the reason among these four from 0.6.4 on.
+ADVISOR_UNREPORTED = "not reported"
+# Why an advisor call was charged nothing of its own. `own`: the advisor answered on a model its member ran on itself,
+# and the host keys usage by model id, so the two share one entry and no figure of the advisor's can be told apart.
+# `host`: the host reported no per-agent usage at all. `advisor` and `member`: one side's model id was unknown, so no
+# entry could be read for it. `legacy`: a record from before 0.6.4, which stated no reason.
+ADVISOR_OWN, ADVISOR_HOST, ADVISOR_MODEL, ADVISOR_MEMBER, ADVISOR_LEGACY = "own", "host", "advisor", "member", "legacy"
+ADVISOR_REASONS = {
+    "same model as the member": ADVISOR_OWN,
+    "host reported none": ADVISOR_HOST,
+    "advisor model unknown": ADVISOR_MODEL,
+    "member model unknown": ADVISOR_MEMBER,
+}
+# What the Advisor row's Charged cell says when the run bears nothing for the calls: the reason of its first one, since
+# the row holds one cell and the notes below name every reason a call of that member's had.
+ADVISOR_CELLS = {
+    ADVISOR_OWN: "counted in its own model's total",
+    ADVISOR_HOST: "charge not reported by the host",
+    ADVISOR_MODEL: "advisor model unknown",
+    ADVISOR_MEMBER: "the member's own model unknown",
+    ADVISOR_LEGACY: "charge not reported by the host",
+}
+
+
+def advisor_gap(entry, own_models):
+    """Why an advisor CALL carries no charge of its own: one of ADVISOR_OWN, ADVISOR_HOST, ADVISOR_MODEL,
+    ADVISOR_MEMBER or ADVISOR_LEGACY, or None for a call that failed or a record that states nothing about a charge.
+    The reason is read where the hooks wrote one (0.6.4 on); a record from before it carries only `usage`, read the way
+    that version meant it: the advisor's model among the ones its member itself ran on puts both in one entry, else no
+    figure of the call's can be read."""
+    if entry.get("error"):
+        return None
+    reason = entry.get("reason")
+    if isinstance(reason, str) and reason in ADVISOR_REASONS:
+        return ADVISOR_REASONS[reason]
+    if entry.get("usage") != ADVISOR_UNREPORTED:
+        return None
+    # A model the record stored as anything but a string names no model of the member's: it falls to the old sentence
+    # rather than raising on the membership test, which would take every later export of the run with it.
+    model = entry.get("model")
+    return ADVISOR_OWN if isinstance(model, str) and model in own_models else ADVISOR_LEGACY
+
+
+def advisor_own_models(own, keys):
+    """The models a member is known to have run on itself, off the roster's `ownModels`: its reports that were not the
+    advisor's, summed over a member that restarted on a new address. A record from before that field kept none, and no
+    model of a run's is evidence in it either way: its legacy calls keep the host-gap sentence rather than claim a merge
+    nothing in the run shows."""
+    return {model for key in keys for model in (own.get(key) if isinstance(own.get(key), dict) else ())}
+
+
+def advisor_total(entries, *fields):
+    """The advisor's counts as its step records hold them, each field summed over the entries that carry it."""
+    return sum(entry[field] for entry in entries for field in fields if type(entry.get(field)) is int)
+
+
+def advisor_note(gap, name, count, models):
+    """One reason, in words a user can act on: what the run did not charge, why, and what makes a later call charged."""
+    if gap == ADVISOR_OWN:
+        return ("- %d call(s) by @%s carry no charge of their own: the advisor answered on %s, the model @%s itself ran on, "
+                "and the host keeps both in that model's one usage entry, so the advisor's tokens cannot be billed apart. "
+                "Point the advisor at another model (the advisorModel setting) and its calls are charged."
+                % (count, name, models or "the member's own model", name))
+    if gap == ADVISOR_HOST:
+        return ("- %d call(s) by @%s carry no usage: the host reported none for them, so no figure of them can be read. "
+                "A host from Claude Code 2.1.334 on reports per-agent usage." % (count, name))
+    if gap == ADVISOR_MODEL:
+        return ("- %d call(s) by @%s carry no charge of their own: no advisor model was known for them, so the host's "
+                "usage could be read for none of the models it holds. Name it with the advisorModel setting and later "
+                "calls are charged." % (count, name))
+    if gap == ADVISOR_MEMBER:
+        return ("- %d call(s) by @%s carry no charge of their own: the model @%s itself ran on was reported for none of "
+                "their turns, so the advisor's tokens could not be told apart from the member's own. A call whose turn "
+                "names its model is charged." % (count, name, name))
+    return "- %d call(s) carry no usage: the host did not report their charge." % count
+
+
+def advisor_notes(name, calls, gaps):
+    """What an Advisor row's empty charge means, for @NAME, in the words a user can act on, one note a reason. Nothing
+    for a call the run was charged for or one whose record states nothing about a charge."""
+    notes, seen = [], {}
+    for gap, entry in zip(gaps, calls):
+        if gap is None:
+            continue
+        seen.setdefault(gap, []).append(entry)
+    for gap, entries in seen.items():
+        models = ", ".join(sorted({str(entry["model"]) for entry in entries if entry.get("model")}))
+        notes.append(advisor_note(gap, name, len(entries), models))
+    return notes
+
+
+def models_ran(keys, ran):
+    """How many reports each member's own models opened, off the roster's `usage.models`, summed over a member that
+    restarted on a new address."""
+    by_model = {}
+    for name, addresses in keys.items():
+        counts = by_model.setdefault(name, {})
+        for key in addresses:
+            found = ran.get(key)
+            for model, count in (found.items() if isinstance(found, dict) else ()):
+                counts[model] = counts.get(model, 0) + count
+    return by_model
+
+
+def advisor_lines(log, members, keys, cell, own_models=None):
+    """The summary's `Advisor` section: the calls, the seconds they took, and the charge the run bears for them — or,
+    where it bears none, why not."""
+    consulted = [entry for entry in log if entry["kind"] == "advisor"]
+    # The advisor's charges by member name, off the log: a member that restarted on a new address keeps them.
+    paid = [entry for entry in log if entry["kind"] == "step" and entry.get("wake") == "advisor"]
+    if not consulted and not paid:
+        return []
+    own = {name: advisor_own_models(own_models or {}, addresses) for name, addresses in keys.items()}
+    lines = ["## Advisor", "", "| Member | Calls | Seconds | Failed | Model | Input | Output | Charged |",
+             "| --- " * 8 + "|"]
+    notes = []
+    for name in members:
+        calls = [entry for entry in consulted if entry.get("member") == name]
+        mine = [entry for entry in paid if entry.get("actor") == name]
+        if not calls and not mine:
+            continue
+        gaps = [advisor_gap(entry, own.get(name, set())) for entry in calls]
+        charged = advisor_total(mine, "charged")
+        counts = ("", "") if not mine else (
+            f"{advisor_total(mine, 'input', 'cache_write', 'cache_read'):,}", f"{advisor_total(mine, 'output'):,}")
+        first = next((gap for gap in gaps if gap is not None), None)
+        lines.append("| %s |" % " | ".join(cell(v) for v in (
+            "@" + name, len(calls), round(sum(entry["seconds"] for entry in calls
+                                              if type(entry.get("seconds")) in (int, float) and math.isfinite(entry["seconds"]))),
+            sum(1 for entry in calls if entry.get("error")),
+            ", ".join(sorted({str(entry["model"]) for entry in calls if entry.get("model")})),
+            *counts,
+            f"{charged:,}" if charged else ADVISOR_CELLS.get(first, "no charge of their own"))))
+        notes += advisor_notes(name, calls, gaps)
+    return lines + ["", *notes, ""] if notes else lines + [""]
+
+
+def modeless_charges(log):
+    """The charges no report named a model for, by member, and the tokens they billed. The board writes a charge
+    without a model when the report named none, which is what a turn's end does: it bills the rest of the turn that no
+    step reported, and hands no model along with it."""
+    modeless, tokens = {}, {}
+    for entry in log:
+        if entry["kind"] != "step" or entry.get("model"):
+            continue
+        name = str(entry.get("actor", ""))
+        modeless[name] = modeless.get(name, 0) + 1
+        tokens[name] = tokens.get(name, 0) + (entry["charged"] if type(entry.get("charged")) is int else 0)
+    return modeless, tokens
+
+
+def model_rows(members, by_model, modeless, cell):
+    """The `Models` table's rows: each member's models, and its charges the log named none for."""
+    rows = []
+    for name in members:
+        for model, count in by_model.get(name, {}).items():
+            rows.append("| %s |" % " | ".join(cell(v) for v in ("@" + name, model, count)))
+        if name in modeless:
+            rows.append("| %s |" % " | ".join(cell(v) for v in ("@" + name, "(no model reported)", modeless[name])))
+    return rows
+
+
+def modeless_note(name, count, tokens):
+    """What a member's model-less charges are, under the table."""
+    return ("@%s: %d charge(s) with no model id, %s tokens in all. The board writes a charge without a model when the "
+            "report named none, which is what a turn's end does: it bills the rest of the turn no step reported. Those "
+            "tokens are in Usage, counted once; the counts above leave them out."
+            % (name, count, f"{tokens:,}"))
+
+
+def model_lines(log, members, keys, ran, cell):
+    """The summary's `Models` section: which model answered, in how many reports, and the charges that named none."""
+    by_model = models_ran(keys, ran)
+    modeless, tokens = modeless_charges(log)
+    if not any(by_model.values()) and not modeless:
+        return []
+    lines = ["## Models", "", "Which model answered, by the id the API reported, and in how many reports.", "",
+             "| Member | Model | Reports |", "| --- | --- | --- |"]
+    lines += model_rows(members, by_model, modeless, cell)
+    lines.append("")
+    for name in members:
+        if name in modeless:
+            lines.append(modeless_note(name, modeless[name], tokens.get(name, 0)))
+    if modeless:
+        lines.append("")
+    return lines
+
+
+TURN_OUTCOMES = ("decided", "relayed", "noop")  # a `coordinator-turn` event's, as the hooks decide it from its tool calls
+
+
+def stamp_of(text):
+    """A post's or event's time as seconds, or None when it is no such time."""
+    with contextlib.suppress(ValueError, TypeError):
+        return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%S%z").timestamp()
+    return None
+
+
+def turn_outcomes(log):
+    """What the coordinator's turns did, in all and by the wake that started each: their `coordinator-turn` events."""
+    turns = {**dict.fromkeys(TURN_OUTCOMES, 0), "by_wake": {}}
+    for entry in log:
+        if entry["kind"] == "coordinator-turn" and entry.get("outcome") in TURN_OUTCOMES:
+            turns[entry["outcome"]] += 1
+            wake = turns["by_wake"].setdefault(str(entry.get("wake") or "unknown"), dict.fromkeys(TURN_OUTCOMES, 0))
+            wake[entry["outcome"]] += 1
+    return turns
+
+
+def finding_causes(posts):
+    """{cause: count} over the findings fail verdicts raised, each counted once, by the verdict that gave it its id;
+    one with no cause (raised before 0.4.13) is "unknown", and so is each of a fail written before the verdict action
+    (no `outcome`; the workers it failed in `rejects`)."""
+    counts = Counter()
+    for post in posts:
+        # a detached check's or gate's failure is counted apart; a fail from before the verdict action has no `outcome`
+        if "check" not in post and "gate" not in post and (
+                post.get("outcome") == "fail" or ("outcome" not in post and post.get("rejects"))):
+            causes = {entry.get("id"): entry.get("cause") for entry in post.get("raised") or [] if isinstance(entry, dict)}
+            counts.update(causes.get(name) if causes.get(name) in CAUSES else "unknown" for name in post.get("findings") or [])
+    return dict(counts)
+
+
+def gate_failures(posts):
+    """{cause: count} over the findings gate failure posts raised."""
+    counts = Counter()
+    for post in posts:
+        if "gate" in post and post.get("outcome") == "fail":
+            causes = {entry.get("id"): entry.get("cause") for entry in post.get("raised") or [] if isinstance(entry, dict)}
+            counts.update(causes.get(name) if causes.get(name) in CAUSES else "unknown" for name in post.get("findings") or [])
+    return dict(counts)
+
+
+def ready_waits(posts):
+    """For each verdict (a post with `outcome`), the seconds since the last READY before it, in board order."""
+    waits, ready = [], None
+    for post in posts:
+        stamp = stamp_of(post.get("time"))
+        if post.get("kind") == "ready":
+            ready = stamp
+        elif "outcome" in post and "check" not in post and "gate" not in post and ready is not None and stamp is not None:
+            waits.append(round(stamp - ready))
+    return waits
+
+
+def check_failures(posts):
+    """{route, or the check's state when it has none: count} over the board's posts of detached checks that failed."""
+    return dict(Counter(post.get("route") or post["check"].get("state") for post in posts
+                        if isinstance(post.get("check"), dict) and post["check"].get("state") != "green"))
+
+
+def verifier_starts_saved(posts):
+    """Candidates whose detached checks ended red and that no verifier's verdict answered: a start they spared."""
+    red = {post["check"].get("candidate") for post in posts
+           if isinstance(post.get("check"), dict) and post["check"].get("state") not in (None, "green")}
+    judged = {post.get("candidate") for post in posts if "outcome" in post and "check" not in post}
+    return len(red - judged - {None})
+
+
+def candidate_table(path):
+    """The run's verification.json as a record, or {} when it is missing, unreadable or no record at all."""
+    try:
+        with open(os.path.join(path, VERIFICATION_FILE), encoding="utf-8") as f:
+            table = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return table if isinstance(table, dict) else {}
+
+
+def candidate_count(path):
+    """How many candidates the run prepared: the one in verification.json and each it records as superseded, which
+    `prepare` carries from one to the next. A standing candidate a plan kept is not counted twice."""
+    table = candidate_table(path)
+    earlier = table.get("superseded") if isinstance(table.get("superseded"), list) else []
+    ids = {entry.get("candidate") for entry in earlier if isinstance(entry, dict)} | {table.get("candidate")}
+    return sum(1 for name in ids if isinstance(name, str))
+
+
+def accepted_units(state, path):
+    """What a run spent its tokens to produce, for `tokens_per_accepted_milestone`: the milestones it planned and had
+    accepted, or, for a run that planned none (every run before 0.7.0), its one landed candidate."""
+    milestones = state.get("milestones") if isinstance(state.get("milestones"), list) else []
+    if milestones:
+        return sum(1 for ms in milestones if isinstance(ms, dict) and ms.get("stage") == "accepted")
+    landed = bool(state.get("accepted_seq")) or candidate_table(path).get("accepted") is True
+    return 1 if landed else 0
+
+
+def verifier_starts(members):
+    """Agents started as a verifier: each verifier's current one, and each it restarted from that spent tokens
+    (`spent_as`); a replaced verifier keeps its entry. An agent that started and spent nothing leaves no record."""
+    return sum((1 if member.get("id") else 0) + len(member.get("spent_as") or [])
+               for name, member in members.items() if name != COORDINATOR and kind_of(member) == "verifier")
+
+
+def member_steps(members, log):
+    """Each step of a member of MEMBERS in LOG order: its name, the step, the seconds since that member's previous
+    step (None when the log does not date them) and whether it is the member's first. An advisor's answer is its own
+    conversation rather than the member's, an `end=` report bills what earlier steps missed without being a step, and
+    an address the roster does not hold is no member of it: all three are left out. A member's first step started its
+    conversation and found no cache to lose, so it is no cold wake."""
+    previous, steps = {}, []
+    for ev in log:
+        if ev.get("kind") != "step" or ev.get("wake") == "advisor" or ev.get("end"):
+            continue
+        name = ev.get("actor")
+        if not isinstance(name, str) or name not in members:
+            continue
+        stamp = stamp_of(ev["time"]) if isinstance(ev.get("time"), str) else None
+        last = previous.get(name)
+        steps.append((name, ev, None if stamp is None or last is None else stamp - last, last is None))
+        if stamp is not None:
+            previous[name] = stamp
+    return steps
+
+
+def cold_step(ev, gap):
+    """Whether EV had to read its whole context again at full input price instead of from the prompt cache.
+
+    A step of 0.8.0 on records which wake it was (`cold`, 1 or 0), decided by `account` from the member's own
+    `last_step_at` (`cold_wake`) as it charges the step: the figure is the board's, warm or cold, never a later
+    reader's guess. Only a step from before that field existed records nothing, and is read off the counts its report
+    carries: a cache read of almost none of the context, written back whole, is a cold prompt. An older step still
+    reports no counts, so its gap from the member's own previous step is all there is to read, and one past
+    CACHE_TTL_SECONDS counts as cold.
+    """
+    held = ev.get("held")
+    if type(held) is not int or held <= 0:
+        return False
+    if ev.get("cold") is not None:
+        return ev["cold"] is True or ev["cold"] == 1
+    read, wrote = ev.get("cache_read"), ev.get("cache_write")
+    if type(read) is int and type(wrote) is int:
+        return read < held * COLD_READ_SHARE and wrote >= held * COLD_WRITE_SHARE
+    return gap is not None and gap > CACHE_TTL_SECONDS
+
+
+def band_floor(held):
+    """The low token count of the band HELD falls in. The top band is open, so every context at or above its floor
+    is in it and the bands a run reports are the same ones whatever its members held."""
+    return min(held - held % COLD_BAND, COLD_BAND * (COLD_BANDS - 1))
+
+
+def held_band(held):
+    """The band a held context falls in, labelled from its floor: "0-25K" up to the open "175K+"."""
+    low = band_floor(held)
+    return "%dK+" % (low // 1000) if low >= COLD_BAND * (COLD_BANDS - 1) else "%d-%dK" % (low // 1000, (low + COLD_BAND) // 1000)
+
+
+def context_ledger(members, log):
+    """Per member, the context it carried and what waking it again cost, from the `step` lines of the debug log.
+
+    A step is one answer the board charged, which is also one read of that member's prompt cache: it is the wake
+    counted here. A cold step (`cold_step`) paid for its whole context again; the reread tax is what that reading
+    cost, the held context of the step before it summed over the member's cold wakes. A member's first step has no
+    previous step to price, and its advisor's answers are the run's `advisor` role, not its own rows.
+    """
+    rows = {}
+    for name, ev, gap, first in member_steps(members, log):
+        row = rows.setdefault(name, {"wakes": 0, "held": [], "charged": 0, "cold_wakes": 0, "reread_tax": 0, "last": None})
+        row["wakes"] += 1
+        row["charged"] += ev["charged"] if type(ev.get("charged")) is int else 0
+        if type(ev.get("held")) is int:
+            row["held"].append(ev["held"])
+        if not first and cold_step(ev, gap):
+            row["cold_wakes"] += 1
+            row["reread_tax"] += row["last"] or 0
+        if type(ev.get("held")) is int:
+            row["last"] = ev["held"]
+    ledger = [{"member": name, "role": COORDINATOR if name == COORDINATOR else kind_of(members[name]),
+               "wakes": row["wakes"], "cold_wakes": row["cold_wakes"],
+               "peak_held": max(row["held"]) if row["held"] else None,
+               "avg_held": round(sum(row["held"]) / len(row["held"])) if row["held"] else None,
+               "charged": row["charged"], "reread_tax": row["reread_tax"]} for name, row in rows.items()]
+    ledger.sort(key=lambda one: (-one["reread_tax"], -one["charged"], one["member"]))
+    return ledger
+
+
+def cold_steps(members, log):
+    """The run's cold steps by the band of context they had to re-read: how many, what they were charged, and the
+    mean context and gap behind each band. This is where a cap pays for itself: the band whose steps are charged
+    more than capping them would cost is the one a soft threshold belongs under."""
+    rows = {}
+    for name, ev, gap, first in member_steps(members, log):
+        if first or not cold_step(ev, gap):
+            continue
+        low = band_floor(ev["held"])
+        row = rows.setdefault(low, {"steps": 0, "charged": 0, "held": 0, "gap": [], "members": set()})
+        row["steps"] += 1
+        row["charged"] += ev["charged"] if type(ev.get("charged")) is int else 0
+        row["held"] += ev["held"]
+        row["members"].add(name)
+        if gap is not None:
+            row["gap"].append(gap)
+    return [{"band": held_band(rows[low]["held"] / rows[low]["steps"]), "steps": rows[low]["steps"],
+             "charged": rows[low]["charged"], "members": len(rows[low]["members"]),
+             "held": round(rows[low]["held"] / rows[low]["steps"]),
+             "gap": round(sum(rows[low]["gap"]) / len(rows[low]["gap"])) if rows[low]["gap"] else None}
+            for low in sorted(rows)]
+
+
+# The gaps a verifier step is grouped by, for whether reusing a verifier across a rework pays: the first is inside
+# the cache's TTL, the second inside the extended one.
+REWORK_BANDS = ((CACHE_TTL_SECONDS, "under 5m"), (3600, "5-60m"), (21600, "1-6h"), (86400, "6-24h"), (None, "24h+"))
+
+
+def verifier_rework(members, log):
+    """Each verifier step by the gap since that verifier's own previous step, with what it read from the cache.
+
+    The question this answers: does a fresh verifier per candidate win? A successor pays a cold read of the whole
+    candidate and loses its predecessor's reasoning, which only pays while the verifier it replaces would itself have
+    gone cold during the rework. Steps arriving after a long gap with a `cache_read` near zero say it would have;
+    steps arriving warm say the replacement bought nothing but the lost reasoning.
+    """
+    rows = {}
+    for name, ev, gap, first in member_steps(members, log):
+        if first or gap is None or kind_of(members[name]) != "verifier":
+            continue
+        band = next(label for limit, label in REWORK_BANDS if limit is None or gap < limit)
+        row = rows.setdefault(band, {"steps": 0, "cold": 0, "read": 0, "held": 0, "charged": 0})
+        row["steps"] += 1
+        row["cold"] += 1 if cold_step(ev, gap) else 0
+        row["read"] += ev["cache_read"] if type(ev.get("cache_read")) is int else 0
+        row["held"] += ev["held"] if type(ev.get("held")) is int else 0
+        row["charged"] += ev["charged"] if type(ev.get("charged")) is int else 0
+    return [{"gap": label, "steps": rows[label]["steps"], "cold": rows[label]["cold"],
+             "cache_read": round(rows[label]["read"] / rows[label]["steps"]),
+             "held": round(rows[label]["held"] / rows[label]["steps"]),
+             "share": round(100 * rows[label]["read"] / rows[label]["held"]) if rows[label]["held"] else None,
+             "charged": rows[label]["charged"]} for limit, label in REWORK_BANDS if label in rows]
+
+
+def warm_over_ttl(members, log):
+    """Steps that sat over CACHE_TTL_SECONDS since the member's last one and whose cache answered them anyway: what a
+    rule reading the gap alone would have counted cold, so how far that rule overcounts the real re-reads."""
+    return sum(1 for name, ev, gap, first in member_steps(members, log)
+               if not first and gap is not None and gap > CACHE_TTL_SECONDS and not cold_step(ev, gap))
+
+
+def peak_held_share(ledger):
+    """How the members' peak contexts fall, for a cap to sit under: the count, the percentiles of every row that
+    held a context, and its largest."""
+    peaks = sorted(one["peak_held"] for one in ledger if one["peak_held"] is not None)
+    if not peaks:
+        return {"members": 0, "p50": None, "p75": None, "p90": None, "p99": None, "max": None}
+
+    def at(share):
+        return peaks[min(len(peaks) - 1, int(round(share * (len(peaks) - 1))))]
+    return {"members": len(peaks), "p50": at(0.5), "p75": at(0.75), "p90": at(0.9), "p99": at(0.99), "max": peaks[-1]}
+
+
+def run_stats(path):
+    """One run's figures for `stats`, from its roster, posts and debug log as recorded; raises on an unreadable roster."""
+    state = load_state(path)
+    members, usage, log = state["members"], state.get("usage") or {}, events_of(path)
+    tokens = {key: n for key, n in (usage.get("tokens") or {}).items() if type(n) is int}
+    charged = usage.get("charged") or {}
+    total = sum(tokens.values())
+
+    def advisor_of(keys):
+        return sum(n for key in keys for n in [(charged.get(key) or {}).get("advisor")] if type(n) is int)
+    own = lambda member: sum(tokens.get(key, 0) for key in usage_keys(member))
+    coordinator = tokens.get(COORDINATOR, 0)
+    verifier = sum(own(m) for name, m in members.items() if name != COORDINATOR and kind_of(m) == "verifier")
+    advisor = advisor_of(charged)
+    # The advisor's tokens sit inside its member's total: taken out of the role they were charged to, so the roles sum to the total.
+    coord_adv = advisor_of({COORDINATOR})
+    ver_adv = sum(advisor_of(usage_keys(m)) for name, m in members.items() if name != COORDINATOR and kind_of(m) == "verifier")
+    roles = {"coordinator": coordinator - coord_adv, "verifier": verifier - ver_adv, "advisor": advisor}
+    roles["workers"] = total - sum(roles.values())
+    posts = []
+    with open(os.path.join(path, "board.jsonl"), "rb") as f:
+        for raw in f:
+            try:
+                post = json.loads(raw)
+            except ValueError:
+                continue
+            if is_post(post):
+                posts.append(post)
+    stage = lambda name: sum(1 for e in log if e["kind"] == "compaction" and e.get("stage") == name)
+    context = None
+    for entry in log:
+        if entry["kind"] == "command" and entry.get("command") == "dispatch":
+            break
+        if entry["kind"] == "step" and entry.get("actor") == COORDINATOR:
+            context = entry.get("held") if type(entry.get("held")) is int else None
+    seen = [stamp for stamp in map(stamp_of, [*(p["time"] for p in posts), *(e["time"] for e in log)]) if stamp is not None]
+    failed = sum(1 for p in posts if p.get("outcome") == "fail" and "check" not in p and "gate" not in p)
+    candidates, units = candidate_count(path), accepted_units(state, path)
+    return {
+        "status": "killed" if state.get("killed") else "partial" if isinstance(state.get("partial"), dict) else "closed" if state.get("closed") else "open",
+        "tokens": total, "coordinator_share": round(100 * coordinator / total) if total else None, "roles": roles,
+        "context_at_dispatch": context, "members": sum(1 for name in members if name != COORDINATOR), "posts": len(posts),
+        "failed_verdicts": failed,
+        # The tuning figures the context bounds of 0.8.0 are set from: what producing one accepted thing cost, and how
+        # much of the run was spent on candidates its verifiers sent back.
+        "context_ledger": context_ledger(members, log),
+        "cold_steps": cold_steps(members, log),
+        "warm_over_ttl": warm_over_ttl(members, log),
+        "verifier_rework": verifier_rework(members, log),
+        "accepted_units": units,
+        "tokens_per_accepted_milestone": round(total / units) if units else None,
+        "rework_rate": round(failed / candidates, 3) if candidates else None,
+        "check_failures": check_failures(posts), "verifier_starts_saved": verifier_starts_saved(posts),
+        # A verifier's `test` while the checks run detached: refused there, and each one a turn the policy should spare.
+        "detached_reruns": sum(1 for e in log if e["kind"] == "command" and e.get("tool") == "verify"
+                               and e.get("command") == "test") if detached(state) else 0,
+        "ceiling_stops": sum(1 for m in members.values() if m.get("ceiling")),
+        "compactions_done": stage("done"), "compactions_failed": stage("failed"),
+        # The hooks' boolean `dropped`. Legacy (logs before 0.4.12 have no such key): `outcome`'s first word `dropped`.
+        "dropped_handbacks": sum(1 for e in log if e["kind"] == "turn-end" and (
+            e["dropped"] is True if "dropped" in e else str(e.get("outcome", "")).startswith("dropped"))),
+        "refusals": sum(1 for e in log if e["kind"] == "refused"),
+        "elapsed_seconds": round(max(seen) - min(seen)) if seen else None,
+        "coordinator_steps": usage.get("steps", {}).get(COORDINATOR, 0) if isinstance(usage.get("steps"), dict) else 0,
+        "wakes": [(e.get("wake"), e.get("charged")) if e["kind"] == "step" else (e.get("trigger"), None)
+                  for e in log if e["kind"] in {"step", "wake"}],
+        "causes": finding_causes(posts), "turns": turn_outcomes(log), "candidates": candidate_count(path),
+        "verifier_starts": verifier_starts(members), "ready_to_verdict_seconds": ready_waits(posts),
+        # `replace` marks the member it retires; a restart on a new agent (`spent_as`) is no replacement.
+        "replaced": sum(1 for m in members.values() if m.get("replaced_by")),
+        "widened": sum(1 for e in log if (e["kind"] == "command" and e.get("widened") is True) or e["kind"] == "grant"),
+        "grants": {"engine": sum(1 for e in log if e["kind"] == "grant" and e.get("by") == "engine"),
+                   "coordinator": sum(1 for e in log if e["kind"] == "grant" and e.get("by") == COORDINATOR)},
+        "transitions": dict(Counter(e["what"] for e in log if e["kind"] == "transition" and e.get("what"))),
+        "idle_wakes": sum(1 for e in log if e["kind"] == "wake" and e.get("trigger") == "idle"),
+        "gate_failures": gate_failures(posts),
+        "gates": {"count": sum(1 for e in log if e["kind"] == "gate" and e.get("state") not in LIVE_CHECK),
+                  "failed": sum(1 for e in log if e["kind"] == "gate" and e.get("state") == "code-failure"),
+                  "waited": round(sum(e["waited"] for e in log if e["kind"] == "gate" and e.get("state") not in LIVE_CHECK
+                                      and isinstance(e.get("waited"), (int, float))), 3),
+                  "seconds": round(sum(e["seconds"] for e in log if e["kind"] == "gate" and e.get("state") not in LIVE_CHECK
+                                       and isinstance(e.get("seconds"), (int, float))), 3)},
+        "policy": policy_of(state),
+        "handovers": sum(1 for e in log if e["kind"] == "handover" and e.get("written") is True),
+        "reconstruction": reconstruction_stats(members, log),
+        "workers": sum(1 for name, m in members.items()
+                       if name != COORDINATOR and m.get("role") == "worker" and (m.get("id") or m.get("spent_as"))),
+        "milestones": milestone_stats(state, log),
+        "tools_by_role": tool_stats(members, log),
+    }
+
+
+def tool_stats(members, log):
+    """Per-role tool call counts, bytes returned, and step coverage from step events."""
+    by_role = {}
+    for ev in log:
+        if ev.get("kind") != "step":
+            continue
+        actor = ev.get("actor")
+        if ev.get("wake") == "advisor":
+            role = "advisor"
+        elif actor == COORDINATOR:
+            role = "coordinator"
+        elif actor in members and kind_of(members[actor]) == "verifier":
+            role = "verifier"
+        else:
+            role = "workers"
+        bucket = by_role.setdefault(role, {"steps_with_tools": 0, "steps_without_tools": 0, "tools": {}})
+        tools = ev.get("tools")
+        if isinstance(tools, dict):
+            bucket["steps_with_tools"] += 1
+            for tname, counts in tools.items():
+                if not isinstance(counts, dict):
+                    continue
+                calls = counts.get("calls")
+                nbytes = counts.get("bytes")
+                if type(calls) is int and type(nbytes) is int:
+                    cur = bucket["tools"].setdefault(tname, {"calls": 0, "bytes": 0})
+                    cur["calls"] += calls
+                    cur["bytes"] += nbytes
+        else:
+            bucket["steps_without_tools"] += 1
+    for bucket in by_role.values():
+        bucket["tools"] = dict(sorted(bucket["tools"].items(), key=lambda item: (-item[1]["bytes"], -item[1]["calls"], item[0])))
+    return by_role
+
+
+def milestone_end_context(log, name):
+    """The coordinator's last held context in LOG before milestone NAME was accepted, or None."""
+    end_ctx = None
+    for ev in log:
+        if ev.get("kind") == "milestone" and ev.get("name") == name and ev.get("stage") == "accepted":
+            break
+        if ev.get("kind") == "step" and ev.get("actor") == COORDINATOR and type(ev.get("held")) is int:
+            end_ctx = ev["held"]
+    return end_ctx
+
+
+def milestone_stats(state, log):
+    """Per-milestone stats with started_context and end_context from events.jsonl."""
+    rows = []
+    for ms in (state.get("milestones") if isinstance(state.get("milestones"), list) else ()):
+        if not isinstance(ms, dict):
+            continue
+        name = ms.get("name")
+        start_idx = next((i for i, e in enumerate(log)
+                          if e.get("kind") == "milestone" and e.get("name") == name and e.get("stage") == "started"), None)
+        start_ctx = log[start_idx].get("context") if start_idx is not None else None
+        if start_ctx is None and start_idx is not None:
+            for ev in log[start_idx + 1:]:
+                if ev.get("kind") == "milestone" and ev.get("name") == name and ev.get("stage") == "accepted":
+                    break
+                if ev.get("kind") == "step" and ev.get("actor") == COORDINATOR and type(ev.get("held")) is int:
+                    start_ctx = ev["held"]
+                    break
+        end_ctx = milestone_end_context(log, name) if ms.get("stage") in ("started", "accepted") else None
+        rows.append({
+            "name": name,
+            "stage": ms.get("stage"),
+            "budget": ms.get("budget"),
+            "spent": ms.get("spent"),
+            "started_context": start_ctx,
+            "end_context": end_ctx,
+            "overrun": bool(ms.get("overrun")),
+        })
+    return rows
+
+
+def reconstruction_cost(log, succ):
+    """(tokens, steps, found) SUCC spent in LOG before its first substantive command; found is False when it made none."""
+    tokens = 0
+    steps = 0
+    for ev in log:
+        kind = ev.get("kind")
+        if kind == "step" and ev.get("actor") == succ:
+            if type(ev.get("charged")) is int:
+                tokens += ev["charged"]
+            steps += 1
+        elif kind == "command" and substantive_by(ev, succ):
+            return tokens, steps, True
+    return tokens, steps, False
+
+
+def substantive_by(ev, succ):
+    """Whether command event EV is a post, READY, revise or verdict by SUCC that is no hand-back."""
+    if ev.get("command") not in {"post", "ready", "revise", "verdict"}:
+        return False
+    cargs = ev.get("args") or []
+    first_pos = next((a for a in cargs if isinstance(a, str) and not a.startswith("--")), None)
+    return first_pos == succ and "--handback" not in cargs
+
+
+def reconstruction_stats(members, log):
+    """Per-replacement reconstruction tokens/steps before first substantive command, plus predecessor shed."""
+    rows = []
+    for pred, member in members.items():
+        succ = member.get("replaced_by")
+        if not succ:
+            continue
+        shed = None
+        for ev in log:
+            if ev.get("kind") == "step" and ev.get("actor") == pred and type(ev.get("held")) is int:
+                shed = ev["held"]
+        tokens, steps, found_cmd = reconstruction_cost(log, succ)
+        rows.append({
+            "member": succ,
+            "predecessor": pred,
+            "tokens": tokens if found_cmd else None,
+            "steps": steps if found_cmd else None,
+            "shed": shed,
+        })
+    return rows
+
+
+def printed(heads, rows):
+    """Print ROWS under HEADS in columns as wide as each needs: `stats` prints several tables that way."""
+    table = [list(heads), *rows]
+    widths = [max(len(line[i]) for line in table) for i in range(len(table[0]))]
+    for line in table:
+        print("  ".join(cell.ljust(width) for cell, width in zip(line, widths)).rstrip())
+
+
+def stats(root, args):
+    """`stats`: a row per run of the project's .swarm folder, archived runs included, newest first. Reads only."""
+    limits = [a.partition("=")[2] for a in args if re.fullmatch(r"--runs=[1-9][0-9]{0,5}", a)]
+    if len(limits) > 1 or len(set(args)) != len(args) or set(args) - {"--json", *("--runs=" + n for n in limits)}:
+        sys.exit("stats accepts --runs=N and --json")
+    root = os.path.abspath(root)
+    if os.path.basename(root) != SWARM_DIR or not os.path.isdir(root):
+        sys.exit("stats takes the project's .swarm folder")
+    found = [(os.path.join(base, name), name) for base in (root, os.path.join(root, "archive")) if os.path.isdir(base)
+             for name in os.listdir(base) if RUN_NAME.fullmatch(name) and os.path.isdir(os.path.join(base, name))]
+    found.sort(key=lambda item: (item[1].rstrip("x")[-15:], item[1]), reverse=True)
+    rows = []
+    for path, name in found[:int(limits[0]) if limits else None]:
+        try:
+            rows.append({"name": name, **run_stats(path)})
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            rows.append({"name": name, "status": "unreadable"})
+    causes = {}
+    for row in rows:
+        for cause, spent in row.pop("wakes", ()):
+            got = causes.setdefault(cause or "unknown", {"tokens": 0, "steps": 0, "wakes": 0})
+            if spent is None:
+                got["wakes"] += 1
+            else:
+                got["steps"] += 1
+                got["tokens"] += spent if type(spent) is int else 0
+    tools_by_role = {}
+    for row in rows:
+        for role, bucket in (row.get("tools_by_role") or {}).items():
+            agg = tools_by_role.setdefault(role, {"steps_with_tools": 0, "steps_without_tools": 0, "tools": {}})
+            agg["steps_with_tools"] += bucket.get("steps_with_tools", 0)
+            agg["steps_without_tools"] += bucket.get("steps_without_tools", 0)
+            for tname, counts in (bucket.get("tools") or {}).items():
+                cur = agg["tools"].setdefault(tname, {"calls": 0, "bytes": 0})
+                cur["calls"] += counts.get("calls", 0)
+                cur["bytes"] += counts.get("bytes", 0)
+    for agg in tools_by_role.values():
+        agg["tools"] = dict(sorted(agg["tools"].items(), key=lambda item: (-item[1]["bytes"], -item[1]["calls"], item[0])))
+    ledgers = [one for row in rows for one in row.get("context_ledger") or []]
+    cold = {}
+    for row in rows:
+        for one in row.get("cold_steps") or []:
+            got = cold.setdefault(one["band"], {"steps": 0, "charged": 0, "held": 0, "gaps": [], "members": 0})
+            got["steps"] += one["steps"]
+            got["charged"] += one["charged"]
+            got["held"] += one["held"] * one["steps"]
+            got["members"] += one["members"]
+            if one["gap"] is not None:
+                got["gaps"].append((one["gap"], one["steps"]))
+    bands = [{"band": band, "steps": got["steps"], "charged": got["charged"], "members": got["members"],
+              "held": round(got["held"] / got["steps"]) if got["steps"] else None,
+              "gap": round(sum(gap * n for gap, n in got["gaps"]) / sum(n for _, n in got["gaps"])) if got["gaps"] else None}
+             for band, got in sorted(cold.items(), key=lambda item: int(item[0].split("-")[0].rstrip("K+")))]
+    result = {"runs": rows, "wake_causes": causes, "coordinator_steps": sum(r.get("coordinator_steps", 0) for r in rows),
+              "tools_by_role": tools_by_role, "cold_steps": bands, "peak_held": peak_held_share(ledgers)}
+    if "--json" in args:
+        print(json.dumps(result, indent=1))
+        return
+    heads = ("run", "status", "tokens", "coord%", "coordinator", "workers", "verifier", "advisor", "ctx@dispatch", "members",
+             "posts", "failed", "ceiling", "compact ok/fail", "dropped", "refused", "elapsed", "tok/mstone", "rework")
+
+    def row_cells(row):
+        if row["status"] == "unreadable":
+            return [row["name"], "unreadable"] + [""] * (len(heads) - 2)
+        seconds, per_unit, rework = row["elapsed_seconds"], row["tokens_per_accepted_milestone"], row["rework_rate"]
+        return [row["name"], row["status"], f"{row['tokens']:,}", "-" if row["coordinator_share"] is None else str(row["coordinator_share"]),
+                *(f"{row['roles'][role]:,}" for role in ("coordinator", "workers", "verifier", "advisor")),
+                "-" if row["context_at_dispatch"] is None else f"{row['context_at_dispatch']:,}", str(row["members"]), str(row["posts"]),
+                str(row["failed_verdicts"]), str(row["ceiling_stops"]), "%d/%d" % (row["compactions_done"], row["compactions_failed"]),
+                str(row["dropped_handbacks"]), str(row["refusals"]),
+                "-" if seconds is None else "%dh%02dm" % (seconds // 3600, seconds % 3600 // 60),
+                "-" if per_unit is None else f"{per_unit:,}", "-" if rework is None else "%d%%" % round(100 * rework)]
+    printed(heads, (row_cells(row) for row in rows))
+    print("\ncontext ledger (a cold wake read its whole context again: over %d s after the member's last step, or, on a"
+          " step written before the board recorded the decision, a cache read under %d%% of its context written back"
+          " whole):" % (CACHE_TTL_SECONDS, 100 * COLD_READ_SHARE))
+    named = [(row["name"], one) for row in rows for one in row.get("context_ledger") or []]
+    printed(("run", "member", "role", "wakes", "cold", "peak held", "avg held", "charged", "reread tax"),
+            ([[run, one["member"], one["role"], str(one["wakes"]), str(one["cold_wakes"]),
+               *("-" if one[key] is None else f"{one[key]:,}" for key in ("peak_held", "avg_held", "charged", "reread_tax"))]
+              for run, one in named]))
+    peaks = result["peak_held"]
+    print("\npeak held per member (n=%d): p50 %s  p75 %s  p90 %s  p99 %s  max %s"
+          % (peaks["members"], *("-" if peaks[key] is None else f"{peaks[key]:,}"
+                                  for key in ("p50", "p75", "p90", "p99", "max"))))
+    printed(("run", "member", "role", "peak held", "avg held", "wakes", "cold", "reread tax"),
+            ([[run, one["member"], one["role"], f"{one['peak_held']:,}", f"{one['avg_held']:,}"
+               if one["avg_held"] is not None else "-", str(one["wakes"]), str(one["cold_wakes"]), f"{one['reread_tax']:,}"]
+              for run, one in sorted(named, key=lambda item: -(item[1]["peak_held"] or 0))[:10]
+              if one["peak_held"] is not None]))
+    print("\ncold steps by the context they re-read (%d steps also sat over the TTL with their cache still answering,"
+          " which a gap alone would overcount):" % sum(row.get("warm_over_ttl") or 0 for row in rows))
+    printed(("band", "steps", "members", "charged", "mean held", "mean gap s"),
+            ([[one["band"], str(one["steps"]), str(one["members"]), f"{one['charged']:,}",
+               "-" if one["held"] is None else f"{one['held']:,}", "-" if one["gap"] is None else str(one["gap"])]
+              for one in bands]))
+    print("\nverifier steps by the gap before them (would the verifier a fresh one replaced have gone cold?):")
+    printed(("run", "gap", "steps", "cold", "mean cache read", "mean held", "read/held", "charged"),
+            ([[row["name"], one["gap"], str(one["steps"]), str(one["cold"]), f"{one['cache_read']:,}", f"{one['held']:,}",
+               "-" if one["share"] is None else "%d%%" % one["share"], f"{one['charged']:,}"]
+              for row in rows for one in row.get("verifier_rework") or []]))
+    print("\ntokens by wake cause (steps, tokens, wake events logged):")
+    for cause, got in sorted(causes.items(), key=lambda item: -item[1]["tokens"]):
+        print("  %-16s %5d steps %14s tokens %5d wakes" % (cause, got["steps"], f"{got['tokens']:,}", got["wakes"]))
+    print("coordinator steps: %d" % result["coordinator_steps"])

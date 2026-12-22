@@ -1,0 +1,785 @@
+"""The members and what the roster says of them: policy, profiles, paths, dependencies, milestones, assignments."""
+import contextlib
+import json
+import os
+import re
+import sys
+
+from common import path_covers
+
+from .journal import BIND_KEY, COORDINATOR, LOCK_FILE, REPORT_KINDS, SWARM_DIR, event, is_handback, logged_args
+from .text import MENTION, NAME, REPORT_WORD, mentions
+
+AGENT_STATE = ("wake_claim", "last_nudged_seq", "told", "delivered", "clipped", "tested", "held", "last_step_at", "room_told")  # what one agent read, was told, holds and last stepped: not its successor's
+ROOM_SHARE = 0.75  # of its context stop and of each budget set: below it an investigator still has room to go on
+
+
+def briefed(post):
+    """The members POST briefs, [] when none (tests/parity.json `brief`, as a comma list). A post with `ask` by its fields:
+    the `brief` `post --brief=NAME[,NAME]` sets, or, written by 0.4.12, the `addressed` its first line assigned. Legacy:
+    a post written before 0.4.12 has no `ask`, so its wording is all there is to read: a first line led by BRIEF briefs
+    its first @mention."""
+    if "ask" in post:
+        return [n for n in post["brief"].split(",") if n] if "brief" in post else list(post.get("addressed", []))
+    head = post["text"].split("\n", 1)[0]
+    word, first = REPORT_WORD.match(head), MENTION.search(head)
+    return [first[1].lower()] if word and word[1] == "BRIEF" and first else []
+
+
+@contextlib.contextmanager
+def member_logged(d, args):
+    """The `member` command's line in the debug log, written as it ends, under the board's lock: with `widened: true`
+    when the handler sets it in the dict this yields, which it does only past its last refusal. A refused one is
+    logged too."""
+    told = {}
+    try:
+        yield told
+    finally:
+        event(d, "command", command="member", args=logged_args("member", args), **({"widened": True} if told.get("widened") else {}))
+
+
+def widens(previous, member, changes):
+    """Whether a `member` command's CHANGES add to the paths= of a member whose agent was running (PREVIOUS, its entry
+    before; MEMBER, after): a claim on a path none of its stored claims covers, or none left at all, which claims the
+    whole project. A new agent (another id= in the same command), or a member that claimed nothing before, is no widening."""
+    old, new = claims(previous), claims(member)
+    if not previous.get("id") or changes.get("id", previous["id"]) != previous["id"] or "paths" not in changes or not old or member.get("killed"):
+        return False
+    return not new or any(not any(path_covers(claim, path) for claim in old) for path in new)
+
+
+def hold_milestones(state):
+    """Derive member.milestone_held from state.milestones so it never drifts across saves."""
+    milestones = state.get("milestones") if isinstance(state.get("milestones"), list) else None
+    members = state.get("members") if isinstance(state.get("members"), dict) else {}
+    if not milestones:
+        for member in members.values():
+            if isinstance(member, dict):
+                member.pop("milestone_held", None)
+        return
+    started = {m.get("name") for m in milestones if isinstance(m, dict) and m.get("stage") == "started"}
+    for name, member in members.items():
+        if name != COORDINATOR and isinstance(member, dict):
+            hold_member(member, started)
+
+
+def hold_member(member, started):
+    """Set or clear MEMBER's milestone_held: a live member whose milestone is not among STARTED is held."""
+    ms = member.get("milestone")
+    if not member.get("killed") and ms and ms not in started:
+        member["milestone_held"] = "1"
+    else:
+        member.pop("milestone_held", None)
+
+
+def keeps_accepted_milestone(member: "dict[str, object]", state: "dict[str, object]") -> bool:
+    """Whether a successor that inherits MEMBER's milestone could never start: that milestone was accepted, so
+    `hold_member` holds the successor for good and the spawn hook refuses it."""
+    milestones = state.get("milestones") if isinstance(state.get("milestones"), list) else []
+    named = member.get("milestone")
+    return bool(named) and any(isinstance(m, dict) and m.get("name") == named and m.get("stage") == "accepted"
+                               for m in milestones)
+
+
+def put_in_place(names: "list[str]", state: "dict[str, object]") -> str:
+    """What puts a member in the place of the retired NAMES: `replace` of one whose successor can start, else a member
+    of its own, since a replacement keeps the accepted milestone its predecessor was retired with."""
+    members = state["members"]
+    plain = [name for name in names if not keeps_accepted_milestone(members[name], state)]
+    if plain:
+        return "register a member for it (member NAME …) or replace one (replace %s NEW)" % plain[0]
+    return ("register a member for it (member NAME …); a replacement would keep @%s's accepted milestone and never "
+            "start" % names[0])
+
+
+def milestone_refusal(name, ms_name, role, has_id, milestones):
+    """Why member NAME (ROLE, with an agent id when HAS_ID) may not take milestone MS_NAME, or None."""
+    if not ms_name:
+        return "milestone= cannot be empty for a worker while milestones exist" if milestones and role == "worker" else None
+    target = next((m for m in milestones if isinstance(m, dict) and m.get("name") == ms_name), None)
+    if target is None or target.get("stage") == "accepted":
+        return "milestone %s does not exist or was already accepted" % ms_name
+    if has_id and target.get("stage") != "started":
+        return "@%s has an agent id and cannot move to milestone %s (stage %s)" % (name, ms_name, target.get("stage"))
+    return None
+
+
+CROSSED_MILESTONES = "a later milestone waits for the earlier one by itself: drop depends="
+
+
+def crosses_milestones(name, members, dependents=True):
+    """Whether NAME waits for a member of another milestone, or (DEPENDENTS) a live member of another waits for it."""
+    ms = members[name].get("milestone")
+    if not ms:
+        return False
+    if any(members.get(dep, {}).get("milestone") != ms for dep in dependencies(members[name]) if dep in members):
+        return True
+    return dependents and any(other != name and not entry.get("killed") and name in dependencies(entry)
+                              and entry.get("milestone") != ms for other, entry in members.items())
+
+
+def held_refusal(state, name, member):
+    """The refusal for an agent id on held member NAME."""
+    cur_ms = next((m.get("name") for m in (state.get("milestones") or []) if m.get("stage") == "started"), "current")
+    return ("@%s belongs to milestone %s, which starts once milestone %s is accepted, its commit has landed and "
+            "`milestone --next` has run" % (name, member.get("milestone"), cur_ms))
+
+
+def set_reviews(member, asked, members):
+    """Set MEMBER's reviews= to ASKED, as `member` and `replace` take it: registered active non-consultant workers or all, on a verifier."""
+    asked = list(dict.fromkeys(n.strip().lstrip("@").lower() for n in asked.split(",") if n.strip()))
+    if asked and member.get("role") != "verifier":
+        sys.exit("reviews= is a verifier's: it names the workers whose READY it reviews as each arrives")
+    unknown = [n for n in asked if n != "all" and (n not in members or members[n].get("role") != "worker")]
+    if unknown:
+        sys.exit("reviews= takes registered workers, or all, and not " + ", ".join("@" + n for n in unknown))
+    retired = [n for n in asked if n != "all" and members[n].get("killed") == "1"]
+    if retired:
+        sys.exit("reviews= cannot name retired member(s): " + ", ".join("@" + n for n in retired))
+    consultants = [n for n in asked if n != "all" and members[n].get("consult") == "1"]
+    if consultants:
+        sys.exit("reviews= cannot name consultant(s): " + ", ".join("@" + n for n in consultants))
+    member["reviews"] = ",".join(asked)
+    if not asked:
+        member.pop("reviews", None)
+
+
+# Detached checks (0.5.0). The plan's checks run in a waiter of their own (`checks --owed`) once a candidate is
+# prepared, outside every model turn. The outcome is the candidate's `check` in verification.json: the board writes
+# `queued` and the ends it causes itself (killed, superseded, crashed, spawn-error), verify.py `checks` the rest.
+POLICY = {
+    "detached_checks": (("on", "off"), "on", "off"),
+    "gate": (("on", "off"), "off", "off"),
+    "wake_on_ready": (("on", "off"), "off", "on"),
+    "wake_on_turn_end": (("on", "off"), "off", "on"),
+    "wake_on_note": (("on", "off"), "off", "on"),
+    "auto_grant": (("on", "off"), "off", "off"),
+    "protected": (None, "", ""),
+    "accept": (("user", "coordinator", "preapproved"), "coordinator", "coordinator"),
+    # A new run is the user's to close: one the coordinator closed after its commit left a follow-up nothing to go on
+    # with but a new team reading from zero (seen 2026-12-07: 610k tokens of member context dropped at the close).
+    "close": (("user", "coordinator", "preapproved"), "user", "coordinator"),
+    "handover": (("on", "off"), "on", "off"),
+    "auto_handover": (("on", "off"), "off", "off"),  # see `handover_due`
+    "context_cap": (None, "", ""),
+    "milestone_compact": (("on", "off"), "off", "off"),
+    # The context the hooks compact the coordinator's conversation at, when the model's window allows no lower one: unset
+    # reads as their own floor (hooks/register.tsx HEAVY_CONVERSATION), so a run may raise it and no run need set it.
+    "compact_at": (None, "", ""),
+}
+CONTEXT_CAP = re.compile(r"[1-9]\d{4,6}", re.ASCII)
+# The policy keys that hold a token figure, written as the count or "" for none. Mirrors hooks/roster.ts TOKEN_POLICY.
+TOKEN_POLICY = ("context_cap", "compact_at")
+# The lowest `compact_at` a run may name: a coordinator holds more than this straight after a compaction, so a lower
+# trigger owes a new one at every turn end and the diet becomes a loop. Mirrors hooks/roster.ts COMPACT_FLOOR.
+COMPACT_FLOOR = 50000
+INIT_ONLY_POLICY = {"accept", "close"}
+POLICY_ARG = re.compile(r"(%s)=(\S*)" % "|".join(POLICY))
+POLICY_TAIL = re.compile(r"(?<!\S)(%s)=(\S*)\Z" % "|".join(POLICY))
+PROTECTED_ROOT_SEGMENTS = {".git", ".github", SWARM_DIR}
+PROTECTED_BASENAMES = {"claude.md", "agents.md"}
+PROTECTED_ROOT_FILES = {
+    "package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "yarn.lock",
+    "bun.lock", "bun.lockb", "pyproject.toml", "poetry.lock", "uv.lock", "pipfile", "pipfile.lock",
+    "cargo.toml", "cargo.lock", "package.swift", "package.resolved", "go.mod", "go.sum", "go.work",
+}
+
+
+def policy_of(state):
+    """Full policy dict for STATE: stored value first if valid, else the legacy default."""
+    stored = state.get("policy") if isinstance(state, dict) and isinstance(state.get("policy"), dict) else {}
+    resolved = {key: policy_value(key, allowed, legacy, stored.get(key)) for key, (allowed, _new, legacy) in POLICY.items()}
+    if resolved.get("handover") != "on":
+        resolved["context_cap"] = ""
+        resolved["auto_handover"] = "off"
+    return resolved
+
+
+def below_compact_floor(key, val):
+    """Whether VAL, a token count for KEY, sits under the floor `compact_at` keeps (`COMPACT_FLOOR`)."""
+    return key == "compact_at" and int(val) < COMPACT_FLOOR
+
+
+def token_policy_value(command, key, val):
+    """VAL for token policy KEY as COMMAND (`init` or `limit`) takes it: `off` clears it ("" at init, None at limit), a
+    count out of range or under the key's floor is refused by name, and only `compact_at` keeps a floor."""
+    if val == "off":
+        return "" if command == "init" else None
+    if not CONTEXT_CAP.fullmatch(val) or below_compact_floor(key, val):
+        sys.exit("%s: %s is a token count of %d to 9999999, or off"
+                 % (command, key, COMPACT_FLOOR if key == "compact_at" else 10000))
+    return val
+
+
+def policy_value(key, allowed, legacy, val):
+    """Stored VAL for policy KEY when valid, else LEGACY."""
+    if key in TOKEN_POLICY:
+        valid = isinstance(val, str) and bool(CONTEXT_CAP.fullmatch(val)) and not below_compact_floor(key, val)
+    elif allowed is None:
+        valid = isinstance(val, str)
+    else:
+        valid = val in allowed
+    return val if valid else legacy
+
+
+def cap(state):
+    """Configured context_cap as int, or None when unset or handover is off."""
+    val = policy_of(state).get("context_cap", "")
+    return int(val) if CONTEXT_CAP.fullmatch(val) else None
+
+
+ACCEPT_ORDER = {"user": 0, "coordinator": 1, "preapproved": 2}
+
+
+def accept_policy(state):
+    """Stricter of policy.accept and the active milestone's accept. Mirrors hooks/roster.ts acceptPolicy."""
+    base = policy_of(state)["accept"]
+    milestones = state.get("milestones") if isinstance(state, dict) and isinstance(state.get("milestones"), list) else []
+    boundary = state.get("milestone_boundary") if isinstance(state, dict) and isinstance(state.get("milestone_boundary"), dict) else None
+    active = None
+    if boundary and boundary.get("accepted"):
+        active = next((m for m in milestones if isinstance(m, dict) and m.get("name") == boundary["accepted"]), None)
+    else:
+        active = next((m for m in milestones if isinstance(m, dict) and m.get("stage") == "started"), None)
+    m_accept = active.get("accept") if isinstance(active, dict) else None
+    if m_accept in ACCEPT_ORDER and ACCEPT_ORDER[m_accept] < ACCEPT_ORDER.get(base, 1):
+        return m_accept
+    return base
+
+
+def landed_commit(candidate):
+    """Return the landed commit of an accepted candidate dict, else None/False."""
+    return isinstance(candidate, dict) and candidate.get("accepted") and (candidate.get("landed") or candidate.get("commit"))
+
+
+def context_stop(kind, cap_val=None):
+    """Token ceiling for KIND under optional integer CAP_VAL, or None. Mirrors hooks/roster.ts contextStop."""
+    if kind == "verifier":
+        return VERIFIER_STOP  # no context_cap lowers it
+    stops = []
+    if kind in READ_ONLY:
+        stops.append(CONTEXT_STOP)
+    if isinstance(cap_val, int) and not isinstance(cap_val, bool):
+        stops.append(cap_val)
+    return min(stops) if stops else None
+
+
+def clean_protected(raw):
+    """Normalise a comma-separated protected= policy value."""
+    cleaned = []
+    for item in raw.split(","):
+        token = item.strip()
+        if not token:
+            continue
+        if token.startswith("/") or any(c in token for c in ("\n", "\r", "\0", "\\")):
+            raise ValueError("protected= takes relative paths or globs, separated by commas")
+        parts = [seg for seg in token.split("/") if seg not in ("", ".")]
+        if ".." in parts or not parts:
+            raise ValueError("protected= takes relative paths or globs, separated by commas")
+        cleaned.append("/".join(parts))
+    return ",".join(dict.fromkeys(cleaned))
+
+
+def is_protected(path, policy):
+    """Whether project-relative PATH matches the built-in protected set or policy.protected."""
+    low = path.lower()
+    first, _, _ = low.partition("/")
+    if first in PROTECTED_ROOT_SEGMENTS or first.startswith(".claude"):
+        return True
+    if os.path.basename(low) in PROTECTED_BASENAMES:
+        return True
+    if "/" not in low and (low in PROTECTED_ROOT_FILES or low.endswith(LOCK_FILE)):
+        return True
+    extra = policy.get("protected", "")
+    return any(entry and policy_protects(entry, path, low) for entry in (extra.split(",") if extra else ()))
+
+
+def policy_protects(entry, path, low):
+    """Whether one policy.protected ENTRY, a glob or a path, covers PATH (LOW is its lower case)."""
+    import fnmatch
+    if any(c in entry for c in "*?["):
+        return fnmatch.fnmatchcase(low, entry.lower())
+    return path_covers(entry, path)
+
+
+def detached(state):
+    """Whether this run's checks run detached: a roster with no policy (a run started before 0.5.0) reads as off."""
+    return policy_of(state)["detached_checks"] == "on"
+
+
+def gate_on(state):
+    """Whether this run's per-worker READY gates are enabled: absent policy or gate reads as off."""
+    return policy_of(state)["gate"] == "on"
+
+
+def planned(d):
+    """The `prepare` arguments the coordinator recorded with `verify.py ... prepare ... --when-ready`, or None."""
+    try:
+        with open(os.path.join(d, "verification-plan.json"), encoding="utf-8") as f:
+            plan = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return plan if isinstance(plan, list) and plan and all(isinstance(arg, str) for arg in plan) else None
+
+
+def dependencies(member):
+    return list(dict.fromkeys(member["depends"].split(","))) if member.get("depends") else []
+
+
+def soft(member):
+    """The dependencies MEMBER only comes after (after=): it waits for each to finish, with a report or without one."""
+    return set(member["after"].split(",")) & set(dependencies(member)) if member.get("after") else set()
+
+
+def merge_after(member, changes, before=""):
+    """Fold an after= given in CHANGES into MEMBER's dependencies, and keep after= within them. A nonempty after= adds
+    to BEFORE, what the member came after until now; an empty one clears it."""
+    if changes.get("after"):
+        member["after"] = ",".join(dict.fromkeys(filter(None, [*before.split(","), *changes["after"].split(",")])))
+    if "after" in changes:
+        member["depends"] = ",".join(dict.fromkeys([*dependencies(member), *filter(None, changes["after"].split(","))]))
+        changes["depends"] = member["depends"]
+    if member.get("after") is not None:
+        member["after"] = ",".join(dep for dep in dict.fromkeys(member["after"].split(",")) if dep in dependencies(member))
+        if not member["after"]:
+            del member["after"]
+
+
+def cyclic(members):
+    """An active member that waits, through its dependencies, for itself; None when nobody does."""
+    for start, member in members.items():
+        frontier, seen = [] if member.get("killed") else dependencies(member), set()
+        while frontier:
+            dep = frontier.pop()
+            if dep == start:
+                return start
+            if dep in members and dep not in seen:
+                seen.add(dep)
+                frontier += dependencies(members[dep])
+    return None
+
+
+# The model and effort each agent type runs at unless the roster says otherwise.
+DEFAULTS = {"worker": ("sonnet", "medium"), "verifier": ("sonnet", "medium"), "explorer": ("haiku", "medium"),
+            "investigator": ("opus", "medium"), "architect": ("opus", "high"), "designer": ("opus", "high")}
+# The newest model of each family, as hooks/models.ts (LATEST) holds it; tests/parity.json carries the one table both read.
+LATEST = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-6", "opus": "claude-opus-5-6", "fable": "claude-fable-5-2"}
+# Specialists read and report through the board tool. A designer is a profile that writes files, like a worker.
+READ_ONLY = {"explorer", "investigator", "architect"}
+PROFILES = {*READ_ONLY, "designer"}
+FAMILIES = ("haiku", "sonnet", "opus", "fable")
+LIMITS = {"max_effort", "advisor", "max_workers", "max_members", "budget", "member_budget", *FAMILIES}
+INHERITED = ("role", "group", "profile", "writes", "depends", "after", "owns", "paths", "model", "effort", "consult", "size", "reviews",
+             "after_checks", "milestone")
+MEMBER_FIELDS = {*INHERITED, "id", "killed", "isolated", "budget", "why", "apart"}  # why: the reason it was retired
+# The budget a run gets from its planned team, in charged tokens, until the user names one. A piece costs what its
+# type usually spends, times the size the coordinator read from the task and the effort it runs at.
+# Measured: a worker's piece 0.4-1.1M, a verifier 0.3-1.3M, the coordinator about 0.3M in a fresh conversation, an
+# investigator about 0.45M by the 200k context ceiling. The architect, the explorer and the factors are estimates:
+# tune them against the Usage table of exported runs.
+ALLOWANCE = {"worker": 700_000, "designer": 700_000, "verifier": 600_000, "investigator": 500_000, "architect": 400_000,
+             "explorer": 150_000}
+SIZES = {"s": 0.5, "m": 1, "l": 2}
+EFFORT_COST = {"low": 0.7, "medium": 1, "high": 1.5, "xhigh": 2, "max": 2.5}
+COORDINATOR_BASE, COORDINATOR_PER_MEMBER = 300_000, 40_000
+RESERVE = 0.2      # of the members' shares, for rework and replacements
+MEMBER_CAP = 1.5   # a member is stopped alone at this multiple of its share: a runaway, not a tight piece
+AUTO_MAX = 8_000_000  # a plan that needs more is the user's decision: limit budget=<tokens>
+RESERVED = {"all", "verifiers", "dependents"}  # mentions that reach several members, so no member or group takes them
+
+
+def assignments(args, allowed):
+    changes = {}
+    for arg in args:
+        key, sep, value = arg.partition("=")
+        if not sep or key not in allowed or key in changes:
+            raise ValueError(f"invalid or repeated option {arg!r}; expected one of {', '.join(sorted(allowed))}")
+        changes[key] = value
+    # Older callers sometimes named the worker or verifier through profile instead of role.
+    role = changes.get("profile")
+    if role in {"worker", "verifier"}:
+        if changes.get("role", role) != role:
+            raise ValueError("role conflicts with the selected profile")
+        changes.update(role=role, profile="")
+    return changes
+
+
+def claims(member):
+    """The files and folders a member claims with paths=, as paths from the project folder."""
+    return [path for path in (member.get("paths") or "").split(",") if path]
+
+
+def assignment_scope(member):
+    return (kind_of(member), member.get("writes") != "0", member.get("consult") == "1",
+            member.get("owns", ""), set(claims(member)), set(dependencies(member)))
+
+
+def writes(entry):
+    """Whether ENTRY is an active writer, whose paths= keep every other member out: the members the hooks' Edit guard
+    holds a claim against."""
+    return (entry.get("role") == "worker" and not entry.get("killed") and entry.get("writes") != "0"
+            and entry.get("consult") != "1" and kind_of(entry) not in READ_ONLY)
+
+
+def off_claims(name, member, members, files):
+    """[(name, why)] for each of FILES (from `changed_files`) that NAME may not change, judged as the hooks' Edit guard
+    judges an edit: another active writer's claim keeps it out, and with paths= of its own only what they cover is its."""
+    own, refused = claims(member), []
+    for shown, path in files:
+        other = None if path is None else next(((n, c) for n, e in members.items()
+                                                 if n not in (name, COORDINATOR) and writes(e)
+                                                 for c in claims(e) if path_covers(c, path)), None)
+        if other:
+            refused.append((shown, "claimed by @%s, paths=%s" % other))
+        elif own and (path is None or not any(path_covers(c, path) for c in own)):
+            refused.append((shown, "outside its paths=%s" % ",".join(own)))
+    return refused
+
+
+def claimed_twice(name, member, members):
+    """The first path two active writers both claim, with the other member's name, or None."""
+    if not writes(member):
+        return None
+    for other, entry in members.items():
+        if other == name or not writes(entry):
+            continue
+        for mine in claims(member):
+            for theirs in claims(entry):
+                # A folder claims everything under it.
+                low, other_low = mine.casefold(), theirs.casefold()
+                if low == other_low or low.startswith(other_low + "/") or other_low.startswith(low + "/"):
+                    return other, mine if len(mine) >= len(theirs) else theirs
+    return None
+
+
+def validate_member(name, member, changes, members):
+    if "paths" in changes:
+        cleaned = []
+        for raw in changes["paths"].split(","):
+            token = raw.strip()
+            if not token:
+                continue
+            if token.startswith("/") or any(c in token for c in ("\n", "\r", "\0", "\\")):
+                raise ValueError("paths= takes files and folders relative to the project folder, separated by commas")
+            parts = [seg for seg in token.split("/") if seg not in ("", ".")]
+            if ".." in parts:
+                raise ValueError("paths= takes files and folders relative to the project folder, separated by commas")
+            if not parts:
+                raise ValueError("paths= must name specific files or folders relative to the project folder, not '.'")
+            cleaned.append("/".join(parts))
+        member["paths"] = ",".join(dict.fromkeys(cleaned))
+    if "role" in changes and member["role"] not in ({COORDINATOR} if name == COORDINATOR else {"worker", "verifier"}):
+        raise ValueError(f"invalid role for @{name}")
+    if member.get("role") == "verifier" and member.get("depends") and {"role", "depends"} & changes.keys():
+        raise ValueError("a verifier is told when every worker is ready and waits for no member: depends= is for workers. "
+                         "Clear it with depends=")
+    if ("profile" in changes and member["profile"] not in {"", *PROFILES}) or (
+            {"role", "profile"} & changes.keys() and member.get("profile") and member["role"] != "worker"):
+        raise ValueError("specialist and designer profiles belong to workers")
+    if name == COORDINATOR:
+        raise ValueError("the coordinator is the conversation itself")
+    if changes.get("group") not in (None, "", "-") and (
+            not NAME.fullmatch(changes["group"]) or changes["group"] in RESERVED
+            or changes["group"] == name or changes["group"] in members):
+        raise ValueError("a group name uses lowercase letters, digits, underscores and hyphens, and is neither %s nor a "
+                         "member's name" % ", ".join(sorted(RESERVED)))
+    if "budget" in changes:  # 0 or - clears it, as budget=0 clears the run's
+        if changes["budget"] in {"", "-"} or (re.fullmatch(r"[0-9]{1,15}", changes["budget"]) and not int(changes["budget"])):
+            member.pop("budget", None)
+        elif not re.fullmatch(r"[0-9]{1,15}", changes["budget"]):
+            raise ValueError("budget= takes a token count; 0 or - clears it")
+    if "model" in changes and changes["model"] not in {"", "inherit", *FAMILIES} and (
+            any(c.isspace() for c in changes["model"]) or not any(f in changes["model"].lower() for f in FAMILIES)):
+        raise ValueError("model must be inherit, a model family (%s), or a model ID containing one" % ", ".join(FAMILIES))
+    if name == COORDINATOR and {"id", "killed", "depends"} & changes.keys():
+        raise ValueError("the coordinator cannot be assigned an agent address, retired, or made dependent")
+    if "killed" in changes and changes["killed"] != "1":
+        raise ValueError("use killed=1 to retire a member, or replace to register a successor")
+    if member.get("after_checks") and member.get("role") != "verifier" and {"role", "after_checks"} & changes.keys():
+        raise ValueError("after_checks= is a verifier's: 1 starts it only once the detached checks pass, 0 at the last READY")
+    for flag in ("writes", "consult", "isolated", "after_checks"):
+        if flag in changes and changes[flag] not in {"", "0", "1"}:
+            raise ValueError(f"{flag} must be 0 or 1")
+    if "size" in changes and changes["size"] not in {"", *SIZES}:
+        raise ValueError("size is s, m or l: how large this member's piece of the task is")
+    if "effort" in changes and changes["effort"] not in ("", *EFFORT_LEVELS):
+        raise ValueError("effort must be low, medium, high, xhigh, or max")
+    if "effort" in changes:  # named now, whatever it started on
+        member.pop("sized", None)
+    if member.get("profile") in READ_ONLY:
+        if "profile" in changes and "writes" not in changes:
+            member["writes"] = "0"
+        if "writes" in changes and member.get("writes") != "0":
+            raise ValueError("specialist profiles are read-only")
+    if member.get("consult") == "1" and (kind_of(member) != "architect" or member.get("writes") != "0"):
+        raise ValueError("consult=1 is only valid for a read-only architect")
+    if "id" in changes and (not changes["id"] or any(c.isspace() for c in changes["id"]) or any(
+            other != name and entry.get("id") == changes["id"] for other, entry in members.items())):
+        raise ValueError("agent addresses must be nonempty and unique within the run, including retired members")
+    clash = claimed_twice(name, member, members)
+    if clash:
+        raise ValueError("@%s and @%s both claim %s. No path has two writers: give it to one of them and have the other "
+                         "depend on that member or post what it needs changed there" % (name, clash[0], clash[1]))
+
+
+def usable_name(name, members):
+    """A new member's name: one a mention can carry, that no group already answers to."""
+    return bool(NAME.fullmatch(name)) and name not in RESERVED and all(entry.get("group") != name for entry in members.values())
+
+
+def stranded(name, members):
+    """Refuse a member that is no worker or is a consultant while others wait for it: readiness() and
+    retiring consultants would leave dependents stuck."""
+    waiting = [n for n, entry in team_of(members).items() if name in dependencies(entry)]
+    if waiting and (members[name].get("role") != "worker" or members[name].get("consult") == "1"):
+        sys.exit("@%s stays a non-consultant worker while %s wait(s) for it; change their depends= first. Nothing was changed"
+                 % (name, ", ".join("@" + n for n in waiting)))
+
+
+def kind_of(member):
+    """The agent type behind a member: its profile (a specialist or the designer), else its role."""
+    return member.get("profile") or member.get("role", "worker")
+
+
+def model_of(member):
+    return member.get("model") or DEFAULTS.get(kind_of(member), ("", ""))[0]
+
+
+# The effort a piece runs at when none is named follows its size: a small piece one step under its type's default, a
+# large one a step over, never past high. An estimate, like the sizes: tune it against the Usage table.
+EFFORT_STEPS = ("low", "medium", "high")
+EFFORT_LEVELS = (*EFFORT_STEPS, "xhigh", "max")
+
+
+def sized_effort(kind, size):
+    base = DEFAULTS.get(kind, ("", ""))[1]
+    if base not in EFFORT_STEPS or size not in ("s", "l"):
+        return base
+    return EFFORT_STEPS[max(0, min(len(EFFORT_STEPS) - 1, EFFORT_STEPS.index(base) + (1 if size == "l" else -1)))]
+
+
+def effort_of(member):
+    effort = member.get("effort")
+    return sized_effort(kind_of(member), member.get("size")) if effort in (None, "") else effort
+
+
+def started_as(member):
+    """Records what MEMBER starts on. A default changed later, or a size, then moves no member already running, and a
+    report of the run says what it really ran on."""
+    if member.get("effort") in (None, ""):  # taken from its size, which the allocation has already counted
+        member["effort"], member["sized"] = effort_of(member), "1"
+    if not member.get("model"):
+        member["model"] = family(model_of(member))
+
+
+def family(model):
+    return next((name for name in FAMILIES if name in model.lower()), model)
+
+
+def team_of(members):
+    return {n: m for n, m in members.items() if n != COORDINATOR and not m.get("killed")}
+
+
+def roster_counts(state):
+    team = team_of(state["members"])
+    workers = sum(1 for m in team.values() if m.get("role") != "verifier")
+    return workers, len(team)
+
+
+def family_limit_errors(state):
+    limits, team = state.get("limits", {}), team_of(state["members"])
+    errors = []
+    ceiling = limits.get("max_effort")
+    if ceiling in EFFORT_LEVELS:
+        for member, entry in team.items():
+            effort = effort_of(entry)
+            if effort not in EFFORT_LEVELS:
+                errors.append("@%s has unsupported effort %r; set effort=%s or lower" % (member, effort, ceiling))
+            elif EFFORT_LEVELS.index(effort) > EFFORT_LEVELS.index(ceiling):
+                errors.append("@%s exceeds the run's %s effort ceiling" % (member, ceiling))
+    for name in FAMILIES:
+        if name in limits:
+            allowed = set(limits[name].split(",")) - {"none", ""}
+            for member, entry in team.items():
+                if family(model_of(entry)) == name and kind_of(entry) not in allowed and member not in allowed:
+                    errors.append("@%s (%s) would run on %s, which this run allows only for: %s. Register it with another model="
+                                  % (member, kind_of(entry), name, ", ".join(sorted(allowed)) or "nobody"))
+    return errors
+
+
+def limit_errors(state):
+    """Every way the roster breaks the run's limits, as sentences the coordinator can act on."""
+    limits = state.get("limits", {})
+    workers, team_count = roster_counts(state)
+    errors = []
+    if "max_workers" in limits and workers > int(limits["max_workers"]):
+        errors.append("%d workers, but this run allows %s" % (workers, limits["max_workers"]))
+    if "max_members" in limits and team_count > int(limits["max_members"]):
+        errors.append("%d members, but this run allows %s" % (team_count, limits["max_members"]))
+    return errors + family_limit_errors(state)
+
+
+def added_limit_errors(state, before_counts, before_family):
+    limits = state.get("limits", {})
+    before_workers, before_team = before_counts
+    after_workers, after_team = roster_counts(state)
+    errors = []
+    if "max_workers" in limits and after_workers > int(limits["max_workers"]) and after_workers > before_workers:
+        errors.append("%d workers, but this run allows %s" % (after_workers, limits["max_workers"]))
+    if "max_members" in limits and after_team > int(limits["max_members"]) and after_team > before_team:
+        errors.append("%d members, but this run allows %s" % (after_team, limits["max_members"]))
+    return errors + [error for error in family_limit_errors(state) if error not in before_family]
+
+
+def held(candidate, members):
+    """The workers whose work CANDIDATE holds: those whose reports it records, and every worker they depend on, since a
+    dependent's commit contains its dependency's and its readiness falls with it."""
+    names, frontier = set(), list(candidate.get("inputs") or {})
+    while frontier:
+        name = frontier.pop()
+        if name not in names:
+            names.add(name)
+            frontier += dependencies(members.get(name, {}))
+    return names
+
+
+def successor(name, members):
+    seen = set()
+    while name in members and members[name].get("killed") and members[name].get("replaced_by") and name not in seen:
+        seen.add(name)
+        name = members[name]["replaced_by"]
+    return name
+
+
+def member_generation(member):
+    """How many replacements back MEMBER is: 0 for one started under its own name, and for a roster from before 0.8.0
+    that has no `generation` at all (tests/parity.json `generations`). A count written as a whole float is the number
+    it names, as an assignment is; a bool, a fraction, a string or a negative is no count."""
+    generation = member.get("generation")
+    whole = type(generation) is float and generation.is_integer()
+    return int(generation) if (type(generation) is int or whole) and generation >= 0 else 0
+
+
+# A read-only member's context past this is read again whole at every wake, and written again whole, at full price,
+# once its cache has gone cold. Seen live: three investigators resumed at 290k cost about 0.9M before one tool call.
+# The hooks hold the same figure (CONTEXT_STOP) and stop such a member's tools there.
+CONTEXT_STOP = 200_000
+# A verifier's own stop. Four verifiers of one run (n=4) peaked at 68k, 115k, 213k and 268k: this is above every one.
+VERIFIER_STOP = 300_000
+
+
+def next_name(old, members):
+    """The name an automatic successor of OLD takes: w-2, then w-3, the first no member and no group has."""
+    base = re.sub(r"-[0-9]+$", "", old) if member_generation(members[old]) else old
+    number = 2
+    while (new := "%s-%d" % (base, number)) in members or not usable_name(new, members):
+        number += 1
+    return new
+
+
+def assignment_start(member):
+    """The number MEMBER's assignment last changed after, or 0 for none: a whole positive number, that and no other
+    shape. A hand edit writes `3.0`, which is the board's 3 (hooks/roster.ts reads a whole number the same way);
+    anything else there is malformed and reads as no assignment at all rather than as a different boundary."""
+    start = member.get("assigned_at", 0)
+    if isinstance(start, bool):
+        return 0
+    if isinstance(start, int):
+        return start if start > 0 else 0
+    if isinstance(start, float) and start.is_integer() and start > 0:
+        return int(start)
+    return 0
+
+
+def assigned(member, posts):
+    """The POSTS since MEMBER's assignment last changed: a report made for the one before covers none of the new one.
+    Seen in an audit: an old report kept a member with a new scope from being woken, and let the run close."""
+    start = assignment_start(member)
+    return [post for post in posts if post["seq"] > start] if start else posts
+
+
+def own_report(name, posts):
+    """NAME's last report in its own words: its latest FINDING, READY or REVISE, else its hand-back, else None. A
+    coordinator's confirmation is filed under the member too, but holds none of what the member covered."""
+    mine = [post for post in posts if post["agent"] == name]
+    return (next((post for post in reversed(mine) if post.get("kind") in REPORT_KINDS), None)
+            or next((post for post in reversed(mine) if is_handback(post)), None))
+
+
+def open_gaps(members, posts):
+    """[(name, its newest statement's number or None)] for each member stopped at the context ceiling, live or retired,
+    whose scope nobody finished: neither it nor a successor down its `replaced_by` chain has, as its newest statement
+    on its current assignment, a report whose `uncovered` field is []. A REVISE, a report with outstanding items or
+    with no `uncovered` field, and a hand-back (work ran after the report, and it carries no `uncovered`) leave it open.
+    A verifier gives no READY, so it leaves no gap: the candidate still waits for its verdict."""
+    mine = {}
+    for post in posts:  # indexed once: a long chain of replacements reads each member's posts once
+        mine.setdefault(post["agent"], []).append(post)
+    newest = {}
+    for name, member in members.items():
+        if not isinstance(member, dict):  # a hand-edited roster: no entry to read, and it holds no scope
+            continue
+        own = assigned(member, mine.get(name, []))
+        newest[name] = next((post for post in reversed(own) if post.get("kind") in REPORT_KINDS
+                             or is_handback(post)), None)
+
+    def covered(name):
+        seen = set()
+        while isinstance(members.get(name), dict) and name not in seen:
+            seen.add(name)
+            if (newest.get(name) or {}).get("uncovered") == []:
+                return True
+            name = members[name].get("replaced_by")
+        return False
+    return [(name, (newest.get(name) or {}).get("seq")) for name, member in members.items()
+            if isinstance(member, dict) and member.get("ceiling") and member.get("role") != "verifier" and not covered(name)]
+
+
+def owes_uncovered(name, members):
+    """Why NAME's READY must carry `uncovered`, or None: it stopped at the context ceiling, or it took over the scope of
+    one that did, and its newest report is what says whether that scope is finished, now and after any later report."""
+    if members[name].get("ceiling"):
+        return "stopped at the context ceiling"
+    for gap, member in members.items():
+        later, seen = member.get("replaced_by") if member.get("ceiling") else None, {gap}
+        while later and later not in seen:
+            if later == name:
+                return "took over @%s's scope, left at the context ceiling" % gap
+            seen.add(later)
+            later = members.get(later, {}).get("replaced_by")
+    return None
+
+
+def targets(text, members, *, include_killed=False, sender=None):
+    """The names a post reaches: its @name, @group and @all mentions, @verifiers (every verifier) and @dependents (whoever
+    depends on SENDER), expanded to live members (or all when include_killed)."""
+    mentioned = mentions(text)
+    return [n for n, m in members.items() if (include_killed or not m.get("killed")) and (
+        mentioned & {"all", n, m.get("group")} or ("verifiers" in mentioned and m.get("role") == "verifier")
+        or ("dependents" in mentioned and sender is not None and sender in dependencies(m)))]
+
+
+def has_pending_milestones(state):
+    """Whether STATE is at a milestone boundary or still has started/planned milestones."""
+    if state.get("milestone_boundary"):
+        return True
+    milestones = state.get("milestones")
+    return isinstance(milestones, list) and any(
+        isinstance(m, dict) and m.get("stage") in ("started", "planned") for m in milestones
+    )
+
+
+def next_milestone_context(state, extra):
+    """The --context=N of `milestone --next`'s EXTRA arguments, or None; exits when --binding=KEY names a conversation
+    that no longer holds the run (another took it at the boundary)."""
+    ctx_val = None
+    for arg in extra:
+        key, _, value = arg.partition("=")
+        if key == "--context" and re.fullmatch(r"\d{1,15}", value, re.ASCII):
+            ctx_val = int(value)
+        elif key == "--binding" and BIND_KEY.fullmatch(value):
+            if state.get("binding") not in (None, value):
+                sys.exit("another conversation took this run at the milestone boundary: the next milestone is its to start")
+        else:
+            sys.exit("milestone --next accepts only --context=N and --binding=KEY")
+    return ctx_val
