@@ -166,9 +166,7 @@ def pre_run_line(log):
     """The lines under Usage for what the coordinator spent before the run began: the charge a turn's end reports,
     which is exactly the part of the turn no step of it reported, and so where the planning done before `init`
     opened the run is billed. Bounded to the first turn — a later turn's end was spent inside the run — and silent
-    when that turn's end reported nothing. A record from before the hooks marked their end charge names no model for
-    it, which is how 0.6.4's Models section reads such a charge, so that is the fallback — described as a first-turn
-    charge of unknown timing, never as planning before the run, which nothing in that record says."""
+    when that turn's end reported nothing."""
     first = []
     for entry in log:
         if entry["kind"] == "coordinator-turn":
@@ -176,18 +174,12 @@ def pre_run_line(log):
         if entry["kind"] == "step" and entry.get("actor") == COORDINATOR:
             first.append(entry)
     marked = [entry for entry in first if entry.get("end")]
-    if not marked:  # a record from before the mark: the charge that named no model is the turn's end
-        marked = [entry for entry in first if not entry.get("model")]
     spent = sum(entry["charged"] for entry in marked if type(entry.get("charged")) is int)
     if not spent:
         return []
-    if marked[0].get("end"):
-        what = "Before the run: the coordinator's first turn ended with %d charge(s) no step of the run reported" % len(marked)
-        why = "the planning it did before `init` opened the run"
-    else:  # the start record does not say when in that turn it was spent, and the wording must not either
-        what = "Coordinator's first turn: %d charge(s) with no model id" % len(marked)
-        why = "a record from before the end mark, so the charge may be planning before `init` or work inside the turn"
-    return ["%s, %s tokens in all — %s. Counted once, in the rows above." % (what, f"{spent:,}", why), ""]
+    return ["Before the run: the coordinator's first turn ended with %d charge(s) no step of the run reported, %s tokens "
+            "in all — the planning it did before `init` opened the run. Counted once, in the rows above."
+            % (len(marked), f"{spent:,}"), ""]
 
 
 def peeked_line(through: int, new: int, remaining: int) -> str:
@@ -257,11 +249,9 @@ def account(d, args):
         if detail:
             # Kept beside the weighted count, never in place of it: budgets and pauses read `tokens` alone.
             row = usage.setdefault("detail", {}).setdefault(actor, {}).setdefault(detail[1], [0] * len(DETAIL_COLUMNS))
-            # What the budget took for the row, as it took it: the raw counts weigh to it only within rounding. Kept
-            # only for a row counted this way from its first report: one begun by an older version stays an estimate.
+            # What the budget took for the row, as it took it: the raw counts weigh to it only within rounding.
             took = usage.setdefault("charged", {}).setdefault(actor, {})
-            if row[0] == 0 or detail[1] in took:
-                took[detail[1]] = took.get(detail[1], 0) + turns[turn]
+            took[detail[1]] = took.get(detail[1], 0) + turns[turn]
             row[:] = [had + more for had, more in zip(row, [1, *map(int, detail.groups()[1:5])])]
             lease = state["members"][COORDINATOR]
             if detail[6] and actor == COORDINATOR and lease.get("id"):
@@ -289,11 +279,6 @@ def account(d, args):
                 for used in families or [model]:
                     if used not in advisors:
                         advisors.append(used)
-            else:
-                # The same count without the advisor's reports: the shared one cannot say which of a model's reports
-                # were the member's own, so a model only an advisor answered on is no evidence the member ran on it.
-                own = usage.setdefault("ownModels", {}).setdefault(actor, {})
-                own[model] = own.get(model, 0) + 1
         # Only a retried report repeats a turn, and it does so at once: the oldest entries are never asked about again.
         for old in list(turns)[:-TURNS_KEPT]:
             del turns[old]
@@ -316,9 +301,7 @@ def account(d, args):
                     result["milestone_paused"] = ms["name"]
                     event(d, "milestone", name=ms["name"], stage="overrun", budget=ms["budget"], used=ms_used)
                 break
-    # Older runs stored only True for a recorded report, with no amount to echo on a retry.
-    if type(turns[turn]) is int:
-        result["accepted"] = turns[turn]
+    result["accepted"] = turns[turn]
     # A member over its own budget stops alone: the others keep running.
     for name, member in state["members"].items():
         own = member_budget(state, member)
@@ -4219,29 +4202,26 @@ def main(argv):
             keys = {name: sorted(ks) for name, ks in keys_by_name(members).items()}  # a restarted member's addresses, summed
             if detail:
                 # By what started the turn: the table that says which wakes are worth avoiding. `Charged` is what the
-                # budget took for the row; a run from before that was kept shows the raw counts weighed, marked `~`.
-                took = usage.get("charged", {}) if isinstance(usage.get("charged"), dict) else {}
+                # budget took for the row.
+                took = usage.get("charged", {})
                 lines += ["## Usage", "", "| Member | Type | Wake | %s | Charged |" % " | ".join(DETAIL_COLUMNS), "| --- " * 9 + "|"]
                 for name, member in [*members.items(), (LEAD, {})]:
                     rows, took_by = {}, {}
                     for key in keys[name]:
                         for wake, row in detail.get(key, {}).items():
                             rows[wake] = [a + b for a, b in zip(rows.get(wake, [0] * len(DETAIL_COLUMNS)), row)]
-                            got, had = took.get(key, {}).get(wake), took_by.get(wake, 0)
-                            took_by[wake] = had + got if type(got) is int and type(had) is int else None
+                            took_by[wake] = took_by.get(wake, 0) + took.get(key, {}).get(wake, 0)
                     for wake, row in sorted(rows.items()):
-                        exact = took_by[wake]
-                        charged = f"{exact:,}" if type(exact) is int else "~%s" % f"{row[1] + row[2] + row[4] + round(row[3] * 0.1):,}"
                         lines.append("| %s |" % " | ".join(cell(v) for v in (
                             "@" + name, {COORDINATOR: COORDINATOR, LEAD: "leader"}.get(name) or kind_of(member), wake,
-                            *(f"{n:,}" for n in row), charged)))
+                            *(f"{n:,}" for n in row), f"{took_by[wake]:,}")))
                 lines.append("")
                 lines += pre_run_line(events_of(d))
             log = events_of(d)
             lines += model_lines(log, members, keys, ran, cell)
             # The advisor answers on its own model, inside a member's step: no roster row and no family limit of the
             # run's covers it unless it is counted and shown here.
-            lines += advisor_lines(log, members, keys, cell, usage.get("ownModels", {}))
+            lines += advisor_lines(log, members, cell)
             lines += compaction_lines(log, cell) + refusal_lines(log, cell)
             lines += ["## Verification", ""]
             try:

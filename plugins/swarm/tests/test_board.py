@@ -3420,17 +3420,6 @@ class BoardRegressions(unittest.TestCase):
             report = f.read()
         assert "ended with 1 charge(s) no step of the run reported, 1,240 tokens in all" in report, report
 
-    def test_a_record_before_the_mark_is_read_by_the_charge_that_named_no_model(self):
-        # A run recorded before the hooks marked their end charge: the missing model is what 0.6.4's Models reads it by.
-        d = self.init_run()
-        run(d, "account", "%064x" % 1, "coordinator", "310", "user:1,200,1200,4", "claude-sonnet-5-6")
-        run(d, "account", "%064x" % 2, "coordinator", "1240", "user:10,1200,2400,12")
-        with open(run(d, "export").strip(), encoding="utf-8") as f:
-            report = f.read()
-        assert "Before the run:" not in report, report
-        assert ("Coordinator's first turn: 1 charge(s) with no model id, 1,240 tokens in all — a record from before the "
-                "end mark, so the charge may be planning before `init` or work inside the turn" in report), report
-
     def test_a_run_whose_coordinator_named_every_model_says_nothing_about_spending_before_it(self):
         d = self.init_run()
         run(d, "account", "%064x" % 1, "coordinator", "310", "user:1,200,1200,4", "claude-sonnet-5-6")
@@ -3483,9 +3472,7 @@ class BoardRegressions(unittest.TestCase):
                 ("rate-limit", {"window": "5h", "used": 90, "resetsAt": "x"}), ("api-failure", {"member": "w", "class": "overloaded"}),
                 ("compaction", {"stage": "owed", "held": 150000, "least": 120000}),
                 ("compaction", {"stage": "failed", "why": "stopped for this session", "route": "command", "held": 170000}),
-                ("advisor", {"member": "w", "model": "m", "seconds": 3, "usage": "not reported"}),
-                # 0.6.4 writes which reason applies; a record from before it carries none, and one that says the
-                # advisor answered on the member's own model carries no `usage` at all. Both export as they are.
+                ("advisor", {"member": "w", "model": "m", "seconds": 3, "reason": "host reported none", "usage": "not reported"}),
                 ("advisor", {"member": "w", "model": "m", "seconds": 2, "reason": "same model as the member"}),
                 # The pane's own count, one line a second while it is open: kept in the file, never in the report.
                 ("render", {"renders": 4, "causes": {"poll": 3, "press": 1}})):
@@ -3498,8 +3485,7 @@ class BoardRegressions(unittest.TestCase):
                      "The conversation was never compacted; 1 attempt(s) failed.",
                      "## Refusals", "| @w | Bash | 2 | no commits here |", "| @w | Agent | 1 | limit |",
                      "charge not reported by the host", "| @w | 2 | 5 | 0 | m |",
-                     # the record with no `reason` is from before 0.6.4: it keeps the sentence it always had
-                     "- 1 call(s) carry no usage: the host did not report their charge.",
+                     "- 1 call(s) by @w carry no usage: the host reported none for them",
                      # and the one that says the advisor answered on the member's own model names that
                      "- 1 call(s) by @w carry no charge of their own: the advisor answered on m"):
             assert part in report, (part, report)
@@ -3523,14 +3509,14 @@ class BoardRegressions(unittest.TestCase):
         key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
         run(d, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-6")
         run(d, "event", "advisor", json.dumps({"member": "w", "model": "claude-opus-5-6", "seconds": 108.6,
-                                               "usage": "not reported"}))
+                                               "reason": "same model as the member"}))
         with open(run(d, "export").strip(), encoding="utf-8") as f:
             report = f.read()
         assert "| @w | 1 | 109 | 0 | claude-opus-5-6 | - | - | counted in its own model's total |" in report, report
         assert "- 1 call(s) by @w carry no charge of their own: the advisor answered on claude-opus-5-6, the model" in report, report
         assert "the advisorModel setting" in report, report
         assert "charge not reported by the host" not in report, report
-        # 0.6.4 writes the reason itself: each of the four reads as its own words, and each has an action after it.
+        # Each of the four reasons the hooks write reads as its own words, and each has an action after it.
         cases = (
             ({"model": "m", "seconds": 41, "reason": "host reported none", "usage": "not reported"},
              "charge not reported by the host", "the host reported none for them", "Claude Code 2.1.334"),
@@ -3551,67 +3537,13 @@ class BoardRegressions(unittest.TestCase):
             assert "| @w | 1 | 41 | 0 | %s | - | - | %s |" % (fields["model"], cell) in text, (fields, text)
             assert said in text, (fields, text)
             assert action in text, (fields, text)
-        # A saved line whose model is no string names no model of the member's: it falls to the same sentence rather
-        # than raising on the membership test and taking every later export of the run with it.
+        # A saved line whose model is no string raises nothing, which would take every later export of the run with it.
         odd = self.init_run("odd-model")
         run(odd, "member", "w", "id=agent-w")
         run(odd, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-6")
-        run(odd, "event", "advisor", json.dumps({"member": "w", "model": [], "seconds": 3, "usage": "not reported"}))
+        run(odd, "event", "advisor", json.dumps({"member": "w", "model": [], "seconds": 3, "reason": "same model as the member"}))
         with open(run(odd, "export").strip(), encoding="utf-8") as f:
-            assert "- 1 call(s) carry no usage: the host did not report their charge." in f.read()
-        # A record from before 0.6.4 carries `usage` alone, and what it cannot tell apart keeps the sentence it always
-        # had: the run's own events are of that age and still export.
-        old = self.init_run("before-0.6.4")
-        run(old, "member", "w", "id=agent-w")
-        run(old, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-6")
-        run(old, "event", "advisor", json.dumps({"member": "w", "model": "claude-fable-5-2", "seconds": 41,
-                                                 "usage": "not reported"}))
-        with open(run(old, "export").strip(), encoding="utf-8") as f:
-            text = f.read()
-        assert "| @w | 1 | 41 | 0 | claude-fable-5-2 | - | - | charge not reported by the host |" in text, text
-        assert "- 1 call(s) carry no usage: the host did not report their charge." in text, text
-        assert "counted in its own model's total" not in text, text
-        # A legacy call's model is only that evidence where the member itself ran on it: `usage.models` counts advisor
-        # reports too, and one that named the advisor's model alone showed the same-model sentence for a call the
-        # member never made on that model.
-        apart = self.init_run("legacy-advisor-only")
-        run(apart, "member", "w", "id=agent-w")
-        run(apart, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-sonnet-5-6")
-        run(apart, "account", "%064x" % 2, key, "400", "advisor:10,1,0,0", "claude-opus-5-6")
-        run(apart, "event", "advisor", json.dumps({"member": "w", "model": "claude-opus-5-6", "seconds": 4,
-                                                   "usage": "not reported"}))
-        with open(run(apart, "export").strip(), encoding="utf-8") as f:
-            text = f.read()
-        assert "| @w | 1 | 4 | 0 | claude-opus-5-6 | 11 | 0 | 400 |" in text, text
-        assert "- 1 call(s) carry no usage: the host did not report their charge." in text, text
-        assert "the model @w itself ran on" not in text, text
-        # The same record with the member's own report on that model beside the advisor's is the evidence it needs.
-        shared = self.init_run("legacy-own-model")
-        run(shared, "member", "w", "id=agent-w")
-        run(shared, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-6")
-        run(shared, "account", "%064x" % 2, key, "400", "advisor:10,1,0,0", "claude-opus-5-6")
-        run(shared, "event", "advisor", json.dumps({"member": "w", "model": "claude-opus-5-6", "seconds": 4,
-                                                    "usage": "not reported"}))
-        with open(run(shared, "export").strip(), encoding="utf-8") as f:
-            text = f.read()
-        assert "- 1 call(s) by @w carry no charge of their own: the advisor answered on claude-opus-5-6" in text, text
-        assert "the model @w itself ran on" in text, text
-        # A record with no `ownModels` at all is one from before that field: nothing in it says which reports were the
-        # member's own, so even a call on the member's own model keeps the host-gap sentence.
-        stale = self.init_run("legacy-no-own-models")
-        run(stale, "member", "w", "id=agent-w")
-        run(stale, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-6")
-        run(stale, "event", "advisor", json.dumps({"member": "w", "model": "claude-opus-5-6", "seconds": 41,
-                                                   "usage": "not reported"}))
-        with open(os.path.join(stale, "members.json"), encoding="utf-8") as f:
-            saved = json.load(f)
-        saved["usage"].pop("ownModels", None)
-        with open(os.path.join(stale, "members.json"), "w", encoding="utf-8") as f:
-            json.dump(saved, f)
-        with open(run(stale, "export").strip(), encoding="utf-8") as f:
-            text = f.read()
-        assert "| @w | 1 | 41 | 0 | claude-opus-5-6 | - | - | charge not reported by the host |" in text, text
-        assert "the model @w itself ran on" not in text, text
+            assert "- 1 call(s) by @w carry no charge of their own" in f.read()
 
     def test_a_charge_with_no_model_is_named_in_models_and_counted_once(self):
         # Seen live: a 202,729-token step carried no model. It is the turn's end billing the rest of the turn that no
@@ -3649,7 +3581,6 @@ class BoardRegressions(unittest.TestCase):
         run(first, "account", "%064x" % 3, key, "100", "advisor:100,0,0,0", "claude-fable-5-2")
         run(first, "event", "refused", json.dumps({"member": "w", "tool": "Bash", "why": "x"}))
         run(first, "event", "compaction", json.dumps({"stage": "failed"}))
-        run(first, "event", "turn-end", json.dumps({"outcome": "dropped: nothing new"}))  # legacy line: no `dropped` key
         run(first, "event", "turn-end", json.dumps({"dropped": True, "outcome": "nothing new"}))
         run(first, "event", "turn-end", json.dumps({"dropped": True, "outcome": "kept quiet"}))
         run(first, "event", "turn-end", json.dumps({"dropped": False, "outcome": "dropped: prose only"}))
@@ -3664,7 +3595,7 @@ class BoardRegressions(unittest.TestCase):
         assert (mine["status"], mine["tokens"], mine["roles"], mine["coordinator_share"]) == (
             "open", 1000, {"coordinator": 600, "verifier": 0, "advisor": 100, "workers": 300}, 60), mine
         assert (mine["context_at_dispatch"], mine["members"], mine["posts"], mine["refusals"], mine["compactions_failed"],
-                mine["dropped_handbacks"], mine["coordinator_steps"]) == (150000, 2, 1, 1, 1, 3, 1), mine
+                mine["dropped_handbacks"], mine["coordinator_steps"]) == (150000, 2, 1, 1, 1, 2, 1), mine
         assert out["wake_causes"]["post"] == {"tokens": 0, "steps": 0, "wakes": 1} and out["wake_causes"]["user"]["tokens"] == 600, out
         assert os.path.basename(runs[1]) in [r["name"] for r in out["runs"]]  # the archived run is listed too
         assert len(json.loads(run(self.swarm, "stats", "--json", "--runs=1"))["runs"]) == 1
@@ -3999,12 +3930,7 @@ class BoardRegressions(unittest.TestCase):
                  {"seq": 11, "agent": "coordinator", "text": "CANDIDATE", "to": ["v"], "ask": False, "time": at(177),
                   "requests": "c5", "check": {"candidate": "c5", "token": "t4", "state": "green"}},
                  {"seq": 12, "agent": "v", "text": "VERIFIED", "to": [], "ask": False, "time": at(180), "outcome": "pass",
-                  "candidate": "c5"},
-                 # a fail from before the verdict action: its new ids have no cause, and one it raises again adds none
-                 {"seq": 13, "agent": "v", "text": "@w2 NOT PASSED\n- F3: the key is raw", "to": ["w2"], "ask": False,
-                  "time": at(190), "rejects": ["w2"], "findings": ["F3"]},
-                 {"seq": 14, "agent": "v", "text": "@w2 NOT PASSED [F3]", "to": ["w2"], "ask": False, "time": at(200),
-                  "rejects": ["w2"], "rules": True}]
+                  "candidate": "c5"}]
         with open(os.path.join(d, "board.jsonl"), "w", encoding="utf-8") as f:
             f.write("".join(json.dumps(p) + "\n" for p in posts))
         with open(os.path.join(d, "verification.json"), "w", encoding="utf-8") as f:
@@ -4018,7 +3944,7 @@ class BoardRegressions(unittest.TestCase):
         run(bare, "event", "command", json.dumps({"tool": "verify", "command": "test", "args": []}))  # refused, and counted
         out = json.loads(run(self.swarm, "stats", "--json"))
         mine = next(r for r in out["runs"] if r["name"] == os.path.basename(d))
-        assert mine["causes"] == {"unit": 1, "unknown": 2}, mine["causes"]
+        assert mine["causes"] == {"unit": 1, "unknown": 1}, mine["causes"]
         assert mine["turns"] == {
             "decided": 2, "relayed": 1, "noop": 1, "turns": 4, "tokens": 40, "tokens_per_turn": 10,
             "by_wake": {
@@ -4241,14 +4167,6 @@ class BoardRegressions(unittest.TestCase):
                      "| @coordinator | coordinator | user | 1 | 100 | 700 | 1,000 | 0 | 900 |",
                      "## Timeline", "`post` seq=1, sender=coordinator", "holds 3 step charge(s)"):
             assert part in report, (part, report)
-        # A row an older version began has no charge on record for its first reports: it stays an estimate.
-        state = saved(d)
-        del state["usage"]["charged"]["coordinator"]
-        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
-            json.dump(state, f)
-        run(d, "account", "%064x" % 5, "coordinator", "10", "user:10,0,0,0")
-        with open(run(d, "export").strip(), encoding="utf-8") as f:
-            assert "| @coordinator | coordinator | user | 2 | 110 | 700 | 1,000 | 0 | ~910 |" in f.read()
         # A member that restarts on a new address keeps its advisor's tokens in the summary: they are read by name.
         run(d, "member", "w", "id=agent-w2")
         with open(run(d, "export").strip(), encoding="utf-8") as f:
