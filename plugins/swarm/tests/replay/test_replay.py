@@ -11,7 +11,7 @@ import json
 import os
 import shutil
 import signal
-import subprocess
+import subprocess  # nosec B404
 import sys
 import tempfile
 import threading
@@ -694,7 +694,7 @@ class Live(unittest.TestCase):
         self.claude = os.path.join(self.root, "claude")
         with open(self.claude, "w", encoding="utf-8") as handle:
             handle.write(FAKE)
-        os.chmod(self.claude, 0o700)
+        os.chmod(self.claude, 0o700)  # nosec B103
 
     def tearDown(self):
         shutil.rmtree(self.root, ignore_errors=True)
@@ -763,7 +763,7 @@ class Live(unittest.TestCase):
             pid = int(handle.read())
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], stdout=subprocess.PIPE).stdout.strip()
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], stdout=subprocess.PIPE).stdout.strip()  # nosec B603 B607
             if not state or state.startswith(b"Z"):
                 return True
             time.sleep(0.1)
@@ -821,7 +821,7 @@ class Live(unittest.TestCase):
         silent = os.path.join(self.root, "silent")
         with open(silent, "w", encoding="utf-8") as handle:
             handle.write("#!/bin/sh\nexit 1\n")
-        os.chmod(silent, 0o700)
+        os.chmod(silent, 0o700)  # nosec B103
         for path, why in ((plain, "no executable file"), (self.root, "no executable file"), (silent, "named no version")):
             with self.subTest(path):
                 code, said, _ = self.live("works", "--claude", path)
