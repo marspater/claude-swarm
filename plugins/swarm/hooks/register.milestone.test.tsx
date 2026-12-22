@@ -1,7 +1,7 @@
 import type { McpToolInputs } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import { wakeMessage } from './command'
-import { BOARD, BRIEFED, CHECKED, OWNED, PANE, ROSTER, ROSTER_STATE, boundaryRun, checkRun, commandCompactionFixture, drivenRun, economyRun, gate, growPast, handBackRun, hostHandBack, lsFiles, owning, plainHandBack, posts, regrow, settle, toolCall, wakeRun, type Draft } from './register.fixtures'
+import { BOARD, BRIEFED, CHECKED, OWNED, PANE, ROSTER, ROSTER_STATE, agent, drives, idleHost, boundaryRun, checkRun, commandCompactionFixture, drivenRun, economyRun, gate, growPast, handBackRun, hostHandBack, lsFiles, owning, plainHandBack, posts, regrow, settle, toolCall, wakeRun, type Draft } from './register.fixtures'
 
 test('a /compact command whose call returns before its compaction event is settled by that event', async ($, on) => {
   const { usage, stages, asked, raise } = commandCompactionFixture(on, $, () => true)
@@ -44,15 +44,14 @@ test('a member\'s board command whose action is quoted apart is refused before B
   } }
   const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }), roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => answer(board(e)))
-  on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
+  on('agent.list', () => ({ value: [agent('alice-1', 'alice')] as never }))
   const ran: string[] = []
   on('tool.call', (_, e) => {
     ran.push(String((e as { command?: unknown }).command ?? ''))
     return { result: {} }
   })
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
   ran.length = 0
   for (const action of ['re"ad"', '"read"x', '"read']) {
@@ -147,8 +146,7 @@ test('an envelope takes a figure the user wrote, and lowering or clearing it tak
   const state = { title: 'Demo swarm', limits: { budget: '3000000', budget_envelope: '5000000' }, usage: { tokens: { coordinator: 1 } }, members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }
   const { seen, answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: [], text: 'started' }), roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => answer(board(e)))
-  on('agent.list', () => ({ value: [] }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on)
   const clock = mock.clock(on)
   await settle(clock, $)
   const USERS = 'the budget is the user\'s to set'
@@ -431,7 +429,7 @@ test('a known member is refused its edits and commands while its run\'s roster c
     exists: true,
   })
   on('process.run', (_, e) => answer(board(e)))
-  on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
+  on('agent.list', () => ({ value: [agent('alice-1', 'alice')] as never }))
   const ran: string[] = []
   on('tool.call', (_, e) => {
     ran.push(e.tool)
@@ -466,7 +464,7 @@ test('a member whose run is paused or spent while it starts or resumes is stoppe
     if (e.argv[3] === 'started') state.members.alice.id = e.argv[5] ?? ''
     return answer(board(e))
   })
-  on('agent.list', () => ({ value: [{ id: 'bob-1', description: '@bob: lexer', type: 'swarm:worker', status: 'completed' }] as never }))
+  on('agent.list', () => ({ value: [agent('bob-1', 'bob: lexer', 'completed')] as never }))
   const meanwhile = { change: () => {} }
   on('agent.spawn', (_, e) => {
     meanwhile.change()
@@ -526,8 +524,7 @@ test('a coordinator turn is logged though a read after its charge fails, and a m
     failState = account === 'not json'
     return answer(account)
   })
-  on('agent.list', () => ({ value: [] }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on)
   const clock = mock.clock(on)
   const usage = { model: 'm', input_tokens: 300, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
   const done = { answer: '', durationMs: 1, isAborted: false, reason: 'answer', usage } as const
@@ -572,8 +569,7 @@ test('each coordinator turn logs what woke it and what it did: decided, relayed 
   const { seen, answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   seen.restore = OWNED
   on('process.run', (_, e) => answer(board(e)))
-  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('a1', 'parser'))
   const clock = mock.clock(on)
   const done = { answer: '', durationMs: 1, isAborted: false, reason: 'answer' } as const
   const tool = (input: McpToolInputs['mcp__swarm__board']) => toolCall($, { tool: 'mcp__swarm__board', ...input })
@@ -759,13 +755,12 @@ test('M2: wake_on_turn_end=off drops routine task-notification and passes peer h
   })
   let lexer = 'completed'
   on('agent.list', () => ({ value: [
-    { id: 'a1', description: '@parser', type: 'swarm:worker', status: 'completed' },
+    agent('a1', 'parser', 'completed'),
     { id: 'a2', description: '@lexer', type: 'swarm:worker', status: lexer },
   ] as never }))
   on('fs.write', () => ({ value: undefined }))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
 
   // Task notification after READY -> dropped, no wake event
@@ -837,8 +832,7 @@ test('M2: spawn wake once per set, idle wake on two consecutive quiet polls, app
   let agents: unknown[] = []
   on('agent.list', () => ({ value: agents as never }))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
 
   // Spawn wake fires once for unstarted runnable member
@@ -882,7 +876,7 @@ test('M2: spawn wake once per set, idle wake on two consecutive quiet polls, app
 
   // Board tool grant & needs (needs denied without ask)
   state.members.parser!.id = 'a1'
-  agents = [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' }]
+  agents = [agent('a1', 'parser')]
   await clock.advance(2000)
   const deniedNeeds = await toolCall($, { tool: 'mcp__swarm__board', action: 'post', text: 'need file', ask: false, needs: ['src/b.ts'], agentId: 'a1' })
   expect((deniedNeeds as { deny?: string }).deny).toContain('ask: true')
@@ -908,15 +902,13 @@ test('an engine-close notice that fails after the run is let go is told again on
     held = undefined
     if (hold) { await hold.wait(); throw new Error('the notice was not taken') }
   } })
-  on('tool.call', () => ({ result: {} }))
-  on('agent.list', () => ({ value: [] as never }))
+  idleHost(on)
   on('process.run', (_, e) => {
     if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {}, policy, quiet: null, closed_by: closedBy }))
     return answer(board(e))
   })
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
   await clock.advance(2000)
   const told = () => seen.prompts.filter(text => text.includes('closed the run by its policy')).length
@@ -937,14 +929,12 @@ test('an engine-close notice that fails after the run is let go is told again on
 test('a run another conversation took over and this one took back is charged its turns again', async ($, on) => {
   const state: Record<string, unknown> = { title: 'Taken back', members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }
   const { seen, answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: [], text: 'PLAN' }), roster: () => JSON.stringify(state) })
-  on('tool.call', () => ({ result: {} }))
-  on('agent.list', () => ({ value: [] as never }))
+  idleHost(on)
   on('process.run', (_, e) => e.argv[3] === 'attention' ? answer(JSON.stringify({ items: [], members: {} })) : answer(board(e)))
   const clock = mock.clock(on)
   const usage = { model: 'm', input_tokens: 10, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
   const charged = () => seen.commands.filter(c => c.startsWith('account ')).length
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer', usage })
   await clock.advance(2000)
   expect(charged()).toBe(1)
@@ -1024,16 +1014,7 @@ test('M3: handover tool validation, stop prompt, context cap, guard, and pane ha
     roster: () => JSON.stringify(state),
     read: p => { reads.push(p); return undefined },
   })
-  on('tool.call', () => ({ result: {} }))
-  on('agent.list', () => ({
-    value: [
-      { id: 'w1', description: '@w', type: 'swarm:worker', status: 'running' },
-      { id: 'e1', description: '@e', type: 'swarm:explorer', status: 'running' },
-      { id: 'iw1', description: '@iw', type: 'swarm:worker', status: 'running' },
-      { id: 'sw1', description: '@sw', type: 'swarm:worker', status: 'running' },
-      { id: 'v1', description: '@v', type: 'swarm:verifier', status: 'running' },
-    ] as never,
-  }))
+  idleHost(on, agent('w1', 'w'), agent('e1', 'e', 'running', 'explorer'), agent('iw1', 'iw'), agent('sw1', 'sw'), agent('v1', 'v', 'running', 'verifier'))
   // The installed board script, as the hooks run it.
   let script = ''
   on('process.run', (_, e) => {
@@ -1046,8 +1027,7 @@ test('M3: handover tool validation, stop prompt, context cap, guard, and pane ha
     return answer(board(e))
   })
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
   await clock.advance(2000)
 
@@ -1121,11 +1101,7 @@ test('M3: with no handover a stopped member is not asked for dead_ends, and a wo
     e: { role: 'worker', profile: 'explorer', writes: '0', id: 'e1', held: 205_000, last_read_seq: 1 },
   } }
   const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['w'], text: '@w BRIEF' }), roster: () => JSON.stringify(state) })
-  on('tool.call', () => ({ result: {} }))
-  on('agent.list', () => ({ value: [
-    { id: 'w1', description: '@w', type: 'swarm:worker', status: 'running' },
-    { id: 'e1', description: '@e', type: 'swarm:explorer', status: 'running' },
-  ] as never }))
+  idleHost(on, agent('w1', 'w'), agent('e1', 'e', 'running', 'explorer'))
   let input = 0
   on('turn.step', async function* (_, e) {
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const, serverToolUses: [],
@@ -1190,8 +1166,7 @@ test('M4: milestone boundary compaction, spawn deny, --next guard, --raise guard
     roster: () => JSON.stringify(state),
     read: p => p.endsWith('handovers/coordinator-1.json') ? recJson : undefined,
   })
-  on('tool.call', () => ({ result: {} }))
-  on('agent.list', () => ({ value: [] as never }))
+  idleHost(on)
   on('session.usage', () => ({ value: { context: { tokens: 12_345 } } as never }))
   on('session.compact', (_, e) => {
     compactCalls.push(String(e.instructions ?? ''))
@@ -1210,8 +1185,7 @@ test('M4: milestone boundary compaction, spawn deny, --next guard, --raise guard
     return answer(board(e))
   })
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
 
   // Held member spawn denied; --next and --raise denied
@@ -1270,8 +1244,7 @@ test('review remediation: milestone --next/--raise via mcp board & abs bash, gra
   on('tool.call', () => ({ result: {} }))
   on('agent.list', () => ({ value: [{ id: 'agent-wb', type: 'swarm:worker', status: 'idle' }] as never }))
   mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
 
   // 1. bashLimitDenial with milestone_compact='off' allows abs path (was broken by missing await on resolveRunDir)
   state.policy.milestone_compact = 'off'
@@ -1521,8 +1494,7 @@ test('M4: a milestone compaction that ends with the conversation key unreadable 
 test('M4: a boundary compaction owed during a busy turn is dropped when another conversation binds the run', async ($, on) => {
   const { seen, state, compacts } = boundaryRun(on, {})
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   // the coordinator's turn still runs as the poll owes the compaction
   await clock.advance(2000)
   expect(compacts()).toBe(0)
@@ -1583,11 +1555,10 @@ test('M2: wake_on_turn_end=off passes a notification whose status is missing or 
   // the board takes each READY: the turn closes on that write
   on('tool.call', (_, e) => ({ result: { stdout: String((e as { command?: unknown }).command ?? '').includes(' ready ') ? 'posted #2 -> @coordinator\n' : '' } }))
   on('process.run', (_, e) => answer(e.argv[3] === 'attention' ? JSON.stringify({ items: [], members: {}, policy, quiet: null }) : board(e)))
-  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'completed' }] as never }))
+  on('agent.list', () => ({ value: [agent('a1', 'parser', 'completed')] as never }))
   on('fs.write', () => { throw new Error('disk full') })
   mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
   const endOnReady = async (turnId: string) => {
     await $.turn.start({ text: '', turnId, agentId: 'a1' } as never)
@@ -1626,11 +1597,9 @@ test('the header names the candidate ready to accept and offers /swarm-approve o
     if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {}, policy, ready_to_accept: e.argv[2] === older ? 'c-older' : 'c-live' }))
     return answer(e.argv[3] === 'approve' ? `approved ${e.argv.slice(4).join(' ')}\nlanded ${e.argv[5]}: commit 0123456789ab\n` : board(e))
   })
-  on('agent.list', () => ({ value: [] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on)
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect((await ui.find({ type: 'Text', text: READY_LINE }))?.text).toContain('Ready to accept c-live · waiting for you: /swarm-approve accept')
@@ -1653,10 +1622,8 @@ test('a wake claim that runs out with no file changed lets the run be seen idle'
   // the board's own rule: a claim not yet run out keeps the run from being quiet
   const quiet = () => clock.now() / 1000 < until ? null : { key: '1::', waiting_on: ['unreachable'] }
   on('process.run', (_, e) => answer(e.argv[3] === 'attention' ? JSON.stringify({ items: [], members: {}, policy, quiet: quiet() }) : board(e)))
-  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'completed' }] as never }))
-  on('tool.call', () => ({ result: {} }))
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  idleHost(on, agent('a1', 'parser', 'completed'))
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
   for (let i = 0; i < 10; i++) await clock.advance(2000)
   expect(seen.commands.filter(c => c.startsWith('event wake ') && c.includes('"trigger":"idle"')).length).toBe(1)
@@ -1679,8 +1646,7 @@ test('briefed members before any start: no spawn or idle wake until one has star
   on('agent.list', () => ({ value: agents as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
   const wakes = (trigger: string) => seen.commands.filter(c => c.startsWith('event wake ') && c.includes(`"trigger":"${trigger}"`)).length
   for (let i = 0; i < 8; i++) await clock.advance(2000)
@@ -1689,7 +1655,7 @@ test('briefed members before any start: no spawn or idle wake until one has star
   expect(seen.prompts.some(text => text.includes('Members ready to start'))).toBe(false)
   // the user approved and the coordinator started one: the others' starts are owed now
   members.lexer!.id = 'a1'
-  agents = [{ id: 'a1', description: '@lexer', type: 'swarm:worker', status: 'running' }]
+  agents = [agent('a1', 'lexer')]
   for (let i = 0; i < 3; i++) await clock.advance(2000)
   expect(wakes('spawn')).toBe(1)
   expect(seen.prompts.some(text => text.includes('@checker, @parser, @verifier: each has a brief, nothing it waits for, and no agent yet.'))).toBe(true)
@@ -1723,8 +1689,7 @@ test('coordinator edits inside the project are refused during an open run and al
     if (e.argv[3] === 'event' && e.argv[4] === 'refused') refusals.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
     return answer(board(e))
   })
-  on('agent.list', () => ({ value: [{ id: 'a1', description: '@w', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('a1', 'w'))
   const clock = mock.clock(on)
   await settle(clock, $)
   expect((await toolCall($, { tool: 'Edit', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny).toContain('Register a worker')
@@ -1746,8 +1711,7 @@ test('coordinator edit guard resolves relative paths against session cwd rather 
   on('process.run', (_, e) => answer(board(e)))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project/subdir', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($, OWNED, '/project/subdir')
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
   await clock.advance(2000)
   expect((await toolCall($, { tool: 'Edit', file_path: '../src/a.ts', old_string: 'a', new_string: 'b' })).deny).toContain('Register a worker')
@@ -1764,8 +1728,7 @@ test('member Bash writes outside paths= are refused with --ask --needs hint whil
   }
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => lsFiles(e.argv) ?? answer(board(e)))
-  on('agent.list', () => ({ value: [{ id: 'w1', description: '@w', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('w1', 'w'))
   const clock = mock.clock(on)
   await settle(clock, $)
   expect((await toolCall($, { tool: 'Bash', agentId: 'w1', command: 'echo x > src/owned.ts' })).deny).toBeUndefined()
@@ -1905,8 +1868,7 @@ for (const [label, env, denial] of [
     const state = { title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, s: { role: 'worker', id: 's1', paths: 'src', last_read_seq: 1 } } }
     const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
     on('process.run', (_, e) => lsFiles(e.argv) ?? answer(board(e)))
-    on('agent.list', () => ({ value: [{ id: 's1', description: '@s', type: 'swarm:worker', status: 'running' }] as never }))
-    on('tool.call', () => ({ result: {} }))
+    idleHost(on, agent('s1', 's'))
     if (env) mock.env(on, env)
     const clock = mock.clock(on)
     await settle(clock, $)
@@ -1973,8 +1935,7 @@ test('member Bash write guard: a project Git does not hold has no tracked file, 
     if (e.argv[0] !== 'git') return answer(board(e))
     return isGitBroken ? { deny: 'git could not run' } : { value: { exitCode: 128, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  on('agent.list', () => ({ value: [{ id: 'v1', description: '@v', type: 'swarm:verifier', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('v1', 'v', 'running', 'verifier'))
   const clock = mock.clock(on)
   await settle(clock, $)
   const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'v1', command })).deny
@@ -1993,8 +1954,7 @@ test('member Bash write guard: a repository at / that Git failed to read still h
   const state = { title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, v: { role: 'verifier', id: 'v1', last_read_seq: 1 } } }
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state), exists: path => path === '/.git' })
   on('process.run', (_, e) => e.argv[0] === 'git' ? { value: { exitCode: 128, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } : answer(board(e)))
-  on('agent.list', () => ({ value: [{ id: 'v1', description: '@v', type: 'swarm:verifier', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('v1', 'v', 'running', 'verifier'))
   const clock = mock.clock(on)
   await settle(clock, $)
   const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'v1', command })).deny
@@ -2046,8 +2006,7 @@ test('isolated member relative Bash writes resolve against its worktree and syml
   }
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => answer(board(e)))
-  on('agent.list', () => ({ value: [{ id: 'bob-1', description: '@bob', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('bob-1', 'bob'))
   on('fs.stat', (_, e) => e.path === '/tmp/project-link' ? { value: { realPath: '/project' } as never } : { deny: 'unavailable' })
   const clock = mock.clock(on)
   await settle(clock, $)
@@ -2061,8 +2020,7 @@ test('member Bash write guard: a $TMPDIR target is resolved, so a link under it 
   const state = { title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, p: { role: 'worker', id: 'p1', last_read_seq: 1 } } }
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => answer(board(e)))
-  on('agent.list', () => ({ value: [{ id: 'p1', description: '@p', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('p1', 'p'))
   on('fs.stat', (_, e) => e.path === '/tmp/T/link' ? { value: { realPath: '/project' } as never } : { deny: 'unavailable' })
   mock.env(on, { TMPDIR: '/tmp/T' })
   const clock = mock.clock(on)
@@ -2080,8 +2038,7 @@ test('member Bash write guard: a copy into a folder that exists writes the file 
   } }
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => answer(board(e)))
-  on('agent.list', () => ({ value: [{ id: 'p1', description: '@p', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('p1', 'p'))
   let srcKind: string | undefined = 'dir'
   on('fs.stat', (_, e) => {
     if (e.path === '/project/src/mine/link') return { value: { kind: 'dir', realPath: '/project/src/peer' } as never }
@@ -2114,8 +2071,7 @@ test('member Bash write guard: a tree that holds the run folder is refused like 
   const state = { title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, p: { role: 'worker', id: 'p1', last_read_seq: 1 } } }
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => answer(board(e)))
-  on('agent.list', () => ({ value: [{ id: 'p1', description: '@p', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('p1', 'p'))
   const clock = mock.clock(on)
   await settle(clock, $)
   const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'p1', command })).deny
@@ -2158,8 +2114,7 @@ test('isolated member relative Bash writes resolve against its own worktree when
   // the coordinator's shell stands in its own worktree; the run is the project's
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state), cwd: () => '/project/.claude/worktrees/lead', root: () => '/project' })
   on('process.run', (_, e) => answer(board(e)))
-  on('agent.list', () => ({ value: [{ id: 'bob-1', description: '@bob', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('bob-1', 'bob'))
   const clock = mock.clock(on)
   await settle(clock, $)
   expect((await toolCall($, { tool: 'Bash', agentId: 'bob-1', command: 'touch src/bob/b.ts' })).deny).toBeUndefined()
@@ -2325,13 +2280,7 @@ test('a verifier is stopped at 300k whatever context_cap says, told its verdict 
     board: () => posts({ agent: 'coordinator', to: ['v'], text: '@v BRIEF' }),
     roster: () => JSON.stringify(state),
   })
-  on('tool.call', () => ({ result: {} }))
-  on('agent.list', () => ({
-    value: [
-      { id: 'u1', description: '@u', type: 'swarm:verifier', status: 'running' },
-      { id: 'v1', description: '@v', type: 'swarm:verifier', status: 'running' },
-    ] as never,
-  }))
+  idleHost(on, agent('u1', 'u', 'running', 'verifier'), agent('v1', 'v', 'running', 'verifier'))
   const written: string[] = []
   on('process.run', (_, e) => {
     if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {}, policy: state.policy, quiet: null }))
@@ -2342,8 +2291,7 @@ test('a verifier is stopped at 300k whatever context_cap says, told its verdict 
     return answer(board(e))
   })
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
   await clock.advance(2000)
 
@@ -2386,20 +2334,14 @@ test('contextCeiling treats writes=0 non-specialist workers as read-only without
     board: () => posts({ agent: 'coordinator', to: ['rw'], text: '@rw BRIEF' }),
     roster: () => JSON.stringify(state),
   })
-  on('tool.call', () => ({ result: {} }))
-  on('agent.list', () => ({
-    value: [
-      { id: 'rw1', description: '@rw', type: 'swarm:worker', status: 'running' },
-    ] as never,
-  }))
+  idleHost(on, agent('rw1', 'rw'))
   on('process.run', (_, e) => answer(
     e.argv[3] === 'attention'
       ? JSON.stringify({ items: [], members: {}, policy: state.policy, quiet: null })
       : board(e),
   ))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
   await clock.advance(2000)
 
@@ -2430,11 +2372,9 @@ test('forensic #7: idle wake fires when attention quiet transitions from null to
       ? JSON.stringify({ items: [], members: {}, policy, quiet })
       : board(e),
   ))
-  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'idle' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('a1', 'parser', 'idle'))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
   // Poll 1: .verification.lock held -> quiet is null
   await clock.advance(2000)
@@ -2458,7 +2398,7 @@ test('forensic #13: boardCallsRan immediately syncs ownedRoster on milestone and
   }
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => answer(board(e)))
-  on('agent.list', () => ({ value: [{ id: 'wb1', description: '@wb', type: 'swarm:worker', status: 'running' }] as never }))
+  on('agent.list', () => ({ value: [agent('wb1', 'wb')] as never }))
   on('tool.call', (_, e) => {
     const cmd = e.tool === 'Bash' ? String(e.command ?? '') : ''
     if (cmd.includes('milestone --next')) {
@@ -2512,16 +2452,9 @@ test('forensic #14 & #17: isOwedRoutine wakes promptly on ceiling/uncovered READ
       ? JSON.stringify({ items: [], members: { designer: { blocked_on: [] } }, policy, quiet: null })
       : board(e),
   ))
-  on('agent.list', () => ({
-    value: [
-      { id: 'a1', description: '@w1', type: 'swarm:worker', status: 'idle' },
-      { id: 'a2', description: '@w2', type: 'swarm:worker', status: 'running' },
-    ] as never,
-  }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('a1', 'w1', 'idle'), agent('a2', 'w2'))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
   for (let i = 0; i < 6; i++) await clock.advance(2000)
   expect(seen.prompts.length).toBe(1)
@@ -2609,8 +2542,7 @@ test('CodeRabbit #3 & #4: session-scoped increment restoration and timeout fallb
   await rosterGate.held
   // Clear session (bumps sessionEpoch and clears userIncrements), then start a fresh session
   await $.session.end({ sessionId: 's1', reason: 'clear' } as never)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   rosterGate.open()
   await session1Raise
   // New session must NOT have inherited session 1's +500000 increment
@@ -2735,7 +2667,7 @@ test('the coordinator between turns, a member this session lists no agent of, an
   await drivenRun($, on, {
     roster: () => ROSTER_STATE,
     report: () => ({ items: [], members: {} }),
-    agents: [{ id: 'a2', description: '@verifier', type: 'swarm:verifier', status: 'completed' }],
+    agents: [agent('a2', 'verifier', 'completed', 'verifier')],
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'tab-members' })

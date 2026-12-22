@@ -1,5 +1,5 @@
 import { expect, mock, test, type Engine } from 'claude-code/testing'
-import { OWNED, owning, posts, settle, toolCall, type On, type Draft } from './register.fixtures'
+import { agent, drives, idleHost, owning, posts, settle, type On, type Draft } from './register.fixtures'
 
 // A /swarm-kill while the skill's reference files are being read: the load that began before the kill belongs to the
 // conversation the kill closed. The epoch alone cannot tell, since a kill changes no epoch — so the load passed an
@@ -26,14 +26,12 @@ test('a /swarm-kill during the reference load leaves Swarm unoffered and the ski
     for (const member of Object.values(state.members as Record<string, Record<string, string>>)) if (member.role !== 'coordinator') member.killed = '1'
     return answer('killed: 1 member(s) retired, run closed\n@alice alice-1\n')
   })
-  on('agent.list', () => ({ value: [] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on)
   on('session.compact', () => ({ messages: [{ role: 'user', text: 'The summary.', toolUses: [] }] as never }))
   on('command.run', () => ({ text: '' }))
   on('skill.prompt', (_, e) => ({ text: e.text }))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
   const run = (command: string, args: string) => $.command.run({ command, args, origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 80 } })
 
@@ -71,14 +69,12 @@ test('a skill load the kill interrupted while its references were read returns n
     for (const member of Object.values(state.members)) if (member.role !== 'coordinator') member.killed = '1'
     return answer('killed: 1 member(s) retired, run closed\n@alice alice-1\n')
   })
-  on('agent.list', () => ({ value: [] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on)
   on('session.compact', () => ({ messages: [{ role: 'user', text: 'The summary.', toolUses: [] }] as never }))
   on('command.run', () => ({ text: '' }))
   on('skill.prompt', (_, e) => ({ text: e.text }))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
   const run = (command: string, args: string) => $.command.run({ command, args, origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 80 } })
 
@@ -114,8 +110,7 @@ async function marksRun($: Engine, on: On) {
     },
   })
   on('process.run', (_, e) => answer(e.argv[3] === 'attention' ? JSON.stringify({ items: [], members: {} }) : board(e)))
-  on('agent.list', () => ({ value: [{ id: 'a1', description: '@alice', type: 'swarm:worker', status: 'completed' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('a1', 'alice', 'completed'))
   on('command.run', () => ({ text: '' }))
   const host = { isSkipped: true, tokens: 10_000, compactions: 0 }
   on('session.usage', () => ({ value: { context: { tokens: host.tokens }, total: { input: 0, output: 0 } } as never }))

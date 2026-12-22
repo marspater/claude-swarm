@@ -290,8 +290,7 @@ export async function askRun($: Engine, on: On, post: Record<string, unknown>) {
   ] as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
   boardText += `${JSON.stringify({ ...written({ agent: 'inv1', to: ['coordinator'], text: '', ...post }), seq: 2, time: '2026-11-16T14:03:22+0100' })}\n`
   return { seen, clock }
@@ -329,8 +328,7 @@ export async function carriedRun($: Engine, on: On, options: { peek?: () => Prom
   ] as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
   list.push({ agent: 'inv1', to: ['coordinator'], text: 'which parser file?', ask: true })
   return { seen, clock, state, list, marks }
@@ -386,8 +384,7 @@ export async function nearBudget($: Parameters<Extract<Parameters<typeof test>[1
     for await (const chunk of NO_CHUNKS) yield chunk
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const, usage: { model: 'm', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }
   })
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   return fixture
 }
 export const ends = { answer: '', durationMs: 1, isAborted: false, reason: 'answer' } as const
@@ -428,12 +425,24 @@ export async function sharedWriter($: Parameters<Extract<Parameters<typeof test>
   on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
   return async (command: string) => (await toolCall($, { tool: 'Bash', command, agentId: 'alice-1' })).deny
 }
 export const REFUSED = 'Shared-checkout writers'
+
+/** An agent as the host lists it: @NAME's, by its id. */
+export const agent = (id: string, name: string, status = 'running', type = 'worker') => ({ id, description: `@${name}`, type: `swarm:${type}`, status })
+/** The host lists AGENTS, and answers every tool call that reaches it with nothing. */
+export const idleHost = (on: On, ...agents: ReturnType<typeof agent>[]) => {
+  on('agent.list', () => ({ value: agents as never }))
+  on('tool.call', () => ({ result: {} }))
+}
+/** A session in CWD whose conversation drives RUN: its first board command binds it. */
+export const drives = async ($: Engine, run = OWNED, cwd = '/project') => {
+  await $.session.start({ cwd, surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${run}" read coordinator` })
+}
 
 // A conversation that drives no run, in a project whose open run another conversation owns: Swarm stays out of its way.
 export function strangerTo(on: On, agents: unknown[] = [{ id: 'gp1', description: 'Fix the tests', type: 'general-purpose', status: 'running' }]) {
@@ -531,8 +540,7 @@ export function gate() {
   return { wait: () => { reached(); return isOpen }, held, open }
 }
 export const settle = async (clock: Awaited<ReturnType<typeof mock.clock>>, $: Engine) => {
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
   await clock.advance(2000)
 }
@@ -611,8 +619,7 @@ export async function checkRun($: Engine, on: On) {
   on('fs.write', () => ({ value: undefined }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
   const wakes = () => seen.commands.filter(line => line.startsWith('event wake ')).map(line => JSON.parse(line.slice('event wake '.length)) as unknown)
   return { seen, state, list, files, clock, wakes }
@@ -707,8 +714,7 @@ export async function drivenRun($: Engine, on: On, files: {
   on('agent.list', () => ({ value: (files.agents ?? []) as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
   await clock.advance(2000)
   return { seen, clock }
