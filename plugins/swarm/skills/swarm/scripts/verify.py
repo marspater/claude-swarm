@@ -27,7 +27,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import COORDINATOR, FAILING, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, planned, private, readiness, route_of, save, shown, successor, unfenced, withdrawn_in, writes
+from board import COORDINATOR, FAILING, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, planned, private, readiness, route_of, save, shown, successor, withdrawn_in, writes
 
 RUN_CLOSED = "the run is closed"
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
@@ -1411,18 +1411,11 @@ def is_active_verifier(run, verifier):
     return member.get("role") == "verifier" and not member.get("killed")
 
 
-def pass_holds(run, candidate):
+def pass_holds(candidate):
     """Whether CANDIDATE's recorded pass still stands: `verifier_active`, written with the pass, says the verifier was
     on the roster when it gave the verdict, and a retirement after it voids nothing. The field is a presence flag — both
-    writers check the roster under the lock and then write it, so it is never written False. A record written before it
-    existed goes by the roster, as it did then: a verifier retired before its verdict leaves no pass."""
-    by = candidate.get("verified_by")
-    if not by:
-        return False
-    recorded = candidate.get("verifier_active")
-    if recorded is not None:
-        return bool(recorded)
-    return is_active_verifier(run, by)
+    writers check the roster under the lock and then write it, so it is never written False."""
+    return bool(candidate.get("verified_by") and candidate.get("verifier_active"))
 
 
 def exact_holds(candidate):
@@ -1440,7 +1433,7 @@ def pass_claims(run, candidate, verifier):
     "orphan" (the giver left with nobody to take its place) — or "" when it may not. A verifier replaced between its
     test and its verdict would otherwise leave a pass nobody can post: the next one is told nothing needs running, and
     `accept` wants that verdict post."""
-    if not pass_holds(run, candidate):
+    if not pass_holds(candidate):
         return ""
     by, who = candidate.get("verified_by"), verifier.lstrip("@").lower()  # `pass_holds` answered "" without one
     if by.lstrip("@").lower() == who:
@@ -1462,35 +1455,28 @@ def pass_filed(run, candidate):
     past the newest input and the newest rejection, so an obsolete pass is no reason to keep the result from the
     verifier that renews it."""
     by = candidate.get("verified_by")
-    state, posts = load(run, repair=False)
-    cutoff = verdict_cutoff(state, posts, candidate)
-    return any(p["seq"] > cutoff and files_pass(p, state["members"], by, candidate) for p in posts)
+    _, posts = load(run, repair=False)
+    cutoff = verdict_cutoff(posts, candidate)
+    return any(p["seq"] > cutoff and files_pass(p, by, candidate) for p in posts)
 
 
-def files_pass(post, members, verifier, candidate):
+def files_pass(post, verifier, candidate):
     """Whether POST is VERIFIER's verdict filing CANDIDATE's pass, as `accept` reads one: its single matcher, so a pass
     the successor may claim is never one acceptance already has, and the other way round. A verdict action records the
-    candidate and its commit or digest; a post from before 0.4.12 carried them as `VERIFIED <id> <commit or digest>` on
-    its first line."""
-    if post.get("agent") != verifier or verdict_word(post, members) != "VERIFIED":
+    candidate and its commit or digest."""
+    if post.get("agent") != verifier or verdict_word(post) != "VERIFIED":
         return False
     identifier = candidate.get("candidate")
     digest = candidate.get("commit") or candidate.get("digest")
-    if "outcome" in post:
-        return (post.get("candidate"), post.get("digest")) == (identifier, digest)
-    line = f"VERIFIED {identifier} {digest}"
-    return bool(re.search(rf"(?<!\w){re.escape(line)}(?!\w)", post["text"].split("\n")[0]))
+    return (post.get("candidate"), post.get("digest")) == (identifier, digest)
 
 
 def input_seq(value):
-    """The sequence of one recorded input: `[seq, revision]` as `prepare` writes it, or a bare number from a record
-    written before the revision was kept."""
-    if isinstance(value, (list, tuple)) and value and isinstance(value[0], int):
-        return value[0]
-    return value if isinstance(value, int) else 0
+    """The sequence of one recorded input, `[seq, revision]` as `prepare` writes it."""
+    return value[0] if isinstance(value, (list, tuple)) and value and isinstance(value[0], int) else 0
 
 
-def verdict_cutoff(state, posts, candidate):
+def verdict_cutoff(posts, candidate):
     """The sequence a verdict on CANDIDATE must be past for acceptance to read it: the newest of its inputs and the
     newest rejection of it (a verdict naming another candidate counts only when it replaced this one). The inputs are
     `{file: [seq, revision]}` pairs, so each one's own sequence decides; a pair read as no input at all would let an
@@ -1500,7 +1486,7 @@ def verdict_cutoff(state, posts, candidate):
         (
             p["seq"]
             for p in posts
-            if verdict_word(p, state["members"]) in {"NOT PASSED", "NOT VERIFIED"}
+            if verdict_word(p) in {"NOT PASSED", "NOT VERIFIED"}
             and p.get("candidate") in (None, candidate.get("candidate"))  # a late verdict on a candidate this one replaced
         ),
         default=0,
@@ -1513,7 +1499,7 @@ def passing_verifier(run, candidate):
     by = candidate.get("verified_by")
     if not by:
         raise ValueError("no passing verification for this candidate")
-    if not pass_holds(run, candidate):
+    if not pass_holds(candidate):
         raise ValueError("@%s is not an active verifier of this run (retired, or not a verifier): only an active "
                          "verifier's test or verdict passes a candidate" % by.lstrip("@"))
     return by
@@ -3677,7 +3663,7 @@ def test_candidate(run, project, identifier, verifier, timeout_arg=None):
             raise ValueError("this candidate was accepted; prepare a new candidate to test again")
         check_inputs(run, candidate)  # before anything is cleared: a test that cannot run voids nothing
         passed_by = candidate.get("verified_by")
-        if passed_by and passed_by != verifier and pass_holds(run, candidate) and exact_holds(candidate):
+        if passed_by and passed_by != verifier and pass_holds(candidate) and exact_holds(candidate):
             # Every verifier is sent the same candidate. A second test would take the pass from the verifier that
             # earned it before that one has posted its line, which the board then refuses as no longer its own.
             claimed = pass_claims(run, candidate, verifier)
@@ -4788,8 +4774,8 @@ def _accept_locked(run, project, identifier):
     # `files_pass` is the one matcher for the post this takes: `attention` recommends an accept by the same call, so
     # the report and this cannot disagree about which VERIFIED line lands the candidate.
     expected_line = f"VERIFIED {identifier} {candidate.get('commit') or candidate.get('digest')}"
-    cutoff_seq = verdict_cutoff(state, posts, candidate)
-    if not any(p["seq"] > cutoff_seq and files_pass(p, state["members"], verifier, candidate) for p in posts):
+    cutoff_seq = verdict_cutoff(posts, candidate)
+    if not any(p["seq"] > cutoff_seq and files_pass(p, verifier, candidate) for p in posts):
         raise ValueError(f"@{verifier} has not posted {expected_line} on the board")
     guidance = None
     if candidate["mode"] == "isolated":

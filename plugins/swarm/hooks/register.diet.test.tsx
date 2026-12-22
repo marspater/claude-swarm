@@ -1,5 +1,5 @@
 import { expect, mock, test, type Engine } from 'claude-code/testing'
-import { gate, OWNED, owning, posts, settle, toolCall } from './register.fixtures'
+import { gate, OWNED, owning, posts, settle, toolCall, type Draft } from './register.fixtures'
 
 // A run at TOKENS whose board, usage and compaction these tests drive: the coordinator has read the brief, @inv1 is on
 // the team, every peek ends with the `next:` line board.py's attention block ends with, and COMPACT stands in for the
@@ -12,7 +12,7 @@ function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; w
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
   } }
-  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [{ agent: 'coordinator', to: ['inv1'], text: '@inv1 BRIEF' }]
+  const list: Draft[] = [{ agent: 'coordinator', to: ['inv1'], text: '@inv1 BRIEF' }]
   // The pointer `init` moves, which names the run it made, and its roster alone: a read of the `.swarm` folder itself
   // finds none, as on disk. The long-conversation note reads that run's own policy, not the parent's.
   const { seen, answer, board } = owning(on, {

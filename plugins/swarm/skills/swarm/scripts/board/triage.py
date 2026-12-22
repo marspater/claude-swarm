@@ -58,7 +58,7 @@ def attention(state, posts, d=None):
     found = ledger(state, posts)
     for name, failed in repeated(state, posts, found).items():
         # A replacement that has not failed yet carries its predecessor's count and nothing to act on.
-        own = any(p["seq"] == failed[-1] and name in rejected(p, members) for p in posts)
+        own = any(p["seq"] == failed[-1] and name in rejected(p) for p in posts)
         if name in team and own and len(failed) >= REWORK_WARNING:
             step = stronger(state, name)
             items.append({"kind": "rework", "member": name, "seq": failed[-1],
@@ -151,7 +151,7 @@ def attention(state, posts, d=None):
                 items.append({"kind": "blocked", "member": name, "seq": last[-1] if last else 0,
                               "text": "@%s waits for @%s, which %s" % (name, dep, why)})
     def passed(post):  # a partial candidate's pass is not the run's
-        return verdict_word(post, members) == "VERIFIED" and not post.get("partial")
+        return verdict_word(post) == "VERIFIED" and not post.get("partial")
 
     verified = [p for p in posts if passed(p)]
     candidate = None
@@ -222,7 +222,7 @@ def attention(state, posts, d=None):
     # One read of the candidate table: it names both the candidate waiting to be accepted and how it lands, which is
     # what the next line says (a shared candidate is committed after the accept, an isolated one is already in).
     cand_table = table_of(d) if not closed and d is not None else None
-    rta = None if cand_table is None else ready_to_accept(d, posts, members, cand_table)
+    rta = None if cand_table is None else ready_to_accept(d, posts, cand_table)
     coord_seen = (members.get(COORDINATOR) or {}).get("last_read_seq", 0)
     coord_wake = None
     wake_policy = dict(policy, accept=accept_policy(state))  # a started milestone may narrow accept; the report keeps the run's
@@ -328,8 +328,7 @@ def accept_step(report, candidate):
     candidate lands: the user's word first when accepting is theirs and none is recorded for this candidate, since the
     verify would be refused and name no step; then the commit a shared candidate still needs, its work lying in the
     checkout uncommitted until it is made, where an isolated one is in the checkout once accepted. `accept` is the
-    stricter of the run's policy and a started milestone's (see `attention`), and a report written before the mode
-    existed falls back to the run's own wording."""
+    stricter of the run's policy and a started milestone's (see `attention`)."""
     asked = report.get("accept", (report.get("policy") or {}).get("accept"))
     approved = report.get("approved") if isinstance(report.get("approved"), dict) else {}
     if asked == "user" and approved.get("accept") != candidate:

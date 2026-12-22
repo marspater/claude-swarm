@@ -1,7 +1,7 @@
 import type { McpToolInputs } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import { wakeMessage } from './command'
-import { BOARD, BRIEFED, CHECKED, OWNED, PANE, ROSTER, ROSTER_STATE, boundaryRun, checkRun, commandCompactionFixture, drivenRun, economyRun, gate, growPast, handBackRun, hostHandBack, lsFiles, owning, plainHandBack, posts, regrow, settle, toolCall, wakeRun } from './register.fixtures'
+import { BOARD, BRIEFED, CHECKED, OWNED, PANE, ROSTER, ROSTER_STATE, boundaryRun, checkRun, commandCompactionFixture, drivenRun, economyRun, gate, growPast, handBackRun, hostHandBack, lsFiles, owning, plainHandBack, posts, regrow, settle, toolCall, wakeRun, type Draft } from './register.fixtures'
 
 test('a /compact command whose call returns before its compaction event is settled by that event', async ($, on) => {
   const { usage, stages, asked, raise } = commandCompactionFixture(on, $, () => true)
@@ -746,7 +746,7 @@ test('M2: wake_on_turn_end=off drops routine task-notification and passes peer h
       lexer: { role: 'worker', id: 'a2', last_read_seq: 1 },
     },
   }
-  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [
+  const list: Draft[] = [
     { agent: 'coordinator', to: ['parser'], text: '@parser BRIEF', ask: false },
     { agent: 'parser', to: ['coordinator'], text: 'READY\ndone', ask: false, kind: 'ready' },
   ]
@@ -816,7 +816,7 @@ test('M2: spawn wake once per set, idle wake on two consecutive quiet polls, app
       parser: { role: 'worker', last_read_seq: 0 },
     },
   }
-  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [
+  const list: Draft[] = [
     { agent: 'coordinator', to: ['parser'], text: '@parser BRIEF', ask: false },
   ]
   let items: Record<string, unknown>[] = [{ kind: 'unstarted', member: 'parser', seq: 1, text: 'start parser' }]
@@ -1181,7 +1181,7 @@ test('M4: milestone boundary compaction, spawn deny, --next guard, --raise guard
       wb: { role: 'worker', milestone: 'b', milestone_held: '1', last_read_seq: 1 },
     },
   }
-  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [
+  const list: Draft[] = [
     { agent: 'coordinator', to: ['coordinator'], text: 'MILESTONE a accepted', milestone: { name: 'a', stage: 'accepted', next: 'b', landed: '1234567890abcdef', record: 'handovers/coordinator-1.json' } },
   ]
   const compactCalls: string[] = []
@@ -1311,7 +1311,7 @@ test('review remediation: milestone --next/--raise via mcp board & abs bash, gra
 })
 
 test('M2: a pass under a milestone that narrows a preapproved run wakes the coordinator, and an approval post wakes it naming its candidate', async ($, on) => {
-  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [
+  const list: Draft[] = [
     BRIEFED,
     { agent: 'parser', to: ['coordinator'], text: 'VERIFIED c1', ask: false, outcome: 'pass', candidate: 'c1' },
   ]
@@ -2205,9 +2205,9 @@ test('pane visual consistency: uniform member card structure across coordinator 
     },
   })
   const board = [
-    { seq: 1, agent: 'coordinator', to: ['board-fix', 'hooks-cmd'], text: '@board-fix @hooks-cmd BRIEF', time: '2026-12-06T19:00:00+0100' },
-    { seq: 2, agent: 'board-fix', to: ['coordinator'], text: '@coordinator READY\nFixed board.py.', kind: 'ready', time: '2026-12-06T19:01:00+0100' },
-    { seq: 3, agent: 'hooks-cmd', to: ['coordinator'], text: '@coordinator READY\nFixed command.ts.', kind: 'ready', time: '2026-12-06T19:02:00+0100' },
+    { seq: 1, agent: 'coordinator', to: ['board-fix', 'hooks-cmd'], text: '@board-fix @hooks-cmd BRIEF', ask: false, brief: 'board-fix,hooks-cmd', time: '2026-12-06T19:00:00+0100' },
+    { seq: 2, agent: 'board-fix', to: ['coordinator'], text: '@coordinator READY\nFixed board.py.', ask: false, kind: 'ready', time: '2026-12-06T19:01:00+0100' },
+    { seq: 3, agent: 'hooks-cmd', to: ['coordinator'], text: '@coordinator READY\nFixed command.ts.', ask: false, kind: 'ready', time: '2026-12-06T19:02:00+0100' },
   ].map(p => JSON.stringify(p)).join('\n') + '\n'
   on('command.register', (_, spec) => ({ value: { command: spec.name } }))
   on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
@@ -2502,7 +2502,7 @@ test('forensic #14 & #17: isOwedRoutine wakes promptly on ceiling/uncovered READ
   }
   const { seen, answer, board } = owning(on, {
     board: () => [
-      { seq: 1, time: '2026-11-16T14:03:22+0100', agent: 'coordinator', to: ['designer'], text: '@designer BRIEF' },
+      { seq: 1, time: '2026-11-16T14:03:22+0100', agent: 'coordinator', to: ['designer'], text: '@designer BRIEF', ask: false, brief: 'designer' },
       { seq: 2, time: '2026-11-16T14:03:22+0100', agent: 'w1', to: ['coordinator'], kind: 'ready', text: 'READY: part A done', ask: false, uncovered: ['part B'] },
     ].map(post => JSON.stringify(post)).join('\n'),
     roster: () => JSON.stringify(state),

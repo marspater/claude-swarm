@@ -1,7 +1,7 @@
 import type { McpToolInputs } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import { actsAsAnother } from './guard'
-import { BOARD, EVERY_WAKE, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, ledRun, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, swarmCommand, toolCall, type On, type ToolInput } from './register.fixtures'
+import { BOARD, EVERY_WAKE, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, ledRun, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, swarmCommand, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
 
 // The run-folder guard reads the run path as the member typed it: what the shell would expand is refused by name, what a
 // quote or an escape makes literal is the folder's own name, and `$PWD` is the session's own folder only while nothing
@@ -663,8 +663,8 @@ test('a shared-checkout writer is told when HEAD moved during its command, and t
 test('a READY with a commit opens its diff, the run exports to Markdown, and the person posts from the pane in the coordinator\'s name', async ($, on) => {
   const sha = 'c'.repeat(40)
   const lines = [
-    { seq: 1, agent: 'coordinator', to: ['alice'], text: '@alice BRIEF', time: '2026-11-16T14:03:22+0100' },
-    { seq: 2, agent: 'alice', to: ['coordinator'], text: `READY ${sha}\nParser done.`, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha },
+    { seq: 1, agent: 'coordinator', to: ['alice'], text: '@alice BRIEF', ask: false, brief: 'alice', time: '2026-11-16T14:03:22+0100' },
+    { seq: 2, agent: 'alice', to: ['coordinator'], text: `READY ${sha}\nParser done.`, ask: false, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha },
   ].map(line => JSON.stringify(line)).join('\n') + '\n'
   const state = { title: 'Team', members: { coordinator: { role: 'coordinator', last_read_seq: 2 }, alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 } } }
   const { seen, answer, board } = owning(on, { board: () => lines, roster: () => JSON.stringify(state) })
@@ -709,9 +709,9 @@ test('a READY with a commit opens its diff, the run exports to Markdown, and the
 test('a diff that loads after a newer one was asked for does not replace it', async ($, on) => {
   const [slow, fast] = ['a'.repeat(40), 'b'.repeat(40)]
   const lines = [
-    { seq: 1, agent: 'coordinator', to: ['alice'], text: '@alice BRIEF', time: '2026-11-16T14:03:22+0100' },
-    { seq: 2, agent: 'alice', to: ['coordinator'], text: `READY ${slow}\nFirst.`, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: slow },
-    { seq: 3, agent: 'alice', to: ['coordinator'], text: `READY ${fast}\nSecond.`, time: '2026-11-16T14:05:22+0100', kind: 'ready', revision: fast },
+    { seq: 1, agent: 'coordinator', to: ['alice'], text: '@alice BRIEF', ask: false, brief: 'alice', time: '2026-11-16T14:03:22+0100' },
+    { seq: 2, agent: 'alice', to: ['coordinator'], text: `READY ${slow}\nFirst.`, ask: false, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: slow },
+    { seq: 3, agent: 'alice', to: ['coordinator'], text: `READY ${fast}\nSecond.`, ask: false, time: '2026-11-16T14:05:22+0100', kind: 'ready', revision: fast },
   ].map(line => JSON.stringify(line)).join('\n') + '\n'
   const state = { title: 'Team', members: { coordinator: { role: 'coordinator', last_read_seq: 3 }, alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 } } }
   const { answer, board } = owning(on, { board: () => lines, roster: () => JSON.stringify(state) })
@@ -897,7 +897,7 @@ test('S3: a member name that is only "@" is refused rather than read as no name'
 test('S4: a page of the board neither answers nor reminds, and a new run hears nothing owed by the old one', async ($, on) => {
   const TWO = '/project/.swarm/two-20261121-101010'
   const state = { title: 'Team', members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 } } }
-  const list = [{ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }, { agent: 'alice', to: ['coordinator'], text: '@coordinator which file?' }]
+  const list: Draft[] = [{ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }, { agent: 'alice', to: ['coordinator'], text: '@coordinator which file?' }]
   const { answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => {
     const stdout = board(e)
@@ -915,7 +915,7 @@ test('S4: a page of the board neither answers nor reminds, and a new run hears n
   // what the page left out is still owed, and told with the next call
   expect((await toolCall($, { tool: 'Bash', command: 'ls' })).context?.join(' ')).toContain('you have not read it')
 
-  list.push({ agent: 'alice', to: ['coordinator'], text: '@coordinator and another thing' })
+  list.push({ agent: 'alice', to: ['coordinator'], text: '@coordinator and another thing', ask: true })
   await clock.advance(2000)
   const made = await toolCall($, { tool: 'mcp__swarm__board', action: 'init', name: 'two', title: 'Two' })
   expect(made.context?.join(' ')).toContain('A run was made')
@@ -1007,7 +1007,7 @@ test('S7: a browsed run keeps its conversation when the live run goes, and a slo
   const older = '/project/.swarm/older-20261101-090000'
   const [mine, theirs] = ['c'.repeat(40), 'd'.repeat(40)]
   const ready = (agent: string, sha: string) => [
-    { seq: 1, agent: 'coordinator', to: [agent], text: `@${agent} BRIEF`, time: '2026-11-16T14:03:22+0100' },
+    { seq: 1, agent: 'coordinator', to: [agent], text: `@${agent} BRIEF`, ask: false, brief: agent, time: '2026-11-16T14:03:22+0100' },
     { seq: 2, agent, to: ['coordinator'], text: `READY ${sha}\ndone`, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha },
   ].map(line => JSON.stringify(line)).join('\n') + '\n'
   let isGone = false
@@ -1257,9 +1257,9 @@ test('audit: a READY with a base shows the net diff of its own files since it, m
   const sha = 'c'.repeat(40)
   const base = 'b'.repeat(40)
   const lines = [
-    { seq: 1, agent: 'alice', to: ['coordinator'], text: `READY ${sha}\nParser done.`, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha, base },
-    { seq: 2, agent: 'bob', to: ['coordinator'], text: `READY ${sha}\nLexer done.`, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha },
-    { seq: 3, agent: 'carol', to: ['coordinator'], text: `READY ${sha}\nRuns done.`, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha, base: '--output=/tmp/x' },
+    { seq: 1, agent: 'alice', to: ['coordinator'], text: `READY ${sha}\nParser done.`, ask: false, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha, base },
+    { seq: 2, agent: 'bob', to: ['coordinator'], text: `READY ${sha}\nLexer done.`, ask: false, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha },
+    { seq: 3, agent: 'carol', to: ['coordinator'], text: `READY ${sha}\nRuns done.`, ask: false, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha, base: '--output=/tmp/x' },
   ].map(line => JSON.stringify(line)).join('\n') + '\n'
   const state = { title: 'Team', members: { coordinator: { role: 'coordinator', last_read_seq: 3 }, alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 },
     bob: { role: 'worker', id: 'bob-1', last_read_seq: 1 }, carol: { role: 'worker', id: 'carol-1', last_read_seq: 1 } } }
@@ -1302,9 +1302,9 @@ test('audit: a partial pass is labelled as one, a long recipient list opens, the
   const title = 'Normalize every input path, index the article metadata, and verify the release packaging end to end'
   const names = ['parser', 'lexer', 'indexer', 'packager', 'checker']
   const lines = [
-    { seq: 1, agent: 'coordinator', to: names, text: `${names.map(name => `@${name}`).join(' ')} BRIEF\nStart.` },
-    { seq: 2, agent: 'checker', to: ['coordinator'], text: '@coordinator VERIFIED cand-1 abcdef', partial: true, members: ['parser', 'lexer'] },
-    { seq: 3, agent: 'checker', to: ['coordinator'], text: '@coordinator VERIFIED cand-2 abcdef' },
+    { seq: 1, agent: 'coordinator', to: names, text: `${names.map(name => `@${name}`).join(' ')} BRIEF\nStart.`, ask: false, brief: names.join(',') },
+    { seq: 2, agent: 'checker', to: ['coordinator'], text: '@coordinator VERIFIED cand-1 abcdef', ask: false, outcome: 'pass', partial: true, members: ['parser', 'lexer'] },
+    { seq: 3, agent: 'checker', to: ['coordinator'], text: '@coordinator VERIFIED cand-2 abcdef', ask: false, outcome: 'pass' },
   ].map(line => JSON.stringify({ ...line, time: '2026-11-16T14:04:22+0100' })).join('\n') + '\n'
   const state = { title, members: Object.fromEntries([['coordinator', { role: 'coordinator', last_read_seq: 3 }],
     ...names.map(name => [name, { role: name === 'checker' ? 'verifier' : 'worker', last_read_seq: 3 }])]) }
@@ -2224,9 +2224,9 @@ test('review: a roster that could not be read is read again on the next call, so
 test('view diff: a READY\'s except leaves the files those commits brought out of its diff, and an except that is not all full ids is dropped', async ($, on) => {
   const [sha, base, one, two] = ['c', 'b', 'd', 'e'].map(ch => ch.repeat(40)) as [string, string, string, string]
   const lines = [
-    { seq: 1, agent: 'alice', to: ['coordinator'], text: `READY ${sha}\nParser done.`, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha, base, except: [one, two] },
-    { seq: 2, agent: 'bob', to: ['coordinator'], text: `READY ${sha}\nLexer done.`, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha, base, except: [one, '--output=/tmp/x'] },
-    { seq: 3, agent: 'carol', to: ['coordinator'], text: `READY ${sha}\nRuns done.`, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha, except: [one] },
+    { seq: 1, agent: 'alice', to: ['coordinator'], text: `READY ${sha}\nParser done.`, ask: false, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha, base, except: [one, two] },
+    { seq: 2, agent: 'bob', to: ['coordinator'], text: `READY ${sha}\nLexer done.`, ask: false, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha, base, except: [one, '--output=/tmp/x'] },
+    { seq: 3, agent: 'carol', to: ['coordinator'], text: `READY ${sha}\nRuns done.`, ask: false, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha, except: [one] },
   ].map(line => JSON.stringify(line)).join('\n') + '\n'
   const state = { title: 'Team', members: { coordinator: { role: 'coordinator', last_read_seq: 3 }, alice: { role: 'worker', id: 'alice-1', last_read_seq: 1, start: sha },
     bob: { role: 'worker', id: 'bob-1', last_read_seq: 1 }, carol: { role: 'worker', id: 'carol-1', last_read_seq: 1 } } }
@@ -3172,7 +3172,7 @@ test('after its own report, closing words of any length are kept beside the post
 })
 
 for (const hasAgent of [true, false]) test(`the last worker's READY is held while a verifier ${hasAgent ? 'with an agent reviews it' : 'with no agent yet would not'}`, async ($, on) => {
-  const state = { title: 'Review swarm', members: {
+  const state = { title: 'Review swarm', policy: EVERY_WAKE, members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     parser: { role: 'worker', id: 'a1', last_read_seq: 1 },
     checker: { role: 'verifier', ...(hasAgent && { id: 'v1' }), last_read_seq: 1 },
@@ -3843,7 +3843,7 @@ test('A4: deliver sends nothing to a verifier held for a candidate', async ($, o
     },
   }
   const { answer, board } = owning(on, {
-    board: () => [{ seq: 1, time: '2026-11-16T14:03:22+0100', agent: 'coordinator', to: ['v'], text: '@v a note about the seam' }]
+    board: () => [{ seq: 1, time: '2026-11-16T14:03:22+0100', agent: 'coordinator', to: ['v'], text: '@v a note about the seam', ask: false }]
       .map(post => JSON.stringify(post)).join('\n'),
     roster: () => JSON.stringify(state),
   })

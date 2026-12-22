@@ -725,7 +725,7 @@ export type Roster = Record<
     paused?: string
     /** The context its last model step read, as the board keeps it across a restart of the hooks. */
     held?: number
-    /** How many replacements back it is: 0 for a member started under its own name, and for a roster from before 0.8.0. */
+    /** How many replacements back it is: 0 for a member started under its own name. */
     generation?: number
     /** The UTC epoch second of its last charged step: a wake over the cache's TTL after it reads its context cold. */
     last_step_at?: number
@@ -772,17 +772,17 @@ export type Report = {
     /** Read-only, past the context ceiling, its report on the board: the board wakes it no more. */
     heavy?: boolean
   }>
-  /** Each name's posts, and each member's unread mentions, over the whole journal. Absent from an older board. */
+  /** Each name's posts, and each member's unread mentions, over the whole journal. */
   sent?: Record<string, number>
   unread?: Record<string, number>
-  /** Each member's last report over the whole journal, and every edge's count there. Absent from an older board. */
+  /** Each member's last report over the whole journal, and every edge's count there. */
   reported?: Record<string, { seq: number; word: string; partial: boolean; members: string[] }>
   edges?: Record<string, number>
   /** The last post `reported` and `edges` count. */
   through?: number
-  /** The current unaccepted candidate's detached checks, unchecked as the board wrote them (see `checkOf`). Absent from an older board. */
+  /** The current unaccepted candidate's detached checks, unchecked as the board wrote them (see `checkOf`). */
   check?: unknown
-  /** Open per-worker READY gates, as `attention --json` reports them. Absent from an older board. */
+  /** Open per-worker READY gates, as `attention --json` reports them. */
   gates?: unknown
   policy?: Policy
   ready_to_accept?: string | null
@@ -791,7 +791,7 @@ export type Report = {
   coordinator_wake?: { seq: number; trigger: string } | null
   quiet?: { key: string; waiting_on: string[] } | null
   closed_by?: string | null
-  /** The last candidate landed and nothing is asked of anyone since: the run waits for a follow-up or its close. Absent from an older board. */
+  /** The last candidate landed and nothing is asked of anyone since: the run waits for a follow-up or its close. */
   resting?: boolean
 }
 
@@ -882,7 +882,7 @@ export function statusOf(
 const fullCommit = (id: unknown): id is string => typeof id === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id)
 const names = (list: unknown) => Array.isArray(list) ? list.filter((name): name is string => typeof name === 'string').map(clean) : undefined
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
-type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'handback' | 'brief' | 'addressed' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'milestone'
+type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'handback' | 'brief' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'milestone'
 const isOutcome = (value: unknown): value is VerdictOutcome => typeof value === 'string' && Object.hasOwn(OUTCOME_WORDS, value)
 const isPostKind = (value: unknown): value is PostKind => typeof value === 'string' && Object.hasOwn(KIND_WORDS, value)
 const isRuling = (value: unknown): value is Ruling => RULINGS.some(ruling => ruling === value)
@@ -896,7 +896,7 @@ const isAnswer = (value: unknown): value is FindingAnswer =>
  * the wake rules decide on the rest (a verdict's outcome, a post's `ask`), never on its words.
  */
 export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields> {
-  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, mode, answers, declares, ask, re, uncovered, handback, brief, addressed, check, route, gate, needs, granted, approval, notice, owes_prepare, milestone } = post
+  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, mode, answers, declares, ask, re, uncovered, handback, brief, check, route, gate, needs, granted, approval, notice, owes_prepare, milestone } = post
   const kept: Pick<Post, KeptFields> = {}
   if (fullCommit(revision)) kept.revision = revision
   if (fullCommit(base)) {
@@ -941,8 +941,6 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
   if (left) kept.uncovered = left
   if (handback === true) kept.handback = true
   if (typeof brief === 'string' && brief) kept.brief = clean(brief)
-  const assigned = names(addressed)
-  if (assigned) kept.addressed = assigned
   const checked = checkOf(check)
   if (checked) kept.check = { candidate: checked.candidate, token: checked.token, state: checked.state }
   if (typeof route === 'string' && route) kept.route = clean(route)
@@ -970,18 +968,16 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
 
 /**
  * What a member's post reports, as a closed run's roster names its last report; undefined for none. The board's fields
- * first: a verdict's outcome (read by verdictOf), a report post's kind; a plain post of 0.4.12 on (it has `ask`) is no
- * report, whatever its first word. Legacy: a post with no `ask`, an older board's, is read by its first word. board.py's
- * `journal_view` labels it alike (tests/parity.json `report`).
+ * alone: a verdict's outcome (read by verdictOf), a report post's kind; any other post is no report, whatever its first
+ * word. board.py's `journal_view` labels it alike (tests/parity.json `report`).
  */
-export function reportOf(post: Pick<Post, 'text' | 'partial' | 'members' | 'outcome' | 'kind' | 'ask'>): ReturnType<typeof verdictOf> {
-  if ((post.ask !== undefined && !post.kind && !post.outcome) || post.kind === 'grant') return undefined
+export function reportOf(post: Pick<Post, 'text' | 'partial' | 'members' | 'outcome' | 'kind'>): ReturnType<typeof verdictOf> {
+  if ((!post.kind && !post.outcome) || post.kind === 'grant') return undefined
   // Typed whole for verdictOf, which reads only these fields of a post.
-  const kind = verdictOf((post.kind && !post.outcome ? { ...post, text: KIND_WORDS[post.kind] } : post) as Post)
-  return kind?.label === 'BRIEF' ? undefined : kind
+  return verdictOf((post.kind && !post.outcome ? { ...post, text: KIND_WORDS[post.kind] } : post) as Post)
 }
 
-export function parsePosts(board: string, roster: Roster): Post[] {
+export function parsePosts(board: string): Post[] {
   const posts: Post[] = []
   for (const line of board.split('\n')) {
     if (line.trim() === '') continue
@@ -990,10 +986,8 @@ export function parsePosts(board: string, roster: Roster): Post[] {
       if (!post || !Number.isSafeInteger(post.seq) || post.seq <= (posts.at(-1)?.seq ?? 0) ||
           typeof post.agent !== 'string' || typeof post.text !== 'string' || typeof post.time !== 'string' ||
           (post.to !== undefined && (!Array.isArray(post.to) || post.to.some(name => typeof name !== 'string')))) continue
-      // board.py records the recipients; a board written before it did is read by its mentions
-      const to =
-        post.to ?? targets(post.text, roster, post.agent).filter(name => name !== post.agent)
-      posts.push({ seq: post.seq, ...postFields(post), agent: clean(post.agent), time: clean(post.time), text: clean(post.text), to: to.map(clean) })
+      // Its recipients are those the board recorded: a post with none reaches nobody, whatever names its text holds.
+      posts.push({ seq: post.seq, ...postFields(post), agent: clean(post.agent), time: clean(post.time), text: clean(post.text), to: (post.to ?? []).map(clean) })
     } catch {
       // a line still being written; the next poll reads it whole
     }
@@ -1022,7 +1016,7 @@ export function parse(
   } & BudgetState
   // A roster cut short or edited by hand still draws what it holds: an entry that is no object is left out.
   const roster: Roster = Object.fromEntries(entriesOf(state.members).filter(([, member]) => member && typeof member === 'object'))
-  const posts = parsePosts(board, roster)
+  const posts = parsePosts(board)
   const activity = new Map<string, { sent: number; unread: number }>()
   const counts = (name: string) => {
     let member = activity.get(name)
@@ -1037,27 +1031,28 @@ export function parse(
   const heard = new Map<string, number>()
   // The last report each member made, for a closed run's roster.
   const reported = new Map<string, string>()
-  const noteReport = (name: string, post: Pick<Post, 'seq' | 'text' | 'partial' | 'members' | 'outcome' | 'kind' | 'subject' | 'ask'>) => {
-    // A post the coordinator wrote about another member (a confirmed finding's READY, an assignment's REVISE) is no
-    // report of its writer's.
-    if (post.subject !== undefined && post.subject !== name) return
-    const kind = reportOf(post)
+  const noteReport = (name: string, seq: number, kind: ReturnType<typeof verdictOf>) => {
     if (!kind) return
     const covered = kind.covered?.length ? ` of ${kind.covered.map(one => `@${one}`).join(', ')}` : ''
-    reported.set(name, `${LAST_REPORT} ${kind.label}${covered} (#${post.seq})`)
+    reported.set(name, `${LAST_REPORT} ${kind.label}${covered} (#${seq})`)
   }
   // Read off the board's tail alone, a report before it is the board's to name. Seen in a test: a 4.2 MB journal left
   // an early READY "No outcome recorded".
   if ((posts[0]?.seq ?? 1) > 1) {
     for (const [name, last] of entriesOf(report?.reported)) {
-      // One the tail holds, or newer than it, is read off the tail itself.
-      if (last && typeof last.word === 'string' && Number(last.seq) < (posts[0]?.seq ?? 1)) noteReport(clean(name), { seq: Number(last.seq), text: last.word, ...(last.partial === true ? { partial: true as const } : {}), members: Array.isArray(last.members) ? last.members.map(String) : [] })
+      // One the tail holds, or newer than it, is read off the tail itself. `word` is the board's own label, no post's text.
+      if (last && typeof last.word === 'string' && Number(last.seq) < (posts[0]?.seq ?? 1)) {
+        // Typed whole for verdictOf, which reads only these fields of a post.
+        noteReport(clean(name), Number(last.seq), verdictOf({ text: last.word, ...(last.partial === true && { partial: true }), members: Array.isArray(last.members) ? last.members.map(String) : [] } as Post))
+      }
     }
   }
   for (const post of posts) {
     counts(post.agent).sent++
     said.set(post.agent, post.seq)
-    noteReport(post.agent, post)
+    // A post the coordinator wrote about another member (a confirmed finding's READY, an assignment's REVISE) is no
+    // report of its writer's.
+    if (post.subject === undefined || post.subject === post.agent) noteReport(post.agent, post.seq, reportOf(post))
     for (const name of post.to) {
       heard.set(name, post.seq)
       if (post.seq > (memberNamed(roster, name)?.last_read_seq ?? Infinity)) counts(name).unread++
@@ -1150,7 +1145,7 @@ export function parse(
     total: Math.max(posts.length, posts.at(-1)?.seq ?? 0),
     earlierEdges: earlierEdgesOf(posts, kept, report?.edges, report?.through),
     members,
-    // Unread posts that owe the coordinator no turn are nothing to act on. An older board does not say: they stay.
+    // Unread posts that owe the coordinator no turn are nothing to act on.
     attention: [...(report?.items ?? []).filter(item => item.kind !== UNREAD_ITEM || report?.coordinator_wake !== null), ...zombieAttention],
     budget: budgetOf(state),
     ...(budgetBound(state) > budgetOf(state) ? { budgetEnvelope: budgetBound(state) } : {}),

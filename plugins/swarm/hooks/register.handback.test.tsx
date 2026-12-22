@@ -1,6 +1,6 @@
 import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { wakeMessage } from './command'
-import { BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, askRun, auditEngine, carriedRun, compactCommand, demoPane, drivenRun, economyRun, ends, gate, growPast, killCommand, killable, owning, plainHandBack, posts, quietRun, regrow, settle, toolCall, type On, type ToolInput } from './register.fixtures'
+import { BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, askRun, auditEngine, carriedRun, compactCommand, demoPane, drivenRun, economyRun, ends, gate, growPast, killCommand, killable, owning, plainHandBack, posts, quietRun, regrow, settle, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
 
 test('#5: isolated writer cannot edit main checkout, empty cwd falls back to activeDir, and isUnrecorded resume preserves isolated', async ($, on) => {
   let cwdValue = '/project'
@@ -1081,7 +1081,7 @@ test('CR3-7: tailed board does not filter out unaddressed specialist with depend
   }
   // Tailed board starting at seq 10 (builder's earlier READY at seq 5 was before the tail)
   let tailedBoard = [
-    JSON.stringify({ seq: 10, agent: 'coordinator', to: ['arch', 'scout'], text: '@arch @scout check', time: '2026-11-16T14:03:22+0100' }),
+    JSON.stringify({ seq: 10, agent: 'coordinator', to: ['arch', 'scout'], text: '@arch @scout check', ask: false, time: '2026-11-16T14:03:22+0100' }),
   ].join('\n') + '\n'
   let attentionFailed = true
   let statSize = 5_000_000
@@ -1125,7 +1125,7 @@ test('CR3-7: tailed board does not filter out unaddressed specialist with depend
   // Once attention --json recovers on retry with blocked_on: [], arch IS included even on a tailed board
   attentionFailed = false
   statSize += 100
-  tailedBoard += JSON.stringify({ seq: 11, agent: 'coordinator', to: ['arch', 'scout'], text: '@arch @scout update', time: '2026-11-16T14:04:00+0100' }) + '\n'
+  tailedBoard += JSON.stringify({ seq: 11, agent: 'coordinator', to: ['arch', 'scout'], text: '@arch @scout update', ask: false, time: '2026-11-16T14:04:00+0100' }) + '\n'
   await clock.advance(12_000)
   const recoveredPrompt = seen.prompts.findLast(p => p.includes('Delivering board mentions'))
   expect(recoveredPrompt).toBeDefined()
@@ -1354,7 +1354,7 @@ test('a delayed retirement read cannot mark a replacement run’s member retired
 
 test('UI audit regressions: compact 12x12 statusDot, Widget !isClosed guard, budget-paused/zombie Needs attention grouping, and disabled Expand @all when !hasBroadcast', async ($, on) => {
   let isClosed = false
-  let board = JSON.stringify({ seq: 1, agent: 'coordinator', to: ['worker'], text: '@worker BRIEF\nStart work.', time: '2026-11-16T14:03:22+0100' }) + '\n'
+  let board = JSON.stringify({ seq: 1, agent: 'coordinator', to: ['worker'], text: '@worker BRIEF\nStart work.', ask: false, brief: 'worker', time: '2026-11-16T14:03:22+0100' }) + '\n'
   const rosterOf = () => JSON.stringify({
     title: 'Audit UI',
     ...(isClosed ? { closed: true } : {}),
@@ -1414,7 +1414,7 @@ test('UI audit regressions: compact 12x12 statusDot, Widget !isClosed guard, bud
   await term.unmount()
 
   // Once an @all post arrives, Expand @all becomes an interactive Button
-  board += JSON.stringify({ seq: 2, agent: 'coordinator', to: ['worker'], text: '@all checkpoint', time: '2026-11-16T14:03:25+0100' }) + '\n'
+  board += JSON.stringify({ seq: 2, agent: 'coordinator', to: ['worker'], text: '@all checkpoint', ask: false, time: '2026-11-16T14:03:25+0100' }) + '\n'
   await clock.advance(2000)
   expect(await ui.find({ type: 'Button', key: 'expand-all' })).toBeDefined()
   await ui.unmount()
@@ -1444,8 +1444,8 @@ test('Bugs 3, 4, 10 & UX layout: pane-close, openBoard reopen preserving state, 
     },
   }
   const board = [
-    { seq: 1, agent: 'coordinator', to: ['parser'], text: '@parser BRIEF\nStart.', time: '2026-11-16T14:03:22+0100' },
-    { seq: 2, agent: 'parser', to: ['coordinator'], text: '@coordinator READY\nDone.', time: '2026-11-16T14:03:23+0100' },
+    { seq: 1, agent: 'coordinator', to: ['parser'], text: '@parser BRIEF\nStart.', ask: false, brief: 'parser', time: '2026-11-16T14:03:22+0100' },
+    { seq: 2, agent: 'parser', to: ['coordinator'], text: '@coordinator READY\nDone.', ask: false, kind: 'ready', time: '2026-11-16T14:03:23+0100' },
   ].map(p => JSON.stringify(p)).join('\n') + '\n'
 
   on('command.register', (_, spec) => ({ value: { command: spec.name } }))
@@ -1597,7 +1597,7 @@ test('TS audit regressions (#1, #2, #7, #12, #13, #16, #17, Task 5): board limit
   let advisorSetting: string | undefined = 'opus'
   let activeRun = RUN_A
   let stateA: Record<string, unknown> = {
-    title: 'Run A',
+    title: 'Run A', policy: EVERY_WAKE,
     limits: { budget: '1000000', opus: 'none' },
     usage: { tokens: {}, detail: {} },
     members: {
@@ -1613,12 +1613,12 @@ test('TS audit regressions (#1, #2, #7, #12, #13, #16, #17, Task 5): board limit
     members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, b1: { role: 'worker', id: 'b1', last_read_seq: 0 } },
   }
   let boardA = [
-    { seq: 2, agent: 'coordinator', to: ['w1', 'w2', 'w3'], text: '@w1 @w2 @w3 BRIEF\nWork.', time: '2026-11-25T10:00:00Z' },
-    { seq: 3, agent: 'w3', to: ['coordinator'], text: 'READY\nDone, per @coordinator #1 and `@coordinator`.', time: '2026-11-25T10:00:01Z', revision: 'a'.repeat(40) },
+    { seq: 2, agent: 'coordinator', to: ['w1', 'w2', 'w3'], text: '@w1 @w2 @w3 BRIEF\nWork.', ask: false, brief: 'w1,w2,w3', time: '2026-11-25T10:00:00Z' },
+    { seq: 3, agent: 'w3', to: ['coordinator'], text: 'READY\nDone, per @coordinator #1 and `@coordinator`.', ask: false, kind: 'ready', time: '2026-11-25T10:00:01Z', revision: 'a'.repeat(40) },
   ].map(p => JSON.stringify(p)).join('\n') + '\n'
-  const earlierPostA = JSON.stringify({ seq: 1, agent: 'coordinator', to: ['w3'], text: '@w3 EARLIER BRIEF', time: '2026-11-25T09:59:00Z' })
+  const earlierPostA = JSON.stringify({ seq: 1, agent: 'coordinator', to: ['w3'], text: '@w3 EARLIER BRIEF', ask: false, time: '2026-11-25T09:59:00Z' })
   const boardB = [
-    { seq: 1, agent: 'coordinator', to: ['b1'], text: '@b1 BRIEF\nRun B.', time: '2026-11-25T11:00:00Z' },
+    { seq: 1, agent: 'coordinator', to: ['b1'], text: '@b1 BRIEF\nRun B.', ask: false, brief: 'b1', time: '2026-11-25T11:00:00Z' },
   ].map(p => JSON.stringify(p)).join('\n') + '\n'
   const mdDiff = `diff --git a/README.md b/README.md\n+\`\`\`ts\n+${'const line = 1\n'.repeat(1200)}`
 
@@ -2967,7 +2967,7 @@ test('a poll while the run\'s compaction is under way says nothing more of it', 
 
 test('a long conversation is compacted before any member starts once each has its own brief on the board, and not on a shared one', async ($, on) => {
   // the seam post names @inv1 among others: it is no brief of its own
-  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [{ agent: 'coordinator', to: ['inv1'], text: '@inv1 @inv2 the seam', ask: false, brief: 'inv1,inv2' }]
+  const list: Draft[] = [{ agent: 'coordinator', to: ['inv1'], text: '@inv1 @inv2 the seam', ask: false, brief: 'inv1,inv2' }]
   const { usage, stages } = economyRun(on, () => list)
   on('session.compact', () => ({ messages: [{ role: 'user', text: 'The summary.', toolUses: [] }] as never }))
   const clock = mock.clock(on)
@@ -3481,7 +3481,7 @@ test('a wake carries the unread posts and marks them read once its prompt is tak
     inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
     inv2: { role: 'worker', profile: 'investigator', id: 'inv2-1', last_read_seq: 1 },
   } }
-  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [{ agent: 'coordinator', to: ['inv1', 'inv2'], text: '@inv1 @inv2 BRIEF' }]
+  const list: Draft[] = [{ agent: 'coordinator', to: ['inv1', 'inv2'], text: '@inv1 @inv2 BRIEF' }]
   // peeks, prompts and marks in the order they happened
   const order: string[] = []
   const { seen, answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state), submit: () => {
@@ -3748,7 +3748,7 @@ test('a sync is work: closing words after a report and a sync are heard, and a t
 test('a READY whose file list the host cut short shows no diff as if whole, and says the list is incomplete', async ($, on) => {
   const sha = 'c'.repeat(40)
   const base = 'b'.repeat(40)
-  const lines = `${JSON.stringify({ seq: 1, agent: 'alice', to: ['coordinator'], text: `READY ${sha}\nParser done.`, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha, base })}\n`
+  const lines = `${JSON.stringify({ seq: 1, agent: 'alice', to: ['coordinator'], text: `READY ${sha}\nParser done.`, ask: false, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha, base })}\n`
   const state = { title: 'Team', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 } } }
   const { seen, answer, board } = owning(on, { board: () => lines, roster: () => JSON.stringify(state) })
   const git: string[] = []

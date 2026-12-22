@@ -96,34 +96,6 @@ def fail(d, name, rejects, *defects, ok=True, **fields):
     return verdict(d, name, "fail", ok=ok, rejects=list(rejects), **({"findings": findings} if findings else {}), **fields)
 
 
-def legacy(d):
-    """D's board as a run before 0.4.12 wrote it: no post carries `ask` or `re`, so the board reads its wording."""
-    path = os.path.join(d, "board.jsonl")
-    with open(path, encoding="utf-8") as f:
-        posts = [json.loads(line) for line in f if line.strip()]
-    with open(path, "w", encoding="utf-8") as f:
-        for post in posts:
-            post.pop("ask", None)
-            post.pop("re", None)
-            f.write(json.dumps(post) + "\n")
-    return d
-
-
-def as_0412(d, addressed):
-    """D's board as 0.4.12 wrote it: every post has `ask`, and a brief records whom its first line assigned
-    (ADDRESSED, by seq) in `addressed` instead of a `brief` field."""
-    path = os.path.join(d, "board.jsonl")
-    with open(path, encoding="utf-8") as f:
-        posts = [json.loads(line) for line in f if line.strip()]
-    with open(path, "w", encoding="utf-8") as f:
-        for post in posts:
-            post.pop("brief", None)
-            if post["seq"] in addressed:
-                post["addressed"] = addressed[post["seq"]]
-            f.write(json.dumps(post) + "\n")
-    return d
-
-
 def questions(d):
     """The seqs of the open questions attention lists."""
     return [i["seq"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "question"]
@@ -825,11 +797,6 @@ def audit(name):
     run(team, "member", "judge", "role=verifier")
     view = json.loads(run(team, "attention", "--json"))["members"]["judge"]
     assert (view["model"], view["effort"]) == ("sonnet", "medium")
-    # Legacy, a post from before 0.4.12 read by its wording: a question mark in code, a URL or an optional type asks nothing
-    run(team, "post", "base", "@other see `a?.b` and https://example.invalid/?q=1 where retries?: number")
-    assert "question" not in kinds(legacy(team))
-    run(team, "post", "base", "@other does `a?.b` hold?")
-    assert "question" in kinds(legacy(team))
     # an investigator withdrawing a finding nobody confirmed wakes no verifier
     run(team, "member", "probe", "profile=investigator", "writes=0")
     run(team, "ready", "probe", stdin="a first idea")
@@ -1236,7 +1203,8 @@ class BoardRegressions(unittest.TestCase):
                        "inputs": {"exp": [1, None], "inv": [3, None]}, "digest": "deadbeef",
                        "verified_by": "v", "accepted": True}, f)
         with open(os.path.join(d, "board.jsonl"), "a", encoding="utf-8") as f:
-            f.write(json.dumps({"seq": 4, "agent": "v", "text": "@coordinator VERIFIED abc deadbeef",
+            f.write(json.dumps({"seq": 4, "agent": "v", "text": "@coordinator VERIFIED abc deadbeef", "ask": False,
+                                "outcome": "pass", "candidate": "abc", "digest": "deadbeef",
                                 "time": "2026-01-01T00:00:00+0000", "to": ["coordinator"]}) + "\n")
         run(d, "revise", "exp", "missed a file")
         stale = [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "stale"]
@@ -1535,19 +1503,6 @@ class BoardRegressions(unittest.TestCase):
         run(d, "close")
         rep = json.loads(run(d, "attention", "--json"))
         assert not rep["members"]["w"]["unreachable"] and rep["members"]["w"]["blocked_on"] == []
-
-    def test_quoted_and_question_regex_edge_cases(self):
-        d = self.init_run()
-        run(d, "member", "other")
-        run(d, "member", "asker")
-        # Legacy: posts from before 0.4.12, read by their wording.
-        run(d, "post", "asker", "@other see `a?.b` and https://example.invalid/?q=1 where retries?: number")
-        assert not questions(legacy(d))
-        run(d, "post", "asker", "@other did you check http://localhost:8080?")
-        assert questions(legacy(d)) == [2]
-        run(d, "post", "other", "@asker re #2: yes")
-        run(d, "post", "asker", stdin="@other should we use A?\nOption A : yes")
-        assert questions(legacy(d)) == [4]  # #2 is answered, so the later one stands alone
 
     def test_resume_after_not_passed_and_worker_told_ended(self):
         d = self.init_run()
@@ -1880,34 +1835,6 @@ class BoardRegressions(unittest.TestCase):
         run(d, "replace", "x", "y")
         assert "yours to answer: #%s." % seq in run(d, "show", "y")
 
-    def test_replace_carries_shared_briefs_above_the_own_one(self):
-        d = self.init_run()
-        for name in ("parser", "lexer", "currency"):
-            run(d, "member", name)
-        run(d, "post", "coordinator", stdin="@parser @currency BRIEF\nShared: the money type")
-        run(d, "post", "coordinator", stdin="@parser BRIEF\nOwns: the parser")
-        run(d, "post", "coordinator", stdin="@lexer BRIEF\nOwns: the lexer")
-        run(d, "post", "coordinator", stdin="@lexer @currency BRIEF\nShared: the token stream")
-        legacy(d)  # Legacy: a brief shared by several members is a post from before 0.4.12, read by its wording
-        run(d, "replace", "parser", "parser-2")
-        brief = run(d, "show", "parser-2")
-        assert brief.index("Shared brief #1: Shared: the money type") < brief.index("Owns: the parser"), brief
-        # a shared brief posted after the own one does not take its place
-        run(d, "replace", "lexer", "lexer-2")
-        brief = run(d, "show", "lexer-2")
-        assert "Shared brief #4: Shared: the token stream" in brief and "Owns: the lexer" in brief, brief
-        run(d, "replace", "currency", "currency-2")
-        brief = run(d, "show", "currency-2")
-        assert brief.index("Shared brief #1:") < brief.index("Shared brief #4:") and "had no brief" not in brief, brief
-        assert brief.count("the token stream") == 1, brief  # a shared brief does not also stand in as the own one
-        # the successor inherits the group, yet a brief to a group of one stays that member's own
-        run(d, "member", "solo", "group=crew")
-        run(d, "post", "coordinator", stdin="@crew BRIEF\nOwns: the crew work")
-        legacy(d)
-        run(d, "replace", "solo", "solo-2")
-        brief = run(d, "show", "solo-2")
-        assert "Shared brief" not in brief and "Owns: the crew work" in brief, brief
-
     def test_ready_wakes_a_dependent_once_it_can_start(self):
         d = self.init_run()
         for name, extra in (("alpha", []), ("beta", []), ("joiner", ["depends=alpha,beta"]),
@@ -2045,30 +1972,6 @@ class BoardRegressions(unittest.TestCase):
         out = run(d, "read", "v")
         assert "w1 detail" in out and "w2 detail" in out, out
         assert run(d, "read", "v") == "no new posts\n"
-
-    def test_a_bare_number_or_a_lone_citation_settles_a_question(self):
-        d = self.init_run()
-        for name in ("api", "parser", "other"):
-            run(d, "member", name)
-
-        def asked():  # Legacy: posts from before 0.4.12, read by their wording
-            return questions(legacy(d))
-
-        def seq(out):
-            return int(re.search(r"#(\d+)", out).group(1))
-
-        q = seq(run(d, "post", "parser", "@api which port?"))
-        run(d, "post", "api", "@parser Thanks #%d, 8080" % q)
-        assert asked() == []
-        q = seq(run(d, "post", "parser", "@api which host?"))
-        assert "-> nobody" in run(d, "post", "api", "re #%d: localhost" % q)  # settles, and wakes nobody
-        assert asked() == []
-        # a bare number from anyone who was not asked cites nothing, the asker's included
-        q = seq(run(d, "post", "parser", "@api which user?"))
-        run(d, "post", "parser", "@other we wait on #%d" % q)
-        run(d, "post", "other", "@parser see #%d" % q)
-        run(d, "post", "api", "@parser started")
-        assert asked() == [q]
 
     def test_only_a_cited_reply_settles_a_question(self):
         d = self.init_run()
@@ -2506,23 +2409,10 @@ class BoardRegressions(unittest.TestCase):
         assert "remove 1 worktree(s)" in done and "Git does not know it" not in done, done
         assert not os.path.exists(tree)
 
-    def test_f14_code_and_urls_neither_cite_nor_ask_nor_fuse(self):
+    def test_a_mention_in_code_or_a_fence_reaches_nobody_and_one_after_it_does(self):
         d = self.init_run()
         run(d, "member", "a")
         run(d, "member", "b")
-        # Legacy: posts from before 0.4.12, read by their wording.
-        run(d, "post", "a", "@b which parser do we keep?")
-        run(d, "post", "b", "@a the regex one, as `re #1` in the notes says")  # the code cites nothing
-        assert self.items(legacy(d), "question")
-        run(d, "post", "b", "@a re #1: the regex one")
-        assert not self.items(legacy(d), "question")
-        for text in ("@b are you sure??", "@b should we use A? (Option A : yes)"):
-            seq = int(re.search(r"#(\d+)", run(d, "post", "a", text)).group(1))
-            assert [item["member"] for item in self.items(legacy(d), "question")] == ["b"], text
-            run(d, "post", "b", "@a re #%d yes" % seq)
-        for text in ("@b it is a ?? b", "@b the type is name?: T, read as a?.b", "@b it is c ? a : b"):
-            run(d, "post", "a", text)
-            assert not self.items(legacy(d), "question"), text
         assert "-> @b" in run(d, "post", "a", "see foo`x`@b")  # the span is a gap, not glue that makes an email of it
         assert "nobody" in run(d, "post", "a", "````\n```\n@b\n```\n````")
         assert "nobody" in run(d, "post", "a", "~~~\n@b\n~~~")
@@ -2890,7 +2780,7 @@ class BoardRegressions(unittest.TestCase):
         assert "@probe" not in run(d, "wake")
         assert [i["member"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "heavy"] == ["scout", "probe"]
 
-    def test_a_hand_back_is_its_field_and_only_a_legacy_post_is_read_by_its_heading(self):
+    def test_a_hand_back_is_its_field_and_no_heading_makes_one(self):
         sys.path.insert(0, os.path.dirname(BOARD))
         import board  # noqa: E402
         d = self.init_run()
@@ -2904,8 +2794,8 @@ class BoardRegressions(unittest.TestCase):
         members = {"scout": {"ceiling": "1"}}
         assert board.own_report("scout", [plain]) is None and board.open_gaps(members, [plain]) == [("scout", None)]
         assert board.own_report("scout", [plain, marked]) == marked and board.open_gaps(members, [marked, plain]) == [("scout", 2)]
-        legacy = {key: plain[key] for key in ("seq", "agent", "text", "to")}  # written before 0.4.12: no `ask`
-        assert board.own_report("scout", [legacy]) == legacy and board.open_gaps(members, [legacy]) == [("scout", 1)]
+        bare = {key: plain[key] for key in ("seq", "agent", "text", "to")}  # no `ask` either: still no hand-back
+        assert board.own_report("scout", [bare]) is None and board.open_gaps(members, [bare]) == [("scout", None)]
         # the flag is post's alone
         run(d, "member", "w")
         for cmd in ("ready", "revise"):
@@ -4176,39 +4066,25 @@ class BoardRegressions(unittest.TestCase):
         sys.path.insert(0, os.path.dirname(BOARD))
         import board  # noqa: E402
         members = {"coordinator": {"role": "coordinator"}, "a": {"role": "worker"}, "b": {"role": "worker"}, "v": {"role": "verifier"}}
-        posts = [{"seq": 1, "agent": "v", "text": "@a @b NOT PASSED: both", "to": ["a", "b"], "candidate": "c1"},
-                 {"seq": 2, "agent": "v", "text": "@coordinator VERIFIED c2 x", "to": ["coordinator"], "partial": True, "members": ["a"]}]
+        posts = [{"seq": 1, "agent": "v", "text": "@a @b NOT PASSED: both", "to": ["a", "b"], "outcome": "fail",
+                  "rejects": ["a", "b"], "candidate": "c1"},
+                 {"seq": 2, "agent": "v", "text": "@coordinator VERIFIED c2 x", "to": ["coordinator"], "outcome": "pass",
+                  "partial": True, "members": ["a"]}]
         assert board.rework({"members": members}, posts) == {"b": [1]}
         posts[1].pop("partial")
         assert board.rework({"members": members}, posts) == {}
 
     # The audit of 0.3.46.
 
-    def test_question_check_is_linear_in_a_run_of_spaces(self):
+    def test_the_shell_order_patterns_are_linear_in_a_run_of_spaces(self):
         sys.path.insert(0, os.path.dirname(BOARD))
         import board  # noqa: E402
         start = time.monotonic()
-        assert board.QUESTION.search("a ?" + " " * 3000 + "b")  # seconds under a pattern that backtracks
         assert not board.SHELL_SPAN.search(": `git log " + " " * 30000 + "x")  # an unclosed span of blanks
         assert not board.SHELL_WITH.search("with `git log " + " " * 30000 + "x")
-        assert board.asks("takes Int?" + " " * 3000 + "b")  # so is the optional type's lookahead
-        # and the clause each optional type is read in: one long clause, many types, a long lead of blanks and mentions
-        assert not board.asks(" " * 3000 + "@a " * 3000 + "it takes Int? and " * 30000 + "@" + "b" * 3000 + "x")
         assert time.monotonic() - start < 1
 
     # The review of the uncommitted change on 0.3.50.
-
-    def test_an_optional_type_in_a_question_still_asks(self):
-        d = self.init_run()
-        run(d, "member", "w", "id=agent-w")
-        run(d, "post", "w", "@coordinator May I edit ListView? and its tests too.")
-        run(d, "post", "w", "@coordinator May I edit ListView? is it outside my paths")
-        run(d, "post", "w", "@coordinator Fixed. It returns Date? in both cases")
-        # a dot inside a path ends no clause
-        run(d, "post", "w", "@coordinator Can I make src/config.ts return Config? or nil on lookup failure")
-        run(d, "post", "w", "@coordinator The return value is Config? or nil")
-        qs = questions(legacy(d))  # Legacy: posts from before 0.4.12, read by their wording
-        assert qs == [1, 2, 4], qs
 
     def test_a_brief_orders_no_command_from_a_member_without_a_shell(self):
         d = self.init_run()
@@ -4266,17 +4142,6 @@ class BoardRegressions(unittest.TestCase):
                                 "lists what changed.", "git log")):
             code, _, err = engine.board(d, "post", "coordinator", "--brief=probe", stdin=brief)
             assert code == 1 and "@probe has no shell" in err and command in err, (brief, err)
-
-    def test_a_question_quoted_whole_asks_nothing(self):
-        d = self.init_run()
-        run(d, "member", "w")
-        # Legacy: posts from before 0.4.12, read by their wording.
-        run(d, "post", "w", stdin='@coordinator interim. Scenario: the verifier posts "@w does parse() handle CRLF?" and gets no answer.')
-        assert not questions(legacy(d))
-        run(d, "post", "w", stdin='@coordinator Should I use "strict"? The alternative is "loose".')  # the mark stands outside both spans
-        assert questions(legacy(d)) == [2]
-        run(d, "post", "w", stdin='@coordinator should I use "strict" or "loose"?')
-        assert questions(legacy(d)) == [2, 3]
 
     def test_a_verifier_with_reviews_hears_each_named_ready_as_it_arrives(self):
         def unstarted(d):
@@ -4381,63 +4246,6 @@ class BoardRegressions(unittest.TestCase):
         w = saved(d)["members"]["w"]
         assert "delivered" not in w and w["clipped"] == [1], w
         assert "a is done" not in run(d, "read", "w", "--max-bytes=256")
-
-    def test_replace_classifies_briefs_by_who_they_reached(self):
-        d = self.init_run()
-        run(d, "member", "parser", "group=money")
-        run(d, "member", "currency", "group=money")
-        run(d, "member", "solo", "group=crew")
-        run(d, "post", "coordinator", stdin="@money BRIEF\nShared: the money type")
-        run(d, "post", "coordinator", stdin="@parser BRIEF\nOwns: the parser")
-        run(d, "post", "coordinator", stdin="@crew BRIEF\nOwns: the crew work")
-        run(d, "member", "parser", "group=-")  # no longer in the group the shared brief reached
-        run(d, "member", "currency", "group=crew")  # in a group whose brief reached only @solo
-        legacy(d)  # Legacy: posts from before 0.4.12, read by their wording
-        run(d, "replace", "parser", "parser-2")
-        brief = run(d, "show", "parser-2")
-        assert "Shared brief #1: Shared: the money type" in brief and "Owns: the parser" in brief, brief
-        run(d, "replace", "solo", "solo-2")
-        brief = run(d, "show", "solo-2")
-        assert "Shared brief" not in brief, brief
-        assert "Owns: the crew work" in brief, brief
-
-    def test_replace_reads_whom_a_brief_assigned_when_it_was_posted(self):
-        d = self.init_run()
-        run(d, "member", "parser", "group=money")
-        run(d, "member", "currency", "group=money")
-        run(d, "member", "lexer")
-        run(d, "post", "coordinator", stdin="@money BRIEF\nShared: the money type, which @parser leads")
-        run(d, "post", "coordinator", stdin="@lexer BRIEF\nOwns: the lexer; ask @parser about tokens")
-        as_0412(d, {1: ["parser", "currency"], 2: ["lexer"]})  # as a 0.4.12 run recorded them
-        run(d, "member", "parser", "group=-")
-        run(d, "replace", "parser", "parser-2")
-        brief = run(d, "show", "parser-2")
-        # the shared brief reached it as an addressee; the lexer's only names it, which assigns nothing
-        assert "Shared brief #1: Shared: the money type" in brief and "Owns: the lexer" not in brief, brief
-        run(d, "replace", "lexer", "lexer-2")
-        assert "Owns: the lexer" in run(d, "show", "lexer-2")
-
-    def test_a_run_written_by_0_4_12_keeps_its_briefs(self):
-        d = self.init_run()
-        run(d, "member", "a")
-        run(d, "member", "b")
-        run(d, "member", "v", "role=verifier")
-        run(d, "post", "coordinator", stdin="@v BRIEF\nTest the parser")
-        run(d, "post", "coordinator", stdin="@a @b BRIEF\nShared: the seam")
-        run(d, "post", "coordinator", stdin="@a BRIEF\nOwns: the parser")
-        as_0412(d, {1: ["v"], 2: ["a", "b"], 3: ["a"]})
-        unstarted = lambda: [i["member"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "unstarted"]
-        assert "v" not in unstarted()
-        run(d, "post", "coordinator", stdin="@v please test @a's piece early")  # a request after its 0.4.12 brief
-        assert "v" in unstarted()
-        run(d, "replace", "a", "a-2")
-        brief = run(d, "show", "a-2")
-        assert brief.index("Shared brief #2: Shared: the seam") < brief.index("Owns: the parser"), brief
-        run(d, "replace", "b", "b-2")
-        brief = run(d, "show", "b-2")
-        assert "Shared brief #2: Shared: the seam" in brief, brief
-        assert "Owns: the parser" not in brief, brief
-        assert brief.count("the seam") == 1, brief  # a shared brief does not also stand in as the own one
 
     def test_a_shared_brief_names_each_member_once_and_reaches_them(self):
         d = self.init_run()
@@ -4952,15 +4760,7 @@ class BoardRegressions(unittest.TestCase):
         post = json.loads(run(d, "show", "--post=2", "--json"))
         assert post["re"] == [1] and post["ask"] is False, post
 
-    def test_a_citation_after_re_colon_answers_only_that_question(self):
-        d = self.init_run()
-        run(d, "member", "a")
-        run(d, "member", "b")
-        run(d, "post", "a", "@b which parser?")
-        run(d, "post", "a", "@b which printer?")
-        run(d, "post", "b", "@a re: #1 the regex one. The build number was #2.")
-        assert [item["seq"] for item in self.items(legacy(d), "question")] == [2]  # Legacy: read by its wording
-        # Now: the field alone says which, whatever the text cites.
+    def test_the_re_field_says_which_question_is_answered_whatever_the_text_cites(self):
         d = self.init_run()
         run(d, "member", "a")
         run(d, "member", "b")
@@ -5020,13 +4820,12 @@ class BoardRegressions(unittest.TestCase):
         assert board.unquoted("see http://a" + "." * 20000 + " ok") == "see  " + "." * 20000 + " ok"
         assert time.monotonic() - started < 2
 
-    def test_a_long_unbroken_token_is_read_for_questions_in_linear_time(self):
+    def test_a_long_unbroken_token_is_unquoted_in_linear_time(self):
         # Quadratic before: 12,000 characters took 0.1 s, so this took most of a minute.
         sys.path.insert(0, os.path.dirname(BOARD))
         import board  # noqa: E402
         started = time.monotonic()
         assert board.unquoted("x" * 300_000 + " is that so?").endswith(" is that so?")
-        assert board.asks("x" * 300_000 + " is that so?")
         assert time.monotonic() - started < 2
 
     def test_a_route_map_too_large_for_the_pane_is_left_out_of_the_report(self):
@@ -5292,15 +5091,15 @@ class BoardRegressions(unittest.TestCase):
         assert report["reported"] == {"art": {"seq": 2, "word": "READY", "partial": False, "members": []}}, report["reported"]
         assert report["edges"] == {"coordinator>art": 1, "art>coordinator": 1, "art>@all": 1, "art>coordinator>all": 1}, report["edges"]
 
-    def test_journal_view_labels_a_report_by_its_fields_before_its_words(self):
+    def test_journal_view_labels_a_report_by_its_fields_alone(self):
         sys.path.insert(0, os.path.dirname(BOARD))
         import board  # noqa: E402
         def last(*posts):
             return board.journal_view([dict(seq=i + 1, agent="a", to=[], **p) for i, p in enumerate(posts)])["reported"]
         assert last({"text": "BRIEF nothing", "kind": "ready"})["a"]["word"] == "READY"
         assert last({"text": "READY x", "kind": "revise", "subject": "b"}) == {}  # about another member: nobody's report
-        assert last({"text": "REVISE the parser"})["a"]["word"] == "REVISE"  # legacy: neither field, first word
-        assert last({"text": "FINDING: the lexer drops tabs", "ask": False}) == {}  # a plain post of 0.4.12 on: no report
+        assert last({"text": "REVISE the parser"}) == {}  # neither field: its first word reports nothing
+        assert last({"text": "FINDING: the lexer drops tabs", "ask": False}) == {}
 
     def test_a_post_with_ask_is_read_by_its_fields_alone_in_the_ledger_and_the_debug_log(self):
         sys.path.insert(0, os.path.dirname(BOARD))
@@ -5385,7 +5184,7 @@ class BoardRegressions(unittest.TestCase):
         refused = subprocess.run([sys.executable, VERIFY, "run", "project", "no-such-action"], capture_output=True, text=True).stderr
         for action in vectors["decided_actions"]["verify"]:
             assert "'%s'" % action in refused, (action, refused)
-        for case in vectors["brief"]:  # a post with `ask` is a brief by its field alone; an older one by its BRIEF heading
+        for case in vectors["brief"]:  # a post is a brief by its field alone
             assert ",".join(board.briefed(case["post"])) == case["expect"], case
         for case in vectors["report"]:  # a member's last report, as the pane's noteReport (hooks/roster.ts reportOf) labels it
             word = board.journal_view([dict(case["post"], to=[])])["reported"].get(case["post"]["agent"], {}).get("word", "")
@@ -5416,8 +5215,6 @@ class BoardRegressions(unittest.TestCase):
             assert board.targets(case["text"], case["members"], sender=case["sender"]) == case["expect"], case
         for case in vectors["quoted"]:
             assert board.unquoted(case["text"]) == case["expect"], case
-        for case in vectors["question"]:
-            assert board.asks(case["text"]) == case["expect"], case
         for case in vectors["kind"]:
             word = board.REPORT_WORD.match(case["text"])
             assert (word[1] if word else "") == case["expect"], case
@@ -5594,10 +5391,9 @@ class BoardRegressions(unittest.TestCase):
         assert ready() == {"second"}
         sys.path.insert(0, os.path.dirname(BOARD))
         import board  # noqa: E402
-        members = {"v": {"role": "verifier"}, "a": {"role": "worker"}}
-        legacy = {"seq": 1, "agent": "v", "text": "NOT PASSED: broken", "to": ["a"]}
-        assert board.rejected(legacy, members) == ["a"]  # a post from before the field is worked out as it was
-        assert board.rejected(dict(legacy, rejects=[]), members) == []  # a recorded empty answer stands
+        worded = {"seq": 1, "agent": "v", "text": "NOT PASSED: broken", "to": ["a"]}
+        assert board.rejected(worded) == []  # the field alone names whom a verdict rejects
+        assert board.rejected(dict(worded, rejects=["a"])) == ["a"]
 
     def test_ready_records_the_base_the_pane_diffs_from(self):
         project, commit = self.git_project()
@@ -5673,13 +5469,12 @@ class BoardRegressions(unittest.TestCase):
         kept = dict(post, revision=full, base=full, **{"except": [full]})
         assert board.is_post(kept) and kept["except"] == [full], kept
         assert not board.is_post(dict(post, seq="1")) and not board.is_post(dict(post, to="w"))
-        # rejects is read only as a list of names; anything else falls back to who the verdict reaches
-        members = {"v": {"role": "verifier"}, "w": {"role": "worker"}, "x": {"role": "worker"}}
+        # rejects is read only as a list of names; anything else names nobody
         verdict = {"seq": 2, "agent": "v", "text": "@w NOT PASSED: tabs", "time": "t", "to": ["w"]}
-        assert board.rejected(dict(verdict, rejects=[]), members) == []
-        assert board.rejected(dict(verdict, rejects=["x"]), members) == ["x"]
+        assert board.rejected(dict(verdict, rejects=[])) == []
+        assert board.rejected(dict(verdict, rejects=["x"])) == ["x"]
         for odd in ("w", None, [1], {"w": 1}):
-            assert board.rejected(dict(verdict, rejects=odd), members) == ["w"], odd
+            assert board.rejected(dict(verdict, rejects=odd)) == [], odd
 
     def slow_git(self) -> "SlowGit":
         """A run whose git takes its time over the trial merge `ready` runs and the merge `sync` makes, as a large
@@ -6099,7 +5894,7 @@ class BoardRegressions(unittest.TestCase):
 
 class FindingLedger(unittest.TestCase):
     """A verifier's defects get ids from the board, the worker answers each, and only the verifier's verdict closes one.
-    Every decision reads the verdict's and the READY's fields; an older run's prose posts stay readable."""
+    Every decision reads the verdict's and the READY's fields."""
 
     def _run(self):
         temp = tempfile.TemporaryDirectory()
@@ -6362,14 +6157,10 @@ class FindingLedger(unittest.TestCase):
     def test_a_partial_pass_still_covers_the_findings_its_worker_hands_to_a_successor(self):
         members = {"coordinator": {"role": "coordinator"}, "w": {"role": "worker", "killed": "1", "replaced_by": "w2"},
                    "w2": {"role": "worker"}, "v": {"role": "verifier"}}
-        posts = [{"seq": 1, "agent": "v", "text": "@w NOT PASSED [F1]. The key is dropped.", "to": ["w"], "rejects": ["w"],
-                  "findings": ["F1"], "candidate": "c1"},
+        posts = [{"seq": 1, "agent": "v", "text": "@w NOT PASSED", "to": ["w"], "rejects": ["w"], "findings": ["F1"], "candidate": "c1",
+                  "outcome": "fail", "raised": [{"id": "F1", "evidence": "The key is dropped."}], "rulings": {}},
                  {"seq": 2, "agent": "v", "text": "@coordinator VERIFIED c2", "to": ["coordinator"], "rules": True,
-                  "partial": True, "members": ["w"]}]
-        assert not self._board().ledger({"members": members}, posts)["F1"]["open"]
-        # The same with the verdict action's fields.
-        posts = [{**posts[0], "outcome": "fail", "raised": [{"id": "F1", "evidence": "The key is dropped."}], "rulings": {}},
-                 {**posts[1], "outcome": "pass", "rulings": {}}]
+                  "outcome": "pass", "partial": True, "members": ["w"], "rulings": {}}]
         assert not self._board().ledger({"members": members}, posts)["F1"]["open"]
 
     def test_a_successor_inherits_the_findings_and_a_retired_member_takes_them_along(self):
@@ -6461,44 +6252,18 @@ class FindingLedger(unittest.TestCase):
         # A candidate nobody prepared is refused outright.
         assert "no candidate" in self._refused(d, "verdict", "v", stdin=json.dumps({"outcome": "blocked", "candidate": "nope"}))
 
-    def test_an_older_runs_prose_verdicts_and_answers_stay_readable(self):
-        """Posts written before the verdict action carry no outcome and no answers: the ledger reads them as written,
-        and a new verdict and READY take them up by id."""
-        d = self._run()
-        legacy = [{"seq": 2, "agent": "v", "text": "@w NOT PASSED\n- F1: the retry sends two fetches\n- F2: the key is raw",
-                   "time": "2026-01-01T00:00:00+0000", "to": ["w"], "rejects": ["w"], "findings": ["F1", "F2"]},
-                  {"seq": 3, "agent": "w", "text": "READY\nF1: fixed — retry.py:4\nF2: disputed — api.py:42", "kind": "ready",
-                   "time": "2026-01-01T00:00:00+0000", "to": ["coordinator", "v"]},
-                  {"seq": 4, "agent": "v", "text": "@w NOT PASSED [F2]. The job path skips api.py:42.\nF1: resolved",
-                   "time": "2026-01-01T00:00:00+0000", "to": ["w"], "rejects": ["w"], "rules": True}]
-        with open(os.path.join(d, "board.jsonl"), "a", encoding="utf-8") as f:
-            f.write("".join(json.dumps(post) + "\n" for post in legacy))
-        found = self._board().ledger(saved(d), self._read(d))
-        assert (found["F1"]["open"], found["F2"]["open"], found["F2"]["text"]) == (False, True, "The job path skips api.py:42."), found
-        assert [i["member"] for i in self._items(d) if i["kind"] == "dispute"] == ["w"], self._items(d)
-        # The new forms take the old ids up: a READY answers F2 by its field, and a verdict closes it.
-        assert "unanswered: F2 (The job path skips api.py:42.)" in self._refused(d, "ready", "w")
-        run(d, "ready", "w", answers(F2=("fixed", "jobs.py:9 normalises too")), stdin="fixed")
-        assert "recorded" not in verdict(d, "v", "blocked", rulings={"F2": "resolved"})
-        assert not [f for f in self._board().ledger(saved(d), self._read(d)).values() if f["open"]]
-
     def test_the_answer_and_ruling_rules_read_the_shapes_they_were_written_for(self):
         board = self._board()
         assert board.rulings_in("F9999: resolved\nF10000: open") == {"F9999": "resolved", "F10000": "open"}
-        assert board.answers_in("F10000: fixed — a.py:1", {"F10000"}) == {"F10000": ("fixed", "a.py:1")}
         assert board.rulings_in("F1: resolved\n- [F2] closed — test passes\nF3: verified the bug still reproduces\n"
                                 "F4: resolved\nwe think F4: still open\nF5 score is low\nprev-F6: resolved") == {
             "F1": "resolved", "F2": "resolved", "F4": "open"}
-        assert board.answers_in("F1: fixed — a.py:3 F2: disputed - t.py:9 asserts it\n[F3] — fixed\nF4: fixed: b.py\n"
-                                "F4: disputed: no\nF7: fixed — x", {"F1", "F2", "F3", "F4"}) == {
-            "F1": ("fixed", "a.py:3"), "F2": ("disputed", "t.py:9 asserts it")}
-        # A READY with the answers field is read by it alone; one without, as it was written.
+        # A READY's answers and a verdict's word are its fields, whatever its text says.
         fields = {"text": "READY\nF1: disputed — words", "answers": {"F1": {"status": "fixed", "evidence": "a.py:1"}}}
         assert board.answers_of(fields, {"F1"}) == {"F1": ("fixed", "a.py:1")}
-        assert board.answers_of({"text": "READY\nF1: disputed — words"}, {"F1"}) == {"F1": ("disputed", "words")}
-        assert board.verdict_word({"text": "@w NOT PASSED", "outcome": "pass"}, {}) == "VERIFIED"
-        assert board.verdict_word({"agent": "v", "text": "@w NOT PASSED"}, {"v": {"role": "verifier"}}) == "NOT PASSED"
-        assert board.verdict_word({"agent": "c", "text": "@w NOT PASSED"}, {"c": {"role": "coordinator"}}) is None
+        assert board.answers_of({"text": "READY\nF1: disputed — words"}, {"F1"}) == {}
+        assert board.verdict_word({"text": "@w NOT PASSED", "outcome": "pass"}) == "VERIFIED"
+        assert board.verdict_word({"agent": "v", "text": "@w NOT PASSED"}) is None
 
     def test_fenced_ignores_single_line_backtick_spans_and_deep_indents(self):
         board = self._board()
@@ -7326,13 +7091,6 @@ class EngineRegressions(unittest.TestCase):
         post = json.loads(run(d, "show", "--post=3", "--json"))
         assert post["rejects"] == ["w"], post
         run(d, "ready", "adv", stdin="updated advice")
-        # Even a legacy post recording a consultant in rejects never blocks its ready.
-        board_path = os.path.join(d, "board.jsonl")
-        with open(board_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"seq": 5, "agent": "v", "text": "@adv NOT PASSED [F2]: legacy",
-                                "time": "2026-01-01T00:00:00+0000", "to": ["adv"],
-                                "rejects": ["adv"], "findings": ["F2"]}) + "\n")
-        run(d, "ready", "adv", stdin="still unblocked")
 
     def test_read_max_bytes_defers_new_posts_and_omits_star_on_routine_ready(self):
         d, _ = self._fresh()
@@ -7736,35 +7494,6 @@ class EngineRegressions(unittest.TestCase):
             summary = f.read()
         assert "no longer an active verifier" not in summary, summary
         assert "passed, verified by @v" in summary, summary
-
-    def test_a_pass_recorded_before_verifier_active_voids_when_its_verifier_retires(self):
-        """A record written before the field existed is read the old way, as the roster has it: a verifier retired
-        before it posted its verdict leaves no pass the board takes."""
-        verify_script = os.path.join(os.path.dirname(BOARD), "verify.py")
-        d, proj = self._fresh()
-        run(d, "member", "w")
-        run(d, "member", "v", "role=verifier")
-        run(d, "ready", "w", stdin="done")
-        cand = json.loads(subprocess.run([sys.executable, verify_script, d, proj, "prepare", "shared", "--check", "true"],
-                                         check=True, capture_output=True, text=True).stdout)["candidate"]
-        line = subprocess.run([sys.executable, verify_script, d, proj, "test", cand, "v"],
-                              check=True, capture_output=True, text=True).stdout.splitlines()[-1]
-        verdict(d, "v", "pass", candidate=line.split()[1])
-        old = table(d)
-        del old["verifier_active"]  # as a board before 0.8.0 wrote it
-        put_table(d, old)
-
-        def stale():
-            return [i["text"] for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "stale"]
-        assert stale() == []  # its verifier is still active, and the roster is the answer
-        run(d, "member", "v", "killed=1")
-        assert len(stale()) == 1, stale()
-        assert "@v, who passed it, is no longer an active verifier" in stale()[0], stale()
-        # `export` judges the pass through stale_pass, not the kept answer attention reads
-        os.remove(os.path.join(d, ".stale-pass.json"))
-        with open(run(d, "export").strip(), encoding="utf-8") as f:
-            summary = f.read()
-        assert "now stale: @v, who passed it, is no longer an active verifier" in summary, summary
 
     def test_historical_verifier_verdicts_survive_role_change_in_attention_and_resume(self):
         verify_script = os.path.join(os.path.dirname(BOARD), "verify.py")
@@ -10843,21 +10572,19 @@ class M2BoardTests(unittest.TestCase):
         # The real record keeps {file: [seq, revision]}: the boundary is the sequence inside the pair, and reading the
         # pair as no input at all would put it at 0, letting an accept through before the READY that asked for it.
         record["inputs"] = {name: [10, value[1]] for name, value in record["inputs"].items()}
-        members = {"v": {"role": "verifier"}}
 
         def verdict_at(seq, outcome="pass"):
             return {"seq": seq, "agent": "v", "text": "x", "outcome": outcome, "candidate": cand, "digest": record.get("digest")}
 
         assert verify.input_seq([10, None]) == 10
-        assert verify.input_seq(9) == 9  # a record written before the revision was kept
         assert verify.input_seq("junk") == 0
-        assert verify.verdict_cutoff({"members": members}, [verdict_at(9)], record) == 10
+        assert verify.verdict_cutoff([verdict_at(9)], record) == 10
         # The two maxima stay independent: a rejection after the newest input wins over it.
-        assert verify.verdict_cutoff({"members": members}, [verdict_at(12, "fail")], record) == 12
+        assert verify.verdict_cutoff([verdict_at(12, "fail")], record) == 12
         # And the pass the cutoff admits is the one `files_pass` takes: nothing past 10 at seq 9, one at seq 11.
-        cutoff = verify.verdict_cutoff({"members": members}, [verdict_at(9)], record)
-        assert not any(post["seq"] > cutoff and verify.files_pass(post, members, "v", record) for post in [verdict_at(9)])
-        assert any(post["seq"] > cutoff and verify.files_pass(post, members, "v", record) for post in [verdict_at(11)])
+        cutoff = verify.verdict_cutoff([verdict_at(9)], record)
+        assert not any(post["seq"] > cutoff and verify.files_pass(post, "v", record) for post in [verdict_at(9)])
+        assert any(post["seq"] > cutoff and verify.files_pass(post, "v", record) for post in [verdict_at(11)])
 
     def test_approve_accept_lands_for_the_user_and_is_refused_otherwise(self):
         d, cand = self._passed_shared("detached_checks=off accept=user")
@@ -11349,12 +11076,6 @@ class M3BoardTests(unittest.TestCase):
         board.record_suppressed(long_run, [(seq, "one-owner") for seq in range(201, 251)], seen=200)
         with open(os.path.join(long_run, board.SUPPRESSED_FILE), encoding="utf-8") as f:
             assert json.load(f) == {"keys": sorted("%d:one-owner" % seq for seq in range(201, 251))}
-        # A ledger an older run wrote, a list of keys, is read as the keys it holds.
-        legacy = run_folder()
-        with open(os.path.join(legacy, board.SUPPRESSED_FILE), "w", encoding="utf-8") as f:
-            json.dump(["1:owned-fail", "9:ready-successor"], f)
-        board.record_suppressed(legacy, [(5, "owned-fail"), (10, "owned-fail")])
-        assert seqs_written(legacy) == [5, 10]
 
     def test_accept_step_names_the_user_while_accepting_is_theirs(self):
         next_action = board_module().next_action
@@ -11391,7 +11112,7 @@ class M3BoardTests(unittest.TestCase):
         for cause in ("integration", "seam", "design", "spec-miss", "infra"):
             shared = dict(owned, raised=[{"id": "F1", "cause": cause}])
             assert not board.fail_owned(shared, True, True), cause
-        # A finding recorded before causes existed cannot be read as a rejected worker's own work.
+        # A finding with no cause cannot be read as a rejected worker's own work.
         legacy = dict(owned, raised=[{"id": "F1"}])
         assert not board.fail_owned(legacy, True, True), legacy
         # And whatever the cause, a dispute is a decision.

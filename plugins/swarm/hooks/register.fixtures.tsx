@@ -1,6 +1,8 @@
 // What the register*.test.tsx files share: fixtures, helpers and their types. Not a test file itself.
 import type { AgentLoop, ToolCallEnvelope, ToolCallReserved, ToolCallResult } from 'claude-code'
 import { mock, test, type Engine } from 'claude-code/testing'
+import { HANDBACK_POST } from './handback'
+import { OUTCOME_WORDS, KIND_WORDS, hasQuestion, kindOf } from './text'
 
 // `$.tool.call`, its input checked per tool as the engine's own overloads check it. Those overloads (ToolCallArgs)
 // relate every declared tool to every other: with the session's MCP tools declared, as `plugin validate` declares
@@ -48,11 +50,11 @@ export const PANE = {
 
 export const BOARD =
   [
-    { seq: 1, agent: 'coordinator', text: '@parser BRIEF\nOwns: date.ts' },
-    { seq: 2, agent: 'parser', text: '@verifier date.ts is ready' },
+    { seq: 1, agent: 'coordinator', to: ['parser'], text: '@parser BRIEF\nOwns: date.ts', brief: 'parser' },
+    { seq: 2, agent: 'parser', to: ['verifier'], text: '@verifier date.ts is ready' },
     { seq: 3, agent: 'verifier', to: ['parser'], text: '@parser line 4 fails, cc a@b.com\nDetails for the next pass.' },
   ]
-    .map(post => JSON.stringify({ ...post, time: '2026-11-16T14:03:22+0100' }))
+    .map(post => JSON.stringify({ ...post, ask: false, time: '2026-11-16T14:03:22+0100' }))
     .join('\n') + '\n{"seq": 4, "agent": "par'
 
 export const ROSTER = JSON.stringify({
@@ -131,8 +133,25 @@ export function lsFiles(argv: readonly string[], tracked: readonly string[] = []
 /** A run that wakes its coordinator on every READY, turn end and note, closes by itself and keeps no handover records. */
 export const EVERY_WAKE = { wake_on_ready: 'on', wake_on_turn_end: 'on', wake_on_note: 'on', close: 'coordinator', handover: 'off' } as const
 
-export const posts = (...list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[]) =>
-  list.map((post, index) => JSON.stringify({ ...post, seq: index + 1, time: '2026-11-16T14:03:22+0100' })).join('\n') + '\n'
+export type Draft = { agent: string; to: string[]; text: string } & Record<string, unknown>
+// The field each heading stands for on a post the board wrote: a report's kind or a verdict's outcome.
+const HEADED: Readonly<Record<string, Record<string, unknown>>> = Object.fromEntries(([['kind', KIND_WORDS], ['outcome', OUTCOME_WORDS]] as const)
+  .flatMap(([field, words]) => Object.entries(words).map(([value, word]) => [word, { [field]: value }])))
+/**
+ * A post with the fields the board writes beside its text, worked out from a test's shorthand: `@w BRIEF` is a brief of
+ * those it reaches, `READY` a report, `HAND-BACK` a closing one. A post given `ask` is spelled out already and kept.
+ */
+export const written = (post: Draft): Draft => {
+  if ('ask' in post) return post
+  const label = kindOf(post.text)?.label ?? ''
+  return {
+    ask: hasQuestion(post.text), ...HEADED[label],
+    ...(label === 'BRIEF' && post.to.length > 0 && { brief: post.to.join(',') }),
+    ...(post.text.startsWith(HANDBACK_POST) && { handback: true }), ...post,
+  }
+}
+export const posts = (...list: Draft[]) =>
+  list.map((post, index) => JSON.stringify({ ...written(post), seq: index + 1, time: '2026-11-16T14:03:22+0100' })).join('\n') + '\n'
 
 // A quiet run as the hand-back tests share it: MEMBER (agent a1) has posted its READY and @lexer (a2) still works.
 // REPLIES, when given, answers the board's commands by action, a post's text kept in POSTED; KEPT holds the
@@ -152,7 +171,7 @@ export function quietRun(on: On, member: 'parser' | 'checker', options: {
     [member]: { role: 'worker', id: 'a1', last_read_seq: 1 },
     lexer: { role: 'worker', id: 'a2', last_read_seq: 1 },
   } }
-  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [
+  const list: Draft[] = [
     { agent: 'coordinator', to: [member, 'lexer'], text: `@${member} @lexer BRIEF` },
     { agent: member, to: ['coordinator'], text: `READY\n${member} done`, ...options.ready },
   ]
@@ -201,7 +220,7 @@ export const framedHandBack = ($: Engine, report: string) => plainHandBack($, `T
 // A run whose coordinator's conversation the tests grow past the compaction threshold: USAGE.tokens is its size, and
 // STAGES every compaction line the hooks log.
 // With BRIEFS, @inv1 has not started and the board is those posts.
-export function economyRun(on: On, briefs?: () => ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[]) {
+export function economyRun(on: On, briefs?: () => Draft[]) {
   const state = { title: 'Economy swarm', members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     inv1: { role: 'worker', profile: 'investigator', ...(briefs ? {} : { id: 'inv1-1' }), last_read_seq: 1 },
@@ -274,7 +293,7 @@ export async function askRun($: Engine, on: On, post: Record<string, unknown>) {
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
   await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
-  boardText += `${JSON.stringify({ agent: 'inv1', to: ['coordinator'], ...post, seq: 2, time: '2026-11-16T14:03:22+0100' })}\n`
+  boardText += `${JSON.stringify({ ...written({ agent: 'inv1', to: ['coordinator'], text: '', ...post }), seq: 2, time: '2026-11-16T14:03:22+0100' })}\n`
   return { seen, clock }
 }
 
@@ -287,7 +306,7 @@ export async function carriedRun($: Engine, on: On, options: { peek?: () => Prom
     inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
     inv2: { role: 'worker', profile: 'investigator', id: 'inv2-1', last_read_seq: 1 },
   } }
-  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [{ agent: 'coordinator', to: ['inv1', 'inv2'], text: '@inv1 @inv2 BRIEF' }]
+  const list: Draft[] = [{ agent: 'coordinator', to: ['inv1', 'inv2'], text: '@inv1 @inv2 BRIEF' }]
   const marks: string[] = []
   const { seen, answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state), submit: options.submit })
   on('process.run', async (_, e) => {
@@ -543,7 +562,7 @@ export const commandCompactionFixture = (on: On, $: Engine, raises: () => boolea
 
 // A member's hand-back as these tests deliver it, on a run where another member still works. POSTED holds each post
 // the hooks or the member made, with its flags; FAILS makes the Nth post from now on the board refuse.
-export function handBackRun(on: On, extra: { agent: string; to: string[]; text: string; ask?: boolean }[] = []) {
+export function handBackRun(on: On, extra: Draft[] = []) {
   const { seen, answer, board, kept, list, state } = quietRun(on, 'parser', { ready: { kind: 'ready' } })
   state.members.parser!.last_read_seq = 2
   list.push(...extra)
@@ -555,7 +574,7 @@ export function handBackRun(on: On, extra: { agent: string; to: string[]; text: 
     if (e.argv[3] !== 'post') return answer(stdout)
     if (fails.at && posted.length + 1 >= fails.at) return { value: { exitCode: 1, stdout: '', stderr: 'disk full', isStdoutTruncated: false, isStderrTruncated: false } }
     posted.push({ flags: e.argv.slice(5), text: e.init?.stdin ?? '' })
-    list.push({ agent: e.argv[4] ?? '', to: ['coordinator'], text: e.init?.stdin ?? '', ask: e.argv.includes('--ask') })
+    list.push({ agent: e.argv[4] ?? '', to: ['coordinator'], text: e.init?.stdin ?? '', ask: e.argv.includes('--ask'), ...(e.argv.includes('--handback') && { handback: true }) })
     return answer(`posted #${list.length} -> nobody\n`)
   })
   return { seen, posted, kept, fails, list, state }
@@ -578,7 +597,7 @@ export async function checkRun($: Engine, on: On) {
     parser: { role: 'worker', id: 'a1', last_read_seq: 1 },
     v: { role: 'verifier', last_read_seq: 0 },
   } }
-  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [{ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }]
+  const list: Draft[] = [{ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }]
   const files = { check: null as Record<string, unknown> | null, gates: [] as Record<string, unknown>[], verification: '' }
   const { seen, answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state), read: path => path.endsWith('/verification.json') ? files.verification : undefined })
   on('process.run', (_, e) => {
@@ -602,7 +621,7 @@ export const CHECKED = { candidate: 'c1', token: 't1' }
 
 // A run under the 0.5 wake policy (POLICY over it): LIST is its board, QUIET the attention report's `quiet`.
 export function wakeRun(on: On, options: {
-  list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[]
+  list: Draft[]
   policy?: Record<string, string>
   milestones?: Record<string, unknown>[]
   quiet?: { key: string; waiting_on: string[] }
@@ -708,7 +727,7 @@ export async function ledRun($: Engine, on: On, entry: Record<string, unknown> =
     },
     ...more,
   }
-  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [{ agent: 'lead', to: ['coordinator'], text: '@coordinator BRIEF', ask: false, brief: 'coordinator' }]
+  const list: Draft[] = [{ agent: 'lead', to: ['coordinator'], text: '@coordinator BRIEF', ask: false, brief: 'coordinator' }]
   const agents: Record<string, unknown>[] = [
     { id: 'c1', description: '@coordinator: runs the board', type: 'swarm:coordinator', status: 'running' },
     { id: 'a1', description: '@parser: parser', type: 'swarm:worker', status: 'running' },

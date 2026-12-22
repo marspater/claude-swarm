@@ -2,7 +2,7 @@ import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { wakeMessage } from './command'
 import { semanticIcon } from './palette'
 import { INVALIDATE_SITES, RENDER_CAUSES, type RenderCause, type RenderTally } from './render-log'
-import { BOARD, OWNED, PANE, ROSTER, demoPane, ends, gate, killCommand, nearBudget, owning, posts, settle, swarmCommand, toolCall, type On, type ToolInput } from './register.fixtures'
+import { BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, demoPane, ends, gate, killCommand, nearBudget, owning, posts, settle, swarmCommand, toolCall, type On, type ToolInput } from './register.fixtures'
 
 test('with no swarm the pane says how to start one', async $ => {
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -341,10 +341,10 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
   expect(routeAfter).toMatch(/animateMotion begin="-[1-9][0-9]*ms"/)
   expect((await findSvg(ui, /^Live activity$/))?.props.source).not.toBe(badgeBefore)
   board = BOARD.slice(0, BOARD.lastIndexOf('\n') + 1) + JSON.stringify({
-    seq: 4, agent: 'parser', to: ['later'], text: '@verifier quoted in a follow-up',
+    seq: 4, agent: 'parser', to: ['later'], text: '@verifier quoted in a follow-up', ask: false,
     time: '2026-11-16T14:03:23+0100',
   }) + '\n' + JSON.stringify({
-    seq: 5, agent: 'later', to: ['verifier'], text: 'Checked the patch.',
+    seq: 5, agent: 'later', to: ['verifier'], text: 'Checked the patch.', ask: false,
     time: '2026-11-16T14:03:23+0100',
   }) + '\n'
   await clock.advance(2000 - clock.now() % 2000)
@@ -442,8 +442,8 @@ test('the live graph holds a status change while a packet is in flight', async (
   await ui.press({ key: 'tab-graph' })
   const graph = async () => (await ui.findAll({ type: 'Svg' })).find(svg => /^Post /.test(String(svg.props.alt)))
   board = BOARD.slice(0, BOARD.lastIndexOf('\n') + 1) + [
-    { seq: 4, agent: 'parser', to: ['verifier'], text: 'Fixed line 4.' },
-    { seq: 5, agent: 'verifier', to: ['parser'], text: 'Checked it.' },
+    { seq: 4, agent: 'parser', to: ['verifier'], text: 'Fixed line 4.', ask: false },
+    { seq: 5, agent: 'verifier', to: ['parser'], text: 'Checked it.', ask: false },
   ].map(post => JSON.stringify({ ...post, time: '2026-11-16T14:03:23+0100' })).join('\n') + '\n'
   await clock.advance(2000 - clock.now() % 2000)
   await clock.advance(1200)
@@ -461,7 +461,7 @@ test('the live graph holds a status change while a packet is in flight', async (
   await clock.advance(1400)
   expect(String((await graph())?.props.source)).toContain('parser · waiting')
   // With no packet in flight, a change soon after the last one waits out the 2600ms settle, then redraws by itself.
-  board += JSON.stringify({ seq: 6, agent: 'parser', to: ['verifier'], text: 'Thanks.', time: '2026-11-16T14:03:24+0100' }) + '\n'
+  board += JSON.stringify({ seq: 6, agent: 'parser', to: ['verifier'], text: 'Thanks.', ask: false, time: '2026-11-16T14:03:24+0100' }) + '\n'
   await clock.advance(2000 - clock.now() % 2000)
   await clock.advance(1200)
   expect(String((await graph())?.props.alt)).toMatch(/^Post 6 · /)
@@ -1662,7 +1662,7 @@ test('concurrent starts reserve a member once and a recorded agent is resumed ra
 
 test('a tab chosen while a post is still opening stays chosen', async ($, on) => {
   const run = '/project/.swarm/opening-20261129-101010'
-  const board = JSON.stringify({ seq: 1, text: 'Open question?', agent: 'worker', time: '', to: ['coordinator'] })
+  const board = JSON.stringify({ seq: 1, text: 'Open question?', ask: true, agent: 'worker', time: '', to: ['coordinator'] })
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -1797,8 +1797,8 @@ test('Attention opens a post outside the recent window and a missing board clear
 test('the coordinator is told of unread mentions mid-turn and when idle, and a member turn re-arms its wake', async ($, on) => {
   const RUN = '/project/.swarm/demo-20261116-101010'
   let board = [
-    { seq: 1, agent: 'coordinator', to: ['parser'], text: '@parser BRIEF\nOwns: date.ts' },
-    { seq: 2, agent: 'parser', to: ['coordinator'], text: '@coordinator which file?' },
+    { seq: 1, agent: 'coordinator', to: ['parser'], text: '@parser BRIEF\nOwns: date.ts', ask: false, brief: 'parser' },
+    { seq: 2, agent: 'parser', to: ['coordinator'], text: '@coordinator which file?', ask: true },
   ].map(post => JSON.stringify({ ...post, time: '2026-11-16T14:03:22+0100' })).join('\n') + '\n'
   const roster = JSON.stringify({
     title: 'Demo swarm',
@@ -1849,7 +1849,7 @@ test('the coordinator is told of unread mentions mid-turn and when idle, and a m
   // mid-turn nothing is submitted; once the turn ends with the post still unread, one prompt is
   await clock.advance(20000)
   expect(prompts).toEqual([])
-  board += JSON.stringify({ seq: 3, agent: 'parser', to: ['coordinator'], text: '@coordinator another question?',
+  board += JSON.stringify({ seq: 3, agent: 'parser', to: ['coordinator'], text: '@coordinator another question?', ask: true,
     time: '2026-11-16T14:03:42+0100' }) + '\n'
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't', reason: 'answer' })
   await clock.advance(4000)
@@ -3369,9 +3369,9 @@ test('turn.step passes charge() delta, account() vs refresh() budget pause notif
   const accounted: number[] = []
   const prompts: string[] = []
   const board = [
-    JSON.stringify({ seq: 1, agent: 'fix', to: ['coordinator'], text: '@coordinator PASSED', time: '2026-11-16T10:00:00Z' }),
-    JSON.stringify({ seq: 2, agent: 'fix-1', to: ['coordinator'], text: '@coordinator NOT PASSED: line 1', time: '2026-11-16T10:01:00Z' }),
-    JSON.stringify({ seq: 10, agent: 'parser', to: ['coordinator'], text: '@coordinator READY', time: '2026-11-16T10:02:00Z' }),
+    JSON.stringify({ seq: 1, agent: 'fix', to: ['coordinator'], text: '@coordinator PASSED', ask: false, time: '2026-11-16T10:00:00Z' }),
+    JSON.stringify({ seq: 2, agent: 'fix-1', to: ['coordinator'], text: '@coordinator NOT PASSED: line 1', ask: false, outcome: 'fail', time: '2026-11-16T10:01:00Z' }),
+    JSON.stringify({ seq: 10, agent: 'parser', to: ['coordinator'], text: '@coordinator READY', ask: false, kind: 'ready', time: '2026-11-16T10:02:00Z' }),
   ].join('\n')
   on('command.register', (_, spec) => ({ value: { command: spec.name } }))
   on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
@@ -3445,8 +3445,8 @@ test('wave 2 UI: off-tab clock, dimmed replay guards, markdown fences, hide-inac
   on('fs.exists', () => ({ value: true }))
   const dir = '/project/.swarm/ui-20261116-101010'
   let board = [
-    { seq: 1, agent: 'coordinator', to: ['parser'], text: '@parser BRIEF\n```ts\nconst a = 1\nconst b = 2\n```\n| col1 | col2 |\n| --- | --- |', time: '2026-11-16T14:03:22+0100' },
-    { seq: 2, agent: 'coordinator', text: '@all sync', time: '2026-11-16T14:03:23+0100' },
+    { seq: 1, agent: 'coordinator', to: ['parser'], text: '@parser BRIEF\n```ts\nconst a = 1\nconst b = 2\n```\n| col1 | col2 |\n| --- | --- |', ask: false, brief: 'parser', time: '2026-11-16T14:03:22+0100' },
+    { seq: 2, agent: 'coordinator', to: ['parser'], text: '@all sync', ask: false, time: '2026-11-16T14:03:23+0100' },
   ].map(p => JSON.stringify(p)).join('\n') + '\n'
   let roster = JSON.stringify({
     title: 'UI swarm',
@@ -3482,7 +3482,7 @@ test('wave 2 UI: off-tab clock, dimmed replay guards, markdown fences, hide-inac
   expect(String(md?.props.text)).toContain('| col1 | col2 |\n| --- | --- |')
 
   // Off-tab Graph clock does not pre-start for unseen posts, while preserving return-visit continuity
-  board += JSON.stringify({ seq: 3, agent: 'parser', to: ['coordinator'], text: '@coordinator done', time: '2026-11-16T14:03:24+0100' }) + '\n'
+  board += JSON.stringify({ seq: 3, agent: 'parser', to: ['coordinator'], text: '@coordinator done', ask: false, time: '2026-11-16T14:03:24+0100' }) + '\n'
   await clock.advance(2000)
   await clock.advance(500) // 500ms while still on Board tab
   await ui.press({ key: 'tab-graph' })
@@ -3542,9 +3542,9 @@ test('wave 2 UI: off-tab clock, dimmed replay guards, markdown fences, hide-inac
 test('a post already opened is not announced again, a run made from memory is pointed at the skill, and a deleted run is no error', async ($, on) => {
   const RUN = '/project/.swarm/demo-20261116-101010'
   const board = [
-    { seq: 1, agent: 'coordinator', to: ['parser'], text: '@parser BRIEF\nOwns: date.ts' },
-    { seq: 2, agent: 'parser', to: ['coordinator'], text: '@coordinator which file?' },
-    { seq: 3, agent: 'verifier', to: ['coordinator'], text: '@coordinator NOT PASSED: the test fails' },
+    { seq: 1, agent: 'coordinator', to: ['parser'], text: '@parser BRIEF\nOwns: date.ts', ask: false, brief: 'parser' },
+    { seq: 2, agent: 'parser', to: ['coordinator'], text: '@coordinator which file?', ask: true },
+    { seq: 3, agent: 'verifier', to: ['coordinator'], text: '@coordinator NOT PASSED: the test fails', ask: false, outcome: 'fail' },
   ].map(post => JSON.stringify({ ...post, time: '2026-11-16T14:03:22+0100' })).join('\n') + '\n'
   const roster = JSON.stringify({
     title: 'Demo swarm',
@@ -3620,11 +3620,11 @@ test('a post already opened is not announced again, a run made from memory is po
 for (const uncovered of [undefined, ['the settings sheet']]) test(`a READY${uncovered ? ' that lists what it left out' : ''} is held while others still work, and a run made inside a command substitution is still bound`, async ($, on) => {
   const RUN = '/project/.swarm/demo-20261116-101010'
   const board = [
-    { seq: 1, agent: 'coordinator', to: ['parser', 'lexer'], text: '@parser @lexer BRIEF' },
-    { seq: 2, agent: 'parser', to: ['coordinator'], text: 'READY\ndone', ...(uncovered && { uncovered }) },
+    { seq: 1, agent: 'coordinator', to: ['parser', 'lexer'], text: '@parser @lexer BRIEF', ask: false, brief: 'parser,lexer' },
+    { seq: 2, agent: 'parser', to: ['coordinator'], text: 'READY\ndone', ask: false, kind: 'ready', ...(uncovered && { uncovered }) },
   ].map(post => JSON.stringify({ ...post, time: '2026-11-16T14:03:22+0100' })).join('\n') + '\n'
   const roster = JSON.stringify({
-    title: 'Demo swarm',
+    title: 'Demo swarm', policy: EVERY_WAKE,
     members: {
       coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 },
       lexer: { role: 'worker', id: 'a2', last_read_seq: 1 },
@@ -3634,7 +3634,7 @@ for (const uncovered of [undefined, ['the settings sheet']]) test(`a READY${unco
   const commands: string[] = []
   let lexer = 'running'
   let advice = false
-  const consulted = board + JSON.stringify({ seq: 3, agent: 'sage', to: ['coordinator'], text: 'READY\nuse the adapter', time: '2026-11-16T14:05:22+0100' }) + '\n'
+  const consulted = board + JSON.stringify({ seq: 3, agent: 'sage', to: ['coordinator'], text: 'READY\nuse the adapter', ask: false, kind: 'ready', time: '2026-11-16T14:05:22+0100' }) + '\n'
   const withSage = JSON.stringify({ ...JSON.parse(roster), members: { ...JSON.parse(roster).members, sage: { role: 'worker', profile: 'architect', consult: '1', id: 'a3', last_read_seq: 1 } } })
   const clock = mock.clock(on)
   on('command.register', () => ({ value: { command: 'swarm-board' } }))
@@ -3713,9 +3713,9 @@ test('wave 3 fixes: multi-word kind filter, non-round budget pause dedup, specia
   }
   const prompts: string[] = []
   const board = [
-    JSON.stringify({ seq: 1, agent: 'fix', to: ['coordinator'], text: '@coordinatorVERIFIED', time: '2026-11-16T10:00:00Z' }).replace('@coordinatorVERIFIED', '@coordinator VERIFIED'),
-    JSON.stringify({ seq: 2, agent: 'fix', to: ['coordinator'], text: '@coordinator NOT PASSED: line 1', time: '2026-11-16T10:01:00Z' }),
-    JSON.stringify({ seq: 3, agent: 'fix', to: ['coordinator'], text: '@coordinator NOT VERIFIED: check failed', time: '2026-11-16T10:02:00Z' }),
+    JSON.stringify({ seq: 1, agent: 'fix', to: ['coordinator'], text: '@coordinator VERIFIED', ask: false, outcome: 'pass', time: '2026-11-16T10:00:00Z' }),
+    JSON.stringify({ seq: 2, agent: 'fix', to: ['coordinator'], text: '@coordinator NOT PASSED: line 1', ask: false, outcome: 'fail', time: '2026-11-16T10:01:00Z' }),
+    JSON.stringify({ seq: 3, agent: 'fix', to: ['coordinator'], text: '@coordinator NOT VERIFIED: check failed', ask: false, outcome: 'blocked', time: '2026-11-16T10:02:00Z' }),
   ].join('\n')
   on('command.register', (_, spec) => ({ value: { command: spec.name } }))
   on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
@@ -3868,7 +3868,7 @@ test('a mention older than the tail of a large board is still delivered', async 
     title: 'Demo swarm',
     members: { coordinator: { role: 'coordinator', last_read_seq: 2000 }, parser: { role: 'worker', id: 'a1', last_read_seq: 0 } },
   }
-  const tail = JSON.stringify({ seq: 2000, agent: 'coordinator', to: [], text: 'a later note for nobody', time: '2026-11-16T14:03:22+0100' }) + '\n'
+  const tail = JSON.stringify({ seq: 2000, agent: 'coordinator', to: [], text: 'a later note for nobody', ask: false, time: '2026-11-16T14:03:22+0100' }) + '\n'
   const { seen, answer, board } = owning(on, { board: () => tail, roster: () => JSON.stringify(state) })
   on('fs.stat', () => ({ value: { size: 5_000_000, mtimeMs: 1 } as never }))
   on('process.run', (_, e) => {
@@ -3896,7 +3896,7 @@ test('a mention of the coordinator older than the tail of a large board still pr
     title: 'Demo swarm',
     members: { coordinator: { role: 'coordinator', last_read_seq: 5 }, parser: { role: 'worker', id: 'a1', last_read_seq: 2000 } },
   }
-  const tail = JSON.stringify({ seq: 2000, agent: 'coordinator', to: [], text: 'a later note for nobody', time: '2026-11-16T14:03:22+0100' }) + '\n'
+  const tail = JSON.stringify({ seq: 2000, agent: 'coordinator', to: [], text: 'a later note for nobody', ask: false, time: '2026-11-16T14:03:22+0100' }) + '\n'
   const { seen, answer, board } = owning(on, { board: () => tail, roster: () => JSON.stringify(state) })
   on('fs.stat', () => ({ value: { size: 5_000_000, mtimeMs: 1 } as never }))
   // The board counts over the whole journal: #7 asks the coordinator something, and the tail starts long after it.
@@ -4330,7 +4330,7 @@ test('a retired member whose build is still running in its worktree is reported 
 
 test('a member whose agent ended without a report is flagged while others work, and the coordinator hears once', async ($, on) => {
   const state = {
-    title: 'Demo swarm',
+    title: 'Demo swarm', policy: EVERY_WAKE,
     members: {
       coordinator: { role: 'coordinator', last_read_seq: 4 },
       quiet: { role: 'worker', id: 'q1', last_read_seq: 1 },

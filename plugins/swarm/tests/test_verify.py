@@ -546,11 +546,10 @@ class VerifyRegressions(unittest.TestCase):
                 run(*gate, "accept", cand["candidate"], ok=False)
             assert [c for c, _ in logged()] == ["prepare", "test", "accept", "commit", "accept"]
 
-    def _replaced_verifier_board(self, legacy=False, posted=True, blocked=False, replace=True):
+    def _replaced_verifier_board(self, posted=True, blocked=False, replace=True):
         """A board whose verifier ran `test` on CANDIDATE and was then replaced by @v2: POSTED, it posted the verdict
         first; else the result is preserved and nobody has filed it. BLOCKED, it also rejected the candidate after
-        passing it and retested, so the pass that stands is the retest's while the only pass post is obsolete. LEGACY
-        strips `verifier_active`, the record a board before 0.8.0 wrote."""
+        passing it and retested, so the pass that stands is the retest's while the only pass post is obsolete."""
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
         proj = Path(t.name).resolve()
@@ -568,10 +567,6 @@ class VerifyRegressions(unittest.TestCase):
         if blocked:
             run(*post, "verdict", "v", text=verdict("blocked", cand, note="the retest is still needed"))
             line = run(*gate, "test", cand, "v").splitlines()[-1]
-        if legacy:
-            record = json.loads((board / "verification.json").read_text())
-            del record["verifier_active"]
-            (board / "verification.json").write_text(json.dumps(record))
         if replace:
             run(*post, "replace", "v", "v2")
         return post, gate, cand
@@ -690,15 +685,6 @@ class VerifyRegressions(unittest.TestCase):
         assert "already passed" in tested, tested
         assert "Nothing was run" in tested, tested
 
-    def test_a_record_from_before_verifier_active_holds_while_its_verifier_does(self):
-        """The fallback's other direction: a record written before the field, whose verifier is still on the roster, is
-        the pass it was then, so another verifier is told nothing needs running rather than re-running the checks."""
-        post, gate, cand = self._replaced_verifier_board(legacy=True, posted=False, replace=False)
-        run(*post, "member", "v2", "role=verifier")
-        tested = run(*gate, "test", cand, "v2")
-        assert "already passed: @v verified it" in tested, tested
-        assert "Nothing was run" in tested, tested
-
     def test_an_heir_that_carries_a_pass_is_bound_to_the_candidate_it_carries(self):
         """The candidate comes with the pass: the heir's later verdict that names none answers the candidate it carries,
         not the one on the table by then, so a pass another verifier gave that candidate survives it."""
@@ -788,43 +774,13 @@ class VerifyRegressions(unittest.TestCase):
         assert "the pass becomes yours" not in failed.stdout, failed.stdout
         assert json.loads((board / "verification.json").read_text())["verified_by"] == "v"
 
-    def test_a_legacy_verdict_already_filed_is_not_carried_by_its_successor(self):
-        """A pass filed as a `VERIFIED` line from before 0.4.12 is one acceptance still reads, so the verifier taking
-        its filer's place is not told the pass is its to file: it runs the checks again rather than posting a verdict
-        that moves the attribution of a result it never ran."""
-        post, gate, cand = self._replaced_verifier_board(posted=True, replace=False)
-        board = Path(post[2])
-        lines = (board / "board.jsonl").read_text().splitlines()
-        filed = json.loads(lines[-1])
-        assert (" VERIFIED %s " % cand) in filed["text"].split("\n")[0], filed
-        # as a post from before 0.4.12 recorded a verdict: no `outcome` and no `ask`, read by its line alone
-        filed = {key: filed[key] for key in ("seq", "agent", "text", "time", "to")}
-        (board / "board.jsonl").write_text("\n".join(lines[:-1] + [json.dumps(filed)]) + "\n")
-        run(*post, "replace", "v", "v2")
-        tested = run(*gate, "test", cand, "v2")
-        assert "already passed: @v verified it" in tested, tested
-        assert "the pass becomes yours" not in tested, tested
-        assert "Nothing was run" in tested, tested
-        assert json.loads((board / "verification.json").read_text())["verified_by"] == "v", "the heir took the pass"
-        run(*gate, "accept", cand)  # acceptance reads that same line, so the pass v filed stands
-
     def test_a_pass_still_stands_for_the_verifier_that_was_replaced_after_giving_it(self):
         """0.8.0: the pass records that its verifier was active when it gave it, so replacing that verifier afterwards
         voids nothing: the successor's `test` declines, and `accept` takes the retired verifier's pass."""
-        post, gate, cand = self._replaced_verifier_board(legacy=False)
+        post, gate, cand = self._replaced_verifier_board()
         tested = run(*gate, "test", cand, "v2")
         assert "already passed: @v verified it" in tested, tested
         assert "Nothing was run" in tested, tested
-        run(*gate, "accept", cand)
-
-    def test_a_record_from_before_verifier_active_lets_the_successor_renew_the_pass(self):
-        """A record written before the field goes by the roster, as it did: its verifier left, so its successor runs the
-        checks again and its own pass is the one acceptance takes."""
-        post, gate, cand = self._replaced_verifier_board(legacy=True)
-        tested = run(*gate, "test", cand, "v2")
-        assert "Nothing was run" not in tested, tested
-        assert tested.splitlines()[-1].startswith("VERIFIED %s " % cand), tested
-        run(*post, "verdict", "v2", text=passing(tested.splitlines()[-1]))
         run(*gate, "accept", cand)
 
     def test_a_worker_registered_after_prepare_holds_up_neither_accept_nor_commit(self):

@@ -29,7 +29,7 @@ from .metrics import (
     accepted_units, cold_step, cold_steps, context_ledger, held_band, peak_held_share, priced_loops, verifier_rework, warm_over_ttl,
 )
 from .posts import (
-    ANSWERS, CAUSES, KIND_WORDS, OUTCOMES, RULINGS, answers_in, answers_of, edges, idle_complete, journal_view,
+    ANSWERS, CAUSES, KIND_WORDS, OUTCOMES, RULINGS, answers_of, edges, idle_complete, journal_view,
     latest_reports, ledger, readiness, rejected, rework, rulings_in, unaddressed_gaps, verdict_word,
 )
 from .roster import (
@@ -38,7 +38,7 @@ from .roster import (
     own_report, planned, policy_of, sized_effort, successor, targets, validate_member, writes,
 )
 from .store import load, save
-from .text import QUESTION, REPORT_WORD, SHELL_SPAN, SHELL_WITH, asks, fenced, shown, unfenced, unquoted
+from .text import REPORT_WORD, SHELL_SPAN, SHELL_WITH, fenced, shown, unfenced, unquoted
 from .triage import attention, next_action
 from .waiters import end_gate, foreign_group, gate_event, queue_checks, stop_gate
 from .wakes import (
@@ -50,9 +50,9 @@ from .wakes import (
 __all__ = [
     "DEFAULT_BUDGET", "ANSWERS", "ARG_COUNTS", "CAUSES", "CONTEXT_STOP", "COORDINATOR", "DEFAULTS", "EVENTS_FILE", "FAILING",
     "GATE_RUNNING_PREFIX", "JSON_EXT", "KIND_WORDS", "LATEST", "MEMBER_CAP", "OUTCOMES", "POLICY", "POLICY_TAIL",
-    "QUESTION", "REPORT_WORD", "RULINGS", "SHARED_LOCK", "SHELL_SPAN", "SHELL_WITH", "SUPPRESSED_EVENTS",
-    "SUPPRESSED_FILE", "WAKE_ATTEMPTS", "accept_policy", "accepted_units", "allocation", "answers_in", "answers_of",
-    "append_post", "asks", "assigned", "assignment_start", "attention", "available_to_act", "briefed",
+    "REPORT_WORD", "RULINGS", "SHARED_LOCK", "SHELL_SPAN", "SHELL_WITH", "SUPPRESSED_EVENTS",
+    "SUPPRESSED_FILE", "WAKE_ATTEMPTS", "accept_policy", "accepted_units", "allocation", "answers_of",
+    "append_post", "assigned", "assignment_start", "attention", "available_to_act", "briefed",
     "budget_bound", "budget_usage", "can_receive_turn", "checks_running", "claims", "close_by_policy", "cold_step", "cold_steps",
     "cold_wake", "commit_before", "context_ledger", "context_stop", "dependencies", "detached", "edges", "end_gate",
     "event", "events_of", "fail_owned", "fenced", "foreign_group", "gate_event", "gate_file", "gate_on",

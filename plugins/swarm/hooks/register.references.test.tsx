@@ -1,5 +1,5 @@
 import { expect, mock, test, type Engine } from 'claude-code/testing'
-import { OWNED, owning, posts, settle, toolCall, type On } from './register.fixtures'
+import { OWNED, owning, posts, settle, toolCall, type On, type Draft } from './register.fixtures'
 
 // A /swarm-kill while the skill's reference files are being read: the load that began before the kill belongs to the
 // conversation the kill closed. The epoch alone cannot tell, since a kill changes no epoch — so the load passed an
@@ -97,7 +97,7 @@ test('a skill load the kill interrupted while its references were read returns n
 // A run whose first wake, alice's READY, has carried verification's reference: CARRIED lists the wakes that did, READY
 // posts another of hers and lets it wake the coordinator. HOST.isSkipped has the host skip a compaction.
 async function marksRun($: Engine, on: On) {
-  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [
+  const list: Draft[] = [
     { agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' },
     { agent: 'alice', to: ['coordinator'], text: 'READY\nalice done', kind: 'ready', owes_prepare: true },
   ]
