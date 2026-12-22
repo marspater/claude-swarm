@@ -2391,7 +2391,7 @@ def predecessor_work(d, name, members, posts, stood):
                 elif stood and not is_ancestor(project, stood, head):  # what counted as READY outranks a side branch
                     commit, other = stood, head
                 if other and not is_ancestor(project, other, commit):
-                    notes.append("That commit does not hold %s, %s: take over what is still needed." % (
+                    notes.append("The commit you start from does not hold %s, %s: take over what is still needed." % (
                         other, "the head of its worktree" if other == head else "which it had reported"))
             import verify  # late: verify.py imports this module
             repo = verify.repository(verify.Path(project))
