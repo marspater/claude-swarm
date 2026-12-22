@@ -3291,6 +3291,13 @@ const runCompact = (dir: string, title: string) =>
   'that is in no board post; questions still open with the user; uncommitted or unlanded work. Leave out file contents ' +
   'you read, tool output, and whatever the board holds (briefs, reports, the roster, usage). End with: the board is ' +
   "the memory of this run; on every wake read it first (the board tool's read action)."
+/**
+ * Added for the session's own call alone. After /compact the host attaches the invoked skill again (33 of 33 recorded
+ * ones, to 22 December 2026), and a second copy is paid for at every later turn. No transcript holds a compaction the
+ * session's own call made, so there the coordinator is still told where its rules are.
+ */
+const rereadSkill = (root: string): string =>
+  ` Then Read ${root}/skills/swarm/SKILL.md again before the next step whose rules are no longer in view.`
 let compactedAt = -1
 // The run's compaction in its debug log, by stage: not-owed (with the reason), owed, done, skipped, failed.
 const COMPACTION = 'compaction'
@@ -3771,7 +3778,8 @@ function compactOwed($: EngineInterface): void {
     return
   }
   isCompactionHeard = false
-  void $.session.compact({ instructions }).then(
+  const reread = owed.instructions === undefined ? '' : rereadSkill($.plugin.root)
+  void $.session.compact({ instructions: `${instructions}${reread}` }).then(
     done => compacted($, owed, Route.session, done.skip),
     () => {
       // Cancelled meanwhile, by a new run or another session: nothing is owed.

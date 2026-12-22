@@ -2793,6 +2793,7 @@ for (const compaction of ['done', 'skipped'] as const) test(`/swarm-kill retires
   await clock.advance(10)
   expect(compacted.length).toBe(1)
   expect(compacted[0]).toContain('no longer a Swarm coordinator')
+  expect(compacted[0]).not.toContain('SKILL.md')
   expect(seen.toasts.some(text => text.includes('Run /compact'))).toBe(compaction === 'skipped')
 
 

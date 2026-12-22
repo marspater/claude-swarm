@@ -1010,7 +1010,7 @@ test('M4: milestone boundary compaction, spawn deny, --next guard, --raise guard
 
   // Poll triggers boundary compaction -> --next -> milestone wake (no pause prompt)
   await clock.advance(2000)
-  expect(compactCalls.some(c => c.includes(recJson))).toBe(true)
+  expect(compactCalls.some(c => c.includes(recJson) && c.includes('/skills/swarm/SKILL.md again'))).toBe(true)
   // The conversation's own key rides along, so the board refuses a --next from one that lost the run at the boundary.
   expect(seen.commands.some(c => c.includes('milestone --next --context=12345 --binding=') && c.split('--binding=')[1]?.length === 64)).toBe(true)
   for (let i = 0; i < 6; i++) await clock.advance(2000)
@@ -1195,6 +1195,7 @@ test('M4: a milestone compaction that failed as temporary is asked again only af
   await settle(clock, $)
   for (let tries = 0; tries < 3; tries++) await clock.advance(1000)
   expect(asked).toHaveLength(1)
+  expect(asked[0]).not.toContain('SKILL.md')
   await clock.advance(60_000)
   for (let i = 0; i < 5; i++) await clock.advance(2000)
   expect(asked).toHaveLength(1)
