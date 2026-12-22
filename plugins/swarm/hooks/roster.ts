@@ -1275,7 +1275,8 @@ export function parse(
     total: Math.max(posts.length, posts.at(-1)?.seq ?? 0),
     earlierEdges: earlierEdgesOf(posts, kept, report?.edges, report?.through),
     members,
-    attention: [...(report?.items ?? []), ...zombieAttention],
+    // Unread posts that owe the coordinator no turn are nothing to act on. An older board does not say: they stay.
+    attention: [...(report?.items ?? []).filter(item => item.kind !== 'unread' || report?.coordinator_wake !== null), ...zombieAttention],
     budget: budgetOf(state),
     tokens: Object.fromEntries(entriesOf(state.usage?.tokens).map(([actor, count]) => [actor, positive(count)])),
     check: checkOf(report?.check),

@@ -862,10 +862,22 @@ async function holdNotices($: EngineInterface): Promise<() => void> {
     if (noticeHold === hold.until) noticeHold = Math.max(base, ...[...noticeHolds].map(other => other.until))
   }
 }
-/** A prompt the person sends from the pane, held as a notice is: the coordinator is not yet busy, and a poll would add a second. */
-async function submitHeld($: EngineInterface, text: string, failed: () => void): Promise<void> {
+/**
+ * A prompt the person sends from the pane, held as a notice is: the coordinator is not yet busy, and a poll would add a
+ * second. WAKE names the turn it starts, else the user's; one sent mid-turn or behind another wake names none.
+ */
+async function submitHeld($: EngineInterface, text: string, failed: () => void, wake?: string): Promise<void> {
   noticeHold = (await $.clock.now()) + NOTICE_HOLD_MS
-  const fail = () => { noticeHold = 0; failed() }
+  const isNamed = wake !== undefined && !isCoordinatorBusy && wakeNext === ''
+  if (isNamed) {
+    wakeNext = wake
+    wakeSource = ''
+  }
+  const fail = () => {
+    noticeHold = 0
+    if (isNamed && wakeNext === wake) wakeNext = wakeSource = ''
+    failed()
+  }
   void $.prompt.submit({ text }).then(result => { if (result.drop) fail() }).catch(fail)
 }
 type SpecialistWake = { name: string; id: string; seq: number; attempts: number; told: number; native: boolean }
@@ -7802,7 +7814,7 @@ export const register: Register = on => {
       const isSpent = shown.budget > 0 && total >= shown.budget
       // What the paused item offers: a run that is not paused but spent is the budget's to raise too.
       const pausedAction = PAUSED_ACTIONS[shown.pauseCause ?? (isSpent ? 'budget' : 'other')]
-      const ask = (text: string) => submitHeld($, text, () => $.ui.toast('Swarm could not send that request to the coordinator.'))
+      const ask = (text: string) => submitHeld($, text, () => $.ui.toast('Swarm could not send that request to the coordinator.'), 'attention')
       const seenKeys = new Map<string, number>()
       // The live run's report is read again on the next poll; a browsed run's only on Retry.
       const isAttentionIssue = Boolean(shown.attentionUnavailable || browsed?.boardUnavailable)

@@ -489,6 +489,16 @@ test('F18: a member whose agent was killed is stopped, not retired, and a newer 
   expect(shown.members.find(m => m.name === 'art')?.status).toBe('unreachable')
 })
 
+test('unread posts are listed for attention only while one owes the coordinator a turn, or on a board too old to say', () => {
+  const roster = JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 0 } } })
+  const items = [{ kind: 'unread', member: 'coordinator', seq: 2, text: 'unread' }, { kind: 'question', member: 'coordinator', seq: 1, text: 'open' }]
+  const kinds = (wake: { coordinator_wake?: { seq: number; trigger: string } | null }) =>
+    parse('/p/.swarm/x-20261116-101010', '', roster, [], 300, { items, members: {}, ...wake }).attention.map(item => item.kind)
+  expect(kinds({ coordinator_wake: null })).toEqual(['question'])
+  expect(kinds({ coordinator_wake: { seq: 2, trigger: 'ask' } })).toEqual(['unread', 'question'])
+  expect(kinds({})).toEqual(['unread', 'question'])
+})
+
 test('read off the board\'s tail alone, a closed run still names the reports and routes before it', () => {
   const roster = JSON.stringify({ title: 'T', closed: true, members: { coordinator: { role: 'coordinator', last_read_seq: 9 }, art: { role: 'worker', last_read_seq: 9 }, bo: { role: 'worker', last_read_seq: 9 } } })
   // #1-#7 are past the tail: art's READY (#3) among them
