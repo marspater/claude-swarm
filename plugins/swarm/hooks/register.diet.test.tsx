@@ -1,5 +1,5 @@
 import { expect, mock, test, type Engine } from 'claude-code/testing'
-import { OWNED, owning, posts, settle, toolCall } from './register.fixtures'
+import { gate, OWNED, owning, posts, settle, toolCall } from './register.fixtures'
 
 // A run at TOKENS whose board, usage and compaction these tests drive: the coordinator has read the brief, @inv1 is on
 // the team, every peek ends with the `next:` line board.py's attention block ends with, and COMPACT stands in for the
@@ -275,8 +275,11 @@ test('the deferral cap ends on its own: a compaction held for a pass goes ahead 
 // skip it.
 async function floorRun($: Engine, on: Parameters<typeof owning>[0], options: { window?: number; skip?: string; direct?: boolean } = {}) {
   let isRaised = false
+  // DURING runs inside the session's own call, before the host answers it.
+  const host: { during?: () => Promise<void> } = {}
   const run = dietRun(on, { window: options.window ?? 1_000_000, compact: () => {
     if (!isRaised && !options.direct) throw new Error('not available in a headless (-p / SDK) session')
+    if (!isRaised && host.during) return host.during().then(() => ({ messages: [{ role: 'user', text: 'The summary.', toolUses: [] }] }))
     return options.skip === undefined ? undefined : { skip: options.skip }
   } })
   const compact = async (event: { trigger: string; agentId?: string }) => {
@@ -310,7 +313,7 @@ async function floorRun($: Engine, on: Parameters<typeof owning>[0], options: { 
   const done = () => run.stages.filter(one => one.stage === 'done').length
   const owed = () => run.stages.filter(one => one.stage === 'owed')
   await settle(run.clock, $)
-  return { ...run, turn, compact, owed, done }
+  return { ...run, host, turn, compact, owed, done }
 }
 
 test('a conversation compacted once is compacted again only when it has grown 60k past its floor', async ($, on) => {
@@ -333,6 +336,22 @@ test('a compaction the session\'s own call makes has the next step measure the f
   await run.turn([110_000, 112_000])
   expect(run.stages.at(-1)).toEqual({ stage: 'not-owed', why: 'would free too little', held: 112_000, least: 100_000, floor: 110_000 })
   expect(run.done()).toBe(1)
+})
+
+test('a host that raises the event inside the session\'s own call has the floor measured once, by the step that followed the event', async ($, on) => {
+  const run = await floorRun($, on, { direct: true })
+  const answer = gate()
+  run.host.during = async () => {
+    await run.compact({ trigger: 'auto' })
+    await answer.wait()
+  }
+  await run.turn([120_000])
+  await answer.held
+  await run.turn([110_000])
+  answer.open()
+  await run.clock.advance(0)
+  await run.turn([130_000, 131_000])
+  expect(run.stages.at(-1)).toMatchObject({ why: 'would free too little', held: 131_000, floor: 110_000 })
 })
 
 test('a compaction the session\'s own call has skipped sets no floor', async ($, on) => {

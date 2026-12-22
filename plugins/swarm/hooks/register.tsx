@@ -397,6 +397,8 @@ let coordinatorHeld = 0
 // first step after one, undefined before the session's first.
 let floor: number | undefined
 let awaitingFloor = false
+// The `session.compact` hook heard the compaction the session's own call is making, so its answer arms nothing again.
+let isCompactionHeard = false
 const contextTold = new Map<string, 'note' | 'stop'>()
 let windingDown = ''
 // The budget the wind-down was told at: a raised one ends it, so 80% of the new budget is told again.
@@ -870,6 +872,7 @@ async function holdNotices($: EngineInterface): Promise<() => void> {
     if (noticeHold === hold.until) noticeHold = Math.max(base, ...[...noticeHolds].map(other => other.until))
   }
 }
+let heldNamed = 0
 /**
  * A prompt the person sends from the pane, held as a notice is: the coordinator is not yet busy, and a poll would add a
  * second. WAKE names the turn it starts, else the user's; one sent mid-turn or behind another wake names none.
@@ -877,13 +880,15 @@ async function holdNotices($: EngineInterface): Promise<() => void> {
 async function submitHeld($: EngineInterface, text: string, failed: () => void, wake?: string): Promise<void> {
   noticeHold = (await $.clock.now()) + NOTICE_HOLD_MS
   const isNamed = wake !== undefined && !isCoordinatorBusy && wakeNext === ''
+  // The request's own number: a later one's label is the same word, and a late failure of this one must leave it.
+  const named = isNamed ? ++heldNamed : 0
   if (isNamed) {
     wakeNext = wake
     wakeSource = ''
   }
   const fail = () => {
     noticeHold = 0
-    if (isNamed && wakeNext === wake) wakeNext = wakeSource = ''
+    if (isNamed && wakeNext === wake && heldNamed === named) wakeNext = wakeSource = ''
     failed()
   }
   void $.prompt.submit({ text }).then(result => { if (result.drop) fail() }).catch(fail)
@@ -2213,7 +2218,10 @@ async function deliver(
       if (startup?.address === id && seq <= startup.through && (status === 'pending' || status === 'running')) continue
       let hold = mentionHolds.get(`${dir}/${name}`)
       // A read that covered the held mention ended its minute, even when a newer one arrived before the next poll.
-      if (hold && member.last_read_seq >= hold.seq) hold = undefined
+      if (hold && member.last_read_seq >= hold.seq) {
+        mentionHolds.delete(`${dir}/${name}`)
+        hold = undefined
+      }
       if (!hold && status === 'running') {
         hold = { seq, at: now, told: 0 }
         mentionHolds.set(`${dir}/${name}`, hold)
@@ -3757,6 +3765,7 @@ function compactOwed($: EngineInterface): void {
     void compactByCommand($, owed, instructions)
     return
   }
+  isCompactionHeard = false
   void $.session.compact({ instructions }).then(
     done => compacted($, owed, Route.session, done.skip),
     () => {
@@ -3855,7 +3864,7 @@ function compacted($: EngineInterface, owed: OwedCompaction, route: Route, skip:
   // One that stood clears an earlier failure that may pass: a later one is asked once more again.
   if (skip === undefined && compactionRetry?.epoch === owed.epoch) compactionRetry = undefined
   // The session's own call does not reach this plugin's `session.compact` hook in the test host, which does both for /compact's.
-  if (skip === undefined && route === Route.session) {
+  if (skip === undefined && route === Route.session && !isCompactionHeard) {
     phaseTold = new Set<Phase>()
     awaitingFloor = true
   }
@@ -6359,6 +6368,7 @@ export const register: Register = on => {
       if (e.agentId !== undefined || e.trigger === 'precompute' || result.skip !== undefined || sEpoch !== sessionEpoch) return
       phaseTold = new Set<Phase>()
       awaitingFloor = true
+      isCompactionHeard = true
     }
     const watched = commandCompaction
     // A member compacting its own transcript meanwhile is no answer to the coordinator's command, nor is the main

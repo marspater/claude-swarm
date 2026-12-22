@@ -2227,6 +2227,21 @@ test('a mention that arrives between a read and the next poll has a minute of it
   expect(seen.prompts).toHaveLength(1)
 })
 
+test('a held mention its specialist read without a hint is not hinted after a later relay', async ($, on) => {
+  const { seen, probe, mention, hints, clock } = mentionRun(on)
+  await settle(clock, $)
+  mention()
+  await clock.advance(2000)
+  // read through the board tool, whose result carries no hint, then idle when the next mention comes
+  probe.read = 2
+  probe.status = 'idle'
+  mention()
+  await clock.advance(2000)
+  expect(seen.prompts).toHaveLength(1)
+  probe.status = 'running'
+  expect(await hints($)).toEqual([])
+})
+
 for (const status of ['idle', undefined]) {
   test(`a held mention is relayed at once when its specialist is ${status ?? 'no longer listed'}, and no hint follows`, async ($, on) => {
     const { seen, probe, mention, hints, clock } = mentionRun(on)
@@ -2970,6 +2985,19 @@ test('an Attention request that is not taken names no turn, and takes no other w
   await clock.advance(0)
   expect(seen.toasts).toHaveLength(3)
   expect(await wakeOf('t4')).toEqual(['t4', 'member', 'turn-end:@parser'])
+  // nor a later request's label, the same word though it is
+  seen.isDropped = false
+  const stale = gate()
+  held.submit = stale.wait
+  await ask()
+  await stale.held
+  held.submit = undefined
+  await wakeOf('t5')
+  await ask()
+  seen.isDropped = true
+  stale.open()
+  await clock.advance(0)
+  expect(await wakeOf('t6')).toEqual(['t6', 'attention', ''])
   await ui.unmount()
 })
 
