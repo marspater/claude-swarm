@@ -534,7 +534,8 @@ def init_args(args):
         sys.exit("auto_handover needs handover=on")
     if envelope and envelope < DEFAULT_BUDGET:
         sys.exit("budget_envelope=%d is under the %d tokens a new run may spend first, so it is a budget: run init without "
-                 "it, then limit budget=%d" % (envelope, DEFAULT_BUDGET, envelope))
+                 "it, then limit budget=%d. For a lower budget that may rise to it, limit --raise budget=<tokens> "
+                 "budget_envelope=%d" % (envelope, DEFAULT_BUDGET, envelope, envelope))
     return title, policy, envelope or 0
 
 
@@ -948,6 +949,10 @@ def main(argv):
                 # A fail rejected work nobody has reworked yet. A blocked verdict rejected none: the candidate on the
                 # table is still the one to test, so its successor starts on it as soon as its checks allow.
                 entry["after_candidate"] = after
+            elif members[old].get("start_now") == "1":
+                # The coordinator released the retired one onto the candidate that stands, and a blocked verdict
+                # rejected nothing: its successor is released onto it too, whoever is ready.
+                entry["start_now"] = "1"
             members[new] = entry
             members[old]["killed"] = "1"
             members[old]["replaced_by"] = new
@@ -968,11 +973,16 @@ def main(argv):
             waits = ("you verify the candidate prepared after it, whole, and no earlier one. You start when that "
                      "candidate exists and its checks are green: the coordinator launches your agent then.") if entry.get(
                 "after_candidate") else "you verify the candidate still on the table, whole, once its checks allow."
+            # Fresh, but held to what its predecessor was asked: the checks and the repository's rules are in those briefs,
+            # which a successor's own read, starting after them, never shows.
+            asked = " ".join("#%d" % p["seq"] for p in posts if p["agent"] == COORDINATOR and old in p["to"] and briefed(p))
+            earlier = ("\nWhat @%s was asked to check is yours to check: read its briefs first (%s), each with show --post=<n>."
+                       % (old, asked)) if asked else ""
             if "after_candidate" in entry:  # the brief about to be posted: a later one starts it early
                 entry["after_brief"] = len(posts) + 1
             posts.append(post_message(
                 COORDINATOR, "@%s BRIEF (replaces %s)\n@%s gave %s on candidate %s and is retired: %s %s%s"
-                % (new, old, old, word, after or "none", waits, ONE_VERDICT, held),
+                % (new, old, old, word, after or "none", waits, ONE_VERDICT, earlier + held),
                 [new], save_roster=True, brief=new))
             save(d, state)
             event(d, "transition", what="verifier-successor", member=new, replaces=old, candidate=after,
@@ -2313,6 +2323,10 @@ def main(argv):
                             and not member_budget(state, member)):
                         del member["paused"]
                         freed.append(name)
+            if envelope and not int(changes.get("budget_envelope", "1") or 0) and state.get("auto_budget") is True:
+                # The envelope capped what the board allocates: with it gone the allocation would rise past it, by
+                # nobody's word. The budget stays where it is saved, as it does once a member has started.
+                state["auto_budget"] = "fixed"
             for k, v in changes.items():
                 if v == "" or (k in ("budget", "budget_envelope", "member_budget") and not int(v)):  # zero is no budget
                     limits.pop(k, None)

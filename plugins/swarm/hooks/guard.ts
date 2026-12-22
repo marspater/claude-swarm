@@ -1004,7 +1004,7 @@ export function hidesInitEnvelope(command: string): boolean {
  * envelope, for a guard that could not run: read loosely. The fallback takes a throw here for a call.
  */
 export function mayLimit(command: string): boolean {
-  return hidesInitEnvelope(command) || (ENVELOPE_WORD.test(command) && boardCalls(command).some(call => call.action === 'init')) ||
+  return hidesInitEnvelope(command) || (ENVELOPE_WORD.test(command.replace(QUOTING, '')) && boardCalls(command).some(call => call.action === 'init')) ||
     hasHiddenBoardLimit(command) || hasHiddenBoardMilestone(command) || boardCalls(command).some(call => call.action === 'limit' || call.action === 'milestone')
 }
 

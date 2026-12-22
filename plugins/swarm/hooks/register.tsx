@@ -2023,6 +2023,8 @@ async function bindOnce($: EngineInterface, dir: string): Promise<boolean> {
     const boundDir = RUN.test(out) ? out : canonical
     if (await read($, run) === boundDir) return true
     const held = await holdFreshRun($, boundDir)
+    // A /clear during the hold: the run is the ended conversation's, not this one's.
+    if (sEpoch !== sessionEpoch || isEnding) return false
     await own($, boundDir)
     // After `own`, which drops what the run before was owed.
     if (held) notesOwed.push(held)
@@ -2073,15 +2075,17 @@ async function holdFreshRun($: EngineInterface, dir: string): Promise<string> {
   const unnamed = taken.state === 'made' ? unnamedFigures(taken) : UNREAD_ENVELOPE
   if (!unnamed.length) return ''
   const options = unnamed.map(one => one.option)
-  const isHeld = await ranLimit($, dir, options)
-  logEvent($, dir, 'budget-held', { options, held: isHeld })
+  // The board ends an envelope with the cut that sets the budget back, the user's own too: theirs is set again.
+  const kept = taken.state === 'made' && taken.envelope && !options.includes(CLEAR_ENVELOPE) && options.length ? [`budget_envelope=${taken.envelope}`] : []
+  const isHeld = await ranLimit($, dir, options) && (!kept.length || await ranLimit($, dir, ['--raise', ...kept]))
+  logEvent($, dir, 'budget-held', { options, kept, held: isHeld })
   const was = unnamed.map(one => one.was).join(' and ')
   // shortcut: one attempt, and the run is taken either way, since a run nobody drives is guarded by nothing. Upgrade to
   // a retry at each poll if this is ever seen to fail. An increment the user named for a run made in the same command
   // (`init`, then `limit --raise budget=+N`) is taken back too: the sum is no figure they wrote.
   if (!isHeld) return `Swarm could not take back ${was} this run was made with, which the user did not name. Do it before anything else: limit ${options.join(' ')}`
   // Nothing is said of a roster that could not be read: what it held is not known.
-  return taken.state === 'made' ? `Swarm took back ${was} this run was made with (limit ${options.join(' ')}): each is a total the user writes in this conversation. Once they name one, set it with limit --raise.` : ''
+  return taken.state === 'made' ? `Swarm took back ${was} this run was made with (limit ${options.join(' ')}): each is a total the user writes in this conversation. Once they name one, set it with limit --raise.${kept.length ? ` The envelope they named stands: ${kept.join(' ')}.` : ''}` : ''
 }
 
 /**

@@ -5228,6 +5228,25 @@ class BoardRegressions(unittest.TestCase):
         run(d, "limit", "budget=3000000")
         assert saved(d)["limits"] == {"budget": "3000000"}, saved(d)["limits"]
 
+    def test_clearing_an_envelope_never_lets_the_allocation_rise_past_it(self):
+        # The envelope capped what the board allocates to an unstarted team. Cleared, which takes nobody's word, the
+        # allocation would rise to what the team is estimated at: the budget stays where it is saved instead.
+        d = self.enveloped("3500000")
+        for name in "abcde":
+            run(d, "member", name, "owns=src/" + name, "size=l")
+        assert saved(d)["limits"]["budget"] == "3500000", saved(d)["limits"]
+        run(d, "limit", "budget_envelope=")
+        assert saved(d)["limits"] == {"budget": "3500000"}, saved(d)["limits"]
+        run(d, "member", "f", "owns=src/f", "size=l")  # a later member moves it no more
+        assert saved(d)["limits"] == {"budget": "3500000"}, saved(d)["limits"]
+
+    def test_the_hooks_set_the_users_envelope_again_after_taking_back_a_budget(self):
+        d = run(os.path.join(self.swarm, "env"), "init", "Regression").strip()
+        run(d, "limit", "--raise", "budget=9000000", "budget_envelope=12000000")
+        run(d, "limit", "budget=3000000")  # the cut ends the envelope
+        run(d, "limit", "--raise", "budget_envelope=12000000")
+        assert saved(d)["limits"] == {"budget": "3000000", "budget_envelope": "12000000"}, saved(d)["limits"]
+
     def test_limit_takes_an_envelope_with_raise_and_never_under_the_budget(self):
         d = self.init_run()
         def refused(*args):
@@ -12697,6 +12716,31 @@ class FreshVerifier(unittest.TestCase):
 
     def _unstarted(self, d):
         return [i for i in json.loads(run(d, "attention", "--json"))["items"] if i["kind"] == "unstarted"]
+
+    def test_a_successor_is_pointed_at_the_briefs_its_predecessor_was_given(self):
+        d, project = self._fresh()
+        run(d, "post", "coordinator", "--no-ask", "--brief=v", stdin="@v BRIEF\nRun the retry suite twice, on a cold cache.")
+        asked = board_posts(d)[-1]["seq"]
+        fail(d, "v", ["w"], "the retry sends two fetches")
+        brief = board_posts(d)[-1]["text"]
+        assert "read its briefs first (#%d)" % asked in brief, brief
+
+    def test_a_released_slot_given_other_work_waits_for_that_works_dependencies(self):
+        members = {"u": {"role": "worker"}, "x": {"role": "worker", "start_now": "1", "depends": "u", "id": ""}}
+        posts = [{"seq": 1, "agent": "coordinator", "to": ["x"], "text": "@x BRIEF", "brief": "x"}]
+        from board.posts import runnable
+        as_worker = runnable("x", members, posts, set())
+        members["x"]["role"] = "verifier"
+        assert (as_worker, runnable("x", members, posts, set())) == (False, True)
+
+    def test_a_blocked_verdict_passes_an_early_release_on_to_the_successor(self):
+        d, project = self._fresh()
+        state = saved(d)
+        state["members"]["v"]["start_now"] = "1"  # as hold_checks leaves a successor the coordinator released
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as roster:
+            json.dump(state, roster)
+        verdict(d, "v", "blocked", candidate="c1", note="the simulator would not boot")
+        assert saved(d)["members"]["v-2"].get("start_now") == "1", saved(d)["members"]["v-2"]
 
     def test_a_fail_retires_the_verifier_and_holds_its_successor_for_the_next_candidate(self):
         d, project = self._fresh()

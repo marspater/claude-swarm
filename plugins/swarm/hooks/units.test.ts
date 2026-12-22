@@ -2472,6 +2472,8 @@ test('the fallback refuses a command its readers cannot read where a run is driv
   for (const [command, expected] of [
     ['python3 /p/board.py /p/.swarm/next init Sweep budget_envelope=8000000', 'limit'],
     ['S=/p/board.py; python3 $S /p/.swarm/next init Sweep budget_envelope=8000000', 'limit'],
+    // the word split by quotes is the same word to the shell
+    ["python3 /p/board.py /p/.swarm/next init Sweep budget_env'elope'=8000000", 'limit'],
     ['python3 /p/board.py /p/.swarm/next init Sweep', undefined],
   ] as const) expect([command, fallbackBashDenial(command, true, true)]).toEqual([command, expected])
 })

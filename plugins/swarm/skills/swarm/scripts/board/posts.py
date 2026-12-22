@@ -343,7 +343,9 @@ def runnable(name, members, posts, ready, held=()):
     member = members[name]
     if name in held or member.get("milestone_held") == "1":
         return False
-    if member.get("start_now") == "1":  # the coordinator's brief released its hold: its work is what it was asked for
+    # The coordinator's brief released its hold: its work is what it was asked for. A slot since given other work has
+    # that work's own dependencies.
+    if member.get("start_now") == "1" and member.get("role") == "verifier":
         return True
     if member.get("role") != "verifier":
         return not unmet(member, members, ready)

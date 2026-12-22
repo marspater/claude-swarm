@@ -256,6 +256,8 @@ const BUDGET_WAYS: readonly (readonly [string, string, string | undefined, reado
   ['a budget nobody lifted is set again', madeWith({}, 0, false), undefined, ['limit budget=3000000']],
   ['a raise and an envelope go in one command', madeWith({ budget: '9000000', budget_envelope: '12000000' }, 0, false), undefined, ['limit budget=3000000 budget_envelope=']],
   ['the figure the user wrote stands', madeWith({ budget: '9000000' }, 0, false), 'set the budget to 9M', []],
+  // the board ends an envelope with the cut: the one the user named is set again
+  ['a raise nobody named beside the envelope the user wrote', madeWith({ budget: '9000000', budget_envelope: '12000000' }, 0, false), 'it may rise to 12M', ['limit budget=3000000', 'limit --raise budget_envelope=12000000']],
   ['a cut stands', madeWith({ budget: '1000000' }, 0, false), undefined, []],
   ['the board\'s own allocation stands', madeWith({ budget: '7400000' }), undefined, []],
   ['a run that has spent keeps its raise', madeWith({ budget: '9000000' }, ALREADY_SPENT, false), undefined, []],
