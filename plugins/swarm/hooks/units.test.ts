@@ -912,7 +912,7 @@ test('rtk bypass hands the command after it to the readers, and any other rtk wo
   expect(bashWriteTargets('env T=1 rtk bypass rm -rf src', '/project').targets).toEqual(['/project/src'])
   expect(bashWriteTargets('rtk bypass --skip-env rm -rf src', '/project').targets).toEqual(['/project/src'])
   // a word rtk keeps for a tool of its own hands its line to that tool: refused, never read as writing nothing
-  for (const command of ['rtk recall 3f2a', 'rtk lint --fix src', 'rtk run -c "rm -rf src"', 'rtk err --shell sh "rm -rf src"', 'rtk -v git rm -rf src']) {
+  for (const command of ['rtk recall 3f2a', 'rtk lint --fix src', 'rtk run -c "rm -rf src"', 'rtk err --shell sh "rm -rf src"', 'rtk -v git rm -rf src', 'rtk pnpm exec rm -rf src', 'rtk uv run rm.py', 'rtk rewrite rm -rf src', 'rtk hook rm -rf src', 'rtk diff a b']) {
     expect([command, bashWriteTargets(command, '/project').unreadable]).toEqual([command, true])
   }
   // a word that only shapes the output, a command rtk proxies under its own name, and a word that is none of rtk's

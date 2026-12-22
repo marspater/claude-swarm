@@ -1491,19 +1491,26 @@ export function scriptIndex(statementWords: readonly string[], file: string, inp
 // rtk's words that run the command after them as it stands and only shape what it prints (`rtk err --help`:
 // "<COMMAND>... Command to run"), beside `bypass`.
 export const RTK_FILTERS: ReadonlySet<string> = new Set(['err', 'test', 'summary'])
-// rtk's words that are the command of that name with its own arguments (`rtk grep --help` prints grep's usage, `rtk git
-// --help` git's): with the word `rtk` gone the rest is that command. Only those: `rtk npm x` runs `npm run x`, and
-// `rtk lint`, `rtk format` and the like run tools of rtk's choosing.
-export const RTK_PROXIES: ReadonlySet<string> = new Set(['ls', 'tree', 'git', 'gh', 'grep', 'rg', 'find', 'diff', 'wc', 'curl', 'wget', 'bun', 'bunx', 'pnpm', 'cargo', 'tsc'])
 const RTK_BYPASS = 'bypass'
-// Every other word rtk keeps for a tool of its own (`rtk --help`, 0.40): what one runs, and what that writes, is not
-// read. A word that is none of rtk's runs as the command it names (`rtk xcodebuild -version`), and is read as it.
-export const RTK_OWN: ReadonlySet<string> = new Set(['read', 'smart', 'glab', 'aws', 'psql', 'json', 'deps', 'env', 'log', 'dotnet', 'docker', 'kubectl', 'oc', 'ast-grep', 'init', 'gain', 'pipeline', 'methods', 'plugins', 'tasks', 'cc-economics', 'config', 'jest', 'vitest', 'ctest', 'prisma', 'ng', 'next', 'nix', 'lint', 'prettier', 'format', 'playwright', 'npm', 'npx', 'discover', 'session', 'telemetry', 'llm-proxy', 'learn', 'run', 'proxy', 'recall', 'pipe', 'trust', 'untrust', 'help'])
+// Every word rtk keeps for a tool of its own (`rtk --help`, rtk 1.4.0): what one runs, and what that writes, is not
+// read. Left out on purpose are the words checked, by their `--help`, to run the command of that name with its own
+// arguments: ls, tree, git, gh, grep, rg, find, wc, curl, wget, bun, bunx, cargo. Those read as a word that is none of
+// rtk's does, which rtk runs as the command it names (`rtk xcodebuild -version`). A word a later rtk adds belongs
+// here until it is checked the same way: `rtk pnpm`, `rtk diff` and `rtk tsc` print rtk's own usage or run another
+// tool, and `rtk npm x` runs `npm run x`.
+export const RTK_OWN: ReadonlySet<string> = new Set([
+  'read', 'smart', 'glab', 'aws', 'psql', 'pnpm', 'json', 'deps', 'env', 'diff', 'log', 'dotnet', 'docker', 'kubectl', 'oc', 'ast-grep', 'init',
+  'gain', 'pipeline', 'methods', 'plugins', 'tasks', 'cc-economics', 'config', 'jest', 'vitest', 'ctest', 'prisma', 'tsc', 'ng', 'next', 'nix',
+  'lint', 'prettier', 'format', 'playwright', 'npm', 'npx', 'discover', 'session', 'telemetry', 'llm-proxy', 'learn', 'run', 'proxy', 'recall',
+  'pipe', 'trust', 'untrust', 'verify', 'ruff', 'sqlfluff', 'pytest', 'mypy', 'php', 'phpunit', 'phpstan', 'pest', 'paratest', 'ecs', 'pint',
+  'phpt', 'rake', 'rubocop', 'rspec', 'pip', 'uv', 'deno', 'go', 'sbt', 'gt', 'golangci-lint', 'gradlew', 'mvn', 'mvnd', 'hook-audit', 'rewrite',
+  'hook', 'help',
+])
 
 /**
  * Where a statement's own command starts behind a leading rtk: after `rtk bypass`, which runs what follows with rtk's
- * shaping off, after a filter word that names its command at once, and after `rtk` alone before a command it proxies
- * or one that is no word of rtk's.
+ * shaping off, after a filter word that names its command at once, and after `rtk` alone before a word that is none
+ * of rtk's own.
  * 0 for any other form, which the readers take for a command they cannot place. Seen 2026-12-22: on a machine where
  * every command goes through rtk, `rtk grep -nE "a|b" README.md` was refused as a hidden `verify.py checks`.
  */

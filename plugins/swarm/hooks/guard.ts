@@ -2,7 +2,7 @@
 // as the shell runs it. Needs the engine only for the file system and git.
 import type { EngineInterface } from 'claude-code'
 
-import { RTK_FILTERS, RTK_OWN, RTK_PROXIES, ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMAND_CAP, COMMITTING, heldBoardNames, isOverlong, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, QUOTED_CHAR, QUOTED_LITERALS, guardedQuoteEnd, RUNNERS, runsHeldInitStatement, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, suCommand, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
+import { RTK_FILTERS, RTK_OWN, ansiQuoteEnd, boardCalls, CASE_PATTERN, closesAfter, COMMAND_CAP, COMMITTING, heldBoardNames, isOverlong, PRINTERS, printersMayRun, GIT_BUILTINS, hasOutputRedirect, launches, makesCommit, NAMES_COMMIT, type ParsedBoardCall, QUOTED_CHAR, QUOTED_LITERALS, guardedQuoteEnd, RUNNERS, runsHeldInitStatement, scanShell, scriptIndex, scriptsRun, shellLaunch, SHELLS, shellWords, suCommand, type Statement, substitutions, TRAILING_SLASHES, UNREAD, unwrap, withoutRedirects } from './command'
 import { pathCovers, type Roster } from './roster'
 
 export function normalizePath(p: string): string {
@@ -840,8 +840,8 @@ const RTK_OWN_HELP = new Set(['-h', '--help'])
  * WORDS once a leading rtk is read, with what stands before it kept in place (`env FOO=1 rtk …`, `time rtk …`).
  * `rtk bypass <command>` runs the command after it as itself — the wrapper rtk's hook puts on a call it rewrote — and
  * so does `rtk proxy`, its deprecated alias: a write behind either is that same write, and rtk's own help runs nothing.
- * A word that only shapes the command's output (`rtk err <command>`) is read the same way, a command rtk proxies under
- * its own name (`rtk git status`, `rtk grep …`) is read as that command, and `rtk read` as `cat`.
+ * A word that only shapes the command's output (`rtk err <command>`) is read the same way, a word that is none of rtk's
+ * own (`rtk git status`, `rtk grep …`, `rtk xcodebuild …`) is read as the command it names, and `rtk read` as `cat`.
  * Every other form is `unknown`: rtk hands the rest of its line to a tool of its own (`rtk lint`, `rtk recall <id>`,
  * `rtk run -c …`), so what runs, and what that writes, cannot be read here, and a reader refuses it rather than read it
  * as writing nothing.
@@ -852,10 +852,8 @@ function withoutRtk(words: readonly string[]): RtkWords {
   const sub = words[at + 1]
   // Bare `rtk`, and rtk's own help: no command of its runs, and no reader here knows the name `rtk`.
   if (sub === undefined || RTK_OWN_HELP.has(sub)) return { unknown: false, words: [...words] }
-  // A command rtk proxies under its own name is that command: `rtk git rm x` writes what `git rm x` writes.
-  // So is a word that is none of rtk's, which it runs as the command it names (`rtk xcodebuild -version`).
-  const isOwn = RTK_WRAPPERS.has(sub) || RTK_OWN.has(sub) || sub.startsWith('-')
-  if (RTK_PROXIES.has(sub) || !isOwn) return { unknown: false, words: [...words.slice(0, at), ...words.slice(at + 1)] }
+  // A word that is none of rtk's own runs as the command it names: `rtk git rm x` writes what `git rm x` writes.
+  if (!RTK_WRAPPERS.has(sub) && !RTK_OWN.has(sub) && !sub.startsWith('-')) return { unknown: false, words: [...words.slice(0, at), ...words.slice(at + 1)] }
   if (sub === RTK_READ) return { unknown: false, words: [...words.slice(0, at), CAT, ...words.slice(at + 2)] }
   if (!RTK_WRAPPERS.has(sub)) return { unknown: true }
   let run = at + 2

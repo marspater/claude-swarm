@@ -865,6 +865,13 @@ test('F3: a command behind rtk reads as the command it runs, and a word rtk keep
   expect((await bash('rtk err rm -rf src', 'cara-1')).deny).toContain('claimed by @')
   expect((await bash('rtk git rm -rf src/bob/b.ts')).deny).toContain('instead')
   expect((await bash('rtk rm -rf src/bob')).deny).toContain('claimed by @bob')
+  // a board call behind rtk is the board call it is: another member's post, a raise, an envelope at init, an approval
+  expect((await bash(`rtk python3 /p/board.py "${OWNED}" post bob --no-ask`)).deny).toBeDefined()
+  const coordinator = (command: string) => toolCall($, { tool: 'Bash', command })
+  expect((await coordinator(`rtk python3 /p/board.py "${OWNED}" limit --raise budget=9000000`)).deny).toBeDefined()
+  expect((await coordinator(`rtk err python3 /p/board.py "${OWNED}" limit --raise budget=9000000`)).deny).toBeDefined()
+  expect((await coordinator('rtk err python3 /p/board.py /project/.swarm/next init Sweep budget_envelope=8000000')).deny).toBeDefined()
+  expect((await coordinator(`rtk python3 /p/board.py "${OWNED}" approve accept`)).deny).toBeDefined()
   // and a read behind rtk is a read (seen 2026-12-22: refused to three members as a write nobody could name)
   expect((await bash('rtk read README.md; rtk grep -nE "a|b" README.md; rtk xcodebuild -version')).deny).toBeUndefined()
 })
