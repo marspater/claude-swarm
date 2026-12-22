@@ -421,6 +421,15 @@ test('at 80% of the run budget an investigator is told to post and carry on with
   }
 })
 
+test('past 150k of its context an investigator is told to send its reads together, every other kind to read slices', async ($, on) => {
+  const noteAfter = await kindsRun($, on)
+  const lead = 'Swarm: your context holds about 160k tokens, and every step reads all of it again.'
+  for (const name of ['inv', 'wrk', 'ver', 'des', 'exp', 'arch']) {
+    const tip = name === 'inv' ? 'Send the Read calls for the ranges you still need together in one message, not one read per step.' : 'Search and read slices, not whole files.'
+    expect([name, (await noteAfter(name, 160_000)).at(-1)]).toEqual([name, expect.stringContaining(`${lead} ${tip} Post what you have on the board as soon as it stands; `)])
+  }
+})
+
 test('#7: failed agent.list() does not poison strangers for swarm members', async ($, on) => {
   let listFails = true
   const state = {

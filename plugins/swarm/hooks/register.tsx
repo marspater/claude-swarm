@@ -504,7 +504,10 @@ function spendNotes(agentId: string): string[] {
     const stopTail = stop !== undefined
       ? `at ${compact(stop)} your tools stop and you must report.`
       : `at ${compact(CONTEXT_STOP)} a read-only member's tools stop and it must report.`
-    notes.push(`Swarm: your context holds about ${compact(held)} tokens, and every step reads all of it again. Search and read slices, not whole files. Post what you have on the board as soon as it stands; ${stopTail}`)
+    const readTip = kind === 'investigator'
+      ? 'Send the Read calls for the ranges you still need together in one message, not one read per step.'
+      : 'Search and read slices, not whole files.'
+    notes.push(`Swarm: your context holds about ${compact(held)} tokens, and every step reads all of it again. ${readTip} Post what you have on the board as soon as it stands; ${stopTail}`)
   }
   if (windingDown !== '' && agentRuns.get(agentId) === windingDown && !windTold.has(agentId)) {
     windTold.add(agentId)
