@@ -2,7 +2,7 @@
 
 How the plugin works as of `main` at `07c277c0` (0.7.0 plus the 0.8.0 work, not yet bumped). Written to be assessed: each claim names the symbol that proves it, and the last sections list the rules that must hold and the known weak spots.
 
-Paths are relative to `plugins/swarm/`. `board.py`, `verify.py` and `common.py` are in `skills/swarm/scripts/`.
+Paths are relative to `plugins/swarm/`. `board.py`, the `board/` package it starts, `verify.py` and `common.py` are in `skills/swarm/scripts/`.
 
 ## In one paragraph
 
@@ -82,7 +82,7 @@ A worker's third `fail` in a row with the first defect still open pauses the run
 
 ## Handover: one path
 
-`replace_member` in `board.py` is the only way a member changes hands. The `replace` command calls it, and so does `hand_over`, the automatic path.
+`replace_member` in `board/commands.py` is the only way a member changes hands. The `replace` command calls it, and so does `hand_over`, the automatic path.
 
 ```mermaid
 flowchart TB
@@ -127,7 +127,7 @@ A cache counts as cold 300 seconds after the member's last step (`CACHE_TTL_SECO
 
 ## What wakes the coordinator
 
-Its context is re-read at every turn, so a wake must need a decision. `wakes_coordinator` in `board.py` and `wakesCoordinator` in `hooks/roster.ts` hold the same rule, and `tests/parity.json` checks both. With new-run defaults:
+Its context is re-read at every turn, so a wake must need a decision. `wakes_coordinator` in `board/wakes.py` and `wakesCoordinator` in `hooks/roster.ts` hold the same rule, and `tests/parity.json` checks both. With new-run defaults:
 
 | Wakes it | Stays on the board |
 |---|---|
@@ -182,9 +182,11 @@ Check these first when assessing a change.
 | Neither engine nor hooks start a member; the coordinator does | no `$.agent.spawn(` call in `hooks/register.tsx` |
 | Guards refuse when they cannot read a command | `hooks/guard.ts`, `fallbackBashDenial` |
 | A commit holding a retired member's rejected work reaches no candidate | `withdrawn_in`, `carried`, `foreign_unpassed` |
-| A member's commit changes only files in its `paths=` | `ready` in `board.py`, `path_covers` in `common.py` |
+| A member's commit changes only files in its `paths=` | `ready` in `board/commands.py`, `path_covers` in `common.py` |
 | Rules held in both languages have a shared vector | `tests/parity.json` |
-| `verify.py` imports `board.py`; the reverse only inside functions | the import lines of both |
+| `verify.py` imports the `board` package; the reverse only inside functions | the import lines of both |
+| A module of `board/` imports only from those before it in the order `board/__init__.py` gives | the import lines of each |
+| Only `board.py` runs a board command: the guards know the engine by that name | `test_only_the_entry_point_runs_a_command` |
 
 From `plugins/swarm`, this confirms the symbols above still exist and that no hook starts an agent:
 
@@ -192,7 +194,7 @@ From `plugins/swarm`, this confirms the symbols above still exist and that no ho
 cd plugins/swarm
 for s in replace_member hand_over handover_due at_rest predecessor_work foreign_unpassed withdrawn_in carried \
          readiness wakes_coordinator policy_of heavy cold_wake run_plan write_handover; do
-  grep -q "def $s(" skills/swarm/scripts/board.py || echo "missing: $s"
+  grep -rq --include="*.py" "def $s(" skills/swarm/scripts/board/ || echo "missing: $s"
 done
 grep -nF '$.agent.spawn(' hooks/register.tsx && echo "a hook starts an agent"
 python3 -B tests/check.py --all
@@ -202,7 +204,7 @@ python3 -B tests/check.py --all
 
 - **Not proven live.** The verifier stop and automatic handover have run only in tests, never in a real session.
 - **Thin measurements.** The handover figures come from one run with 15 cold steps. The verifier stop comes from four verifiers in one run, which peaked at 68k, 115k, 213k and 268k.
-- **Large files.** `board.py` is about 9,600 lines and `hooks/register.tsx` about 8,600. `replace_member` is a closure inside `main`, so it can only be tested through commands.
+- **Large files.** `board/commands.py` is about 4,000 lines, some 3,400 of them `main`, and `hooks/register.tsx` about 8,700. `replace_member` is a closure inside `main`, so it can only be tested through commands.
 - **Two languages.** Wake, policy and context rules exist in both Python and TypeScript. Only a parity vector shows when they drift.
 - **Verifier past its stop.** One that files a `fail` but never its closing verdict is woken once more for the next candidate, with up to about 300,000 tokens held.
 - **A 2-second gap.** Hooks learn of a retirement at the next poll, so a retired member can finish a call it already began.
@@ -211,7 +213,7 @@ python3 -B tests/check.py --all
 ## Reading order for an assessment
 
 1. This file, then `AGENTS.md` for the development rules.
-2. `board.py`: `POLICY`, `readiness`, `wakes_coordinator`, `handover_due`, then `replace_member`.
+2. `board/`: `POLICY` (`roster.py`), `readiness` (`posts.py`), `wakes_coordinator` (`wakes.py`), `handover_due` (`handover.py`), then `replace_member` (`commands.py`).
 3. `hooks/register.tsx`: `refresh`, `deliver`, the `tool.call` and `agent.spawn` handlers.
 4. `verify.py`: `prepare`, `check_current`, `_accept_locked`, `commit`.
 5. `tests/test_board.py`, class `PieceHandover`, for the handover cases as runnable examples.

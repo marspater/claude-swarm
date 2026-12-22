@@ -1,8 +1,8 @@
-"""Low-level helpers board.py and verify.py share. Imports neither of them."""
+"""Low-level helpers the board package and verify.py share. Imports neither of them."""
 import os
 import subprocess
-import tempfile
 
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))  # the folder of board.py and verify.py
 GIT_ENV_STRIP = {
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
@@ -23,6 +23,7 @@ def path_covers(claim, path):
 
 
 def atomic_write(path, value):
+    import tempfile  # late: with shutil under it, half the import time of a command that writes nothing
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:

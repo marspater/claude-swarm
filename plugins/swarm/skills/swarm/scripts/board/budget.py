@@ -1,0 +1,239 @@
+"""Tokens: what was spent and by whom, each member's share, cold wakes, and when a budget pauses."""
+import hashlib
+import re
+
+from .journal import COORDINATOR
+from .roster import (
+    ALLOWANCE, AUTO_MAX, COORDINATOR_BASE, COORDINATOR_PER_MEMBER, DEFAULTS, EFFORT_COST, EFFORT_LEVELS, MEMBER_CAP,
+    RESERVE, ROOM_SHARE, SIZES, assigned, cap, context_stop, kind_of, own_report, team_of,
+)
+
+SPEND_FLOOR = 200_000  # a share of less says nothing about the run
+SPEND_SHARE, PAIR_SHARE = 1 / 2, 3 / 4  # of the run's tokens with three or more members using any, of the pair's with two
+# Spent by a worker or verifier without posting or reading: it is going round in circles. A step is one model response,
+# so a long stretch of honest edits stays well under it. Each step re-reads the member's conversation, some 14,000
+# charged tokens at 100,000 held, so the token count catches heavy spinning earlier too.
+LOOP_STEPS, LOOP_TOKENS = 150, 750_000
+# No run is without a bound: one made with no budget named pauses here and the user is asked. Seen live: a run nobody
+# had capped spent 7.8M tokens before the user looked. Five members on a task of a few files use about this much.
+DEFAULT_BUDGET = 3_000_000
+TURNS_KEPT = 2000
+
+
+def budget_usage(state):
+    budget = int(state.get("limits", {}).get("budget", "0"))
+    total = sum(state.get("usage", {}).get("tokens", {}).values())
+    return budget, total
+
+
+def budget_pause(state):
+    """Whether the run's pause is its budget's, by the field that says why it paused."""
+    if "paused_by" in state:
+        return state["paused_by"] == "budget"
+    # Legacy: a pause set before 0.4.12 has no `paused_by`; its reason is the board's own `spent` text.
+    return str(state.get("paused", "")).startswith("token budget of ")
+
+
+def spent(budget):
+    return f"token budget of {budget} spent"
+
+
+def usage_key(member):
+    """The key a member's usage is kept under: a hash of its agent address, which the hooks report turns by."""
+    return hashlib.sha256(("swarm-agent:" + member.get("id", "")).encode()).hexdigest()
+
+
+def usage_keys(member):
+    """Every key MEMBER's usage is kept under: its address now and each it restarted from (`spent_as`). Seen in an
+    audit: a member restarted on a new address showed no tokens, and its cap counted from zero again."""
+    earlier = member.get("spent_as")
+    return {usage_key(member), *(earlier if isinstance(earlier, list) else ())}
+
+
+def charged_member(state, actor):
+    """The roster name a turn's token report was charged to: the coordinator, the member holding that usage key, or
+    the key itself when the roster holds no such member (an agent the board never registered)."""
+    if actor == COORDINATOR:
+        return COORDINATOR
+    for name, member in (state.get("members") or {}).items():
+        if name != COORDINATOR and member.get("id") and actor in usage_keys(member):
+            return name
+    return actor
+
+
+def readdressed(state, member):
+    """Keeps what MEMBER spent at its address now, as it moves to another. An address that spent nothing, such as one
+    recorded by mistake, is not kept: another member may own it, and its spend would count twice."""
+    key = usage_key(member)
+    if member.get("id") and key in state.get("usage", {}).get("tokens", {}) and key not in member.setdefault("spent_as", []):
+        member["spent_as"].append(key)
+
+
+def used_by(state, member):
+    tokens = state.get("usage", {}).get("tokens", {})
+    return sum(tokens[key] for key in usage_keys(member) if type(tokens.get(key)) is int)
+
+
+def keys_by_name(members):
+    """{name: the keys its usage is kept under}, the coordinator's included."""
+    return {name: {COORDINATOR} if name == COORDINATOR else usage_keys(member) for name, member in members.items()}
+
+
+def member_budget(state, member):
+    return int(member.get("budget") or state.get("limits", {}).get("member_budget")
+               or member.get("alloc", 0) * MEMBER_CAP)
+
+
+def allocation(state):
+    """Each active member's share of an allocated budget, the coordinator's, and the reserve."""
+    team = {name: m for name, m in team_of(state["members"]).items() if not m.get("killed")}
+    # Size sets the effort when none is named, so it is counted once: only an effort named for the member, against
+    # its type's default, moves the share again.
+    def named(m):
+        effort = m.get("effort")
+        if effort not in EFFORT_LEVELS or m.get("sized"):
+            return 1
+        base = DEFAULTS.get(kind_of(m), ("", ""))[1]
+        return EFFORT_COST[effort] / EFFORT_COST.get(base, 1)
+    shares = {name: round(ALLOWANCE.get(kind_of(m), ALLOWANCE["worker"]) * SIZES.get(m.get("size") or "m", 1) * named(m))
+              for name, m in team.items()}
+    return shares, COORDINATOR_BASE + COORDINATOR_PER_MEMBER * len(team), int(sum(shares.values()) * RESERVE)
+
+
+def allocate(state):
+    """While the budget is the board's to set and nobody has started, it follows the planned team. It freezes when the
+    first member starts: from then on only the user's word (`limit budget=`) moves it, so a coordinator cannot raise
+    its own bound by adding members. Never stored at or below what is used: that would pause the run at once."""
+    members = state.get("members", {})
+    team = team_of(members) if COORDINATOR in members else {}
+    if not state.get("auto_budget") or not team:
+        return
+    shares, coordinator, reserve = allocation(state)
+    if state["auto_budget"] is not True or any(m.get("id") for name, m in members.items() if name != COORDINATOR):
+        state["auto_budget"] = "fixed"  # for good: a retired first member does not open it again
+        # The total stays, but a member added since still gets a share to be stopped at: with none it could spend
+        # whatever the run has left. Shares already given are kept.
+        for name in shares:
+            members[name].setdefault("alloc", shares[name])
+        return
+    for name, member in members.items():  # a member retired before any start gives its share back
+        if name in shares:
+            member["alloc"] = shares[name]
+        else:
+            member.pop("alloc", None)
+    total = min(sum(shares.values()) + coordinator + reserve, AUTO_MAX)
+    if total > budget_usage(state)[1]:
+        state.setdefault("limits", {})["budget"] = str(total)
+
+
+def pause_over_budget(state, names):
+    """Pauses each of NAMES already at its own budget, as `account` does when a turn crosses it: a budget lowered
+    under what a member has spent stops it now, not a turn later."""
+    for name in names:
+        member = state["members"][name]
+        own = member_budget(state, member)
+        if (name != COORDINATOR and not member.get("killed") and member.get("id") and own
+                and used_by(state, member) >= own):
+            # Already paused, it keeps its pause, under the budget now in force, as the run's own pause does.
+            was, member["paused"] = member.get("paused"), spent(own)
+            if not was:
+                print("paused: @%s, %s. With the user's word, raise it with member %s budget=+<tokens>, then resume %s" % (name, member["paused"], name, name))
+
+
+def progress(state, member):
+    """Note that MEMBER posted or read: the loop check counts its turns and tokens from here. True when that changed."""
+    usage, key = state.get("usage", {}), usage_key(member)
+    mark = [usage.get("steps", {}).get(key, 0), usage.get("tokens", {}).get(key, 0)]
+    if not member.get("id") or mark == usage.get("marks", {}).get(key, [0, 0]):
+        return False
+    usage.setdefault("marks", {})[key] = mark
+    return True
+
+
+# What a report spent before weighting, and what started its turn: `<wake>:<fresh input>,<cache writes>,<cache reads>,<output>`.
+# A step's report ends with the context that step read (`,<held>`): a turn's end sums several steps and says none.
+USAGE_DETAIL = re.compile(r"([a-z]+(?:\+[a-z]+){0,3}):([0-9]{1,15}),([0-9]{1,15}),([0-9]{1,15}),([0-9]{1,15})(?:,([0-9]{1,15}))?")
+TOOLS_DETAIL = re.compile(r"tools=([A-Za-z0-9_-]{1,80}:[1-9][0-9]{0,9}:[0-9]{1,15}(?:,[A-Za-z0-9_-]{1,80}:[1-9][0-9]{0,9}:[0-9]{1,15}){0,11})")
+# How long a conversation's prompt cache stays warm with no read of it, in seconds: five minutes, the default TTL
+# (the extended one is an hour and costs more to write). A step that resumes a member after a longer gap has to read
+# its whole context again at full input price, which `stats` counts as a cold wake and prices as the reread tax.
+CACHE_TTL_SECONDS = 300
+# A step whose cache read is under this share of the context it held, and which wrote back at least the second share
+# of it, paid for the whole context again: that is a cold prompt, whatever the gap before it was (a re-read the cache
+# could not serve: a compaction, a changed prefix, a member resumed in another process).
+COLD_READ_SHARE, COLD_WRITE_SHARE = 0.1, 0.5
+# The cold steps `stats` groups by the context they re-read: bands of this many tokens, the last one open.
+COLD_BAND, COLD_BANDS = 25_000, 8
+
+
+def epoch_second(value):
+    """VALUE as a UTC epoch second, or None when it is no such figure: a whole number of at least one, written as an
+    int or as a float naming one (a hand-edited roster, tests/parity.json `cold_wakes`). A bool is no second, and
+    neither is a string, a fraction or a negative."""
+    if value is True or value is False:
+        return None
+    whole = type(value) is float and value.is_integer()
+    return int(value) if (type(value) is int or whole) and value >= 1 else None
+
+
+def cold_wake(member, now):
+    """Whether waking MEMBER at NOW found its prompt cache gone: its last charged step is further back than the
+    cache's TTL, so the whole context it holds is read again at full input price instead of out of the cache.
+
+    It reads the member record and nothing else, which is what keeps a wake from depending on the run's debug log.
+    A roster from before 0.8.0 has no `last_step_at`, and a member that never stepped has no cache of its own to
+    lose: neither is a cold wake, so the rule never claims a re-read it cannot price.
+    """
+    last = epoch_second(member.get("last_step_at"))
+    return last is not None and now - last > CACHE_TTL_SECONDS
+
+
+def heavy(name, member, posts, cap_val=None):
+    """Whether waking NAME would only pay for its context again: a member past its context stop whose report is
+    on the board. With no report it is woken once more, to write one: its tools are stopped, its work is not lost.
+    A verifier's report is the verdict that ended its pass past the stop (`reason`), never a fail: more may follow it."""
+    stop = context_stop(kind_of(member), cap_val)
+    if stop is None or member.get("killed") or int(member.get("held", 0)) < stop:
+        return False
+    mine = assigned(member, posts)
+    if member.get("role") == "verifier":
+        return any(post["agent"] == name and post.get("reason") == "ceiling" for post in mine)
+    return own_report(name, mine) is not None
+
+
+DETAIL_COLUMNS = ("Steps", "Fresh input", "Cache writes", "Cache reads", "Output")
+
+
+def parse_tools_detail(raw):
+    """Parse `tools=Name:calls:bytes,...`; return None when malformed so the charge still lands."""
+    match = TOOLS_DETAIL.fullmatch(raw)
+    if not match:
+        return None
+    parsed = {}
+    for entry in match.group(1).split(","):
+        name, calls, nbytes = entry.split(":")
+        prev = parsed.get(name)
+        parsed[name] = {
+            "calls": (prev["calls"] if prev else 0) + int(calls),
+            "bytes": (prev["bytes"] if prev else 0) + int(nbytes),
+        }
+    return parsed
+
+
+END_CHARGE = "end=1"  # the hooks' mark on a turn's end report: the part of the turn no step of it reported
+
+
+def room_left(state: dict, member: dict) -> "str | None":
+    """The figures of an investigator not yet told so that is far below every bound (ROOM_SHARE), or None: its context
+    stop, and each budget that is set. One at its ceiling, paused or with no held figure on record has none."""
+    if (kind_of(member) != "investigator" or member.get("room_told") or member.get("ceiling") or state.get("paused")
+            or member.get("paused") or type(member.get("held")) is not int):
+        return None
+    stop, own, used = context_stop("investigator", cap(state)), member_budget(state, member), used_by(state, member)
+    run_budget, total = budget_usage(state)
+    if (stop is None or member["held"] >= int(ROOM_SHARE * stop) or (own != 0 and used >= ROOM_SHARE * own)
+            or (run_budget != 0 and total >= ROOM_SHARE * run_budget)):
+        return None
+    spend = f", member budget {used:,}/{own:,}" if own > 0 else ""
+    spend += f", run budget {total:,}/{run_budget:,}" if run_budget > 0 else ""
+    return f"held {member['held']:,} of {stop:,} stop{spend}"
