@@ -13,7 +13,7 @@ sys.dont_write_bytecode = True
 
 from common import path_covers  # noqa: E402
 
-from .budget import allocation, budget_usage, cold_wake, heavy, parse_tools_detail, usage_key
+from .budget import allocation, budget_bound, budget_usage, cold_wake, heavy, parse_tools_detail, usage_key
 from .candidate import (
     FAILING, GATE_RUNNING_PREFIX, JSON_EXT, checks_running, gate_file, gate_waiter_running, held_verifiers,
     open_gates, rerun_no_owner, resting, route_of, running_record, sameness_measured, start_note, superseded_checks,
@@ -53,7 +53,7 @@ __all__ = [
     "QUESTION", "REPORT_WORD", "RULINGS", "SHARED_LOCK", "SHELL_SPAN", "SHELL_WITH", "SUPPRESSED_EVENTS",
     "SUPPRESSED_FILE", "WAKE_ATTEMPTS", "accept_policy", "accepted_units", "allocation", "answers_in", "answers_of",
     "append_post", "asks", "assigned", "assignment_start", "attention", "available_to_act", "briefed",
-    "budget_usage", "can_receive_turn", "checks_running", "claims", "close_by_policy", "cold_step", "cold_steps",
+    "budget_bound", "budget_usage", "can_receive_turn", "checks_running", "claims", "close_by_policy", "cold_step", "cold_steps",
     "cold_wake", "commit_before", "context_ledger", "context_stop", "dependencies", "detached", "edges", "end_gate",
     "event", "events_of", "fail_owned", "fenced", "foreign_group", "gate_event", "gate_file", "gate_on",
     "gate_waiter_running", "handover_due", "handover_next_check", "heavy", "held_band", "held_verifiers",

@@ -26,6 +26,38 @@ def budget_usage(state):
     return budget, total
 
 
+def budget_envelope(state: dict) -> int:
+    """The total the user said the run's budget may rise to, or 0 when they named none."""
+    return int(state.get("limits", {}).get("budget_envelope") or 0)
+
+
+def budget_bound(state: dict) -> int:
+    """What the run may spend before its budget pauses it: the budget, or the envelope above it. 0 with no budget. What
+    tells members the run is nearly spent is measured against this, never against a budget that is about to rise."""
+    budget = budget_usage(state)[0]
+    return max(budget, budget_envelope(state)) if budget else 0
+
+
+def raise_to_envelope(state: dict) -> int:
+    """Raises a spent budget to the envelope above it, once: from there the run is an ordinary one with that budget.
+    The budget it replaced, or 0 when there was nothing to raise. No pause is touched, whatever set it."""
+    budget, total = budget_usage(state)
+    if not budget or total < budget or budget_bound(state) == budget:
+        return 0
+    state["limits"]["budget"] = str(budget_envelope(state))
+    if state.get("auto_budget"):
+        state["auto_budget"] = "fixed"  # the team's allocation no longer sets it, or it would fall and rise again
+    return budget
+
+
+def envelope_note(state: dict) -> str:
+    """What to say of the envelope beside the budget's figure, or nothing when the user named none."""
+    budget, envelope = budget_usage(state)[0], budget_envelope(state)
+    if not envelope:
+        return ""
+    return " (rises once to the user's envelope of %s)" % f"{envelope:,}" if envelope > budget else " (the user's envelope)"
+
+
 def budget_pause(state):
     """Whether the run's pause is its budget's, by the field that says why it paused."""
     if "paused_by" in state:
@@ -103,7 +135,8 @@ def allocation(state):
 def allocate(state):
     """While the budget is the board's to set and nobody has started, it follows the planned team. It freezes when the
     first member starts: from then on only the user's word (`limit budget=`) moves it, so a coordinator cannot raise
-    its own bound by adding members. Never stored at or below what is used: that would pause the run at once."""
+    its own bound by adding members. Never stored at or below what is used, which would pause the run at once, nor over
+    the envelope the user named."""
     members = state.get("members", {})
     team = team_of(members) if COORDINATOR in members else {}
     if not state.get("auto_budget") or not team:
@@ -121,7 +154,7 @@ def allocate(state):
             member["alloc"] = shares[name]
         else:
             member.pop("alloc", None)
-    total = min(sum(shares.values()) + coordinator + reserve, AUTO_MAX)
+    total = min(sum(shares.values()) + coordinator + reserve, AUTO_MAX, budget_envelope(state) or AUTO_MAX)
     if total > budget_usage(state)[1]:
         state.setdefault("limits", {})["budget"] = str(total)
 
@@ -230,7 +263,7 @@ def room_left(state: dict, member: dict) -> "str | None":
             or member.get("paused") or type(member.get("held")) is not int):
         return None
     stop, own, used = context_stop("investigator", cap(state)), member_budget(state, member), used_by(state, member)
-    run_budget, total = budget_usage(state)
+    run_budget, total = budget_bound(state), budget_usage(state)[1]
     if (stop is None or member["held"] >= int(ROOM_SHARE * stop) or (own != 0 and used >= ROOM_SHARE * own)
             or (run_budget != 0 and total >= ROOM_SHARE * run_budget)):
         return None

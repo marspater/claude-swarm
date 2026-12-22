@@ -1,8 +1,8 @@
 """Shared message board for a swarm: numbered posts, @mentions, unread cursors.
 
-usage: board.py DIR init TITLE [detached_checks=on|off]  prints the run folder it created; use that as DIR from then on. The plan's checks run detached, outside every turn, unless off
+usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens>]  prints the run folder it created; use that as DIR from then on. The plan's checks run detached, outside every turn, unless off; budget_envelope= as in limit
        board.py DIR member NAME [key=value ...]   add or update (role= profile= writes= consult= group= depends= after= owns= paths= model= effort= size=<s|m|l> id= isolated= budget=<tokens> or budget=+<tokens> to add to the one in force, killed=1 why=<reason it was retired>, after_checks=1|0 on a verifier: start it only once the detached checks pass, or at the last READY; unset follows the run's policy)
-       board.py DIR limit [--raise] [key=value ...]  set run limits (--raise to raise or lift the budget): max_workers= max_members= budget=<tokens> (budget=+<tokens> adds to the saved one) member_budget=<tokens> <model>=<types>, and detached_checks=on|off (no --raise: where the checks run, from the next candidate on)
+       board.py DIR limit [--raise] [key=value ...]  set run limits (--raise to raise or lift the budget): max_workers= max_members= budget=<tokens> (budget=+<tokens> adds to the saved one) budget_envelope=<tokens> (the user's ceiling: a spent budget rises to it once, with no pause; --raise to set or raise it, empty clears it, a budget cut clears it) member_budget=<tokens> <model>=<types>, and detached_checks=on|off (no --raise: where the checks run, from the next candidate on)
        board.py DIR checks                        run the detached checks of the candidate on the table again, once they ended timeout or infrastructure; checks --owed is the waiter that runs them, which nobody types
        board.py DIR event KIND [JSON]                   add a line to the run's debug log, events.jsonl (the hooks' own)
        board.py DIR plan                          the team as a table: type, model, effort, dependencies, ownership
@@ -87,9 +87,10 @@ from collections import Counter
 from common import atomic_write, path_covers
 
 from .budget import (
-    DEFAULT_BUDGET, DETAIL_COLUMNS, END_CHARGE, TURNS_KEPT, USAGE_DETAIL, allocation, budget_pause, budget_usage,
-    charged_member, cold_wake, heavy, keys_by_name, member_budget, parse_tools_detail, pause_over_budget, progress,
-    readdressed, room_left, spent, usage_key, usage_keys, used_by,
+    DEFAULT_BUDGET, DETAIL_COLUMNS, END_CHARGE, TURNS_KEPT, USAGE_DETAIL, allocation, budget_bound, budget_envelope,
+    budget_pause, budget_usage, charged_member, cold_wake, envelope_note, heavy, keys_by_name, member_budget,
+    parse_tools_detail, pause_over_budget, progress, raise_to_envelope, readdressed, room_left, spent, usage_key,
+    usage_keys, used_by,
 )
 from .candidate import (
     BUSY, CHECKS_RUNNING, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_PASSED, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX,
@@ -118,7 +119,7 @@ from .posts import (
 )
 from .roster import (
     ACCEPT_ORDER, AGENT_STATE, CROSSED_MILESTONES, DEFAULTS, EFFORT_LEVELS, FAMILIES, INHERITED, INIT_ONLY_POLICY,
-    LIMITS, MEMBER_FIELDS, POLICY, POLICY_ARG, POLICY_TAIL, READ_ONLY, RESERVED, TOKEN_POLICY, accept_policy,
+    INIT_TAIL, LIMITS, MEMBER_FIELDS, POLICY, POLICY_ARG, READ_ONLY, RESERVED, TOKEN_POLICY, accept_policy,
     added_limit_errors, assignment_scope, assignments, briefed, cap, claimed_twice, claims, clean_protected,
     context_stop, crosses_milestones, cyclic, dependencies, detached, effort_of, family, family_limit_errors,
     has_pending_milestones, held_refusal, hold_milestones, is_protected, keeps_accepted_milestone, kind_of,
@@ -188,6 +189,13 @@ def peeked_line(through: int, new: int, remaining: int) -> str:
     return "peeked through=%d new=%d remaining=%d" % (through, new, remaining)
 
 
+def budget_report(state: dict) -> dict:
+    """The figures `account` answers with and the hooks judge a turn by. `budget_envelope` is absent when none is set."""
+    budget, total = budget_usage(state)
+    envelope = budget_envelope(state)
+    return {"title": state["title"], "total": total, "budget": budget, **({"budget_envelope": envelope} if envelope else {})}
+
+
 def account(d, args):
     tools_detail = None
     end = bool(args) and args[-1] == END_CHARGE
@@ -214,8 +222,7 @@ def account(d, args):
         sys.exit("expected a positive token count")
     state = load_state(d)
     if state.get("closed"):  # a turn that ends after the run did is not the run's
-        budget, total = budget_usage(state)
-        print(json.dumps({"title": state["title"], "total": total, "budget": budget, "paused": False}))
+        print(json.dumps({**budget_report(state), "paused": False}))
         return
     usage = state.setdefault("usage", {})
     tokens = usage.setdefault("tokens", {})
@@ -281,11 +288,12 @@ def account(d, args):
         # Only a retried report repeats a turn, and it does so at once: the oldest entries are never asked about again.
         for old in list(turns)[:-TURNS_KEPT]:
             del turns[old]
+    rose_from = raise_to_envelope(state)
     budget, total = budget_usage(state)
     paused = bool(budget and total >= budget and not state.get("paused"))
     if paused:
         state["paused"], state["paused_by"] = spent(budget), "budget"
-    result = {"title": state["title"], "total": total, "budget": budget, "paused": paused}
+    result = {**budget_report(state), "paused": paused}
     if not state.get("paused"):
         for ms in (state.get("milestones") if isinstance(state.get("milestones"), list) else ()):
             if isinstance(ms, dict) and ms.get("stage") == "started" and ms.get("budget"):
@@ -309,8 +317,10 @@ def account(d, args):
                 and own and used_by(state, member) >= own and not member.get("paused")):
             member["paused"] = spent(own)
             result["member_paused"] = name
-    if recorded or paused or "member_paused" in result or "milestone_paused" in result:
+    if recorded or rose_from or paused or "member_paused" in result or "milestone_paused" in result:
         save(d, state)
+    if rose_from:
+        event(d, "budget-auto", budget=budget, was=rose_from, used=total)
     if recorded:  # once the roster holds the charge: a retry after a failed save is this step's one line, not its second
         name = charged_member(state, actor)
         event(d, "step", actor=name, charged=int(count), **({"model": model} if model else {}), **(dict(zip(
@@ -492,10 +502,17 @@ def prune(root, args):
 
 
 def init_args(args):
-    """(title, policy) from init's arguments: trailing policy tokens leave the title, last value per key wins."""
-    title, found = " ".join(args).rstrip(), {}
-    while (match := POLICY_TAIL.search(title)):
+    """(title, policy, envelope) from init's arguments: trailing policy tokens leave the title, last value per key wins.
+    A budget_envelope= leaves it the same way, and is taken once: of two figures the user named one."""
+    title, found, envelope = " ".join(args).rstrip(), {}, None
+    while (match := INIT_TAIL.search(title)):
         key, val = match[1], match[2]
+        if key == "budget_envelope":
+            if envelope is not None or not re.fullmatch(r"[0-9]{0,15}", val):
+                sys.exit("init: budget_envelope takes one token count")
+            envelope = int(val or 0)
+            title = title[:match.start()].rstrip()
+            continue
         allowed, _new, _legacy = POLICY[key]
         if key in TOKEN_POLICY:
             val = token_policy_value("init", key, val)
@@ -515,7 +532,10 @@ def init_args(args):
         policy["context_cap"] = found["context_cap"]
     if policy.get("auto_handover") == "on" and policy.get("handover") != "on":
         sys.exit("auto_handover needs handover=on")
-    return title, policy
+    if envelope and envelope < DEFAULT_BUDGET:
+        sys.exit("budget_envelope=%d is under the %d tokens a new run may spend first, so it is a budget: run init without "
+                 "it, then limit budget=%d" % (envelope, DEFAULT_BUDGET, envelope))
+    return title, policy, envelope or 0
 
 
 def new_run_folder(parent, name):
@@ -564,7 +584,7 @@ def note_apart(apart: "list[dict]") -> None:
           % (count, named, "; …" if len(apart) > 5 else ""), file=sys.stderr)
 
 
-def init(d, title, policy=None):
+def init(d, title, policy=None, envelope=0):
     policy = new_policy(policy)
     parent, name = os.path.split(os.path.abspath(d))
     if os.path.basename(parent) != SWARM_DIR:  # never write a "*" .gitignore anywhere else
@@ -581,7 +601,8 @@ def init(d, title, policy=None):
         ignore_swarm(parent)
         open(os.path.join(d, "board.jsonl"), "a").close()
         state = {"title": title, "members": {COORDINATOR: {"role": COORDINATOR, "last_read_seq": 0}},
-                 "limits": {"budget": str(DEFAULT_BUDGET)}, "auto_budget": True, "policy": policy}
+                 "limits": {"budget": str(DEFAULT_BUDGET), **({"budget_envelope": str(envelope)} if envelope else {})},
+                 "auto_budget": True, "policy": policy}
         # With core.filemode=false, the executable bits that already differ from Git's: verify.py's commit holds the
         # run to every other bit it changed. Seen in a test: a script made executable by the run landed without it.
         import verify  # late: verify.py imports this module
@@ -600,6 +621,10 @@ def init(d, title, policy=None):
         atomic_write(os.path.join(parent, "current"), run + "\n")
     print(d)
     note_apart(work_apart(os.path.dirname(parent), state.get("start", ""), state.get("started_at")))
+    if envelope:
+        print("note: the budget starts at %s tokens and follows the team once it is registered. When it is spent it rises "
+              "once to the user's envelope of %s, and the run pauses there" % (f"{DEFAULT_BUDGET:,}", f"{envelope:,}"), file=sys.stderr)
+        return
     print("note: the run pauses at %s tokens until the team is registered; `plan` then shows the budget allocated from it. "
           "When the user names another total, set it with limit --raise budget=<tokens>, or limit --raise budget= for none" % f"{DEFAULT_BUDGET:,}", file=sys.stderr)
 
@@ -2165,8 +2190,8 @@ def main(argv):
                              % changes["budget"])
                 changes["budget"] = str(standing + int(changes["budget"][1:]))
             if any(changes[k] != "" and not re.fullmatch(r"[0-9]{1,15}", changes[k])
-                   for k in changes if k in ("max_workers", "max_members", "budget", "member_budget")):
-                sys.exit("limits are max_workers=N max_members=N budget=TOKENS member_budget=TOKENS and <model>=<types>, "
+                   for k in changes if k in ("max_workers", "max_members", "budget", "budget_envelope", "member_budget")):
+                sys.exit("limits are max_workers=N max_members=N budget=TOKENS budget_envelope=TOKENS member_budget=TOKENS and <model>=<types>, "
                          "for models: " + " ".join(FAMILIES))
             if changes.get("max_effort") not in (None, "", *EFFORT_LEVELS):
                 sys.exit("invalid max_effort")
@@ -2200,6 +2225,25 @@ def main(argv):
                 sys.exit("budget=%s would %s the run's budget of %s: that is the user's figure. Once they have named it, "
                          "run it again with --raise" % (changes["budget"], "lift" if not changes["budget"] or not int(changes["budget"])
                                                         else "raise", f"{standing:,}"))
+            # The envelope is judged against the budget this command leaves. A cut ends the one that stood, so that no
+            # raise undoes the cut; a raise past it takes it along, since the user has named the higher total.
+            left = int(changes["budget"] or 0) if "budget" in changes else standing
+            envelope = budget_envelope(state)
+            stands = envelope if left and left >= standing else 0
+            named = int(changes.get("budget_envelope") or 0)
+            if named and not left:
+                sys.exit("budget_envelope=%d is the total the run's budget may rise to, and the run has none: name both, "
+                         "budget=<tokens> budget_envelope=%d" % (named, named))
+            if named and named < left:
+                sys.exit("budget_envelope=%d is under the run's budget of %d. To spend less, cut the budget: budget=%d"
+                         % (named, left, named))
+            if named > stands and not raising:
+                sys.exit("budget_envelope=%d lets the run spend more: that is the user's figure. Once they have named it, "
+                         "run it again with --raise" % named)
+            if envelope and "budget_envelope" not in changes and "budget" in changes:
+                changes["budget_envelope"] = str(max(stands, left) if stands else "")
+                if not stands:
+                    print("cleared the envelope of %s with the cut: the budget stays where this command puts it" % f"{envelope:,}")
             limits = state.setdefault("limits", {})
             freed = []
             if "budget" in changes:  # the user's figure, or none: the board allocates no more
@@ -2213,16 +2257,17 @@ def main(argv):
                         del member["paused"]
                         freed.append(name)
             for k, v in changes.items():
-                if v == "" or (k in ("budget", "member_budget") and not int(v)):  # a budget of zero is no budget
+                if v == "" or (k in ("budget", "budget_envelope", "member_budget") and not int(v)):  # zero is no budget
                     limits.pop(k, None)
                 else:
                     limits[k] = v
+            rose_from = raise_to_envelope(state)
             budget, total = budget_usage(state)
             if budget and total >= budget:
                 if not state.get("paused"):  # as `account` does when a turn crosses it
                     state["paused"], state["paused_by"] = spent(budget), "budget"
-                    print("paused: %s (%d used). Ask the user for a higher budget; once they name a figure, run limit --raise "
-                          "budget=<tokens>, then resume" % (state["paused"], total))
+                    print("paused: %s%s (%d used). Ask the user for a higher budget; once they name a figure, run limit --raise "
+                          "budget=<tokens>, then resume" % (state["paused"], envelope_note(state), total))
                 elif budget_pause(state):
                     state["paused"], state["paused_by"] = spent(budget), "budget"
             if "member_budget" in changes:
@@ -2239,6 +2284,10 @@ def main(argv):
                 print("lifted the token budget pause of %s: the raise removed the share it was based on"
                       % " and ".join("@" + name for name in freed))
             save(d, state)
+            if rose_from:
+                event(d, "budget-auto", budget=budget, was=rose_from, used=total)
+                print("the budget of %s was spent, so it rose to the envelope of %s%s" % (
+                    f"{rose_from:,}", f"{budget:,}", ". Run resume to lift its pause" if budget_pause(state) and total < budget else ""))
             print("limits: " + (" ".join("%s=%s" % kv for kv in state["limits"].items()) or "none"))
             if policy:
                 print("policy: " + ", ".join("%s=%s" % (k, "off" if v is None else v) for k, v in policy))
@@ -2262,23 +2311,27 @@ def main(argv):
                 _, coordinator, reserve = allocation(state)
                 frozen = state["auto_budget"] != True or any(m.get("id") for m in team.values())
                 # Once fixed, the coordinator's share and the reserve are whatever the members' shares leave of it.
-                print("  budget: %s tokens, allocated from this team%s: %s%s" % (
-                    f"{budget:,}", " and fixed since the first member started" if frozen else "",
+                print("  budget: %s tokens, %s%s: %s%s" % (
+                    f"{budget:,}", "the user's envelope" if budget == budget_envelope(state) else "allocated from this team",
+                    " and fixed since the first member started" if frozen else "",
                     ", ".join("@%s %s" % (n, f"{team[n].get('alloc', 0):,}") for n in team if "alloc" in team[n]),
                     "" if frozen else ", coordinator %s, reserve %s" % (f"{coordinator:,}", f"{reserve:,}")))
                 if not frozen:
                     print("  note: a piece is sized m unless told: member <name> size=s for one file or question, size=l for a "
                           "piece across sub-systems. Only the user changes the total: limit --raise budget=<tokens>")
+            if budget_bound(state) > budget:
+                print("  envelope: a spent budget rises once to the user's %s tokens, and the run pauses there" % f"{budget_envelope(state):,}")
             if budget and team:
                 # The budget stands, whoever set it, so the plan is what has to fit it: said before anyone starts, not
                 # at the pause. An allocated one is short too when the team is estimated past what the board allocates.
                 shares, coordinator, reserve = allocation(state)
                 estimate = sum(shares.values()) + coordinator + reserve
-                if estimate > budget:
+                bound = budget_bound(state)
+                if estimate > bound:
                     costly = sorted(shares, key=shares.get, reverse=True)[:3]
-                    print("  over budget: this team is estimated at %s tokens, the budget is %s. Before anyone starts, merge or "
+                    print("  over budget: this team is estimated at %s tokens, the %s is %s. Before anyone starts, merge or "
                           "drop pieces, shrink one with size=s, lower an effort, or ask the user about the budget. Costliest: %s"
-                          % (f"{estimate:,}", f"{budget:,}", ", ".join("@%s %s" % (n, f"{shares[n]:,}") for n in costly)))
+                          % (f"{estimate:,}", "envelope" if bound > budget else "budget", f"{bound:,}", ", ".join("@%s %s" % (n, f"{shares[n]:,}") for n in costly)))
             if not budget:
                 print("  note: no token budget is set. `limit budget=<tokens>` pauses the run when it is spent")
             if len(team) > 1:
@@ -2423,9 +2476,10 @@ def main(argv):
                         existing["accept"] = new_accept
                 save(d, state)
                 if budget:
-                    total_ms_b = sum(m.get("budget") or 0 for m in milestones if isinstance(m, dict))
-                    if total_ms_b > budget:
-                        print("note: sum of milestone budgets (%d) exceeds run budget (%d)" % (total_ms_b, budget))
+                    total_ms_b, bound = sum(m.get("budget") or 0 for m in milestones if isinstance(m, dict)), budget_bound(state)
+                    if total_ms_b > bound:
+                        print("note: sum of milestone budgets (%d) exceeds run %s (%d)"
+                              % (total_ms_b, "envelope" if bound > budget else "budget", bound))
                 for ms in milestones:
                     ms_b = ms.get("budget")
                     if ms.get("stage") == "accepted":
@@ -3758,7 +3812,7 @@ def main(argv):
                         sys.exit("milestone %s has used %d of its %d tokens: raise it first, milestone %s --raise budget=<tokens>"
                                  % (started_ms["name"], ms_used, started_ms["budget"], started_ms["name"]))
                 if over_budget:
-                    sys.exit(f"token budget spent ({total} of {budget}), so the run stays paused. Ask the user for a higher "
+                    sys.exit(f"token budget spent ({total} of {budget}){envelope_note(state)}, so the run stays paused. Ask the user for a higher "
                              f"budget; once they name a figure, run limit --raise budget=<tokens>, then resume")
                 # A pause refuses a member's next tool call, so one in the middle of its work ended its turn there
                 # and nothing addresses it. Only those are told: a member that is ready, blocked, waiting for a
@@ -3935,7 +3989,7 @@ def main(argv):
                         else "" if member.get("role") == "verifier" else "no",
                         f"{used_by(state, member):,}")))
             lines += ["", "Tokens: %s in all%s, %s of them the coordinator's." % (
-                f"{total:,}", " of a %s budget" % f"{budget:,}" if budget else "", f"{tokens.get(COORDINATOR, 0):,}"),
+                f"{total:,}", " of a %s budget%s" % (f"{budget:,}", envelope_note(state)) if budget else "", f"{tokens.get(COORDINATOR, 0):,}"),
                 ""]
             detail = usage.get("detail", {})
             keys = {name: sorted(ks) for name, ks in keys_by_name(members).items()}  # a restarted member's addresses, summed
@@ -4014,7 +4068,7 @@ def main(argv):
             print("%s: %d posts%s" % (state["title"], len(posts), status))
             if total or budget:
                 amount = f"{total} of {budget}" if budget else str(total)
-                print(f"Usage: {amount} tokens")
+                print(f"Usage: {amount} tokens{envelope_note(state)}")
             for name, m in members.items():
                 mine = [p["seq"] for p in posts if p["agent"] == name]
                 extra = " ".join("%s=%s" % kv for kv in m.items() if not kv[0].startswith("last_") and kv[0] not in {"wake_claim", "told", "synced_deps", "start", "tested", "delivered", "clipped"})
