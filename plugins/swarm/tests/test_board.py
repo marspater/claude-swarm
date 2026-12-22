@@ -4112,10 +4112,15 @@ class BoardRegressions(unittest.TestCase):
         text = run(self.swarm, "stats")
         assert "coordinator turns: 5 turns, 1,500 tokens (decided 2, relayed 1, noop 2)" in text, text
         assert "by wake:" in text and "work sets (calls besides board reads):" in text, text
-        assert "Agent, board post" in text, text
-        assert "limit budget changes: 0" in text, text
+        assert "Agent, board post" in text and "(board reads or nothing)" in text, text
+        assert "limit commands on the budget: 0" in text, text
+        assert "more work sets" not in text, text
+        for n in range(11):
+            run(d, "event", "coordinator-turn", json.dumps({"turn": "s%d" % n, "outcome": "decided", "wake": "user", "charged": 1,
+                                                            "actions": {"tool%d" % n: 1}}))
+        assert "2 more work sets are in --json" in run(self.swarm, "stats")
 
-    def test_stats_compaction_floors_budget_changes_and_first_step_context(self):
+    def test_stats_compaction_floors_budget_commands_and_first_step_context(self):
         d = self.init_run("figures")
         for name, extra in (("w", ["id=agent-w"]), ("w2", ["id=agent-w2"]),
                             ("i", ["profile=investigator", "id=agent-i"]), ("v", ["role=verifier", "id=agent-v"])):
@@ -4129,27 +4134,46 @@ class BoardRegressions(unittest.TestCase):
         step(3, "agent-w2", 24000)
         step(4, "agent-v", 18000)
         step(5, "agent-i", 30000)
-        run(d, "event", "compaction", json.dumps({"stage": "owed", "held": 170000, "floor": 60000}))
-        run(d, "event", "compaction", json.dumps({"stage": "done"}))
-        run(d, "event", "compaction", json.dumps({"stage": "not-owed", "why": "would free too little", "floor": 60000}))
-        run(d, "event", "compaction", json.dumps({"stage": "owed", "held": 175000, "floor": 62000}))
-        run(d, "limit", "budget=1000")
-        run(d, "limit", "--raise", "budget=2000")
-        run(d, "limit", "member_budget=500")  # a member cap, not the run's budget
-        run(d, "limit", "fable=none")  # not a budget change
-        run(d, "limit", "--raise", "budget=")  # clearing the budget is a budget change too
+        # Three compactions, the first two to one floor. The floor logged with a decision is the one before it, or has
+        # drifted down since, and the last compaction is followed by no decision at all.
+        def compaction(**fields):
+            run(d, "event", "compaction", json.dumps(fields))
+        def coordinator(n, held):
+            run(d, "account", "%064x" % n, "coordinator", "100", "user:10,90,0,0,%d" % held, "claude-opus-5-6")
+        coordinator(6, 170000)
+        compaction(stage="owed", held=170000)
+        compaction(stage="done")
+        run(d, "account", "%064x" % 7, "coordinator", "100", "advisor:10,90,0,0,150000", "claude-opus-5-6")  # not its context
+        coordinator(8, 60000)
+        coordinator(9, 175000)
+        compaction(stage="not-owed", why="would free too little", floor=59000)
+        compaction(stage="owed", held=175000, floor=59000)
+        compaction(stage="done")
+        coordinator(10, 60000)
+        compaction(stage="owed", held=180000, floor=60000)
+        compaction(stage="failed")
+        coordinator(11, 180000)  # a compaction that failed left no floor
+        compaction(stage="done")
+        coordinator(12, 62000)
+        run(d, "limit", "budget=1000", ok=False)  # refused, and still a command that was asked
+        run(d, "limit", "budget=100000")
+        run(d, "limit", "--raise", "budget=200000")
+        run(d, "limit", "member_budget=50000")  # a member cap, not the run's budget
+        run(d, "limit", "fable=none")  # nor is this
+        run(d, "limit", "--raise", "budget=")  # clearing it is a command on the budget too
         st = json.loads(run(self.swarm, "stats", "--json"))["runs"][0]
         assert st["first_step_context"] == [
+            {"kind": "coordinator", "members": 1, "median": 170000, "min": 170000, "max": 170000},
             {"kind": "investigator", "members": 1, "median": 30000, "min": 30000, "max": 30000},
             {"kind": "verifier", "members": 1, "median": 18000, "min": 18000, "max": 18000},
             {"kind": "worker", "members": 2, "median": 22000, "min": 20000, "max": 24000},
         ], st["first_step_context"]
-        assert st["compaction_floors"] == [60000, 62000], st["compaction_floors"]
-        assert st["budget_changes"] == 3, st["budget_changes"]
+        assert st["compaction_floors"] == [60000, 60000, 62000], st["compaction_floors"]
+        assert st["budget_commands"] == 4, st["budget_commands"]
         text = run(self.swarm, "stats")
         assert "coordinator turns: 0 turns, 0 tokens (decided 0, relayed 0, noop 0)" in text, text
-        assert "compaction floors:" in text and "60,000, 62,000" in text, text
-        assert "limit budget changes: 3" in text and "first-step context by kind (tokens):" in text, text
+        assert "compaction floors:" in text and "60,000, 60,000, 62,000" in text, text
+        assert "limit commands on the budget: 4" in text and "first-step context by kind (tokens):" in text, text
 
     def test_an_archived_run_still_exports_into_its_project(self):
         # prune moves a run to PROJECT/.swarm/archive/RUN: the project once read as PROJECT/.swarm, refusing PROJECT/x.md.
