@@ -13,7 +13,7 @@ import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, fam
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, DEFAULT_BUDGET, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, contextStop, availableToAct, failOwned, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
+import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, contextStop, availableToAct, failOwned, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
@@ -666,7 +666,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     decided_actions?: { board: string[]; verify: string[] }
     relayed_actions?: { board: string[]; tools: string[] }
     brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief' | 'addressed'>; expect: string }[]
-    policy?: { new: Policy; legacy: Policy; cases?: Array<{ name: string; raw: Record<string, unknown>; expect: Policy }> }
+    policy?: { new: Policy; cases?: Array<{ name: string; raw: Record<string, unknown>; expect: Policy }> }
     wakes?: { name: string; occasion: WakeOccasion; expect: string | null }[]
     wakes_lead: { name: string; occasion: LeadOccasion; expect: string | null }[]
     tools?: { counts: [string, number, number][] | null; detail: string }[]
@@ -753,7 +753,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     expect([one.posts, edgesOf(posts)]).toEqual([one.posts, one.expect])
   }
   if (parity.policy) {
-    expect(LEGACY_POLICY).toEqual(parity.policy.legacy)
+    expect(DEFAULT_POLICY).toEqual(parity.policy.new)
     for (const one of parity.policy.cases ?? []) expect([one.name, normalizePolicy(one.raw)]).toEqual([one.name, one.expect])
   }
   for (const one of parity.wakes ?? []) expect([one.name, wakesCoordinator(one.occasion)]).toEqual([one.name, one.expect])
@@ -3656,8 +3656,8 @@ test('guard and policy regressions: hidden limit/milestone bypasses, bracket fal
   expect(hasHiddenBoardLimit('[ -f $board ]')).toBe(false)
   expect(hasHiddenBoardLimit('[[ -f $board ]]')).toBe(false)
 
-  // 4. normalizePolicy validates every key against its allowed set and falls back to LEGACY_POLICY
-  expect(normalizePolicy(undefined)).toEqual(LEGACY_POLICY)
+  // 4. normalizePolicy validates every key against its allowed set and falls back to DEFAULT_POLICY
+  expect(normalizePolicy(undefined)).toEqual(DEFAULT_POLICY)
   expect(normalizePolicy({
     wake_on_ready: 'bogus' as never,
     wake_on_turn_end: 'bogus' as never,
@@ -3672,8 +3672,9 @@ test('guard and policy regressions: hidden limit/milestone bypasses, bracket fal
     detached_checks: 'bogus' as never,
     gate: 'bogus' as never,
   })).toEqual({
-    ...LEGACY_POLICY,
-    detached_checks: 'off',
+    ...DEFAULT_POLICY,
+    context_cap: '50000',
+    detached_checks: 'on',
     gate: 'off',
   })
   expect(normalizePolicy({
@@ -3684,7 +3685,7 @@ test('guard and policy regressions: hidden limit/milestone bypasses, bracket fal
     detached_checks: 'on',
     gate: 'on',
   })).toEqual({
-    ...LEGACY_POLICY,
+    ...DEFAULT_POLICY,
     accept: 'user',
     close: 'preapproved',
     handover: 'on',

@@ -128,6 +128,9 @@ export function lsFiles(argv: readonly string[], tracked: readonly string[] = []
   const exitCode = broken.includes(key) ? 128 : Number(!tracked.some(path => fold(path) === fold(key) || fold(path).startsWith(`${fold(key)}/`)))
   return { value: { exitCode, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
 }
+/** A run that wakes its coordinator on every READY, turn end and note, closes by itself and keeps no handover records. */
+export const EVERY_WAKE = { wake_on_ready: 'on', wake_on_turn_end: 'on', wake_on_note: 'on', close: 'coordinator', handover: 'off' } as const
+
 export const posts = (...list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[]) =>
   list.map((post, index) => JSON.stringify({ ...post, seq: index + 1, time: '2026-11-16T14:03:22+0100' })).join('\n') + '\n'
 
@@ -144,7 +147,7 @@ export function quietRun(on: On, member: 'parser' | 'checker', options: {
   status?: () => string
   hold?: (path: string) => Promise<void> | undefined
 } = {}) {
-  const state: { title: string; closed?: boolean; members: Record<string, { role: string; id?: string; last_read_seq: number }> } = { title: 'Quiet swarm', members: {
+  const state: { title: string; closed?: boolean; policy: Record<string, string>; members: Record<string, { role: string; id?: string; last_read_seq: number }> } = { title: 'Quiet swarm', policy: { ...EVERY_WAKE }, members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     [member]: { role: 'worker', id: 'a1', last_read_seq: 1 },
     lexer: { role: 'worker', id: 'a2', last_read_seq: 1 },
@@ -254,7 +257,7 @@ export function compactCommand(on: On, compact: (messages: unknown[]) => Promise
 // A run where @inv1 has handed back and @inv2 still works: POST, @inv1's post #2, is on the board once the
 // coordinator's first turn has ended.
 export async function askRun($: Engine, on: On, post: Record<string, unknown>) {
-  const state = { title: 'Ask swarm', members: {
+  const state = { title: 'Ask swarm', policy: EVERY_WAKE, members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
     inv2: { role: 'worker', profile: 'investigator', id: 'inv2-1', last_read_seq: 1 },
@@ -279,7 +282,7 @@ export async function askRun($: Engine, on: On, post: Record<string, unknown>) {
 // read does (once PEEK lets go, when given), and a mark (`read coordinator --through=N`) exits with MARK, kept in MARKS.
 // SUBMIT holds a prompt as `owning` does. inv1's question (#2) is on the board once it returns.
 export async function carriedRun($: Engine, on: On, options: { peek?: () => Promise<void> | undefined; mark?: number; submit?: () => Promise<void> | undefined } = {}) {
-  const state = { title: 'Ask swarm', members: {
+  const state = { title: 'Ask swarm', policy: EVERY_WAKE, members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
     inv2: { role: 'worker', profile: 'investigator', id: 'inv2-1', last_read_seq: 1 },
@@ -570,7 +573,7 @@ export const hostHandBack = ($: Engine, id: string, report: string) => {
 // 0.5.0: a run whose candidate's checks run detached. @parser (a1) has ended its turn and @v, a verifier with no agent
 // yet, waits for the checks. FILES.check is the attention report's `check`, FILES.verification the record on disk.
 export async function checkRun($: Engine, on: On) {
-  const state = { title: 'Check swarm', members: {
+  const state = { title: 'Check swarm', policy: EVERY_WAKE, members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     parser: { role: 'worker', id: 'a1', last_read_seq: 1 },
     v: { role: 'verifier', last_read_seq: 0 },

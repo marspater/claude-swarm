@@ -148,32 +148,32 @@ def set_reviews(member, asked, members):
 # prepared, outside every model turn. The outcome is the candidate's `check` in verification.json: the board writes
 # `queued` and the ends it causes itself (killed, superseded, crashed, spawn-error), verify.py `checks` the rest.
 POLICY = {
-    "detached_checks": (("on", "off"), "on", "off"),
-    "gate": (("on", "off"), "off", "off"),
-    "wake_on_ready": (("on", "off"), "off", "on"),
-    "wake_on_turn_end": (("on", "off"), "off", "on"),
-    "wake_on_note": (("on", "off"), "off", "on"),
-    "auto_grant": (("on", "off"), "off", "off"),
-    "protected": (None, "", ""),
-    "accept": (("user", "coordinator", "preapproved"), "coordinator", "coordinator"),
+    "detached_checks": (("on", "off"), "on"),
+    "gate": (("on", "off"), "off"),
+    "wake_on_ready": (("on", "off"), "off"),
+    "wake_on_turn_end": (("on", "off"), "off"),
+    "wake_on_note": (("on", "off"), "off"),
+    "auto_grant": (("on", "off"), "off"),
+    "protected": (None, ""),
+    "accept": (("user", "coordinator", "preapproved"), "coordinator"),
     # A new run is the user's to close: one the coordinator closed after its commit left a follow-up nothing to go on
     # with but a new team reading from zero (seen 2026-12-07: 610k tokens of member context dropped at the close).
-    "close": (("user", "coordinator", "preapproved"), "user", "coordinator"),
-    "handover": (("on", "off"), "on", "off"),
+    "close": (("user", "coordinator", "preapproved"), "user"),
+    "handover": (("on", "off"), "on"),
     # On in a new run since the measurement `handover_due` names: a member woken with its cache gone bought 100k to 220k
     # of context again, 5 to 10% of each build run recorded.
-    "auto_handover": (("on", "off"), "on", "off"),
-    "context_cap": (None, "", ""),
-    "milestone_compact": (("on", "off"), "off", "off"),
+    "auto_handover": (("on", "off"), "on"),
+    "context_cap": (None, ""),
+    "milestone_compact": (("on", "off"), "off"),
     # A verifier is fresh for each candidate: one that gave a fail or blocked verdict is retired and a successor slot
     # registered in its place, started only once the next candidate is actionable. Off until a measured run says it
     # saves (0.8.0 Phase 4): on, it retires a verifier the rework rounds used to keep, and every run's loop changes.
-    "fresh_verifier": (("on", "off"), "off", "off"),
+    "fresh_verifier": (("on", "off"), "off"),
     # The context the hooks compact the coordinator's conversation at, when the model's window allows no lower one: unset
     # reads as their own floor (hooks/register.tsx HEAVY_CONVERSATION), so a run may raise it and no run need set it.
-    "compact_at": (None, "", ""),
+    "compact_at": (None, ""),
     # Who coordinates: the user's conversation, or an agent of its own whose id the coordinator's entry then holds.
-    "coordinator": (("session", "agent"), "session", "session"),
+    "coordinator": (("session", "agent"), "session"),
 }
 CONTEXT_CAP = re.compile(r"[1-9]\d{4,6}", re.ASCII)
 # The policy keys that hold a token figure, written as the count or "" for none. Mirrors hooks/roster.ts TOKEN_POLICY.
@@ -196,9 +196,9 @@ PROTECTED_ROOT_FILES = {
 
 
 def policy_of(state):
-    """Full policy dict for STATE: stored value first if valid, else the legacy default."""
+    """Full policy dict for STATE: stored value first if valid, else the default."""
     stored = state.get("policy") if isinstance(state, dict) and isinstance(state.get("policy"), dict) else {}
-    resolved = {key: policy_value(key, allowed, legacy, stored.get(key)) for key, (allowed, _new, legacy) in POLICY.items()}
+    resolved = {key: policy_value(key, allowed, default, stored.get(key)) for key, (allowed, default) in POLICY.items()}
     if resolved.get("handover") != "on":
         resolved["context_cap"] = ""
         resolved["auto_handover"] = "off"
@@ -221,15 +221,15 @@ def token_policy_value(command, key, val):
     return val
 
 
-def policy_value(key, allowed, legacy, val):
-    """Stored VAL for policy KEY when valid, else LEGACY."""
+def policy_value(key, allowed, default, val):
+    """Stored VAL for policy KEY when valid, else DEFAULT."""
     if key in TOKEN_POLICY:
         valid = isinstance(val, str) and bool(CONTEXT_CAP.fullmatch(val)) and not below_compact_floor(key, val)
     elif allowed is None:
         valid = isinstance(val, str)
     else:
         valid = val in allowed
-    return val if valid else legacy
+    return val if valid else default
 
 
 def cap(state):
@@ -313,7 +313,7 @@ def policy_protects(entry, path, low):
 
 
 def detached(state):
-    """Whether this run's checks run detached: a roster with no policy (a run started before 0.5.0) reads as off."""
+    """Whether this run's checks run detached."""
     return policy_of(state)["detached_checks"] == "on"
 
 

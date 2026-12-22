@@ -1,7 +1,7 @@
 import type { McpToolInputs } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import { actsAsAnother } from './guard'
-import { BOARD, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, ledRun, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, swarmCommand, toolCall, type On, type ToolInput } from './register.fixtures'
+import { BOARD, EVERY_WAKE, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, ledRun, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, swarmCommand, toolCall, type On, type ToolInput } from './register.fixtures'
 
 // The run-folder guard reads the run path as the member typed it: what the shell would expand is refused by name, what a
 // quote or an escape makes literal is the folder's own name, and `$PWD` is the session's own folder only while nothing
@@ -2880,7 +2880,7 @@ test('/swarm-kill during the coordinator\'s turn retires the run at once, ends t
 })
 
 test('a member\'s hand-back that only repeats the board is dropped while others work, and every wake the board owes still comes', async ($, on) => {
-  const state: Record<string, unknown> = { title: 'Quiet swarm', members: {
+  const state: Record<string, unknown> = { title: 'Quiet swarm', policy: EVERY_WAKE, members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     parser: { role: 'worker', id: 'a1', last_read_seq: 1 },
     lexer: { role: 'worker', id: 'a2', last_read_seq: 1 },

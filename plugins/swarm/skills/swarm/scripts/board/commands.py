@@ -521,7 +521,7 @@ def init_args(args):
             envelope = int(val or 0)
             title = title[:match.start()].rstrip()
             continue
-        allowed, _new, _legacy = POLICY[key]
+        allowed, _default = POLICY[key]
         if key in TOKEN_POLICY:
             val = token_policy_value("init", key, val)
         elif allowed is None:
@@ -533,7 +533,7 @@ def init_args(args):
             sys.exit("init: %s takes %s" % (key, "/".join(allowed)))
         found.setdefault(key, val)
         title = title[:match.start()].rstrip()
-    policy = {key: found.get(key, new_val) for key, (_allowed, new_val, _legacy) in POLICY.items() if key != "context_cap"}
+    policy = {key: found.get(key, default) for key, (_allowed, default) in POLICY.items() if key != "context_cap"}
     if policy.get("handover") != "on" and "auto_handover" not in found:
         policy["auto_handover"] = "off"  # its default follows the records it needs: only one asked for by name is refused
     if found.get("context_cap"):
@@ -577,7 +577,7 @@ def new_policy(policy: "dict | str | None") -> dict:
     """A new run's policy: POLICY itself, the defaults, or those with detached_checks set to the word POLICY is."""
     if isinstance(policy, dict):
         return policy
-    made = {key: new_val for key, (_allowed, new_val, _legacy) in POLICY.items()}
+    made = {key: default for key, (_allowed, default) in POLICY.items()}
     if isinstance(policy, str):
         made["detached_checks"] = policy
     return made
@@ -2266,7 +2266,7 @@ def main(argv):
                     sys.exit("accept= and close= are the user's terms for this run, set at init: they do not change with limit")
             policy = []
             for key, val in policy_raw:
-                allowed, _new, _legacy = POLICY[key]
+                allowed, _default = POLICY[key]
                 if key in TOKEN_POLICY:
                     val = token_policy_value("limit", key, val)
                 elif allowed is None:

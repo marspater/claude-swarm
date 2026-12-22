@@ -1,6 +1,6 @@
 import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { wakeMessage } from './command'
-import { BOARD, OWNED, PANE, ROSTER, askRun, auditEngine, carriedRun, compactCommand, demoPane, drivenRun, economyRun, ends, gate, growPast, killCommand, killable, owning, plainHandBack, posts, quietRun, regrow, settle, toolCall, type On, type ToolInput } from './register.fixtures'
+import { BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, askRun, auditEngine, carriedRun, compactCommand, demoPane, drivenRun, economyRun, ends, gate, growPast, killCommand, killable, owning, plainHandBack, posts, quietRun, regrow, settle, toolCall, type On, type ToolInput } from './register.fixtures'
 
 test('#5: isolated writer cannot edit main checkout, empty cwd falls back to activeDir, and isUnrecorded resume preserves isolated', async ($, on) => {
   let cwdValue = '/project'
@@ -152,7 +152,7 @@ test('the coordinator\'s Bash fails closed on a guard error only for a command t
 
 test('spend guards: a read-only member past the context ceiling may only report, a writer is told once, and at 80% of the budget every member is told to post', async ($, on) => {
   const state = {
-    title: 'Sweep', limits: { budget: '1000000' }, usage: { tokens: { coordinator: 100 } },
+    title: 'Sweep', policy: EVERY_WAKE, limits: { budget: '1000000' }, usage: { tokens: { coordinator: 100 } },
     members: {
       coordinator: { role: 'coordinator', last_read_seq: 1 },
       scout: { role: 'worker', profile: 'investigator', writes: '0', id: 'scout-1', last_read_seq: 1 },

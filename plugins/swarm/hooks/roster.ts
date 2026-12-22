@@ -53,16 +53,16 @@ export function checkOf(value: unknown): CandidateCheck | null {
   }
 }
 
-export const LEGACY_POLICY: Policy = {
-  wake_on_ready: 'on',
-  wake_on_turn_end: 'on',
-  wake_on_note: 'on',
+export const DEFAULT_POLICY: Policy = {
+  wake_on_ready: 'off',
+  wake_on_turn_end: 'off',
+  wake_on_note: 'off',
   auto_grant: 'off',
   protected: '',
   accept: 'coordinator',
-  close: 'coordinator',
-  handover: 'off',
-  auto_handover: 'off',
+  close: 'user',
+  handover: 'on',
+  auto_handover: 'on',
   context_cap: '',
   milestone_compact: 'off',
   compact_at: '',
@@ -89,27 +89,27 @@ const TOKEN_MIN = 10_000
 const tokenPolicy = (val: unknown, floor = TOKEN_MIN): string =>
   typeof val === 'string' && POLICY_TOKENS.test(val) && Number(val) >= floor ? val : ''
 
-/** Fill missing or invalid policy keys with legacy defaults and clear context_cap unless handover is on and valid. */
+/** Fill missing or invalid policy keys with the defaults and clear context_cap unless handover is on and valid. */
 export function normalizePolicy(raw?: Partial<Policy>): Policy {
-  const handover = onOff(raw?.handover, LEGACY_POLICY.handover ?? 'off')
-  const cap = handover === 'on' ? tokenPolicy(raw?.context_cap) : LEGACY_POLICY.context_cap ?? ''
+  const handover = onOff(raw?.handover, DEFAULT_POLICY.handover ?? 'off')
+  const cap = handover === 'on' ? tokenPolicy(raw?.context_cap) : DEFAULT_POLICY.context_cap ?? ''
   const result: Policy = {
-    wake_on_ready: onOff(raw?.wake_on_ready, LEGACY_POLICY.wake_on_ready),
-    wake_on_turn_end: onOff(raw?.wake_on_turn_end, LEGACY_POLICY.wake_on_turn_end),
-    wake_on_note: onOff(raw?.wake_on_note, LEGACY_POLICY.wake_on_note),
-    auto_grant: onOff(raw?.auto_grant, LEGACY_POLICY.auto_grant),
-    protected: typeof raw?.protected === 'string' ? raw.protected : LEGACY_POLICY.protected,
-    accept: approvalMode(raw?.accept, LEGACY_POLICY.accept),
-    close: approvalMode(raw?.close, LEGACY_POLICY.close),
+    wake_on_ready: onOff(raw?.wake_on_ready, DEFAULT_POLICY.wake_on_ready),
+    wake_on_turn_end: onOff(raw?.wake_on_turn_end, DEFAULT_POLICY.wake_on_turn_end),
+    wake_on_note: onOff(raw?.wake_on_note, DEFAULT_POLICY.wake_on_note),
+    auto_grant: onOff(raw?.auto_grant, DEFAULT_POLICY.auto_grant),
+    protected: typeof raw?.protected === 'string' ? raw.protected : DEFAULT_POLICY.protected,
+    accept: approvalMode(raw?.accept, DEFAULT_POLICY.accept),
+    close: approvalMode(raw?.close, DEFAULT_POLICY.close),
     handover,
-    auto_handover: handover === 'on' ? onOff(raw?.auto_handover, 'off') : 'off',
+    auto_handover: handover === 'on' ? onOff(raw?.auto_handover, DEFAULT_POLICY.auto_handover ?? 'off') : 'off',
     context_cap: cap,
-    milestone_compact: onOff(raw?.milestone_compact, LEGACY_POLICY.milestone_compact ?? 'off'),
+    milestone_compact: onOff(raw?.milestone_compact, DEFAULT_POLICY.milestone_compact ?? 'off'),
     compact_at: tokenPolicy(raw?.compact_at, COMPACT_FLOOR),
-    fresh_verifier: onOff(raw?.fresh_verifier, LEGACY_POLICY.fresh_verifier ?? 'off'),
+    fresh_verifier: onOff(raw?.fresh_verifier, DEFAULT_POLICY.fresh_verifier ?? 'off'),
     coordinator: raw?.coordinator === 'agent' ? 'agent' : 'session',
   }
-  if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'off')
+  if (raw?.detached_checks !== undefined) result.detached_checks = onOff(raw.detached_checks, 'on')
   if (raw?.gate !== undefined) result.gate = onOff(raw.gate, 'off')
   return result
 }
