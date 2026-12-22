@@ -35,6 +35,7 @@ These references are yours alone, and each one costs you context, so read one on
 | `messaging.md` | When posts are not reaching members, or for a protocol edge case: `re #N`, `FINDING`, a verdict's or a READY's fields |
 | `team-management.md` | When you add, replace or remove a member, when a member is stuck, after a restart or compaction, and when you close the run |
 | `rlm.md` | Only when a piece means reading, in full, content over about 5,000 lines or 50K tokens: a log, a data export, a long document or a whole codebase |
+| `leading.md` | Before `init`, when the user asks for a coordinator agent (`coordinator=agent`): you lead, and that agent runs the board. After a compaction of such a run, again |
 
 Never paste these into a member's prompt or brief: a member has all it needs in its own instructions and its brief. Its type's agent file holds its method and is not yours to load.
 
@@ -54,8 +55,6 @@ This file covers the start of a run. Everything after it lives in one plain refe
 
 ## The board
 
-One append-only board holds everything the team says, and members never message each other privately. A post reaches the members it mentions: `@name`, `@group` (a numbered pool such as `@fix`), `@verifiers`, `@dependents` (every member whose `depends=` names the sender) or `@all`. No member or group can take the names `all`, `verifiers` or `dependents`. Every mention is a paid turn: mention only who must act, and use `@all` only for what every member must act on. A name that only cites a post's author, a citing word, the name, then the post's number (`per @lead #5`, `from @novelty (post #6)`, `in @api's #26`), wakes nobody; to tell a member something, start the post with its name. A `--no-ask` `READY` reaches nobody it merely names, only you, the verifiers holding it and its dependents: a member that must act on it hears it in a post of its own, or in a `READY` that asks it something (`--ask`).
-
 The board script is `${CLAUDE_SKILL_DIR}/scripts/board.py`. If that placeholder was not filled in (the path before `/scripts` does not exist), use `${CLAUDE_PLUGIN_ROOT}/skills/swarm/scripts/board.py`; if that is unfilled too, Glob for `**/skills/swarm/scripts/board.py` under `~/.claude` and use the newest match.
 
 Use `mcp__swarm__board` for board actions on the run this conversation drives. It joins your tools with `/swarm:swarm`: typed mid-conversation, only after your first other tool call of that turn, so look at the task's files first. Pass the command as `action`; the run or member as `name`; `title` for `init`; `newName` for `replace`; `member` or `seq` for `show`, `seq` for `confirm`; `out` for `export`; `key=value` strings as `options` (`scope=`, `budget=`, `accept=` for `milestone`); `paths` for `grant`; `text` for a post. Every `post` and `revise` needs `ask` (true only when it needs an answer; `BOARD post` takes `--ask`/`--no-ask`), and `re: [N]` names the posts it answers. `BOARD milestone --next` uses Bash.
@@ -68,11 +67,15 @@ python3 '/path/to/swarm/skills/swarm/scripts/board.py' '/path/to/project/.swarm/
 EOF
 ```
 
+`python3 <script> <working directory>/.swarm/<name> init <title> [key=value ...]` creates the run folder, `.swarm/<name>-<date>-<time>`, and prints it: that folder is `<run>`. The `key=value` tokens set the run's policy, listed under step 1 (they work inside `title` for the board tool too).
+
+<!-- shared:board -->
+One append-only board holds everything the team says, and members never message each other privately. A post reaches the members it mentions: `@name`, `@group` (a numbered pool such as `@fix`), `@verifiers`, `@dependents` (every member whose `depends=` names the sender) or `@all`. No member or group can take the names `all`, `verifiers` or `dependents`. Every mention is a paid turn: mention only who must act, and use `@all` only for what every member must act on. A name that only cites a post's author, a citing word, the name, then the post's number (`per @lead #5`, `from @novelty (post #6)`, `in @api's #26`), wakes nobody; to tell a member something, start the post with its name. A `--no-ask` `READY` reaches nobody it merely names, only you, the verifiers holding it and its dependents: a member that must act on it hears it in a post of its own, or in a `READY` that asks it something (`--ask`).
+
 | Command | What it does |
 | --- | --- |
-| `python3 <script> <working directory>/.swarm/<name> init <title> [key=value ...]` | Creates a new run folder, `.swarm/<name>-<date>-<time>`, and prints it. That folder is `<run>`. Trailing `key=value` tokens set the run's policy, listed under step 1 (they work inside `title` for the board tool too) |
-| `BOARD member <name> [role=verifier] [group=<g>] [profile=<type>] [writes=0] [consult=1] [owns='<paths or question>'] [paths=<a,b>] [depends=<a,b>] [after=<a,b>] [milestone=<m>] [model=<m>] [effort=<e>] [size=<s\|m\|l>] [reviews=<a,b\|all>] [after_checks=<0\|1>] [id=<agent id>] [isolated=<0\|1>] [budget=<tokens>] [killed=1 [why='<reason>']]` | Adds a member or updates one, within the run's limits. `why=` says why it was retired, and the summary shows it. `depends=` is for workers, never across milestones. `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `model` is a family, an exact id, or `inherit` (step 2). Edge cases: `team-management.md` |
-| `BOARD limit [--raise] [<policy key>=<value>] [max_workers=<n>] [max_members=<n>] [budget=<tokens>] [member_budget=<tokens>] [<model>=<types>]` | Sets the run's limits and its changeable policy keys (step 1). `budget=+<tokens>` adds to the budget; `member_budget=` caps each member without its own `budget=`; an empty value clears a limit. A `budget=` at or below what the run used is refused: read the total from `BOARD status` |
+| `BOARD member <name> [role=verifier] [group=<g>] [profile=<type>] [writes=0] [consult=1] [owns='<paths or question>'] [paths=<a,b>] [depends=<a,b>] [after=<a,b>] [milestone=<m>] [model=<m>] [effort=<e>] [size=<s\|m\|l>] [reviews=<a,b\|all>] [after_checks=<0\|1>] [id=<agent id>] [isolated=<0\|1>] [budget=<tokens>] [killed=1 [why='<reason>']]` | Adds a member or updates one, within the run's limits. `why=` says why it was retired, and the summary shows it. `depends=` is for workers, never across milestones. `effort` is `low`, `medium`, `high`, `xhigh` or `max`; `model` is a family, an exact id, or `inherit`. Edge cases: `team-management.md` |
+| `BOARD limit [--raise] [<policy key>=<value>] [max_workers=<n>] [max_members=<n>] [budget=<tokens>] [member_budget=<tokens>] [<model>=<types>]` | Sets the run's limits and its changeable policy keys. `budget=+<tokens>` adds to the budget; `member_budget=` caps each member without its own `budget=`; an empty value clears a limit. A `budget=` at or below what the run used is refused: read the total from `BOARD status` |
 | `BOARD milestone <name> scope='<text>' [budget=<tokens>] [accept=<who>]` | Plans a stage that lands its own commit: "Planning in milestones" in `orchestrating.md` before the first one |
 | `BOARD grant NAME paths=<p[,p]> [--re=N[,N]]` | Answers a writer's file request: appends non-overlapping paths to its `paths=` and posts the notice that closes `re` |
 | `BOARD plan` | The team as a table: type, model, effort, what each waits for, what each owns |
@@ -84,9 +87,9 @@ EOF
 | `BOARD pause [REASON]` / `BOARD resume [NAME]` | Pause automation while waiting for a decision, then resume. `resume NAME` lifts the pause of one member whose own budget was spent: raise its `budget=` first. `resume --budget` lifts only a pause the budget set |
 | `BOARD ready`, `BOARD revise`, `BOARD sync` | Members' commands, never yours, run from the member's own shell and checkout: report ready, withdraw that report, merge the `READY` commits of its dependencies (`messaging.md`, `team-management.md`) |
 | `BOARD confirm [NAME] SEQ` | Confirm an investigator's exact finding after reviewing its evidence, then release dependents (`investigations.md`) |
-| `BOARD wake`, `claim`, `woke`, `unclaim` | Delivery by hand, only without the hooks module (**Every time you are called**, step 2) |
 
 Other commands belong to a later phase and are named in its reference: `checks`, `dispatch`, `retry`, `replace`, `handover` (`verification.md`, `rework.md`, `team-management.md`), `milestone --next` (`milestones.md`), `export`, `stats`, `close` (`finishing.md`).
+<!-- /shared:board -->
 
 ## Start the swarm
 

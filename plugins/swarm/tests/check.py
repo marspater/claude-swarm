@@ -173,6 +173,7 @@ def references_missing():
 BYTE_CEILINGS = {
     "skills/swarm/SKILL.md": 38000,
     "agents/architect.md": 13500,
+    "agents/coordinator.md": 16000,
     "agents/designer.md": 24500,
     "agents/explorer.md": 8500,
     "agents/investigator.md": 10000,
@@ -195,6 +196,38 @@ def over_ceiling():
         if size > ceiling:
             wrong.append("%s holds %d bytes, over its ceiling of %d" % (path, size, ceiling))
     return wrong
+
+
+# The block the skill and the coordinator's agent file both hold, word for word: the app hands the skill back after a
+# compaction but no reference, so neither text can point at the other's copy.
+SHARED_IN = ("skills/swarm/SKILL.md", "agents/coordinator.md")
+SHARED_MARKS = ("<!-- shared:board -->", "<!-- /shared:board -->")
+
+
+def shared_drift() -> "list[str]":
+    """Why the shared block is not the same in both files of `SHARED_IN`, naming the first line that differs."""
+    wrong, blocks = [], []
+    for path in SHARED_IN:
+        try:
+            with open(os.path.join(ROOT, path), encoding="utf-8") as file:
+                lines = file.read().split("\n")
+        except OSError:
+            wrong.append("%s is missing" % path)
+            continue
+        at = [[number for number, line in enumerate(lines) if line == mark] for mark in SHARED_MARKS]
+        if [len(found) for found in at] != [1, 1] or at[0][0] > at[1][0]:
+            wrong.append("%s does not hold one block between %s and %s" % (path, *SHARED_MARKS))
+            continue
+        blocks.append((at[0][0] + 1, lines[at[0][0]:at[1][0] + 1]))
+    if wrong:
+        return wrong
+    (first, one), (second, other) = blocks
+    # The closing mark ends each block, so a block that is only longer differs at the other's mark.
+    for offset, (left, right) in enumerate(zip(one, other)):
+        if left != right:
+            return ["the shared block differs at %s:%d and %s:%d:\n  %s\n  %s"
+                    % (SHARED_IN[0], first + offset, SHARED_IN[1], second + offset, left, right)]
+    return []
 
 
 def host_version(binary):
@@ -741,6 +774,22 @@ def selector():
                  "skills/swarm/SKILL.md is missing"}
         if not named <= set(found) or any("worker" in line for line in found):
             wrong.append("over_ceiling() found %r" % found)
+        # The shared block: the same in both, a line changed, one copy longer, and a file without its closing mark.
+        begin, end = SHARED_MARKS
+        whole = "%s\none\ntwo\n%s\n" % (begin, end)
+        for copy, told in ((whole, ""), (whole.replace("two", "2"), "SKILL.md:3 and agents/coordinator.md:5:\n  two\n  2"),
+                           (whole.replace("two", "two\nthree"), "SKILL.md:4 and agents/coordinator.md:6:\n  %s\n  three" % end),
+                           (whole.replace(end, ""), "agents/coordinator.md does not hold one block")):
+            with tempfile.TemporaryDirectory() as repo:
+                globals()["ROOT"] = repo
+                for path, text in zip(SHARED_IN, (whole, "its own\nintro\n" + copy)):
+                    os.makedirs(os.path.dirname(os.path.join(repo, path)))
+                    with open(os.path.join(repo, path), "w", encoding="utf-8") as file:
+                        file.write(text)
+                drift = "\n".join(shared_drift())
+            globals()["ROOT"] = held["ROOT"]
+            if (told not in drift) if told else drift:
+                wrong.append("shared_drift() said %r, not %r" % (drift, told))
         # A rename keeps its old path, and a name git would quote arrives as it is on disk.
         globals()["changed"] = held["changed"]
         with tempfile.TemporaryDirectory() as repo:
@@ -918,7 +967,7 @@ def main(argv):
             # A type error against the host's current API is printed as a warning and still exits 0 (CI runs --strict).
             passed = passed and "not type-checked" not in output.lower() and "error TS" not in output
             # The plugin's own text: a later phase whose reference is not in the plugin opens a wake that carries nothing.
-            gaps = references_missing() + over_ceiling()
+            gaps = references_missing() + over_ceiling() + shared_drift()
             if gaps:
                 passed = False
                 output = (output + "\n" + "\n".join(gaps)).strip()
