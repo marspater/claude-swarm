@@ -2339,6 +2339,13 @@ def carried(repo, member, members, posts, revision, base=None):
     return withdrawn_in(repo, upstream(member, members), members, posts, revision, base)
 
 
+def foreign_unpassed(repo, member, members, posts, revision, base=None):
+    """What `carried` finds in the commit @MEMBER's piece is handed over at, also from whoever was synced into it: a
+    successor may wait for fewer members than the one that made it."""
+    merged = member.get("synced_deps") if isinstance(member.get("synced_deps"), dict) else {}
+    return withdrawn_in(repo, upstream(member, members) | {successor(dep, members) for dep in merged}, members, posts, revision, base)
+
+
 def lineage(name, members):
     """@NAME and every member whose place it holds, in roster order."""
     return [one for one in members if successor(one, members) == name]
@@ -2372,13 +2379,20 @@ def predecessor_work(d, name, members, posts, stood):
     if (member.get("role") != "worker" or member.get("writes") == "0" or kind_of(member) in READ_ONLY
             or not (member.get("isolated") == "1" or project_is_repo(d))):
         return None, []
-    commit, notes = None, []
+    commit, notes, reported = None, [], next(reversed(earlier_commits(name, posts)), None)
     try:
         found = member_worktree(project, member["id"]) if member.get("id") else None
         if found:
             folder, head = found
             if head and not is_ancestor(project, head, "HEAD"):  # one the project holds is no work of its own
-                commit = head
+                commit, other = head, reported
+                if (stood or reported) and is_ancestor(project, head, stood or reported):  # an older commit checked out
+                    commit = other = stood or reported
+                elif stood and not is_ancestor(project, stood, head):  # what counted as READY outranks a side branch
+                    commit, other = stood, head
+                if other and not is_ancestor(project, other, commit):
+                    notes.append("That commit does not hold %s, %s: take over what is still needed." % (
+                        other, "the head of its worktree" if other == head else "which it had reported"))
             import verify  # late: verify.py imports this module
             repo = verify.repository(verify.Path(project))
             loose = verify.pending_changes(verify.Path(folder), repo and repo[1], timeout=20)
@@ -2389,9 +2403,13 @@ def predecessor_work(d, name, members, posts, stood):
         notes.append("Git could not read @%s's worktree (%s), so later commits or uncommitted files of its own there are "
                      "unknown: look before you build." % (name, " ".join(str(error).split())[:200]))
     handed = member.get("predecessor_commit")
-    commit = commit or next(reversed(earlier_commits(name, posts)), None) or handed
+    commit = commit or reported or handed
     if not commit:
         return None, notes
+    foreign = foreign_unpassed(project, member, members, posts, commit, project_base(d, project))
+    if foreign:
+        return None, ["Its commit %s holds @%s's commit %s, which had not passed when @%s was retired: do not merge it, take "
+                      "its own changes over by hand." % (commit, foreign[0], foreign[1][:12], foreign[0]), *notes]
     failed = [one for held in lineage(name, members) for one in earlier_commits(held, posts) if one != stood
               and is_ancestor(project, one, commit) and not (stood and is_ancestor(project, one, stood))]
     notes.insert(0, "You build on its commit %s.%s" % (commit, " It holds %s, which had not passed: fix that work forward."
@@ -4562,6 +4580,7 @@ def heavy(name, member, posts, cap_val=None):
 HANDOVER_READY_HELD = 125_000  # held at a READY that leaves work uncovered
 HANDOVER_COLD_HELD = 100_000  # held at a wake whose prompt cache is gone
 HANDOVER_GENERATIONS = 2
+START_FROM = "Start from: "  # begins the line of a successor's BRIEF that names the commit it builds on
 
 
 def at_rest(name, member, posts):
@@ -4588,7 +4607,10 @@ def handover_due(state, posts, name, now):
         return ""
     if not verifier and held >= HANDOVER_READY_HELD and handover_remaining(member, posts, name):
         return "ready"
-    return "cold" if held >= HANDOVER_COLD_HELD and cold_wake(member, now) else ""
+    if held < HANDOVER_COLD_HELD or not cold_wake(member, now):
+        return ""
+    # A finished piece whose READY counts may be in a candidate: a note to its writer must not take that READY back.
+    return "" if name in readiness(state["members"], posts) and not handover_remaining(member, posts, name) else "cold"
 
 
 def next_name(old, members):
@@ -7156,13 +7178,18 @@ def main(argv):
             ready_post = readiness(members, posts).get(old)
             standing = (ready_post or {}).get("revision")
             commit, work = predecessor_work(d, old, members, posts, standing or members[old].get("stood"))
-            if commit:
+            start_from, narrowed = "", [] if not claims(entry) else [
+                path for path in claims(members[old]) or ["."] if not any(path_covers(mine, path) for mine in claims(entry))]
+            if commit and narrowed:  # `ready` would refuse it for the files outside the new claim
+                work[0] = "Its commit %s was made under a paths= you do not hold, so do not merge it." % commit
+            elif commit:
                 entry["predecessor_commit"] = commit
                 if isinstance(members[old].get("synced_deps"), dict):  # merged into that commit, so in the successor's too
                     entry["synced_deps"] = dict(members[old]["synced_deps"])
+                start_from = "\n%s%s" % (START_FROM, work.pop(0))
                 if members[old].get("isolated") == "1" or given.get("isolated") == "1":  # `sync` refuses the shared checkout
-                    work.append("First, from your own worktree, run `board.py %s sync %s`: it merges that commit."
-                                % (os.path.abspath(d), new))
+                    start_from += (" First, from your own worktree, run `board.py %s sync %s`: it merges that commit."
+                                   % (os.path.abspath(d), new))
             if standing:
                 members[old]["stood"] = standing
             if trigger:
@@ -7246,6 +7273,8 @@ def main(argv):
 
             def brief_body(post):  # a brief by its field may have no BRIEF word: its first line loses its mentions
                 lines = post["text"].split("\n")
+                if post.get("brief") == old:  # the commit OLD was to start from: NEW is given its own
+                    lines = lines[:1] + [line for line in lines[1:] if not line.startswith(START_FROM)]
                 head = REPORT_WORD.match(lines[0])
                 # Only the BRIEF heading goes: `SHUTDOWN handling must …` in a brief by its field is the task's own words.
                 first = (lines[0][head.end():] if head and head[1] == "BRIEF" else re.sub(r"^(?:@[\w-]+[ \t,:]*)*", "", lines[0], flags=re.A)).strip()
@@ -7304,8 +7333,8 @@ def main(argv):
                 tail = ("\nThe verifier's open findings on this work are yours. Answer each in your READY's answers, "
                         "{\"F1\": {\"status\": \"fixed\" or \"disputed\", \"evidence\": \"...\"}}:\n- " + "\n- ".join(inherited)) if inherited else ""
             post_message(COORDINATOR, "@%s BRIEF (replaces %s)\n%s\nPredecessor: %s was retired. %sIts posts: %s. "
-                         "Read them before you start, with the show command for %s, and do not redo what they report as done.%s%s"
-                         % (new, old, body, old, "".join(one + " " for one in work), history, old,
+                         "Read them before you start, with the show command for %s, and do not redo what they report as done.%s%s%s"
+                         % (new, old, body, old, "".join(one + " " for one in work), history, old, start_from,
                             " It left these posts addressed to it unread or unanswered, which are now yours to answer: %s." % owed if owed else "",
                             tail),
                          [new], save_roster=True, told=not trigger, brief=new)
@@ -8793,8 +8822,14 @@ def main(argv):
             # commits change out of the claims check, and a predecessor's changes are the successor's to answer for.
             old = next((one for one in lineage(name, members) if members[one].get("replaced_by") == name), "")
             pieces = {dep: deps[dep]["revision"] for dep in behind}
-            if old and member.get("predecessor_commit") and not is_ancestor(here, member["predecessor_commit"], head.decode().strip()):
-                pieces = {old: member["predecessor_commit"], **pieces}
+            handed = member.get("predecessor_commit") if old else None
+            if handed and not is_ancestor(here, handed, head.decode().strip()):
+                foreign = foreign_unpassed(here, member, members, posts, handed, base_commit)
+                if foreign:  # retired since the piece was handed over: the dependencies merge without it
+                    print("not merged: @%s's commit %s holds @%s's commit %s, which had not passed when @%s was retired. Take "
+                          "over @%s's own changes by hand" % (old, handed[:12], foreign[0], foreign[1][:12], foreign[0], old))
+                else:
+                    pieces = {old: handed, **pieces}
             if args[1:]:
                 for dep, revision in pieces.items():
                     print("unmerged: @%s %s (%s)" % (dep, revision, "READY #%d" % deps[dep]["seq"] if dep in deps else "handed over"))

@@ -6499,9 +6499,9 @@ class PieceHandover(unittest.TestCase):
             json.dump(state, f)
 
     def cold(self, d: str, name: str = "w", **fields: object) -> int:
-        """@NAME has reported, went cold and is written to: the number of the post it would be woken for."""
+        """@NAME has reported, went cold and is asked for more: the number of the post it would be woken for."""
+        run(d, "post", "coordinator", "--ask", "@%s One more case" % name)
         self.hold(d, name, last_step_at=int(time.time()) - 301, **fields)
-        run(d, "post", "coordinator", "--no-ask", "@%s One more case" % name)
         return board_posts(d)[-1]["seq"]
 
     def test_a_ready_that_leaves_work_over_hands_the_piece_on(self):
@@ -6566,6 +6566,7 @@ class PieceHandover(unittest.TestCase):
         covered = [{**post, "uncovered": []} if post.get("kind") == "ready" else post for post in posts]
         later = [*posts, {"seq": len(posts) + 1, "agent": "coordinator", "text": "@w fix it", "to": ["w"], "ask": False}]
         cold = {"last_step_at": int(now) - 301}
+        finished, covered = covered, [*covered, {**later[-1], "ask": True}]
         assert due() == "ready" and due(held=125_000) == "ready" and due(covered, held=100_000, **cold) == "cold"
         assert due(generation=1) == "ready" and due(later) == "ready"
         reasons = {
@@ -6575,7 +6576,7 @@ class PieceHandover(unittest.TestCase):
             "specialist": due(profile="architect"), "consultant": due(consult="1"),
             "a later milestone's": due(milestone_held="1"), "held for checks": due(checks_held="1"),
             "generation cap": due(generation=2), "held unknown": due(held=None), "under the READY figure": due(held=124_999),
-            "covered and warm": due(covered), "under the cold figure": due(covered, held=99_999, **cold),
+            "finished, and only told something": due([*finished, later[-1]], **cold), "covered and warm": due(covered), "under the cold figure": due(covered, held=99_999, **cold),
             "never stepped": due(covered, last_step_at=None), "a scope set since": due(assigned_at=len(posts)),
             "budget used": due(top={"usage": {"tokens": {"k": 10}}}, budget="10", spent_as=["k"]),
             "no report": due(posts[:1], **cold), "woken since its report": due(later, last_nudged_seq=len(later), **cold),
@@ -6754,6 +6755,86 @@ class PieceHandover(unittest.TestCase):
         assert [saved(r.d)["members"][name]["predecessor_commit"] for name in ("m-2", "m-3")] == [head, head]
         brief = last_post(r.d, brief="m-2")["text"]
         assert "1 uncommitted file(s), in no commit, are left in %s: loose.txt." % folder in brief, brief
+
+    def test_a_ready_that_counts_outranks_what_the_worktree_was_left_at(self):
+        for way in ("older", "older rejected", "side", "rebuilt"):
+            r = self.ride()
+            run(r.d, "member", "v", "role=verifier")
+            run(r.d, "member", "m", "id=a1", "isolated=1")
+            folder = self.worktree(r, "a1")
+            first = self.put(r, folder, "a.txt")
+            ready = self.put(r, folder, "b.txt")
+            r.reported("m", ready)
+            subprocess.run(["git", "-C", folder, "checkout", "-q", "--detach", first if "older" in way else "main"], check=True, env=r.env)
+            head = first if "older" in way else self.put(r, folder, "c.txt")
+            if way in ("older rejected", "rebuilt"):  # a rejected commit outranks nothing: this is the branch begun again without it
+                fail(r.d, "v", ["m"], "b.txt is wrong.")
+            run(r.d, "replace", "m", "m-2")
+            brief = last_post(r.d, brief="m-2")["text"]
+            built, other = (head, ready) if way == "rebuilt" else (ready, head)
+            assert saved(r.d)["members"]["m-2"]["predecessor_commit"] == built, way
+            assert "Start from: You build on its commit %s." % built in brief, (way, brief)
+            assert ("does not hold %s" % other in brief) is ("older" not in way), (way, brief)
+
+    def test_a_handed_commit_that_holds_anothers_rejected_work_is_not_merged(self):
+        for retired_first in (True, False):
+            r = self.ride()
+            run(r.d, "member", "v", "role=verifier")
+            run(r.d, "member", "x", "id=x1", "paths=x", "isolated=1")
+            run(r.d, "member", "w", "id=w1", "paths=w", "isolated=1", "depends=x")
+            bad = self.put(r, self.worktree(r, "x1"), "x/bad")
+            r.reported("x", bad)
+            mine = self.worktree(r, "w1")
+            assert self.at(r, mine, "sync", "w").returncode == 0
+            self.put(r, mine, "w/a")
+            assert self.at(r, mine, "ready", "w", "HEAD").returncode == 0
+            raised = re.search(r"recorded: (F\d+)", fail(r.d, "v", ["x"], "x/bad is wrong."))[1]
+            for old, new in (("x", "x-2"), ("w", "w-2"))[::1 if retired_first else -1]:
+                run(r.d, "replace", old, new)
+            run(r.d, "member", "x-2", "id=x2", "isolated=1")
+            run(r.d, "member", "w-2", "id=w2", "isolated=1")
+            brief = last_post(r.d, brief="w-2")["text"]
+            assert ("holds @x's commit %s" % bad[:12] in brief and "do not merge it" in brief) is retired_first, brief
+            assert ("Start from:" in brief) is not retired_first, brief
+            again = self.worktree(r, "x2")
+            good = self.put(r, again, "x/good")
+            assert self.at(r, again, "ready", "x-2", "HEAD", answers(**{raised: ("fixed", "x/good:1")})).returncode == 0
+            folder = self.worktree(r, "w2")
+            synced = self.at(r, folder, "sync", "w-2")
+            assert synced.returncode == 0 and "merged @x-2's commit %s" % good[:12] in synced.stdout, synced
+            assert ("not merged: @w's commit" in synced.stdout) is not retired_first, synced.stdout
+            assert not os.path.exists(os.path.join(folder, "x", "bad"))
+            self.put(r, folder, "w/a")
+            done = self.at(r, folder, "ready", "w-2", "HEAD")
+            assert done.returncode == 0, done.stderr
+
+    def test_a_successor_given_other_paths_starts_from_no_commit_and_a_wider_claim_does(self):
+        for paths, merges in (("q", False), ("w,q", True)):
+            r = self.ride()
+            run(r.d, "member", "w", "id=w1", "paths=w", "isolated=1")
+            r.reported("w", self.put(r, self.worktree(r, "w1"), "w/a"))
+            run(r.d, "replace", "w", "w-2", "id=w2", "paths=" + paths)
+            brief = last_post(r.d, brief="w-2")["text"]
+            assert ("Start from:" in brief) is merges and ("a paths= you do not hold" in brief) is not merges, brief
+            folder = self.worktree(r, "w2")
+            assert self.at(r, folder, "sync", "w-2").returncode == 0
+            assert os.path.exists(os.path.join(folder, "w", "a")) is merges
+            self.put(r, folder, "q/b")
+            done = self.at(r, folder, "ready", "w-2", "HEAD")
+            assert done.returncode == 0, done.stderr
+
+    def test_a_third_holder_is_given_one_commit_to_start_from(self):
+        r = self.ride()
+        run(r.d, "member", "w", "id=w1", "isolated=1")
+        run(r.d, "post", "coordinator", "--no-ask", "--brief=w", "@w Build the parser")
+        for old, new, agent in (("w", "w-2", "w1"), ("w-2", "w-3", "w2")):
+            run(r.d, "member", old, "id=" + agent, "isolated=1")
+            commit = self.put(r, self.worktree(r, agent, "main" if old == "w" else "w1"), agent + ".txt")
+            r.reported(old, commit)
+            run(r.d, "replace", old, new)
+        brief = last_post(r.d, brief="w-3")["text"]
+        assert "Build the parser" in brief and "Predecessor: w was retired" in brief, brief
+        assert brief.count("Start from:") == 1 and "commit %s." % commit in brief and "sync w-2" not in brief, brief
 
     def test_a_shared_successor_is_sent_to_no_sync_and_nothing_left_says_nothing(self):
         r = self.ride()
