@@ -11,9 +11,12 @@ permissions:
   contents: read
 
 jobs:
+  # Every job runs on Linux. A hosted macOS runner was not handed out within GitHub's 15 minutes in most runs of
+  # 22 December 2026: the job ended cancelled with no step run, and the check stayed red on code that passes. The Mac
+  # is covered where the work is done: `tests/check.py` runs there before each commit, with `--all` before a release.
   python:
     name: Python engine
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     defaults:
       run:
@@ -31,7 +34,7 @@ jobs:
 
   plugin:
     name: Plugin validation and host tests
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
       run:

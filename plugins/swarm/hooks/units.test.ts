@@ -2562,8 +2562,10 @@ for (const opener of ['${', '$(', '$((', '"$(', '"${']) {
       runsVerifyChecks(command)
       return performance.now() - start
     }))
-    const small = fastest(opener.repeat(COMMAND_CAP / 4 / opener.length))
-    const large = fastest(opener.repeat(COMMAND_CAP / 2 / opener.length))
+    // An eighth and a quarter of the cap: at a quarter and a half the six reads took 5.8 s on a hosted Linux runner,
+    // past the 5 s a test gets, and the ratio is the same question at half the work.
+    const small = fastest(opener.repeat(COMMAND_CAP / 8 / opener.length))
+    const large = fastest(opener.repeat(COMMAND_CAP / 4 / opener.length))
     expect([opener, 'linear', large < 3 * Math.max(small, 50)]).toEqual([opener, 'linear', true])
   })
 }
