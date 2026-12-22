@@ -428,6 +428,25 @@ function windUp(dir: string, used: number, budget: number): void {
   windingDown = ''
   windTold.clear()
 }
+// The cache lifetime the run's log holds for each loop, by run folder and name: `stats` prices a loop's cache writes by it.
+const cacheLifetimes = new Map<string, string>()
+// What is left of a five-minute cache at most: a conversation's that has longer to run is kept an hour.
+const SHORT_CACHE_MS = 300_000
+/** Logs the cache LIFETIME of the loop NAME in run DIR, when the host names one the log does not hold yet. */
+function noteCacheLifetime($: EngineInterface, dir: string, name: string, lifetime: string | undefined): void {
+  const key = `${dir}\n${name}`
+  if (!lifetime || cacheLifetimes.get(key) === lifetime) return
+  cacheLifetimes.set(key, lifetime)
+  logEvent($, dir, 'cache', { actor: name, ttl: lifetime })
+}
+/** The same for every loop of a run this conversation drives: each member's agent, and this conversation under NAME, read once. */
+async function noteCacheLifetimes($: EngineInterface, dir: string, name: string, members: Roster, agents: AgentInfo[]): Promise<void> {
+  Object.entries(members).forEach(([member, entry]) => noteCacheLifetime($, dir, member, findAgent(agents, entry.id)?.lastRequest?.cacheTtl))
+  if (cacheLifetimes.has(`${dir}\n${name}`)) return
+  const cache = (await $.session.usage().catch(() => undefined))?.promptCache
+  if (!cache?.isWarm || cache.expiresAt === undefined) return
+  noteCacheLifetime($, dir, name, cache.expiresAt - await $.clock.now() > SHORT_CACHE_MS ? '1h' : '5m')
+}
 /** Who made a call: an agent by its id, or this conversation with none. */
 type Caller = { readonly agentId?: string }
 /**
@@ -2907,6 +2926,8 @@ async function refresh($: EngineInterface): Promise<void> {
       else ownedRoster = undefined
     }
     windUp(dir, tokensUsed(state.usage?.tokens), budgetBound(state))
+    // Never awaited: a figure for the run's log, and no poll waits on it.
+    if (owned && !state.closed) void noteCacheLifetimes($, dir, state.policy?.coordinator === 'agent' ? LEAD : COORDINATOR, state.members, agents).catch(() => undefined)
     const agentStates = JSON.stringify(agents.map(a => [a.id, a.teammateId, a.status]))
     const progress = JSON.stringify([dir, board.length, agentStates, state.paused, state.closed,
       Object.entries(state.members).map(([name, m]) => [name, m.id, m.killed, m.last_read_seq, m.last_nudged_seq ?? 0, m.wake_claim?.attempts ?? 0, (m.wake_claim?.attempts ?? 0) >= WAKE_ATTEMPTS])])

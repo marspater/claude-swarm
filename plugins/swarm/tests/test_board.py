@@ -3894,6 +3894,25 @@ class BoardRegressions(unittest.TestCase):
         assert (ledger[1]["wakes"], ledger[1]["cold_wakes"], ledger[1]["peak_held"], ledger[1]["avg_held"],
                 ledger[1]["reread_tax"]) == (1, 0, None, None, 0), ledger[1]
 
+    def test_stats_prices_each_loop_by_the_cache_lifetime_its_log_names(self):
+        sys.path.insert(0, os.path.dirname(BOARD))
+        import board  # noqa: E402
+        step = lambda actor, **fields: {"kind": "step", "actor": actor, "charged": 1, **fields}
+        log = [
+            step("lead", input=1_000, cache_read=100_000, cache_write=10_000, output=200),
+            step("coordinator", input=500, cache_read=30_000, cache_write=4_000, output=100),
+            step("coordinator", input=0, cache_read=0, cache_write=0, output=0, end=True),
+            step("w"),  # charged with no detail: nothing to price
+            {"kind": "cache", "actor": "lead", "ttl": "5m"}, {"kind": "cache", "actor": "lead", "ttl": "1h"},
+            {"kind": "cache", "actor": "coordinator", "ttl": "5m"}, {"kind": "cache", "actor": "w", "ttl": "weekly"},
+        ]
+        # 1,000 + 10,000 read + 1,000 output, and the write at 12,500 or 20,000: the newest lifetime logged decides.
+        self.assertEqual(board.priced_loops(log), {
+            "lead": {"steps": 1, "lifetime": "1h", "5m": 24_500, "1h": 32_000, "priced": 32_000},
+            "coordinator": {"steps": 1, "lifetime": "5m", "5m": 9_000, "1h": 12_000, "priced": 9_000},
+        })
+        self.assertIsNone(board.priced_loops(log[:3])["lead"]["priced"])
+
     def test_stats_cold_steps_come_from_the_billing_and_are_banded(self):
         sys.path.insert(0, os.path.dirname(BOARD))
         import board  # noqa: E402

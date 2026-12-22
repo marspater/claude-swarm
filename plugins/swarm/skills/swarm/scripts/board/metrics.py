@@ -572,6 +572,34 @@ def context_ledger(members, log):
     return ledger
 
 
+# What a token costs beside one of fresh input, the one place that says so: a cache read, a cache write by how long it
+# is kept, an output token. `charged` weighs a read alone; these weigh what the provider bills.
+PRICE_READ = 0.1
+PRICE_OUTPUT = 5
+PRICE_WRITE = {"5m": 1.25, "1h": 2}
+
+
+def priced_loops(log):
+    """{actor: its steps priced in fresh-input tokens}: `5m` and `1h` price its cache writes at each lifetime, `lifetime`
+    is the one the hooks logged for that loop (a `cache` event, the newest), and `priced` the figure at it, None while
+    the log names none. A step the log holds no detail for is not counted."""
+    lifetimes = {e.get("actor"): e.get("ttl") for e in log if e["kind"] == "cache" and e.get("ttl") in PRICE_WRITE}
+    figure = lambda e, key: e[key] if type(e.get(key)) is int else 0
+    sums = {}
+    for e in log:
+        if e["kind"] != "step" or type(e.get("input")) is not int:
+            continue
+        got = sums.setdefault(e.get("actor"), {"steps": 0, "rest": 0.0, "written": 0})
+        got["steps"] += 0 if e.get("end") else 1
+        got["rest"] += e["input"] + PRICE_READ * figure(e, "cache_read") + PRICE_OUTPUT * figure(e, "output")
+        got["written"] += figure(e, "cache_write")
+    loops = {}
+    for actor, got in sums.items():
+        at = {life: round(got["rest"] + price * got["written"]) for life, price in PRICE_WRITE.items()}
+        loops[actor] = {"steps": got["steps"], "lifetime": lifetimes.get(actor), **at, "priced": at.get(lifetimes.get(actor))}
+    return loops
+
+
 def cold_steps(members, log):
     """The run's cold steps by the band of context they had to re-read: how many, what they were charged, and the
     mean context and gap behind each band. This is where a cap pays for itself: the band whose steps are charged
@@ -694,6 +722,7 @@ def run_stats(path):
         # much of the run was spent on candidates its verifiers sent back.
         "context_ledger": context_ledger(members, log),
         "cold_steps": cold_steps(members, log),
+        "priced": priced_loops(log),
         "warm_over_ttl": warm_over_ttl(members, log),
         "verifier_rework": verifier_rework(members, log),
         "accepted_units": units,
@@ -873,6 +902,20 @@ def printed(heads, rows):
         print("  ".join(cell.ljust(width) for cell, width in zip(line, widths)).rstrip())
 
 
+def priced_cells(loops):
+    """The `priced` table's rows for one run: the leader's and the coordinator's loops apart, every other loop as the team."""
+    apart = [name for name in (LEAD, COORDINATOR) if name in loops]
+    team = [one for name, one in loops.items() if name not in apart]
+    rows = [(name, loops[name]) for name in apart]
+    if team:
+        known = all(one["priced"] is not None for one in team)
+        rows.append(("team", {"steps": sum(one["steps"] for one in team), "lifetime": None,
+                              "priced": sum(one["priced"] for one in team) if known else None,
+                              **{life: sum(one[life] for one in team) for life in PRICE_WRITE}}))
+    return [[name, str(one["steps"]), one["lifetime"] or "-", "-" if one["priced"] is None else f"{one['priced']:,}",
+             *(f"{one[life]:,}" for life in PRICE_WRITE)] for name, one in rows]
+
+
 def merged_turns(rows):
     """Turn ledgers of ROWS summed across runs, an unreadable run left out. `tokens_per_turn` stays on each run, since a
     median across runs is not a sum."""
@@ -992,6 +1035,11 @@ def stats(root, args):
             ([[one["band"], str(one["steps"]), str(one["members"]), f"{one['charged']:,}",
                "-" if one["held"] is None else f"{one['held']:,}", "-" if one["gap"] is None else str(one["gap"])]
               for one in bands]))
+    print("\npriced cost per loop, in fresh-input tokens (a cache read x%s, a cache write x%s kept five minutes or x%s kept"
+          " an hour, output x%s; `kept` is the lifetime the run's log names for the loop, and `priced` is empty where it"
+          " names none):" % (PRICE_READ, PRICE_WRITE["5m"], PRICE_WRITE["1h"], PRICE_OUTPUT))
+    printed(("run", "loop", "steps", "kept", "priced", "at 5m", "at 1h"),
+            ([[row["name"], *cells] for row in rows for cells in priced_cells(row.get("priced") or {})]))
     print("\nverifier steps by the gap before them (would the verifier a fresh one replaced have gone cold?):")
     printed(("run", "gap", "steps", "cold", "mean cache read", "mean held", "read/held", "charged"),
             ([[row["name"], one["gap"], str(one["steps"]), str(one["cold"]), f"{one['cache_read']:,}", f"{one['held']:,}",
