@@ -126,6 +126,7 @@ A member starts with nothing but its brief and the first two lines (`@name BRIEF
 ## Cost
 
 - Honour the user's limits: record them with `BOARD limit` before registering anyone, and show `BOARD plan` in the turn that starts the team: the team does not wait for the plan to be approved. Brief, start and present it in that one turn, so an answer arrives while the work moves.
+- `budget_envelope=<tokens>` is the total the user lets the budget rise to without asking them again. It takes a plain token count they wrote, once at the end of `init` (3,000,000 or more) or with `BOARD limit --raise`. The budget rises to it once, when it is spent, and nothing pauses; the 80% notice is measured against the envelope, and at the envelope the run pauses as at any budget. Lowering or clearing it (`budget_envelope=`) needs no `--raise`. A budget raised past it takes it along; a budget cut or lifted clears it. Set on a run its budget has already paused, it raises the budget and leaves the pause: run `BOARD resume --budget`.
 - Choose the cheapest agent type that can do the piece (`agent-types.md`).
 - A member reads in full only the posts that mention it, and the latest `READY` of each member it depends on (a verifier: of every worker). Put what a member needs in its brief, or in a post that mentions it; do not expect it to have read the rest.
 - A waiting member costs nothing. A member that polls or chats does. Briefs should make chatter unnecessary.
