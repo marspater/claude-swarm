@@ -15,7 +15,7 @@ import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Moo
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
 import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
-import { NO_BUDGET, type FreshRun, type StandingBudget, boardAnswer, boardCommand, freshRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
+import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardCommand, takenRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
 import { countRender, forgetRenders, invalidateRender, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -2043,18 +2043,19 @@ async function ranLimit($: EngineInterface, dir: string, options: readonly strin
 
 /** A figure of a run just made that is no word of the user's: the `limit` option that takes it back, and what it was. */
 interface Unnamed { readonly option: string; readonly was: string }
+const CLEAR_ENVELOPE = 'budget_envelope='
+/** An unread roster is taken for one whose envelope nobody named: the one figure that can be cleared unseen. */
+const UNREAD_ENVELOPE: readonly Unnamed[] = [{ option: CLEAR_ENVELOPE, was: 'a budget envelope' }]
 
 /**
  * The figures a run just made holds that the user did not name. The board's own allocation and a cut are nobody's word
- * to give: only a budget set above a new run's, or lifted, and an envelope. A roster that cannot be read (undefined) is
- * taken for one whose envelope nobody named.
+ * to give: only a budget set above a new run's, or lifted, and an envelope.
  */
-function unnamedFigures(fresh: FreshRun | undefined): readonly Unnamed[] {
-  if (!fresh) return [{ option: 'budget_envelope=', was: 'a budget envelope' }]
-  const isBudgetNamed = fresh.isAllocated || (fresh.budget ? fresh.budget <= DEFAULT_BUDGET || userFigures.has(fresh.budget) : userLiftedBudget)
+function unnamedFigures(made: Extract<TakenRun, { state: 'made' }>): readonly Unnamed[] {
+  const isBudgetNamed = made.isAllocated || (made.budget ? made.budget <= DEFAULT_BUDGET || userFigures.has(made.budget) : userLiftedBudget)
   return [
-    ...(isBudgetNamed ? [] : [{ option: `budget=${DEFAULT_BUDGET}`, was: fresh.budget ? `a budget of ${compact(fresh.budget)}` : 'no budget' }]),
-    ...(!fresh.envelope || userFigures.has(fresh.envelope) ? [] : [{ option: 'budget_envelope=', was: `a budget envelope of ${compact(fresh.envelope)}` }]),
+    ...(isBudgetNamed ? [] : [{ option: `budget=${DEFAULT_BUDGET}`, was: made.budget ? `a budget of ${compact(made.budget)}` : 'no budget' }]),
+    ...(!made.envelope || userFigures.has(made.envelope) ? [] : [{ option: CLEAR_ENVELOPE, was: `a budget envelope of ${compact(made.envelope)}` }]),
   ]
 }
 
@@ -2063,13 +2064,13 @@ function unnamedFigures(fresh: FreshRun | undefined): readonly Unnamed[] {
  * envelope, by its roster: a command that held the script and the option's name in variables is read by no guard before
  * it runs, and a script file by none at all, so a `limit --raise` beside the `init` that made the run met nobody. Only
  * once the board has bound the run to this conversation: one that only read another conversation's run changes nothing
- * in it. A run that has spent is an older one resumed, whose user's figures this conversation never saw. Answers with
- * what to tell the coordinator, '' for nothing.
+ * in it. A run under way is an older one resumed, whose user's figures this conversation never saw. Answers with what
+ * to tell the coordinator, '' for nothing.
  */
 async function holdFreshRun($: EngineInterface, dir: string): Promise<string> {
-  const fresh = await freshRun($, dir)
-  if (fresh === null) return ''
-  const unnamed = unnamedFigures(fresh)
+  const taken = await takenRun($, dir)
+  if (taken.state === 'under-way') return ''
+  const unnamed = taken.state === 'made' ? unnamedFigures(taken) : UNREAD_ENVELOPE
   if (!unnamed.length) return ''
   const options = unnamed.map(one => one.option)
   const isHeld = await ranLimit($, dir, options)
@@ -2079,7 +2080,8 @@ async function holdFreshRun($: EngineInterface, dir: string): Promise<string> {
   // a retry at each poll if this is ever seen to fail. An increment the user named for a run made in the same command
   // (`init`, then `limit --raise budget=+N`) is taken back too: the sum is no figure they wrote.
   if (!isHeld) return `Swarm could not take back ${was} this run was made with, which the user did not name. Do it before anything else: limit ${options.join(' ')}`
-  return fresh ? `Swarm took back ${was} this run was made with (limit ${options.join(' ')}): each is a total the user writes in this conversation. Once they name one, set it with limit --raise.` : ''
+  // Nothing is said of a roster that could not be read: what it held is not known.
+  return taken.state === 'made' ? `Swarm took back ${was} this run was made with (limit ${options.join(' ')}): each is a total the user writes in this conversation. Once they name one, set it with limit --raise.` : ''
 }
 
 /**

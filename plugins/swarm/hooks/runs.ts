@@ -302,24 +302,32 @@ export function headOf($: EngineInterface, checkout: string) {
 /** The two run figures only the user may raise, as they stand; 0 where none is set. */
 export interface StandingBudget { readonly budget: number; readonly envelope: number }
 export const NO_BUDGET = Object.freeze({ budget: 0, envelope: 0 } as const satisfies StandingBudget)
-/** A run's two figures, and whether its budget is still the board's to set: `limit budget=` ends that, for good. */
-export interface FreshRun extends StandingBudget { readonly isAllocated: boolean }
 /**
- * The same two figures of a run nothing was spent in and nobody was started in, which is how one just made reads: null
- * for a run under way, undefined when its roster cannot be read. Apart from `standingBudget`, where an unread roster stands for no budget:
- * here the caller holds the run to the user's word, and must not take an unread one for a run that names no figure.
+ * What a run's roster says of it as a conversation takes it. `made`: nothing was spent in it and nobody was started,
+ * which is how a run just made reads, with its two figures and whether its budget is still the board's to set (`limit
+ * budget=` ends that, for good). `under-way`: an older run. `unread`: its roster could not be read.
  */
-export async function freshRun($: EngineInterface, dir: string): Promise<FreshRun | null | undefined> {
+export type TakenRun =
+  | ({ readonly state: 'made'; readonly isAllocated: boolean } & StandingBudget)
+  | { readonly state: 'under-way' }
+  | { readonly state: 'unread' }
+const UNREAD_RUN = Object.freeze({ state: 'unread' } as const satisfies TakenRun)
+const RUN_UNDER_WAY = Object.freeze({ state: 'under-way' } as const satisfies TakenRun)
+/**
+ * Apart from `standingBudget`, where an unread roster stands for no budget: here the caller holds the run to the user's
+ * word, and must not take an unread one for a run that names no figure.
+ */
+export async function takenRun($: EngineInterface, dir: string): Promise<TakenRun> {
   try {
     const parsed: unknown = JSON.parse(await $.fs.read(`${dir}/members.json`))
-    if (!isObject(parsed)) return undefined
-    if (tokensUsed(isObject(parsed.usage) && isObject(parsed.usage.tokens) ? parsed.usage.tokens : {})) return null
+    if (!isObject(parsed)) return UNREAD_RUN
+    if (tokensUsed(isObject(parsed.usage) && isObject(parsed.usage.tokens) ? parsed.usage.tokens : {})) return RUN_UNDER_WAY
     // A member that was started has an agent: the run is under way, whatever was charged to it yet.
-    if (Object.values(isObject(parsed.members) ? parsed.members : {}).some(member => isObject(member) && Boolean(member.id))) return null
+    if (Object.values(isObject(parsed.members) ? parsed.members : {}).some(member => isObject(member) && Boolean(member.id))) return RUN_UNDER_WAY
     const limits = isObject(parsed.limits) ? parsed.limits : {}
-    return { budget: budgetOf({ limits }), envelope: envelopeOf({ limits }), isAllocated: Boolean(parsed.auto_budget) }
+    return { state: 'made', budget: budgetOf({ limits }), envelope: envelopeOf({ limits }), isAllocated: Boolean(parsed.auto_budget) }
   } catch {
-    return undefined
+    return UNREAD_RUN
   }
 }
 /** What stands in the run TARGET names, as its caller chose it; NO_BUDGET when it cannot be read. */

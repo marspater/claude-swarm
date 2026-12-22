@@ -197,6 +197,8 @@ test('an envelope takes a figure the user wrote, and lowering or clearing it tak
 // A command that holds the script and the option's name in variables is read by no guard before it runs, so what is
 // judged is the roster of the run it made, as this conversation takes it. A run that has spent is an older one resumed.
 const NEXT_RUN = '/project/.swarm/next-20261117-101010'
+// Where the board's action stands in the hooks' own call: python3, the script, the run folder, then the action.
+const ACTION_AT = 3
 const HIDDEN_ENVELOPE = 'X=elope; S=/p/board.py; python3 $S /project/.swarm/next init "Sweep budget_env$X=8000000"'
 async function takesRunMade($: Parameters<typeof toolCall>[0], on: Parameters<typeof owning>[0], state: { roster: string; said?: string; isRefused?: boolean; commands?: readonly string[] }): Promise<{ limits: string[]; taken: string; context: string }> {
   let pointer = 'old-20261116-101010'
@@ -206,7 +208,7 @@ async function takesRunMade($: Parameters<typeof toolCall>[0], on: Parameters<ty
     read: path => path === '/project/.swarm/current' ? `${pointer}\n` : undefined,
     roster: () => state.roster,
   })
-  on('process.run', (_, e) => e.argv[3] === 'limit' && state.isRefused ? { value: { exitCode: 1, stdout: '', stderr: 'locked', isStdoutTruncated: false, isStderrTruncated: false } } : answer(board(e)))
+  on('process.run', (_, e) => e.argv[ACTION_AT] === 'limit' && state.isRefused ? { value: { exitCode: 1, stdout: '', stderr: 'locked', isStdoutTruncated: false, isStderrTruncated: false } } : answer(board(e)))
   on('agent.list', () => ({ value: [] }))
   on('tool.call', () => {
     pointer = 'next-20261117-101010'
