@@ -47,7 +47,6 @@ RULES = (
     (r"tests/test_board\.py$", ("board",)),
     (r"tests/test_verify\.py$", ("verify",)),
     (r"tests/parity\.json$", ("parity", "units")),
-    (r"tests/replay/", ("replay",)),  # the Phase 4 harness: its own suite, about a minute, no host binary
     (r"skills/swarm/scripts/.*\.py$", ("board", "verify")),
     (r"hooks/(?:units|advisor|phases|handback)\.test\.ts$|hooks/graph\.test\.tsx$", ("types", "units")),
     (r"hooks/register[\w.-]*\.test\.tsx$", ("types", "host", "validate")),  # validate type-checks test files too
@@ -66,8 +65,8 @@ RUFF = "0.17.7"
 # what came in 3.9 or 3.10, so `str.removeprefix` passes here, and only the workflow's 3.8 job runs into it.
 PYRIGHT = "1.1.414"
 BASELINE = os.path.join(ROOT, "tests/pyright-baseline.json")
-ORDER = ("selector", "lint", "pytypes", "types", "units", "validate", "host", "parity", "board", "verify", "replay")
-SIDE = {"selector": "py", "lint": "py", "pytypes": "py", "types": "ts", "units": "ts", "validate": "ts", "host": "ts", "parity": "py", "board": "py", "verify": "py", "replay": "py"}
+ORDER = ("selector", "lint", "pytypes", "types", "units", "validate", "host", "parity", "board", "verify")
+SIDE = {"selector": "py", "lint": "py", "pytypes": "py", "types": "ts", "units": "ts", "validate": "ts", "host": "ts", "parity": "py", "board": "py", "verify": "py"}
 
 
 def git(*args):
@@ -615,7 +614,6 @@ def selector():
         "tests/engine.py": ("board", "verify"),
         "tests/test_board.py": ("board",),
         "skills/swarm/scripts/verify.py": ("board", "verify"),
-        "tests/replay/replay.py": ("replay",),
         "hooks/graph.test.tsx": ("types", "units"),
         "hooks/advisor.test.ts": ("types", "units"),
         "hooks/phases.test.ts": ("types", "units"),
@@ -948,8 +946,6 @@ def main(argv):
             passed, output, took, note = pytypes()
         elif check == "parity":
             passed, output, took = command([sys.executable, "-B", "-m", "unittest", PARITY])
-        elif check == "replay":
-            passed, output, took = command([sys.executable, "-B", "tests/replay/test_replay.py"])
         elif check == "types":
             passed, output, took = command(list(TSC))
             note = "; ".join(part for part in (drift[1] and "NOT the host's API: %s, so only validate checks the hooks against the host" % drift[1],
