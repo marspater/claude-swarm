@@ -8,6 +8,7 @@ import sys
 import time
 
 COORDINATOR = "coordinator"
+LEAD = "lead"  # the user's conversation in a run whose coordinator is an agent: no member, it posts, is asked and spends
 VERIFICATION_FILE = "verification.json"  # the candidate on the table, in a run folder
 SWARM_DIR = ".swarm"  # the project folder that holds every run
 LOCK_FILE = ".lock"
@@ -18,7 +19,7 @@ EVENTS_FILE = "events.jsonl"
 # Commands polled or run many times a second by the pane, and the ones that record their own, richer event.
 UNLOGGED = {"tail", "wake", "show", "status", "plan", "attention", "account", "event", "locate", "agent-run", "restore"}
 # Their arguments are binding keys, claim tokens and agent addresses: the command is logged, its arguments are not.
-UNLOGGED_ARGS = {"bind", "adopt", "claim", "unclaim", "woke", "rearm", "started"}
+UNLOGGED_ARGS = {"bind", "adopt", "claim", "unclaim", "woke", "rearm", "started", "revoke"}
 
 
 def event(d, kind, /, **fields):

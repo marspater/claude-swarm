@@ -2,7 +2,7 @@
 import hashlib
 import re
 
-from .journal import COORDINATOR
+from .journal import COORDINATOR, LEAD
 from .roster import (
     ALLOWANCE, AUTO_MAX, COORDINATOR_BASE, COORDINATOR_PER_MEMBER, DEFAULTS, EFFORT_COST, EFFORT_LEVELS, MEMBER_CAP,
     RESERVE, ROOM_SHARE, SIZES, assigned, cap, context_stop, kind_of, own_report, team_of,
@@ -107,8 +107,8 @@ def used_by(state, member):
 
 
 def keys_by_name(members):
-    """{name: the keys its usage is kept under}, the coordinator's included."""
-    return {name: {COORDINATOR} if name == COORDINATOR else usage_keys(member) for name, member in members.items()}
+    """{name: the keys its usage is kept under}, the coordinator's included, and the leader's, which is no member."""
+    return {**{name: {COORDINATOR} if name == COORDINATOR else usage_keys(member) for name, member in members.items()}, LEAD: {LEAD}}
 
 
 def member_budget(state, member):

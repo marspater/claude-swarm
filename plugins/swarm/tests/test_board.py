@@ -11238,7 +11238,7 @@ class M3BoardTests(unittest.TestCase):
         # What a turn reads and decides nothing on (DECIDED_ACTIONS' own comment), and the calls no coordinator turn makes:
         # the hooks' and the pane's own bookkeeping, and a member's own report.
         read_only = {"read", "show", "status", "plan", "attention", "tail", "wake", "locate", "restore", "agent-run"}
-        not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "ready", "revise", "verdict",
+        not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "revoke", "ready", "revise", "verdict",
                       "sync", "adopt", "approve"}
         actions = set(board_module().ARG_COUNTS)
         groups = {"decided": decided, "relayed": relayed, "read_only": read_only, "not_a_turn": not_a_turn}
@@ -12907,6 +12907,109 @@ class AgentCoordinator(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             code, _, err = engine.board(os.path.join(temp, ".swarm", "bad"), "init", "Bad", "coordinator=lead")
             assert code and "coordinator" in err, err
+
+    def _team(self):
+        """An open run with an agent for its coordinator, one started worker, and the two addresses."""
+        d = self._fresh("coordinator=agent")
+        run(d, "member", "parser", "role=worker", "paths=src/parser.py")
+        run(d, "started", "parser", "agent-parser", "")
+        run(d, "started", "coordinator", "agent-c1", "")
+        return d
+
+    def _summary(self, d):
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            return f.read()
+
+    def _refused(self, words, d, *args, **kw):
+        before = saved(d)
+        code, _, err = engine.board(d, *args, **kw)
+        assert code and words in err, (args, code, err)
+        assert saved(d) == before, args
+
+    def test_one_agent_at_a_time_holds_the_lease(self):
+        self._refused("not made with coordinator=agent", self._fresh(), "started", "coordinator", "agent-c1", "")
+        d = self._team()
+        assert saved(d)["members"]["coordinator"]["id"] == "agent-c1"
+        run(d, "started", "coordinator", "agent-c1", "")  # told twice of one start
+        self._refused("holds the coordinator's role", d, "started", "coordinator", "agent-c2", "")
+        self._refused("holds the coordinator's role", d, "started", "coordinator", "agent-c2", "agent-c1")
+        self._refused("unique within the run", d, "started", "coordinator", "agent-parser", "agent-c1")
+        self._refused("the coordinator is the conversation itself", d, "member", "coordinator", "id=agent-c2")
+
+    def test_a_revoked_agent_never_coordinates_again_and_stays_known(self):
+        d = self._team()
+        key, root = "a" * 64, os.path.dirname(d)
+        run(d, "bind", key)
+        self._refused("does not hold", d, "revoke", "agent-parser", "rollover")
+        self._refused("revoke takes", d, "revoke", "agent-c1", "tired")
+        run(d, "account", "b" * 64, "coordinator", "900", "wake:100,0,0,10,71000")
+        assert saved(d)["members"]["coordinator"]["held"] == 71000
+        run(d, "revoke", "agent-c1", "rollover")
+        entry = saved(d)["members"]["coordinator"]
+        assert (entry.get("id"), entry["former"], entry["revoked"], entry.get("held")) == (None, ["agent-c1"], "rollover", None), entry
+        self._refused("no longer holds the coordinator's role", d, "started", "coordinator", "agent-c1", "")
+        assert run(root, "agent-run", key, "agent-c1").strip() == d  # so the hooks still refuse what it calls
+        run(d, "revoke", "agent-c1", "start-failed")  # its successor did not start
+        assert saved(d)["members"]["coordinator"]["revoked"] == "start-failed"
+        run(d, "started", "coordinator", "agent-c2", "")
+        run(d, "revoke", "agent-c1", "unreachable")  # a late one takes nothing from the agent that holds it now
+        entry = saved(d)["members"]["coordinator"]
+        assert (entry["id"], entry["former"], entry.get("revoked")) == ("agent-c2", ["agent-c1"], None), entry
+
+    def test_a_conversation_that_takes_the_run_over_revokes_an_agent_it_cannot_reach(self):
+        d = self._team()
+        run(d, "bind", "a" * 64)
+        run(d, "bind", "a" * 64)
+        assert saved(d)["members"]["coordinator"]["id"] == "agent-c1"
+        state = saved(d)
+        state["milestone_boundary"] = {"accepted": "M1", "next": "M2"}
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        run(d, "bind", "c" * 64, "--takeover")
+        entry = saved(d)["members"]["coordinator"]
+        assert (entry.get("id"), entry["revoked"]) == (None, "unreachable"), entry
+
+    def test_the_leader_posts_to_the_coordinator_alone_and_is_asked_by_name(self):
+        d = self._team()
+        run(d, "post", "lead", "--no-ask", "--brief=coordinator", "@coordinator BRIEF\nBuild it. Let @parser do the parser.")
+        charter = board_posts(d)[-1]
+        assert (charter["agent"], charter["to"], charter["brief"]) == ("lead", ["coordinator"], "coordinator"), charter
+        run(d, "post", "lead", "--ask", stdin="Which file is slow? @all")
+        asked = board_posts(d)[-1]
+        assert (asked["to"], asked["ask"]) == (["coordinator"], True), asked
+        self._refused("the leader's post takes", d, "post", "lead", "--no-ask", "--brief=parser", "@parser go")
+        self._refused("empty post", d, "post", "lead", "--no-ask", stdin=" ")
+        assert "#%d" % asked["seq"] in run(d, "read", "coordinator", "--attention")
+        run(d, "post", "coordinator", "--ask", "@lead Raise the budget?")
+        assert board_posts(d)[-1]["to"] == ["lead"], board_posts(d)[-1]
+        run(d, "post", "coordinator", "--no-ask", "--re=%d" % asked["seq"], "@lead parser.py")
+        for args in (("status",), ("attention",), ("plan",), ("show",), ("show", "--post=1"), ("read", "parser", "--all"), ("wake",)):
+            run(d, *args)
+        for name in ("member lead role=worker", "member tests role=worker group=lead", "replace parser lead"):
+            self._refused("", d, *name.split())
+        plain = self._fresh()
+        run(plain, "member", "lead", "role=worker")  # in a session run it is a name like any other
+        run(plain, "post", "coordinator", "--no-ask", "@lead go")
+        assert board_posts(plain)[-1]["to"] == ["lead"] and board_posts(plain)[-1]["agent"] == "coordinator"
+
+    def test_the_leaders_steps_are_charged_to_it_and_counted_in_the_run(self):
+        d = self._team()
+        run(d, "account", "b" * 64, "coordinator", "900", "wake:100,0,0,10,5000", "claude-sonnet-5-6")
+        run(d, "account", "c" * 64, "lead", "300", "user:30,0,0,1,40000", "claude-opus-5-6")
+        state = saved(d)
+        assert state["usage"]["tokens"] == {"coordinator": 900, "lead": 300}, state["usage"]
+        assert state["members"]["coordinator"]["held"] == 5000, state["members"]["coordinator"]
+        assert "unregistered" not in run(d, "attention")
+        summary = self._summary(d)
+        assert "| @lead | leader | claude-opus-5-6 |" in summary, summary
+        assert "| @lead | claude-opus-5-6 | 1 |" in summary, summary
+        stats = json.loads(run(os.path.dirname(d), "stats", "--json"))
+        assert '"lead": 300' in json.dumps(stats), stats
+        # A run with the conversation for its coordinator says nothing of a leader.
+        plain = self._fresh()
+        run(plain, "account", "b" * 64, "coordinator", "900", "wake:100,0,0,10,5000")
+        assert "held" not in saved(plain)["members"]["coordinator"]
+        assert "@lead" not in self._summary(plain)
 
 
 if __name__ == "__main__":

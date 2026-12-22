@@ -13,7 +13,7 @@ from .budget import (
     keys_by_name, usage_keys,
 )
 from .candidate import LIVE_CHECK
-from .journal import COORDINATOR, RUN_NAME, SWARM_DIR, VERIFICATION_FILE, events_of, is_post, load_state
+from .journal import COORDINATOR, LEAD, RUN_NAME, SWARM_DIR, VERIFICATION_FILE, events_of, is_post, load_state
 from .posts import CAUSES
 from .roster import assigned, detached, kind_of, own_report, policy_of
 
@@ -51,7 +51,7 @@ def closeout(state, posts):
         if isinstance(left, list) and left:
             lines.append("- Not covered by @%s (report #%d): %s." % (name, report["seq"], "; ".join(one_line(one) for one in left)))
     tokens = state.get("usage", {}).get("tokens", {})
-    keys = {name: ks for name, ks in keys_by_name(members).items() if name == COORDINATOR or members[name].get("id")}
+    keys = {name: ks for name, ks in keys_by_name(members).items() if name in (COORDINATOR, LEAD) or members[name].get("id")}
     by_name = {name: sum(tokens[key] for key in held) for name, ks in keys.items()
                if (held := [key for key in ks if type(tokens.get(key)) is int])}
     total = sum(count for count in tokens.values() if type(count) is int)
@@ -222,7 +222,7 @@ def advisor_lines(log, members, keys, cell, own_models=None):
     lines = ["## Advisor", "", "| Member | Calls | Seconds | Failed | Model | Input | Output | Charged |",
              "| --- " * 8 + "|"]
     notes = []
-    for name in members:
+    for name in (*members, LEAD):
         calls = [entry for entry in consulted if entry.get("member") == name]
         mine = [entry for entry in paid if entry.get("actor") == name]
         if not calls and not mine:
@@ -260,7 +260,7 @@ def modeless_charges(log):
 def model_rows(members, by_model, modeless, cell):
     """The `Models` table's rows: each member's models, and its charges the log named none for."""
     rows = []
-    for name in members:
+    for name in (*members, LEAD):
         for model, count in by_model.get(name, {}).items():
             rows.append("| %s |" % " | ".join(cell(v) for v in ("@" + name, model, count)))
         if name in modeless:
@@ -286,7 +286,7 @@ def model_lines(log, members, keys, ran, cell):
              "| Member | Model | Reports |", "| --- | --- | --- |"]
     lines += model_rows(members, by_model, modeless, cell)
     lines.append("")
-    for name in members:
+    for name in (*members, LEAD):
         if name in modeless:
             lines.append(modeless_note(name, modeless[name], tokens.get(name, 0)))
     if modeless:
@@ -663,6 +663,8 @@ def run_stats(path):
     coord_adv = advisor_of({COORDINATOR})
     ver_adv = sum(advisor_of(usage_keys(m)) for name, m in members.items() if name != COORDINATOR and kind_of(m) == "verifier")
     roles = {"coordinator": coordinator - coord_adv, "verifier": verifier - ver_adv, "advisor": advisor}
+    if LEAD in tokens:  # the user's conversation, in a run whose coordinator is an agent
+        roles[LEAD] = tokens[LEAD] - advisor_of({LEAD})
     roles["workers"] = total - sum(roles.values())
     posts = []
     with open(os.path.join(path, "board.jsonl"), "rb") as f:
@@ -750,8 +752,8 @@ def tool_stats(members, log):
         actor = ev.get("actor")
         if ev.get("wake") == "advisor":
             role = "advisor"
-        elif actor == COORDINATOR:
-            role = "coordinator"
+        elif actor in (COORDINATOR, LEAD):
+            role = actor
         elif actor in members and kind_of(members[actor]) == "verifier":
             role = "verifier"
         else:

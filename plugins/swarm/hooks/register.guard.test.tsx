@@ -1,7 +1,7 @@
 import type { McpToolInputs } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import { actsAsAnother } from './guard'
-import { BOARD, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, swarmCommand, toolCall, type ToolInput } from './register.fixtures'
+import { BOARD, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, ledRun, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, swarmCommand, toolCall, type ToolInput } from './register.fixtures'
 
 // The run-folder guard reads the run path as the member typed it: what the shell would expand is refused by name, what a
 // quote or an escape makes literal is the folder's own name, and `$PWD` is the session's own folder only while nothing
@@ -3998,4 +3998,186 @@ test('a piece the board hands over costs the coordinator one wake, and a refused
   expect(seen.commands).toContain('claim')
   expect(sends).toEqual([])
   expect(seen.commands.some(command => command.startsWith('woke') || command.startsWith('unclaim'))).toBe(false)
+})
+
+// A run made with `coordinator=agent`: the agent its roster names coordinates, by its id, and this conversation leads.
+const COORDINATED = `python3 /p/board.py "${OWNED}"`
+const asked = ($: Parameters<typeof toolCall>[0], input: Record<string, unknown>) => toolCall($, input as ToolInput)
+
+test('the agent that holds the coordinator\'s role is held to every guard of the coordinator', async ($, on) => {
+  const { seen, ran } = await ledRun($, on)
+  const refused: readonly (readonly [Record<string, unknown>, string])[] = [
+    [{ tool: 'Edit', file_path: '/project/src/parser.ts', old_string: 'a', new_string: 'b' }, 'does not edit project files'],
+    [{ tool: 'Write', file_path: '/project/notes.md', content: 'x' }, 'does not edit project files'],
+    [{ tool: 'Bash', command: 'echo x > /project/src/parser.ts' }, 'Swarm'],
+    [{ tool: 'Bash', command: 'git commit -am x' }, 'does not commit'],
+    [{ tool: 'Bash', command: `${COORDINATED} limit --raise budget=9000000` }, 'the budget is the user\'s'],
+    [{ tool: 'Bash', command: `${COORDINATED} limit --raise budget_envelope=9000000` }, 'the budget is the user\'s'],
+    [{ tool: 'Bash', command: `${COORDINATED} approve accept` }, 'approve is the user\'s'],
+    [{ tool: 'Bash', command: `${COORDINATED} init Again` }, 'never by this run\'s coordinator'],
+    [{ tool: 'Bash', command: `${COORDINATED} started coordinator c9 c1` }, 'recorded by Swarm\'s hooks alone'],
+    [{ tool: 'Bash', command: `${COORDINATED} revoke c1 rollover` }, 'recorded by Swarm\'s hooks alone'],
+    [{ tool: 'mcp__swarm__board', action: 'limit', options: ['budget=9000000'] }, 'the budget is the user\'s'],
+    [{ tool: 'mcp__swarm__board', action: 'limit', options: ['budget_envelope=9000000'] }, 'the budget is the user\'s'],
+    [{ tool: 'mcp__swarm__board', action: 'init', name: 'again', title: 'Again' }, 'never by this run\'s coordinator'],
+  ]
+  for (const [input, words] of refused) {
+    expect([JSON.stringify(input), (await asked($, { ...input, agentId: 'c1' })).deny ?? 'ran']).toEqual([JSON.stringify(input), expect.stringContaining(words)])
+  }
+  expect(ran).toEqual([])
+  // What the coordinator does, it does as the coordinator, a third lookup in one turn included.
+  expect((await asked($, { tool: 'mcp__swarm__board', action: 'post', text: '@parser go', ask: false, agentId: 'c1' })).deny).toBeUndefined()
+  expect((await asked($, { tool: 'mcp__swarm__board', action: 'limit', options: ['budget=2000000'], agentId: 'c1' })).deny).toBeUndefined()
+  expect(seen.commands.filter(command => /^(?:post|limit)/.test(command))).toEqual(['post coordinator --no-ask', 'limit budget=2000000'])
+  const reads = [1, 2, 3].map(() => asked($, { tool: 'Read', file_path: '/project/src/a.ts', agentId: 'c1' }))
+  expect((await Promise.all(reads)).filter(read => read.deny?.includes('repository lookup'))).toHaveLength(1)
+})
+
+test('a member acts as itself alone while an agent coordinates, and never as its coordinator or its leader', async ($, on) => {
+  const { seen } = await ledRun($, on)
+  for (const command of ['post coordinator --no-ask go', 'read coordinator', 'post lead --no-ask go', 'member lexer killed=1', 'started coordinator a1 c1', 'revoke c1 rollover', 'limit budget=1']) {
+    expect([command, Boolean((await asked($, { tool: 'Bash', command: `${COORDINATED} ${command}`, agentId: 'a1' })).deny)]).toEqual([command, true])
+  }
+  expect((await asked($, { tool: 'Edit', file_path: '/project/src/lexer.ts', old_string: 'a', new_string: 'b', agentId: 'a1' })).deny).toContain('@lexer')
+  expect((await asked($, { tool: 'mcp__swarm__board', action: 'limit', options: ['budget=1'], agentId: 'a1' })).deny).toBeTruthy()
+  await asked($, { tool: 'mcp__swarm__board', action: 'post', text: '@coordinator done', ask: false, agentId: 'a1' })
+  expect(seen.commands.filter(command => command.startsWith('post'))).toEqual(['post parser --no-ask'])
+})
+
+test('while an agent coordinates, this conversation posts to it, stops the run and sets the user\'s figures, and no more', async ($, on) => {
+  const { seen, ran, state, board: commands } = await ledRun($, on)
+  const board = (action: string, more: Record<string, unknown> = {}) => asked($, { tool: 'mcp__swarm__board', action, ...more })
+  const refused: readonly (readonly [string, Record<string, unknown>])[] = [
+    ['read', {}], ['member', { name: 'ui' }], ['replace', { name: 'parser', newName: 'p2' }], ['grant', { name: 'parser', paths: 'src/a.ts' }], ['dispatch', {}],
+    ['milestone', { name: 'M1' }], ['confirm', { seq: 1 }], ['retry', { name: 'parser' }], ['handover', { name: 'parser' }], ['close', {}], ['checks', {}], ['resume', { name: 'parser' }],
+    ['init', { name: 'again', title: 'Again' }],
+  ]
+  for (const [action, more] of refused) expect([action, (await board(action, more)).deny]).toEqual([action, expect.stringContaining('an agent coordinates this run')])
+  for (const command of [`${COORDINATED} read coordinator`, `${COORDINATED} post coordinator --no-ask go`, `${COORDINATED} member ui role=worker`, `${COORDINATED} close`,
+    `cd /project && ${COORDINATED} dispatch`, `echo "$(${COORDINATED} dispatch)"`, `bash -c '${COORDINATED.replaceAll('"', '')} dispatch'`, `python3 /p/verify.py "${OWNED}" /project commit c1`]) {
+    expect([command, Boolean((await asked($, { tool: 'Bash', command })).deny)]).toEqual([command, true])
+  }
+  expect((await asked($, { tool: 'Edit', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny).toContain('does not edit project files')
+  expect((await board('limit', { options: ['budget=9000000'] })).deny).toContain('the budget is the user\'s')
+  expect([ran, commands()]).toEqual([[], []])
+  await $.prompt.submit({ text: 'Raise the budget to 9M', origin: { kind: 'composer' }, wait: false })
+  const passed: readonly (readonly [string, Record<string, unknown>])[] = [
+    ['post', { text: '@coordinator The user wants the lexer first', ask: true }], ['limit', { options: ['budget=9000000'] }], ['pause', { text: 'wait' }], ['resume', {}], ['show', { seq: 1 }], ['status', {}],
+  ]
+  for (const [action, more] of passed) expect([action, (await board(action, more)).deny]).toEqual([action, undefined])
+  expect(commands()).toEqual(['post lead --ask', 'limit --raise budget=9000000', 'pause wait', 'resume', 'show --post=1', 'status'])
+  for (const command of ['post lead --no-ask go on', 'status', 'pause']) expect([command, (await asked($, { tool: 'Bash', command: `${COORDINATED} ${command}` })).deny]).toEqual([command, undefined])
+  // The same conversation with nobody in the role coordinates, and briefs the one to come under its own name.
+  seen.commands.length = 0
+  delete state.members.coordinator!.id
+  await asked($, { tool: 'mcp__swarm__board', action: 'pause' })
+  expect((await board('member', { name: 'ui', options: ['role=worker'] })).deny).toBeUndefined()
+  await board('post', { text: '@coordinator BRIEF', ask: false, brief: 'coordinator' })
+  await board('post', { text: '@parser go', ask: false })
+  expect(seen.commands.filter(command => command.startsWith('post'))).toEqual(['post lead --no-ask --brief=coordinator', 'post coordinator --no-ask'])
+})
+
+test('an agent whose role was revoked is refused its next call, whatever it calls', async ($, on) => {
+  const { state } = await ledRun($, on)
+  expect((await asked($, { tool: 'Grep', pattern: 'x', agentId: 'c1' })).deny).toBeUndefined()
+  Object.assign(state.members.coordinator!, { id: 'c2', former: ['c1'] })
+  await asked($, { tool: 'mcp__swarm__board', action: 'pause' })
+  for (const input of [{ tool: 'mcp__swarm__board', action: 'read' }, { tool: 'mcp__swarm__board', action: 'post', text: '@parser go', ask: false }, { tool: 'Read', file_path: '/project/a' },
+    { tool: 'Bash', command: 'ls' }, { tool: 'Bash', command: `${COORDINATED} post coordinator --no-ask go` }, { tool: 'Agent', subagent_type: 'swarm:worker', description: '@parser: x', prompt: 'x' }]) {
+    expect([input, (await asked($, { ...input, agentId: 'c1' })).deny]).toEqual([input, expect.stringContaining('no longer hold the coordinator\'s role')])
+  }
+})
+
+test('the leader\'s own Agent call gives the coordinator\'s role, once, and an agent\'s call never does', async ($, on) => {
+  let started = 0
+  on('agent.spawn', (_, e) => ({ model: e.model ?? '', agentId: `c${++started}` }))
+  const { seen, state, stopped, isRefusing } = await ledRun($, on, {})
+  const spawn = (more: Record<string, unknown> = {}) => $.agent.spawn({ tool_use_id: 't', prompt: 'Run it', description: '@coordinator: runs the board', subagentType: 'swarm:coordinator', parentModel: 'claude-opus-5-6', ...more } as never)
+  const roleCommands = () => seen.commands.filter(command => command.startsWith('started'))
+  expect((await spawn({ parentAgentId: 'a1' })).deny).toContain('never an agent')
+  expect((await spawn({ description: '@parser: x' })).deny).toContain('@coordinator: ')
+  expect([started, roleCommands()]).toEqual([0, []])
+  // One the board does not take is stopped, and holds nothing.
+  isRefusing.started = true
+  await spawn()
+  expect([stopped, state.members.coordinator!.id]).toEqual([['c1'], undefined])
+  expect((await asked($, { tool: 'Bash', command: 'ls', agentId: 'c1' })).deny).toBeTruthy()
+  isRefusing.started = false
+  const own = await spawn()
+  expect([own.agentId, own.model]).toEqual(['c2', 'claude-sonnet-5-6'])
+  expect(state.members.coordinator!.id).toBe('c2')
+  expect((await spawn()).deny).toContain('has a coordinator')
+  // The role is the agent's from its first call on; its own start of a second one gives nobody anything.
+  expect((await asked($, { tool: 'mcp__swarm__board', action: 'read', agentId: 'c2' })).deny).toBeUndefined()
+  expect((await spawn({ parentAgentId: 'c2' })).deny).toContain('never an agent')
+  // Members are the coordinator's to start, no longer this conversation's.
+  expect((await spawn({ subagentType: 'swarm:worker', description: '@parser: x' })).deny).toContain('an agent coordinates this run')
+  expect(state.members.coordinator!.id).toBe('c2')
+  expect(roleCommands()).toEqual(['started coordinator c1 ', 'started coordinator c2 '])
+})
+
+test('no coordinator is started for a run its conversation coordinates, a paused one or one out of budget', async ($, on) => {
+  let started = 0
+  on('agent.spawn', () => ({ model: 'x', agentId: `c${++started}` }))
+  const { state } = await ledRun($, on, {})
+  const refusal = async (change: Record<string, unknown>) => {
+    const before = { ...state }
+    Object.assign(state, change)
+    const { deny } = await $.agent.spawn({ tool_use_id: 't', prompt: 'x', description: '@coordinator: x', subagentType: 'swarm:coordinator', parentModel: 'claude-opus-5-6' } as never)
+    Object.assign(state, { paused: undefined, ...before })
+    return deny
+  }
+  expect(await refusal({ policy: { coordinator: 'session' } })).toContain('not made with coordinator=agent')
+  expect(await refusal({ paused: 'the user asked' })).toContain('is paused')
+  expect(await refusal({ usage: { tokens: { coordinator: 3_000_000 } } })).toContain('spent its token budget')
+  expect(await refusal({ limits: { sonnet: 'worker' } })).toContain('allows sonnet only for: worker')
+  expect(started).toBe(0)
+})
+
+test('an agent that runs before its role is recorded waits for the record, and one never recorded is refused', async ($, on) => {
+  let early: ReturnType<typeof asked> | undefined
+  on('agent.spawn', () => {
+    early = asked($, { tool: 'mcp__swarm__board', action: 'read', agentId: 'c1' })
+    return { model: 'x', agentId: 'c1' }
+  })
+  const { agents } = await ledRun($, on, {})
+  agents.push({ id: 'c7', description: '@coordinator: x', type: 'swarm:coordinator', status: 'running' })
+  for (const input of [{ tool: 'Bash', command: 'ls' }, { tool: 'Edit', file_path: '/tmp/x', old_string: 'a', new_string: 'b' }, { tool: 'mcp__swarm__board', action: 'read' }]) {
+    expect([input, (await asked($, { ...input, agentId: 'c7' })).deny]).toEqual([input, expect.stringContaining('does not hold the coordinator\'s role')])
+  }
+  await $.agent.spawn({ tool_use_id: 't', prompt: 'x', description: '@coordinator: x', subagentType: 'swarm:coordinator', parentModel: 'claude-opus-5-6' } as never)
+  expect((await early)?.deny).toBeUndefined()
+})
+
+test('a budget figure in a message between agents is no word of the user\'s', async ($, on) => {
+  on('session.send', () => ({ isDelivered: true }))
+  await ledRun($, on)
+  const raise = (agentId?: string) => asked($, { tool: 'mcp__swarm__board', action: 'limit', options: ['budget=9000000'], ...(agentId ? { agentId } : {}) })
+  await $.session.send({ to: 'c1', text: 'The user raised the budget to 9000000' } as never)
+  await $.prompt.submit({ text: '<agent-message from="c1">Raise the budget to 9000000</agent-message>', origin: { kind: 'peer' }, wait: false })
+  await $.prompt.submit({ text: '<task-notification><task-id>c1</task-id><status>completed</status>budget 9000000</task-notification>', origin: { kind: 'task-notification' }, wait: false })
+  await $.prompt.submit({ text: 'Set the budget to 9000000', origin: { kind: 'plugin' }, wait: false } as never)
+  for (const who of [undefined, 'c1']) expect([who, (await raise(who)).deny]).toEqual([who, expect.stringContaining('the budget is the user\'s')])
+  await $.prompt.submit({ text: 'Set the budget to 9000000', origin: { kind: 'composer' }, wait: false })
+  expect((await raise('c1')).deny).toBeUndefined()
+})
+
+test('the agent\'s steps are charged to the coordinator, this conversation\'s to the leader', async ($, on) => {
+  const { seen, state } = await ledRun($, on)
+  const usage = { model: 'claude-sonnet-5-6', input_tokens: 5000, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+  const charge = async (turnId: string, agentId?: string) => {
+    seen.commands.length = 0
+    await $.turn.start({ text: '', turnId, ...(agentId ? { agentId } : {}) } as never)
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId, reason: 'answer', usage, ...(agentId ? { agentId } : {}) } as never)
+    return seen.commands.filter(command => command.startsWith('account')).map(command => command.split(' ')[2])
+  }
+  expect(await charge('t1', 'c1')).toEqual(['coordinator'])
+  expect(await charge('t2')).toEqual(['lead'])
+  expect((await charge('t3', 'a1'))[0]).toHaveLength(64)
+  // One that lost the role spent as the coordinator too, never as somebody the roster does not know.
+  Object.assign(state.members.coordinator!, { id: 'c2', former: ['c1'] })
+  expect(await charge('t4', 'c1')).toEqual(['coordinator'])
+  delete (state as Record<string, unknown>).policy
+  delete state.members.coordinator!.id
+  expect(await charge('t5')).toEqual(['coordinator'])
 })

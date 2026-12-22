@@ -883,6 +883,9 @@ export type Roster = Record<
     last_nudged_seq?: number
     wake_claim?: { seq: number; attempts: number; until: number }
     told?: { seq: number; at: number; times: number }
+    /** The coordinator's, with `coordinator=agent`: agents that had the role, and why the last one lost it, until another has it. */
+    former?: readonly string[]
+    revoked?: string
     /** The usage keys of the addresses it ran under before this one (board.py `readdressed`). */
     spent_as?: unknown
   }

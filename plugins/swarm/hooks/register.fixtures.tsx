@@ -188,7 +188,7 @@ export function quietRun(on: On, member: 'parser' | 'checker', options: {
       return { result: { stdout: typeof command === 'string' && command.includes(' ready ') ? 'posted #2 -> @coordinator\n' : '' } }
     }
     : () => ({ result: {} }))
-  return { ...engine, state, list, kept, posted }
+  return { ...engine, board, state, list, kept, posted }
 }
 // A member's hand-back from a1, as it arrives with no frame of the host's.
 export const plainHandBack = ($: Engine, report: string) => $.prompt.submit({ text: `Another Claude session sent a message:\n<agent-message from="a1">\n[Subagent hand-back] ${report}</agent-message>`, origin: { kind: 'peer' }, wait: false })
@@ -692,3 +692,57 @@ export async function drivenRun($: Engine, on: On, files: {
   return { seen, clock }
 }
 export const ROSTER_STATE = JSON.parse(ROSTER) as Record<string, unknown>
+
+/** An open run made with `coordinator=agent`, its conversation bound to it: @parser (a1) and @lexer (a2) work. The board keeps the lease as `board/lease.py` does. */
+export async function ledRun($: Engine, on: On, entry: Record<string, unknown> = { id: 'c1' }, more: Record<string, unknown> = {}) {
+  const state: { members: Record<string, Record<string, unknown>> } & Record<string, unknown> = {
+    title: 'Led swarm', policy: { coordinator: 'agent' }, limits: { budget: '3000000' }, usage: { tokens: { coordinator: 1000 } },
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1, ...entry },
+      parser: { role: 'worker', id: 'a1', isolated: '0', paths: 'src/parser.ts', last_read_seq: 1 },
+      lexer: { role: 'worker', id: 'a2', isolated: '0', paths: 'src/lexer.ts', last_read_seq: 1 },
+    },
+    ...more,
+  }
+  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [{ agent: 'lead', to: ['coordinator'], text: '@coordinator BRIEF', ask: false, brief: 'coordinator' }]
+  const agents: Record<string, unknown>[] = [
+    { id: 'c1', description: '@coordinator: runs the board', type: 'swarm:coordinator', status: 'running' },
+    { id: 'a1', description: '@parser: parser', type: 'swarm:worker', status: 'running' },
+    { id: 'a2', description: '@lexer: lexer', type: 'swarm:worker', status: 'running' },
+  ]
+  const engine = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state) })
+  const ran: string[] = []
+  const stopped: string[] = []
+  const isRefusing = { started: false }
+  // The board commands that ran, without the debug log's lines.
+  const board = () => engine.seen.commands.filter(command => !/^(?:event|attention|account|agent-run) /.test(command))
+  on('process.run', (_, e) => {
+    const stdout = engine.board(e)
+    const [action, ...args] = e.argv.slice(3)
+    const lease = state.members.coordinator!
+    if (action === 'attention') return engine.answer(JSON.stringify({ items: [], members: {} }))
+    if (action === 'agent-run') return engine.answer(`${OWNED}\n`)
+    if (action === 'account') return engine.answer(JSON.stringify({ title: 'Led swarm', total: 1000, budget: 3_000_000, paused: false }))
+    if (action === 'started' && args[0] === 'coordinator') {
+      if (isRefusing.started) return { value: { exitCode: 1, stdout: '', stderr: 'no', isStdoutTruncated: false, isStderrTruncated: false } }
+      delete lease.revoked
+      lease.id = args[1]
+    }
+    if (action === 'revoke' && lease.id === args[0]) {
+      delete lease.id
+      Object.assign(lease, { former: [...(lease.former as string[] | undefined ?? []), args[0]], revoked: args[1] })
+    }
+    return engine.answer(stdout)
+  })
+  on('agent.list', () => ({ value: agents as never }))
+  on('tool.call', (_, e) => {
+    if (e.tool === 'TaskStop') stopped.push(String((e as { task_id?: unknown }).task_id))
+    else ran.push(e.tool)
+    return { result: { stdout: '' } }
+  })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" plan` })
+  engine.seen.commands.length = ran.length = 0
+  return { ...engine, board, state, list, agents, ran, stopped, isRefusing, clock }
+}
