@@ -526,6 +526,8 @@ def init_args(args):
         found.setdefault(key, val)
         title = title[:match.start()].rstrip()
     policy = {key: found.get(key, new_val) for key, (_allowed, new_val, _legacy) in POLICY.items() if key != "context_cap"}
+    if policy.get("handover") != "on" and "auto_handover" not in found:
+        policy["auto_handover"] = "off"  # its default follows the records it needs: only one asked for by name is refused
     if found.get("context_cap"):
         if policy.get("handover") != "on":
             sys.exit("context_cap needs handover=on")
@@ -2244,9 +2246,11 @@ def main(argv):
                 eff_cap = next((v for k, v in reversed(policy) if k == "context_cap"), cur_pol.get("context_cap") or None)
                 if eff_cap and eff_handover != "on":
                     sys.exit("context_cap needs handover=on")
-                eff_auto = next((v for k, v in reversed(policy) if k == "auto_handover"), cur_pol["auto_handover"])
-                if eff_auto == "on" and eff_handover != "on":
+                asked_auto = next((v for k, v in reversed(policy) if k == "auto_handover"), None)
+                if asked_auto == "on" and eff_handover != "on":
                     sys.exit("auto_handover needs handover=on")
+                if asked_auto is None and eff_handover != "on" and cur_pol["auto_handover"] == "on":
+                    policy.append(("auto_handover", "off"))  # it goes with the records it needs
             changes = assignments([arg for arg in args if arg != "--raise" and not POLICY_ARG.fullmatch(arg)], LIMITS)
             if re.fullmatch(r"\+[0-9]{1,15}", changes.get("budget", "")):
                 # An increment, applied here under the lock to the budget as saved now: a figure the pane worked out

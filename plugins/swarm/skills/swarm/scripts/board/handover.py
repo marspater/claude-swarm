@@ -316,7 +316,10 @@ def land_milestone(d, state, posts, candidate, landed):
     return True
 
 
-# Provisional figures, from few samples: one run with 15 cold steps. Measure again before auto_handover is on by default.
+# Measured again on 2026-12-22 over the three recorded runs with writers and a verifier, auto_handover off in each: 17
+# member steps woken past the cache's life at 100k or more held cost 2.48M tokens (8.0%, 5.2% and 10.0% of the runs), each
+# buying its whole context again, 104k to 222k a step. A successor starts at 18k (a verifier at 41k) and costs the
+# coordinator one turn to start, so at 100k the first step is about even and every later one is cheaper.
 HANDOVER_READY_HELD = 125_000  # held at a READY that leaves work uncovered
 HANDOVER_COLD_HELD = 100_000  # held at a wake whose prompt cache is gone
 HANDOVER_GENERATIONS = 2

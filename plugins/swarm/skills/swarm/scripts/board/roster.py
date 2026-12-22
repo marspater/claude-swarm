@@ -160,7 +160,9 @@ POLICY = {
     # with but a new team reading from zero (seen 2026-12-07: 610k tokens of member context dropped at the close).
     "close": (("user", "coordinator", "preapproved"), "user", "coordinator"),
     "handover": (("on", "off"), "on", "off"),
-    "auto_handover": (("on", "off"), "off", "off"),  # see `handover_due`
+    # On in a new run since the measurement `handover_due` names: a member woken with its cache gone bought 100k to 220k
+    # of context again, 5 to 10% of each build run recorded.
+    "auto_handover": (("on", "off"), "on", "off"),
     "context_cap": (None, "", ""),
     "milestone_compact": (("on", "off"), "off", "off"),
     # A verifier is fresh for each candidate: one that gave a fail or blocked verdict is retired and a successor slot

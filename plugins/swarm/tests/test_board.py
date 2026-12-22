@@ -7120,6 +7120,20 @@ class PieceHandover(unittest.TestCase):
                 assert "killed" not in saved(d)["members"]["w"]
                 assert "@w-2 takes over" in engine.board(d, "claim", "w", "a1", str(seq))[2]  # the next poll does it whole
 
+    def test_a_new_run_hands_pieces_on_by_itself_unless_it_keeps_no_records(self):
+        # On by default since the measurement of 2026-12-22 (`handover_due`): it follows `handover`, whose records it needs.
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        swarm = os.path.join(os.path.realpath(folder.name), ".swarm")
+        plain = run(os.path.join(swarm, "plain"), "init", "Plain").strip()
+        assert saved(plain)["policy"]["auto_handover"] == "on"
+        bare = run(os.path.join(swarm, "bare"), "init", "Bare", "handover=off").strip()  # no error: the default follows
+        assert (saved(bare)["policy"]["handover"], saved(bare)["policy"]["auto_handover"]) == ("off", "off")
+        run(plain, "limit", "handover=off")  # and so does a run that drops its records later
+        assert (saved(plain)["policy"]["handover"], saved(plain)["policy"]["auto_handover"]) == ("off", "off")
+        run(plain, "limit", "handover=on")  # back on, it is the user's to ask for again
+        assert saved(plain)["policy"]["auto_handover"] == "off"
+
     def test_with_the_flag_off_nothing_changes_hands(self):
         d = self.crew("auto_handover=off")
         run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="done")
@@ -11749,7 +11763,7 @@ class M3BoardTests(unittest.TestCase):
         assert code2 != 0
         assert "context_cap needs handover=on" in err2
 
-        d = self._init("detached_checks=off", "context_cap=120000")
+        d = self._init("detached_checks=off", "context_cap=120000", "auto_handover=off")  # the supervised path: reported, not replaced
         assert saved(d)["policy"]["handover"] == "on"
         assert saved(d)["policy"]["context_cap"] == "120000"
         import hashlib

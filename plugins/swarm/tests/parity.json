@@ -1890,7 +1890,7 @@
   {"post": {"seq": 10, "agent": "coordinator", "text": "@w BRIEF fix the lexer", "ask": false, "addressed": []}, "expect": ""}
  ],
  "policy": {
-  "new": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "user", "handover": "on", "auto_handover": "off", "context_cap": "", "milestone_compact": "off", "compact_at": "", "fresh_verifier": "off"},
+  "new": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "user", "handover": "on", "auto_handover": "on", "context_cap": "", "milestone_compact": "off", "compact_at": "", "fresh_verifier": "off"},
   "legacy": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "off", "auto_handover": "off", "context_cap": "", "milestone_compact": "off", "compact_at": "", "fresh_verifier": "off"},
   "cases": [
    {"name": "invalid_values_fall_back_to_legacy", "raw": {"wake_on_ready": "bogus", "accept": "invalid", "handover": "maybe", "milestone_compact": "yes", "protected": 42}, "expect": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator", "handover": "off", "auto_handover": "off", "context_cap": "", "milestone_compact": "off", "compact_at": "", "fresh_verifier": "off"}},
