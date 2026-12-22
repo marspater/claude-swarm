@@ -397,6 +397,8 @@ let coordinatorHeld = 0
 // first step after one, undefined before the session's first.
 let floor: number | undefined
 let awaitingFloor = false
+// What the host said the conversation's messages hold, at the context it was asked at: asked again only once that moved.
+let messagesAt: { readonly held: number; readonly messages: number | undefined } | undefined
 // The `session.compact` hook heard the compaction the session's own call is making, so its answer arms nothing again.
 let isCompactionHeard = false
 const contextTold = new Map<string, 'note' | 'stop'>()
@@ -411,6 +413,7 @@ function forgetSpend(): void {
   coordinatorHeld = 0
   floor = undefined
   awaitingFloor = false
+  messagesAt = undefined
   contextTold.clear()
   windTold.clear()
   windingDown = ''
@@ -3621,6 +3624,25 @@ function awaitsBriefs(dir: string, members: Roster): boolean {
   const live = team.filter(([, member]) => member.killed !== '1')
   return !live.length || !live.every(([name]) => board.some(post => briefOf(post) === name))
 }
+const MESSAGES_CATEGORY = 'messages'
+/**
+ * What the conversation's messages hold of HELD, as the host's own breakdown estimates it with no request sent;
+ * undefined when the host gives none. Kept for as long as the context stays at HELD: a coordinator at rest is asked at
+ * every poll.
+ */
+async function messagesHeld($: EngineInterface, held: number): Promise<number | undefined> {
+  if (messagesAt?.held === held) return messagesAt.messages
+  let messages: number | undefined
+  try {
+    messages = (await $.session.usage({ breakdown: 'summary' })).context.breakdown?.categories.find(one => one.id === MESSAGES_CATEGORY)?.tokens
+  } catch {
+    // A host that cannot be asked gives no figure, and the threshold decides as before.
+    messages = undefined
+  }
+  messagesAt = { held, messages }
+  return messages
+}
+
 async function owesRunCompaction($: EngineInterface, dir: string): Promise<boolean> {
   const epoch = sessionEpoch
   // Why no compaction is owed now, or '' when one may be. Asked again after the usage is read: the run may have
@@ -3685,6 +3707,23 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
     compactionHeld = undefined
     decided({ stage: Stage.notOwed, why: COMPACTION_TOO_LITTLE, held, least, floor })
     return false
+  }
+  // Before the session's first compaction no floor is measured, and the threshold alone decided. A compaction frees
+  // only what the messages hold: the system prompt, the tools, every listing and the skill come back with it. Seen
+  // 2026-12-22: a run started in a fresh conversation, 100k before its first word, was compacted at 126k and came back
+  // at 111k, for 60k written again.
+  if (floor === undefined && (cap === undefined || held < cap)) {
+    const messages = await messagesHeld($, held)
+    const moved = blocked()
+    if (moved) {
+      decided({ stage: Stage.notOwed, why: moved })
+      return false
+    }
+    if (messages !== undefined && messages < COMPACT_GAIN) {
+      compactionHeld = undefined
+      decided({ stage: Stage.notOwed, why: COMPACTION_TOO_LITTLE, held, least, floor: held - messages })
+      return false
+    }
   }
   if (pendingWhy) {
     let from = compactionHeld

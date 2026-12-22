@@ -4,7 +4,7 @@ import { gate, OWNED, owning, posts, settle, toolCall } from './register.fixture
 // A run at TOKENS whose board, usage and compaction these tests drive: the coordinator has read the brief, @inv1 is on
 // the team, every peek ends with the `next:` line board.py's attention block ends with, and COMPACT stands in for the
 // session's own compaction call.
-function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; window?: number; quiet?: boolean; agents?: string; compact?: () => void; usageHold?: () => Promise<void> | undefined } = {}) {
+function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; window?: number; messages?: () => number | undefined; quiet?: boolean; agents?: string; compact?: () => void; usageHold?: () => Promise<void> | undefined } = {}) {
   const state: { title: string; closed?: boolean; policy?: { compact_at?: string }; members: {
     coordinator: { role: string; last_read_seq: number }
     inv1: { role: string; profile: string; id: string; last_read_seq: number }
@@ -23,7 +23,10 @@ function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; w
   // A read the test holds answers once it lets go: the run can change hands while a host call is in flight.
   on('session.usage', async () => {
     await options.usageHold?.()
-    return { value: { context: { tokens: usage.tokens, window: options.window }, total: { input: 0, output: 0 } } as never }
+    // the /context breakdown, when the test gives the messages' part: all a compaction can free
+    const messages = options.messages?.()
+    const breakdown = messages === undefined ? {} : { breakdown: { categories: [{ id: 'system_prompt', tokens: usage.tokens - messages }, { id: 'messages', tokens: messages }] } }
+    return { value: { context: { tokens: usage.tokens, window: options.window, ...breakdown }, total: { input: 0, output: 0 } } as never }
   })
   const compactions: string[] = []
   on('session.compact', (_, e) => {
@@ -54,6 +57,25 @@ function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; w
   const clock = mock.clock(on)
   return { seen, clock, state, list, usage, compactions, stages, marks }
 }
+
+// Seen 2026-12-22: a run started in a fresh conversation that held 100k before its first word was compacted at 126k
+// and came back at 111k. The host's breakdown says what the messages hold, which is all a compaction frees.
+const FRESH_MESSAGES = 37_000
+const GROWN_MESSAGES = 92_000
+test('a first compaction that could free only the little the messages hold is not owed, and is once they hold enough', async ($, on) => {
+  let messages = FRESH_MESSAGES
+  const run = dietRun(on, { messages: () => messages })
+  await settle(run.clock, $)
+  run.usage.tokens = 126_000
+  await run.clock.advance(2000)
+  expect(run.compactions).toEqual([])
+  expect(run.stages.at(-1)).toEqual({ stage: 'not-owed', why: 'would free too little', held: 126_000, least: 100_000, floor: 126_000 - FRESH_MESSAGES })
+  messages = GROWN_MESSAGES
+  run.usage.tokens = 181_000
+  await run.clock.advance(2000)
+  await run.clock.advance(10)
+  expect(run.compactions.length).toBe(1)
+})
 
 test('compaction #1: it waits one of the coordinator\'s turns for posts nobody has read, then goes ahead anyway', async ($, on) => {
   const run = dietRun(on)
