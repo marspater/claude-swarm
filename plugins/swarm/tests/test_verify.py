@@ -1498,14 +1498,21 @@ class VerifyRegressions(unittest.TestCase):
                 res = subprocess.run([*gate, "test", cand["candidate"], "v"], capture_output=True, text=True, env=env)
                 assert res.returncode != 0 and "SWARM_VERIFY_TIMEOUT must be a positive number" in res.stderr
             run(*post, "verdict", "v", text=passing(passed))
+            run(*post, "member", "late")  # in no candidate, whatever it reports before the acceptance
+            run(*post, "ready", "late", text="done")
             run(*gate, "accept", cand["candidate"])
             members_path = Path(board) / "members.json"
             state = json.loads(members_path.read_text())
-            assert "accepted_seq" in state
-            del state["accepted_seq"]
+            with (Path(board) / "board.jsonl").open(encoding="utf-8") as journal:
+                ready = {post["agent"]: post["seq"] for post in map(json.loads, journal) if post.get("kind") == "ready"}
+            assert "accepted_seq" in state and state["accepted_seq"] >= ready["late"] > ready["w"], (state, ready)
+            assert state["members"]["w"]["last_landed_seq"] == ready["w"], state
+            assert "last_landed_seq" not in state["members"]["late"], state
+            del state["accepted_seq"], state["members"]["w"]["last_landed_seq"]
             members_path.write_text(json.dumps(state))
             run(*gate, "accept", cand["candidate"])
-            assert "accepted_seq" in json.loads(members_path.read_text())
+            again = json.loads(members_path.read_text())
+            assert "accepted_seq" in again and again["members"]["w"]["last_landed_seq"] == ready["w"], again
 
     def test_accept_keeps_the_landed_commit_as_the_runs_start_with_no_ready_between(self):
         for mode in ("isolated", "shared"):

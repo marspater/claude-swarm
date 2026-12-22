@@ -7000,7 +7000,7 @@ class PieceHandover(unittest.TestCase):
         """@w's READY left nothing over and its candidate was accepted: the roster says so as `verify accept` does."""
         run(d, "ready", "w", "--uncovered=[]", stdin="done")
         state = saved(d)
-        state["accepted_seq"] = len(board_posts(d))
+        state["accepted_seq"] = state["members"]["w"]["last_landed_seq"] = len(board_posts(d))
         with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
             json.dump(state, f)
 
@@ -7084,14 +7084,15 @@ class PieceHandover(unittest.TestCase):
         assert due(verifier, role="verifier") == "" and due(verifier, role="verifier", **cold) == "cold"
         # heavy and warm: only a writer whose newest READY is accepted, at the READY figure or over it
         ready_at = next(post["seq"] for post in covered if post.get("kind") == "ready")
-        accepted = {"accepted_seq": ready_at}
-        assert due(covered, top=accepted) == "heavy" and due(covered, top=accepted, held=125_000) == "heavy"
-        assert due(covered, top=accepted, **cold) == "heavy"
+        accepted = {"last_landed_seq": ready_at}
+        assert due(covered, **accepted) == "heavy" and due(covered, **accepted, held=125_000) == "heavy"
+        assert due(covered, **accepted, **cold) == "heavy"
         again = [*covered, {**covered[ready_at - 1], "seq": len(covered) + 1}]  # a READY since, in no accepted candidate
         light = {
-            "under the READY figure": due(covered, top=accepted, held=124_999), "accepted before its READY": due(covered, top={"accepted_seq": ready_at - 1}),
-            "only told something": due([*finished, later[-1]], top=accepted), "a READY since": due(again, top=accepted),
-            "a verifier": due(verifier, top=accepted, role="verifier"), "policy off": due(covered, top=accepted, policy={"auto_handover": "off"}),
+            "under the READY figure": due(covered, **accepted, held=124_999), "accepted before its READY": due(covered, last_landed_seq=ready_at - 1),
+            "accepted without it, or by an older version": due(covered, top={"accepted_seq": len(covered)}),
+            "only told something": due([*finished, later[-1]], **accepted), "a READY since": due(again, **accepted),
+            "a verifier": due(verifier, **accepted, role="verifier"), "policy off": due(covered, **accepted, policy={"auto_handover": "off"}),
         }
         assert not any(light.values()), {why: said for why, said in light.items() if said}
 
