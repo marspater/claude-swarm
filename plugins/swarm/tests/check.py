@@ -7,6 +7,7 @@
     python3 tests/check.py --only py|ts    one side of the selection
     python3 tests/check.py --strict        do not retry parallel failures sequentially (or CHECK_STRICT=1)
     python3 tests/check.py --list          print what would run, and run nothing
+    python3 tests/check.py --record-types  write today's Python type errors to tests/pyright-baseline.json, and run nothing
 
 Python tests run in chunks (the tests of one class, about 10 s by the times the last run recorded), several chunks at
 once: each test spawns board.py or verify.py many times, so the suite is bound by process starts, not by any one test.
@@ -59,10 +60,14 @@ RULES = (
 # list (`selector` fails when the two drift, since a unit test the workflow never names proves nothing in CI).
 UNITS = ("hooks/units.test.ts", "hooks/graph.test.tsx", "hooks/advisor.test.ts", "hooks/phases.test.ts",
          "hooks/handback.test.ts")
-LINT = r"(?:\.py|ruff\.toml)$"
+LINT = r"(?:\.py|ruff\.toml|pyrightconfig\.json|pyright-baseline\.json)$"
 RUFF = "0.17.7"
-ORDER = ("selector", "lint", "types", "units", "validate", "host", "parity", "board", "verify", "replay")
-SIDE = {"selector": "py", "lint": "py", "types": "ts", "units": "ts", "validate": "ts", "host": "ts", "parity": "py", "board": "py", "verify": "py", "replay": "py"}
+# Not mypy: it targets no Python under 3.10. Pyright holds the syntax to 3.8 but not the library: its stubs no longer say
+# what came in 3.9 or 3.10, so `str.removeprefix` passes here, and only the workflow's 3.8 job runs into it.
+PYRIGHT = "1.1.414"
+BASELINE = os.path.join(ROOT, "tests/pyright-baseline.json")
+ORDER = ("selector", "lint", "pytypes", "types", "units", "validate", "host", "parity", "board", "verify", "replay")
+SIDE = {"selector": "py", "lint": "py", "pytypes": "py", "types": "ts", "units": "ts", "validate": "ts", "host": "ts", "parity": "py", "board": "py", "verify": "py", "replay": "py"}
 
 
 def git(*args):
@@ -132,7 +137,7 @@ def claude():
 TYPES_STAMP = os.path.join(ROOT, ".claude-plugin/types/claude-code/index.d.ts")
 TYPES_TOOLS = os.path.join(ROOT, ".claude-plugin/types/claude-code-tools/index.d.ts")
 LOAD_PLUGIN = ("--plugin-dir", ".", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}')
-TSC = ("bunx", "-p", "typescript@6.0.3", "tsc", "--noEmit")
+TSC = ("bunx", "-p", "typescript@7.1.2", "tsc", "--noEmit")
 
 
 def references_missing():
@@ -206,7 +211,7 @@ def reaped(pid, wait):
     return False
 
 
-def write_types(binary, host, wait=30):
+def write_types(binary, host, wait: float = 30):
     """Load the plugin once in a session of its own: Claude Code writes .claude-plugin/types for its own version when
     a session loads a plugin from a folder, and `-p` sessions do not. The session never takes a turn and never
     accepts the folder's trust prompt for anyone. '' when the declarations are the host's afterwards, else why not."""
@@ -278,13 +283,84 @@ def unparsed(folder):
     return ""
 
 
-def ruff_command():
-    """The pinned ruff: one on PATH of exactly this version, else uvx's, else None."""
-    found = shutil.which("ruff")
-    if found and RUFF in subprocess.run([found, "--version"], capture_output=True, text=True).stdout.split():
+def pinned(tool: str, version: str) -> "list[str] | None":
+    """TOOL at exactly VERSION: the one on PATH, else uvx's, else None."""
+    found = shutil.which(tool)
+    # A fixed argument list with no shell: the tool `which` found, asked for its version.
+    if found and version in subprocess.run([found, "--version"], capture_output=True, text=True).stdout.split():  # nosec B603
         return [found]
     uvx = shutil.which("uvx")
-    return [uvx, "ruff@" + RUFF] if uvx else None
+    return [uvx, "%s@%s" % (tool, version)] if uvx else None
+
+
+def not_found(tool: str, version: str) -> str:
+    return "%s %s was not found: put it on PATH or install uv (uvx). This check did NOT run" % (tool, version)
+
+
+def type_errors(report: dict) -> dict:
+    """Pyright's errors as {top folder: {"rule: message": [file:line]}}. No line and no file is in the key, so code that
+    moves, within a file or to another of its folder, brings no new error."""
+    found = {}
+    for item in report["generalDiagnostics"]:
+        if item["severity"] == "error":
+            path = os.path.relpath(os.path.realpath(item["file"]), os.path.realpath(ROOT))
+            key = "%s: %s" % (item.get("rule", "syntax"), item["message"].split("\n")[0])
+            places = found.setdefault(path.split(os.sep)[0], {}).setdefault(key, [])
+            places.append("%s:%d" % (path, item["range"]["start"]["line"] + 1))
+    return found
+
+
+def new_type_errors(found: dict, recorded: dict) -> "tuple[list[str], int]":
+    """What FOUND holds more often than RECORDED says, with every place it stands (which one is new cannot be told),
+    and how many recorded errors are gone."""
+    new, gone = [], 0
+    for folder in sorted({*found, *recorded}):
+        now, before = found.get(folder, {}), recorded.get(folder, {})
+        for key in sorted({*now, *before}):
+            places, known = now.get(key, []), before.get(key, 0)
+            gone += max(0, known - len(places))
+            if len(places) > known:
+                new.append("%s\n  %d found, %d recorded: %s" % (key, len(places), known, ", ".join(places)))
+    return new, gone
+
+
+def pyright() -> "tuple[dict | None, str]":
+    """The type errors of the engine and its tests, or None and why pyright gave none."""
+    tool = pinned("pyright", PYRIGHT)
+    if tool is None:
+        return None, not_found("pyright", PYRIGHT)
+    done = subprocess.run([*tool, "--outputjson"], cwd=ROOT, capture_output=True, text=True)  # nosec B603: the pinned tool, no shell
+    try:
+        report = json.loads(done.stdout)
+    except ValueError:
+        report = {}
+    # 0 and 1 are its answers, clean or not. Any other exit, or no file read, is no answer.
+    if done.returncode not in (0, 1) or not report.get("summary", {}).get("filesAnalyzed"):
+        return None, "pyright gave no report (exit %d): %s" % (done.returncode, done.stderr.strip())
+    return type_errors(report), ""
+
+
+def pytypes() -> "tuple[bool, str, float, str]":
+    """Only an error the baseline does not hold fails: there were 332 when this check came."""
+    started = time.time()
+    found, why = pyright()
+    if found is None:
+        return False, why, time.time() - started, ""
+    new, gone = new_type_errors(found, read_json(BASELINE))
+    note = "%d recorded errors are gone: --record-types drops them from the baseline" % gone if gone else ""
+    return not new, "\n".join(new), time.time() - started, note
+
+
+def record_types() -> int:
+    found, why = pyright()
+    if found is None:
+        sys.exit(why)
+    counts = {folder: {key: len(places) for key, places in errors.items()} for folder, errors in found.items()}
+    with open(BASELINE, "w", encoding="utf-8") as file:
+        json.dump(counts, file, indent=1, sort_keys=True)
+        file.write("\n")
+    print("recorded %d type errors" % sum(sum(errors.values()) for errors in counts.values()))
+    return 0
 
 
 def command(args, env=None):
@@ -598,9 +674,11 @@ def selector():
             wrong.append("unparsed did not read a .yaml workflow: %r" % unparsed(folder))
         os.remove(os.path.join(folder, "bad.yaml"))
     with open(os.path.join(ROOT, "../../.github/workflows/swarm-checks.yml"), encoding="utf-8") as file:
-        installed = re.findall(r"ruff==([0-9.]+)", file.read())
-    if installed != [RUFF, RUFF]:
-        wrong.append("the workflow installs ruff %s in its two Python jobs, not %s twice" % (installed, RUFF))
+        workflow = file.read()
+    for tool, version in (("ruff", RUFF), ("pyright", PYRIGHT)):
+        installed = re.findall(tool + r"==([0-9.]+)", workflow)
+        if installed != [version, version]:
+            wrong.append("the workflow installs %s %s in its two Python jobs, not %s twice" % (tool, installed, version))
     held = {name: globals()[name] for name in ("changed", "touched_tests", "ROOT")}
     try:
         # A board edit narrowed to one test does not hold the parity test: the vectors' own check still runs.
@@ -608,14 +686,14 @@ def selector():
         globals()["touched_tests"] = lambda path, base: ["tests.test_board.BoardRegressions.test_one"]
         with contextlib.redirect_stdout(io.StringIO()) as out:
             main(["--list", "--only", "py"])
-        if out.getvalue().split("\n")[1:4] != ["lint", "parity", "board: 1 tests"]:
+        if out.getvalue().split("\n")[1:5] != ["lint", "pytypes", "parity", "board: 1 tests"]:
             wrong.append("a narrowed board edit beside parity.json listed %r" % out.getvalue())
-        for path in ("ruff.toml", "tests/engine.py"):
+        for path in ("ruff.toml", "tests/engine.py", "pyrightconfig.json", "tests/pyright-baseline.json"):
             globals()["changed"] = lambda base, path=path: [path]
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 main(["--list", "--only", "py"])
-            if "lint" not in out.getvalue().split("\n"):
-                wrong.append("%s did not pick lint: listed %r" % (path, out.getvalue()))
+            if not {"lint", "pytypes"} <= set(out.getvalue().split("\n")):
+                wrong.append("%s did not pick lint and pytypes: listed %r" % (path, out.getvalue()))
         globals()["changed"] = lambda base: ["skills/swarm/SKILL.md"]
         with contextlib.redirect_stdout(io.StringIO()) as out:
             main(["--list", "--only", "py"])
@@ -641,8 +719,32 @@ def selector():
             wrong.append("changed() left out %s" % sorted(missing))
     finally:
         globals().update(held)
-    wrong += cache_cases()
+    wrong += cache_cases() + type_cases()
     return not wrong, "\n".join(wrong), time.time() - started
+
+
+def type_cases() -> list:
+    """A type error fails only past its recorded count, wherever in its folder it stands."""
+    def report(*items):
+        return type_errors({"generalDiagnostics": [
+            {"file": os.path.join(ROOT, path), "severity": severity, "rule": "reportX", "message": message + "\n  detail",
+             "range": {"start": {"line": 4}}} for path, message, severity in items]})
+    board, moved, test = ("skills/swarm/scripts/board.py", "skills/swarm/scripts/posts.py", "tests/test_board.py")
+    recorded = {"skills": {"reportX: old": 1}}
+    wrong = []
+    for name, found, expected in (
+        ("a recorded error", report((board, "old", "error")), (0, 0)),
+        ("one moved to another file of its folder", report((moved, "old", "error")), (0, 0)),
+        ("a second one like it", report((board, "old", "error"), (moved, "old", "error")), (1, 0)),
+        ("the same one in the tests", report((board, "old", "error"), (test, "old", "error")), (1, 0)),
+        ("another one", report((board, "old", "error"), (board, "new", "error")), (1, 0)),
+        ("a warning", report((board, "old", "error"), (board, "new", "warning")), (0, 0)),
+        ("a fixed one", report(), (0, 1)),
+    ):
+        new, gone = new_type_errors(found, recorded)
+        if (len(new), gone) != expected:
+            wrong.append("%s: %r new and %d gone, not %r" % (name, new, gone, expected))
+    return wrong
 
 
 def cache_cases() -> list:
@@ -688,6 +790,8 @@ def cache_cases() -> list:
 
 
 def main(argv):
+    if argv == ["--record-types"]:
+        return record_types()
     flags = {"--all", "--list", "--strict"}
     strict = "--strict" in argv or os.environ.get("CHECK_STRICT") == "1"
     base = argv[argv.index("--base") + 1] if "--base" in argv and argv.index("--base") + 1 < len(argv) else None
@@ -707,7 +811,7 @@ def main(argv):
             checks = next(checks for pattern, checks in RULES if re.match(pattern, path))
             picked.update(checks)
             if re.search(LINT, path):
-                picked.add("lint")
+                picked.update(("lint", "pytypes"))
             # A test file's own edit may name single tests; any other reason to run its module runs all of it.
             named = touched_tests(path, base) if checks in (("board",), ("verify",)) and os.path.exists(os.path.join(ROOT, path)) else None
             if named is None:
@@ -745,11 +849,13 @@ def main(argv):
         elif check == "selector":
             passed, output, took = selector()
         elif check == "lint":
-            ruff = ruff_command()
+            ruff = pinned("ruff", RUFF)
             if ruff is None:
-                passed, output, took = False, "ruff %s was not found: put it on PATH or install uv (uvx). This check did NOT run" % RUFF, 0.0
+                passed, output, took = False, not_found("ruff", RUFF), 0.0
             else:
                 passed, output, took = command([*ruff, "check", "--no-cache", "skills/swarm/scripts", "tests"])
+        elif check == "pytypes":
+            passed, output, took, note = pytypes()
         elif check == "parity":
             passed, output, took = command([sys.executable, "-B", "-m", "unittest", PARITY])
         elif check == "replay":

@@ -2163,6 +2163,8 @@ function mentionRun(on: On) {
   const mention = () => list.push({ agent: 'peer', to: ['probe'], text: '@probe see src/a.ts' })
   const hints = async ($: Parameters<typeof toolCall>[0]) => {
     const { context = [] } = await toolCall($, { tool: 'Read', file_path: '/project/a.ts', agentId: 'p1' })
+    // The mention hint, capturing its post number: "Swarm: post #12 on the board mentions you." → "12"; rejects "post # on the board mentions you".
+    // https://regex101.com/?flavor=javascript&regex=post%20%23%28%5Cd%2B%29%20on%20the%20board%20mentions%20you&flags=gm&testString=Swarm%3A%20post%20%2312%20on%20the%20board%20mentions%20you.%0ASwarm%3A%20post%20%23%20on%20the%20board%20mentions%20you.
     return [context].flat().flatMap(text => /post #(\d+) on the board mentions you/.exec(text)?.[1] ?? [])
   }
   return { seen, probe, mention, hints, clock: mock.clock(on) }

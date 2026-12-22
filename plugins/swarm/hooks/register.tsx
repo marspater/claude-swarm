@@ -483,6 +483,7 @@ function contextCeiling(agentId: string, tool: string, command?: string): string
   const writerTail = isReadOnly ? '' : capLanding(found[1], agentId)
   return `${lead} Report now with the board tool's ready action: your findings and what you covered in text, ask false (true only if it needs an answer), and uncovered listing what you did not reach, such as ["the settings sheet"], or [] if you finished your scope. Then end your turn. The coordinator starts a fresh member for the rest.${writerTail}`
 }
+const INVESTIGATOR = 'investigator'
 /** What a member is told once with a tool result: its context is getting dear, or the run is near its budget. */
 function spendNotes(agentId: string): string[] {
   const notes: string[] = []
@@ -511,14 +512,14 @@ function spendNotes(agentId: string): string[] {
     const stopTail = stop !== undefined
       ? `at ${compact(stop)} your tools stop and you must report.`
       : `at ${compact(CONTEXT_STOP)} a read-only member's tools stop and it must report.`
-    const readTip = kind === 'investigator'
+    const readTip = kind === INVESTIGATOR
       ? 'Send the Read calls for the ranges you still need together in one message, not one read per step.'
       : 'Search and read slices, not whole files.'
     notes.push(`Swarm: your context holds about ${compact(held)} tokens, and every step reads all of it again. ${readTip} Post what you have on the board as soon as it stands; ${stopTail}`)
   }
   if (windingDown !== '' && agentRuns.get(agentId) === windingDown && !windTold.has(agentId)) {
     windTold.add(agentId)
-    notes.push(kind === 'investigator'
+    notes.push(kind === INVESTIGATOR
       ? 'Swarm: the run has spent 80% of its token budget and pauses at 100%. Post what stands so far with post (saying what is covered and what is not), then carry on with your brief.'
       : 'Swarm: the run has spent 80% of its token budget and pauses at 100%. Post what you have so far on the board now, saying what is covered and what is not; then go on only with what is cheap to finish.')
   }
@@ -873,13 +874,15 @@ async function holdNotices($: EngineInterface): Promise<() => void> {
   }
 }
 let heldNamed = 0
+// The wake label of a turn an Attention button starts.
+const ATTENTION_WAKE = 'attention'
 /**
  * A prompt the person sends from the pane, held as a notice is: the coordinator is not yet busy, and a poll would add a
  * second. WAKE names the turn it starts, else the user's; one sent mid-turn or behind another wake names none.
  */
 async function submitHeld($: EngineInterface, text: string, failed: () => void, wake?: string): Promise<void> {
   noticeHold = (await $.clock.now()) + NOTICE_HOLD_MS
-  const isNamed = wake !== undefined && !isCoordinatorBusy && wakeNext === ''
+  const isNamed = wake !== undefined && !isCoordinatorBusy && !wakeNext
   // The request's own number: a later one's label is the same word, and a late failure of this one must leave it.
   const named = isNamed ? ++heldNamed : 0
   if (isNamed) {
@@ -899,6 +902,8 @@ let specialistWakes: SpecialistWake[] = []
 const startupReads = new Map<string, { address: string; through: number }>()
 // A running specialist's owed mention is hinted on its next tool result; the coordinator relays it only once this has passed.
 const MENTION_HOLD_MS = 60_000
+// The two states in which an agent is still at work on what it was last given.
+const AgentStatus = { running: 'running', pending: 'pending' } as const
 const mentionHolds = new Map<string, { seq: number; at: number; told: number }>()
 // Specialists owed a mention with no agent address on the roster: named in a relay notice, never the cause of one.
 let unaddressed: { name: string; seq: number }[] = []
@@ -2215,20 +2220,20 @@ async function deliver(
     if (SPECIALISTS.includes(member.profile ?? '')) {
       const status = findAgent(agents, id)?.status
       const startup = startupReads.get(`${dir}/${name}`)
-      if (startup?.address === id && seq <= startup.through && (status === 'pending' || status === 'running')) continue
+      if (startup?.address === id && seq <= startup.through && (status === AgentStatus.pending || status === AgentStatus.running)) continue
       let hold = mentionHolds.get(`${dir}/${name}`)
       // A read that covered the held mention ended its minute, even when a newer one arrived before the next poll.
       if (hold && member.last_read_seq >= hold.seq) {
         mentionHolds.delete(`${dir}/${name}`)
         hold = undefined
       }
-      if (!hold && status === 'running') {
+      if (!hold && status === AgentStatus.running) {
         hold = { seq, at: now, told: 0 }
         mentionHolds.set(`${dir}/${name}`, hold)
       }
       if (hold) {
         hold.seq = seq
-        if (status === 'running' && now - hold.at < MENTION_HOLD_MS) continue
+        if (status === AgentStatus.running && now - hold.at < MENTION_HOLD_MS) continue
         // The relay carries the mention from here on: no hint follows it.
         hold.told = seq
       }
@@ -3315,6 +3320,7 @@ const COMPACTION_UNSETTLED_TRIES = 3
 /** How long one ask may stand unanswered before it is dropped and made again: a host that never settles the call never
  * rejects it, so without this the ask it never answered is also the last one it is ever given (CLAU-46). */
 const COMPACTION_SETTLE_MS = 120_000
+const COMPACTION_TOO_LITTLE = 'would free too little'
 const COMPACTION_UNSETTLED = 'the host never settled the compaction it was asked for'
 /** The log line a compaction asked for and never settled is written as: no decision was taken, so it is no decision. */
 const COMPACTION_STALLED = 'compaction-stalled'
@@ -3573,7 +3579,7 @@ async function owesRunCompaction($: EngineInterface, dir: string): Promise<boole
   const cap = windowCap(window)
   if (floor !== undefined && held < floor + COMPACT_GAIN && (cap === undefined || held < cap)) {
     compactionHeld = undefined
-    decided({ stage: Stage.notOwed, why: 'would free too little', held, least, floor })
+    decided({ stage: Stage.notOwed, why: COMPACTION_TOO_LITTLE, held, least, floor })
     return false
   }
   if (pendingWhy) {
@@ -5673,8 +5679,8 @@ export const register: Register = on => {
       const pointed = mayMake ? await pointedRun($) : undefined
       const headBefore = headWatch ? await headOf($, headWatch.checkout) : ''
       if (pendingIncrement?.settled) return { deny: BUDGET_IS_USERS }
-      const raw = await pauseAware($, calls, e.agentId, () => {
-        if (pendingIncrement?.settled) return Promise.resolve({ deny: BUDGET_IS_USERS })
+      const raw = await pauseAware($, calls, e.agentId, async () => {
+        if (pendingIncrement?.settled) return { deny: BUDGET_IS_USERS }
         nextCalled = true
         return next(e)
       }).finally(() => {
@@ -6451,7 +6457,7 @@ export const register: Register = on => {
       if (spent && !consults.length) {
         if (e.agentId === undefined) {
           coordinatorHeld = heldAt(spent)
-          if (coordinatorHeld > 0 && (awaitingFloor || (floor !== undefined && coordinatorHeld < floor))) {
+          if (coordinatorHeld && (awaitingFloor || (floor !== undefined && coordinatorHeld < floor))) {
             floor = coordinatorHeld
             awaitingFloor = false
           }
@@ -7853,7 +7859,7 @@ export const register: Register = on => {
       const isSpent = shown.budget > 0 && total >= shown.budget
       // What the paused item offers: a run that is not paused but spent is the budget's to raise too.
       const pausedAction = PAUSED_ACTIONS[shown.pauseCause ?? (isSpent ? 'budget' : 'other')]
-      const ask = (text: string) => submitHeld($, text, () => $.ui.toast('Swarm could not send that request to the coordinator.'), 'attention')
+      const ask = (text: string) => submitHeld($, text, () => $.ui.toast('Swarm could not send that request to the coordinator.'), ATTENTION_WAKE)
       const seenKeys = new Map<string, number>()
       // The live run's report is read again on the next poll; a browsed run's only on Retry.
       const isAttentionIssue = Boolean(shown.attentionUnavailable || browsed?.boardUnavailable)

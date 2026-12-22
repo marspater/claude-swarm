@@ -1,0 +1,544 @@
+"""The candidate on the table and each member's gate, as the files say they stand. Starts and stops nothing."""
+import json
+import os
+import re
+import sys
+import time
+
+from common import atomic_write
+
+from .commits import changed_files
+from .journal import COORDINATOR, VERIFICATION_FILE, lock_held
+from .posts import readiness
+from .roster import detached, gate_on, has_pending_milestones, held, landed_commit, planned
+from .text import relative_word
+
+GATE_FLAG = "--gate="
+
+
+def actionable_candidate(table):
+    """The candidate on the table a verifier could take now: unaccepted, its detached checks green or none to run (a
+    partial candidate holds none: a verifier tests it by hand). None otherwise."""
+    if not isinstance(table, dict) or table.get("accepted"):
+        return None
+    check = check_of(table)
+    if table.get("no_checks") or not isinstance(check, dict) or check.get("state") == "green":
+        return table
+    return None
+
+
+# verify.py's refusal while another verification action holds the checkout, and how long a waiter waits it out.
+BUSY = "another verification action is already running"
+
+
+def verification_running(d: str) -> bool:
+    """Whether a verification action holds the lock of run D's checkout: the coordinator's own `commit` among them,
+    which runs the repository's commit hooks, for minutes, after the turn that started it has ended."""
+    import verify  # late
+    try:
+        folder = verify.lock_directory(verify.Path(os.path.dirname(os.path.dirname(os.path.abspath(d)))), d)
+        return lock_held(str(folder / ".verification.lock"))
+    except (OSError, ValueError):
+        return False
+
+
+def waiter_running(d):
+    """Whether an owed dispatch's waiter runs for run D: it holds the waiter lock for as long as it serves."""
+    return lock_held(os.path.join(d, ".dispatch-waiter"))
+
+
+CHECKS_WAITER, CHECKS_RUNNING = ".checks-waiter", ".checks-running.json"
+GATE_WAITER_PREFIX, GATE_RUNNING_PREFIX, JSON_EXT = ".gate-waiter-", ".gate-running-", ".json"
+LIVE_CHECK = ("queued", "running")
+# The state a gate that passed ends in: what lets its worker's commit into a candidate.
+GATE_PASSED = "green"
+RERUNNABLE = ("timeout", "infrastructure")
+FAILING = ("exit", "signal", "output-limit", "failing-before")  # a result that is a code failure, as verify.py records it
+
+
+def start_note(entry):
+    """What a failed check's run on the start commit said: the log it fails there the same way with (a compared
+    failure), the log of a run that only shows the same command failing there (the start record's word), or why it
+    could not be judged there."""
+    if entry.get("start_log") and entry.get("start_same"):
+        return " (the start commit fails it the same way: log %s)" % entry["start_log"]
+    if entry.get("start_log"):
+        return " (the same command failed on the start commit: log %s)" % entry["start_log"]
+    if entry.get("start_why"):
+        return " (not the same on the start commit: %s)" % entry["start_why"]
+    return ""
+
+
+def sameness_measured(failing):
+    """Whether every failed check was compared with the start commit and failed there the same way: what lets the route
+    say so and wake nobody. A `start_log` that came from the start record (`verify.py`'s `settle`) only says the same
+    command failed there, and one command can fail on another test on each side, so it is no such evidence: that
+    failure routes as it did."""
+    return bool(failing) and all(one.get("start_same") for one in failing)
+
+
+UNPOSTED = ("killed", "superseded")  # ends the board itself caused: whoever caused them knows
+NO_RECOVERY = {"checks", "event", "account", "stats", "tail", "plan"}
+QUEUED_STALE_S = 60  # a check queued this long with no waiter: none was started, or none can be
+LOG_TAIL = 64 << 10
+PATH_WORD = re.compile(r"[\w./-]+")
+
+
+def resting(d: "str | None", state: dict, posts: "list[dict]") -> bool:
+    """Whether run D is done and open for a follow-up: its last candidate landed, and nothing is on the board since
+    its acceptance but the board's own word of the landing (its `approval` and `milestone` posts, which the engine
+    writes after `accepted_seq` is set), and no milestone is started, planned or waiting at a boundary: after
+    `milestone --next` the last milestone's landed candidate still stands, with only the start post after it.
+    Read off those fields, never off a post's words."""
+    if d is None or state.get("closed") or has_pending_milestones(state) or not landed_commit(table_of(d)):
+        return False
+    through = state.get("accepted_seq", 0)
+    return all(post.get("approval") or post.get("milestone") for post in posts if post["seq"] > through)
+
+
+def ready_to_accept(d, posts, members, table=None):
+    """The candidate id on verification.json (TABLE, when the caller already read it) if it is ready to accept right
+    now, else None. A pass recorded by `verify.py test` is not yet one to act on: `accept` takes the verifier's VERIFIED
+    post beside it, so POSTS (and MEMBERS, to read an older post's author) must show one. `verify.py`'s own `files_pass`
+    and `verdict_cutoff` answer that here, so the accept the report recommends is the one the command will take."""
+    table = table_of(d) if table is None else table
+    if not table or table.get("accepted") or table.get("partial") or not table.get("verified_by"):
+        return None
+    check = table.get("check")
+    if isinstance(check, dict) and (check.get("state") != "green" or check.get("digest") != table.get("digest")):
+        return None
+    cand = table.get("candidate")
+    if not isinstance(cand, str) or stale_pass(d, table) is not None:
+        return None
+    import verify  # late, as this module takes verify: one matcher for the post an accept takes
+    cutoff = verify.verdict_cutoff({"members": members}, posts, table)
+    if not any(post["seq"] > cutoff and verify.files_pass(post, members, table["verified_by"], table) for post in posts):
+        return None
+    return cand
+
+
+def gate_file(d, prefix, name, suffix=""):
+    """The gate file for NAME in run folder D. A member name is one name, so one that would name a path anywhere else
+    is refused rather than opened or removed: the run folder holds every gate file."""
+    path = os.path.join(d, prefix + name + suffix)
+    if (not isinstance(name, str) or name in ("", ".", "..") or name != os.path.basename(name)
+            or os.path.dirname(path) != os.path.normpath(d)):
+        raise ValueError("member name %r does not name a gate file in %s" % (name, d))
+    return path
+
+
+def gate_waiter_running(d, name):
+    return lock_held(gate_file(d, GATE_WAITER_PREFIX, name))
+
+
+def gate_running_record(d, name):
+    path = gate_file(d, GATE_RUNNING_PREFIX, name, JSON_EXT)
+    try:
+        with open(path, encoding="utf-8") as f:
+            running = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return running if isinstance(running, dict) else {}
+
+
+def plan_has_gates(d):
+    plan = planned(d)
+    return bool(plan and plan[0] == "isolated" and any(a.startswith(GATE_FLAG) for a in plan[1:]))
+
+
+def gated_ready(d, state, member, revision):
+    return gate_on(state) and bool(revision) and member.get("isolated") != "0" and plan_has_gates(d)
+
+
+def open_gates(state, posts, live_only=False):
+    """Members in readiness whose gate for that READY seq has not passed: one still queued or running, one that found a
+    defect, and one that ended with nothing to judge (`timeout`, an infrastructure failure). Only a gate that actually
+    passed lets a commit into a candidate; the others wait for a new READY, which is a new gate. LIVE_ONLY is the pane's
+    list of gates still running, which is what it draws."""
+    if not gate_on(state):
+        return []
+    members = state.get("members") or {}
+    ready = readiness(members, posts)
+    waiting = []
+    for name, info in ready.items():
+        gate_rec = (members.get(name) or {}).get("gate")
+        if not isinstance(gate_rec, dict) or gate_rec.get("seq") != info.get("seq"):
+            continue
+        current = gate_rec.get("state")
+        if current in LIVE_CHECK if live_only else current != GATE_PASSED:
+            waiting.append(name)
+    return waiting
+
+
+def gate_item(d, state, posts):
+    """attention's `gate` item: a gate that ended with nothing to judge, so its commit is in no candidate and the
+    member was told nothing it could act on. It stands until the member reports READY again (a new gate) or the run
+    closes; a gate that found a defect speaks through its NOT PASSED post and its findings instead."""
+    if d is None or not gate_on(state) or state.get("closed"):
+        return None
+    members = state.get("members") or {}
+    for name, info in readiness(members, posts).items():
+        gate_rec = (members.get(name) or {}).get("gate")
+        if not isinstance(gate_rec, dict) or gate_rec.get("seq") != info.get("seq") or gate_rec.get("state") not in RERUNNABLE:
+            continue
+        why = gate_rec.get("reason") or gate_rec.get("state")
+        return {"kind": "gate", "member": name, "seq": info.get("seq"),
+                "text": "@%s's gate on its READY ended %s: not a rejection of anyone's work, and its commit is in no "
+                        "candidate. Have it report READY again once the gate can run, or tell the user it cannot"
+                        % (name, why)}
+    return None
+
+
+def table_of(d):
+    """verification.json of run D as a dict, or None."""
+    try:
+        with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
+            table = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return table if isinstance(table, dict) else None
+
+
+def check_of(table):
+    """The `check` of the candidate on the table while it is unaccepted, else None."""
+    if not table or table.get("accepted") or not isinstance(table.get("check"), dict):
+        return None
+    return table["check"]
+
+
+def write_table(d, table):
+    """Under the board lock, always: verify.py writes the same file under it."""
+    import verify  # late: verify.py imports this module
+    verify.save_candidate(verify.Path(d), table)
+
+
+def checks_running(d):
+    """Whether the checks waiter of run D runs: it, and the verify.py process it passes the lock to, hold it."""
+    return lock_held(os.path.join(d, CHECKS_WAITER))
+
+
+def detached_for(table, state):
+    """Whether TABLE's candidate runs its checks detached: the policy it was prepared under, else (prepared before
+    0.5.0 recorded it) the run's."""
+    recorded = table.get("detached") if isinstance(table, dict) else None
+    return recorded if isinstance(recorded, bool) else detached(state)
+
+
+def holds_back(member, on):
+    """Whether verifier MEMBER starts only once the checks are green: its after_checks=, else the policy ON."""
+    flag = member.get("after_checks")
+    return flag == "1" if flag in ("0", "1") else on
+
+
+def holding(members, on):
+    return {name for name, member in members.items()
+            if member.get("role") == "verifier" and not member.get("killed") and holds_back(member, on)}
+
+
+def held_verifiers(d, state):
+    """The verifiers that wait while the unaccepted candidate's checks are anything but green."""
+    table = None if d is None or state.get("closed") else table_of(d)
+    check = check_of(table)
+    if not check or check.get("state") == "green":
+        return set()
+    return holding(state["members"], detached_for(table, state))
+
+
+def waiting_verifiers(d: "str | None", state: dict) -> "set[str]":
+    """The verifiers no one starts now: `held_verifiers`, and every holding one while a verification action runs for a
+    plan that queues checks. The plan's `prepare` runs with the board lock let go and writes the check record only
+    when it returns: a poll in between saw a ready team and no check, and the verifier was started with no candidate
+    to test (seen 2026-12-07: 204k tokens). The lock is the signal, so a `prepare` that failed holds nobody."""
+    held = held_verifiers(d, state)
+    if held or d is None or state.get("closed") or not detached(state):
+        return held
+    # As `prepare --when-ready` records them: a quick check is a check of the candidate too.
+    if any(arg.startswith(("--check=", "--quick-check=")) for arg in planned(d) or ()) and verification_running(d):
+        return holding(state["members"], True)
+    return held
+
+
+def failing_class(check):
+    """The class of the first result that is not green, or None."""
+    return next((result.get("class") for result in check.get("results") or []
+                 if isinstance(result, dict) and result.get("reason") not in (None, "waived")), None)
+
+
+def stale_candidate_refusal(candidate: "str | None", why: Exception, has_plan: bool) -> str:
+    """Why `checks` queues nothing for CANDIDATE, whose files changed since it was prepared (WHY), and what makes the
+    next one. `dispatch` only where a plan is recorded (HAS_PLAN): without one it prepares nothing."""
+    remedy = ("Run dispatch, which prepares the candidate from the files as they are now and queues its checks" if has_plan
+              else "It was prepared by hand and no plan is recorded, so dispatch would prepare nothing: run the same "
+                   "verify.py prepare again on the files as they are now, then checks")
+    return ("nothing to rerun: candidate %s is no longer what its checks would test (%s). %s; when a check itself wrote "
+            "the files, remove them first and have it write under an ignored path" % (candidate, why, remedy))
+
+
+def running_record(d):
+    try:
+        with open(os.path.join(d, CHECKS_RUNNING), encoding="utf-8") as f:
+            running = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return running if isinstance(running, dict) else {}
+
+
+def superseded_checks(d, table):
+    """Whether the checks of a candidate the board has since moved past are still to end: running, they hold the
+    verification lock, so the BUSY a planned prepare met is theirs and stopping them lets the new candidate be
+    prepared; queued, they would take the lock before it once it frees."""
+    import verify  # late: verify.py imports this module
+    check = check_of(table)
+    if not check or check.get("state") not in LIVE_CHECK:
+        return False
+    if check["state"] == "running" and (running_record(d).get("token") != check.get("token") or not checks_running(d)):
+        return False
+    try:
+        verify.check_inputs(verify.Path(os.path.abspath(d)), table)
+    except Exception:  # whatever makes the candidate no longer current
+        return True
+    return False
+
+
+def mentioned_paths(table, failing):
+    """The paths the last LOG_TAIL bytes of each failing log name, relative to the candidate checkout. Wording read: a
+    check's output is prose, not a field. Any error reaches the caller, which routes to the coordinator (fails closed)."""
+    roots = list(dict.fromkeys([table["path"].rstrip("/"), os.path.realpath(table["path"])]))
+    found = set()
+    for result in failing:
+        with open(result["log"], "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - LOG_TAIL))
+            text = f.read().decode("utf-8", "replace")
+        found.update(filter(None, (relative_word(word, roots) for word in PATH_WORD.findall(text))))
+    return found
+
+
+def changes_by_worker(d, table, posts):
+    """{path from the project: {workers}} over the READY ranges the candidate holds, as `ready` recorded each."""
+    home = os.path.dirname(os.path.dirname(os.path.abspath(d)))
+    by_seq = {post["seq"]: post for post in posts}
+    owners = {}
+    for name, (seq, revision) in table["inputs"].items():
+        post = by_seq.get(seq) or {}
+        if not revision or not post.get("base"):
+            continue  # no commit, or no range on record: nothing names its files
+        files = changed_files(home, revision, post["base"], post.get("except") or [])
+        if files is None:
+            raise ValueError("git could not list the files of @%s's READY" % name)
+        for _, path in files:
+            if path is not None:
+                owners.setdefault(path, set()).add(name)
+    return owners
+
+
+def route_of(d, table, failing, posts):
+    """(owner or None, why, the named files the owners changed) for a code failure. Fails closed: whatever cannot be
+    read sends it to the coordinator."""
+    if not failing or any(result.get("reason") == "failing-before" for result in failing):
+        return None, "no-owner", []
+    try:
+        changed = changes_by_worker(d, table, posts)
+        all_hits, all_owners = set(), set()
+        unattributed_known, unattributed_missing = False, False
+        for result in failing:
+            mentioned = mentioned_paths(table, [result])
+            hit = mentioned & set(changed)
+            if not hit:
+                if any(os.path.isfile(os.path.join(table["path"], path)) for path in mentioned):
+                    unattributed_known = True
+                else:
+                    unattributed_missing = True
+                continue
+            all_hits.update(hit)
+            all_owners.update(name for path in hit for name in changed[path])
+    except Exception:  # fail closed: an unreadable log or range routes to the coordinator
+        return None, "no-owner", []
+    if len(all_owners) > 1:
+        return None, "many-owners", sorted(all_hits)
+    if unattributed_missing:
+        return None, "no-owner", []
+    if unattributed_known:
+        return None, "unchanged-file", []
+    if len(all_owners) == 1:
+        return all_owners.pop(), "one-owner", sorted(all_hits)
+    return None, "no-owner", []
+
+
+def rerun_no_owner(d, table, posts):
+    """Whether the checks on the table are run once more before anyone hears of them: they ended a code failure that
+    no worker's change explains, no result failed before the work, it is this candidate's first run, and the candidate
+    still holds. The failure is then often the machine's (seen live: an xcodebuild test host crashed, the coordinator
+    paid 216k tokens for it, and the rerun passed)."""
+    check = check_of(table)
+    if not check or check.get("state") != "code-failure" or check.get("tries", 1) != 1:
+        return False
+    failing = [one for one in check.get("results") or [] if isinstance(one, dict) and one.get("reason") in FAILING]
+    if not failing or any(one.get("reason") == "failing-before" for one in failing):
+        return False
+    if route_of(d, table, failing, posts)[1] != "no-owner":
+        return False
+    import verify  # late: verify.py imports this module
+    try:
+        verify.check_inputs(verify.Path(os.path.abspath(d)), table)
+    except (OSError, ValueError, KeyError, TypeError):  # the work moved on: nobody would test these files again
+        return False
+    return True
+
+
+ROUTE_WHY = {"failing-before": "the start commit fails the check in the same way",
+             "no-owner": "the logs name no file a worker changed, or the check failed before any work",
+             "unchanged-file": "the logs name only files no worker changed",
+             "many-owners": "the files the logs name were changed by more than one worker",
+             "owner-stopped": "the worker hit its context ceiling and was stopped"}
+
+
+def queued_check(d, state):
+    """Whether the open run's candidate on the table has checks queued."""
+    check = {} if state.get("closed") else check_of(table_of(d)) or {}
+    return check.get("state") == "queued"
+
+
+def check_view(d, state):
+    """attention --json's `check`: the unaccepted candidate's, on an open run, or None."""
+    table = None if d is None or state.get("closed") else table_of(d)
+    check = check_of(table)
+    if not check:
+        return None
+    view = {key: check.get(key) for key in ("token", "state", "queued", "started", "finished", "reason", "tries")}
+    return {"candidate": table.get("candidate"), **view, "class": failing_class(check)}
+
+
+def checks_item(d, state):
+    """attention's `checks` item: checks that ended with no result to judge, or that no waiter runs."""
+    table = None if d is None or state.get("closed") else table_of(d)
+    check = check_of(table)
+    if not check:
+        return None
+    name, now = table.get("candidate"), check.get("state")
+    queued = check.get("queued")
+    if now in RERUNNABLE and check.get("reason") not in UNPOSTED:
+        # As the post of the outcome: `checks` is refused for `dirty`, whose files changed since it was prepared.
+        again = ("Run dispatch to prepare it anew from the files as they are now" if check.get("reason") == "dirty"
+                 else "Run checks to run them again")
+        text = "The checks of candidate %s ended %s (%s): not a rejection of anyone's work. %s" % (
+            name, now, check.get("reason"), again)
+    elif now in LIVE_CHECK and isinstance(queued, (int, float)) and time.time() - queued > QUEUED_STALE_S and not checks_running(d):
+        text = ("The checks of candidate %s are %s, but nothing is running them. A board command such as read coordinator "
+                "tries to start them again; if this item stays, tell the user the checks cannot start" % (name, now))
+    else:
+        return None
+    return {"kind": "checks", "member": COORDINATOR, "seq": 0, "text": text}
+
+
+def verified_pass(d, verifier, named):
+    """The current candidate when NAMED is its id and this verifier's pass of it holds; else False. With detached
+    checks, a pass of a candidate whose checks are green, for this digest, is this verifier's from here on: the caller
+    records `verified_by` once nothing else refuses the verdict."""
+    candidate = table_of(d)
+    if not candidate or candidate.get("candidate") != named:
+        return False
+    if candidate.get("verified_by") != verifier:
+        candidate = claimed_pass(d, verifier, candidate)
+        if not candidate:
+            return False
+    stale = stale_pass(d, candidate)
+    if stale:
+        sys.exit("that pass is void: %s. Give the verdict blocked, or post a note, and wait for a new candidate." % stale)
+    return candidate
+
+
+def claimed_pass(d, verifier, candidate):
+    """CANDIDATE as VERIFIER's pass would leave it, when its checks ran detached and passed (or it has none), or when it
+    holds a preserved pass VERIFIER carries, or False. A verifier replaced between its test and its verdict files that
+    pass itself (`verify.pass_claims`): the result is its now, and no candidate is left with a pass nobody may post."""
+    import verify  # late: verify.py imports this module
+    check, named, by = candidate.get("check"), candidate.get("candidate"), candidate.get("verified_by")
+    if isinstance(check, dict) and check.get("state") != "green":
+        sys.exit("candidate %s's checks are %s: a pass needs them green for this candidate. Wait for the CANDIDATE post "
+                 "that reports them green; report anything else as blocked or as a note." % (named, check.get("state")))
+    green = isinstance(check, dict) and check.get("token") and check.get("digest") == candidate.get("digest")
+    claimed = verify.pass_claims(d, candidate, verifier) if by else ""
+    # An orphaned pass has no verifier left to post its verdict. Where its checks ran detached and are green for this
+    # candidate, they are the evidence a `test` would add, so the verdict is all that is missing; a shared candidate's
+    # renewal is `test`'s to run, and this refusal names it.
+    carried = claimed == "heir" or (claimed == "orphan" and green)
+    if by and not carried:
+        if claimed == "orphan":
+            how = ("run test on it and post the pass it records" if "check" not in candidate else
+                   "prepare the candidate again so its checks test these files, then post your verdict")
+            sys.exit("candidate %s's pass has no verifier left to post it: %s" % (named, how))
+        sys.exit("candidate %s was already passed by @%s: post no verdict on it, only what your own review finds" % (named, by))
+    if not (green or candidate.get("no_checks") or carried) or not verify.is_active_verifier(d, verifier):
+        return False
+    return {**candidate, "verified_by": verifier, "verifier_active": True}
+
+
+def stale_pass(d, candidate, closed=False):
+    """Why CANDIDATE's pass no longer holds, or None while it does. A pass describes the sources and reports it ran on:
+    a change since then voids it, accepted or not. A closed run keeps the answer `close` recorded."""
+    if closed:
+        return candidate.get("stale")
+    import verify  # late: verify.py imports this module
+    if (retired := verifier_gone(d, candidate)):
+        return retired
+    try:
+        verify.check_current(verify.Path(d), candidate)
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        return str(error) or type(error).__name__
+    return None
+
+
+def verifier_gone(d, candidate):
+    """Why CANDIDATE's pass no longer holds when the verifier that gave it has left, or None: `accept` takes a pass
+    only from a verifier active when it gave it (verify.pass_holds), so neither does anything that judges one here."""
+    import verify  # late: verify.py imports this module
+    by = candidate.get("verified_by")
+    if not by or verify.pass_holds(d, candidate):
+        return None
+    return "@%s, who passed it, is no longer an active verifier, so `accept` takes no pass of its" % by.lstrip("@")
+
+
+STALE_CHECK_S = 30
+
+
+def recent_stale_pass(d, candidate, count):
+    """stale_pass for attention, which every board change asks: the answer is kept beside the run for STALE_CHECK_S
+    while the candidate, its attempt and the number of posts are the same, since it reads every source file.
+    shortcut: an edit no post reports shows up to STALE_CHECK_S late here; `accept` and a VERIFIED post always check
+    anew. Upgrade to a stat-based fingerprint if that delay is ever felt."""
+    if (retired := verifier_gone(d, candidate)):  # a retirement adds no post, so the kept answer would not see it
+        return retired
+    key, path = [candidate.get("candidate"), candidate.get("attempt"), count], os.path.join(d, ".stale-pass.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            kept = json.load(f)
+        if kept["key"] == key and 0 <= time.time() - kept["at"] < STALE_CHECK_S:
+            return kept["stale"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    stale = stale_pass(d, candidate)
+    try:
+        atomic_write(path, json.dumps({"key": key, "at": time.time(), "stale": stale}))
+    except OSError:
+        pass  # asked again next time
+    return stale
+
+
+def void_pass(d, members, rejected_names=()):
+    """A verifier's rejection withdraws the pass of the candidate on the table: only a fresh test restores it. A NOT
+    PASSED naming only workers a partial candidate does not hold leaves that candidate's pass alone."""
+    path = os.path.join(d, VERIFICATION_FILE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            candidate = json.load(f)
+    except (FileNotFoundError, ValueError):
+        return
+    if (isinstance(candidate, dict) and candidate.get("partial") and rejected_names
+            and not set(rejected_names) & held(candidate, members)):
+        return
+    if isinstance(candidate, dict) and not candidate.get("accepted") and (
+            "verified_by" in candidate or "verifier_active" in candidate or "attempt" in candidate):
+        candidate.pop("verified_by", None)
+        candidate.pop("verifier_active", None)  # a record naming no verifier holds no flag either
+        candidate.pop("attempt", None)
+        atomic_write(path, json.dumps(candidate, indent=2))

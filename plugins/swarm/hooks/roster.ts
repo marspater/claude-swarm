@@ -1122,6 +1122,8 @@ export function parsePosts(board: string, roster: Roster): Post[] {
   return posts
 }
 
+// The attention item for posts the coordinator has not read.
+const UNREAD_ITEM = 'unread'
 export function parse(
   dir: string,
   board: string,
@@ -1276,7 +1278,7 @@ export function parse(
     earlierEdges: earlierEdgesOf(posts, kept, report?.edges, report?.through),
     members,
     // Unread posts that owe the coordinator no turn are nothing to act on. An older board does not say: they stay.
-    attention: [...(report?.items ?? []).filter(item => item.kind !== 'unread' || report?.coordinator_wake !== null), ...zombieAttention],
+    attention: [...(report?.items ?? []).filter(item => item.kind !== UNREAD_ITEM || report?.coordinator_wake !== null), ...zombieAttention],
     budget: budgetOf(state),
     tokens: Object.fromEntries(entriesOf(state.usage?.tokens).map(([actor, count]) => [actor, positive(count)])),
     check: checkOf(report?.check),

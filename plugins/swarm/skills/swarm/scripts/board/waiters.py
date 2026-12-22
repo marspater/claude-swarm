@@ -1,0 +1,371 @@
+"""The detached processes that run checks and gates: started, recovered after a crash, and stopped."""
+import contextlib
+import os
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+from common import SCRIPTS
+
+from .candidate import (
+    CHECKS_RUNNING, CHECKS_WAITER, GATE_FLAG, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX, JSON_EXT, LIVE_CHECK, UNPOSTED,
+    check_of, checks_running, failing_class, gate_file, gate_running_record, gate_waiter_running, running_record,
+    table_of, waiter_running, write_table,
+)
+from .journal import COORDINATOR, event, lock_held
+from .store import save
+
+BOARD_SCRIPT = os.path.join(SCRIPTS, "board.py")  # the entry point: the guards know the engine by this name
+VERIFY_SCRIPT = os.path.join(SCRIPTS, "verify.py")
+STOP_WAIT_S, STOP_POLL_S = 5, 0.1
+
+
+def spawn_gate(d, name):
+    subprocess.Popen([sys.executable, "-B", BOARD_SCRIPT, os.path.abspath(d), "checks", GATE_FLAG + name],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def gate_event(d, name, gate_rec):
+    results = gate_rec.get("results") or []
+    first_cls = next((r.get("class") for r in results if isinstance(r, dict) and r.get("reason") not in (None, "waived")), None)
+    event(d, "gate", member=name, seq=gate_rec.get("seq"), commit=gate_rec.get("commit"),
+          token=gate_rec.get("token"), state=gate_rec.get("state"), waited=gate_rec.get("waited"),
+          seconds=gate_rec.get("seconds"), reason=gate_rec.get("reason"), **{"class": first_cls})
+
+
+def end_gate(d, state, name, reason, persist=True):
+    entry = (state.get("members") or {}).get(name)
+    gate_rec = entry.get("gate") if isinstance(entry, dict) else None
+    if not isinstance(gate_rec, dict):
+        return
+    gate_rec.update(state="infrastructure", reason=reason, finished=time.time())
+    if persist:
+        save(d, state)
+    gate_event(d, name, gate_rec)
+
+
+def new_check(table, tries=1, reason=None):
+    return {"state": "queued", "token": uuid.uuid4().hex, "digest": table.get("digest"), "exact": table.get("exact"),
+            "queued": time.time(), "started": None, "finished": None, "tries": tries, "reason": reason, "results": []}
+
+
+def check_event(d, candidate, check):
+    started, finished = check.get("started"), check.get("finished")
+    timed = isinstance(started, (int, float)) and isinstance(finished, (int, float))
+    event(d, "check", candidate=candidate, state=check.get("state"), token=check.get("token"),
+          seconds=round(finished - started, 3) if timed else None, reason=check.get("reason"), tries=check.get("tries"),
+          **{"class": failing_class(check)})
+
+
+def end_check(d, table, reason):
+    """End the table's check as infrastructure for REASON, a cause the board itself knows."""
+    table["check"].update(state="infrastructure", reason=reason, finished=time.time())
+    write_table(d, table)
+    check_event(d, table.get("candidate"), table["check"])
+
+
+def spawn_checks(d):
+    subprocess.Popen([sys.executable, "-B", BOARD_SCRIPT, os.path.abspath(d), "checks", "--owed"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def spawn_dispatch(d):
+    subprocess.Popen([sys.executable, "-B", BOARD_SCRIPT, os.path.abspath(d), "dispatch", "--owed"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def owe_checks(d, table):
+    """Start the checks waiter unless one runs. One that cannot be started ends the check (spawn-error), never retried."""
+    if checks_running(d):
+        return True
+    try:
+        spawn_checks(d)
+        return True
+    except OSError:
+        end_check(d, table, "spawn-error")
+        return False
+
+
+def queue_checks(d, table):
+    """The made branch of a planned dispatch whose checks run detached: queued once per candidate, posted to nobody."""
+    # Checks that ended `superseded` decided nothing, and nobody was told: the plan has just found this candidate to
+    # hold the workers' latest reports again (a question to a worker, answered by number), so they run anew. Left as
+    # they were, the candidate never got checks and its verifier stayed held (found 2026-12-10).
+    if "check" in table and table["check"].get("reason") != "superseded":
+        print("candidate %s was prepared; its checks are %s" % (table.get("candidate"), table["check"].get("state")))
+        return
+    table["check"] = new_check(table)
+    write_table(d, table)
+    check_event(d, table.get("candidate"), table["check"])
+    if owe_checks(d, table):
+        print("candidate %s was prepared; its checks run detached" % table.get("candidate"))
+    else:
+        print("candidate %s was prepared, but its checks could not be started: run checks to try again" % table.get("candidate"))
+
+
+def group_alive(pgid):
+    """Whether any process in PGID still exists."""
+    if not foreign_group(pgid):
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # EPERM or similar: cannot establish that the group ended
+
+
+def stop_recovered_group(running, written=None):
+    """Stop any surviving waiter or check process group recorded in RUNNING, a record written at WRITTEN; True when no
+    live check remains. The check's group is signalled only while it is still the one the record names."""
+    pid, pgid, inner = running.get("pid"), running.get("pgid"), running.get("check_pgid")
+    pid_alive = False
+    if type(pid) is int and foreign_group(pgid):
+        with contextlib.suppress(OSError):
+            pid_alive = os.getpgid(pid) == pgid
+    if pid_alive:
+        signal_group(pgid, signal.SIGTERM)
+    ours = recorded_group(inner, written)
+    # None: the id names another group now, so no check of ours is left. False: unknown, never signalled, and counted
+    # as live, so the check ends crashed rather than running twice.
+    unknown, inner = ours is False and group_alive(inner), inner if ours else None
+    if group_alive(inner):
+        signal_group(inner, signal.SIGTERM)
+    pid_alive = wait_recovered_group(pid, pgid, inner, pid_alive, STOP_WAIT_S)
+    if group_alive(inner):
+        signal_group(inner, signal.SIGKILL)
+    if pid_alive:
+        signal_group(pgid, signal.SIGKILL)
+    pid_alive = wait_recovered_group(pid, pgid, inner, pid_alive, 0.5)
+    return not unknown and not group_alive(inner) and not pid_alive
+
+
+PS_SLACK_S = 2  # `ps` gives a start to the second, and the record is written just after the check starts
+
+
+def recorded_group(pgid, written):
+    """Whether PGID is still the check group a record written at WRITTEN names: True when its leader, the check's
+    shell (whose pid is the id), started no later than the record; None when it started after it, so the id was given
+    again (as after a restart); False when it cannot tell (no leader, no record time). Only True is ever signalled."""
+    if not foreign_group(pgid) or written is None:
+        return False
+    try:
+        pid_int = int(pgid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    now = time.time()  # before ps: a slow ps must not make the leader look younger
+    try:
+        # Every process, looked up here: PGID was read from a file, so it is never an argument.
+        listed = subprocess.run(["ps", "-A", "-o", "pid=,etime="], capture_output=True, text=True,
+                                stdin=subprocess.DEVNULL).stdout
+        elapsed = dict(line.split() for line in listed.splitlines() if len(line.split()) == 2).get(str(pid_int), "")
+        days, _, clock = elapsed.rpartition("-")
+        seconds = int(days or 0) * 86400 + sum(int(part) * 60 ** i for i, part in enumerate(reversed(clock.split(":"))))
+    except (OSError, ValueError):  # no such process, or ps could not say
+        return False
+    return None if now - seconds > written + PS_SLACK_S else True
+
+
+def record_written(path):
+    """When the record at PATH was last written, or None."""
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return None
+
+
+def wait_recovered_group(pid, pgid, inner, pid_alive, seconds):
+    """Wait up to SECONDS for group INNER and process PID (while it is in PGID) to end; return whether PID still is."""
+    deadline = time.monotonic() + seconds
+    while (group_alive(inner) or pid_alive) and time.monotonic() < deadline:
+        time.sleep(STOP_POLL_S)
+        if pid_alive:
+            try:
+                pid_alive = os.getpgid(pid) == pgid
+            except OSError:
+                pid_alive = False
+    return pid_alive
+
+
+def recover_checks(d, state, posts):
+    """After a restart: a check queued or running with no waiter is queued again and its waiter started; one that ended
+    with no post of its outcome gets a waiter that posts it. Never ends one."""
+    table = None if state.get("closed") else table_of(d)
+    check = check_of(table)
+    if check and not checks_running(d):
+        recover_check(d, table, check, posts)
+    if state.get("closed"):
+        return
+    for name, member in (state.get("members") or {}).items():
+        if name == COORDINATOR or member.get("killed"):
+            continue
+        gate_rec = member.get("gate")
+        if not isinstance(gate_rec, dict) or gate_waiter_running(d, name):
+            continue
+        if gate_rec.get("state") in LIVE_CHECK:
+            recover_gate(d, state, name, gate_rec)
+        elif unpublished_gate(gate_rec):
+            with contextlib.suppress(OSError):  # the waiter that ran it died before it posted: one that publishes it
+                spawn_gate(d, name)
+
+
+GATE_UNPUBLISHED = ("killed",)  # ends the board itself caused, and published by no one
+
+
+def unpublished_gate(gate_rec):
+    """Whether GATE_REC ended and its outcome was never posted nor passed through to the plan."""
+    return (isinstance(gate_rec, dict) and isinstance(gate_rec.get("token"), str) and gate_rec.get("state") not in LIVE_CHECK
+            and not gate_rec.get("published") and gate_rec.get("reason") not in GATE_UNPUBLISHED)
+
+
+def recover_check(d, table, check, posts):
+    """recover_checks for the candidate's CHECK, whose waiter is gone."""
+    if check.get("state") not in LIVE_CHECK:
+        # The waiter that ran it died before it posted. Not owe_checks: a spawn that fails must not end it again.
+        if check.get("reason") not in UNPOSTED and not any(
+                isinstance(p.get("check"), dict) and p["check"].get("token") == check.get("token") for p in posts):
+            with contextlib.suppress(OSError):
+                spawn_checks(d)
+        return
+    if check["state"] != "running":
+        owe_checks(d, table)
+        return
+    running = running_record(d)
+    if running.get("token") == check.get("token") and not stop_recovered_group(
+            running, record_written(os.path.join(d, CHECKS_RUNNING))):
+        end_check(d, table, "crashed")
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(d, CHECKS_RUNNING))
+        with contextlib.suppress(OSError):
+            spawn_checks(d)
+        return
+    with contextlib.suppress(OSError):
+        os.remove(os.path.join(d, CHECKS_RUNNING))
+    check.update(state="queued", token=uuid.uuid4().hex, reason="recovered", queued=time.time(), started=None, results=[])
+    write_table(d, table)
+    check_event(d, table.get("candidate"), check)
+    owe_checks(d, table)
+
+
+def recover_gate(d, state, name, gate_rec):
+    """recover_checks for NAME's live gate GATE_REC, whose waiter is gone."""
+    running_path = gate_file(d, GATE_RUNNING_PREFIX, name, JSON_EXT)
+    if gate_rec["state"] == "running":
+        running = gate_running_record(d, name)
+        if running.get("token") == gate_rec.get("token") and not stop_recovered_group(
+                running, record_written(running_path)):
+            end_gate(d, state, name, "crashed")
+            with contextlib.suppress(OSError):
+                os.remove(running_path)
+            owe_crashed_gate(d, state, name)
+            return
+        with contextlib.suppress(OSError):
+            os.remove(running_path)
+        gate_rec.update(state="queued", token=uuid.uuid4().hex, reason="recovered", queued=time.time(),
+                        started=None, finished=None, waited=None, seconds=None, results=[])
+        save(d, state)
+        gate_event(d, name, gate_rec)
+    with contextlib.suppress(OSError):  # left queued: the next locking command tries again
+        spawn_gate(d, name)
+
+
+def owe_crashed_gate(d, state, name):
+    # The pass-through the waiter would have taken, owed to the dispatch waiter: this may be a read command.
+    state["owed_dispatch"] = {"token": uuid.uuid4().hex, "author": name}
+    state["members"][name]["gate"]["published"] = True
+    save(d, state)
+    if not waiter_running(d):
+        try:
+            spawn_dispatch(d)
+        except OSError as error:
+            state["owed_dispatch"]["failed"] = "the background step that prepares it could not be started (%s)" % error
+            save(d, state)
+
+
+def signal_group(pgid, signum):
+    with contextlib.suppress(OSError):
+        os.killpg(pgid, signum)
+
+
+def foreign_group(pgid):
+    """A process group the board may signal: a real one, and never this process's own."""
+    return type(pgid) is int and pgid > 1 and pgid != os.getpgrp()
+
+
+def end_group(d, running, waiter_file=CHECKS_WAITER):
+    """Stop the waiter's session that RUNNING names; True when it was signalled."""
+    pid, pgid, inner = running.get("pid"), running.get("pgid"), running.get("check_pgid")
+    if type(pid) is not int or not foreign_group(pgid):
+        return False
+    try:
+        if os.getpgid(pid) != pgid:  # verify.py is gone, and the id names another process now
+            return False
+    except OSError:
+        return False
+    signal_group(pgid, signal.SIGTERM)  # verify.py's handler ends the check's own session
+    deadline = time.monotonic() + STOP_WAIT_S
+    waiter_path = os.path.join(d, waiter_file)
+    while lock_held(waiter_path) and time.monotonic() < deadline:
+        time.sleep(STOP_POLL_S)
+    if lock_held(waiter_path):
+        signal_group(pgid, signal.SIGKILL)
+        if foreign_group(inner):
+            signal_group(inner, signal.SIGKILL)
+    return True
+
+
+def stop_checks(d, reason):
+    """Under the board lock: end the checks of the candidate on the table, their processes first, then their state."""
+    check = check_of(table_of(d))
+    if not check:
+        return
+    running = running_record(d)
+    stopped = checks_running(d) and running.get("token") == check.get("token") and end_group(d, running)
+    table = table_of(d)  # read again: verify.py may have written while it was stopped
+    check = check_of(table)
+    if check and check.get("state") in LIVE_CHECK:
+        end_check(d, table, reason)
+        stopped = True
+    with contextlib.suppress(OSError):
+        os.remove(os.path.join(d, CHECKS_RUNNING))
+    if stopped:
+        print("stopped the checks of candidate %s" % (table or {}).get("candidate"))
+
+
+def stop_gate(d, state, name, reason, persist=True):
+    """Under the board lock: end NAME's live gate processes first, then its state."""
+    entry = (state.get("members") or {}).get(name)
+    if name == COORDINATOR or not isinstance(entry, dict):
+        return
+    gate_rec = entry.get("gate")
+    if not isinstance(gate_rec, dict) or gate_rec.get("state") not in LIVE_CHECK:
+        return
+    # Any token: a newer READY queues over a gate still running, and that run's waiter must stop too.
+    running_path = gate_file(d, GATE_RUNNING_PREFIX, name, JSON_EXT)
+    if gate_waiter_running(d, name):
+        running = gate_running_record(d, name)
+        if not end_group(d, running, GATE_WAITER_PREFIX + name) and running:
+            stop_recovered_group(running, record_written(running_path))
+    if gate_rec.get("state") in LIVE_CHECK:
+        end_gate(d, state, name, reason, persist=persist)
+    with contextlib.suppress(OSError):
+        os.remove(running_path)
+
+
+def stop_gates(d, state, reason):
+    """Under the board lock: end every live gate's processes first, then its state."""
+    for name in state.get("members") or {}:
+        stop_gate(d, state, name, reason)
+
+
+def run_verify_checks(d, table, token, fd):
+    """verify.py `checks` of the table's candidate with TOKEN, in this waiter's session, holding the waiter lock FD."""
+    with contextlib.suppress(OSError):  # one that cannot start leaves the check as it was: the caller ends it, crashed
+        subprocess.run([sys.executable, "-B", VERIFY_SCRIPT, os.path.abspath(d), str(table.get("project")), "checks",
+                        str(table.get("candidate")), "--token=" + token], pass_fds=(fd,), stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

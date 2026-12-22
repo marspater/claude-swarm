@@ -277,9 +277,13 @@ async function floorRun($: Engine, on: Parameters<typeof owning>[0], options: { 
   let isRaised = false
   // DURING runs inside the session's own call, before the host answers it.
   const host: { during?: () => Promise<void> } = {}
+  const answered = async (during: () => Promise<void>) => {
+    await during()
+    return { messages: [{ role: 'user', text: 'The summary.', toolUses: [] }] }
+  }
   const run = dietRun(on, { window: options.window ?? 1_000_000, compact: () => {
     if (!isRaised && !options.direct) throw new Error('not available in a headless (-p / SDK) session')
-    if (!isRaised && host.during) return host.during().then(() => ({ messages: [{ role: 'user', text: 'The summary.', toolUses: [] }] }))
+    if (!isRaised && host.during) return answered(host.during)
     return options.skip === undefined ? undefined : { skip: options.skip }
   } })
   const compact = async (event: { trigger: string; agentId?: string }) => {
