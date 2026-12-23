@@ -97,7 +97,7 @@ flowchart TB
   un --> start["coordinator starts the successor"]
 ```
 
-`handover_due` returns nothing unless `auto_handover=on` (**off by default**, needs `handover=on`). It also leaves alone:
+`handover_due` returns nothing unless `auto_handover=on` (the default, off with `handover=off`). It also leaves alone:
 
 - read-only members and consultants;
 - a paused run or member, one held for a milestone or for checks, one that used its budget;
@@ -149,7 +149,7 @@ Its context is re-read at every turn, so a wake must need a decision. `wakes_coo
 | `accept` | coordinator | who accepts a passed candidate: `user`, `coordinator`, `preapproved` |
 | `close` | user | who closes the run |
 | `handover` | on | write a handover record on replacement |
-| `auto_handover` | off | the engine replaces members by itself |
+| `auto_handover` | on | the engine replaces members by itself |
 | `context_cap` | unset | a context limit for non-verifiers, on the user's word |
 | `milestone_compact`, `compact_at` | off, unset | compacting the coordinator's conversation |
 
