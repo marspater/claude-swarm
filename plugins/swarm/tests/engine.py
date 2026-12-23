@@ -3,7 +3,7 @@
 A test calls the board hundreds of times, and a fresh interpreter for each call was most of the suite's time. The
 command's `main(argv)` keeps no state between calls, so one imported copy answers them all. A call from any thread
 but the main one stays a real process: those tests are about two commands at once, and output is captured per
-process, not per thread. `SWARM_TEST_PROCESSES=1` makes every call a real process, as CI does. verify.py runs here the
+process, not per thread. `SWARM_TEST_PROCESSES=1` makes every call a real process, as CI does, save those inside `patched`. verify.py runs here the
 same way: its imports cost more than half of a short command.
 """
 from __future__ import annotations

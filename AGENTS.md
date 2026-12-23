@@ -38,7 +38,7 @@ Use `/swarm-python` for the board, verifier, locks, persisted state, and engine 
 - **Tests, contracts & manifests**
   - `tests/check.py`: change-aware check selector and runner (`RULES` maps paths to checks).
   - `tests/parity.json`: cross-language contract vectors checked by both Python and TypeScript (`targets`, `quoted`, `question`, `kind`, `actions`, `effort`, `defaults`, `edges`, `outcomes`, `rulings`, `answers`, `covers`, `context`, `latest`, `kinds`, `report`, `causes`, `decided_actions`, `relayed_actions`, `brief`, `policy`, `accept_policy`, `wakes`, `context_stop`); both sides assert the exact key set and that no block is empty.
-  - `tests/engine.py`: in-process `board.py` and `verify.py` harness for fast local tests (`SWARM_TEST_PROCESSES=1` runs real subprocesses like CI), and `engine.patched`, which patches an engine name in every module that holds it.
+  - `tests/engine.py`: in-process `board.py` and `verify.py` harness for fast local tests (`SWARM_TEST_PROCESSES=1` runs real subprocesses like CI, save inside `engine.patched`), and `engine.patched`, which patches an engine name in every module that holds it.
   - `tests/pyright-baseline.json`: the type errors the engine and its tests already had; `check.py` fails on any other.
   - `tests/test_board.py`, `tests/test_verify.py`: Python engine suites.
   - `hooks/units.test.ts`, `hooks/graph.test.tsx`: pure TS/TSX tests run via Bun (`bunfig.toml` + `hooks/testing-shim.ts`).
