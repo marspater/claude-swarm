@@ -989,6 +989,15 @@ const NOTICE_HOLD_MS = 10_000
 // How long a notice the host dropped waits before it is submitted again: the session was stopped or refuses prompts, and
 // one the user stopped is theirs to restart. The marks `untell` restored make it owed until then.
 const DROP_RETRY_MS = 60_000
+
+/** What the run in DIR still does, said after ENDED's held-back turn end so that it does not read as the run's end; '' when the pane's snapshot shows nothing. */
+async function goesOn($: EngineInterface, dir: string | undefined, ended: string): Promise<string> {
+  const shown = dir === undefined ? undefined : await read($, swarm).catch(() => undefined)
+  if (!shown || shown.dir !== dir || shown.isClosed) return ''
+  const working = shown.members.filter(member => member.role !== COORDINATOR && member.name !== ended && member.status === 'working').length
+  if (working) return ` The run goes on: ${working} still ${working === 1 ? 'works' : 'work'}.`
+  return isChecking(shown) || isGating(shown) ? ' The run goes on: its checks are running, and the coordinator is woken when they end.' : ''
+}
 // The newest post a dropped notice carried: its pause holds those posts, and a post newer than them is news to send.
 let noticeDroppedThrough = 0
 let noticeHold = 0
@@ -7615,7 +7624,7 @@ export const register: Register = on => {
       const trigger = wakesCoordinator({ on: 'turn-end', status, handback, policy: turnPolicy })
       if (trigger === null) {
         if (activeDir) logEvent($, activeDir, 'turn-end', { ...handing, outcome: 'dropped: wake_on_turn_end=off', dropped: true, ...(mirrored?.kept && { kept: mirrored.kept }) })
-        return dropped({ drop: "Swarm: a member's turn ended; the board holds what it left." })
+        return dropped({ drop: `Swarm: a member's turn ended; the board holds what it left.${await goesOn($, activeDir, handing.member)}` })
       }
       // `quiet` is the hooks' own finding that others still work and the words ask nothing: they are on the board or
       // in the file, read with the next wake. Passed on, each cost a coordinator turn that did nothing (39k, 2026-12-07).

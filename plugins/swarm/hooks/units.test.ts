@@ -3,7 +3,7 @@ import { withinLimit } from './pace'
 import { leadItems, standingOf } from './lease'
 import { expect, test } from 'claude-code/testing'
 import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
-import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneBoundary, Policy, Post } from '../types'
+import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneBoundary, Policy, Post, Swarm } from '../types'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { drawGraph, edgesOf, isBroadcast } from './graph'
@@ -12,7 +12,8 @@ import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
-import { beehivePalette, detailIconOf, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
+import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
+import { shortcutBadge } from './view'
 import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, contextStop, availableToAct, failOwned, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
@@ -2996,6 +2997,24 @@ test('verify.py checks is read in every spelling an agent may type it, and nothi
   expect(runsBoardApprove('A=approve; python3 /p/board.py /p/.swarm/r $A close')).toBe(true)
   expect(runsBoardApprove('python3 /p/board.py /p/.swarm/r status')).toBe(false)
 })
+
+// A run whose members all stopped while its candidate's checks run is working: with no word for it the shortcut went
+// blank and the emblem idle, and the run read as finished (seen 2026-12-23).
+for (const [name, fields, text, emblem] of [
+  ['a member works', { members: [{ status: 'working' }] }, '1 working', 'working'],
+  ['checks queued, nobody works', { check: { candidate: 'c1', token: 't1', state: 'queued' } }, 'checks running', 'working'],
+  ['checks running, nobody works', { check: { candidate: 'c1', token: 't1', state: 'running' } }, 'checks running', 'working'],
+  ['a READY gate open, nobody works', { gates: [{ member: 'w', seq: 1 }] }, 'checks running', 'working'],
+  ['checks green, nobody works', { check: { candidate: 'c1', token: 't1', state: 'green' } }, '', 'idle'],
+  ['checks running on a paused run', { isPaused: true, check: { candidate: 'c1', token: 't1', state: 'running' } }, 'paused', 'paused'],
+  ['checks running on a closed run', { isClosed: true, check: { candidate: 'c1', token: 't1', state: 'running' } }, '', 'closed'],
+] as const) {
+  test(`the shortcut and the emblem say what a run does: ${name}`, () => {
+    // Cast: the badge and the emblem read only these fields of a run's snapshot.
+    const shown = { dir: '/p/.swarm/r', isClosed: false, isPaused: false, members: [], attention: [], ...fields } as unknown as Swarm
+    expect([shortcutBadge(shown).text, emblemStateOf(shown)]).toEqual([text, emblem])
+  })
+}
 
 test('a candidate\'s check is kept in its own shape, and its words for the pane come from its fields', () => {
   const raw = { candidate: 'c1', token: 't1', state: 'running', queued: 100, started: 160, finished: null, reason: null, class: null, tries: 1 }

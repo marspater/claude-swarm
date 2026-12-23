@@ -743,10 +743,11 @@ test('M2: wake_on_turn_end=off drops routine task-notification and passes peer h
     { agent: 'coordinator', to: ['parser'], text: '@parser BRIEF', ask: false },
     { agent: 'parser', to: ['coordinator'], text: 'READY\ndone', ask: false, kind: 'ready' },
   ]
+  let check: Record<string, unknown> | null = null
   const { seen, answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state) })
   on('tool.call', () => ({ result: {} }))
   on('process.run', (_, e) => {
-    if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {}, policy: newPolicy, quiet: null }))
+    if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {}, policy: newPolicy, quiet: null, check }))
     // a hand-back's words go on the board as a post: the board says which
     return answer(e.argv[3] === 'post' ? (board(e), 'posted #3 -> @coordinator') : board(e))
   })
@@ -768,7 +769,21 @@ test('M2: wake_on_turn_end=off drops routine task-notification and passes peer h
     text: '<task-notification><task-id>a1</task-id><status>completed</status></task-notification>',
     origin: { kind: 'task-notification' }, wait: false,
   })
-  expect(dropped.drop).toBeDefined()
+  expect(dropped.drop).toBe("Swarm: a member's turn ended; the board holds what it left.")
+
+  // The same turn end while the candidate's checks run says the run goes on: held back with nothing more, it read as
+  // the run's end (seen 2026-12-23).
+  check = { ...CHECKED, state: 'running', queued: 1, started: 2, finished: null, reason: null, class: null, tries: 1 }
+  list.push({ agent: 'coordinator', to: [], text: 'note', ask: false })
+  await clock.advance(2000)
+  const checking = await $.prompt.submit({
+    text: '<task-notification><task-id>a1</task-id><status>completed</status></task-notification>',
+    origin: { kind: 'task-notification' }, wait: false,
+  })
+  expect(checking.drop).toBe("Swarm: a member's turn ended; the board holds what it left. The run goes on: its checks are running, and the coordinator is woken when they end.")
+  check = null
+  list.push({ agent: 'coordinator', to: [], text: 'note 2', ask: false })
+  await clock.advance(2000)
 
   // Peer hand-back whose words become a HAND-BACK post -> passes, wake trigger member
   await $.turn.start({ text: '', turnId: 'p2', agentId: 'a1' } as never)
