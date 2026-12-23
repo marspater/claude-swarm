@@ -76,7 +76,8 @@ def _empty_repository() -> str:
     atexit.register(shutil.rmtree, folder, ignore_errors=True)
     for args in (("init", "-q", "-b", "main"), ("config", "user.name", "Test"), ("config", "user.email", "test@example.com"),
                  ("config", "commit.gpgsign", "false")):
-        subprocess.run(["git", "-C", folder, *args], check=True, capture_output=True, env=git_env())
+        # The harness runs its own fixed git arguments, with no shell, on the git the suite itself runs under.
+        subprocess.run(["git", "-C", folder, *args], check=True, capture_output=True, env=git_env())  # nosec B603 B607
     for sample in os.scandir(os.path.join(folder, ".git", "hooks")):
         os.unlink(sample.path)
     return os.path.join(folder, ".git")
@@ -92,7 +93,8 @@ def folder(test: "unittest.TestCase") -> str:
 def git_in(path: "str | os.PathLike[str]") -> "Callable[..., str]":
     """`git` in the folder PATH, or the one its `cwd` names: it returns what the command printed."""
     def git(*args: str, cwd: "str | os.PathLike[str]" = path) -> str:
-        return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True, env=git_env()).stdout.strip()
+        # A test passes its own git arguments for its own temporary repository, with no shell.
+        return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True, env=git_env()).stdout.strip()  # nosec B603 B607
     return git
 
 
@@ -156,7 +158,8 @@ def _command(script: str, args: "Sequence[str]", stdin: "Optional[str]", main: "
     """SCRIPT with ARGS and STDIN: in this process by MAIN, its errors under NAME, or as a process of its OWN."""
     asked = os.environ.get("SWARM_TEST_PROCESSES") and not _patches
     if own or asked or threading.current_thread() is not threading.main_thread():
-        done = subprocess.run([sys.executable, script, *args], input=stdin, capture_output=True, text=True)
+        # This interpreter on one of the repository's scripts, with a test's arguments and no shell.
+        done = subprocess.run([sys.executable, script, *args], input=stdin, capture_output=True, text=True)  # nosec B603
         return done.returncode, done.stdout, done.stderr
     # Streams with a byte buffer under them, as a process has: `tail` writes its bytes to sys.stdout.buffer.
     out, err = (io.TextIOWrapper(io.BytesIO(), encoding="utf-8", newline="", write_through=True) for _ in range(2))
