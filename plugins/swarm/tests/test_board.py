@@ -12900,7 +12900,9 @@ class FreshVerifier(unittest.TestCase):
     def test_the_plan_sends_a_successor_the_command_with_no_turn_of_the_coordinators(self):
         d, cand = self._planned()
         started = []
-        with engine.patched("spawn_dispatch", started.append):
+        # The patch reaches only a call made in this process, so CI's SWARM_TEST_PROCESSES is put aside for these.
+        with engine.patched("spawn_dispatch", started.append), mock.patch.dict(os.environ):
+            os.environ.pop("SWARM_TEST_PROCESSES", None)
             verdict(d, "v", "blocked", candidate=cand, note="no boot")
             assert started == [d], started
             # Until the command is there nobody starts the successor, and nobody is asked to run anything.
