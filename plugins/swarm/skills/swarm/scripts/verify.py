@@ -27,7 +27,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import COORDINATOR, FAILING, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, planned, private, readiness, route_of, save, shown, successor, withdrawn_in, writes
+from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, planned, private, readiness, route_of, save, shown, successor, withdrawn_in, writes
 
 RUN_CLOSED = "the run is closed"
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
@@ -74,17 +74,25 @@ def not_source(found: "tuple[Path, list[bytes]]", run_data: "list[bytes] | None"
     return [run_data or own, *linked_worktrees(root, deadline=deadline)]
 
 
+def new_sources(root: "Path | str", skip: "list[list[bytes]]", index: "str | None" = None) -> "list[bytes]":
+    """The untracked files of ROOT's checkout that are source: outside SKIP (what `not_source` returns), and none that
+    is a check's recorded output (`set_aside`)."""
+    names = [name for name in git(root, "ls-files", "-z", "--others", "--exclude-standard", index=index).split(b"\0")
+             if name and not in_worktree(name, skip)]
+    aside = set_aside(root, names)
+    return [name for name in names if name not in aside]
+
+
 def stage_verified(root, skip, index):
     """Stage in INDEX exactly what verification fingerprints: tracked changes and the untracked files the ignore rules
-    let through, outside SKIP (what `not_source` returns). A plain `git add -A` would also stage run data the project's
+    let through, outside SKIP and no check's output (`new_sources`). A plain `git add -A` would also stage run data the project's
     ignore rules let through, and a linked worktree inside the repository as an embedded repository, neither of which
     any check read. `git add -A` with an exclude pathspec fails once that path is ignored, so new files are named one
     by one, as the fingerprint lists them; tracked ones take the exclusion, which `git add -u` never refuses."""
     if git(root, "ls-files", "-z", index=index):  # with nothing tracked, `git add -u` says its pathspec matched nothing
         git(root, "-c", "core.splitIndex=false", "add", "-u", "--", ":/",
             *(":(top,literal,exclude)" + os.fsdecode(b"/".join(path)) for path in skip), index=index)
-    new = [name for name in git(root, "ls-files", "-z", "--others", "--exclude-standard", index=index).split(b"\0")
-           if name and not in_worktree(name, skip)]
+    new = new_sources(root, skip, index)
     if new:
         git(root, "--literal-pathspecs", "-c", "core.splitIndex=false", "add", "--pathspec-from-file=-",
             "--pathspec-file-nul", index=index, data=b"\0".join(new))
@@ -359,9 +367,10 @@ def _links_left(project, rel_prefix, names, link_from):
     return kept, gone
 
 
-def _listed_files(project, rel_prefix, found, nested, skip_untracked, link_from):
+def _listed_files(project, rel_prefix, found, nested, skip_untracked, link_from, besides=()):
     """The source files Git lists in the repository FOUND, with every tracked name's "mode object stage", the
-    submodules' recorded commits, and the --symlink names that are no longer Swarm's link."""
+    submodules' recorded commits, and the --symlink names that are no longer Swarm's link.
+    An untracked file in BESIDES, or recorded as a check's output (`set_aside`), is none of them."""
     root = found[0]
     # Every tracked name with its "mode object stage"; a submodule's mode is 160000 and its object the recorded commit.
     tracked = {name: meta.split() for meta, _, name in (
@@ -372,8 +381,11 @@ def _listed_files(project, rel_prefix, found, nested, skip_untracked, link_from)
     ignored_links, gone = _links_left(project, rel_prefix, skip_untracked, link_from) if skip_untracked and not nested else (set(), [])
     untracked = [
         file for file in git(root, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0")
-        if file and file not in ignored_links
+        if file and file not in ignored_links and file not in besides
     ]
+    if not nested:  # a nested repository's files are all the user's
+        aside = set_aside(root, untracked)
+        untracked = [file for file in untracked if file not in aside]
     files = [file for file in [*tracked, *untracked] if file and not in_worktree(file, skip)]
     return files, tracked, gitlinks, gone
 
@@ -449,7 +461,7 @@ def _into(digest, entry):
 
 
 def source_digest(project, nested=False, seen_roots=None, pointers=False, entries=None, head=None, skip_untracked=(),
-                  link_from=None):
+                  link_from=None, besides=()):
     """Fingerprint the sources. The project's own .swarm folder holds run data and is left out; a folder of that
     name anywhere else, a nested repository's included, is the user's and counts as source.
     With POINTERS, as for an isolated candidate, a clean checked-out submodule stands for its commit, as an empty one
@@ -458,7 +470,8 @@ def source_digest(project, nested=False, seen_roots=None, pointers=False, entrie
     which staging its pointer does not change, and one deinitialised after a pass no longer matches it.
     ENTRIES, when supplied, collects each source entry's fingerprint for comparing candidates.
     SKIP_UNTRACKED names the --symlink links of a candidate's checkout, made from LINK_FROM: one is left out only while
-    it is still that link. One gone or replaced counts, as a file of the checkout's own and as a mark that none is left."""
+    it is still that link. One gone or replaced counts, as a file of the checkout's own and as a mark that none is left.
+    BESIDES names untracked files to fingerprint the sources without, as `git ls-files` names them."""
     resolved_project = project.resolve()
     seen_roots = seen_roots or set()
     if resolved_project in seen_roots:
@@ -471,7 +484,8 @@ def source_digest(project, nested=False, seen_roots=None, pointers=False, entrie
     else:
         root = found[0]
         rel_prefix = resolved_project.relative_to(root.resolve())
-        files, tracked, gitlinks, gone = _listed_files(project, rel_prefix, found, nested, skip_untracked, link_from)
+        files, tracked, gitlinks, gone = _listed_files(project, rel_prefix, found, nested, skip_untracked, link_from,
+                                                         besides)
         # HEAD, when given, stands for the checkout's own: the files as they are, fingerprinted as of another commit.
         head = head or git(root, "rev-parse", "HEAD", optional=True) or b"unborn"
     digest = hashlib.sha256(head + b"\0")
@@ -750,7 +764,8 @@ def is_run_data(name, run_data):
 
 def pending_changes(project: Path, run_data: "list[bytes] | None" = None, codes: bool = False, *,
                     git_index: "str | None" = None, timeout: "float | None" = None) -> "list[Any]":
-    """Paths git reports as changed or untracked, other than Swarm's own run data: the project's .swarm folder, or
+    """Paths git reports as changed or untracked, other than a check's recorded output (`set_aside`) and Swarm's own
+    run data: the project's .swarm folder, or
     RUN_DATA for a checkout whose top folder is not the run's project. With CODES, (XY, path) pairs of git's status.
     TIMEOUT, when given, is the whole read's: its Git calls share it, and GitTimeout says it ran out."""
     # One span for every call: a timeout each would let the read take several times what the caller allowed.
@@ -761,7 +776,7 @@ def pending_changes(project: Path, run_data: "list[bytes] | None" = None, codes:
     skip = not_source(found, run_data, deadline=deadline)
     entries = git(project, "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all",
                   ALL_SUBMODULES, index=git_index, timeout=time_left(deadline)).split(b"\0")
-    pending, index = [], 0
+    listed, index = [], 0
     while index < len(entries):
         entry = entries[index]
         index += 1
@@ -771,9 +786,11 @@ def pending_changes(project: Path, run_data: "list[bytes] | None" = None, codes:
         if any(letter in entry[:2] for letter in (b"R", b"C")):
             paths.append(entries[index])  # the other side of a rename can cross the .swarm boundary
             index += 1
-        pending.extend((entry[:2], path) if codes else path for path in paths
+        listed.extend((entry[:2], path) for path in paths
                        if not in_worktree(path, skip))
-    return pending
+    untracked = [path for code, path in listed if code == b"??"]
+    aside = set_aside(found[0], untracked, deadline=deadline)
+    return [(code, path) if codes else path for code, path in listed if code != b"??" or path not in aside]
 
 
 # Diff hygiene: mechanical checks on what a candidate changes, made at `prepare` so that a candidate with one of these
@@ -1159,11 +1176,13 @@ def caller_issues(root, revisions, excluded, allowed, known=None):
     if grep.returncode not in (0, 1):
         raise ValueError("cannot look for callers of removed symbols: "
                          + (grep.stderr.decode(errors="replace").strip() or "git grep failed"))
+    aside = set() if len(revisions) > 1 else {os.fsdecode(name) for name in set_aside(root, git(
+        root, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0"))}  # a check's output calls nothing
     hits = []
     for hit in grep.stdout.decode(errors="replace").split("\n"):
         name, _, rest = hit.partition("\0")
         number, _, text = rest.partition("\0")
-        if name and number.isdigit():
+        if name and number.isdigit() and name not in aside:
             hits.append((name, number, text))
     def provides(name, symbol):
         """Whether the file a symbol left still gives it to its importers under that name: a Python module that
@@ -1256,8 +1275,7 @@ def hygiene_issues(root, base, commit, reports, skip, removed=None, paths_out=No
     new = {os.fsdecode(name) for name in git(root, "diff", "--no-renames", "--name-only", "--diff-filter=A", "-z", *revisions,
                                              "--", ":/", *excluded).split(b"\0") if name}
     if not commit:  # the checkout's own files: an untracked one is a new file no diff shows
-        new |= {os.fsdecode(name) for name in git(root, "ls-files", "--others", "--exclude-standard", "-z",
-                                                  "--", ":/", *excluded).split(b"\0") if name}
+        new |= {os.fsdecode(name) for name in new_sources(root, skip)}
     # Whitespace only: the file has a change, and it disappears under -w.
     blank = {name for name, (added, deleted) in changed.items() if added + deleted and not sum(unspaced.get(name, (0, 0)))}
     allowed, issues, paths = declared(*reports), [], set(changed) | new
@@ -3041,21 +3059,22 @@ def leftovers_path(project: Path, run: Path) -> Path:
 
 
 def read_leftovers(project: Path, run: Path) -> "dict[str, Any]":
-    """{"left": {path: entry}, "pending": {run: [command]}} as the checkout's record holds it, an empty one when there
-    is none. What cannot be read is refused, never taken as nothing left. Call with the verification lock held."""
+    """{"left": {path: entry}, "pending": {run: [command]}, "output": {path: entry}} as the checkout's record holds it,
+    an empty one when there is none. What cannot be read is refused, never taken as nothing left. Call with the
+    verification lock held."""
     path = leftovers_path(project, run)
     try:
         found = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return {"left": {}, "pending": {}}
+        return {"left": {}, "pending": {}, "output": {}}
     except (OSError, ValueError) as error:  # what it says is unknown: refused, never taken as nothing left
         refuse_leftovers(path, error)
     if not isinstance(found, dict):
         refuse_leftovers(path, "it holds no record")
-    left, pending = found.get("left", {}), found.get("pending", {})
-    if not isinstance(left, dict) or not isinstance(pending, dict):
+    left, pending, output = (found.get(key, {}) for key in ("left", "pending", "output"))
+    if not all(isinstance(entries, dict) for entries in (left, pending, output)):
         refuse_leftovers(path, "its entries are no record")
-    return {"left": left, "pending": pending}
+    return {"left": left, "pending": pending, "output": output}
 
 
 def refuse_leftovers(path: Path, error: object) -> NoReturn:
@@ -3068,10 +3087,63 @@ def write_leftovers(project: Path, run: Path, store: "dict[str, Any]") -> None:
     """Write STORE to the checkout's record (`read_leftovers`) under the verification lock the caller holds, and remove
     the file when nothing is unresolved. A probe that never ended keeps its pending marker here (`plus_pending`)."""
     path = leftovers_path(project, run)
-    if not store["left"] and not store["pending"]:
+    if not store["left"] and not store["pending"] and not store.get("output"):
         path.unlink(missing_ok=True)
         return
     atomic_write(path, json.dumps(store, indent=2))
+
+
+def output_entry(path: Path, budget: LeftBudget) -> "dict[str, Any]":
+    """What PATH, a file a check wrote, holds and is. The time and the inode beside the content: a file of the same
+    bytes that a member writes there later is that member's work."""
+    found = os.lstat(path)
+    return {"digest": left_digest(path, budget), "mode": found.st_mode, "inode": found.st_ino, "mtime_ns": found.st_mtime_ns}
+
+
+def set_aside(root: "Path | str", names: "list[bytes]", *, deadline: "float | None" = None) -> "set[bytes]":
+    """Those of NAMES, untracked files of ROOT's checkout, that are output its record says a candidate's checks wrote
+    (`record_output`), untouched since: no source, so no candidate holds them and no commit takes them. Anything else
+    is source: a file changed since, one that cannot be read, or every one while the record cannot be read. Read
+    without the verification lock, too: the record is replaced whole."""
+    git_dir = git(root, "rev-parse", "--absolute-git-dir", optional=True, timeout=time_left(deadline)) if names else None
+    if not git_dir:
+        return set()
+    try:
+        output = json.loads((Path(os.fsdecode(git_dir.rstrip(b"\n"))) / LEFTOVERS_FILE).read_text(encoding="utf-8"))["output"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return set()
+    budget, aside = LeftBudget(), set()
+    for name in names if isinstance(output, dict) else ():
+        info = output.get(os.fsdecode(name))
+        if not isinstance(info, dict) or info.get("digest") in (None, UNREADABLE):
+            continue
+        with suppress(OSError):
+            now = output_entry(Path(root) / os.fsdecode(name), budget)
+            if all(info.get(key) == value for key, value in now.items()):
+                aside.add(name)
+    return aside
+
+
+def record_output(run: Path, project: Path, candidate: "dict[str, Any]", output: "dict[str, Any]") -> "list[str]":
+    """Add OUTPUT, the files CANDIDATE's checks wrote, to the checkout's record under the verification lock the caller
+    holds, and drop what no longer stands. The names of all that stands of this candidate's, an earlier run of its
+    checks included."""
+    found = repository(project)
+    if found is None:
+        raise ValueError("not a git repository")
+    store = read_leftovers(project, run)
+    by = {"run": str(run), "candidate": candidate["candidate"]}
+    store["output"].update({name: {**entry, **by} for name, entry in output.items()})
+    if not store["output"]:
+        return []
+    write_leftovers(project, run, store)
+    standing = {os.fsdecode(name) for name in set_aside(found[0], [os.fsencode(name) for name in store["output"]])}
+    if set(output) - standing:
+        raise ValueError("%s changed while it was recorded as check output" % shown(min(set(output) - standing)))
+    if len(standing) < len(store["output"]):
+        store["output"] = {name: entry for name, entry in store["output"].items() if name in standing}
+        write_leftovers(project, run, store)
+    return sorted(name for name, entry in store["output"].items() if entry.get("candidate") == candidate["candidate"])
 
 
 def plus_pending(store: "dict[str, Any]", run: "Path | str", command: str) -> None:
@@ -3515,9 +3587,7 @@ def untracked_sources(project):
     found = repository(project)
     if found is None:
         return set()
-    skip = not_source(found)
-    return {name for name in git(found[0], "ls-files", "-z", "--others", "--exclude-standard").split(b"\0")
-            if name and not in_worktree(name, skip)}
+    return set(new_sources(found[0], not_source(found)))
 
 
 def check_timeouts(timeout_arg=None):
@@ -3869,10 +3939,12 @@ def unmark_running(run, token):
         pass
 
 
-def conclude(run, candidate, state, reason, results):
+def conclude(run, candidate, state, reason, results, **found):
     """Record how a run of CANDIDATE's checks ended, under the board's lock: STATE, or for a cause worth one more try
-    on the first, the checks queued again under a fresh token. The exit code: 0, or 4 for queued again."""
+    on the first, the checks queued again under a fresh token. FOUND is what the board's post names: `changed`
+    (`tree_changes`) and `output` (`capped`), each left out when empty. The exit code: 0, or 4 for queued again."""
     check = candidate["check"]
+    check.update({key: value for key, value in found.items() if value})
     if state == "infrastructure" and reason in RETRIED and check.get("tries", 1) < 2:
         check.update(state="queued", tries=2, token=uuid.uuid4().hex, results=[], reason=reason, started=None, finished=None)
     else:
@@ -3884,21 +3956,119 @@ def conclude(run, candidate, state, reason, results):
     return 4 if check["state"] == "queued" else 0
 
 
-def dirty(candidate, untracked_before):
-    """Whether the checks changed what they read: new untracked sources, another commit, or other files."""
+def dirty(candidate, untracked_before, besides=()):
+    """Whether the checks changed what they read: new untracked sources, another commit, or other files. BESIDES names
+    the untracked files a shared candidate's checks wrote, judged apart (`check_output_of`)."""
     work, isolated = Path(candidate["path"]), candidate["mode"] == "isolated"
-    if untracked_sources(work) - untracked_before:
+    if untracked_sources(work) - untracked_before - set(besides):
         return True
     if isolated and git(work, "rev-parse", "HEAD").decode().strip() != candidate["commit"]:
         return True
     symlinks = candidate.get("symlinks") or ()
     if source_digest(work, pointers=isolated, skip_untracked=symlinks,
-                     link_from=candidate.get("project")) != candidate["digest"]:
+                     link_from=candidate.get("project"), besides=besides) != candidate["digest"]:
         return True
     if symlink_digest_changed(candidate):
         return True
     return candidate.get("exact") is not None and source_digest(work, skip_untracked=symlinks,
                                                                 link_from=candidate.get("project")) != candidate["exact"]
+
+
+CHANGED_MOST = 20  # the paths a check's record names of the ones that differ, beside their count
+
+
+def capped(names: "list[str]") -> "dict[str, Any]":
+    """NAMES as a check's record holds them: the first CHANGED_MOST, and how many there are."""
+    return {"paths": names[:CHANGED_MOST], "count": len(names)} if names else {}
+
+
+def tree_changes(run: Path, candidate: "dict[str, Any]", why: "str | None" = None) -> "dict[str, Any]":
+    """What the files of a `dirty` CANDIDATE differ in from the ones it was prepared from, for the board's post
+    (`capped`), with WHY when more is known than the paths say."""
+    try:
+        prepared, now = sources_of(run, candidate), {}
+        if not isinstance(prepared, dict):
+            raise ValueError("the files it was prepared from are not on record")
+        source_digest(Path(candidate["path"]), entries=now, skip_untracked=candidate.get("symlinks") or (),
+                      link_from=candidate.get("project"))
+        names = sorted(name for name in prepared.keys() | now.keys() if prepared.get(name) != now.get(name))
+        if not names and why is None:
+            why = ("the --symlink dependencies changed" if symlink_digest_changed(candidate)
+                   else "no file differs now: the checkout is on another commit, or what changed was put back")
+    except (OSError, ValueError) as error:
+        names, why = [], why or str(error)
+    return {**(capped(names) or {"paths": [], "count": 0}), "why": why}
+
+
+def writers_since(run: Path, token: str) -> "list[str]":
+    """The members that may have written into the checkout while the checks TOKEN names ran: a writer with a `step`
+    line in the run's log after the line that says they started, or one that may be editing now: a step is
+    logged once the model answered, before the tools it called have run. A log without that line, or with one after it that cannot be read, is a ValueError."""
+    entries = None
+    for line in (run / EVENTS_FILE).read_bytes().splitlines():
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line.decode("utf-8"))
+        except ValueError:
+            entry = None
+        if entries is not None:
+            entries.append(entry)
+        elif isinstance(entry, dict) and (entry.get("kind"), entry.get("token"), entry.get("state")) == ("check", token, "running"):
+            entries = []
+    if entries is None:
+        raise ValueError("the run's log does not say when the checks started")
+    if not all(isinstance(entry, dict) for entry in entries):
+        raise ValueError("a line of the run's log cannot be read")
+    state, posts = load(run, repair=False)
+    members = state["members"]
+    # One killed since may have written before it was; an actor the roster does not hold is nobody known to only read.
+    readers = {COORDINATOR, LEAD, *(name for name, member in members.items()
+                                    if not claims(member) and not writes({**member, "killed": None}))}
+    stepped = {str(entry.get("actor")) for entry in entries if entry.get("kind") == "step"} - readers
+    return sorted(stepped | {name for name, member in members.items() if may_be_editing(name, member, posts)})
+
+
+def check_output_of(run: Path, candidate: "dict[str, Any]", created: "set[bytes]", began: int) -> "dict[str, Any]":
+    """{path: its record} of CREATED, the untracked files that are new since the checks started, when each is the
+    checks' own output: a shared candidate's, written while no writer could have. ValueError says why they are not.
+    BEGAN is the file system's own time of the start: a file older than that was there, unseen (an ignore rule gone)."""
+    if candidate["mode"] != "shared":
+        raise ValueError("files the checks write are set aside in a shared checkout only")
+    writers = writers_since(run, candidate["check"]["token"])
+    if writers:
+        raise ValueError("%s may have written there while the checks ran, so a new file is not known to be the checks' own"
+                         % ", ".join("@" + shown(name) for name in writers))
+    found = repository(Path(candidate["path"]))
+    if found is None:
+        raise ValueError("not a git repository")
+    budget, output = LeftBudget(), {}
+    for name in sorted(created):
+        path = found[0] / os.fsdecode(name)
+        entry = output_entry(path, budget)
+        if entry["digest"] in (None, UNREADABLE):
+            raise ValueError("%s cannot be read as check output: no plain file, or more than is read" % shown(name))
+        if os.lstat(path).st_ctime_ns < began:
+            raise ValueError("%s is older than the checks" % shown(name))
+        output[os.fsdecode(name)] = entry
+    return output
+
+
+def judge_tree(run: Path, candidate: "dict[str, Any]", untracked_before: "set[bytes]",
+               began: int) -> "tuple[dict[str, Any] | None, dict[str, Any]]":
+    """(what a `dirty` tree differs in, or None for the candidate as prepared; the files its checks wrote beside it).
+    The candidate's own digest, taken without those files, is what says that nothing else changed."""
+    why = None
+    try:
+        if not dirty(candidate, untracked_before):
+            return None, {}
+        created = untracked_sources(Path(candidate["path"])) - untracked_before
+        output = check_output_of(run, candidate, created, began) if created else {}
+        if output and not dirty(candidate, untracked_before, created):
+            return None, output
+    except (OSError, ValueError) as error:
+        why = str(error)
+    return tree_changes(run, candidate, why), {}
 
 
 def superseded(run, candidate):
@@ -3919,13 +4089,15 @@ def detached_checks(run, project, identifier, token):
             return conclude(run, candidate, "infrastructure", "superseded", [])
         try:
             changed = dirty(candidate, untracked_sources(Path(candidate["path"])))
-        except (OSError, ValueError):
-            changed = True
+            why = None
+        except (OSError, ValueError) as error:
+            changed, why = True, str(error)
         if changed:
-            return conclude(run, candidate, "infrastructure", "dirty", [])
+            return conclude(run, candidate, "infrastructure", "dirty", [], changed=tree_changes(run, candidate, why))
         candidate["check"].update(state="running", started=time.time())
         save_candidate(run, candidate)
         mark_running(run, identifier, token, None)
+        began = os.stat(run / RUNNING_FILE).st_ctime_ns
     check_event(run, candidate)
     untracked_before = untracked_sources(Path(candidate["path"]))
     logs, number, output_dir = attempt_logs(run, candidate)
@@ -3944,16 +4116,18 @@ def detached_checks(run, project, identifier, token):
         same_on_start(run, project, candidate, results, timeout, deadline, output_dir, on_start)
     removed_by_change(results, started_runnable(run, candidate, project), candidate)
     # Before the outcome: checks that changed what they read say nothing of the work, whatever they exited.
-    try:
-        changed = dirty(candidate, untracked_before)
-    except (OSError, ValueError):
-        changed = True
-    cause = "dirty" if changed else None
+    changed, output = judge_tree(run, candidate, untracked_before, began)
     with board_lock(run):
         candidate = checks_in(run, project, identifier, token, "running")
-        if cause is None and superseded(run, candidate):
-            cause = "superseded"
-        return conclude(run, candidate, *outcome(results, cause), results)
+        written = []
+        if changed is None and candidate["mode"] == "shared" and repository(project) is not None:
+            try:
+                written = record_output(run, project, candidate, output)
+            except (OSError, ValueError) as error:
+                if output:  # not on record, they are source: the next candidate would take them
+                    changed = tree_changes(run, candidate, str(error))
+        cause = "dirty" if changed else "superseded" if superseded(run, candidate) else None
+        return conclude(run, candidate, *outcome(results, cause), results, changed=changed, output=capped(written))
 
 
 def lock_waited(run, project, identifier, token):

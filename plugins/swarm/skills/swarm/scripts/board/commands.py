@@ -100,7 +100,7 @@ from .candidate import (
     BUSY, CHECKS_RUNNING, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_PASSED, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX,
     JSON_EXT, LIVE_CHECK, NO_RECOVERY, QUEUED_STALE_S, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
     gate_running_record, gate_waiter_running, gated_ready, held_verifiers, holding, open_gates, queued_check,
-    ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured, stale_candidate_refusal,
+    ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured, stale_candidate_refusal, tree_note,
     stale_pass, start_note, superseded_checks, table_of, verified_pass, void_pass, waiter_running, waiting_verifiers,
     write_table,
 )
@@ -1443,12 +1443,12 @@ def main(argv):
             else:
                 lines = "\n".join(map(result_line, check.get("results") or []))
                 # A rerun of `dirty` checks tests files that changed since: the next candidate is the dispatch's to make.
-                again = ("The files changed since it was prepared (a member went on, or a check wrote into the tree): "
-                         "`board.py %s dispatch` prepares the candidate anew" if check.get("reason") == "dirty"
+                again = ("Put right what does not belong, then `board.py %s dispatch` prepares the candidate anew" if check.get("reason") == "dirty"
                          else "`board.py %s checks` runs them again") % os.path.abspath(d)
                 post = post_message(COORDINATOR, "@coordinator The checks of candidate %s ended %s (%s): not a rejection of "
                                     "anyone's work.%s\n%s." % (
-                                        mark["candidate"], mark["state"], check.get("reason"), "\n" + lines if lines else "",
+                                        mark["candidate"], mark["state"], check.get("reason"),
+                                        ("\n" + lines if lines else "") + tree_note(check),
                                         again), [COORDINATOR], told=False, check=mark)
             posts.append(post)
             if mark["state"] == "green":  # the candidate is this verifier's now: the roster says so for `deliver`
@@ -1460,7 +1460,7 @@ def main(argv):
             verifiers = ([name for name, entry in members.items() if entry.get("role") == "verifier" and not entry.get("killed")]
                          if recipients is None else recipients)
             to = verifiers + ([COORDINATOR] if not verifiers or any(not members[n].get("id") for n in verifiers) else [])
-            lines = "\n".join(map(result_line, table["check"].get("results") or []))
+            lines = "\n".join(map(result_line, table["check"].get("results") or [])) + tree_note(table["check"])
             return post_message(COORDINATOR, "%s CANDIDATE %s (path %s, digest %s): its checks ran detached.\n%s\nThe checks "
                                 "passed: run nothing. Review the diff and the READY reports, then post your verdict." % (
                                     " ".join("@" + name for name in to), mark["candidate"], table.get("path"),
@@ -1495,7 +1495,8 @@ def main(argv):
             text = "@coordinator The checks of candidate %s failed%s, and no one worker's change explains it (%s): %s.\n%s\n" \
                    "Give it to the worker it belongs to, or settle it yourself." % (
                        mark["candidate"], twice, why, ROUTE_WHY[why],
-                       "\n".join(result_line(one) + failure_note(one) + start_note(one) for one in failing))
+                       "\n".join(result_line(one) + failure_note(one) + start_note(one) for one in failing)
+                       + tree_note(table["check"]))
             post = post_message(COORDINATOR, text, [COORDINATOR], told=False, check=mark, route=why)
             event(d, "route", candidate=mark["candidate"], finding=None, to=COORDINATOR, why=why, token=mark["token"])
             return post
@@ -1508,7 +1509,8 @@ def main(argv):
                     "%s: nothing this candidate holds causes them, and no worker's change explains them either. Nothing "
                     "to fix in this candidate: the commit the run started from fails them (logs beside each).\n%s" % (
                         mark["candidate"], twice, str(table.get("base") or "")[:12],
-                        "\n".join(result_line(one) + failure_note(one) + start_note(one) for one in failing)))
+                        "\n".join(result_line(one) + failure_note(one) + start_note(one) for one in failing)
+                        + tree_note(table["check"])))
             post = post_message(COORDINATOR, text, [COORDINATOR], told=False, check=mark, route="failing-before")
             event(d, "route", candidate=mark["candidate"], finding=None, to=COORDINATOR, why="failing-before",
                   token=mark["token"])
@@ -1526,7 +1528,7 @@ def main(argv):
                           first.get("log"), failure_note(first), ", ".join(files))}
             given = {"outcome": "fail", "rejects": [owner], "raised": [raised], "ruled": {},
                      "note": "Found by the candidate's detached checks, not by a verifier: fix it, then answer %s in your "
-                             "next READY." % raised["id"]}
+                             "next READY." % raised["id"] + tree_note(table["check"])}
             text = verdict_text(given, mark["candidate"])
             fields = {"outcome": "fail", "rejects": [owner], "findings": [raised["id"]], "raised": [raised], "rulings": {},
                       "candidate": mark["candidate"], "digest": table.get("digest"), "check": mark, "route": "one-owner"}
