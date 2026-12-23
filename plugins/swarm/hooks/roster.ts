@@ -479,8 +479,8 @@ const MEDIA_READS: ReadonlyMap<string, number> = new Map([
 ])
 /** The most a read of PATH adds to a context when it is not read as text, or undefined. */
 export const mediaRead = (path: string): number | undefined => MEDIA_READS.get(path.slice(path.lastIndexOf('.') + 1).toLowerCase())
-/** The tokens BYTES of text add to a context; a count that is none reads as unknown. */
-export const readTokens = (bytes: number): number => Number.isFinite(bytes) && bytes >= 0 ? Math.ceil(bytes / BYTES_PER_TOKEN) : UNKNOWN_READ
+/** The tokens BYTES of text add to a context, or undefined for a count that is none. */
+export const readTokens = (bytes: number | undefined): number | undefined => bytes !== undefined && Number.isFinite(bytes) && bytes >= 0 ? Math.ceil(bytes / BYTES_PER_TOKEN) : undefined
 /** What one model step read to answer: the context its member holds now. */
 export const heldAt = (spent: { input_tokens?: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number } | undefined) =>
   positive(spent?.input_tokens) + positive(spent?.cache_creation_input_tokens) + positive(spent?.cache_read_input_tokens)

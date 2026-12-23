@@ -155,7 +155,10 @@ test('spend guards: a read-only member past the context ceiling may only report,
     '/project/.swarm/tasks/linked.ts': '/project/src/linked.ts',
     '/data/runs/tasks/linked.ts': '/project/src/linked.ts',
   }
-  on('fs.stat', (_, e) => symlinks[e.path] ? { value: { realPath: symlinks[e.path] } as never } : { deny: 'unavailable' })
+  on('fs.stat', (_, e) => {
+    if (e.path === '/project/src/a.ts') return { value: { size: 1, mtimeMs: 1 } as never }
+    return symlinks[e.path] ? { value: { realPath: symlinks[e.path] } as never } : { deny: 'unavailable' }
+  })
   const { seen, answer, board } = owning(on, {
     board: () => posts({ agent: 'coordinator', to: ['scout', 'builder'], text: '@scout @builder BRIEF' },
       ...(ready ? [{ agent: 'scout', to: ['coordinator'], text: ready, kind: 'ready' }] : []),
@@ -1043,9 +1046,11 @@ test('spend guards: a read that would take a member past its stop is refused bef
   const clock = mock.clock(on)
   await drives($)
   await clock.advance(2000)
-  const reads = async (agentId: string, ...calls: (readonly [file: string, slice?: { limit?: number; offset?: number }])[]) =>
+  const reads = async (agentId: string, ...calls: (readonly [file: string, slice?: { limit?: number; offset?: number; allow_large?: boolean }])[]) =>
     (await Promise.all(calls.map(([file, slice]) => toolCall($, { tool: 'Read', file_path: `/project/${file}`, ...slice, agentId } as ToolInput)))).map(result => result.deny)
   const refused = expect.stringContaining('This read does not fit, so nothing was read')
+  // a slice of it would be refused the same way, so none is advised
+  const unsized = expect.stringMatching(/^The size of this file could not be read, so nothing was read: (?!.*slice).*Check the path, or report with ready/)
 
   const rows: { name: string; agentId?: string; holds: number; calls: Parameters<typeof reads>[1][]; expected: unknown[] }[] = [
     { name: 'the third of a batch crosses the stop', holds: 80_000, calls: [['a.ts'], ['b.ts'], ['c.ts']], expected: [undefined, undefined, refused] },
@@ -1056,8 +1061,9 @@ test('spend guards: a read that would take a member past its stop is refused bef
     { name: 'the lines asked for: 125 bytes each, 400 of them 20k tokens', holds: 170_000, calls: [['a.ts', { offset: 601 }], ['a.ts', { limit: 400 }]], expected: [undefined, refused] },
     { name: 'a limit that is no count reads the whole file', holds: 160_000, calls: [['a.ts', { limit: -1 }]], expected: [refused] },
     { name: 'an image counts by its own cap, not its bytes', holds: 190_000, calls: [['shot.png']], expected: [undefined] },
-    { name: 'an unreadable size near the stop', holds: 176_000, calls: [['gone.ts'], ['nosize.ts']], expected: [refused, refused] },
+    { name: 'an unreadable size near the stop', holds: 176_000, calls: [['gone.ts'], ['nosize.ts']], expected: [unsized, unsized] },
     { name: 'an unreadable size far from it', holds: 100_000, calls: [['gone.ts'], ['nosize.ts']], expected: [undefined, undefined] },
+    { name: 'an unreadable size with the host\'s own cap lifted', holds: 30_000, calls: [['gone.ts', { allow_large: true }]], expected: [unsized] },
     { name: 'a writer under no cap', agentId: 'builder-1', holds: 190_000, calls: [['a.ts'], ['long.log'], ['gone.ts']], expected: [undefined, undefined, undefined] },
   ]
   for (const { name, agentId = 'scout-1', holds, calls, expected } of rows) {

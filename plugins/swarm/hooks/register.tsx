@@ -528,20 +528,23 @@ async function readBytes($: EngineInterface, path: string, size: number, limit?:
   // Lines past what the hooks can read: as long as those before them are on average.
   return limit === undefined ? size : Math.min(size, limit * FS_READ_MAX / lines.length)
 }
-type ReadCall = { readonly tool: string; readonly file_path?: unknown; readonly limit?: unknown; readonly offset?: unknown }
-/** The tokens a Read is about to add to its member's context: 0 for any other tool, UNKNOWN_READ where nothing tells. */
-async function readEstimate($: EngineInterface, e: ReadCall): Promise<number> {
-  if (e.tool !== 'Read') return 0
+type ReadCall = { readonly tool: string; readonly file_path?: unknown; readonly limit?: unknown; readonly offset?: unknown; readonly allow_large?: unknown }
+/** The tokens a Read is about to add to its member's context (0 for any other tool), and whether the file's size told them. */
+async function readEstimate($: EngineInterface, e: ReadCall): Promise<{ readonly adds: number; readonly isSized: boolean }> {
+  if (e.tool !== 'Read') return { adds: 0, isSized: true }
   const path = String(e.file_path)
   const media = mediaRead(path)
-  let bytes: number
+  let bytes: number | undefined
   try {
     const { size } = await $.fs.stat(path)
     bytes = media === undefined ? await readBytes($, path, size, lineCount(e.limit), lineCount(e.offset)) : size
   } catch {
-    return UNKNOWN_READ
+    // Unknown, as a size the host leaves out is.
   }
-  return Math.min(media ?? Infinity, readTokens(bytes))
+  const tokens = readTokens(bytes)
+  // `allow_large` lifts the host's own cap on a read, so one of unknown size has no bound.
+  if (tokens === undefined) return { adds: e.allow_large ? Infinity : UNKNOWN_READ, isSized: false }
+  return { adds: Math.min(media ?? Infinity, tokens), isSized: true }
 }
 const READ_UNCHECKED = 'Swarm could not check whether this read fits in your context, so nothing was read. Try it once more; if it is refused again, report this sentence to the coordinator.'
 
@@ -554,7 +557,7 @@ async function contextCeiling($: EngineInterface, agentId: string, e: ReadCall, 
   const kind = found[1].profile || found[1].role || 'worker'
   const stop = contextStop(kind, Number(policy?.context_cap) || undefined)
   if (stop === undefined) return undefined
-  const adds = await readEstimate($, e)
+  const { adds, isSized } = await readEstimate($, e)
   // Nothing below waits: of a step's parallel reads, each is judged with those let through before it.
   // The hooks' own measure, or after a restart the board's: a resumed member is stopped at its first call, not its second.
   const held = Math.max(heldBy.get(agentId) ?? 0, Number(found[1].held) || 0)
@@ -563,7 +566,9 @@ async function contextCeiling($: EngineInterface, agentId: string, e: ReadCall, 
     const reads = readsBy.get(agentId) ?? 0
     if (adds && held + reads + adds > stop) {
       const report = isVerifier ? 'give your verdict, saying in text what you did not reach' : 'report with ready, listing in uncovered what you did not reach'
-      return `This read does not fit, so nothing was read: it would add about ${compact(adds)} tokens to the ${compact(held + reads)} you hold with this step's other reads, past your stop of ${compact(stop)}. Read a slice with limit, or ${report}.`
+      const holds = `the ${compact(held + reads)} you hold with this step's other reads, past your stop of ${compact(stop)}`
+      if (!isSized) return `The size of this file could not be read, so nothing was read: it could take you from ${holds}. Check the path, or ${report}.`
+      return `This read does not fit, so nothing was read: it would add about ${compact(adds)} tokens to ${holds}. Read a slice with limit, or ${report}.`
     }
     if (adds) readsBy.set(agentId, reads + adds)
     return undefined
