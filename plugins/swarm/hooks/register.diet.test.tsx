@@ -5,7 +5,7 @@ import { gate, OWNED, owning, posts, settle, toolCall, type Draft } from './regi
 // the team, every peek ends with the `next:` line board.py's attention block ends with, and COMPACT stands in for the
 // session's own compaction call.
 function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; window?: number; messages?: () => number | undefined; grown?: () => number; quiet?: boolean; agents?: string; compact?: () => void; usageHold?: () => Promise<void> | undefined } = {}) {
-  const state: { title: string; closed?: boolean; policy?: { compact_at?: string }; members: {
+  const state: { title: string; closed?: boolean; policy?: { compact_at?: string; coordinator?: 'agent' | 'session' }; members: {
     coordinator: { role: string; last_read_seq: number }
     inv1: { role: string; profile: string; id: string; last_read_seq: number }
   } } = { title: 'Diet swarm', members: {
@@ -240,6 +240,21 @@ test('the long-conversation note comes before the compaction floor, never at or 
   await run.clock.advance(2000)
   expect(run.stages.filter(one => one.stage === 'owed')).toEqual([])
   expect(run.compactions).toEqual([])
+})
+
+// A new run gets a coordinator agent by default: the conversation that made it is told to lead it, and is promised no
+// compaction, since the board's traffic goes to the agent.
+test('a run made with a coordinator agent tells its maker to lead it, and one kept in the conversation does not', async ($, on) => {
+  const run = dietRun(on, { tokens: 99_999 })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  const init = () => toolCall($, { tool: 'Bash', command: `python3 /p/board.py /project/.swarm init "Diet swarm"` })
+  run.state.policy = { coordinator: 'agent' }
+  const led = (await init()).context?.join(' ') ?? ''
+  expect(led).toContain('You lead it: Read ')
+  expect(led).toContain('/skills/swarm/references/leading.md now')
+  expect(led).not.toContain('already holds about')
+  run.state.policy = { coordinator: 'session' }
+  expect((await init()).context?.join(' ')).not.toContain('You lead it')
 })
 
 test('the long-conversation note follows the threshold the compaction uses, a narrow window included', async ($, on) => {

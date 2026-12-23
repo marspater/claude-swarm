@@ -1731,6 +1731,11 @@ async function initNotes($: EngineInterface, dir?: string): Promise<string[]> {
   if (/^gitdir:.*\/worktrees\//.test(link.trim())) {
     notes.push(`Swarm: This conversation runs in a Git worktree of its own (${cwd}). The app can refuse a member's file edits outside that folder, and a member started with isolation: "worktree" works outside it. Before you start a writer with worktree isolation, tell the user: either the writers share this folder with owners that do not overlap, or the run is started from a conversation on the main checkout.`)
   }
+  // A new run gets a coordinator agent by default: the conversation that made it is told so here too, in case it made
+  // the run without reading how to lead one.
+  if (made.coordinator === 'agent') {
+    notes.push(`Swarm: This run has a coordinator agent (the default; coordinator=session at init keeps the run in this conversation). You lead it: Read ${$.plugin.root}/skills/swarm/references/leading.md now, post the charter and start the coordinator with Agent. Register and brief no member yourself.`)
+  }
   // A run an agent coordinates sends the board's traffic there: its leader is woken for the user's own matters, and is not compacted.
   if (made.coordinator !== 'agent' && held >= Math.floor(least * LONG_SHARE)) {
     notes.push(`Swarm: This conversation already holds about ${compact(held)} tokens, and each time you are woken during the run all of them are read again. Swarm compacts it by itself at the end of one of your turns or at an idle poll, once every member has its own brief on the board and the context reaches the compaction threshold (${compact(least)} tokens: 75% of this model's window when that is lower, or the run's own compact_at), so write every brief now, from all you know: put in each one everything its member needs, because after the compaction the board is your memory. Post the briefs first (a brief starts nobody), then start the team in that same turn and name every question still open in that turn's message: the compaction comes while the team works, and its summary keeps what the message asks. Tell the user in one line that this happens.`)

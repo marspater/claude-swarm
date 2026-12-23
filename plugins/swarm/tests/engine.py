@@ -112,12 +112,12 @@ def repository(path: "str | os.PathLike[str]", files: "Optional[Mapping[str, str
     return git
 
 
-def names_close(init_args: "Sequence[str]") -> bool:
-    """Whether INIT_ARGS end in a `close=` policy token, read as `init_args` in board.py reads them: only trailing
+def names_policy(init_args: "Sequence[str]", key: str) -> bool:
+    """Whether INIT_ARGS end in a `KEY=` policy token, read as `init_args` in board.py reads them: only trailing
     tokens are policy, so `close=` inside the title is the title's."""
     tail, title = board_module().POLICY_TAIL, " ".join(init_args).rstrip()
     while (match := tail.search(title)):
-        if match[1] == "close":
+        if match[1] == key:
             return True
         title = title[:match.start()].rstrip()
     return False
@@ -131,8 +131,10 @@ def asking(args: "Sequence[object]") -> "List[str]":
     if args[1:2] in (["post"], ["ready"], ["revise"]) and not {"--ask", "--no-ask"} & set(args):
         args.append("--no-ask")
     # A new run is the user's to close (`close=user`): a test that is not about who closes lets the coordinator.
-    if args[1:2] == ["init"] and not names_close(args[2:]):
-        args.append("close=coordinator")
+    # It also gets a coordinator agent (`coordinator=agent`): a test that is not about leading a run coordinates it itself.
+    if args[1:2] == ["init"]:
+        args.extend(token for key, token in (("close", "close=coordinator"), ("coordinator", "coordinator=session"))
+                    if not names_policy(args[2:], key))
     return args
 
 

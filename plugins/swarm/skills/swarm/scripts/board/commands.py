@@ -492,6 +492,9 @@ def prune(root, args):
     print("%sremove %d worktree(s) and archive %d run(s)" % (would, removed, archived))
 
 
+NEW_RUN_COORDINATOR = "agent"
+
+
 def init_args(args):
     """(title, policy, envelope) from init's arguments: trailing policy tokens leave the title, last value per key wins.
     A budget_envelope= leaves it the same way, and is taken once: of two figures the user named one."""
@@ -517,6 +520,9 @@ def init_args(args):
         found.setdefault(key, val)
         title = title[:match.start()].rstrip()
     policy = {key: found.get(key, default) for key, (_allowed, default) in POLICY.items() if key != "context_cap"}
+    # A new run gets a coordinator agent unless its init says `coordinator=session`. POLICY keeps `session` for a roster
+    # that names none: a run made before this default, or one written by hand, is not handed to an agent nobody started.
+    policy["coordinator"] = found.get("coordinator", NEW_RUN_COORDINATOR)
     if policy.get("handover") != "on" and "auto_handover" not in found:
         policy["auto_handover"] = "off"  # its default follows the records it needs: only one asked for by name is refused
     if found.get("context_cap"):

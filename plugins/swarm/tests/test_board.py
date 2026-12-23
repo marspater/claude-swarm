@@ -3103,17 +3103,19 @@ class BoardRegressions(unittest.TestCase):
                 assert engine.asking(kind(["d", command, "w"])) == ["d", command, "w", "--no-ask"]
         for given in (["--ask"], ["--no-ask"]):
             assert engine.asking(["d", "post", "w", *given]) == ["d", "post", "w", *given]
-        for other in (["prune", "--days=0"], ["sync"], ["read", "w"], ["close"], ["init", "T close=user"], ["init", "T", "close=preapproved"]):
+        for other in (["prune", "--days=0"], ["sync"], ["read", "w"], ["close"], ["init", "T close=user coordinator=agent"],
+                      ["init", "T", "coordinator=session", "close=preapproved"]):
             assert engine.asking(["d", *other]) == ["d", *other]
-        # a new run is the user's to close: a test that does not say who closes lets the coordinator
-        assert engine.asking(["d", "init", "T"]) == ["d", "init", "T", "close=coordinator"]
+        # a new run is the user's to close and gets a coordinator agent: a test that says neither closes and coordinates it itself
+        assert engine.asking(["d", "init", "T"]) == ["d", "init", "T", "close=coordinator", "coordinator=session"]
+        assert engine.asking(["d", "init", "T", "close=user"]) == ["d", "init", "T", "close=user", "coordinator=session"]
         # only a trailing token is policy, as init reads it: `close=` inside the title leaves the run to the default
         titled = ["d", "init", "Fix close=user later"]
-        assert engine.asking(titled) == [*titled, "close=coordinator"], engine.asking(titled)
+        assert engine.asking(titled) == [*titled, "close=coordinator", "coordinator=session"], engine.asking(titled)
         split = ["d", "init", "Fix", "close=user", "later"]
-        assert engine.asking(split) == [*split, "close=coordinator"], engine.asking(split)
+        assert engine.asking(split) == [*split, "close=coordinator", "coordinator=session"], engine.asking(split)
         tail = ["d", "init", "Fix close=user later", "close=preapproved", "accept=user"]
-        assert engine.asking(tail) == tail, engine.asking(tail)
+        assert engine.asking(tail) == [*tail, "coordinator=session"], engine.asking(tail)
 
     def test_a_post_body_cannot_pass_for_a_post_head_in_any_line_break(self):
         d = self.init_run()
@@ -11848,6 +11850,15 @@ class AgentCoordinator(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             code, _, err = engine.board(os.path.join(temp, ".swarm", "bad"), "init", "Bad", "coordinator=lead")
             assert code and "coordinator" in err, err
+
+    def test_a_new_run_gets_a_coordinator_agent_and_a_roster_that_names_none_reads_as_the_session(self):
+        """The default is init's alone: a run made before it, or a roster written by hand, has no agent anyone started."""
+        import board
+        from board import commands
+        assert commands.init_args(["Lead"])[1]["coordinator"] == "agent"
+        assert commands.init_args(["Lead", "coordinator=session"])[1]["coordinator"] == "session"
+        assert board.policy_of({})["coordinator"] == "session"
+        assert board.policy_of({"policy": {"close": "user"}})["coordinator"] == "session"
 
     def _team(self):
         """An open run with an agent for its coordinator, one started worker, and the two addresses."""
