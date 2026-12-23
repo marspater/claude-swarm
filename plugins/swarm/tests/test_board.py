@@ -6459,6 +6459,17 @@ class PieceHandover(unittest.TestCase):
                 text = last_post(d, brief="w-2")["text"]
                 assert "Build the parser" in text and "work is done" not in text and "Read them before you start" in text, text
 
+    def test_an_investigators_finding_is_no_finished_assignment(self):
+        d = self.crew()
+        run(d, "member", "i", "profile=investigator", "id=i1")
+        run(d, "post", "coordinator", "--no-ask", "--brief=i", "@i Find the leak")
+        run(d, "read", "i")
+        run(d, "ready", "i", "--uncovered=[]", stdin="the cache leaks")
+        assert (last_post(d)["kind"], last_post(d)["uncovered"]) == ("finding", [])  # the coordinator has yet to confirm it
+        run(d, "replace", "i", "i-2")
+        text = last_post(d, brief="i-2")["text"]
+        assert "Find the leak" in text and "work is done" not in text, text
+
     def test_a_member_briefed_again_after_its_ready_hands_on_the_new_brief(self):
         d = self.finished()
         run(d, "post", "coordinator", "--no-ask", "--brief=w", "@w Build the printer")
