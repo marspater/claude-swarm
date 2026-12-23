@@ -8,17 +8,22 @@ one: measured, its time is git's, and running it here saved nothing.
 """
 from __future__ import annotations
 
+import atexit
 import contextlib
+import functools
 import io
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import traceback
-from typing import TYPE_CHECKING, Any, Iterator, List, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 from unittest import mock
 
 if TYPE_CHECKING:
+    import unittest
     import types
 
 SCRIPTS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skills", "swarm", "scripts")
@@ -45,6 +50,55 @@ def patched(name: str, new: object = mock.DEFAULT, **options: Any) -> Iterator[A
         for module in homes[1:]:
             patches.enter_context(mock.patch.object(module, name, value if new is mock.DEFAULT else new))
         yield value
+
+
+def git_env() -> "Dict[str, str]":
+    """The environment without GIT_*, so a fixture's Git reaches its own repository whatever hook runs the tests, save
+    the hermetic global config a runner sets, which keeps the user's hooks and signing out of the fixtures."""
+    return {key: value for key, value in os.environ.items()
+            if not key.startswith("GIT_") or key in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")}
+
+
+@functools.lru_cache(maxsize=None)
+def _empty_repository() -> str:
+    """The `.git` of a repository on main with the tests' author and no commit: made once in a process, since the five
+    Git processes behind it for every fixture were a good part of the suite's time."""
+    folder = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, folder, ignore_errors=True)
+    for args in (("init", "-q", "-b", "main"), ("config", "user.name", "Test"), ("config", "user.email", "test@example.com"),
+                 ("config", "commit.gpgsign", "false")):
+        subprocess.run(["git", "-C", folder, *args], check=True, capture_output=True, env=git_env())
+    for sample in os.scandir(os.path.join(folder, ".git", "hooks")):
+        os.unlink(sample.path)
+    return os.path.join(folder, ".git")
+
+
+def folder(test: "unittest.TestCase") -> str:
+    """A temporary folder, removed after the cleanups TEST adds later: those run first, while what they stop still has it."""
+    made = tempfile.TemporaryDirectory()
+    test.addCleanup(made.cleanup)
+    return made.name
+
+
+def git_in(path: "str | os.PathLike[str]") -> "Callable[..., str]":
+    """`git` in the folder PATH, or the one its `cwd` names: it returns what the command printed."""
+    def git(*args: str, cwd: "str | os.PathLike[str]" = path) -> str:
+        return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True, env=git_env()).stdout.strip()
+    return git
+
+
+def repository(path: "str | os.PathLike[str]", files: "Optional[Mapping[str, str]]" = None) -> "Callable[..., str]":
+    """A new repository in the folder PATH, made when missing, with one commit that holds FILES ({name: text}; an empty
+    commit when {}): `git` in it."""
+    shutil.copytree(_empty_repository(), os.path.join(path, ".git"))
+    for name, text in ({"file.txt": "v1"} if files is None else files).items():
+        os.makedirs(os.path.dirname(os.path.join(path, name)), exist_ok=True)
+        with open(os.path.join(path, name), "w", encoding="utf-8") as f:
+            f.write(text)
+    git = git_in(path)
+    git("add", ".")
+    git("commit", "-q", "--allow-empty", "-m", "init")
+    return git
 
 
 def names_close(init_args: "Sequence[str]") -> bool:

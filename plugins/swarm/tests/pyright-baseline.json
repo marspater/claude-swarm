@@ -35,9 +35,6 @@
  },
  "tests": {
   "reportArgumentType: Argument of type \"Self@AnalysisGaps\" cannot be assigned to parameter \"self\" of type \"BaselineDiff\" in function \"_test\"": 1,
-  "reportArgumentType: Argument of type \"Self@DetachedChecks\" cannot be assigned to parameter \"self\" of type \"VerifyRegressions\" in function \"_init_git\"": 3,
-  "reportArgumentType: Argument of type \"Self@GateChecks\" cannot be assigned to parameter \"self\" of type \"VerifyRegressions\" in function \"_init_git\"": 2,
-  "reportArgumentType: Argument of type \"Self@M2AcceptClosePolicy\" cannot be assigned to parameter \"self\" of type \"VerifyRegressions\" in function \"_init_git\"": 2,
   "reportArgumentType: Argument of type \"bytes | None\" cannot be assigned to parameter \"filename\" of type \"StrOrBytesPath\" in function \"fsdecode\"": 1,
   "reportArgumentType: Argument of type \"dict[str, str]\" cannot be assigned to parameter \"changes\" of type \"dict[str, str | None]\" in function \"_hygiene\"": 6,
   "reportArgumentType: Argument of type \"dict[str, str]\" cannot be assigned to parameter \"changes\" of type \"dict[str, str | None]\" in function \"_issues\"": 11,
@@ -73,16 +70,11 @@
   "reportArgumentType: Argument of type \"object\" cannot be assigned to parameter \"opener\" of type \"_Opener | None\" in function \"open\"": 1,
   "reportArgumentType: Argument of type \"str | dict[str, Unknown]\" cannot be assigned to parameter \"name\" of type \"str\" in function \"cold\"": 1,
   "reportArgumentType: Argument of type \"tuple[Path, list[bytes]] | None\" cannot be assigned to parameter \"found\" of type \"tuple[Path, list[bytes]]\" in function \"not_source\"": 1,
-  "reportAssignmentType: Type \"list[str | Path | Unknown]\" is not assignable to declared type \"(*args: Unknown, ok: bool = True) -> str\"": 1,
-  "reportAssignmentType: Type \"list[str | Path]\" is not assignable to declared type \"(*args: Unknown, ok: bool = True) -> str\"": 2,
-  "reportAssignmentType: Type \"list[str | Path]\" is not assignable to declared type \"(*args: Unknown, text: Unknown | None = None, ok: bool = True) -> str\"": 1,
   "reportCallIssue: No overloads for \"__init__\" match the provided arguments": 5,
   "reportCallIssue: No overloads for \"open\" match the provided arguments": 1,
   "reportCallIssue: No overloads for \"run\" match the provided arguments": 1,
   "reportFunctionMemberAccess: Cannot access attribute \"turns\" for class \"FunctionType\"": 1,
   "reportFunctionMemberAccess: Cannot assign to attribute \"turns\" for class \"FunctionType\"": 1,
-  "reportGeneralTypeIssues: \"(*args: Unknown, ok: bool = True) -> str\" is not iterable": 19,
-  "reportGeneralTypeIssues: \"(*args: Unknown, text: Unknown | None = None, ok: bool = True) -> str\" is not iterable": 7,
   "reportOperatorIssue: Operator \"+\" not supported for types \"Literal['VERIFIED ']\" and \"Any | None\"": 1,
   "reportOperatorIssue: Operator \"in\" not supported for types \"Literal['--raise']\" and \"str | int\"": 1,
   "reportOperatorIssue: Operator \"in\" not supported for types \"Literal['@platform stopped']\" and \"str | int\"": 1,
@@ -93,7 +85,6 @@
   "reportOperatorIssue: Operator \"in\" not supported for types \"Literal['waiting for READY from @late']\" and \"str | Literal[0]\"": 2,
   "reportOperatorIssue: Operator \"in\" not supported for types \"Literal['waiting for READY from @late2']\" and \"str | Literal[0]\"": 1,
   "reportOperatorIssue: Operator \"in\" not supported for types \"str\" and \"str | int\"": 2,
-  "reportOptionalIterable: Object of type \"None\" cannot be used as iterable value": 2,
   "reportOptionalMemberAccess: \"close\" is not a known attribute of \"None\"": 2,
   "reportOptionalMemberAccess: \"flush\" is not a known attribute of \"None\"": 1,
   "reportOptionalMemberAccess: \"get\" is not a known attribute of \"None\"": 1,
@@ -106,7 +97,6 @@
   "reportPossiblyUnboundVariable: \"last\" is possibly unbound": 1,
   "reportPossiblyUnboundVariable: \"orig\" is possibly unbound": 1,
   "reportPossiblyUnboundVariable: \"tok\" is possibly unbound": 1,
-  "reportPossiblyUnboundVariable: \"x1\" is possibly unbound": 1,
-  "reportRedeclaration: Function declaration \"git\" is obscured by a declaration of the same name": 1
+  "reportPossiblyUnboundVariable: \"x1\" is possibly unbound": 1
  }
 }
