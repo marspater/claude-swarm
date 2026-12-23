@@ -430,6 +430,16 @@ export const idleHost = (on: On, ...agents: ReturnType<typeof agent>[]) => {
   on('agent.list', () => ({ value: agents as never }))
   on('tool.call', () => ({ result: {} }))
 }
+/** A roster of MEMBERS under a coordinator that has read up to post READ. */
+export const swarmOf = <TMembers extends Record<string, object>>(members: TMembers, { title = 'Demo swarm', read = 1 } = {}) =>
+  ({ title, members: { coordinator: { role: 'coordinator', last_read_seq: read }, ...members } })
+/** `owning`, with every board command answered as the engine would. */
+export const served = (on: On, files: Parameters<typeof owning>[1]): ReturnType<typeof owning> => {
+  const run = owning(on, files)
+  on('process.run', (_, e) => run.answer(run.board(e)))
+
+  return run
+}
 /** A session's plainest host: every command and tool registers, and the project is /project. */
 export const projectHost = (on: On): void => {
   on('command.register', (_, spec) => ({ value: { command: spec.name } }))

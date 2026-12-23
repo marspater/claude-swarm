@@ -1,7 +1,7 @@
 import type { McpToolInputs } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import { actsAsAnother } from './guard'
-import { BOARD, EVERY_WAKE, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, agent, drives, idleHost, projectHost, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, ledRun, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, swarmCommand, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
+import { BOARD, EVERY_WAKE, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, ledRun, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, swarmCommand, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
 
 // The run-folder guard reads the run path as the member typed it: what the shell would expand is refused by name, what a
 // quote or an escape makes literal is the folder's own name, and `$PWD` is the session's own folder only while nothing
@@ -39,8 +39,7 @@ test('CR4899284388/4899284396/4899284404: the run-folder guard reads typed paths
 })
 
 test('F5: Show earlier in a member conversation still works after a poll', async ($, on) => {
-  const { answer, board } = owning(on, { board: () => BOARD, roster: () => ROSTER })
-  on('process.run', (_, e) => answer(board(e)))
+  served(on, { board: () => BOARD, roster: () => ROSTER })
   idleHost(on, agent('a1', 'parser'))
   on('ui.view', () => ({ value: { deny: 'no main view here' } }))
   const said = Array.from({ length: 30 }, (_, i) => ({ role: 'assistant', text: `step ${i} ${'word '.repeat(60)}`, toolUses: [] }))
@@ -65,7 +64,7 @@ test('F5: Show earlier in a member conversation still works after a poll', async
 
 test('F6: a run folder that is deleted takes its pause and its retired members with it', async ($, on) => {
   let isGone = false
-  const { answer, board } = owning(on, {
+  served(on, {
     board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }),
     roster: () => {
       if (isGone) throw new Error('ENOENT')
@@ -76,7 +75,6 @@ test('F6: a run folder that is deleted takes its pause and its retired members w
       } })
     },
   })
-  on('process.run', (_, e) => answer(board(e)))
   idleHost(on, agent('a1', 'parser'), agent('a0', 'old'))
   const clock = mock.clock(on)
   await drives($)
@@ -104,8 +102,7 @@ test('F24: the Board filter finds @all and group posts, and a kind is a whole wo
     { agent: 'parser', to: ['coordinator'], text: '@coordinator a note that says `@all` in code' },
     { agent: 'lexer', to: ['lexer'], text: 'a note to self' },
   )
-  const { answer, board } = owning(on, { board: () => lines, roster: () => roster })
-  on('process.run', (_, e) => answer(board(e)))
+  served(on, { board: () => lines, roster: () => roster })
   on('tool.call', () => ({ result: {} }))
   // the coordinator and @parser stand by while @lexer works
   on('agent.list', () => ({ value: [agent('a1', 'parser', 'completed'), agent('a2', 'lexer'), agent('a3', 'verifier', 'running', 'verifier')] as never }))
@@ -137,7 +134,7 @@ test('a run made inside a command substitution takes the place of the closed run
   let pointer = OLD
   let isMaking = false
   let isPointerUnread = false
-  const { seen, answer, board } = owning(on, {
+  const { seen } = served(on, {
     exists: true,
     board: () => posts({ agent: 'coordinator', to: [], text: 'done' }),
     read: path => {
@@ -147,7 +144,6 @@ test('a run made inside a command substitution takes the place of the closed run
     },
     roster: () => JSON.stringify({ title: 'Demo swarm', closed: isClosed, members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }),
   })
-  on('process.run', (_, e) => answer(board(e)))
   on('agent.list', () => ({ value: [] }))
   let printed = ''
   on('tool.call', () => {
@@ -327,18 +323,14 @@ test('the coordinator drives its run through the board tool, and what a typed bo
 })
 
 test('workers, designers and verifiers use the board tool as themselves, within what each may report', async ($, on) => {
-  const state = {
-    title: 'Team',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 0 },
-      alice: { role: 'worker', id: 'alice-1', last_read_seq: 0 },
-      des: { role: 'worker', profile: 'designer', id: 'des-1', last_read_seq: 0 },
-      ver: { role: 'verifier', id: 'ver-1', last_read_seq: 0 },
-      odd: { role: 'worker', profile: 'explorer', writes: '0', id: 'odd-1', last_read_seq: 0 },
-      arch: { role: 'worker', profile: 'architect', writes: '0', id: 'arch-1', last_read_seq: 0 },
-      inv: { role: 'worker', profile: 'investigator', writes: '0', id: 'inv-1', last_read_seq: 0 },
-    },
-  }
+  const state = swarmOf({
+    alice: { role: 'worker', id: 'alice-1', last_read_seq: 0 },
+    des: { role: 'worker', profile: 'designer', id: 'des-1', last_read_seq: 0 },
+    ver: { role: 'verifier', id: 'ver-1', last_read_seq: 0 },
+    odd: { role: 'worker', profile: 'explorer', writes: '0', id: 'odd-1', last_read_seq: 0 },
+    arch: { role: 'worker', profile: 'architect', writes: '0', id: 'arch-1', last_read_seq: 0 },
+    inv: { role: 'worker', profile: 'investigator', writes: '0', id: 'inv-1', last_read_seq: 0 },
+  }, { read: 0 })
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   const ran: { args: string; stdin?: string }[] = []
   // the board's own refusals of the new flags, in its shell words
@@ -562,14 +554,10 @@ test('a milestone that spends its budget stops the members at once, and a pause 
 })
 
 test('a shared-checkout writer is told when HEAD moved during its command, and the coordinator hears with its next call', async ($, on) => {
-  const state = {
-    title: 'Team',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 0 },
-      alice: { role: 'worker', id: 'alice-1', isolated: '0', last_read_seq: 0 },
-      bob: { role: 'worker', id: 'bob-1', isolated: '1', last_read_seq: 0 },
-    },
-  }
+  const state = swarmOf({
+    alice: { role: 'worker', id: 'alice-1', isolated: '0', last_read_seq: 0 },
+    bob: { role: 'worker', id: 'bob-1', isolated: '1', last_read_seq: 0 },
+  }, { read: 0 })
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   let heads: string[] = []
   const reads: string[] = []
@@ -710,14 +698,10 @@ test('a diff that loads after a newer one was asked for does not replace it', as
 // The tests below pin the findings of the second 2026-11-21 scan.
 
 test('S1: a member started after the roster was cached is guarded from its first tool call', async ($, on) => {
-  const state = {
-    title: 'Team',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', paths: 'src/alice', isolated: '0', last_read_seq: 0 } as Record<string, unknown>,
-      bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '0', last_read_seq: 0 } as Record<string, unknown>,
-    },
-  }
+  const state = swarmOf({
+    alice: { role: 'worker', paths: 'src/alice', isolated: '0', last_read_seq: 0 } as Record<string, unknown>,
+    bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '0', last_read_seq: 0 } as Record<string, unknown>,
+  })
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => {
     if (e.argv[3] === 'started') state.members.alice.id = e.argv[5]
@@ -747,15 +731,8 @@ test('S1: a member started after the roster was cached is guarded from its first
 })
 
 test('S2: the commit guard follows escapes, case arms, env options and clustered shell flags', async ($, on) => {
-  const state = {
-    title: 'Guard swarm',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
-    },
-  }
-  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  const state = swarmOf({ alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 } })
+  served(on, { board: () => '', roster: () => JSON.stringify(state) })
   idleHost(on, agent('alice-1', 'alice'))
   const clock = mock.clock(on)
   await drives($)
@@ -782,17 +759,12 @@ test('S2: the commit guard follows escapes, case arms, env options and clustered
 })
 
 test('F3: a command behind rtk reads as the command it runs, and a word rtk keeps for a tool of its own is refused', async ($, on) => {
-  const state = {
-    title: 'Guard swarm',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
-      bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '0', last_read_seq: 1 },
-      cara: { role: 'worker', id: 'cara-1', paths: 'src/cara', isolated: '1', last_read_seq: 1 },
-    },
-  }
-  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  const state = swarmOf({
+    alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
+    bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '0', last_read_seq: 1 },
+    cara: { role: 'worker', id: 'cara-1', paths: 'src/cara', isolated: '1', last_read_seq: 1 },
+  })
+  served(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('agent.list', () => ({ value: ['alice-1', 'bob-1', 'cara-1'].map(id => ({ id, description: `@${id}`, type: 'swarm:worker', status: 'running' })) as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
@@ -830,8 +802,7 @@ test('F3: a command behind rtk reads as the command it runs, and a word rtk keep
 
 test('S3: a member name that is only "@" is refused rather than read as no name', async ($, on) => {
   const state = { title: 'Team', members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, alice: { role: 'worker', id: 'alice-1', last_read_seq: 0 } } }
-  const { seen, answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  const { seen } = served(on, { board: () => '', roster: () => JSON.stringify(state) })
   idleHost(on)
   mock.clock(on)
   await drives($)
@@ -871,14 +842,10 @@ test('S4: a page of the board neither answers nor reminds, and a new run hears n
 })
 
 test('S5: a member pause the coordinator settled is not told to it afterwards', async ($, on) => {
-  const state = {
-    title: 'Team',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 0 },
-      alice: { role: 'worker', id: 'alice-1', last_read_seq: 0 } as Record<string, unknown>,
-      bob: { role: 'worker', id: 'bob-1', last_read_seq: 0 } as Record<string, unknown>,
-    },
-  }
+  const state = swarmOf({
+    alice: { role: 'worker', id: 'alice-1', last_read_seq: 0 } as Record<string, unknown>,
+    bob: { role: 'worker', id: 'bob-1', last_read_seq: 0 } as Record<string, unknown>,
+  }, { title: 'Team', read: 0 })
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   let spender: 'alice' | 'bob' = 'alice'
   on('process.run', (_, e) => {
@@ -1155,8 +1122,7 @@ test('audit: a slow conversation cannot open under a different run', async ($, o
 })
 
 test('audit: the coordinator\'s conversation opens in the pane where this session drives the run, and is not offered where it does not', async ($, on) => {
-  const { seen, answer, board } = owning(on, { board: () => BOARD, roster: () => ROSTER })
-  on('process.run', (_, e) => answer(board(e)))
+  const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER })
   idleHost(on, agent('a1', 'parser'))
   on('ui.view', () => ({ value: { deny: 'no main view here' } }))
   const asked: (string | undefined)[] = []
@@ -1243,8 +1209,7 @@ test('audit: a partial pass is labelled as one, a long recipient list opens, the
   ].map(line => JSON.stringify({ ...line, time: '2026-11-16T14:04:22+0100' })).join('\n') + '\n'
   const state = { title, members: Object.fromEntries([['coordinator', { role: 'coordinator', last_read_seq: 3 }],
     ...names.map(name => [name, { role: name === 'checker' ? 'verifier' : 'worker', last_read_seq: 3 }])]) }
-  const { answer, board } = owning(on, { board: () => lines, roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  served(on, { board: () => lines, roster: () => JSON.stringify(state) })
   idleHost(on)
   const clock = mock.clock(on)
   await drives($)
@@ -1312,8 +1277,7 @@ test('forensic: a shared writer\'s commit is refused through wrappers, functions
     alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
     vera: { role: 'verifier', id: 'vera-1', last_read_seq: 1 },
   } }
-  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }), roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  served(on, { board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }), roster: () => JSON.stringify(state) })
   idleHost(on, agent('alice-1', 'alice'), agent('vera-1', 'vera', 'running', 'verifier'))
   const clock = mock.clock(on)
   await drives($)
@@ -1375,8 +1339,7 @@ for (const seenBy of ['poll', 'turn'] as const) test(`forensic: after the close 
     alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
     zed: { role: 'worker', id: 'zed-1', paths: 'src/zed', isolated: '0', killed: '1', last_read_seq: 1 },
   } }
-  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }), roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  served(on, { board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }), roster: () => JSON.stringify(state) })
   idleHost(on, agent('alice-1', 'alice'), agent('zed-1', 'zed'))
   const clock = mock.clock(on)
   await drives($)
@@ -1570,8 +1533,7 @@ test('review: a slow agent list cannot move the main view to a run the person le
 })
 
 test('review: the main view is moved to the coordinator only for the run this session drives; another run\'s author shows its posts', async ($, on) => {
-  const { seen, answer, board } = owning(on, { board: () => BOARD, roster: () => ROSTER })
-  on('process.run', (_, e) => answer(board(e)))
+  const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER })
   idleHost(on, agent('a1', 'parser'))
   const viewed: unknown[] = []
   on('ui.view', (_, e) => { viewed.push(e); return { value: {} as never } })
@@ -1597,12 +1559,11 @@ test('review: the main view is moved to the coordinator only for the run this se
 test('review: routes listed in place of a graph count only the posts up to the replayed one; the terminal counts them all', async ($, on) => {
   const state = { title: 'Routes', members: { coordinator: { role: 'coordinator', last_read_seq: 3 },
     alice: { role: 'worker', id: 'alice-1', last_read_seq: 3 }, bob: { role: 'worker', id: 'bob-1', last_read_seq: 3 } } }
-  const { answer, board } = owning(on, {
+  served(on, {
     board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }, { agent: 'alice', to: ['bob'], text: '@bob a question' },
       { agent: 'coordinator', to: ['alice'], text: '@alice go on' }),
     roster: () => JSON.stringify(state),
   })
-  on('process.run', (_, e) => answer(board(e)))
   idleHost(on)
   const clock = mock.clock(on)
   await drives($)
@@ -1630,11 +1591,10 @@ test('review: a long route list shows a short page and the rest a press at a tim
   const names = Array.from({ length: 30 }, (_, i) => `w${String(i + 1).padStart(2, '0')}`)
   const state = { title: 'Routes', members: { coordinator: { role: 'coordinator', last_read_seq: 30 },
     ...Object.fromEntries(names.map(name => [name, { role: 'worker', id: `${name}-id`, last_read_seq: 30 }])) } }
-  const { answer, board } = owning(on, {
+  served(on, {
     board: () => posts(...names.map(name => ({ agent: name, to: ['coordinator'], text: '@coordinator a note' }))),
     roster: () => JSON.stringify(state),
   })
-  on('process.run', (_, e) => answer(board(e)))
   idleHost(on)
   const clock = mock.clock(on)
   await drives($)
@@ -1661,8 +1621,7 @@ test('review: a shared writer\'s command is read through the wrappers it knows, 
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
   } }
-  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }), roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  served(on, { board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }), roster: () => JSON.stringify(state) })
   idleHost(on, agent('alice-1', 'alice'))
   const clock = mock.clock(on)
   await drives($)
@@ -1817,8 +1776,7 @@ test('guard: a member\'s board and verify commands are read through cd, env, pyt
     alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '1', last_read_seq: 1 },
     vera: { role: 'verifier', id: 'vera-1', last_read_seq: 1 },
   } }
-  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }), roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  served(on, { board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }), roster: () => JSON.stringify(state) })
   idleHost(on, agent('alice-1', 'alice'), agent('vera-1', 'vera', 'running', 'verifier'))
   const clock = mock.clock(on)
   await drives($)
@@ -1888,8 +1846,7 @@ test('guard: an interpreter\'s options are read with their values, and a program
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '1', last_read_seq: 1 },
   } }
-  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }), roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  served(on, { board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }), roster: () => JSON.stringify(state) })
   idleHost(on, agent('alice-1', 'alice'))
   const clock = mock.clock(on)
   await drives($)
@@ -2182,8 +2139,7 @@ test('a run the coordinator\'s read could not bind is said so in the tool result
 })
 
 test('the run row knows its ends as the pane opens: a step that leads nowhere is text from the first look, with no toast', async ($, on) => {
-  const { seen, answer, board } = owning(on, { board: () => BOARD, roster: () => ROSTER })
-  on('process.run', (_, e) => answer(board(e)))
+  const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER })
   idleHost(on)
   let listed = [{ name: OWNED.split('/').at(-1)!, kind: 'dir' }]
   on('fs.list', () => ({ value: listed as never }))
@@ -2211,8 +2167,7 @@ test('the run row knows its ends as the pane opens: a step that leads nowhere is
 })
 
 test('the run row places the live run through a symlinked project folder, and steps nowhere from a run it cannot place', async ($, on) => {
-  const { seen, answer, board } = owning(on, { board: () => BOARD, roster: () => ROSTER, cwd: () => '/link' })
-  on('process.run', (_, e) => answer(board(e)))
+  const { seen } = served(on, { board: () => BOARD, roster: () => ROSTER, cwd: () => '/link' })
   idleHost(on)
   // /link is a link to the project: the run the board names by its real path is the project's own
   on('fs.stat', (_, e) => e.path === '/link' ? { value: { realPath: '/project' } as never } : { deny: 'unavailable' })
@@ -2239,12 +2194,11 @@ test('the run row places the live run through a symlinked project folder, and st
 })
 
 test('review: a folder whose roster is no roster is no run to step to, and a pane opened again reads the run row anew', async ($, on) => {
-  const { answer, board } = owning(on, {
+  served(on, {
     board: () => BOARD, roster: () => ROSTER,
     // parses, and holds neither a title nor a coordinator: board.py would not read it either
     read: path => path.includes('/broken-') && path.endsWith('/members.json') ? '{"members":{}}' : undefined,
   })
-  on('process.run', (_, e) => answer(board(e)))
   idleHost(on)
   let listed = [{ name: 'broken-20261001-090000', kind: 'dir' }, { name: OWNED.split('/').at(-1)!, kind: 'dir' }]
   on('fs.list', () => ({ value: listed as never }))
@@ -2268,11 +2222,10 @@ test('review: a folder whose roster is no roster is no run to step to, and a pan
 test('the graph says in its alt what it draws, and its routes are listed in words a press away, with no attribute the host ignores', async ($, on) => {
   const state = { title: 'Routes', members: { coordinator: { role: 'coordinator', last_read_seq: 2 },
     alice: { role: 'worker', id: 'alice-1', last_read_seq: 2 }, bob: { role: 'worker', id: 'bob-1', last_read_seq: 2 } } }
-  const { answer, board } = owning(on, {
+  served(on, {
     board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }, { agent: 'alice', to: ['bob'], text: '@bob a question' }),
     roster: () => JSON.stringify(state),
   })
-  on('process.run', (_, e) => answer(board(e)))
   idleHost(on)
   const clock = mock.clock(on)
   await drives($)
@@ -2398,7 +2351,7 @@ test('review: with its pane down, a conversation follows the run it drove until 
   const other = '/project/.swarm/other-20261123-090000'
   const state: Record<string, unknown> = { title: 'Mine', members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }
   const reads: string[] = []
-  const { answer, board } = owning(on, {
+  served(on, {
     board: () => '', roster: () => JSON.stringify(state),
     read: path => {
       reads.push(path)
@@ -2408,7 +2361,6 @@ test('review: with its pane down, a conversation follows the run it drove until 
     },
     exists: true,
   })
-  on('process.run', (_, e) => answer(board(e)))
   idleHost(on)
   const clock = mock.clock(on)
   await drives($)
@@ -2424,13 +2376,12 @@ test('review: with its pane down, a conversation follows the run it drove until 
 test('a closed run stays in the pane, export included, after the coordinator\'s shell moved into another folder', async ($, on) => {
   const state: Record<string, unknown> = { title: 'Mine', members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }
   let cwd = '/project'
-  const { seen, answer, board } = owning(on, {
+  const { seen } = served(on, {
     board: () => '', roster: () => JSON.stringify(state), cwd: () => cwd, root: () => '/project',
     read: path => path === '/project/.swarm/current' ? 'demo-20261116-101010\n' : undefined,
     // the run folder holds no .swarm of its own: a pointer looked up under the shell's folder is not there
     exists: path => !path.startsWith(`${OWNED}/.swarm`),
   })
-  on('process.run', (_, e) => answer(board(e)))
   idleHost(on)
   const clock = mock.clock(on)
   await drives($)
@@ -2515,8 +2466,7 @@ test('a run of the same name under another .swarm is not the project run, and on
   const FOREIGN = `/tmp/y/.swarm/${NAME}`
   const ALIAS = `/alias/.swarm/${NAME}`
   // the project holds a run of that name: its roster reads under /project/.swarm as any other
-  const { seen, answer, board } = owning(on, { board: () => '', roster: () => '{}' })
-  on('process.run', (_, e) => answer(board(e)))
+  const { seen } = served(on, { board: () => '', roster: () => '{}' })
   on('agent.list', () => ({ value: [] }))
   // /alias is a link to the project; nothing else is one
   on('fs.stat', (_, e) => e.path === '/alias' ? { value: { realPath: '/project' } as never } : { deny: 'unavailable' })
@@ -2609,8 +2559,7 @@ test('a resume of the run this conversation already drives takes no other run ov
   const MINE = '/project/.swarm/mine-20261201-101010'
   const RESTING = '/project/.swarm/resting-20261202-101010'
   const NEXT = '/project/.swarm/next-20261203-101010'
-  const { seen, answer, board } = owning(on, { board: () => '', roster: () => '{}' })
-  on('process.run', (_, e) => answer(board(e)))
+  const { seen } = served(on, { board: () => '', roster: () => '{}' })
   idleHost(on)
   on('command.run', () => ({ text: '' }))
   mock.clock(on)
@@ -2636,8 +2585,7 @@ test('a resume of the run this conversation already drives takes no other run ov
 })
 
 test('/swarm-kill with no run driven from this conversation answers so and runs nothing', async ($, on) => {
-  const { seen, answer, board } = owning(on, { board: () => '', roster: () => '{}' })
-  on('process.run', (_, e) => answer(board(e)))
+  const { seen } = served(on, { board: () => '', roster: () => '{}' })
   let ran = 0
   on('command.run', () => { ran++; return { text: '' } })
   mock.clock(on)
@@ -3659,14 +3607,13 @@ test('a removal is checked against the name it removes, never the file a link po
 
 test('a member whose run or roster cannot be read is refused, not passed as an ordinary agent', async ($, on) => {
   const failRoster = true
-  const { answer, board } = owning(on, {
+  served(on, {
     board: () => '',
     roster: () => {
       if (failRoster) throw new Error('EIO')
       return JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator' }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 } } })
     },
   })
-  on('process.run', (_, e) => answer(board(e)))
   on('agent.list', () => ({ value: [
     agent('a1', 'parser'),
     { id: 'x1', description: 'a plain helper', type: 'general-purpose', status: 'running' },
@@ -3688,11 +3635,10 @@ test('A2: a shell cd into the run folder does not move the claim base', async ($
     alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
   } })
   // The coordinator's own `cd .swarm/<run>` moved the shell's folder; the project's stays where the session started.
-  const { answer, board } = owning(on, {
+  served(on, {
     board: () => '', roster: () => roster, cwd: () => OWNED, root: () => '/project',
     exists: path => path === '/project/.git',
   })
-  on('process.run', (_, e) => answer(board(e)))
   idleHost(on, agent('alice-1', 'alice'))
   const clock = mock.clock(on)
   await settle(clock, $)
@@ -3742,14 +3688,10 @@ test('A4: deliver sends nothing to a verifier held for a candidate', async ($, o
 })
 
 test('a successor starts only once its predecessor\'s worktree is known to run nothing', async ($, on) => {
-  const state = {
-    title: 'Handover',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      w: { role: 'worker', id: 'w-1', killed: '1', replaced_by: 'w-2', isolated: '1', last_read_seq: 1 } as Record<string, unknown>,
-      'w-2': { role: 'worker', id: '', last_read_seq: 1 },
-    },
-  }
+  const state = swarmOf({
+    w: { role: 'worker', id: 'w-1', killed: '1', replaced_by: 'w-2', isolated: '1', last_read_seq: 1 } as Record<string, unknown>,
+    'w-2': { role: 'worker', id: '', last_read_seq: 1 },
+  })
   const { answer, board } = owning(on, {
     board: () => posts({ agent: 'coordinator', to: ['w-2'], text: '@w-2 BRIEF', ask: false }),
     roster: () => JSON.stringify(state),

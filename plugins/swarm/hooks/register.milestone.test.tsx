@@ -1,7 +1,7 @@
 import type { McpToolInputs } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import { wakeMessage } from './command'
-import { BOARD, BRIEFED, CHECKED, OWNED, PANE, ROSTER, ROSTER_STATE, agent, drives, idleHost, projectHost, boundaryRun, checkRun, commandCompactionFixture, drivenRun, economyRun, gate, growPast, handBackRun, hostHandBack, lsFiles, owning, plainHandBack, posts, regrow, settle, toolCall, wakeRun, type Draft } from './register.fixtures'
+import { BOARD, BRIEFED, CHECKED, OWNED, PANE, ROSTER, ROSTER_STATE, agent, drives, idleHost, served, swarmOf, projectHost, boundaryRun, checkRun, commandCompactionFixture, drivenRun, economyRun, gate, growPast, handBackRun, hostHandBack, lsFiles, owning, plainHandBack, posts, regrow, settle, toolCall, wakeRun, type Draft } from './register.fixtures'
 
 test('a /compact command whose call returns before its compaction event is settled by that event', async ($, on) => {
   const { usage, stages, asked, raise } = commandCompactionFixture(on, $, () => true)
@@ -42,8 +42,7 @@ test('a member\'s board command whose action is quoted apart is refused before B
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '1', last_read_seq: 1 },
   } }
-  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }), roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  served(on, { board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }), roster: () => JSON.stringify(state) })
   on('agent.list', () => ({ value: [agent('alice-1', 'alice')] as never }))
   const ran: string[] = []
   on('tool.call', (_, e) => {
@@ -144,8 +143,7 @@ test('the user\'s "raise it by 500k" authorises one increment and no total, and 
 test('an envelope takes a figure the user wrote, and lowering or clearing it takes none', async ($, on) => {
   // a run that has spent: one with nothing spent is held to the user's word as the conversation takes it (below)
   const state = { title: 'Demo swarm', limits: { budget: '3000000', budget_envelope: '5000000' }, usage: { tokens: { coordinator: 1 } }, members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }
-  const { seen, answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: [], text: 'started' }), roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  const { seen } = served(on, { board: () => posts({ agent: 'coordinator', to: [], text: 'started' }), roster: () => JSON.stringify(state) })
   idleHost(on)
   const clock = mock.clock(on)
   await settle(clock, $)
@@ -420,7 +418,7 @@ test('a known member is refused its edits and commands while its run\'s roster c
   } }
   // Once the closed roster has been read, the run's folder is gone from under it (as when it is archived).
   let closedReads = 0
-  const { answer, board } = owning(on, {
+  served(on, {
     board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }),
     roster: () => {
       if (state.closed && closedReads++ > 0) throw new Error('ENOENT: the roster cannot be read')
@@ -428,7 +426,6 @@ test('a known member is refused its edits and commands while its run\'s roster c
     },
     exists: true,
   })
-  on('process.run', (_, e) => answer(board(e)))
   on('agent.list', () => ({ value: [agent('alice-1', 'alice')] as never }))
   const ran: string[] = []
   on('tool.call', (_, e) => {
@@ -1651,8 +1648,7 @@ test('briefed members before any start: no spawn or idle wake until one has star
 })
 
 test('a swarm member spawned with isolation remote is refused while worktree starts', async ($, on) => {
-  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator' }, w: { role: 'worker' } } }) })
-  on('process.run', (_, e) => answer(board(e)))
+  served(on, { board: () => '', roster: () => JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator' }, w: { role: 'worker' } } }) })
   on('agent.spawn', () => ({ model: 'sonnet', agentId: 'a1' }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
@@ -1696,8 +1692,7 @@ test('coordinator edits inside the project are refused during an open run and al
 
 test('coordinator edit guard resolves relative paths against session cwd rather than run checkout', async ($, on) => {
   // the shell stands in a subfolder of the project, whose `.swarm` holds the run
-  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator' } } }), cwd: () => '/project/subdir', root: () => '/project' })
-  on('process.run', (_, e) => answer(board(e)))
+  served(on, { board: () => '', roster: () => JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator' } } }), cwd: () => '/project/subdir', root: () => '/project' })
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
   await drives($, OWNED, '/project/subdir')
@@ -1708,13 +1703,7 @@ test('coordinator edit guard resolves relative paths against session cwd rather 
 })
 
 test('member Bash writes outside paths= are refused with --ask --needs hint while caches and /tmp pass', async ($, on) => {
-  const state = {
-    title: 'T',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      w: { role: 'worker', id: 'w1', paths: 'src/owned.ts', last_read_seq: 1 },
-    },
-  }
+  const state = swarmOf({ w: { role: 'worker', id: 'w1', paths: 'src/owned.ts', last_read_seq: 1 } })
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => lsFiles(e.argv) ?? answer(board(e)))
   idleHost(on, agent('w1', 'w'))
@@ -1730,16 +1719,12 @@ test('member Bash writes outside paths= are refused with --ask --needs hint whil
 })
 
 test('member Bash write guard: a cache folder passes neither .swarm/ nor a claim, a failed cd is checked where it leaves the shell, an unread target is refused for every member', async ($, on) => {
-  const state = {
-    title: 'T',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      w: { role: 'worker', id: 'w1', paths: 'src/owned', last_read_seq: 1 },
-      o: { role: 'worker', id: 'o1', paths: 'src/dist', last_read_seq: 1 },
-      p: { role: 'worker', id: 'p1', last_read_seq: 1 },
-      v: { role: 'verifier', id: 'v1', last_read_seq: 1 },
-    },
-  }
+  const state = swarmOf({
+    w: { role: 'worker', id: 'w1', paths: 'src/owned', last_read_seq: 1 },
+    o: { role: 'worker', id: 'o1', paths: 'src/dist', last_read_seq: 1 },
+    p: { role: 'worker', id: 'p1', last_read_seq: 1 },
+    v: { role: 'verifier', id: 'v1', last_read_seq: 1 },
+  }, { title: 'T' })
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => lsFiles(e.argv) ?? answer(board(e)))
   on('agent.list', () => ({ value: ['w', 'o', 'p', 'v'].map(name => ({ id: `${name}1`, description: `@${name}`, type: name === 'v' ? 'swarm:verifier' : 'swarm:worker', status: 'running' })) as never }))
@@ -1780,15 +1765,11 @@ test('member Bash write guard: a cache folder passes neither .swarm/ nor a claim
 })
 
 test('member Bash write guard: a git pathspec with a quoted glob is held to the claims as the folder before the glob', async ($, on) => {
-  const state = {
-    title: 'T',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      w: { role: 'worker', id: 'w1', paths: 'app/blog', last_read_seq: 1 },
-      n: { role: 'worker', id: 'n1', paths: 'app/[id]', last_read_seq: 1 },
-      s: { role: 'worker', id: 's1', paths: 'src', last_read_seq: 1 },
-    },
-  }
+  const state = swarmOf({
+    w: { role: 'worker', id: 'w1', paths: 'app/blog', last_read_seq: 1 },
+    n: { role: 'worker', id: 'n1', paths: 'app/[id]', last_read_seq: 1 },
+    s: { role: 'worker', id: 's1', paths: 'src', last_read_seq: 1 },
+  }, { title: 'T' })
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => lsFiles(e.argv) ?? answer(board(e)))
   on('agent.list', () => ({ value: ['w', 'n', 's'].map(name => ({ id: `${name}1`, description: `@${name}`, type: 'swarm:worker', status: 'running' })) as never }))
@@ -1812,14 +1793,10 @@ test('member Bash write guard: a git pathspec with a quoted glob is held to the 
 })
 
 test('member Bash write guard: a command named only when the line runs is refused for every member, asking for the name spelled out', async ($, on) => {
-  const state = {
-    title: 'T',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      s: { role: 'worker', id: 's1', paths: 'src', last_read_seq: 1 },
-      v: { role: 'verifier', id: 'v1', last_read_seq: 1 },
-    },
-  }
+  const state = swarmOf({
+    s: { role: 'worker', id: 's1', paths: 'src', last_read_seq: 1 },
+    v: { role: 'verifier', id: 'v1', last_read_seq: 1 },
+  }, { title: 'T' })
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('process.run', (_, e) => lsFiles(e.argv) ?? answer(board(e)))
   on('agent.list', () => ({ value: ['s', 'v'].map(name => ({ id: `${name}1`, description: `@${name}`, type: name === 'v' ? 'swarm:verifier' : 'swarm:worker', status: 'running' })) as never }))
@@ -1871,15 +1848,11 @@ for (const [label, env, denial] of [
 }
 
 test('member Bash write guard: a cache-named folder waives nothing for a file Git tracks, or when Git cannot say', async ($, on) => {
-  const state = {
-    title: 'T',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      w: { role: 'worker', id: 'w1', paths: 'src/owned', last_read_seq: 1 },
-      i: { role: 'worker', id: 'i1', paths: 'pkg', isolated: '1', last_read_seq: 1 },
-      v: { role: 'verifier', id: 'v1', last_read_seq: 1 },
-    },
-  }
+  const state = swarmOf({
+    w: { role: 'worker', id: 'w1', paths: 'src/owned', last_read_seq: 1 },
+    i: { role: 'worker', id: 'i1', paths: 'pkg', isolated: '1', last_read_seq: 1 },
+    v: { role: 'verifier', id: 'v1', last_read_seq: 1 },
+  }, { title: 'T' })
   const tracked = ['/project:/project/src/dist/index.ts', '/project/.claude/worktrees/agent-i1:/project/.claude/worktrees/agent-i1/lib/build/x.ts']
   const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state), exists: path => path === '/project/.git' })
   on('process.run', (_, e) => lsFiles(e.argv, tracked, ['/project:/project/broken/build']) ?? answer(board(e)))
@@ -1953,16 +1926,11 @@ test('member Bash write guard: a repository at / that Git failed to read still h
 })
 
 test('member Bash write guard: a write through a folder reaches the files claimed inside it', async ($, on) => {
-  const state = {
-    title: 'T',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      o: { role: 'worker', id: 'o1', paths: 'src/dest/a', last_read_seq: 1 },
-      p: { role: 'worker', id: 'p1', last_read_seq: 1 },
-    },
-  }
-  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  const state = swarmOf({
+    o: { role: 'worker', id: 'o1', paths: 'src/dest/a', last_read_seq: 1 },
+    p: { role: 'worker', id: 'p1', last_read_seq: 1 },
+  })
+  served(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('agent.list', () => ({ value: ['o', 'p'].map(name => ({ id: `${name}1`, description: `@${name}`, type: 'swarm:worker', status: 'running' })) as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
@@ -1986,15 +1954,8 @@ test('member Bash write guard: a write through a folder reaches the files claime
 })
 
 test('isolated member relative Bash writes resolve against its worktree and symlinked /tmp writes into repo are denied', async ($, on) => {
-  const state = {
-    title: 'T',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      bob: { role: 'worker', id: 'bob-1', isolated: '1', paths: 'src/bob', last_read_seq: 1 },
-    },
-  }
-  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  const state = swarmOf({ bob: { role: 'worker', id: 'bob-1', isolated: '1', paths: 'src/bob', last_read_seq: 1 } })
+  served(on, { board: () => '', roster: () => JSON.stringify(state) })
   idleHost(on, agent('bob-1', 'bob'))
   on('fs.stat', (_, e) => e.path === '/tmp/project-link' ? { value: { realPath: '/project' } as never } : { deny: 'unavailable' })
   const clock = mock.clock(on)
@@ -2007,8 +1968,7 @@ test('isolated member relative Bash writes resolve against its worktree and syml
 
 test('member Bash write guard: a $TMPDIR target is resolved, so a link under it into the checkout is refused', async ($, on) => {
   const state = { title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, p: { role: 'worker', id: 'p1', last_read_seq: 1 } } }
-  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  served(on, { board: () => '', roster: () => JSON.stringify(state) })
   idleHost(on, agent('p1', 'p'))
   on('fs.stat', (_, e) => e.path === '/tmp/T/link' ? { value: { realPath: '/project' } as never } : { deny: 'unavailable' })
   mock.env(on, { TMPDIR: '/tmp/T' })
@@ -2025,8 +1985,7 @@ test('member Bash write guard: a copy into a folder that exists writes the file 
     p: { role: 'worker', id: 'p1', last_read_seq: 1, paths: 'src/a.ts,src/mine' },
     q: { role: 'worker', id: 'q1', last_read_seq: 1, paths: 'src/peer' },
   } }
-  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  served(on, { board: () => '', roster: () => JSON.stringify(state) })
   idleHost(on, agent('p1', 'p'))
   let srcKind: string | undefined = 'dir'
   on('fs.stat', (_, e) => {
@@ -2058,8 +2017,7 @@ test('member Bash write guard: a copy into a folder that exists writes the file 
 
 test('member Bash write guard: a tree that holds the run folder is refused like a write into it', async ($, on) => {
   const state = { title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, p: { role: 'worker', id: 'p1', last_read_seq: 1 } } }
-  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  served(on, { board: () => '', roster: () => JSON.stringify(state) })
   idleHost(on, agent('p1', 'p'))
   const clock = mock.clock(on)
   await settle(clock, $)
@@ -2071,16 +2029,11 @@ test('member Bash write guard: a tree that holds the run folder is refused like 
 })
 
 test('member Bash write guard: a worktree folder itself, and the folder of every worktree, are no shared member\'s to write', async ($, on) => {
-  const state = {
-    title: 'T',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      p: { role: 'worker', id: 'p1', last_read_seq: 1 },
-      b: { role: 'worker', id: 'b1', isolated: '1', paths: 'src/bob', last_read_seq: 1 },
-    },
-  }
-  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  const state = swarmOf({
+    p: { role: 'worker', id: 'p1', last_read_seq: 1 },
+    b: { role: 'worker', id: 'b1', isolated: '1', paths: 'src/bob', last_read_seq: 1 },
+  })
+  served(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('agent.list', () => ({ value: ['p', 'b'].map(name => ({ id: `${name}1`, description: `@${name}`, type: 'swarm:worker', status: 'running' })) as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
@@ -2093,16 +2046,9 @@ test('member Bash write guard: a worktree folder itself, and the folder of every
 })
 
 test('isolated member relative Bash writes resolve against its own worktree when the coordinator works in a worktree too', async ($, on) => {
-  const state = {
-    title: 'T',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      bob: { role: 'worker', id: 'bob-1', isolated: '1', paths: 'src/bob', last_read_seq: 1 },
-    },
-  }
+  const state = swarmOf({ bob: { role: 'worker', id: 'bob-1', isolated: '1', paths: 'src/bob', last_read_seq: 1 } }, { title: 'T' })
   // the coordinator's shell stands in its own worktree; the run is the project's
-  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state), cwd: () => '/project/.claude/worktrees/lead', root: () => '/project' })
-  on('process.run', (_, e) => answer(board(e)))
+  served(on, { board: () => '', roster: () => JSON.stringify(state), cwd: () => '/project/.claude/worktrees/lead', root: () => '/project' })
   idleHost(on, agent('bob-1', 'bob'))
   const clock = mock.clock(on)
   await settle(clock, $)
@@ -2381,8 +2327,7 @@ test('forensic #13: boardCallsRan immediately syncs ownedRoster on milestone and
       wb: { role: 'worker', id: 'wb1', paths: 'src/a.ts', last_read_seq: 1 },
     },
   }
-  const { answer, board } = owning(on, { board: () => '', roster: () => JSON.stringify(state) })
-  on('process.run', (_, e) => answer(board(e)))
+  served(on, { board: () => '', roster: () => JSON.stringify(state) })
   on('agent.list', () => ({ value: [agent('wb1', 'wb')] as never }))
   on('tool.call', (_, e) => {
     const cmd = e.tool === 'Bash' ? String(e.command ?? '') : ''

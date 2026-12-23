@@ -1,18 +1,14 @@
 import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { wakeMessage } from './command'
-import { BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, agent, drives, idleHost, projectHost, askRun, auditEngine, carriedRun, compactCommand, demoPane, drivenRun, economyRun, ends, gate, growPast, killCommand, killable, owning, plainHandBack, posts, quietRun, regrow, settle, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
+import { BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, askRun, auditEngine, carriedRun, compactCommand, demoPane, drivenRun, economyRun, ends, gate, growPast, killCommand, killable, owning, plainHandBack, posts, quietRun, regrow, settle, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
 
 test('#5: isolated writer cannot edit main checkout, empty cwd falls back to activeDir, and isUnrecorded resume preserves isolated', async ($, on) => {
   let cwdValue = '/project'
-  const state = {
-    title: 'Isolation swarm',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
-      bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '1', last_read_seq: 1 },
-      ghost: { role: 'worker', paths: 'src/ghost', isolated: '1', last_read_seq: 0 },
-    },
-  }
+  const state = swarmOf({
+    alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
+    bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '1', last_read_seq: 1 },
+    ghost: { role: 'worker', paths: 'src/ghost', isolated: '1', last_read_seq: 0 },
+  })
   const startedArgs: string[][] = []
   const { answer, board } = owning(on, {
     board: () => posts({ agent: 'coordinator', to: ['bob'], text: '@bob BRIEF' }),
@@ -60,13 +56,7 @@ test('#5: isolated writer cannot edit main checkout, empty cwd falls back to act
 })
 
 test('#6: member Bash fails closed on guard error except for safe own-member board.py commands', async ($, on) => {
-  const state = {
-    title: 'Catch guard swarm',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
-    },
-  }
+  const state = swarmOf({ alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 } })
   const { answer, board } = owning(on, {
     board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }),
     roster: () => JSON.stringify(state),
@@ -435,19 +425,14 @@ test('past 150k of its context an investigator is told to send its reads togethe
 
 test('#7: failed agent.list() does not poison strangers for swarm members', async ($, on) => {
   let listFails = true
-  const state = {
-    title: 'List fail swarm',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
-      bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '0', last_read_seq: 1 },
-    },
-  }
-  const { answer, board } = owning(on, {
+  const state = swarmOf({
+    alice: { role: 'worker', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
+    bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '0', last_read_seq: 1 },
+  })
+  served(on, {
     board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }),
     roster: () => JSON.stringify(state),
   })
-  on('process.run', (_, e) => answer(board(e)))
   on('agent.list', () => {
     if (listFails) throw new Error('agent list unavailable')
     return { value: [agent('alice-unrec', 'alice: work')] as never }
@@ -517,15 +502,11 @@ test('#8a & #8c: deleted run stops account retries and concurrent turn.complete 
 })
 
 test('#9: no askStall while all workers unstarted, unmet depends excluded from unaddressed, no duplicate relayNotice', async ($, on) => {
-  const state = {
-    title: 'Stall & relay swarm',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 2 },
-      builder: { role: 'worker', last_read_seq: 0 } as Record<string, unknown>,
-      arch: { role: 'worker', profile: 'architect', depends: 'builder', last_read_seq: 0 },
-      scout: { role: 'worker', profile: 'explorer', last_read_seq: 0 } as Record<string, unknown>,
-    },
-  }
+  const state = swarmOf({
+    builder: { role: 'worker', last_read_seq: 0 } as Record<string, unknown>,
+    arch: { role: 'worker', profile: 'architect', depends: 'builder', last_read_seq: 0 },
+    scout: { role: 'worker', profile: 'explorer', last_read_seq: 0 } as Record<string, unknown>,
+  }, { read: 2 })
   let boardText = posts({ agent: 'coordinator', to: ['builder', 'arch'], text: '@builder @arch BRIEF' })
   let agents: { id: string; description: string; type: string; status: string }[] = []
   let archBlockedOn: string[] = ['builder']
@@ -686,15 +667,11 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   let contextTokens = 10_000
   let boardText = posts({ agent: 'coordinator', to: ['inv1', 'inv2'], text: '@inv1 @inv2 BRIEF' })
   let attentionCalls = 0
-  const state = {
-    title: 'Economy swarm',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
-      inv2: { role: 'worker', profile: 'investigator', id: 'inv2-1', last_read_seq: 1 },
-      impl: { role: 'worker', id: 'impl-1', last_read_seq: 0 } as Record<string, unknown>,
-    },
-  }
+  const state = swarmOf({
+    inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
+    inv2: { role: 'worker', profile: 'investigator', id: 'inv2-1', last_read_seq: 1 },
+    impl: { role: 'worker', id: 'impl-1', last_read_seq: 0 } as Record<string, unknown>,
+  }, { title: 'Economy swarm' })
   const { seen, answer, board } = owning(on, {
     board: () => boardText,
     roster: () => JSON.stringify(state),
@@ -913,19 +890,12 @@ test('CR-3: replaying a turn from a closed/released run after a new run starts d
 test('CR2-4: isolated writer cannot edit main checkout when coordinator runs inside a worktree', async ($, on) => {
   const COORD_WT = '/project/.claude/worktrees/coord'
   const WT_RUN = `${COORD_WT}/.swarm/demo-20261116-101010`
-  const state = {
-    title: 'Coord worktree swarm',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '1', last_read_seq: 1 },
-    },
-  }
-  const { answer, board } = owning(on, {
+  const state = swarmOf({ bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '1', last_read_seq: 1 } })
+  served(on, {
     board: () => posts({ agent: 'coordinator', to: ['bob'], text: '@bob BRIEF' }),
     roster: () => JSON.stringify(state),
     cwd: () => COORD_WT,
   })
-  on('process.run', (_, e) => answer(board(e)))
   idleHost(on, agent('bob-1', 'bob'))
   const clock = mock.clock(on)
   await drives($, WT_RUN, COORD_WT)
@@ -940,21 +910,14 @@ test('CR2-4: isolated writer cannot edit main checkout when coordinator runs ins
 test('CR3-3: linked worktree outside .claude/worktrees still blocks isolated writer from main checkout', async ($, on) => {
   const LINKED = '/work/coord'
   const LINKED_RUN = `${LINKED}/.swarm/demo-20261116-101010`
-  const state = {
-    title: 'Linked worktree swarm',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '1', last_read_seq: 1 },
-    },
-  }
+  const state = swarmOf({ bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '1', last_read_seq: 1 } })
   let gitdirLine = 'gitdir: /project/.git/worktrees/coord\n'
-  const { answer, board } = owning(on, {
+  served(on, {
     board: () => posts({ agent: 'coordinator', to: ['bob'], text: '@bob BRIEF' }),
     roster: () => JSON.stringify(state),
     cwd: () => LINKED,
     read: path => path === `${LINKED}/.git` ? gitdirLine : undefined,
   })
-  on('process.run', (_, e) => answer(board(e)))
   idleHost(on, agent('bob-1', 'bob'))
   const clock = mock.clock(on)
   await drives($, LINKED_RUN, LINKED)
@@ -1041,15 +1004,11 @@ test('CR3-6: /swarm-kill compaction resets sawSwarmCommand so a later memory-sta
 })
 
 test('CR3-7: tailed board does not filter out unaddressed specialist with depends based on incomplete tail', async ($, on) => {
-  const state = {
-    title: 'Tailed swarm',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 10 },
-      builder: { role: 'worker', id: 'builder-1', last_read_seq: 10 },
-      arch: { role: 'worker', profile: 'architect', depends: 'builder', last_read_seq: 0 },
-      scout: { role: 'worker', profile: 'explorer', id: 'scout-1', last_read_seq: 0 },
-    },
-  }
+  const state = swarmOf({
+    builder: { role: 'worker', id: 'builder-1', last_read_seq: 10 },
+    arch: { role: 'worker', profile: 'architect', depends: 'builder', last_read_seq: 0 },
+    scout: { role: 'worker', profile: 'explorer', id: 'scout-1', last_read_seq: 0 },
+  }, { read: 10 })
   // Tailed board starting at seq 10 (builder's earlier READY at seq 5 was before the tail)
   let tailedBoard = [
     JSON.stringify({ seq: 10, agent: 'coordinator', to: ['arch', 'scout'], text: '@arch @scout check', ask: false, time: '2026-11-16T14:03:22+0100' }),
@@ -1716,13 +1675,7 @@ test('Board history row shares one line with right-aligned earlier posts, and wi
     time: '2026-11-26T00:00:00+0100',
   }))
   const board = posts.map(p => JSON.stringify(p)).join('\n') + '\n'
-  const state = {
-    title: 'Wide UI Check',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 18 },
-      'worker-a': { role: 'worker', id: 'w1', last_read_seq: 18 },
-    },
-  }
+  const state = swarmOf({ 'worker-a': { role: 'worker', id: 'w1', last_read_seq: 18 } }, { read: 18 })
   projectHost(on)
   on('session.id', () => ({ value: 'conv-wide-ui' }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -1761,19 +1714,14 @@ test('Board history row shares one line with right-aligned earlier posts, and wi
 })
 
 test('F01: symlink traversal via relative .. and nested symlinks cannot escape path restrictions', async ($, on) => {
-  const state = {
-    title: 'Symlink Traversal',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', id: 'alice-1', paths: 'allowed/', last_read_seq: 1 },
-      bob: { role: 'worker', id: 'bob-1', paths: 'protected/', last_read_seq: 1 },
-    },
-  }
-  const { answer, board } = owning(on, {
+  const state = swarmOf({
+    alice: { role: 'worker', id: 'alice-1', paths: 'allowed/', last_read_seq: 1 },
+    bob: { role: 'worker', id: 'bob-1', paths: 'protected/', last_read_seq: 1 },
+  })
+  served(on, {
     board: () => posts({ agent: 'coordinator', to: ['alice', 'bob'], text: '@alice @bob BRIEF' }),
     roster: () => JSON.stringify(state),
   })
-  on('process.run', (_, e) => answer(board(e)))
   idleHost(on, agent('alice-1', 'alice'), agent('bob-1', 'bob'))
   const realMap: Record<string, string> = {
     '/project': '/project',
@@ -2210,20 +2158,15 @@ test('a roster read before a member was resumed does not pause it again when its
 
 test('F03: cross-run board.py and verify.py commands are refused even when member names match', async ($, on) => {
   const RUN2 = '/project/.swarm/other-20261126-100000'
-  const state = {
-    title: 'Concurrent Runs',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 },
-      iso: { role: 'worker', id: 'iso-1', isolated: '1', last_read_seq: 1 },
-      vera: { role: 'verifier', id: 'vera-1', last_read_seq: 1 },
-    },
-  }
-  const { answer, board } = owning(on, {
+  const state = swarmOf({
+    alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 },
+    iso: { role: 'worker', id: 'iso-1', isolated: '1', last_read_seq: 1 },
+    vera: { role: 'verifier', id: 'vera-1', last_read_seq: 1 },
+  })
+  served(on, {
     board: () => posts({ agent: 'coordinator', to: ['alice', 'vera'], text: '@alice @vera BRIEF' }),
     roster: () => JSON.stringify(state),
   })
-  on('process.run', (_, e) => answer(board(e)))
   idleHost(on, agent('alice-1', 'alice'), agent('iso-1', 'iso'), agent('vera-1', 'vera', 'running', 'verifier'))
   const clock = mock.clock(on)
   await drives($)
@@ -2247,16 +2190,12 @@ test('F03: cross-run board.py and verify.py commands are refused even when membe
 test('F04: a project below its repository root keeps paths= relative to the project folder, and guards its siblings', async ($, on) => {
   const SVC_A = '/repo/services/service-a'
   const MONO_RUN = `${SVC_A}/.swarm/mono-20261126-100000`
-  const state = {
-    title: 'Monorepo',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', id: 'alice-1', paths: 'lib/', last_read_seq: 1 },
-      carol: { role: 'worker', id: 'carol-1', last_read_seq: 1 },
-      dave: { role: 'worker', id: 'dave-1', isolated: '1', paths: 'pkg/', last_read_seq: 1 },
-      vera: { role: 'verifier', id: 'vera-1', last_read_seq: 1 },
-    },
-  }
+  const state = swarmOf({
+    alice: { role: 'worker', id: 'alice-1', paths: 'lib/', last_read_seq: 1 },
+    carol: { role: 'worker', id: 'carol-1', last_read_seq: 1 },
+    dave: { role: 'worker', id: 'dave-1', isolated: '1', paths: 'pkg/', last_read_seq: 1 },
+    vera: { role: 'verifier', id: 'vera-1', last_read_seq: 1 },
+  }, { title: 'Monorepo' })
   const { answer, board } = owning(on, {
     board: () => posts({ agent: 'coordinator', to: ['alice', 'vera'], text: '@alice @vera BRIEF' }),
     roster: () => JSON.stringify(state),
