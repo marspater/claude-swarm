@@ -31,7 +31,7 @@ export async function reportOf($: EngineInterface, dir: string): Promise<Report 
 
     return { ...report, items: report.items.map(item => ({ ...item, kind: clean(String(item.kind ?? '')), member: clean(String(item.member ?? '')), text: clean(String(item.text ?? '')) })) }
   } catch {
-    return undefined // no python, or an older board: the pane still draws what it can
+    return undefined // no python, or a board that failed: the pane still draws what it can
   }
 }
 

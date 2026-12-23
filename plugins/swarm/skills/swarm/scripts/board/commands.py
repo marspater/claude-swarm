@@ -51,21 +51,20 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
 
 `init` takes <project>/.swarm/<name> and creates <project>/.swarm/<name>-<timestamp>, so every
 run has its own folder. A run folder holds board.jsonl, one {"seq","agent","text","time","to"}
-per line (a coordinator's brief adds "brief", the member it is for, from 0.4.13 on; every post of 0.4.12 on
-"ask", and "re" when it answers posts; a member's closing report "handback": true), and members.json: {"title","closed","killed","binding","limits","usage","accepted_seq","pending_post","members":{name:{role,group,model,id,
+per line (every post has "ask", a coordinator's brief adds "brief", the member it is for,
+and "re" when it answers posts; a member's closing report "handback": true), and members.json: {"title","closed","killed","binding","limits","usage","accepted_seq","pending_post","members":{name:{role,group,model,id,
 last_read_seq,last_nudged_seq,wake_claim,told,killed,replaced_by,retired_at,stood,after,budget,paused,synced_deps,start,tested,
 delivered,clipped,generation,last_step_at,room_told,predecessor_commit,handed_over,last_landed_seq,start_on,rotating}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
 `read` has shown it in full ("clipped" those it could show only in part); "ceiling" marks a member whose context
 reached its stop (context_stop), and "why" says why a member was retired. "generation" is how many replacements back a member is: 0
-for one started under its own name, and one more for each `replace` that made it a successor (a roster from before 0.8.0
-has none, and reads as 0). "last_step_at" is the UTC epoch second of the member's last charged step, which tells a wake
+for one started under its own name, and one more for each `replace` that made it a successor. "last_step_at" is the UTC epoch second of the member's last charged step, which tells a wake
 that found its prompt cache warm from one that found it cold. "room_told" marks an investigator whose `ready` was refused once
 for leaving part of its brief out far below every bound (ROOM_SHARE). "predecessor_commit" is the commit a successor builds on, and
 "handed_over" on a retired member why the engine itself replaced it (`handover_due`). "last_landed_seq" is the READY of the
 member's that the last accepted candidate to hold it held, and "start_on" the candidate a blocked verdict's successor is
 released onto for as long as it stands. "rotating" is the number of the fail or blocked verdict a verifier still on the
-roster is to be succeeded for, there only while the command that posted it runs or was cut short. A run's "policy" {"detached_checks": "on"|"off", "compact_at": TOKENS|"", ...} says where the plan's checks run (no policy, as before 0.5.0, is off),
+roster is to be succeeded for, there only while the command that posted it runs or was cut short. A run's "policy" {"detached_checks": "on"|"off", "compact_at": TOKENS|"", ...} says where the plan's checks run,
 a candidate's "check" in verification.json is their outcome). A run's "killed" is the reason `kill` closed it, and
 "partial" {"reason","gaps":[[name,seq]]} what `close --partial` closed it with. A verdict records "outcome", "candidate",
 "rejects", "raised" [{id,evidence,revision,cause}], "rulings" {id: resolved|open}, "findings" (the ids it gave), and a fail "survived"
@@ -136,7 +135,7 @@ from .roster import (
 )
 from .store import load, save
 from .text import (
-    NAME, REPORT_WORD, SUMMARY_CHARS, asks, body_lines, mentions, one_of, plain, result_line, shell_order, shown,
+    NAME, REPORT_WORD, SUMMARY_CHARS, body_lines, mentions, one_of, plain, result_line, shell_order, shown,
 )
 from .triage import FAILED_IN_A_ROW, REWORK_PAUSE, attention, attention_text
 from .waiters import (
@@ -166,9 +165,7 @@ def pre_run_line(log):
     """The lines under Usage for what the coordinator spent before the run began: the charge a turn's end reports,
     which is exactly the part of the turn no step of it reported, and so where the planning done before `init`
     opened the run is billed. Bounded to the first turn — a later turn's end was spent inside the run — and silent
-    when that turn's end reported nothing. A record from before the hooks marked their end charge names no model for
-    it, which is how 0.6.4's Models section reads such a charge, so that is the fallback — described as a first-turn
-    charge of unknown timing, never as planning before the run, which nothing in that record says."""
+    when that turn's end reported nothing."""
     first = []
     for entry in log:
         if entry["kind"] == "coordinator-turn":
@@ -176,18 +173,12 @@ def pre_run_line(log):
         if entry["kind"] == "step" and entry.get("actor") == COORDINATOR:
             first.append(entry)
     marked = [entry for entry in first if entry.get("end")]
-    if not marked:  # a record from before the mark: the charge that named no model is the turn's end
-        marked = [entry for entry in first if not entry.get("model")]
     spent = sum(entry["charged"] for entry in marked if type(entry.get("charged")) is int)
     if not spent:
         return []
-    if marked[0].get("end"):
-        what = "Before the run: the coordinator's first turn ended with %d charge(s) no step of the run reported" % len(marked)
-        why = "the planning it did before `init` opened the run"
-    else:  # the start record does not say when in that turn it was spent, and the wording must not either
-        what = "Coordinator's first turn: %d charge(s) with no model id" % len(marked)
-        why = "a record from before the end mark, so the charge may be planning before `init` or work inside the turn"
-    return ["%s, %s tokens in all — %s. Counted once, in the rows above." % (what, f"{spent:,}", why), ""]
+    return ["Before the run: the coordinator's first turn ended with %d charge(s) no step of the run reported, %s tokens "
+            "in all — the planning it did before `init` opened the run. Counted once, in the rows above."
+            % (len(marked), f"{spent:,}"), ""]
 
 
 def peeked_line(through: int, new: int, remaining: int) -> str:
@@ -257,11 +248,9 @@ def account(d, args):
         if detail:
             # Kept beside the weighted count, never in place of it: budgets and pauses read `tokens` alone.
             row = usage.setdefault("detail", {}).setdefault(actor, {}).setdefault(detail[1], [0] * len(DETAIL_COLUMNS))
-            # What the budget took for the row, as it took it: the raw counts weigh to it only within rounding. Kept
-            # only for a row counted this way from its first report: one begun by an older version stays an estimate.
+            # What the budget took for the row, as it took it: the raw counts weigh to it only within rounding.
             took = usage.setdefault("charged", {}).setdefault(actor, {})
-            if row[0] == 0 or detail[1] in took:
-                took[detail[1]] = took.get(detail[1], 0) + turns[turn]
+            took[detail[1]] = took.get(detail[1], 0) + turns[turn]
             row[:] = [had + more for had, more in zip(row, [1, *map(int, detail.groups()[1:5])])]
             lease = state["members"][COORDINATOR]
             if detail[6] and actor == COORDINATOR and lease.get("id"):
@@ -289,11 +278,6 @@ def account(d, args):
                 for used in families or [model]:
                     if used not in advisors:
                         advisors.append(used)
-            else:
-                # The same count without the advisor's reports: the shared one cannot say which of a model's reports
-                # were the member's own, so a model only an advisor answered on is no evidence the member ran on it.
-                own = usage.setdefault("ownModels", {}).setdefault(actor, {})
-                own[model] = own.get(model, 0) + 1
         # Only a retried report repeats a turn, and it does so at once: the oldest entries are never asked about again.
         for old in list(turns)[:-TURNS_KEPT]:
             del turns[old]
@@ -316,9 +300,7 @@ def account(d, args):
                     result["milestone_paused"] = ms["name"]
                     event(d, "milestone", name=ms["name"], stage="overrun", budget=ms["budget"], used=ms_used)
                 break
-    # Older runs stored only True for a recorded report, with no amount to echo on a retry.
-    if type(turns[turn]) is int:
-        result["accepted"] = turns[turn]
+    result["accepted"] = turns[turn]
     # A member over its own budget stops alone: the others keep running.
     for name, member in state["members"].items():
         own = member_budget(state, member)
@@ -875,7 +857,6 @@ def main(argv):
         submitted = ""  # set by `post`: what names its submission, should it be cut short and typed again
 
         def post_message(sender, text, recipients, *, save_roster=False, told=True, void_rejects=None, **extra):
-            # `ask` on every post this version writes: one without it is read as a legacy post, by its wording.
             post = {"seq": len(posts) + 1, "agent": sender, "text": text,
                     "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "to": recipients, "ask": False, **extra}
             if post.get("kind") == "ready":
@@ -925,7 +906,7 @@ def main(argv):
                 save(d, state)
             print("posted #%d -> %s" % (post["seq"], " ".join("@" + t for t in recipients) or "nobody"))
             event(d, "post", seq=post["seq"], sender=sender, to=recipients,
-                  # By its fields alone (every post written here has `ask`), a brief by its `brief`.
+                  # By its fields alone, a brief by its `brief`.
                   word=OUTCOMES.get(post.get("outcome")) or KIND_WORDS.get(post.get("kind")) or ("BRIEF" if briefed(post) else ""),
                   **{key: post[key] for key in ("outcome", "rejects", "candidate", "requests", "findings", "rulings") if post.get(key)})
             # Only to whoever ran the command. Seen live: a worker's `ready` posted the planned candidate in the
@@ -949,7 +930,7 @@ def main(argv):
             saved with the verdict and goes in the save that registers the successor, its brief pending there: cut short
             anywhere between, the next command finishes it, once."""
             verdict = posts[members[old].pop("rotating") - 1]
-            after, word = verdict.get("candidate"), verdict_word(verdict, members)
+            after, word = verdict.get("candidate"), verdict_word(verdict)
             new = next_name(old, members)
             entry = {key: value for key, value in members[old].items() if key in INHERITED}
             entry["generation"] = member_generation(members[old]) + 1
@@ -1761,7 +1742,7 @@ def main(argv):
             entry = {key: value for key, value in members[old].items() if key in INHERITED}
             if members[old].get("sized"):  # an effort its size gave it: the successor takes its own from the size
                 entry.pop("effort", None)
-            # One more generation than the member it succeeds; a roster from before 0.8.0 has none to count from.
+            # One more generation than the member it succeeds.
             entry["generation"] = member_generation(members[old]) + 1
             given = assignments(typed, MEMBER_FIELDS - {"killed", "why"})
             if members[old].get("budget"):  # a cap named for the piece stays on it: the default would be a raise nobody gave
@@ -1869,20 +1850,11 @@ def main(argv):
             stop_gate(d, state, old, "killed", persist=False)
             if model_of(entry).lower() == "inherit" and any(f in state.get("limits", {}) for f in FAMILIES):
                 print(f"note: @{new} has model=inherit, which cannot be checked against family limits here", file=sys.stderr)
-            briefs = [p for p in posts if p["agent"] == COORDINATOR and old in p["to"] and briefed(p)]
-            # A post with `ask` is the old member's brief by the members its fields name: its own when it names the old
-            # member alone, shared when it names others too. Legacy: an older one goes by its
-            # `to`, with the first line telling a brief addressed to the member from one that names it further down;
-            # one that reached others too is shared: it goes along, but never stands in for the member's own. When
-            # none was addressed to it, those that name it stand in.
-            def addressed(p):
-                head, _, rest = p["text"].partition("\n")
-                return old in targets(head, members, include_killed=True, sender=COORDINATOR) or old not in mentions(rest)
-            heads = [(p, [n for n in briefed(p) if n != new]) for p in briefs if "ask" in p and old in briefed(p)]
-            heads += [(p, [n for n in p["to"] if n != new]) for p in briefs if "ask" not in p and addressed(p)]
-            heads.sort(key=lambda head: head[0]["seq"])
-            own = [p for p, reached in heads if reached == [old]] or ([] if heads else [p for p in briefs if "ask" not in p])
-            shared = [p for p, reached in heads if len(reached) > 1]
+            # The old member's own briefs are those its fields name it alone in; one that names others too is shared, and
+            # goes along, but never stands in for the member's own.
+            briefs = [(p, [n for n in briefed(p) if n != new]) for p in posts if p["agent"] == COORDINATOR and old in briefed(p)]
+            own = [p for p, reached in briefs if reached == [old]]
+            shared = [p for p, reached in briefs if len(reached) > 1]
 
             def brief_body(post):  # a brief by its field may have no BRIEF word: its first line loses its mentions
                 lines = post["text"].split("\n")
@@ -2762,7 +2734,7 @@ def main(argv):
                 eff_accept = accept_policy(state)
                 if eff_accept != "user":
                     sys.exit("accept is not the user's under this run's policy (accept=%s): nothing to approve" % eff_accept)
-                cand = ready_to_accept(d, posts, members)
+                cand = ready_to_accept(d, posts)
                 if cand is None:
                     sys.exit("no candidate is ready to accept")
                 if len(args) > 1 and args[1] != cand:  # the user approved the candidate shown, not one that replaced it
@@ -3282,7 +3254,7 @@ def main(argv):
                 scope = (assignment_scope(member), member.get("id"))  # a replaced or restarted agent is another
 
                 def latest_rejection():
-                    return next((post["seq"] for post in reversed(posts) if sender in rejected(post, members)), None)
+                    return next((post["seq"] for post in reversed(posts) if sender in rejected(post)), None)
 
                 rejection = latest_rejection()
 
@@ -3730,8 +3702,7 @@ def main(argv):
                 else reviews it, and it asks nothing and names the coordinator nowhere, as a report needing a decision does."""
                 subject = p.get("subject", p["agent"])
                 return (p.get("kind") == "ready" and p["agent"] != COORDINATOR and members.get(p["agent"], {}).get("consult") != "1"
-                        # Legacy: a report from before 0.4.12 has no `ask` field, and its wording says whether it asks.
-                        and not (p["ask"] if "ask" in p else asks(p["text"])) and COORDINATOR not in mentions(p["text"])
+                        and p.get("ask") is False and COORDINATOR not in mentions(p["text"])
                         and any(e.get("role") == "verifier" or subject in dependencies(e) for e in team_of(members).values()))
             # A needed READY the reader passed without its body: registered or replaced after it, given the
             # dependency later, or read with --headers or as a summary. Each is shown in full once.
@@ -4042,7 +4013,7 @@ def main(argv):
                 # confirmation or an answer, or already owed a wake needs no turn.
                 ready, reports = readiness(members, posts), latest_reports(posts)
                 asking = {asker for _, asker, _ in unanswered(members, posts)}
-                words = ((p, verdict_word(p, members)) for p in posts)
+                words = ((p, verdict_word(p)) for p in posts)
                 verified_seq = max((p["seq"] for p, w in words if w and not (w == "VERIFIED" and p.get("partial"))),
                                    default=0)  # a partial pass is not the run's
                 # A verifier is told of the work once every worker is ready (see `ready`): before that it was not
@@ -4065,7 +4036,7 @@ def main(argv):
                     asked = max((p["seq"] for p in posts if tested and name in p["to"] and tested in p["text"]
                                  and REQUEST.search(p["text"])), default=0)
                     return bool(asked) and not any(
-                        p["seq"] > asked and p["agent"] == name and verdict_word(p, members)
+                        p["seq"] > asked and p["agent"] == name and verdict_word(p)
                         and (p.get("candidate") == tested or ("outcome" not in p and tested in p["text"].split("\n")[0]))
                         # a NOT PASSED of workers this candidate does not hold leaves its review unfinished
                         and (not p.get("rejects") or set(p["rejects"]) & set(candidate["inputs"])) for p in posts)
@@ -4146,8 +4117,8 @@ def main(argv):
             gaps = open_gaps(members, posts)
             if gaps and not reasons:
                 sys.exit("not closed: %s at the context ceiling with scope not covered. Only a report's uncovered field "
-                         "closes it (ready --uncovered='[]'): a \"Not covered: none\" line in a report's text, as runs "
-                         "before 0.4.12 wrote, closes nothing. Either give the rest to a fresh member, briefed on what "
+                         "closes it (ready --uncovered='[]'): a \"Not covered: none\" line in a report's text "
+                         "closes nothing. Either give the rest to a fresh member, briefed on what "
                          "the report lists as not covered (%s), or end the run without it: close --partial=REASON" % (
                              " and ".join("@%s stopped (%s)" % (name, report_label(seq)) for name, seq in gaps),
                              "; ".join("replace %s <new>" % name for name, _ in gaps)))
@@ -4219,29 +4190,26 @@ def main(argv):
             keys = {name: sorted(ks) for name, ks in keys_by_name(members).items()}  # a restarted member's addresses, summed
             if detail:
                 # By what started the turn: the table that says which wakes are worth avoiding. `Charged` is what the
-                # budget took for the row; a run from before that was kept shows the raw counts weighed, marked `~`.
-                took = usage.get("charged", {}) if isinstance(usage.get("charged"), dict) else {}
+                # budget took for the row.
+                took = usage.get("charged", {})
                 lines += ["## Usage", "", "| Member | Type | Wake | %s | Charged |" % " | ".join(DETAIL_COLUMNS), "| --- " * 9 + "|"]
                 for name, member in [*members.items(), (LEAD, {})]:
                     rows, took_by = {}, {}
                     for key in keys[name]:
                         for wake, row in detail.get(key, {}).items():
                             rows[wake] = [a + b for a, b in zip(rows.get(wake, [0] * len(DETAIL_COLUMNS)), row)]
-                            got, had = took.get(key, {}).get(wake), took_by.get(wake, 0)
-                            took_by[wake] = had + got if type(got) is int and type(had) is int else None
+                            took_by[wake] = took_by.get(wake, 0) + took.get(key, {}).get(wake, 0)
                     for wake, row in sorted(rows.items()):
-                        exact = took_by[wake]
-                        charged = f"{exact:,}" if type(exact) is int else "~%s" % f"{row[1] + row[2] + row[4] + round(row[3] * 0.1):,}"
                         lines.append("| %s |" % " | ".join(cell(v) for v in (
                             "@" + name, {COORDINATOR: COORDINATOR, LEAD: "leader"}.get(name) or kind_of(member), wake,
-                            *(f"{n:,}" for n in row), charged)))
+                            *(f"{n:,}" for n in row), f"{took_by[wake]:,}")))
                 lines.append("")
                 lines += pre_run_line(events_of(d))
             log = events_of(d)
             lines += model_lines(log, members, keys, ran, cell)
             # The advisor answers on its own model, inside a member's step: no roster row and no family limit of the
             # run's covers it unless it is counted and shown here.
-            lines += advisor_lines(log, members, keys, cell, usage.get("ownModels", {}))
+            lines += advisor_lines(log, members, cell)
             lines += compaction_lines(log, cell) + refusal_lines(log, cell)
             lines += ["## Verification", ""]
             try:

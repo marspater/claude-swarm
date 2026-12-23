@@ -8,7 +8,7 @@ from .budget import allocate
 from .candidate import actionable_candidate, candidate_stands, detached_for, holding, table_of, void_pass
 from .journal import COORDINATOR, LOADED_POSTS, SHARED_LOCK, append_post, is_post, load_state, loaded_posts
 from .posts import readiness, unanswered
-from .roster import CONTEXT_STOP, READ_ONLY, hold_milestones, kind_of, targets
+from .roster import hold_milestones
 
 
 def waits_for_next_candidate(name, member, candidate, posts):
@@ -134,7 +134,7 @@ def load(d, *, repair=True):
             save(d, state)
     for post in posts:
         if "to" not in post:
-            post["to"] = [name for name in targets(post["text"], state["members"], sender=post["agent"]) if name != post["agent"]]
+            post["to"] = []
     LOADED_POSTS[os.path.abspath(str(d))] = list(posts)  # a copy: `append_post` and its caller each add the post once
     # Derived on every read, and written when it changed: the hooks' wake list and `deliver` read it, so a command that
     # only reads (`status`, `attention`) must not leave a held verifier looking wakeable.

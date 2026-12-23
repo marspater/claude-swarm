@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
 import {
-  CoordinatorCard, HolderLine, LeaderCard, PHASE_VIEWS, RETURN_TOASTS, coordinatorRow, holderOf, holderText, leaderRow, meterRatio, meterText, meterWidth, phaseOf,
+  CoordinatorCard, HolderLine, LeaderCard, PHASE_VIEWS, coordinatorRow, holderOf, holderText, leaderRow, meterRatio, meterText, meterWidth, phaseOf,
   seenChange, type CoordinatorCardProps, type CoordinatorState, type LeadWait, type LeaderCardProps, type Phase, type RunStage,
 } from './lead'
 import { GROW_MS, PASS_MS, SUCCESSION_MS, holderMark, progressBar, successionMark } from './palette'
@@ -146,11 +146,6 @@ test('the attention items, the pause lines and the toasts of a run with a leader
   expect(pauseLine('budget', {}, true)).toBe('The run spent its token budget. Press +500k & resume, or type a new total in the chat.')
   // Without the flag the lines are the ones a run without a leader always had.
   expect(pauseLine('milestone-budget', milestones)).toBe('Milestone M1 spent its token budget. Type a new budget for it in the chat; the coordinator raises it and resumes.')
-  expect(RETURN_TOASTS).toEqual({
-    unreachable: 'Swarm: the coordinator could not be reached, so this conversation has the run again.',
-    replaced: 'Swarm: the coordinator was replaced and no new one has started, so this conversation has the run again.',
-    unknown: 'Swarm: the coordinator no longer has the run, and no reason was recorded. This conversation has it again.',
-  })
 })
 
 test('with coordinator=session nothing new is drawn, on any surface, in any state', () => {

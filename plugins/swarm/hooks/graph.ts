@@ -350,19 +350,6 @@ export const labelWidth = (text: string): number =>
 // Line width grows with the count and stays readable for one mention and for fifty.
 const weightOf = (count: number) => Math.min(4.6, 1.3 + 0.75 * Math.log2(Math.max(1, count)))
 
-export function graphSvg(
-  swarm: Swarm,
-  upTo: number,
-  hidden: ReadonlySet<string>,
-  animate: boolean,
-  live: boolean,
-  repeat = false,
-  elapsed = 0,
-  expandAll = false,
-): string {
-  return drawGraph(swarm, upTo, hidden, animate, live, repeat, elapsed, expandAll, Infinity).svg ?? ''
-}
-
 /**
  * The graph as the pane draws it: the SVG within `limit` characters, the routes left out of it to stay there, and
  * the key in words. Every route of the post at `upTo` is kept; the quietest others go first, @all ones before

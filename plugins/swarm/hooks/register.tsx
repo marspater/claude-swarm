@@ -9,7 +9,7 @@ import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest, relea
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
 import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
-import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
+import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type HolderSpot, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, HolderLine, LeaderCard, RETURN_TOASTS, holderOf as holderSpotOf, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
@@ -3165,19 +3165,17 @@ async function refresh($: EngineInterface): Promise<void> {
     const hasActiveDependent = (sender: string) => Object.entries(state.members).some(([name, m]) =>
       name !== 'coordinator' && !m.killed && (m.depends ?? '').split(',').map(d => d.trim()).includes(sender))
     isOwedRoutine = !full.attentionUnavailable && unread.length > 0 && unread.every(post => {
-      // A post of 0.4.12 on (it has `ask`) is what its `kind` field records; only an older one is read by its first word.
-      const label = post.ask === undefined ? kindOf(post.text)?.label : post.kind && post.kind !== 'grant' && KIND_WORDS[post.kind]
-      // A hand-back Swarm put on the board is a turn's closing words: read with the next wake, as a READY is. Its
-      // `handback` field says so (board.py's `is_handback`); only a post without `ask`, from before 0.4.12, by its heading.
-      const isHandback = post.ask === undefined ? post.text.startsWith(HANDBACK_POST) : post.handback === true
+      // The board's fields alone say what a post is, never its words.
+      const label = post.kind && post.kind !== 'grant' && KIND_WORDS[post.kind]
+      // A hand-back Swarm put on the board is a turn's closing words: read with the next wake, as a READY is.
+      const isHandback = post.handback === true
       const isRoutineKind = isHandback || label === 'READY' || (label === 'FINDING' && !hasActiveDependent(post.agent))
       const sender = state.members[post.agent]
       return isRoutineKind &&
-        // The board's `ask` field decides. Only a post from before it was recorded, which has none, is read for a question.
         // `uncovered` is no reason to wake at once: the gap is planned for when the others stop, in the same turn
         // (seen 2026-12-07: two such READYs cost 94k in turns that did nothing). A member stopped at its ceiling still is.
         sender?.consult !== '1' && !sender?.ceiling && post.owes_prepare !== true &&
-        !(post.ask ?? hasQuestion(post.text)) && (isHandback || !mentions(post.text).has('coordinator')) &&
+        post.ask === false && (isHandback || !mentions(post.text).has('coordinator')) &&
         !full.attention.some(item => item.kind === 'question' && item.seq === post.seq)
     }) &&
       // Detached checks still running are work, as a working member is: their outcome comes as a post of its own.
@@ -3590,7 +3588,7 @@ async function turnEnd($: EngineInterface, e: Delivery): Promise<TurnEnd | undef
   const address = teammates.get(from)
   const found = Object.entries(fresh.members).find(([name, m]) => name !== 'coordinator' && m.id && (m.killed !== '1' || m.handed_over) && (m.id === from || m.id === address))
   if (!found) return undefined
-  return { dir: roster.dir, owner, from, name: found[0], member: found[1], posts: parsePosts(board, fresh.members), readsOnly, turn }
+  return { dir: roster.dir, owner, from, name: found[0], member: found[1], posts: parsePosts(board), readsOnly, turn }
 }
 
 /**
@@ -6993,7 +6991,7 @@ export const register: Register = on => {
         }
         const launchGeneration = generation
         const startupThrough = SPECIALISTS.includes(member.profile ?? '')
-          ? parsePosts(await readBoard($, owned).catch(() => ''), state.members).at(-1)?.seq
+          ? parsePosts(await readBoard($, owned).catch(() => '')).at(-1)?.seq
           : undefined
         // The read can outlast a /swarm:kill, a close or a /clear: the run it was made for is no longer this one's to
         // start anyone in. Refused here, before the agent exists, not noticed after it was launched.
@@ -8127,7 +8125,7 @@ export const register: Register = on => {
         try {
           const [board, saved] = await Promise.all([readBoard($, shown.dir), $.fs.read(`${shown.dir}/members.json`)])
           const roster = (JSON.parse(saved) as { members: Roster }).members
-          older = parsePosts(board, roster).find(post => post.seq === seq)
+          older = parsePosts(board).find(post => post.seq === seq)
           if (!older) {
             const shownOne = await boardCommand($, shown.dir, ['show', `--post=${seq}`, '--json']).catch(() => undefined)
             const rawOut = shownOne?.exitCode === 0 ? shownOne.stdout.trim() : ''
@@ -8280,7 +8278,7 @@ export const register: Register = on => {
               try {
                 const loaded = await boardCommand($, shown.dir, ['show', `--before=${before}`, '--json']).catch(() => undefined)
                 if ((await shownSwarm($)).dir !== shown.dir || navigation !== boardNavigation) return
-                const posts = loaded?.exitCode === 0 && !loaded.isStdoutTruncated ? parsePosts(loaded.stdout, {}) : []
+                const posts = loaded?.exitCode === 0 && !loaded.isStdoutTruncated ? parsePosts(loaded.stdout) : []
                 if (!posts.length) { $.ui.toast('Could not load earlier board posts.'); return }
                 await update($, history, current => navigation === boardNavigation ? { dir: shown.dir, posts } : current)
                 await update($, expanded, current => navigation === boardNavigation ? 0 : current)

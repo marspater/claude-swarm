@@ -1871,8 +1871,10 @@
  "report": [
   {"post": {"seq": 1, "agent": "w", "text": "Parser done.", "kind": "ready", "ask": false}, "expect": "READY"},
   {"post": {"seq": 2, "agent": "w", "text": "FINDING: the lexer drops tabs", "ask": false}, "expect": ""},
-  {"post": {"seq": 3, "agent": "w", "text": "FINDING the lexer drops tabs"}, "expect": "FINDING"},
-  {"post": {"seq": 4, "agent": "v", "text": "ok", "outcome": "pass", "ask": false}, "expect": "VERIFIED"}
+  {"post": {"seq": 3, "agent": "w", "text": "FINDING the lexer drops tabs"}, "expect": ""},
+  {"post": {"seq": 4, "agent": "v", "text": "ok", "outcome": "pass", "ask": false}, "expect": "VERIFIED"},
+  {"post": {"seq": 5, "agent": "v", "text": "NOT PASSED: broken"}, "expect": ""},
+  {"post": {"seq": 6, "agent": "w", "text": "Parser done.", "kind": "ready"}, "expect": "READY"}
  ],
  "causes": ["compile", "unit", "integration", "seam", "hygiene", "spec-miss", "design", "review", "infra"],
  "decided_actions": {"board": ["init", "member", "limit", "replace", "confirm", "pause", "resume", "retry", "close", "kill", "prune", "bind", "post", "grant", "handover", "milestone", "checks", "export"], "verify": ["prepare", "accept", "commit"]},
@@ -1880,14 +1882,9 @@
  "brief": [
   {"post": {"seq": 1, "agent": "coordinator", "text": "@w fix the lexer", "ask": false, "brief": "w"}, "expect": "w"},
   {"post": {"seq": 2, "agent": "coordinator", "text": "@w BRIEF fix the lexer", "ask": false}, "expect": ""},
-  {"post": {"seq": 3, "agent": "coordinator", "text": "@w BRIEF fix the lexer"}, "expect": "w"},
-  {"post": {"seq": 4, "agent": "coordinator", "text": "@w fix the lexer"}, "expect": ""},
-  {"post": {"seq": 5, "agent": "coordinator", "text": "BRIEF\n@w fix the lexer"}, "expect": ""},
-  {"post": {"seq": 6, "agent": "coordinator", "text": "BRIEF per @lead #5: @w fix the lexer"}, "expect": "lead"},
-  {"post": {"seq": 7, "agent": "coordinator", "text": "@a @b BRIEF the seam: tokens are UTF-8", "ask": false, "brief": "a,b"}, "expect": "a,b"},
-  {"post": {"seq": 8, "agent": "coordinator", "text": "@w BRIEF fix the lexer", "ask": false, "addressed": ["w"]}, "expect": "w"},
-  {"post": {"seq": 9, "agent": "coordinator", "text": "@a @b BRIEF the seam", "ask": false, "addressed": ["a", "b"]}, "expect": "a,b"},
-  {"post": {"seq": 10, "agent": "coordinator", "text": "@w BRIEF fix the lexer", "ask": false, "addressed": []}, "expect": ""}
+  {"post": {"seq": 3, "agent": "coordinator", "text": "@w BRIEF fix the lexer"}, "expect": ""},
+  {"post": {"seq": 4, "agent": "coordinator", "text": "@w fix the lexer", "brief": "w"}, "expect": "w"},
+  {"post": {"seq": 5, "agent": "coordinator", "text": "@a @b BRIEF the seam: tokens are UTF-8", "ask": false, "brief": "a,b"}, "expect": "a,b"}
  ],
  "policy": {
   "new": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "user", "handover": "on", "auto_handover": "on", "context_cap": "", "milestone_compact": "off", "compact_at": "", "fresh_verifier": "off", "coordinator": "session"},
@@ -1945,7 +1942,7 @@
   {"name": "21a_note_new", "occasion": {"on": "post", "post": {"agent": "w", "to": ["coordinator"], "ask": false}, "consult": false, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": null},
   {"name": "21b_note_leg", "occasion": {"on": "post", "post": {"agent": "w", "to": ["coordinator"], "ask": false}, "consult": false, "policy": {"wake_on_ready": "on", "wake_on_turn_end": "on", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": "unread"},
   {"name": "21c_note_on", "occasion": {"on": "post", "post": {"agent": "w", "to": ["coordinator"], "ask": false}, "consult": false, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "on", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": "unread"},
-  {"name": "22_legacy_no_ask", "occasion": {"on": "post", "post": {"agent": "w", "to": ["coordinator"]}, "consult": false, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": "unread"},
+  {"name": "22_no_ask", "occasion": {"on": "post", "post": {"agent": "w", "to": ["coordinator"]}, "consult": false, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": "unread"},
   {"name": "23_grant_new", "occasion": {"on": "post", "post": {"agent": "w", "to": ["coordinator"], "ask": false, "kind": "grant"}, "consult": false, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": null},
   {"name": "24_turn_end_completed_no_hb_new", "occasion": {"on": "turn-end", "status": "completed", "handback": false, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": null},
   {"name": "25_turn_end_completed_hb_new", "occasion": {"on": "turn-end", "status": "completed", "handback": true, "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "coordinator", "close": "coordinator"}}, "expect": "member"},
@@ -2049,7 +2046,8 @@
   {"name": "07_landed", "state": {"members": {"coordinator": {"role": "coordinator"}, "ab": {"role": "worker", "profile": "investigator"}, "cd": {"role": "worker", "profile": "investigator"}}}, "posts": [{"seq": 1, "agent": "ab", "to": ["coordinator"], "kind": "finding", "text": "FINDING one"}, {"seq": 2, "agent": "cd", "to": ["coordinator"], "kind": "finding", "text": "FINDING two"}], "items": [], "landed": true, "expect": false},
   {"name": "08_verifier", "state": {"members": {"coordinator": {"role": "coordinator"}, "ab": {"role": "worker", "profile": "investigator"}, "vd": {"role": "verifier"}}}, "posts": [{"seq": 1, "agent": "ab", "to": ["coordinator"], "kind": "finding", "text": "FINDING one"}, {"seq": 2, "agent": "vd", "to": ["coordinator"], "kind": "ready", "text": "READY judged"}], "items": [], "landed": false, "expect": false},
   {"name": "09_killed_silent", "state": {"members": {"coordinator": {"role": "coordinator"}, "ab": {"role": "worker", "profile": "investigator"}, "gh": {"role": "worker", "killed": "1"}}}, "posts": [{"seq": 1, "agent": "ab", "to": ["coordinator"], "kind": "finding", "text": "FINDING one"}], "items": [], "landed": false, "expect": true},
-  {"name": "10_legacy_handback", "state": {"members": {"coordinator": {"role": "coordinator"}, "ab": {"role": "worker", "profile": "investigator"}}}, "posts": [{"seq": 1, "agent": "ab", "to": ["coordinator"], "text": "HAND-BACK @ab's turn ended with this report in no board post"}], "items": [], "landed": false, "expect": true},
+  {"name": "10_heading_is_no_handback", "state": {"members": {"coordinator": {"role": "coordinator"}, "ab": {"role": "worker", "profile": "investigator"}}}, "posts": [{"seq": 1, "agent": "ab", "to": ["coordinator"], "text": "HAND-BACK @ab's turn ended with this report in no board post"}], "items": [], "landed": false, "expect": false},
+  {"name": "10b_handback_field_without_ask", "state": {"members": {"coordinator": {"role": "coordinator"}, "ab": {"role": "worker", "profile": "investigator"}}}, "posts": [{"seq": 1, "agent": "ab", "to": ["coordinator"], "text": "ab is done", "handback": true}], "items": [], "landed": false, "expect": true},
   {"name": "11_milestone_pending", "state": {"members": {"coordinator": {"role": "coordinator"}, "ab": {"role": "worker", "profile": "investigator"}}, "milestone_boundary": {"accepted": "core", "next": "cli", "record": "handovers/coordinator-1.json", "landed": "c1"}}, "posts": [{"seq": 1, "agent": "ab", "to": ["coordinator"], "kind": "finding", "text": "FINDING one"}], "items": [], "landed": false, "expect": false},
   {"name": "12_closed", "state": {"closed": true, "members": {"coordinator": {"role": "coordinator"}, "ab": {"role": "worker", "profile": "investigator"}}}, "posts": [{"seq": 1, "agent": "ab", "to": ["coordinator"], "kind": "finding", "text": "FINDING one"}], "items": [], "landed": false, "expect": false},
   {"name": "13_no_members", "state": {"members": {"coordinator": {"role": "coordinator"}}}, "posts": [], "items": [], "landed": false, "expect": false},

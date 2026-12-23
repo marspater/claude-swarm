@@ -355,7 +355,7 @@ def at_rest(name, member, posts):
 def landed_ready(state, posts, name):
     """Whether NAME's newest READY is the one an accepted candidate held: its work has landed, and none of it is taken
     back when the piece changes hands. The run's `accepted_seq` cannot say so: a writer that reported after the candidate
-    was prepared is not in it. A roster from before `last_landed_seq` was kept reads as not landed."""
+    was prepared is not in it. A member with no `last_landed_seq` landed nothing."""
     newest = max((post["seq"] for post in posts if post["agent"] == name and post.get("kind") == "ready"), default=0)
     return 0 < newest == state["members"][name].get("last_landed_seq")
 

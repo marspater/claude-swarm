@@ -1,4 +1,4 @@
-"""What the board reads off a text: mentions, quoted code, questions and shell orders. Knows no run."""
+"""What the board reads off a text: mentions, quoted code and shell orders. Knows no run."""
 import json
 import os
 import re
@@ -145,31 +145,6 @@ def unquoted(text):
     return "".join(out) + text[last:]
 
 
-# `c ? a : b` asks nothing, and neither does `a ?? b`; "sure??" and "A? (Option A : yes)" do.
-# One blank after the mark and one before the colon are enough to look for: the class between them takes any more,
-# and a quantifier on each blank would backtrack cubically on a long run of spaces.
-QUESTION = re.compile(r"(?<![ \t]\?)(?:(?<![ \t])\?|\?(?![ \t][^\n?]*[ \t]:))(?!\?|\.?[A-Za-z0-9_]|:)")
-# An optional type named in prose asks nothing either: "inferred String? because", "takes Int?, so". A capitalised
-# word with a lowercase letter, its mark followed by a word that carries the statement on. At a line's end, or
-# before any other word, it still reads as a question: "may I edit ListView? it is outside my paths" asks.
-# A default or a return type follows one too (`Int? = nil`, `String? -> Bool`), and so does "or nil". "or" alone,
-# "if" and a closing parenthesis do not: "Swift? or Kotlin", "ListView? if yes I start" and "(is it ListView?)" ask.
-OPTIONAL = re.compile(r"(?<![@A-Za-z0-9_])[A-Z][A-Z0-9_]*[a-z][A-Za-z0-9_]*\?"
-                      r"(?=[ \t]+(?:because|since|so|and|but|as|is|was|are|were|in|at|on|by|for|from|to|with|not|nil|null|none)(?![A-Za-z0-9_])"
-                      r"|[ \t]+or[ \t]+(?:nil|null|none)(?![A-Za-z0-9_])|[ \t]*(?:[,;\]>=]|->))")
-
-
-# A clause that opens like a question keeps its optional type's mark: "May I edit ListView? and its tests too" asks.
-# Each name and separator run ends where its class does, so a failed word backtracks into nothing.
-# Blanks are spaces and tabs, as in OPTIONAL and the pane's mirror.
-INTERROGATIVE = re.compile(r"[ \t]*(?![ \t])(?:@[A-Za-z0-9_-]+(?![A-Za-z0-9_-])[ \t,:]*(?![ \t,:]))*"
-                           r"(?:may|can|could|should|shall|will|would|do|does|did|is|are|was|were|has|have|had"
-                           r"|which|what|who|whom|whose|where|when|why|how)(?![A-Za-z0-9_])", re.IGNORECASE | re.ASCII)
-# A clause ends at a question mark or a line's end, and at `.`, `:`, `;` or `!` only before a blank or a line's end:
-# the dot in src/config.ts ends nothing.
-STOP = re.compile(r"[.:;!](?=[ \t\n])|[?\n]")
-# A question quoted whole on one line is somebody else's, told as part of a report: `the verifier posts "@w does it
-# parse CRLF?"` asks nothing. Seen live: a finding's scenario quoted one, and the coordinator paid a turn to say so.
 # A brief that tells its reader to run a command. After "run" or "execute" any command counts: one in a code span, or a
 # bare one with a flag (`Run ls -la first`). After a looser verb only a known program in a code span does: "Read
 # `src/a.ts`" and "use `parseDate`" order nothing. Neither does "Do not run `x`".
@@ -214,29 +189,6 @@ def shell_order(text):
             if not forbids.search(re.sub(r"[ \t]+", " ", text[max(0, order.start() - 60):order.start()])):
                 return order
     return None
-
-
-# A question quoted whole on one line is somebody else's, told as part of a report: `the verifier posts "@w does it
-# parse CRLF?"` asks nothing. Seen live: a finding's scenario quoted one, and the coordinator paid a turn to say so.
-SPOKEN = re.compile(r'"[^"\n]*"')
-
-
-def asks(text):
-    """Whether TEXT asks something. Quotes go first: an optional type inside a code span is already gone."""
-    # Whole spans are taken in order, so a closing quote never opens the next one.
-    text = SPOKEN.sub(lambda span: " " if "?" in span[0] else span[0], unquoted(text))
-    scanned, start = 0, 0
-
-    def optional(m):
-        # The clause starts after the last stop before the type. Each stretch is searched once, and a type's own mark
-        # is a stop, so no clause is read twice: many types in a long text stay linear. The search ends at the type,
-        # which opens with a letter, so a mark just before it is rightly no stop.
-        nonlocal scanned, start
-        for stop in STOP.finditer(text, scanned, m.start()):
-            start = stop.end()
-        scanned = m.start()
-        return m[0] if INTERROGATIVE.match(text, start) else " "
-    return QUESTION.search(OPTIONAL.sub(optional, text)) is not None
 
 
 SUMMARY_CHARS = 200

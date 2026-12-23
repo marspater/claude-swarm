@@ -5,8 +5,8 @@ import { expect, test } from 'claude-code/testing'
 import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneBoundary, Policy, Post } from '../types'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
-import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
-import { edgesOf, graphSvg, isBroadcast } from './graph'
+import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
+import { drawGraph, edgesOf, isBroadcast } from './graph'
 import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, fallbackBashDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
@@ -22,7 +22,7 @@ import { DECIDED_ACTIONS, RELAYED_ACTIONS, turnActions, turnOutcome } from './tu
 import { attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusLine, MOOD_LINES, NEXT_ACTION, STATUS_LINES } from './text'
 import { asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, milestoneCompact, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
-const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, time: '2026-11-16T14:03:22+0100' })
+const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, ask: false, time: '2026-11-16T14:03:22+0100' })
 
 // What a test that times a reader may take on a loaded machine before the runner ends it: `withinLimit` is its judge.
 const PACED_MS = 30_000
@@ -107,7 +107,7 @@ test('the roster is read with its posts cleaned and its tokens summed', async ()
     title: 'Demo\u0007 run', usage: { tokens: { coordinator: 10, a: 5 } }, limits: { budget: '100' },
     members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, parser: { role: 'worker', profile: 'designer', effort: 'high', last_read_seq: 0 } },
   })
-  const board = `${JSON.stringify({ seq: 1, agent: 'parser', text: '@coordinator hi\r\nthere', time: 't' })}\n{"seq": 2, "agent": "par`
+  const board = `${JSON.stringify({ seq: 1, agent: 'parser', to: ['coordinator'], text: '@coordinator hi\r\nthere', ask: false, time: 't' })}\n{"seq": 2, "agent": "par`
   const shown = parse('/project/.swarm/demo-20261116-101010', board, roster, [])
   expect(shown.title).toBe('Demo run')
   expect(shown.posts.map(p => [p.seq, p.text, p.to])).toEqual([[1, '@coordinator hi\nthere', ['coordinator']]])
@@ -116,7 +116,7 @@ test('the roster is read with its posts cleaned and its tokens summed', async ()
   expect(shown.members.find(member => member.name === 'parser')?.effort).toBe('high')
   expect([shown.budget, tokensUsed(shown.tokens)]).toEqual([100, 15])
   // a member that has not started is drawn with one class, not two
-  const svg = graphSvg(shown, 1, new Set(), false, true)
+  const svg = drawGraph(shown, 1, new Set(), false, true, false, 0, false, Infinity).svg!
   expect(svg).not.toMatch(/class="presence not started"/)
 })
 
@@ -148,7 +148,7 @@ test('multi-segment board calls, wakeSequence bounds, and roster status/closed-r
       constructor: { role: 'worker', id: 'art@team', last_read_seq: 0 },
     },
   })
-  const tailedBoard = `${JSON.stringify({ seq: 500, agent: 'constructor', text: 'done', time: 't' })}\n`
+  const tailedBoard = `${JSON.stringify({ seq: 500, agent: 'constructor', to: [], text: 'done', ask: false, time: 't' })}\n`
   const closed = parse('/project/.swarm/demo-20261116-101010', tailedBoard, closedRoster, agents, 300, {
     items: [],
     members: { constructor: { type: 'worker', model: 'sonnet', effort: 'medium', depends: [], owns: '', ready: false, blocked_on: ['x'], asked: 0, unreachable: true } },
@@ -169,9 +169,9 @@ test('multi-segment board calls, wakeSequence bounds, and roster status/closed-r
   expect(closed.members.find(m => m.name === 'constructor')?.detail).toBe('No outcome recorded')
   const sha = 'a'.repeat(40)
   const reports = [
-    { seq: 1, agent: 'constructor', text: `READY ${sha}\ndone`, time: 't', revision: sha, base: 'b'.repeat(40) },
-    { seq: 2, agent: 'checker', text: 'VERIFIED cand-1 abc', time: 't', partial: true, members: ['constructor', 'x\u001b[31m'] },
-    { seq: 3, agent: 'constructor', text: 'READY', time: 't', base: '--output=/tmp/x' },
+    { seq: 1, agent: 'constructor', to: ['coordinator'], text: `READY ${sha}\ndone`, ask: false, kind: 'ready', time: 't', revision: sha, base: 'b'.repeat(40) },
+    { seq: 2, agent: 'checker', to: ['coordinator'], text: 'VERIFIED cand-1 abc', ask: false, outcome: 'pass', time: 't', partial: true, members: ['constructor', 'x\u001b[31m'] },
+    { seq: 3, agent: 'constructor', to: ['coordinator'], text: 'READY', ask: false, kind: 'ready', time: 't', base: '--output=/tmp/x' },
   ].map(post => JSON.stringify(post)).join('\n')
   const ended = parse('/project/.swarm/demo-20261116-101010', reports, JSON.stringify({
     title: 'Closed', closed: true,
@@ -507,7 +507,7 @@ test('unread posts are listed for attention only while one owes the coordinator 
 test('read off the board\'s tail alone, a closed run still names the reports and routes before it', () => {
   const roster = JSON.stringify({ title: 'T', closed: true, members: { coordinator: { role: 'coordinator', last_read_seq: 9 }, art: { role: 'worker', last_read_seq: 9 }, bo: { role: 'worker', last_read_seq: 9 } } })
   // #1-#7 are past the tail: art's READY (#3) among them
-  const board = [8, 9].map(seq => JSON.stringify({ seq, agent: 'bo', to: ['coordinator'], text: 'READY done', time: 't' })).join('\n') + '\n'
+  const board = [8, 9].map(seq => JSON.stringify({ seq, agent: 'bo', to: ['coordinator'], text: 'READY done', ask: false, kind: 'ready', time: 't' })).join('\n') + '\n'
   const report = {
     items: [], members: {}, reported: { art: { seq: 3, word: 'READY', partial: false, members: [] }, bo: { seq: 9, word: 'READY', partial: false, members: [] } },
     edges: { 'art>coordinator': 2, 'coordinator>art': 1, 'bo>coordinator': 3 }, through: 9,
@@ -516,7 +516,7 @@ test('read off the board\'s tail alone, a closed run still names the reports and
   expect(shown.members.map(m => [m.name, m.detail])).toEqual([['coordinator', ''], ['art', 'Last report: READY (#3)'], ['bo', 'Last report: READY (#9)']])
   expect(shown.earlierEdges).toEqual({ 'art>coordinator': 2, 'coordinator>art': 1, 'bo>coordinator': 1 })
   // A journal read whole is its own record: the report is not counted twice.
-  const whole = [1, 2].map(seq => JSON.stringify({ seq, agent: 'bo', to: ['coordinator'], text: 'READY done', time: 't' })).join('\n') + '\n'
+  const whole = [1, 2].map(seq => JSON.stringify({ seq, agent: 'bo', to: ['coordinator'], text: 'READY done', ask: false, kind: 'ready', time: 't' })).join('\n') + '\n'
   expect(parse('/p/.swarm/x-20261116-101010', whole, roster, [], 1, report as never).earlierEdges).toEqual({ 'bo>coordinator': 1 })
   // A report counted past the tail's end (a post landed between the two reads) is not joined to it: its newer
   // routes would be drawn as history before their post is shown.
@@ -531,7 +531,7 @@ test('F19: a malformed roster, token count or report draws what it can, and no l
   const empty = parse('/p/.swarm/x-20261116-101010', '', '{}', [])
   expect([empty.title, empty.members, empty.posts]).toEqual(['', [], []])
   const roster = JSON.stringify({ title: 'T', usage: { tokens: { a: '7', b: 'x' } }, members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, bad: null, art: { role: 'worker', last_read_seq: 0 } } })
-  const board = [1, 2, 3].map(seq => JSON.stringify({ seq, agent: 'art', text: '@coordinator hi', time: 't' })).join('\n') + '\nnull\n'
+  const board = [1, 2, 3].map(seq => JSON.stringify({ seq, agent: 'art', to: ['coordinator'], text: '@coordinator hi', ask: false, time: 't' })).join('\n') + '\nnull\n'
   const none = parse('/p/.swarm/x-20261116-101010', board, roster, [], 0, { items: [], members: { art: { type: 'worker' } } } as never)
   expect(none.posts).toEqual([])
   expect(none.earlierEdges).toEqual({ 'art>coordinator': 3 })
@@ -590,7 +590,7 @@ test('the hive reads a lookup by its command, and draws whatever mood and time i
     expect(art).not.toMatch(/NaN|Infinity|--\d|\d\.\d+ms/)
   }
   expect(hiveArt('unknown' as never)).toBe(hiveArt('sleep'))
-  expect(graphSvg({ title: 'T', dir: 'd', isClosed: false, posts: [post('@coordinator hi', ['coordinator'])], members: [], attention: [], budget: 0, tokens: {} }, 1, new Set(), true, true, true, NaN)).not.toContain('NaN')
+  expect(drawGraph({ title: 'T', dir: 'd', isClosed: false, posts: [post('@coordinator hi', ['coordinator'])], members: [], attention: [], budget: 0, tokens: {} }, 1, new Set(), true, true, true, NaN, false, Infinity).svg!).not.toContain('NaN')
 })
 
 test('@verifiers reaches every live verifier and @dependents whoever waits for the sender, as board.py reads them', () => {
@@ -608,15 +608,15 @@ test('@verifiers reaches every live verifier and @dependents whoever waits for t
   // without a sender nobody depends on it; in code it is no mention at all
   expect(targets('@dependents', roster)).toEqual([])
   expect(targets('`@verifiers`', roster, 'parser')).toEqual([])
-  // a board written before `to` was recorded is read with its sender
-  expect(parsePosts(JSON.stringify({ seq: 1, agent: 'parser', text: '@dependents go', time: 't' }), roster)[0]?.to).toEqual(['lexer', 'docs'])
+  // a post's recipients are those the board recorded: one with none reaches nobody its text names
+  expect(parsePosts(JSON.stringify({ seq: 1, agent: 'parser', text: '@dependents go', time: 't' }))[0]?.to).toEqual([])
 })
 
 test('a READY keeps its commit only when it is a full id, and a member paused on its own budget says so', () => {
-  const line = (revision: unknown) => JSON.stringify({ seq: 1, agent: 'parser', text: 'READY', time: 't', to: [], revision })
-  expect(parsePosts(line('a'.repeat(40)), {})[0]?.revision).toBe('a'.repeat(40))
-  expect(parsePosts(line('b'.repeat(64)), {})[0]?.revision).toBe('b'.repeat(64))
-  for (const bad of [null, 'HEAD', 'abc123', '--output=/tmp/x', 'A'.repeat(40)]) expect('revision' in parsePosts(line(bad), {})[0]!).toBe(false)
+  const line = (revision: unknown) => JSON.stringify({ seq: 1, agent: 'parser', text: 'READY', ask: false, kind: 'ready', time: 't', to: [], revision })
+  expect(parsePosts(line('a'.repeat(40)))[0]?.revision).toBe('a'.repeat(40))
+  expect(parsePosts(line('b'.repeat(64)))[0]?.revision).toBe('b'.repeat(64))
+  for (const bad of [null, 'HEAD', 'abc123', '--output=/tmp/x', 'A'.repeat(40)]) expect('revision' in parsePosts(line(bad))[0]!).toBe(false)
   expect(detailOf('waiting', undefined, true)).toBe('its token budget is spent')
   expect(detailOf('working', undefined, true)).toBe('its token budget is spent')
   expect(detailOf('working', undefined)).toBe('')
@@ -665,7 +665,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     causes?: string[]
     decided_actions?: { board: string[]; verify: string[] }
     relayed_actions?: { board: string[]; tools: string[] }
-    brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief' | 'addressed'>; expect: string }[]
+    brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief'>; expect: string }[]
     policy?: { new: Policy; cases?: Array<{ name: string; raw: Record<string, unknown>; expect: Policy }> }
     wakes?: { name: string; occasion: WakeOccasion; expect: string | null }[]
     wakes_lead: { name: string; occasion: LeadOccasion; expect: string | null }[]
@@ -746,7 +746,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   // what a coordinator turn did is read off these lists alone: the hooks' own copies are the parity blocks
   if (parity.decided_actions) expect(DECIDED_ACTIONS).toEqual(parity.decided_actions)
   if (parity.relayed_actions) expect(RELAYED_ACTIONS).toEqual(parity.relayed_actions)
-  // whom a post briefs: the `brief` field on a post with `ask`, the heading's first @mention on an older one
+  // whom a post briefs: its `brief` field alone
   for (const one of parity.brief ?? []) expect([one.post, briefOf(one.post)]).toEqual([one.post, one.expect])
   for (const one of parity.edges ?? []) {
     const posts = one.posts.map((post, index) => ({ seq: index + 1, time: '', ...post }) as Post)
@@ -1141,8 +1141,8 @@ test('a post keeps the fields board.py adds only in their own shape, and an exce
   expect(postFields({ base: b, except: [] })).toEqual({ base: b })
   expect(postFields({ base: 'HEAD', partial: 'yes', members: 'x', candidate: 4 })).toEqual({})
   // parsePosts goes through the same check
-  const line = JSON.stringify({ seq: 1, agent: 'w', text: 'READY', time: 't', to: [], revision: a, base: b, except: [c, 'x'], conflicts: {} })
-  expect(parsePosts(line, {})[0]).toEqual({ seq: 1, agent: 'w', text: 'READY', time: 't', to: [], revision: a, base: b })
+  const line = JSON.stringify({ seq: 1, agent: 'w', text: 'READY', ask: false, kind: 'ready', time: 't', to: [], revision: a, base: b, except: [c, 'x'], conflicts: {} })
+  expect(parsePosts(line)[0]).toEqual({ seq: 1, agent: 'w', text: 'READY', ask: false, kind: 'ready', time: 't', to: [], revision: a, base: b })
 })
 
 test('a verdict whose rulings nobody can read keeps waking the coordinator once it is parsed', () => {
@@ -1183,7 +1183,7 @@ test('a post keeps the question, reply, coverage, verdict and answer fields the 
   expect(postFields({ rulings: null })).toEqual({})
   // the verdict icon reads the recorded outcome, not the words, once the line has gone through parsePosts
   const line = JSON.stringify({ seq: 1, agent: 'v', text: 'All good, I think', time: 't', to: [], outcome: 'fail', ask: true })
-  const [post] = parsePosts(line, {})
+  const [post] = parsePosts(line)
   expect(post?.ask).toBe(true)
   expect(verdictOf(post!)?.label).toBe('NOT PASSED')
 })
@@ -1552,7 +1552,7 @@ test('guard and roster regressions (#5-#8): BOARD_CALL/actsAsAnother false posit
       dev: { role: 'worker', id: 'd1', last_read_seq: 1 },
     },
   })
-  const boardJsonl = JSON.stringify({ seq: 1, agent: 'coordinator', text: '@all check in', time: 't' })
+  const boardJsonl = JSON.stringify({ seq: 1, agent: 'coordinator', to: ['scout', 'arch', 'cons', 'dev'], text: '@all check in', ask: false, time: 't' })
   const agents = ['s1', 'a1', 'c1', 'd1'].map(id => ({ id, description: '', type: 'swarm:worker', status: 'idle' })) as never
   const idleHint = { type: 'worker', model: 'sonnet', effort: 'medium', depends: [], owns: '', ready: false, blocked_on: [], asked: 0, unreachable: false }
   const parsed = parse('/r/.swarm/x-20260101-000000', boardJsonl, rosterJson, agents, 300, {
@@ -1658,7 +1658,7 @@ test('visual polish: animated emblems, progress bars, semantic icons, status dot
       { name: 'verifier', role: 'verifier', type: 'verifier', model: 'sonnet', effort: 'medium', status: 'waiting', detail: '', owns: '', depends: [], posts: 0, unread: 0 },
     ],
   }
-  const liveGraph = graphSvg(sample, 1, new Set(), false, true, true, 250)
+  const liveGraph = drawGraph(sample, 1, new Set(), false, true, true, 250, false, Infinity).svg!
   expect(liveGraph).toContain('packet-tail')
   expect(liveGraph).toContain('p-ping')
   expect(liveGraph).toContain('filter id="sh"')
@@ -1666,22 +1666,22 @@ test('visual polish: animated emblems, progress bars, semantic icons, status dot
   expect(liveGraph).not.toContain('url(#hub)')
   expect(liveGraph).not.toContain('pattern')
   expect(liveGraph).not.toContain('class="surface"')
-  const replayGraph = graphSvg(sample, 1, new Set(), true, false, false, 0)
+  const replayGraph = drawGraph(sample, 1, new Set(), true, false, false, 0, false, Infinity).svg!
   expect(replayGraph).toContain('packet-tail')
   expect(replayGraph).not.toContain('indefinite')
   expect(replayGraph).not.toContain('p-ping')
-  const remounted = graphSvg(sample, 1, new Set(), true, false, false, 370)
+  const remounted = drawGraph(sample, 1, new Set(), true, false, false, 370, false, Infinity).svg!
   expect(remounted).toContain('animateMotion begin="-370ms" dur="0.84s"')
   expect(remounted).toContain('stroke-dashoffset" from="102" to="0" begin="-370ms" dur="0.84s"')
   expect(remounted).toContain('begin="436ms" dur="0.34s"')
 
   // Graph SVG legend reflects @all post counts and Expand @all toggle state
-  expect(graphSvg(sample, 1, new Set(), false, true, false, 0, false)).toContain('no @all posts yet')
+  expect(drawGraph(sample, 1, new Set(), false, true, false, 0, false, Infinity).svg!).toContain('no @all posts yet')
   const withAll = { ...sample, posts: [...sample.posts, { seq: 2, agent: 'coordinator', to: ['parser', 'verifier'], text: '@all sync', time: 't' }] }
-  expect(graphSvg(withAll, 2, new Set(), false, true, false, 0, false)).toContain('>@all 1<')
-  expect(graphSvg(withAll, 2, new Set(), false, true, false, 0, false)).toContain('@all posts, drawn by Expand @all')
-  expect(graphSvg(withAll, 2, new Set(), false, true, false, 0, true)).toContain('@all posts, drawn as dashed arrows')
-  expect(graphSvg(withAll, 1, new Set(), false, false, false, 0, false)).toContain('no @all posts yet')
+  expect(drawGraph(withAll, 2, new Set(), false, true, false, 0, false, Infinity).svg!).toContain('>@all 1<')
+  expect(drawGraph(withAll, 2, new Set(), false, true, false, 0, false, Infinity).svg!).toContain('@all posts, drawn by Expand @all')
+  expect(drawGraph(withAll, 2, new Set(), false, true, false, 0, true, Infinity).svg!).toContain('@all posts, drawn as dashed arrows')
+  expect(drawGraph(withAll, 1, new Set(), false, false, false, 0, false, Infinity).svg!).toContain('no @all posts yet')
 })
 
 test('member bees keep their wings, antennae, and striped body across statuses and energize when working', () => {
@@ -2208,7 +2208,7 @@ test('TS audit regressions (#2, #4, #8, #11, #17): figuresIn thousands+unit, ask
 
   // Bug #8: silent false positives for heavy specialists, investigator review items, and full-journal unread > 0
   const baseMember = { role: 'worker', id: 'a1', last_read_seq: 1 }
-  const tailBoard = JSON.stringify({ seq: 3, agent: 'coordinator', to: ['dev', 'inv', 'heavy-inv'], text: '@dev @inv @heavy-inv BRIEF', time: '2026-11-25T10:00:00Z' })
+  const tailBoard = JSON.stringify({ seq: 3, agent: 'coordinator', to: ['dev', 'inv', 'heavy-inv'], text: '@dev @inv @heavy-inv BRIEF', ask: false, brief: 'dev,inv,heavy-inv', time: '2026-11-25T10:00:00Z' })
   const agents = [
     { id: 'a1', type: 'swarm:worker', status: 'completed' },
     { id: 'a2', type: 'swarm:investigator', status: 'completed' },
@@ -2234,7 +2234,7 @@ test('TS audit regressions (#2, #4, #8, #11, #17): figuresIn thousands+unit, ask
     unread: { dev: 1, inv: 0, 'heavy-inv': 0 },
   }
   // dev has unread=1 in full journal even when local tail posts don't address dev (local unread = 0)
-  const devBoard = JSON.stringify({ seq: 2, agent: 'coordinator', to: ['dev'], text: '@dev BRIEF', time: '2026-11-25T10:00:00Z' })
+  const devBoard = JSON.stringify({ seq: 2, agent: 'coordinator', to: ['dev'], text: '@dev BRIEF', ask: false, brief: 'dev', time: '2026-11-25T10:00:00Z' })
   const parsedSuppressed = parse('/r', `${devBoard}\n${tailBoard.replace('"to":["dev","inv","heavy-inv"]', '"to":["inv","heavy-inv"]')}`, rosterJson, agents, 300, report)
   expect(parsedSuppressed.attention.filter(item => item.kind === 'silent')).toEqual([])
 
@@ -2829,16 +2829,15 @@ test('BUDGET-2: a figure with another unit, or an increment with no budget in it
   expect([figuresIn('Set the token limit to 2,000'), figuresIn('set the budget to 3M'), figuresIn('set the limit to 2,000 tokens')]).toEqual([[2_000], [3_000_000], [2_000]])
 })
 
-test('a closed run names each member\'s last report by the post\'s fields, and by its first word only when it has none', () => {
+test('a closed run names each member\'s last report by the post\'s fields, never by its first word', () => {
   const reports = [
     // the kind decides, whatever the words say
     { seq: 1, agent: 'w', text: 'Parser done.', time: 't', kind: 'ready' },
     { seq: 2, agent: 'w2', text: 'READY after all? No, withdrawing.', time: 't', kind: 'revise' },
     // a post the coordinator wrote about another member is no report of the coordinator's
     { seq: 3, agent: 'coordinator', text: 'READY inv\nConfirmed inv\'s finding #1.', time: 't', kind: 'ready', subject: 'inv' },
-    // legacy: a post with neither field is read by its first word
+    // with neither field a post is no report, whatever its first word and whether or not it has `ask`
     { seq: 4, agent: 'old', text: 'READY\ndone', time: 't' },
-    // a plain post of 0.4.12 on (it has `ask`) is no report, whatever its first word
     { seq: 5, agent: 'plain', text: 'FINDING: the lexer drops tabs', time: 't', ask: false },
   ].map(post => JSON.stringify(post)).join('\n')
   const ended = parse('/project/.swarm/demo-20261116-101010', reports, JSON.stringify({
@@ -2848,7 +2847,7 @@ test('a closed run names each member\'s last report by the post\'s fields, and b
       plain: { role: 'worker', profile: 'investigator', last_read_seq: 0 } },
   }), [], 300)
   expect(ended.members.map(m => [m.name, m.detail])).toEqual([
-    ['coordinator', ''], ['w', 'Last report: READY (#1)'], ['w2', 'Last report: REVISE (#2)'], ['inv', 'No outcome recorded'], ['old', 'Last report: READY (#4)'],
+    ['coordinator', ''], ['w', 'Last report: READY (#1)'], ['w2', 'Last report: REVISE (#2)'], ['inv', 'No outcome recorded'], ['old', 'No outcome recorded'],
     ['plain', 'No outcome recorded'],
   ])
 })
@@ -2885,30 +2884,30 @@ test('a coordinator turn is decided, relayed or noop by the calls that ran, neve
 
 test('a verify.py command is read for its action as the guard reads it, and only one that runs the script', () => {
   const run = '/project/.swarm/demo-20261116-101010'
-  expect(verifyCalls(`python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
-  expect(verifyCalls(`python3 -B /p/verify.py "${run}" /project prepare shared --check='make test' && python3 /p/verify.py ${run} /project commit c1 -m done`)).toEqual(['prepare', 'commit'])
+  expect(turnCalls(`python3 /p/verify.py ${run} /project accept c1`)).toEqual(['verify accept'])
+  expect(turnCalls(`python3 -B /p/verify.py "${run}" /project prepare shared --check='make test' && python3 /p/verify.py ${run} /project commit c1 -m done`)).toEqual(['verify prepare', 'verify commit'])
   // reading or copying the script runs nothing
-  expect(verifyCalls(`cat /p/verify.py; cp /p/verify.py /tmp/x`)).toEqual([])
-  expect(verifyCalls(`grep accept /p/verify.py`)).toEqual([])
-  expect(verifyCalls(`python3 /p/board.py ${run} read coordinator`)).toEqual([])
+  expect(turnCalls(`cat /p/verify.py; cp /p/verify.py /tmp/x`)).toEqual([])
+  expect(turnCalls(`grep accept /p/verify.py`)).toEqual([])
+  expect(turnCalls(`python3 /p/board.py ${run} read coordinator`)).toEqual(['board read'])
   // a substitution runs its command, once, at any depth; quoted text runs nothing
-  expect(verifyCalls(`X=$(python3 /p/verify.py ${run} /project accept c1)`)).toEqual(['accept'])
-  expect(verifyCalls('X=`python3 /p/verify.py ' + run + ' /project accept c1`')).toEqual(['accept'])
-  expect(verifyCalls(`echo "$(echo $(python3 /p/verify.py ${run} /project commit c1))"`)).toEqual(['commit'])
-  expect(verifyCalls(`echo '$(python3 /p/verify.py ${run} /project accept c1)'`)).toEqual([])
+  expect(turnCalls(`X=$(python3 /p/verify.py ${run} /project accept c1)`)).toEqual(['verify accept'])
+  expect(turnCalls('X=`python3 /p/verify.py ' + run + ' /project accept c1`')).toEqual(['verify accept'])
+  expect(turnCalls(`echo "$(echo $(python3 /p/verify.py ${run} /project commit c1))"`)).toEqual(['verify commit'])
+  expect(turnCalls(`echo '$(python3 /p/verify.py ${run} /project accept c1)'`)).toEqual([])
   // after `||` it runs when the left failed, which a successful line cannot rule out; after `true` or `:` never
-  expect(verifyCalls(`false || python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
-  expect(verifyCalls(`python3 /p/board.py ${run} status || python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
-  expect(verifyCalls(`: || python3 /p/verify.py ${run} /project accept c1`)).toEqual([])
-  expect(verifyCalls(`true || python3 /p/verify.py ${run} /project accept c1`)).toEqual([])
-  expect(verifyCalls(`true || X=$(python3 /p/verify.py ${run} /project accept c1)`)).toEqual([])
-  expect(verifyCalls(`cd /project && python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
-  expect(verifyCalls(`true || echo no; python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
+  expect(turnCalls(`false || python3 /p/verify.py ${run} /project accept c1`)).toEqual(['verify accept'])
+  expect(turnCalls(`python3 /p/board.py ${run} status || python3 /p/verify.py ${run} /project accept c1`)).toEqual(['board status', 'verify accept'])
+  expect(turnCalls(`: || python3 /p/verify.py ${run} /project accept c1`)).toEqual([])
+  expect(turnCalls(`true || python3 /p/verify.py ${run} /project accept c1`)).toEqual([])
+  expect(turnCalls(`true || X=$(python3 /p/verify.py ${run} /project accept c1)`)).toEqual([])
+  expect(turnCalls(`cd /project && python3 /p/verify.py ${run} /project accept c1`)).toEqual(['verify accept'])
+  expect(turnCalls(`true || echo no; python3 /p/verify.py ${run} /project accept c1`)).toEqual(['verify accept'])
   expect(turnCalls(`false || python3 /p/verify.py ${run} /project accept c1`)).toEqual(['verify accept'])
   // the script is the word python runs, not an assignment before it that names the script too
-  expect(verifyCalls(`SCRIPT=/tmp/verify.py python3 /p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
-  expect(verifyCalls(`/p/verify.py ${run} /project accept c1`)).toEqual(['accept'])
-  expect(verifyCalls(`python3 -B -W ignore /p/verify.py ${run} /project accept c1 >/dev/null`)).toEqual(['accept'])
+  expect(turnCalls(`SCRIPT=/tmp/verify.py python3 /p/verify.py ${run} /project accept c1`)).toEqual(['verify accept'])
+  expect(turnCalls(`/p/verify.py ${run} /project accept c1`)).toEqual(['verify accept'])
+  expect(turnCalls(`python3 -B -W ignore /p/verify.py ${run} /project accept c1 >/dev/null`)).toEqual(['verify accept'])
   // a turn's record reads board.py by the same rule
   // a statement before `;`, `|`, `&&` or `||` ran, and counts; one after `||` counts unless the left never fails
   expect(turnCalls(`R=$(python3 /p/board.py ${run} status) && python3 /p/verify.py ${run} /project prepare shared || python3 /p/board.py ${run} post coordinator`))
@@ -2925,33 +2924,20 @@ test('a verify.py command is read for its action as the guard reads it, and only
   expect(turnCalls(`X=$(python3 /p/board.py ${run} dispatch; python3 /p/board.py ${run} status) && echo "$X"`)).toEqual(['board dispatch', 'board status'])
 })
 
-test('a brief is the post the board recorded as one; only a post without ask is read by its heading', () => {
+test('a brief is the post the board recorded as one, never one that starts with the word', () => {
   const briefed = { ...post('@w fix the lexer', ['w']), agent: 'coordinator', ask: false, brief: 'w' }
   expect(briefOf(briefed)).toBe('w')
   expect(verdictOf(briefed)?.label).toBe('BRIEF')
-  // a post of 0.4.12 on that only starts with the word is no brief, and shows no BRIEF chip; the word stays in its body
+  // a post that only starts with the word is no brief, and shows no BRIEF chip; the word stays in its body
   const worded = { ...post('@w BRIEF fix the lexer', ['w']), agent: 'coordinator', ask: false }
   expect(briefOf(worded)).toBe('')
   expect(verdictOf(worded)).toBeUndefined()
   expect(chipped(worded)).toBe('BRIEF fix the lexer')
-  // an older post is read by its heading, and the chip strips the word it shows
-  const legacy = { ...post('@w BRIEF\nfix the lexer', ['w']), agent: 'coordinator' }
-  expect(briefOf(legacy)).toBe('w')
-  expect(verdictOf(legacy)?.label).toBe('BRIEF')
-  expect(chipped(legacy)).toBe('fix the lexer')
   // the field is kept off the board line, and only as a member's name
   expect(postFields({ brief: 'w' }).brief).toBe('w')
   expect(postFields({ brief: 3 }).brief).toBeUndefined()
   // a shared brief names every member it briefs
-  expect(briefOf({ ...briefed, text: '@a @b BRIEF the seam', brief: 'a,b' })).toBe('a,b')
-  // a 0.4.12 brief, archived runs included, keeps its chip by the `addressed` it persisted, kept off the board line
-  const kept = postFields({ ask: false, addressed: ['W', 4] })
-  expect(kept.addressed).toEqual(['W'])
-  const old = { ...worded, ...postFields({ ask: false, addressed: ['w'] }) }
-  expect(briefOf(old)).toBe('w')
-  expect(verdictOf(old)?.label).toBe('BRIEF')
-  expect(chipped(old)).toBe('fix the lexer')
-  expect(verdictOf({ ...worded, addressed: [] })).toBeUndefined()
+  expect(briefOf({ brief: 'a,b' })).toBe('a,b')
   // a post the board recorded as a brief shows BRIEF: a leading READY is not the chip's word, so it stays in the body
   const readyBrief = { ...briefed, text: '@w READY to start: fix the lexer' }
   expect(verdictOf(readyBrief)?.label).toBe('BRIEF')
@@ -3176,7 +3162,7 @@ test('a grant post on the board is read as no report and wakes nobody', () => {
   const roster = JSON.stringify({ members: { coordinator: { role: 'coordinator' }, parser: { role: 'worker' } } })
   const grant = { seq: 1, agent: 'coordinator', to: ['parser'], text: '@parser granted paths=b', time: '2026-01-01T00:00:00Z', kind: 'grant', ask: false }
   expect(() => parse('/r', JSON.stringify(grant), roster, [])).not.toThrow()
-  expect(reportOf({ text: 'x', kind: 'grant', ask: false })).toBeUndefined()
+  expect(reportOf({ text: 'x', kind: 'grant' })).toBeUndefined()
 })
 
 test('an unread approval post wakes the coordinator with its candidate as the source', () => {
@@ -3604,7 +3590,6 @@ test('bashWriteTargets follows only leading literal cd statements and reads any 
 })
 
 test('unified visual polish: 51x34 member bees, detailIconOf mapping, smooth bee/hive easing, and layered graph trails', () => {
-  expect(MEMBER_BEE_PX).toEqual({ width: 51, height: 34 })
   expect(MEMBER_BEE_PX.width / MEMBER_BEE_PX.height).toBe(3 / 2)
 
   expect(detailIconOf('Last report: VERIFIED (#19)', 'closed', false)).toBe('pass')
@@ -3636,7 +3621,7 @@ test('unified visual polish: 51x34 member bees, detailIconOf mapping, smooth bee
       { name: 'verifier', role: 'verifier', type: 'verifier', model: 'sonnet', effort: 'medium', status: 'waiting', detail: '', owns: '', depends: [], posts: 0, unread: 0 },
     ],
   }
-  const liveGraph = graphSvg(sample, 1, new Set(), false, true, true, 120)
+  const liveGraph = drawGraph(sample, 1, new Set(), false, true, true, 120, false, Infinity).svg!
   expect(liveGraph).toContain('packet-trail')
   expect(liveGraph).toContain('@keyframes coord-breath')
   expect(liveGraph).toContain('.coord-hex-outer{animation:none}')
@@ -4498,18 +4483,18 @@ test('the five phases are the five reference files the skill ships', () => {
 test('a FAIL whose findings are its rejected worker\'s own wakes nobody, read straight off the board line', () => {
   const line = (raised: unknown[]) => JSON.stringify({ seq: 3, time: 't', agent: 'v', text: 'NOT PASSED', to: ['coordinator', 'w'],
     ask: false, outcome: 'fail', rejects: ['w'], findings: ['F1'], rulings: {}, raised })
-  const [post] = parsePosts(line([{ id: 'F1', evidence: 'x', cause: 'unit' }]), {})
+  const [post] = parsePosts(line([{ id: 'F1', evidence: 'x', cause: 'unit' }]))
   if (post === undefined) throw new Error('the board line did not parse')
   // The parser is inside the test: a cause it dropped would make every owned FAIL wake the coordinator (board.py reads it).
   expect(post.raised).toEqual([{ id: 'F1', evidence: 'x', cause: 'unit' }])
   const occasion = { on: 'post' as const, post, consult: false, ceiling: false, plan: true, successor: false,
     rejects_ready: true, policy: normalizePolicy({}) }
   expect(wakesCoordinator(occasion)).toBe(null)
-  const [seam] = parsePosts(line([{ id: 'F1', evidence: 'x', cause: 'seam' }]), {})
+  const [seam] = parsePosts(line([{ id: 'F1', evidence: 'x', cause: 'seam' }]))
   if (seam === undefined) throw new Error('the board line did not parse')
   expect(wakesCoordinator({ ...occasion, post: seam })).toBe('unread')
   // A cause nobody named is no cause: the entry keeps its id and evidence and the verdict wakes the coordinator.
-  const [unknown] = parsePosts(line([{ id: 'F1', evidence: 'x', cause: 'weather' }]), {})
+  const [unknown] = parsePosts(line([{ id: 'F1', evidence: 'x', cause: 'weather' }]))
   if (unknown === undefined) throw new Error('the board line did not parse')
   expect(unknown.raised).toEqual([{ id: 'F1', evidence: 'x' }])
   expect(wakesCoordinator({ ...occasion, post: unknown })).toBe('unread')
