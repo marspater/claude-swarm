@@ -433,6 +433,9 @@ function windUp(dir: string, used: number, budget: number): void {
 let leadSeen: { dir: string; holder?: Seen<HolderSpot>; kind?: Seen<Standing['kind']>; held?: Seen<number | undefined> } = { dir: '' }
 // The return of a run to its leader that was toasted, by run, coordinators so far and reason: each is said once.
 let returnToasted = ''
+// The check run last said to be running, by its run and token, and how long the run before it took: said once each.
+let checksToasted = ''
+let checksTook: { dir: string; seconds: number } | undefined
 // The cache lifetime the run's log holds for each loop, by run folder and name: `stats` prices a loop's cache writes by it.
 const cacheLifetimes = new Map<string, string>()
 // What is left of a five-minute cache at most: a conversation's that has longer to run is kept an hour.
@@ -989,6 +992,10 @@ const NOTICE_HOLD_MS = 10_000
 // How long a notice the host dropped waits before it is submitted again: the session was stopped or refuses prompts, and
 // one the user stopped is theirs to restart. The marks `untell` restored make it owed until then.
 const DROP_RETRY_MS = 60_000
+
+const SECONDS_IN_MINUTE = 60
+/** SECONDS as the person reads a wait: `40 s` under a minute, else whole minutes rounded up. */
+const minutesOf = (seconds: number): string => seconds < SECONDS_IN_MINUTE ? `${Math.max(1, Math.round(seconds))} s` : `${Math.ceil(seconds / SECONDS_IN_MINUTE)} min`
 
 /** What the run in DIR still does, said after ENDED's held-back turn end so that it does not read as the run's end; '' when the pane's snapshot shows nothing. */
 async function goesOn($: EngineInterface, dir: string | undefined, ended: string): Promise<string> {
@@ -3136,6 +3143,16 @@ async function refresh($: EngineInterface): Promise<void> {
     if (returned && standing?.kind === 'returned' && returned !== returnToasted) {
       returnToasted = returned
       $.ui.toast(RETURN_TOASTS[standing.why])
+    }
+    // Checks that run while nobody's turn does are the run still working: said once per check run, at no model turn's
+    // cost. Without it a run waiting on them read as finished (seen 2026-12-23).
+    const check = full.check
+    if (owned && check?.started != null && check.finished != null) checksTook = { dir, seconds: check.finished - check.started }
+    const checking = owned && check && isChecking(full) ? `${dir}\n${check.token}` : ''
+    if (checking && checking !== checksToasted) {
+      checksToasted = checking
+      const before = checksTook?.dir === dir ? ` The last run took ${minutesOf(checksTook.seconds)}.` : ''
+      $.ui.toast(`Swarm: the candidate's checks are running. The run goes on by itself when they end.${before}`)
     }
     // Between two coordinators: the last one handed over and its successor is on its way, so nobody else is woken. A paused
     // or spent run starts nobody: this conversation hears of that, and the successor comes with the resume.

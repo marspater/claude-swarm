@@ -708,6 +708,14 @@ test('while the checks work, every poll asks the board for its attention report 
   const ended = asked()
   for (let i = 0; i < 3; i++) await clock.advance(2000)
   expect(asked()).toBe(ended)
+  // The person is told once per check run that the run still works, and how long the run before it took: with no
+  // member's turn running, a run waiting on its checks read as finished (seen 2026-12-23).
+  const said = () => seen.toasts.filter(text => text.includes('checks are running'))
+  expect(said()).toEqual(["Swarm: the candidate's checks are running. The run goes on by itself when they end."])
+  files.check = { ...CHECKED, token: 't2', state: 'running', queued: 4, started: 5, finished: null, reason: null, class: null, tries: 1 }
+  files.verification = '{"check":"running again"}'
+  for (let i = 0; i < 3; i++) await clock.advance(2000)
+  expect(said().slice(1)).toEqual(["Swarm: the candidate's checks are running. The run goes on by itself when they end. The last run took 1 s."])
 })
 
 // Nothing on disk changes while a long suite runs: the mounted pane's age still moves with the clock.
