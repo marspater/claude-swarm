@@ -336,12 +336,8 @@ export async function carriedRun($: Engine, on: On, options: { peek?: () => Prom
 
 // The pane's engine on the demo run, its board and roster as the test holds them.
 export function demoPane(on: On, board: () => string, roster: () => string) {
-  on('command.register', () => ({ value: { command: 'swarm-board' } }))
+  projectHost(on)
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('fs.exists', () => ({ value: true }))
   const demoFile = (path: string): string => {
     if (path.endsWith('/current')) return 'demo\n'
@@ -399,12 +395,8 @@ export const AUDIT_RUN = '/project/.swarm/audit-20261122-090000'
 export const OLD_RUN = 'old-20261121-090000'
 export function auditEngine(on: On, read: (path: string) => string, agents: () => unknown[] | Promise<unknown[]> = () => []) {
   const toasts: string[] = []
-  on('command.register', () => ({ value: { command: 'swarm-board' } }))
+  projectHost(on)
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('fs.exists', () => ({ value: true }))
   on('fs.list', () => ({ value: [{ name: OLD_RUN, kind: 'dir' }, { name: AUDIT_RUN.split('/').at(-1)!, kind: 'dir' }] as never }))
   on('fs.read', (_, e) => ({ value: e.path.endsWith('/current') ? AUDIT_RUN.split('/').at(-1)! : read(e.path) }))
@@ -438,6 +430,14 @@ export const idleHost = (on: On, ...agents: ReturnType<typeof agent>[]) => {
   on('agent.list', () => ({ value: agents as never }))
   on('tool.call', () => ({ result: {} }))
 }
+/** A session's plainest host: every command and tool registers, and the project is /project. */
+export const projectHost = (on: On): void => {
+  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
+  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/project' }))
+  on('session.root', () => ({ value: '/project' }))
+}
 /** A session in CWD whose conversation drives RUN: its first board command binds it. */
 export const drives = async ($: Engine, run = OWNED, cwd = '/project') => {
   await $.session.start({ cwd, surface: 'desktop', isInteractive: true })
@@ -448,12 +448,8 @@ export const drives = async ($: Engine, run = OWNED, cwd = '/project') => {
 export function strangerTo(on: On, agents: unknown[] = [{ id: 'gp1', description: 'Fix the tests', type: 'general-purpose', status: 'running' }]) {
   const other = '/project/.swarm/other-20261117-090000'
   const seen = { commands: [] as string[], calls: [] as { run: string; action: string }[], reads: [] as string[], placed: [] as string[], opened: [] as string[], toasts: [] as string[], prompts: [] as string[], sends: [] as string[] }
-  on('command.register', () => ({ value: { command: 'swarm-board' } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  projectHost(on)
   on('session.id', () => ({ value: 'this-conversation' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('session.usage', () => ({ value: { context: { tokens: 900_000 } } as never }))
   on('ui.panes', () => ({ value: [] }))
   on('ui.place', (_, e) => { seen.placed.push(e.id); return { value: { isPlaced: true, requestId: e.id } } })

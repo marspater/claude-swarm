@@ -1,7 +1,7 @@
 import type { McpToolInputs } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import { wakeMessage } from './command'
-import { BOARD, BRIEFED, CHECKED, OWNED, PANE, ROSTER, ROSTER_STATE, agent, drives, idleHost, boundaryRun, checkRun, commandCompactionFixture, drivenRun, economyRun, gate, growPast, handBackRun, hostHandBack, lsFiles, owning, plainHandBack, posts, regrow, settle, toolCall, wakeRun, type Draft } from './register.fixtures'
+import { BOARD, BRIEFED, CHECKED, OWNED, PANE, ROSTER, ROSTER_STATE, agent, drives, idleHost, projectHost, boundaryRun, checkRun, commandCompactionFixture, drivenRun, economyRun, gate, growPast, handBackRun, hostHandBack, lsFiles, owning, plainHandBack, posts, regrow, settle, toolCall, wakeRun, type Draft } from './register.fixtures'
 
 test('a /compact command whose call returns before its compaction event is settled by that event', async ($, on) => {
   const { usage, stages, asked, raise } = commandCompactionFixture(on, $, () => true)
@@ -2153,11 +2153,7 @@ test('pane visual consistency: uniform member card structure across coordinator 
     { seq: 2, agent: 'board-fix', to: ['coordinator'], text: '@coordinator READY\nFixed board.py.', ask: false, kind: 'ready', time: '2026-12-06T19:01:00+0100' },
     { seq: 3, agent: 'hooks-cmd', to: ['coordinator'], text: '@coordinator READY\nFixed command.ts.', ask: false, kind: 'ready', time: '2026-12-06T19:02:00+0100' },
   ].map(p => JSON.stringify(p)).join('\n') + '\n'
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
+  projectHost(on)
   on('session.id', () => ({ value: 'other-conv' }))
   on('fs.exists', () => ({ value: true }))
   on('fs.list', () => ({ value: [{ name: 'earlier-20261205-100000', kind: 'dir' }, { name: 'closed-20261206-190000', kind: 'dir' }] as never }))

@@ -1,7 +1,7 @@
 import type { McpToolInputs } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import { actsAsAnother } from './guard'
-import { BOARD, EVERY_WAKE, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, agent, drives, idleHost, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, ledRun, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, swarmCommand, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
+import { BOARD, EVERY_WAKE, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, agent, drives, idleHost, projectHost, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, ledRun, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, swarmCommand, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
 
 // The run-folder guard reads the run path as the member typed it: what the shell would expand is refused by name, what a
 // quote or an escape makes literal is the folder's own name, and `$PWD` is the session's own folder only while nothing
@@ -2048,13 +2048,9 @@ test('review: a run bound while the closed run\'s roster is read again keeps its
   const atHold = new Promise<void>(resolve => { reached = resolve })
   const held = new Promise<void>(resolve => { release = resolve })
   const rosters: Record<string, () => object> = { [OWNED]: () => stateA, [NEXT]: () => stateB, [THIRD]: () => stateC }
-  on('command.register', () => ({ value: { command: 'swarm-board' } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
+  projectHost(on)
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('fs.exists', () => ({ value: false }))
   on('turn.complete', () => ({ text: '' }))
   on('ui.toast', () => ({ value: undefined }))

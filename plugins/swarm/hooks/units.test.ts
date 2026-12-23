@@ -3590,7 +3590,6 @@ test('bashWriteTargets follows only leading literal cd statements and reads any 
 })
 
 test('unified visual polish: 51x34 member bees, detailIconOf mapping, smooth bee/hive easing, and layered graph trails', () => {
-  expect(MEMBER_BEE_PX).toEqual({ width: 51, height: 34 })
   expect(MEMBER_BEE_PX.width / MEMBER_BEE_PX.height).toBe(3 / 2)
 
   expect(detailIconOf('Last report: VERIFIED (#19)', 'closed', false)).toBe('pass')

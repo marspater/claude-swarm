@@ -1,6 +1,6 @@
 import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { wakeMessage } from './command'
-import { BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, agent, drives, idleHost, askRun, auditEngine, carriedRun, compactCommand, demoPane, drivenRun, economyRun, ends, gate, growPast, killCommand, killable, owning, plainHandBack, posts, quietRun, regrow, settle, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
+import { BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, agent, drives, idleHost, projectHost, askRun, auditEngine, carriedRun, compactCommand, demoPane, drivenRun, economyRun, ends, gate, growPast, killCommand, killable, owning, plainHandBack, posts, quietRun, regrow, settle, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
 
 test('#5: isolated writer cannot edit main checkout, empty cwd falls back to activeDir, and isUnrecorded resume preserves isolated', async ($, on) => {
   let cwdValue = '/project'
@@ -1327,12 +1327,8 @@ test('UI audit regressions: compact 12x12 statusDot, Widget !isClosed guard, bud
       idleMember: { role: 'worker', last_read_seq: 1 },
     },
   })
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
+  projectHost(on)
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('fs.exists', () => ({ value: true }))
   on('fs.read', (_, e) => ({
     value: e.path.endsWith('/current') ? 'audit\n' : e.path.endsWith('/board.jsonl') ? board : rosterOf(),
@@ -1403,11 +1399,7 @@ test('Bugs 3, 4, 10 & UX layout: pane-close, openBoard reopen preserving state, 
     { seq: 2, agent: 'parser', to: ['coordinator'], text: '@coordinator READY\nDone.', ask: false, kind: 'ready', time: '2026-11-16T14:03:23+0100' },
   ].map(p => JSON.stringify(p)).join('\n') + '\n'
 
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
+  projectHost(on)
   on('session.id', () => ({ value: 'round2-conv' }))
   on('fs.exists', () => ({ value: true }))
   on('fs.read', (_, e) => ({
@@ -1581,13 +1573,9 @@ test('TS audit regressions (#1, #2, #7, #12, #13, #16, #17, Task 5): board limit
     agent('a2', 'w2', 'completed'),
     { id: 'a3', description: '@w3', type: 'swarm:worker', status: 'running', usage: [{ model: 'claude-opus-5-6', input_tokens: advisorInput, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }] },
   ]
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  projectHost(on)
   on('session.end', () => ({ sessionId: 'conv-audit' }))
   on('session.id', () => ({ value: 'conv-audit' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.panes', () => ({ value: [] }))
   on('ui.toast', () => ({ value: undefined }))
@@ -1735,12 +1723,8 @@ test('Board history row shares one line with right-aligned earlier posts, and wi
       'worker-a': { role: 'worker', id: 'w1', last_read_seq: 18 },
     },
   }
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  projectHost(on)
   on('session.id', () => ({ value: 'conv-wide-ui' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.panes', () => ({ value: [] }))
   on('ui.scroll', () => ({}))
@@ -2515,12 +2499,8 @@ test('a wake the coordinator relays is given back unsent when its member is paus
   const state = { members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, scout } }
   const commands: string[] = []
   let sends = 0
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('fs.read', () => ({ value: JSON.stringify(state) }))
   const result = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
   const token = '0123456789abcdef0123456789abcdef'

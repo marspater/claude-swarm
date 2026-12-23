@@ -2,7 +2,7 @@ import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { wakeMessage } from './command'
 import { semanticIcon } from './palette'
 import { INVALIDATE_SITES, RENDER_CAUSES, type RenderCause, type RenderTally } from './render-log'
-import { BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, agent, drives, idleHost, demoPane, ends, gate, killCommand, nearBudget, owning, posts, settle, swarmCommand, toolCall, type On, type ToolInput } from './register.fixtures'
+import { BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, agent, drives, idleHost, projectHost, demoPane, ends, gate, killCommand, nearBudget, owning, posts, settle, swarmCommand, toolCall, type On, type ToolInput } from './register.fixtures'
 
 test('with no swarm the pane says how to start one', async $ => {
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -125,12 +125,8 @@ test('a card with nothing else to say names its state: what a working member is 
 
 test('the pane draws the board, the members and the graph', async ($, on) => {
   // Nothing sits beneath the plugin: each hook here stands for the engine.
-  on('command.register', () => ({ value: { command: 'swarm-board' } }))
+  projectHost(on)
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('fs.exists', () => ({ value: true }))
   let board = BOARD
   let roster = ROSTER
@@ -506,12 +502,8 @@ test('the owning conversation retries failed wakes, acknowledges only the delive
   let roster = JSON.parse(ROSTER)
   let restore = ''
   const clock = mock.clock(on)
-  on('command.register', () => ({ value: { command: 'swarm-board' } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('fs.exists', () => ({ value: false }))
   on('fs.read', (_, e) => ({
     value: e.path === `${RUN}/board.jsonl` ? BOARD : e.path === `${RUN}/members.json` ? JSON.stringify(roster) : '',
@@ -746,12 +738,8 @@ test('a /clear while the board tool is being registered leaves the cleared conve
 })
 
 test('the shortcut paints no ground of its own over a backdrop the app frosts its panels on', async ($, on) => {
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('ui.panes', () => ({ value: [] }))
   on('fs.read', (_, e) => e.path === '/project/.swarm/current' ? { value: 'old-20261101-090000' } : { value: '' })
@@ -847,13 +835,9 @@ test('the shortcut leads crab-buddy\'s row and Swarm\'s own row goes', async ($,
 test('/clear keeps the poller alive, an exit stops it, and a start that cannot be checked is refused', async ($, on) => {
   let polls = 0
   let isBroken = false
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, event) => ({ cwd: event.cwd }))
+  projectHost(on)
   on('session.end', (_, event) => ({ sessionId: event.sessionId }))
   on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   let restores = 0
   on('process.run', (_, event) => {
     if (event.argv.includes('restore')) restores++
@@ -912,12 +896,8 @@ test('a board too large to read is tailed, and control characters never reach th
   const post = { seq: 1, agent: 'parser', to: ['coordinator'], time: '2026-11-16T14:03:22+0100',
     text: `@coordinator all \u001b[31mred\u001b[0m tests\u0007 pass\r\nsecond line\n${`${'word '.repeat(4000)}\n`.repeat(4)}` }
   let tails = 0
-  on('command.register', () => ({ value: { command: 'swarm-board' } }))
+  projectHost(on)
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('session.id', () => ({ value: 'fixture-conversation' }))
   on('fs.exists', () => ({ value: true }))
   on('fs.read', (_, e) => {
@@ -959,11 +939,7 @@ test('an unnamed Swarm agent is refused while the project has an open run, and a
     [{ id: 'a9', teammateId: 'art@team', description: '@art: icons', type: 'swarm:designer', status: 'running' }]
   const rearms: string[][] = []
   const starts: string[][] = []
-  on('command.register', () => ({ value: { command: 'swarm-board' } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
+  projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
   on('fs.exists', () => ({ value: true }))
   on('fs.read', (_, e) => ({ value: e.path.endsWith('/current') ? 'demo\n' : e.path.endsWith('.jsonl') ? '' : roster }))
@@ -1117,13 +1093,9 @@ test('attention items open their post, members say what they wait for, and a spe
     },
     limits: { budget: '1000' },
   }
-  on('command.register', () => ({ value: { command: 'swarm-board' } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
+  projectHost(on)
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('fs.exists', () => ({ value: false }))
   on('fs.read', (_, e) => ({
     value: e.path === `${RUN}/board.jsonl` ? BOARD : e.path === `${RUN}/members.json` ? JSON.stringify(state) : '',
@@ -1238,16 +1210,12 @@ test('a member starts only on the model the roster and the limits allow', async 
     art: { profile: 'designer' },
     parser: {},
   }
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, event) => ({ cwd: event.cwd }))
+  projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
   let closed = false
   let twins = false
   let adoptTo = ''
   let unregistered = false
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   const adoptions: string[][] = []
   on('process.run', (_, event) => {
     if (event.argv.includes('locate')) adoptions.push(event.argv.slice(event.argv.indexOf('locate') + 2))
@@ -1417,11 +1385,7 @@ test('starting a registered member binds the run, however the board commands wer
   const opened: string[] = []
   const submitted: string[] = []
   const aborted: string[] = []
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, event) => ({ cwd: event.cwd }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
+  projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
   on('ui.place', (_, event) => { placed.push(event.id); return { value: { isPlaced: true, requestId: event.id } } })
   on('ui.open', (_, event) => { opened.push(event.id); return { value: { isPlaced: true } } })
@@ -1511,11 +1475,7 @@ test('a specialist whose run was never bound adopts it on its first board call',
   let isRegistered = false
   // board.py's locate: 4 when an open run this conversation could drive does not know the name
   let locateExit = 0
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, event) => ({ cwd: event.cwd }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
+  projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
   on('ui.place', (_, event) => ({ value: { isPlaced: true, requestId: event.id } }))
   on('agent.list', () => ({
@@ -1550,12 +1510,8 @@ test('a specialist whose run ends while its start reads the board is not started
   const holding = new Promise<void>(resolve => { held = resolve })
   const gate = new Promise<void>(resolve => { release = resolve })
   let spawned = 0
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  projectHost(on)
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('session.id', () => ({ value: 'fixture-conversation' }))
   on('fs.read', async (_, e) => {
     if (e.path.endsWith('/board.jsonl')) {
@@ -1594,11 +1550,7 @@ test('concurrent starts reserve a member once and a recorded agent is resumed ra
   const starting = new Promise<void>(resolve => { begin = resolve })
   const gate = new Promise<void>(resolve => { finish = resolve })
   const addresses: string[] = []
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
+  projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
   on('fs.read', () => ({ value: JSON.stringify({ title: 'Demo', members: { coordinator: {}, parser } }) }))
   on('process.run', (_, e) => {
@@ -1637,11 +1589,7 @@ test('concurrent starts reserve a member once and a recorded agent is resumed ra
 test('a tab chosen while a post is still opening stays chosen', async ($, on) => {
   const run = '/project/.swarm/opening-20261129-101010'
   const board = JSON.stringify({ seq: 1, text: 'Open question?', ask: true, agent: 'worker', time: '', to: ['coordinator'] })
-  on('command.register', (_, e) => ({ value: { command: e.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
+  projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('agent.list', () => ({ value: [] }))
@@ -1689,11 +1637,7 @@ test('Attention opens a post outside the recent window and a missing board clear
   const board = Array.from({ length: 302 }, (_, i) => JSON.stringify({
     seq: i + 1, text: i === 0 ? 'Original question still open?' : 'Routine update.', agent: 'worker', time: '', to: ['coordinator'],
   })).join('\n')
-  on('command.register', (_, e) => ({ value: { command: e.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
+  projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
   on('agent.list', () => ({ value: [] }))
   on('fs.exists', () => ({ value: Boolean(current) }))
@@ -1785,12 +1729,8 @@ test('the coordinator is told of unread mentions mid-turn and when idle, and a m
   const commands: string[] = []
   let restore = ''
   const clock = mock.clock(on)
-  on('command.register', () => ({ value: { command: 'swarm-board' } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('fs.exists', () => ({ value: false }))
   on('fs.read', (_, e) => ({
     value: e.path === `${RUN}/board.jsonl` ? board : e.path === `${RUN}/members.json` ? roster : '',
@@ -1839,12 +1779,8 @@ test('the hive follows roster actions, coordinator turns and sleep', async ($, o
   const dir = '/project/.swarm/demo-20261116-101010'
   const clock = mock.clock(on)
   let worker: 'running' | 'idle' = 'idle'
-  on('command.register', () => ({ value: { command: 'swarm-board' } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.place', () => ({ value: { isPlaced: true, requestId: 'fixture' } }))
   on('fs.read', (_, e) => ({ value: e.path.endsWith('members.json') ? ROSTER : '' }))
@@ -3151,12 +3087,8 @@ test('session.send relays specialist wakes and gates on budget/pause', async ($,
   let readDuringClaim = false
   let sends = 0
   const commands: string[] = []
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('fs.read', () => ({ value: JSON.stringify(state) }))
   on('process.run', (_, e) => {
     const args = e.argv.slice(3)
@@ -3228,13 +3160,9 @@ test('agent.spawn handles model=inherit, exact older IDs, spawnEfforts, parallel
     members: { coordinator: {}, w1: { role: 'worker' }, w2: { role: 'worker' } },
   }
   on('settings.read', () => ({ deny: 'fixture settings unavailable' }))
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  projectHost(on)
   on('session.end', () => ({ sessionId: 'fixture-conversation' }))
   on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('agent.list', () => ({ value: agents as never }))
   let effortDeny: string | undefined
   on('tool.call', async (_, e) => {
@@ -3331,12 +3259,8 @@ test('turn.step passes charge() delta, account() vs refresh() budget pause notif
     JSON.stringify({ seq: 2, agent: 'fix-1', to: ['coordinator'], text: '@coordinator NOT PASSED: line 1', ask: false, outcome: 'fail', time: '2026-11-16T10:01:00Z' }),
     JSON.stringify({ seq: 10, agent: 'parser', to: ['coordinator'], text: '@coordinator READY', ask: false, kind: 'ready', time: '2026-11-16T10:02:00Z' }),
   ].join('\n')
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.close', () => ({ value: undefined }))
   on('prompt.submit', (_, e) => { prompts.push(e.text); return { text: e.text } })
@@ -3394,12 +3318,8 @@ test('turn.step passes charge() delta, account() vs refresh() budget pause notif
 })
 
 test('wave 2 UI: off-tab clock, dimmed replay guards, markdown fences, hide-inactive empty, placed, widget, and terminal graph', async ($, on) => {
-  on('command.register', () => ({ value: { command: 'swarm-board' } }))
+  projectHost(on)
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('fs.exists', () => ({ value: true }))
   const dir = '/project/.swarm/ui-20261116-101010'
   let board = [
@@ -3515,12 +3435,8 @@ test('a post already opened is not announced again, a run made from memory is po
   let isGone = false
   let held = 300_000
   const clock = mock.clock(on)
-  on('command.register', () => ({ value: { command: 'swarm-board' } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: held, window: 1_000_000 }, rateLimits: [] } as never }))
   on('fs.exists', () => ({ value: false }))
   on('fs.read', (_, e) => {
@@ -3595,12 +3511,8 @@ for (const uncovered of [undefined, ['the settings sheet']]) test(`a READY${unco
   const consulted = board + JSON.stringify({ seq: 3, agent: 'sage', to: ['coordinator'], text: 'READY\nuse the adapter', ask: false, kind: 'ready', time: '2026-11-16T14:05:22+0100' }) + '\n'
   const withSage = JSON.stringify({ ...JSON.parse(roster), members: { ...JSON.parse(roster).members, sage: { role: 'worker', profile: 'architect', consult: '1', id: 'a3', last_read_seq: 1 } } })
   const clock = mock.clock(on)
-  on('command.register', () => ({ value: { command: 'swarm-board' } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('fs.exists', () => ({ value: false }))
   on('fs.read', (_, e) => ({
     value: e.path === `${RUN}/board.jsonl` ? (advice ? consulted : board) : e.path === `${RUN}/members.json` ? (advice ? withSage : roster)
@@ -3675,12 +3587,8 @@ test('wave 3 fixes: multi-word kind filter, non-round budget pause dedup, specia
     JSON.stringify({ seq: 2, agent: 'fix', to: ['coordinator'], text: '@coordinator NOT PASSED: line 1', ask: false, outcome: 'fail', time: '2026-11-16T10:01:00Z' }),
     JSON.stringify({ seq: 3, agent: 'fix', to: ['coordinator'], text: '@coordinator NOT VERIFIED: check failed', ask: false, outcome: 'blocked', time: '2026-11-16T10:02:00Z' }),
   ].join('\n')
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.close', () => ({ value: undefined }))
   on('prompt.submit', (_, e) => { prompts.push(e.text); return { text: e.text } })
