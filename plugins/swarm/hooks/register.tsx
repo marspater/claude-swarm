@@ -448,7 +448,7 @@ function noteCacheLifetime($: EngineInterface, dir: string, name: string, lifeti
 async function noteCacheLifetimes($: EngineInterface, dir: string, name: string, members: Roster, agents: AgentInfo[]): Promise<void> {
   Object.entries(members).forEach(([member, entry]) => noteCacheLifetime($, dir, member, findAgent(agents, entry.id)?.lastRequest?.cacheTtl))
   if (cacheLifetimes.has(`${dir}\n${name}`)) return
-  // Cast: Claude Code 2.1.330, which CI validates against, declares no `promptCache`. A host without it names no cache,
+  // Cast: a host as old as Claude Code 2.1.330 declares no `promptCache`. A host without it names no cache,
   // and no lifetime is logged for this conversation.
   const usage = await $.session.usage().catch(() => undefined)
   const cache = (usage as (typeof usage & { promptCache?: { isWarm?: boolean; expiresAt?: number } }) | undefined)?.promptCache

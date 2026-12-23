@@ -60,7 +60,7 @@ RULES = (
 UNITS = ("hooks/units.test.ts", "hooks/graph.test.tsx", "hooks/advisor.test.ts", "hooks/phases.test.ts",
          "hooks/handback.test.ts")
 LINT = r"(?:\.py|ruff\.toml|pyrightconfig\.json|pyright-baseline\.json)$"
-RUFF = "0.17.7"
+RUFF = "0.17.8"
 # Not mypy: it targets no Python under 3.10. Pyright holds the syntax to 3.8 but not the library: its stubs no longer say
 # what came in 3.9 or 3.10, so `str.removeprefix` passes here, and only the workflow's 3.8 job runs into it.
 PYRIGHT = "1.1.414"
@@ -718,7 +718,7 @@ def selector():
     if flaw:
         wrong.append(flaw)
     with tempfile.TemporaryDirectory() as folder:
-        for name, line in (("bad.yml", "- run: python3 -m pip install --only-binary :all: ruff==0.17.7"), ("good.yml", "- run: \"python3 -m pip install --only-binary ':all:' ruff==0.17.7\"")):
+        for name, line in (("bad.yml", "- run: python3 -m pip install --only-binary :all: ruff==0.17.8"), ("good.yml", "- run: \"python3 -m pip install --only-binary ':all:' ruff==0.17.8\"")):
             with open(os.path.join(folder, name), "w", encoding="utf-8") as file:
                 file.write("steps:\n  %s\n" % line)
         if not unparsed(folder).startswith("bad.yml is not YAML"):
@@ -728,7 +728,7 @@ def selector():
             wrong.append("unparsed refused a workflow line whose value is quoted: %r" % unparsed(folder))
         # GitHub runs *.yaml as well as *.yml: a broken one of either merges green.
         with open(os.path.join(folder, "bad.yaml"), "w", encoding="utf-8") as file:
-            file.write("steps:\n  - run: python3 -m pip install --only-binary :all: ruff==0.17.7\n")
+            file.write("steps:\n  - run: python3 -m pip install --only-binary :all: ruff==0.17.8\n")
         if not unparsed(folder).startswith("bad.yaml is not YAML"):
             wrong.append("unparsed did not read a .yaml workflow: %r" % unparsed(folder))
         os.remove(os.path.join(folder, "bad.yaml"))
