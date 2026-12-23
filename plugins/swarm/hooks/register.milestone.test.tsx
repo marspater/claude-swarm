@@ -2227,6 +2227,7 @@ test('a verifier is stopped at 300k whatever context_cap says, told its verdict 
     roster: () => JSON.stringify(state),
   })
   idleHost(on, agent('u1', 'u', 'running', 'verifier'), agent('v1', 'v', 'running', 'verifier'))
+  on('fs.stat', () => ({ value: { size: 1, mtimeMs: 1 } as never }))
   const written: string[] = []
   on('process.run', (_, e) => {
     if (e.argv[3] === 'attention') return answer(JSON.stringify({ items: [], members: {}, policy: state.policy, quiet: null }))
