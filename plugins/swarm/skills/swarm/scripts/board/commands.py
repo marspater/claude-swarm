@@ -3922,6 +3922,10 @@ def main(argv):
             started = time.time() - duration / 1000
             changed = False
             for name, member in members.items():
+                # What tells a writer at rest from one at work (`verify.writers_since`). A duration of 0 is the hooks'
+                # second try at a wake, and no turn's end.
+                if duration and member.get("id") in args[1:]:
+                    event(d, "turn-over", member=name, at_ns=time.time_ns())
                 if name == COORDINATOR:  # a turn it ended answers every wake it was sent, read or not
                     changed |= member.get("id") in args[1:] and member.pop("told", None) is not None
                     continue
@@ -4248,8 +4252,9 @@ def main(argv):
                 lines += ["## Timeline", "", "From `%s` in the run folder, which also holds %d step charge(s), one a line." % (EVENTS_FILE, steps), ""]
                 for entry in log:
                     # `refused` lines are grouped in `## Refusals`, printed whenever any exist. `render` is the pane's
-                    # own count, one line a second, read in the file and never part of the run's story.
-                    if entry["kind"] not in {"step", "refused", "render"}:
+                    # own count, one line a second, read in the file and never part of the run's story. `turn-over` is
+                    # beside the `rearm` that wrote it.
+                    if entry["kind"] not in {"step", "refused", "render", "turn-over"}:
                         rest = {key: value for key, value in entry.items() if key not in {"time", "kind"} and value not in ("", None, [])}
                         lines.append("- %s `%s` %s" % (entry["time"][11:19], entry["kind"], cell(", ".join(
                             "%s=%s" % (key, value if isinstance(value, (str, int, float)) else json.dumps(value)) for key, value in rest.items()))))

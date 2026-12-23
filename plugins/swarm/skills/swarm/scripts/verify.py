@@ -4000,11 +4000,13 @@ def tree_changes(run: Path, candidate: "dict[str, Any]", why: "str | None" = Non
     return {**(capped(names) or {"paths": [], "count": 0}), "why": why}
 
 
-def writers_since(run: Path, token: str) -> "list[str]":
-    """The members that may have written into the checkout while the checks TOKEN names ran: a writer with a `step`
-    line in the run's log after the line that says they started, or one that may be editing now: a step is
-    logged once the model answered, before the tools it called have run. A log without that line, or with one after it that cannot be read, is a ValueError."""
-    entries = None
+def writers_since(run: Path, token: str) -> "tuple[list[str], int]":
+    """(the writers that may be at work in the checkout, when the last turn of any other ended, in ns, 0 for none), by
+    the run's log for the checks TOKEN names. At work is one with a `step` line and no `turn-over` line after it (a step
+    is logged once the model answered, before the tools it called have run), or one that may be editing now. One killed
+    before the checks started is not. A log that does not hold their start, or a line of it that cannot be read, is a
+    ValueError."""
+    started, stepped, ended = False, {}, {}
     for line in (run / EVENTS_FILE).read_bytes().splitlines():
         if not line.strip():
             continue
@@ -4012,30 +4014,38 @@ def writers_since(run: Path, token: str) -> "list[str]":
             entry = json.loads(line.decode("utf-8"))
         except ValueError:
             entry = None
-        if entries is not None:
-            entries.append(entry)
-        elif isinstance(entry, dict) and (entry.get("kind"), entry.get("token"), entry.get("state")) == ("check", token, "running"):
-            entries = []
-    if entries is None:
+        if not isinstance(entry, dict):
+            raise ValueError("a line of the run's log cannot be read")
+        kind = entry.get("kind")
+        if (kind, entry.get("token"), entry.get("state")) == ("check", token, "running"):
+            started = True
+        elif kind == "step":
+            stepped[str(entry.get("actor"))] = started
+            ended.pop(str(entry.get("actor")), None)
+        elif kind == "turn-over":
+            if type(entry.get("at_ns")) is not int:
+                raise ValueError("a turn's end in the run's log has no time")
+            ended[str(entry.get("member"))] = entry["at_ns"]
+    if not started:
         raise ValueError("the run's log does not say when the checks started")
-    if not all(isinstance(entry, dict) for entry in entries):
-        raise ValueError("a line of the run's log cannot be read")
     state, posts = load(run, repair=False)
     members = state["members"]
     # One killed since may have written before it was; an actor the roster does not hold is nobody known to only read.
     readers = {COORDINATOR, LEAD, *(name for name, member in members.items()
                                     if not claims(member) and not writes({**member, "killed": None}))}
-    stepped = {str(entry.get("actor")) for entry in entries if entry.get("kind") == "step"} - readers
-    return sorted(stepped | {name for name, member in members.items() if may_be_editing(name, member, posts)})
+    working = {name for name, during in stepped.items() if name not in readers and name not in ended
+               and (during or not members.get(name, {}).get("killed"))}
+    working |= {name for name, member in members.items() if may_be_editing(name, member, posts)}
+    return sorted(working), max((at for name, at in ended.items() if name not in readers), default=0)
 
 
 def check_output_of(run: Path, candidate: "dict[str, Any]", created: "set[bytes]", began: int) -> "dict[str, Any]":
     """{path: its record} of CREATED, the untracked files that are new since the checks started, when each is the
-    checks' own output: a shared candidate's, written while no writer could have. ValueError says why they are not.
+    checks' own output: a shared candidate's, written after every writer's last turn ended. ValueError says why they are not.
     BEGAN is the file system's own time of the start: a file older than that was there, unseen (an ignore rule gone)."""
     if candidate["mode"] != "shared":
         raise ValueError("files the checks write are set aside in a shared checkout only")
-    writers = writers_since(run, candidate["check"]["token"])
+    writers, rested = writers_since(run, candidate["check"]["token"])
     if writers:
         raise ValueError("%s may have written there while the checks ran, so a new file is not known to be the checks' own"
                          % ", ".join("@" + shown(name) for name in writers))
@@ -4048,8 +4058,11 @@ def check_output_of(run: Path, candidate: "dict[str, Any]", created: "set[bytes]
         entry = output_entry(path, budget)
         if entry["digest"] in (None, UNREADABLE):
             raise ValueError("%s cannot be read as check output: no plain file, or more than is read" % shown(name))
-        if os.lstat(path).st_ctime_ns < began:
+        born = os.lstat(path).st_ctime_ns  # never the mtime, which a tool can set
+        if born < began:
             raise ValueError("%s is older than the checks" % shown(name))
+        if born <= rested:
+            raise ValueError("%s was there before a writer's last turn had ended" % shown(name))
         output[os.fsdecode(name)] = entry
     return output
 

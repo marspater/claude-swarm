@@ -5194,6 +5194,40 @@ class DetachedChecks(Folders):
         self._checks(cand, self._queue(board))
         self.assertEqual(self._check(board)["reason"], "dirty", self._check(board))
 
+    def test_a_writer_whose_turn_ended_before_the_files_appeared_wrote_none_of_them(self):
+        """A READY queues the checks inside the worker's own turn, so its closing step falls inside their window."""
+        over = " ".join(shlex.quote(str(part)) for part in (sys.executable, SCRIPTS / "board.py", "%s", "rearm"))
+        for name, middle, state, why in (
+                ("ended", [over + " 900 id-w", "sleep 0.1", self.WRITES], "green", None),
+                ("after", [self.WRITES, "sleep 0.1", over + " 900 id-w"], "infrastructure", "before a writer's last turn had ended"),
+                # a file's mtime is any tool's to set: its ctime tells
+                ("dated", [self.WRITES, "touch -t 203001010000 golden/failures/*", "sleep 0.1", over + " 900 id-w"],
+                 "infrastructure", "before a writer's last turn had ended"),
+                ("open", [self.WRITES], "infrastructure", "@w may have written there"),
+                ("retried", [over + " 0 id-w", "sleep 0.1", self.WRITES], "infrastructure", "@w may have written there"),
+                ("another", [over + " 900 id-v", "sleep 0.1", self.WRITES], "infrastructure", "@w may have written there")):
+            with self.subTest(name):
+                script = self.root / (name + ".sh")
+                board, _ = self._run("sh " + shlex.quote(str(script)), name=name)
+                post = [sys.executable, SCRIPTS / "board.py", board]
+                run(*post, "member", "w", "id=id-w")
+                run(*post, "member", "v", "id=id-v")
+                lines = [line.replace("%s", str(board)) for line in middle]
+                script.write_text("\n".join([self._step(board), *lines]) + "\n")
+                self._queue(board)
+                # by the waiter, whose lock tells the board command in the check that its run is no abandoned one
+                run(*post, "checks", "--owed")
+                check = self._check(board)
+                self.assertEqual(check["state"], state, check)
+                if why:
+                    self.assertEqual(check["reason"], "dirty", check)
+                    self.assertIn(why, check["changed"]["why"])
+        # one still at work from before the checks started may write while they run, with no step of its own in between
+        board, cand = self._run(self.WRITES, name="early")
+        verify.event(board, "step", actor="w")
+        self._checks(cand, self._queue(board))
+        self.assertEqual(self._check(board)["reason"], "dirty", self._check(board))
+
     def test_new_files_stay_dirty_when_the_log_cannot_tell(self):
         for name, command, why in (("gone", "rm %s", "No such file"), ("cut", "echo '{\"kind\": \"st' >> %s", "cannot be read")):
             with self.subTest(name):
