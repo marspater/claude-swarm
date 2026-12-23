@@ -1,10 +1,10 @@
-"""Runs board.py for the tests: inside this process when it is safe, as a process of its own otherwise.
+"""Runs board.py and verify.py for the tests: inside this process when it is safe, as a process of its own otherwise.
 
 A test calls the board hundreds of times, and a fresh interpreter for each call was most of the suite's time. The
 command's `main(argv)` keeps no state between calls, so one imported copy answers them all. A call from any thread
 but the main one stays a real process: those tests are about two commands at once, and output is captured per
-process, not per thread. `SWARM_TEST_PROCESSES=1` makes every call a real process, as CI does. verify.py always is
-one: measured, its time is git's, and running it here saved nothing.
+process, not per thread. `SWARM_TEST_PROCESSES=1` makes every call a real process, as CI does. verify.py runs here the
+same way: its imports cost more than half of a short command.
 """
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
 SCRIPTS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skills", "swarm", "scripts")
 BOARD = os.path.join(SCRIPTS, "board.py")
+VERIFY = os.path.join(SCRIPTS, "verify.py")
 
 
 def board_module() -> types.ModuleType:
@@ -38,10 +39,14 @@ def board_module() -> types.ModuleType:
     return module
 
 
+_patches: "List[str]" = []  # the names `patched` holds now
+
+
 @contextlib.contextmanager
 def patched(name: str, new: object = mock.DEFAULT, **options: Any) -> Iterator[Any]:
     """NAME patched as `mock.patch.object` would, in every module of the board package that holds it: each binds what it
-    imports in its own globals, so a patch of one alone misses the callers in the others. verify.py's own are not touched."""
+    imports in its own globals, so a patch of one alone misses the callers in the others. verify.py's own are not touched.
+    A command called meanwhile runs in this process, whatever SWARM_TEST_PROCESSES says: no patch reaches another."""
     board_module()
     homes = [module for key, module in sorted(sys.modules.items()) if key.split(".")[0] == "board" and name in vars(module)]
     assert homes, "no module of the board package holds %s" % name
@@ -49,7 +54,11 @@ def patched(name: str, new: object = mock.DEFAULT, **options: Any) -> Iterator[A
         value = patches.enter_context(mock.patch.object(homes[0], name, new, **options))
         for module in homes[1:]:
             patches.enter_context(mock.patch.object(module, name, value if new is mock.DEFAULT else new))
-        yield value
+        _patches.append(name)
+        try:
+            yield value
+        finally:
+            _patches.pop()
 
 
 def git_env() -> "Dict[str, str]":
@@ -61,8 +70,8 @@ def git_env() -> "Dict[str, str]":
 
 @functools.lru_cache(maxsize=None)
 def _empty_repository() -> str:
-    """The `.git` of a repository on main with the tests' author and no commit: made once in a process, since the five
-    Git processes behind it for every fixture were a good part of the suite's time."""
+    """The `.git` of a repository on main with the tests' author and no commit, made once in a process: a copy
+    saves each fixture five Git processes."""
     folder = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, folder, ignore_errors=True)
     for args in (("init", "-q", "-b", "main"), ("config", "user.name", "Test"), ("config", "user.email", "test@example.com"),
@@ -128,10 +137,27 @@ def asking(args: "Sequence[object]") -> "List[str]":
 def board(*args, stdin=None):
     """`board.py ARGS` with STDIN as its input: (exit code, stdout, stderr)."""
     args = asking(args)
-    if os.environ.get("SWARM_TEST_PROCESSES") or threading.current_thread() is not threading.main_thread():
-        done = subprocess.run([sys.executable, BOARD, *args], input=stdin, capture_output=True, text=True)
+    return _command(BOARD, args, stdin, lambda: board_module().main([BOARD, *args]), "board")
+
+
+def verify(*args: str) -> "tuple[int, str, str]":
+    """`verify.py ARGS`: (exit code, stdout, stderr)."""
+    def main() -> None:
+        board_module()
+        import verify as module  # late, as the board package is
+        with mock.patch.object(sys, "argv", [VERIFY, *args]):
+            module.main()
+    # A plan ends in a `board.py dispatch` of its own that writes on this process's stdout, which no redirect here catches.
+    return _command(VERIFY, args, None, main, "verification", own="--when-ready" in args)
+
+
+def _command(script: str, args: "Sequence[str]", stdin: "Optional[str]", main: "Callable[[], None]", name: str,
+             own: bool = False) -> "tuple[int, str, str]":
+    """SCRIPT with ARGS and STDIN: in this process by MAIN, its errors under NAME, or as a process of its OWN."""
+    asked = os.environ.get("SWARM_TEST_PROCESSES") and not _patches
+    if own or asked or threading.current_thread() is not threading.main_thread():
+        done = subprocess.run([sys.executable, script, *args], input=stdin, capture_output=True, text=True)
         return done.returncode, done.stdout, done.stderr
-    module = board_module()
     # Streams with a byte buffer under them, as a process has: `tail` writes its bytes to sys.stdout.buffer.
     out, err = (io.TextIOWrapper(io.BytesIO(), encoding="utf-8", newline="", write_through=True) for _ in range(2))
     code, before = 0, sys.stdin
@@ -139,13 +165,13 @@ def board(*args, stdin=None):
     try:
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
-                module.main([BOARD, *args])
+                main()
             except SystemExit as stop:  # as the interpreter ends on it: a message goes to stderr and exits 1
                 code = stop.code if isinstance(stop.code, int) else 0 if stop.code is None else 1
                 if isinstance(stop.code, str):
                     print(stop.code, file=sys.stderr)
-            except (OSError, ValueError, KeyError, TypeError) as error:  # board.py's own last line
-                print(f"board: {error}", file=sys.stderr)
+            except (OSError, ValueError, KeyError, TypeError) as error:  # each script's own last line
+                print(f"{name}: {error}", file=sys.stderr)
                 code = 1
             except BaseException:  # a crash is a traceback and exit 1 there too
                 traceback.print_exc()
@@ -153,4 +179,5 @@ def board(*args, stdin=None):
     finally:
         sys.stdin = before
     # Read as subprocess reads text: any line ending comes back as a newline.
-    return (code, *(stream.buffer.getvalue().decode().replace("\r\n", "\n").replace("\r", "\n") for stream in (out, err)))
+    said, wrong = (stream.buffer.getvalue().decode().replace("\r\n", "\n").replace("\r", "\n") for stream in (out, err))
+    return code, said, wrong

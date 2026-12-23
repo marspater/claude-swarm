@@ -47,6 +47,13 @@ def write(path, text):
         f.write(text)
 
 
+def verified(*args):
+    """What the verify command ARGS printed; it must succeed."""
+    code, out, err = engine.verify(*map(str, args))
+    assert code == 0, (args, out, err)
+    return out
+
+
 def put(d, name, value):
     write(os.path.join(d, name), json.dumps(value))
 
@@ -5985,9 +5992,9 @@ class SoftDependencies(unittest.TestCase):
             run(d, "confirm", "inv", str(seq1))
             with open(os.path.join(d, "verification.json"), encoding="utf-8") as f:
                 cand1 = json.load(f)["candidate"]
-            subprocess.run([sys.executable, VERIFY, d, project, "test", cand1, "v"], check=True, capture_output=True)
+            verified(d, project, "test", cand1, "v")
             run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand1, "rejects": [], "findings": [], "rulings": {}}))
-            subprocess.run([sys.executable, VERIFY, d, project, "accept", cand1], check=True, capture_output=True)
+            verified(d, project, "accept", cand1)
             run(d, "ready", "inv", stdin="Second finding after accept")
             seq2 = max(p["seq"] for p in board_posts(d) if p.get("kind") == "finding")
             run(d, "confirm", "inv", str(seq2))
@@ -8863,7 +8870,7 @@ class GateBoardTests(unittest.TestCase):
         c4a = self._commit(git4, project4, "a.py", "a")
         run(d4, "ready", "w", c4a, stdin="a")
         put_plan(d4, ["isolated", "--check=sleep 30", "--gate=compile:true"])
-        subprocess.run([sys.executable, VERIFY, d4, project4, "prepare", "isolated", "--check", "sleep 30"], check=True, capture_output=True)
+        verified(d4, project4, "prepare", "isolated", "--check", "sleep 30")
         waiter4 = subprocess.Popen([sys.executable, BOARD, d4, "checks", "--owed"], start_new_session=True,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(waiter4.wait)
@@ -9925,10 +9932,9 @@ class M2BoardTests(unittest.TestCase):
         enroll(d, "w", "v role=verifier")
         write(os.path.join(project, "src/a.py"), "two\n")
         run(d, "ready", "w", stdin="done")
-        cand = json.loads(subprocess.check_output([
-            sys.executable, VERIFY, d, project, "prepare", "shared", "--check", "true"], text=True))["candidate"]
+        cand = json.loads(verified(d, project, "prepare", "shared", "--check", "true"))["candidate"]
         run(d, "read", "coordinator")
-        subprocess.run([sys.executable, VERIFY, d, project, "test", cand, "v"], check=True, capture_output=True)
+        verified(d, project, "test", cand, "v")
         verdict = json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}})
         subprocess.run([sys.executable, BOARD, d, "verdict", "v"], input=verdict, text=True, check=True, capture_output=True)
         tbl = table(d)
@@ -9954,9 +9960,8 @@ class M2BoardTests(unittest.TestCase):
         git2("commit", "-q", "-m", "w change")
         c2 = git2("rev-parse", "HEAD")
         run(d2, "ready", "w", c2, stdin="done")
-        cand2 = json.loads(subprocess.check_output([
-            sys.executable, VERIFY, d2, project2, "prepare", "isolated", "--check", "true"], text=True))["candidate"]
-        subprocess.run([sys.executable, VERIFY, d2, project2, "test", cand2, "v"], check=True, capture_output=True)
+        cand2 = json.loads(verified(d2, project2, "prepare", "isolated", "--check", "true"))["candidate"]
+        verified(d2, project2, "test", cand2, "v")
         verdict2 = json.dumps({"outcome": "pass", "candidate": cand2, "rejects": [], "findings": [], "rulings": {}})
         subprocess.run([sys.executable, BOARD, d2, "verdict", "v"], input=verdict2, text=True, check=True, capture_output=True)
         assert saved(d2).get("closed") is True
@@ -10001,9 +10006,8 @@ class M2BoardTests(unittest.TestCase):
         git("add", "src/a.py")
         git("commit", "-q", "-m", "w change")
         run(d, "ready", "w", git("rev-parse", "HEAD"), stdin="done")
-        cand = json.loads(subprocess.check_output([
-            sys.executable, VERIFY, d, project, "prepare", "isolated", "--check", "true"], text=True))["candidate"]
-        subprocess.run([sys.executable, VERIFY, d, project, "test", cand, "v"], check=True, capture_output=True)
+        cand = json.loads(verified(d, project, "prepare", "isolated", "--check", "true"))["candidate"]
+        verified(d, project, "test", cand, "v")
         run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         wake_state = saved(d)
         passed = [p for p in board_posts(d) if p.get("outcome") == "pass"][-1]
@@ -10018,9 +10022,8 @@ class M2BoardTests(unittest.TestCase):
         enroll(d, "w", "v role=verifier")
         write(os.path.join(project, "src/a.py"), "two\n")
         run(d, "ready", "w", stdin="done")
-        cand = json.loads(subprocess.check_output([
-            sys.executable, VERIFY, d, project, "prepare", "shared", "--check", "true"], text=True))["candidate"]
-        subprocess.run([sys.executable, VERIFY, d, project, "test", cand, "v"], check=True, capture_output=True)
+        cand = json.loads(verified(d, project, "prepare", "shared", "--check", "true"))["candidate"]
+        verified(d, project, "test", cand, "v")
         return d, cand
 
     def _verdict_with_accept(self, d, cand, fake_accept):
@@ -10821,12 +10824,11 @@ class M4BoardTests(unittest.TestCase):
         run(d, "member", "v", "role=verifier")
         write(os.path.join(self.project, "a.py"), "one\n")
         run(d, "ready", "wa", stdin="done a")
-        cand = json.loads(subprocess.check_output([
-            sys.executable, VERIFY, d, self.project, "prepare", "shared", "--check", "true"], text=True))["candidate"]
-        subprocess.run([sys.executable, VERIFY, d, self.project, "test", cand, "v"], check=True, capture_output=True)
+        cand = json.loads(verified(d, self.project, "prepare", "shared", "--check", "true"))["candidate"]
+        verified(d, self.project, "test", cand, "v")
         run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
-        subprocess.run([sys.executable, VERIFY, d, self.project, "accept", cand], check=True, capture_output=True)
-        subprocess.run([sys.executable, VERIFY, d, self.project, "commit", cand, "-m", "land a"], check=True, capture_output=True)
+        verified(d, self.project, "accept", cand)
+        verified(d, self.project, "commit", cand, "-m", "land a")
 
         st2 = saved(d)
         assert st2.get("paused_by") == "milestone-boundary"
@@ -10851,7 +10853,7 @@ class M4BoardTests(unittest.TestCase):
         run(d, "started", "wb", "wb1", "")
         write(os.path.join(self.project, "a.py"), "two\n")
         run(d, "ready", "wb", stdin="done b")
-        subprocess.check_output([sys.executable, VERIFY, d, self.project, "prepare", "shared", "--check", "true"], text=True)
+        verified(d, self.project, "prepare", "shared", "--check", "true")
         assert list(table(d)["inputs"]) == ["wb"], table(d)["inputs"]
         code_bind2, _, _ = engine.board(d, "bind", "b" * 64)
         assert code_bind2 != 0
@@ -10864,7 +10866,7 @@ class M4BoardTests(unittest.TestCase):
         assert mine["milestones"][1]["started_context"] == 5000
 
     def _verify(self, d, *args):
-        return subprocess.run([sys.executable, VERIFY, d, self.project, *args], check=True, capture_output=True, text=True).stdout
+        return verified(d, self.project, *args)
 
     def _step(self, d, name, held):
         """One model step of NAME, whose address is NAME-1, that read HELD tokens of context."""
@@ -10982,10 +10984,10 @@ class M4BoardTests(unittest.TestCase):
         run(d, "member", "v", "role=verifier")
         write(os.path.join(self.project, "a.py"), "one\n")
         run(d, "ready", "wa", stdin="done a")
-        cand = json.loads(subprocess.check_output([sys.executable, VERIFY, d, self.project, "prepare", "shared", "--check", "true"], text=True))["candidate"]
-        subprocess.run([sys.executable, VERIFY, d, self.project, "test", cand, "v"], check=True, capture_output=True)
+        cand = json.loads(verified(d, self.project, "prepare", "shared", "--check", "true"))["candidate"]
+        verified(d, self.project, "test", cand, "v")
         run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
-        subprocess.run([sys.executable, VERIFY, d, self.project, "accept", cand], check=True, capture_output=True)
+        verified(d, self.project, "accept", cand)
         return cand
 
     def test_a_follow_up_on_a_landed_run_goes_to_its_team_and_lands_as_the_next_candidate(self):
@@ -11171,11 +11173,11 @@ class M4BoardTests(unittest.TestCase):
         run(d, "read", "coordinator")
 
         def prepared():
-            return json.loads(subprocess.check_output([sys.executable, VERIFY, d, self.project, "prepare", "isolated", "--check", "true"], text=True))["candidate"]
+            return json.loads(verified(d, self.project, "prepare", "isolated", "--check", "true"))["candidate"]
         cand = prepared()
-        subprocess.run([sys.executable, VERIFY, d, self.project, "test", cand, "v"], check=True, capture_output=True)
+        verified(d, self.project, "test", cand, "v")
         run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
-        subprocess.run([sys.executable, VERIFY, d, self.project, "accept", cand], check=True, capture_output=True)
+        verified(d, self.project, "accept", cand)
         assert saved(d)["milestones"][0]["stage"] == "accepted"  # an isolated accept lands it
         code, _, err = engine.board(d, "started", "wb", "wb1", "")
         assert code != 0, err
@@ -11231,12 +11233,11 @@ class M4BoardTests(unittest.TestCase):
         enroll(d, "wa milestone=a", "wb milestone=b", "v role=verifier")
         write(os.path.join(self.project, "a.py"), "one\n")
         run(d, "ready", "wa", stdin="done a")
-        cand = json.loads(subprocess.check_output([
-            sys.executable, VERIFY, d, self.project, "prepare", "shared", "--check", "true"], text=True))["candidate"]
-        subprocess.run([sys.executable, VERIFY, d, self.project, "test", cand, "v"], check=True, capture_output=True)
+        cand = json.loads(verified(d, self.project, "prepare", "shared", "--check", "true"))["candidate"]
+        verified(d, self.project, "test", cand, "v")
         run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
-        subprocess.run([sys.executable, VERIFY, d, self.project, "accept", cand], check=True, capture_output=True)
-        subprocess.run([sys.executable, VERIFY, d, self.project, "commit", cand, "-m", "land a"], check=True, capture_output=True)
+        verified(d, self.project, "accept", cand)
+        verified(d, self.project, "commit", cand, "-m", "land a")
         st = saved(d)
         assert not st.get("closed"), "intermediate milestone must not close under close=preapproved"
         assert st.get("milestone_boundary")
@@ -11300,9 +11301,8 @@ class M4BoardTests(unittest.TestCase):
         write(os.path.join(self.project, "a.py"), "land %d\n" % n)
         run(d, "ready", worker, stdin="done %d" % n)
         run(d, "read", "coordinator")
-        cand = json.loads(subprocess.check_output([
-            sys.executable, VERIFY, d, self.project, "prepare", "shared", "--check", "true"], text=True))["candidate"]
-        subprocess.run([sys.executable, VERIFY, d, self.project, "test", cand, "v"], check=True, capture_output=True)
+        cand = json.loads(verified(d, self.project, "prepare", "shared", "--check", "true"))["candidate"]
+        verified(d, self.project, "test", cand, "v")
         run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         return cand
 
@@ -11324,8 +11324,8 @@ class M4BoardTests(unittest.TestCase):
         enroll(d, "w", "v role=verifier")
         cand = self._land_shared(d, "w", 1)
         write(os.path.join(d, "handovers"), "not a folder\n")
-        subprocess.run([sys.executable, VERIFY, d, self.project, "accept", cand], check=True, capture_output=True)
-        subprocess.run([sys.executable, VERIFY, d, self.project, "commit", cand, "-m", "land a"], check=True, capture_output=True)
+        verified(d, self.project, "accept", cand)
+        verified(d, self.project, "commit", cand, "-m", "land a")
         code, _, err = engine.board(d, "kill")
         assert code == 0, err
         assert "could not be settled" in err, err
@@ -11346,8 +11346,8 @@ class M4BoardTests(unittest.TestCase):
         run(d, "milestone", "a", "scope=a")
         enroll(d, "w", "v role=verifier")
         cand = self._land_shared(d, "w", 1)
-        subprocess.run([sys.executable, VERIFY, d, self.project, "accept", cand], check=True, capture_output=True)
-        subprocess.run([sys.executable, VERIFY, d, self.project, "commit", cand, "-m", "land a"], check=True, capture_output=True)
+        verified(d, self.project, "accept", cand)
+        verified(d, self.project, "commit", cand, "-m", "land a")
         run(d, "show")
         assert saved(d)["milestones"][0]["stage"] == "accepted"
         assert not saved(d).get("closed")
@@ -11384,8 +11384,8 @@ class M4BoardTests(unittest.TestCase):
 
         def land(worker: str, n: int) -> None:
             cand = self._land_shared(d, worker, n)
-            subprocess.run([sys.executable, VERIFY, d, self.project, "accept", cand], check=True, capture_output=True)
-            subprocess.run([sys.executable, VERIFY, d, self.project, "commit", cand, "-m", "land %d" % n], check=True, capture_output=True)
+            verified(d, self.project, "accept", cand)
+            verified(d, self.project, "commit", cand, "-m", "land %d" % n)
             run(d, "read", "coordinator")
 
         d, _ = self._git_init("detached_checks=off")

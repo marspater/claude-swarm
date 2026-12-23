@@ -53,11 +53,22 @@ def run(*args, cwd=None, text=None, ok=True, env=None):
         code, out, err = engine.board(*args[2:], stdin=text)  # a board command: no process of its own (tests/engine.py)
         assert (code == 0) == ok, (args, out, err)
         return out.strip()
+    if cwd is None and env is None and text is None and len(args) > 1 and args[0] == sys.executable and str(args[1]) == engine.VERIFY:
+        code, out, err = engine.verify(*map(str, args[2:]))
+        assert (code == 0) == ok, (args, out, err)
+        return out.strip()
     if len(args) > 1 and args[0] == sys.executable and str(args[1]) == engine.BOARD:
         args = (*args[:2], *engine.asking(args[2:]))  # a post or report says whether it asks, as the runner does
     result = subprocess.run(args, cwd=cwd, input=text, text=True, capture_output=True, env=env)
     assert (result.returncode == 0) == ok, (args, result.stdout, result.stderr)
     return result.stdout.strip()
+
+
+def attempt(*args):
+    """The outcome of the verify command ARGS, whatever its exit code."""
+    assert str(args[1]) == engine.VERIFY, args
+    code, out, err = engine.verify(*map(str, args[2:]))
+    return subprocess.CompletedProcess(args, code, out, err)
 
 
 def started(proj, title):
@@ -758,7 +769,7 @@ class VerifyRegressions(Folders):
         assert g("show", "HEAD:file.txt") == "v2"
         # A worker the candidate holds still counts: new work from it voids the pass.
         run(*post, "revise", "w", "one more thing")
-        refused = subprocess.run([*gate, "accept", cand], capture_output=True, text=True)
+        refused = attempt(*gate, "accept", cand)
         assert refused.returncode != 0 and "@w" in refused.stderr and "@late" not in refused.stderr, refused.stderr
 
     def test_a_plan_whose_check_writes_into_the_folder_is_refused_and_a_brief_measurement_is_taken_again(self):
@@ -768,14 +779,14 @@ class VerifyRegressions(Folders):
         # Found 2026-12-10: a plan-time check left a build file, the candidate's checks then saw nothing new, and
         # the shared commit landed the file in the user's history.
         writes = ["prepare", "shared", "--check", "unit:echo built > junk.txt", "--when-ready"]
-        refused = subprocess.run([*gate, *writes], capture_output=True, text=True)
+        refused = attempt(*gate, *writes)
         assert refused.returncode != 0, refused.stdout
         assert "the plan is not recorded: `echo built > junk.txt` wrote into the project folder" in refused.stderr, refused.stderr
         assert "No plan is recorded" in refused.stderr, refused.stderr
         assert not (board / "verification-plan.json").exists()
         assert (proj / "junk.txt").exists()  # never undone: someone may have edited the folder meanwhile
         # asked again with the file still there it is not measured (the folder differs), and still refused
-        again = subprocess.run([*gate, *writes], capture_output=True, text=True)
+        again = attempt(*gate, *writes)
         assert again.returncode != 0, again.stdout
         assert not (board / "verification-plan.json").exists()
         (proj / "junk.txt").unlink()
@@ -792,8 +803,7 @@ class VerifyRegressions(Folders):
         (proj / "lock.txt").write_text("one\n")
         subprocess.run(["git", "-C", str(proj), "add", "lock.txt"], check=True, env=NO_GIT_ENV)
         subprocess.run(["git", "-C", str(proj), "commit", "-q", "-m", "lock"], check=True, env=NO_GIT_ENV)
-        locked = subprocess.run([*gate, "prepare", "shared", "--check", "unit:echo two >> lock.txt", "--when-ready"],
-                                capture_output=True, text=True)
+        locked = attempt(*gate, "prepare", "shared", "--check", "unit:echo two >> lock.txt", "--when-ready")
         assert locked.returncode != 0, locked.stdout
         assert "A check that changes tracked files" in locked.stderr, locked.stderr
         assert "The earlier plan still stands" in locked.stderr, locked.stderr
@@ -1152,7 +1162,7 @@ class VerifyRegressions(Folders):
         said = run(sys.executable, SCRIPTS / "verify.py", fresh, bare, "prepare", "shared", "--quick-check", "true", "--when-ready")
         assert "START CHECK not run: `true`: the project has no starting commit" in said, said
         # a check is named once, and a plan needs a command or --no-checks, never both
-        both = subprocess.run([*gate, "prepare", "shared", "--quick-check", "true", "--no-checks"], capture_output=True, text=True)
+        both = attempt(*gate, "prepare", "shared", "--quick-check", "true", "--no-checks")
         assert both.returncode != 0, both.stderr
         assert "not both" in both.stderr, both.stderr
 
@@ -1168,7 +1178,7 @@ class VerifyRegressions(Folders):
             seq = max(post_["seq"] for post_ in map(json.loads, filter(None, (Path(board) / "board.jsonl").read_text().split("\n"))))
             run(*post, "confirm", name, str(seq))
         # a new candidate waits for every worker, the observer too
-        waiting = subprocess.run([*gate, "prepare", "shared", "--check", "true"], capture_output=True, text=True)
+        waiting = attempt(*gate, "prepare", "shared", "--check", "true")
         assert waiting.returncode != 0, waiting.stderr
         assert "waiting for READY from @w" in waiting.stderr, waiting.stderr
         run(*post, "ready", "w", text="done")
@@ -1185,14 +1195,14 @@ class VerifyRegressions(Folders):
         old_shape = json.loads(saved.read_text())
         old_shape["inputs"]["sweep"], old_shape["members"] = [1, None], sorted([*old_shape["members"], "sweep"])
         saved.write_text(json.dumps(old_shape))
-        refused = subprocess.run([*gate, "accept", cand], capture_output=True, text=True)
+        refused = attempt(*gate, "accept", cand)
         assert refused.returncode != 0, refused.stderr
         assert "readiness changed" in refused.stderr, refused.stderr
         saved.write_text(json.dumps(new_shape))
         # the member the writer waits for can still void it: its replacement has reported nothing
         run(*gate, "accept", cand)
         run(*post, "replace", "cause", "cause-2", "profile=investigator", "writes=0")
-        voided = subprocess.run([*gate, "commit", cand, "-m", "land"], capture_output=True, text=True)
+        voided = attempt(*gate, "commit", cand, "-m", "land")
         assert voided.returncode != 0, (voided.stdout, voided.stderr)
         assert "@w" in voided.stderr, (voided.stdout, voided.stderr)
 
@@ -1413,7 +1423,7 @@ class VerifyRegressions(Folders):
         run(*gate, "test", interrupted["candidate"], "v", ok=False)
         assert "verified_by" not in json.loads((Path(board) / "verification.json").read_text())
         # The rejection also withdrew the worker's READY: no candidate is built on a report that was refused.
-        refused = subprocess.run([*gate, "prepare", "shared", "--check", "test -s app.txt"], capture_output=True, text=True)
+        refused = attempt(*gate, "prepare", "shared", "--check", "test -s app.txt")
         assert refused.returncode != 0 and "waiting for READY from @w: its last one no longer counts" in refused.stderr
         run(*post, "post", "w", "@v fixed it, have a look")  # a plain reply is no report
         run(*gate, "prepare", "shared", "--check", "test -s app.txt", ok=False)
@@ -1632,7 +1642,7 @@ class VerifyRegressions(Folders):
             cand = json.loads(run(*gate, "prepare", "shared", "--check", "test -s app.txt"))
             assert run(*gate, "test", cand["candidate"], "v").splitlines()[-1].startswith("VERIFIED " + cand["candidate"])
             for mode in ("shared", "isolated"):
-                refused = subprocess.run([*gate, "prepare", mode, "--check", "true", "--base", ""], capture_output=True, text=True)
+                refused = attempt(*gate, "prepare", mode, "--check", "true", "--base", "")
                 assert refused.returncode != 0 and "--base" in refused.stderr, (mode, refused.stderr)
         table = "PID PPID PGID\nnot a row here\n 10 1 0\n 11 10 11\n 12 11 1\n 13 12 13\n"
         with mock.patch.object(verify.sys, "platform", "darwin"), \
@@ -1662,7 +1672,7 @@ class VerifyRegressions(Folders):
             (proj / ".swarm" / "note.txt").write_text("not source")
             g("add", "-f", ".swarm/note.txt")
         _, _, board, _, gate = self._isolated_candidate(proj, change)
-        refused = subprocess.run([*gate, "prepare", "isolated", "--check", "true"], capture_output=True, text=True)
+        refused = attempt(*gate, "prepare", "isolated", "--check", "true")
         assert refused.returncode != 0 and ".swarm/note.txt" in refused.stderr and "@w" in refused.stderr, refused.stderr
         assert not list(Path(board).glob("integration-*")) and not (Path(board) / "verification.json").exists()
 
@@ -2343,7 +2353,7 @@ class VerifyRegressions(Folders):
         for extra in (swarm, "agent work"):
             g("add", "-f", "--", extra)
             gate, cand, _ = self._landing(proj, check % "v3")
-            refused = subprocess.run([*gate, "accept", cand], capture_output=True, text=True)
+            refused = attempt(*gate, "accept", cand)
             why = refused.stderr
             assert refused.returncode and "Swarm's run data or a linked worktree" in why and extra in why, refused
             remedy = re.search(r"Run `(git reset -q -- [^`]+)`", why)
@@ -2368,7 +2378,7 @@ class VerifyRegressions(Folders):
         (proj / "file.txt").write_text("v1 plus tested bytes")
         gate, cand, _ = self._verified(proj, "grep -qx 'v1 plus tested bytes' file.txt")
         run(*gate, "accept", cand)
-        refused = subprocess.run([*gate, "commit", cand, "-m", "land"], capture_output=True, text=True)
+        refused = attempt(*gate, "commit", cand, "-m", "land")
         assert refused.returncode and "would not bring back file.txt" in refused.stderr, refused.stderr
         assert g("show", "HEAD:file.txt") == "v1"
         g("config", "filter.swarm-test.smudge", "printf 'v1 plus tested bytes'")
@@ -2405,7 +2415,7 @@ class VerifyRegressions(Folders):
         assert (proj / ".git/index").read_bytes() == original
         (proj / "later.txt").write_text("keep my staging")
         g("add", "later.txt")
-        result = subprocess.run([*gate, "recover-index", cand], capture_output=True, text=True)
+        result = attempt(*gate, "recover-index", cand)
         assert result.returncode and "index changed since publication" in result.stderr, result.stderr
         assert g("show", ":later.txt") == "keep my staging"
         (proj / ".git/index").write_bytes(original)
@@ -2421,7 +2431,7 @@ class VerifyRegressions(Folders):
         for inner in ("stray.txt", "file.txt"):
             (lib / inner).write_text("inner")
             gate, cand, _ = self._verified(proj, "test -s vendor/lib/%s" % inner)
-            result = subprocess.run([*gate, "accept", cand], capture_output=True, text=True)
+            result = attempt(*gate, "accept", cand)
             assert result.returncode and "submodule vendor/lib holds changes of its own" in result.stderr, (inner, result.stderr)
         # committed inside the submodule, its new commit is accepted, and the printed command stages it
         g("add", "-A", cwd=lib)
@@ -2439,14 +2449,14 @@ class VerifyRegressions(Folders):
         engine.repository(inner)  # cloned or started inside the tree, never registered
         (inner / "edit.txt").write_text("uncommitted")
         gate, cand, _ = self._verified(proj, "test -s vendor/tool/edit.txt")
-        result = subprocess.run([*gate, "accept", cand], capture_output=True, text=True)
+        result = attempt(*gate, "accept", cand)
         assert result.returncode and "vendor/tool/ is a Git repository of its own" in result.stderr, result.stderr
         # staged as a bare pointer, clean inside: still a repository no .gitmodules entry names
         subprocess.run(["git", "-C", str(inner), "add", "-A"], check=True)
         subprocess.run(["git", "-C", str(inner), "commit", "-qm", "inner"], check=True)
         subprocess.run(["git", "-C", str(proj), "add", "vendor/tool"], check=True, capture_output=True)
         gate, cand, _ = self._verified(proj, "test -s vendor/tool/edit.txt")
-        result = subprocess.run([*gate, "accept", cand], capture_output=True, text=True)
+        result = attempt(*gate, "accept", cand)
         assert result.returncode and "vendor/tool is a Git repository of its own that no .gitmodules entry names" in result.stderr, result.stderr
         g("reset", "-q", "--", "vendor/tool")
         # ignored, it is no source and nothing stages it: a new candidate is accepted
@@ -2468,7 +2478,7 @@ class VerifyRegressions(Folders):
 
         def refused(check):
             gate, cand, _ = self._verified(proj, check)
-            result = subprocess.run([*gate, "accept", cand], capture_output=True, text=True)
+            result = attempt(*gate, "accept", cand)
             assert result.returncode, result.stdout
             return gate, cand, result.stderr
 
@@ -2507,7 +2517,7 @@ class VerifyRegressions(Folders):
         gi("add", "more.txt")
         gi("commit", "-m", "more")
         gate, cand, _ = self._verified(proj, "test -s tool/more.txt")
-        result = subprocess.run([*gate, "accept", cand], capture_output=True, text=True)
+        result = attempt(*gate, "accept", cand)
         assert result.returncode and "tool is a Git repository of its own that no .gitmodules entry names" in result.stderr
         gi("reset", "-q", "--hard", "HEAD~1")
         # a path with a newline in it is quoted in a message, so it cannot break it or forge a line
@@ -2515,7 +2525,7 @@ class VerifyRegressions(Folders):
         odd.mkdir()
         engine.repository(odd)
         gate, cand, _ = self._verified(proj, "true")
-        result = subprocess.run([*gate, "accept", cand], capture_output=True, text=True)
+        result = attempt(*gate, "accept", cand)
         assert result.returncode and '"odd\\nACCEPTED x/" is a Git repository of its own' in result.stderr, result.stderr
         assert "\nACCEPTED" not in result.stderr
 
@@ -2527,8 +2537,7 @@ class VerifyRegressions(Folders):
         assert result.returncode and "--base takes a ref" in result.stderr, result.stderr
         # a candidate file cut short names what to do, not the field it lacks
         Path(board, "verification.json").write_text("{}")
-        result = subprocess.run([sys.executable, SCRIPTS / "verify.py", board, proj, "accept", "c" * 16],
-                                capture_output=True, text=True)
+        result = attempt(sys.executable, SCRIPTS / "verify.py", board, proj, "accept", "c" * 16)
         assert result.returncode and "superseded" in result.stderr, result.stderr
 
     def test_a_replacement_between_file_and_folder_fingerprints_alike_staged_or_not(self):
@@ -2566,7 +2575,7 @@ class VerifyRegressions(Folders):
         # a rename out of run data stages the deletion of run data, which rename detection would hide
         g("mv", ".swarm/note.txt", "notes.txt")
         gate, cand, _ = self._verified(proj, "test -f notes.txt")
-        result = subprocess.run([*gate, "accept", cand], capture_output=True, text=True)
+        result = attempt(*gate, "accept", cand)
         assert result.returncode and ".swarm/note.txt" in result.stderr, result.stderr
         remedy = re.search(r"Run `(git reset -q -- [^`]+)`", result.stderr)
         subprocess.run(remedy[1], shell=True, cwd=proj, check=True, capture_output=True)
@@ -2711,7 +2720,7 @@ class VerifyRegressions(Folders):
         g("rm", "-q", "--cached", ".gitmodules")
         (proj / ".git" / "info" / "exclude").write_text(".gitmodules\n")
         gate, cand, _ = self._verified(proj, "true")
-        result = subprocess.run([*gate, "accept", cand], capture_output=True, text=True)
+        result = attempt(*gate, "accept", cand)
         assert result.returncode and "vendor/lib is a Git repository of its own that no .gitmodules entry names" in result.stderr, result.stderr
 
     def test_checks_that_fill_in_a_submodule_of_an_isolated_candidate_do_not_pass(self):
@@ -2726,7 +2735,7 @@ class VerifyRegressions(Folders):
         # the candidate's checkout has the submodule empty; a check fills it in and reads a file the landed commit will not bring
         check = "git -c protocol.file.allow=always submodule update --init -q vendor/lib && test -s vendor/lib/file.txt"
         cand = json.loads(run(*gate, "prepare", "isolated", "--check", check))["candidate"]
-        result = subprocess.run([*gate, "test", cand, "v"], capture_output=True, text=True)
+        result = attempt(*gate, "test", cand, "v")
         assert result.returncode and "the checks changed files in the candidate's checkout" in result.stderr, (result.stdout, result.stderr)
         assert "VERIFIED" not in result.stdout
         # filled in by hand between prepare and test, the checkout is no longer the one prepared
@@ -2754,14 +2763,14 @@ class VerifyRegressions(Folders):
             # files dropped into it then are read by the checks, shown by no status, and held by no commit
             (proj / "vendor" / "lib" / "deps" / "inner" / "dropped.txt").write_text("dropped")
             gate, cand, _ = self._verified(proj, "test -s vendor/lib/deps/inner/dropped.txt")
-            result = subprocess.run([*gate, "accept", cand], capture_output=True, text=True)
+            result = attempt(*gate, "accept", cand)
             assert result.returncode and "vendor/lib/deps/inner is not checked out" in result.stderr, result.stderr
             (proj / "vendor" / "lib" / "deps" / "inner" / "dropped.txt").unlink()
             g("-C", "vendor/lib", "-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init")
             assert verify.source_digest(proj) == checked
             gate, cand, _ = self._verified(proj, "test -s vendor/lib/file.txt")
             g("submodule", "deinit", "-q", "-f", "vendor/lib")  # the file the check read is gone
-            result = subprocess.run([*gate, "accept", cand], capture_output=True, text=True)
+            result = attempt(*gate, "accept", cand)
             assert result.returncode and "source files changed" in result.stderr, (result.stdout, result.stderr)
             # the isolated view is unchanged: an empty submodule and a clean checked-out one stand for one commit
             empty = verify.source_digest(proj, pointers=True)
@@ -2776,7 +2785,7 @@ class VerifyRegressions(Folders):
         assert "ACCEPTED" in run(*gate, "accept", cand)
 
         def refused():
-            result = subprocess.run([*gate, "accept", cand], capture_output=True, text=True)
+            result = attempt(*gate, "accept", cand)
             assert result.returncode and "Commit with" not in result.stdout, (result.stdout, result.stderr)
             return result.stderr
 
@@ -2986,8 +2995,7 @@ class DiffHygiene(Folders):
                 if commit:  # the caller check reads the work tree, which in `integrate` is the candidate's checkout
                     g("switch", "-q", "--detach", commit[0])
                 return self._guards(Path(board), proj, mode, g("rev-parse", "main") if commit else None, commit, flags)
-            return subprocess.run([sys.executable, SCRIPTS / "verify.py", board, proj, "prepare", mode, "--check", "true", *flags],
-                                  capture_output=True, text=True)
+            return attempt(sys.executable, SCRIPTS / "verify.py", board, proj, "prepare", mode, "--check", "true", *flags)
 
     def _hygiene(self, files: "dict[str, str | None]", changes: "dict[str, str | None]", report: str = "done",
                  mode: str = "isolated", flags: "tuple[str, ...]" = (), declares: "list[str] | tuple[str, ...]" = ()
@@ -3566,8 +3574,7 @@ class DiffHygiene(Folders):
         }
         self._passes(self._issues(sibling, {"old/api/index.ts": "export const kept = 1\n"}), "a sibling package")
         # Abbreviated flags like --time are rejected (allow_abbrev=False), aligning verify.py with guard.ts.
-        abbrev = subprocess.run([sys.executable, SCRIPTS / "verify.py", "/nonexistent", "/nonexistent", "test", "--time", "60", "abc", "v"],
-                                capture_output=True, text=True)
+        abbrev = attempt(sys.executable, SCRIPTS / "verify.py", "/nonexistent", "/nonexistent", "test", "--time", "60", "abc", "v")
         assert abbrev.returncode != 0 and "unrecognized arguments: --time" in abbrev.stderr, abbrev.stderr
 
 
@@ -3593,12 +3600,11 @@ class BaselineDiff(Folders):
             commit = [g("rev-parse", "HEAD")]
             g("switch", "-q", "main")
         run(*post, "ready", "w", *commit, text="done")
-        prepared = subprocess.run([*gate, "prepare", mode, *(arg for check in checks for arg in ("--check", check)), *flags],
-                                  capture_output=True, text=True)
+        prepared = attempt(*gate, "prepare", mode, *(arg for check in checks for arg in ("--check", check)), *flags)
         if prepared.returncode:
             return prepared, None, Path(board)
         cand = json.loads(prepared.stdout)["candidate"]
-        return subprocess.run([*gate, "test", cand, "v"], capture_output=True, text=True), cand, Path(board)
+        return attempt(*gate, "test", cand, "v"), cand, Path(board)
 
     OLD = 'echo "in $(pwd)"\necho "FAILED tests/test_old.py::test_a - assert 1 == 2"\necho "1 failed, 3 passed in 0.52s"\nexit 1\n'
 
@@ -3798,7 +3804,7 @@ class BaselineDiff(Folders):
         cand = json.loads(run(*gate, "prepare", "isolated", "--check", "sh check.sh", "--baseline-diff"))["candidate"]
         (board / f"baseline-{cand}").mkdir()
         (board / f"baseline-{cand}" / "leftover").write_text("stale\n")
-        result = subprocess.run([*gate, "test", cand, "v"], capture_output=True, text=True)
+        result = attempt(*gate, "test", cand, "v")
         assert result.returncode == 0 and result.stdout.splitlines()[-1].startswith("VERIFIED " + cand), (result.stdout, result.stderr)
         assert list(board.glob("baseline-*")) == [board / f"baseline-{cand}"]
 
@@ -3825,8 +3831,7 @@ class AnalysisGaps(Folders):
         commit = g("rev-parse", "HEAD")
         g("switch", "-q", "main")
         run(*post, "ready", "w", commit, text="done")
-        return subprocess.run([sys.executable, SCRIPTS / "verify.py", board, proj, "prepare", "isolated", "--check", "true"],
-                              capture_output=True, text=True)
+        return attempt(sys.executable, SCRIPTS / "verify.py", board, proj, "prepare", "isolated", "--check", "true")
 
     def test_a_definition_replaced_by_an_alias_or_a_re_export_keeps_its_callers(self):
         py = {"lib.py": "def helper():\n    return 1\n", "app.py": "from lib import helper\nhelper()\n"}
@@ -3932,7 +3937,7 @@ class LandingDataLoss(Folders):
         script.chmod(0o755)
         gate, cand, _ = self._verified(proj, "./run.sh")
         run(*gate, "accept", cand)
-        refused = subprocess.run([*gate, "commit", cand, "-m", "land"], capture_output=True, text=True)
+        refused = attempt(*gate, "commit", cand, "-m", "land")
         assert refused.returncode and "run.sh" in refused.stderr and "--chmod=+x" in refused.stderr, refused.stderr
         assert "stray.txt" not in refused.stderr, refused.stderr
         assert g("rev-parse", "HEAD") == base
@@ -3961,7 +3966,7 @@ class LandingDataLoss(Folders):
         cand = passed(post, gate, "test -x runner.sh")
         run(*gate, "accept", cand)
         base = g("rev-parse", "HEAD")
-        refused = subprocess.run([*gate, "commit", cand, "-m", "land"], capture_output=True, text=True)
+        refused = attempt(*gate, "commit", cand, "-m", "land")
         assert refused.returncode and "runner.sh" in refused.stderr and "--chmod=+x" in refused.stderr, refused.stderr
         assert "stray.txt" not in refused.stderr, refused.stderr
         assert g("rev-parse", "HEAD") == base
@@ -3988,7 +3993,7 @@ class LandingDataLoss(Folders):
         (proj / "file.txt").write_text("v2")
         cand = passed(post, gate, "test -x runner.sh")
         run(*gate, "accept", cand)
-        refused = subprocess.run([*gate, "commit", cand, "-m", "land"], capture_output=True, text=True)
+        refused = attempt(*gate, "commit", cand, "-m", "land")
         assert refused.returncode and "runner.sh" in refused.stderr and "could not record" in refused.stderr, refused.stderr
 
     def test_shared_commit_refuses_a_bit_the_run_turned_back_against_a_new_index_mode(self):
@@ -4007,7 +4012,7 @@ class LandingDataLoss(Folders):
         (proj / "file.txt").write_text("v2")
         cand = passed(post, gate, "test ! -x runner.sh")
         run(*gate, "accept", cand)
-        refused = subprocess.run([*gate, "commit", cand, "-m", "land"], capture_output=True, text=True)
+        refused = attempt(*gate, "commit", cand, "-m", "land")
         assert refused.returncode and "runner.sh" in refused.stderr and "--chmod=-x" in refused.stderr, refused.stderr
 
     def test_isolated_prepare_refuses_a_checkout_a_hook_left_unlike_its_commit(self):
@@ -4020,8 +4025,7 @@ class LandingDataLoss(Folders):
         hook = proj / ".git" / "hooks" / "post-merge"
         hook.write_text("#!/bin/sh\necho hooked > file.txt\n")
         hook.chmod(0o755)
-        refused = subprocess.run([*gate, "prepare", "isolated", "--check", "grep -qx hooked file.txt"],
-                                 capture_output=True, text=True)
+        refused = attempt(*gate, "prepare", "isolated", "--check", "grep -qx hooked file.txt")
         assert refused.returncode and "file.txt" in refused.stderr, refused.stderr
         assert not list(Path(board).glob("integration-*")) and not (Path(board) / "verification.json").exists()
         assert g("rev-parse", "HEAD") == base and (proj / "file.txt").read_text() == "v1"
@@ -4036,7 +4040,7 @@ class LandingDataLoss(Folders):
         first = json.loads(run(*gate, "prepare", "isolated", "--check", "true"))
         diagnostic = Path(first["path"]) / "diagnostic.log"
         diagnostic.write_text("only here")
-        replaced = subprocess.run([*gate, "prepare", "isolated", "--check", "true"], capture_output=True, text=True)
+        replaced = attempt(*gate, "prepare", "isolated", "--check", "true")
         assert replaced.returncode == 0, replaced.stderr
         assert diagnostic.read_text() == "only here"
         assert first["path"] in replaced.stderr, replaced.stderr
@@ -4066,7 +4070,7 @@ class LandingDataLoss(Folders):
             return work
 
         first = committed(json.loads(run(*gate, "prepare", "isolated", "--check", "true")))
-        replaced = subprocess.run([*gate, "prepare", "isolated", "--check", "true"], capture_output=True, text=True)
+        replaced = attempt(*gate, "prepare", "isolated", "--check", "true")
         assert replaced.returncode == 0, replaced.stderr
         assert (first / "diagnostic.log").read_text() == "only here" and str(first) in replaced.stderr, replaced.stderr
         second = committed(json.loads(replaced.stdout))
@@ -4135,7 +4139,7 @@ class LandingDataLoss(Folders):
         hook = proj / ".git" / "hooks" / "post-merge"
         hook.write_text("#!/bin/sh\nchmod +x file.txt\n")
         hook.chmod(0o755)
-        refused = subprocess.run([*gate, "prepare", "isolated", "--check", "test -x file.txt"], capture_output=True, text=True)
+        refused = attempt(*gate, "prepare", "isolated", "--check", "test -x file.txt")
         assert refused.returncode == 1 and "executable bit" in refused.stderr and "file.txt" in refused.stderr, refused.stderr
         assert not list(Path(board).glob("integration-*"))
         hook.unlink()
@@ -4158,7 +4162,7 @@ class LandingDataLoss(Folders):
         board, post, gate = team(proj, "Plan")
         run(*post, "ready", "w", text="done")
         # A coding worker's candidate takes checks: the plan is recorded, and preparing from it fails.
-        failed = subprocess.run([*gate, "prepare", "shared", "--no-checks", "--when-ready"], capture_output=True, text=True)
+        failed = attempt(*gate, "prepare", "shared", "--no-checks", "--when-ready")
         assert failed.returncode == 1 and "could not be prepared" in failed.stdout, (failed.stdout, failed.stderr)
 
         def dispatch_items():
@@ -4228,19 +4232,19 @@ class LandingDataLoss(Folders):
         record = json.loads(owner.read_text())
         # A live owner may still be publishing: its lock stays.
         owner.write_text(json.dumps({**record, "pid": os.getpid()}))
-        refused = subprocess.run([*gate, "recover-index", cand], capture_output=True, text=True)
+        refused = attempt(*gate, "recover-index", cand)
         assert refused.returncode and "locked" in refused.stderr and lock.exists(), refused.stderr
         owner.write_text(json.dumps(record))
         # A lock some other process made in its place is never Swarm's to remove.
         ours = lock.read_bytes()
         lock.unlink()
         lock.write_bytes(b"someone else's index")
-        refused = subprocess.run([*gate, "recover-index", cand], capture_output=True, text=True)
+        refused = attempt(*gate, "recover-index", cand)
         assert refused.returncode and "locked" in refused.stderr and lock.read_bytes() == b"someone else's index"
         lock.unlink()
         assert (proj / ".git/index").read_bytes() == original
         lock.write_bytes(ours)
-        refused = subprocess.run([*gate, "recover-index", cand], capture_output=True, text=True)
+        refused = attempt(*gate, "recover-index", cand)
         assert refused.returncode and lock.exists(), refused.stderr  # same bytes, another file
         lock.unlink()
         # The dead publication's own lock is cleared, and recovery goes on.
@@ -4433,7 +4437,7 @@ class LandingDataLoss(Folders):
         (proj / "file.txt").write_text("v2\n")
         cand = passed(post, gate, 'test "$(readlink alias)" = new.txt')
         run(*gate, "accept", cand)
-        landed = subprocess.run([*gate, "commit", cand, "-m", "land"], capture_output=True, text=True)
+        landed = attempt(*gate, "commit", cand, "-m", "land")
         assert landed.returncode and "alias" in landed.stderr, landed.stdout + landed.stderr
         assert g("show", "HEAD:file.txt") == "v1"
 
@@ -4472,7 +4476,7 @@ class LandingDataLoss(Folders):
         (proj / "file.txt").write_text("v2\n")
         cand = passed(post, gate, "test ! -L alias")
         run(*gate, "accept", cand)
-        landed = subprocess.run([*gate, "commit", cand, "-m", "land"], capture_output=True, text=True)
+        landed = attempt(*gate, "commit", cand, "-m", "land")
         assert landed.returncode and "alias" in landed.stderr, landed.stdout + landed.stderr
 
     def test_a_submodule_whose_registration_or_url_was_removed_is_no_candidate(self):
@@ -4482,7 +4486,7 @@ class LandingDataLoss(Folders):
             _, post, gate = team(proj, "Registration")
             remove(proj, g)
             # The guards of the landing run at `accept`: the commit would hold the pointer and no way to fetch it.
-            refused = subprocess.run([*gate, "accept", passed(post, gate, "test -f vendor/lib/file.txt")], capture_output=True, text=True)
+            refused = attempt(*gate, "accept", passed(post, gate, "test -f vendor/lib/file.txt"))
             assert refused.returncode and "vendor/lib" in refused.stderr and ".gitmodules" in refused.stderr, refused.stdout + refused.stderr
 
     def test_a_file_the_index_hides_is_still_a_change_after_a_shared_commit(self):
@@ -5898,15 +5902,13 @@ class GateChecks(Folders):
         c2 = self._commit(proj2, "a.py", "a = 1\n")
         (board2 / "gate-w1").mkdir()
         t2 = self._queue_gate(board2, "w1", c2)
-        res2 = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board2), str(proj2), "gate", "w1", "--token=" + t2],
-                              capture_output=True, text=True)
+        res2 = attempt(sys.executable, str(SCRIPTS / "verify.py"), str(board2), str(proj2), "gate", "w1", "--token=" + t2)
         self.assertEqual(res2.returncode, 0, res2.stderr)
         self.assertEqual(self._gate_state(board2, "w1")["state"], "code-failure")
 
         (board2 / "verification-plan.json").write_text(json.dumps(["isolated", "--check=true", "--gate=no_such_cmd_xyz"]))
         t3 = self._queue_gate(board2, "w1", c2)
-        res3 = subprocess.run([sys.executable, str(SCRIPTS / "verify.py"), str(board2), str(proj2), "gate", "w1", "--token=" + t3],
-                              capture_output=True, text=True)
+        res3 = attempt(sys.executable, str(SCRIPTS / "verify.py"), str(board2), str(proj2), "gate", "w1", "--token=" + t3)
         self.assertEqual(res3.returncode, 0, res3.stderr)
         g3 = self._gate_state(board2, "w1")
         self.assertEqual((g3["state"], g3["reason"]), ("infrastructure", "cannot-run"))
@@ -6840,7 +6842,7 @@ class M4VerifyTests(Folders):
         assert (check["state"], check["reason"]) == ("infrastructure", "dirty"), check
 
     def _refused_as_changed(self, *command):
-        refused = subprocess.run([sys.executable, SCRIPTS / "verify.py", *command], capture_output=True, text=True)
+        refused = attempt(sys.executable, SCRIPTS / "verify.py", *command)
         assert refused.returncode and "symlinked dependencies changed" in refused.stderr, refused
 
     def test_a_test_refuses_a_linked_folder_changed_before_or_during_it(self):
