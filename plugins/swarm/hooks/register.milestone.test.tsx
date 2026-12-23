@@ -1444,31 +1444,20 @@ test('M4: a failed milestone --next after a compaction that stood tells the coor
 })
 
 // A compaction that ends after another conversation took the run over starts nothing in it.
-test('M4: a milestone compaction that ends after the run changed hands runs no milestone --next', async ($, on) => {
-  const compacting = gate()
-  const { seen, state } = boundaryRun(on, { compacting })
-  const clock = mock.clock(on)
-  await settle(clock, $)
-  await compacting.held
-  state.binding = 'another-conversation'
-  for (let i = 0; i < 3; i++) await clock.advance(2000)
-  compacting.open()
-  for (let i = 0; i < 3; i++) await clock.advance(2000)
-  expect(seen.commands.some(c => c.startsWith('milestone --next'))).toBe(false)
-})
-
-// Another conversation that binds the run before any poll sees it: the compaction's end still starts nothing in it.
-test('M4: a milestone compaction that ends right after another conversation bound the run runs no milestone --next', async ($, on) => {
-  const compacting = gate()
-  const { seen, state } = boundaryRun(on, { compacting })
-  const clock = mock.clock(on)
-  await settle(clock, $)
-  await compacting.held
-  state.binding = 'another-conversation'
-  compacting.open()
-  for (let i = 0; i < 3; i++) await clock.advance(2000)
-  expect(seen.commands.some(c => c.startsWith('milestone --next'))).toBe(false)
-})
+for (const [when, polls] of [['after the run changed hands', 3], ['before any poll saw another conversation bind it', 0]] as const) {
+  test(`M4: a milestone compaction that ends ${when} runs no milestone --next`, async ($, on) => {
+    const compacting = gate()
+    const { seen, state } = boundaryRun(on, { compacting })
+    const clock = mock.clock(on)
+    await settle(clock, $)
+    await compacting.held
+    state.binding = 'another-conversation'
+    for (let i = 0; i < polls; i++) await clock.advance(2000)
+    compacting.open()
+    for (let i = 0; i < 3; i++) await clock.advance(2000)
+    expect(seen.commands.some(c => c.startsWith('milestone --next'))).toBe(false)
+  })
+}
 
 // A key that cannot be read leaves the board no owner to compare: no --next goes without one, and the run waits, told why.
 test('M4: a milestone compaction that ends with the conversation key unreadable runs no milestone --next without --binding', async ($, on) => {

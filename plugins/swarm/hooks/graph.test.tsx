@@ -1005,20 +1005,6 @@ test('a chain of three retired members draws as its successor alone, badged with
   expect(graph).toContain('w-4 to v')
 })
 
-test('a chain of two retired members renders as it always did', () => {
-  const roster = [
-    { ...teamOf(['coordinator'])[0]!, status: 'working' },
-    ...chainOf('w', 3),
-  ]
-  const posts: Post[] = [{ seq: 1, agent: 'coordinator', to: ['w'], text: '@w', time: '' }]
-  const swarm = handoverSwarm(posts, roster)
-  expect(visibleMembers(swarm, 1).map(member => member.name)).toEqual(['coordinator', 'w', 'w-2', 'w-3'])
-  const graph = drawGraph(swarm, 1, new Set(), false, true, false, 0, false, Infinity).svg!
-  expect([...graph.matchAll(/<g class="node/g)]).toHaveLength(4)
-  expect(graph).not.toContain('gen ')
-  expect(graph).toContain('coordinator to w')
-})
-
 test('twenty-five members and five folded chains draw every mention inside SVG_LIMIT, where the chains alone do not', () => {
   const plain = Array.from({ length: 19 }, (_, index) => `p${index}`)
   const chains = Array.from({ length: 5 }, (_, index) => chainOf(`w${index}`, 4))
@@ -1053,19 +1039,17 @@ test('twenty-five members and five folded chains draw every mention inside SVG_L
   }
 })
 
-test('a chain whose successor is hidden stays whole rather than folding its members away', () => {
-  const roster: Swarm['members'] = [
-    { ...teamOf(['coordinator'])[0]!, status: 'working' },
-    ...chainOf('w', 4),
-  ]
-  const posts: Post[] = [{ seq: 1, agent: 'coordinator', to: ['w'], text: '@w', time: '' }]
-  const swarm = handoverSwarm(posts, roster)
-  // w-4 is hidden: the three left are each someone's predecessor, so none of them may stand for the others.
-  expect(visibleMembers(swarm, 1, new Set(['w-4'])).map(member => member.name)).toEqual(['coordinator', 'w', 'w-2', 'w-3'])
-  const graph = drawGraph(swarm, 1, new Set(['w-4']), false, true, false, 0, false, Infinity).svg!
-  expect([...graph.matchAll(/<g class="node/g)]).toHaveLength(4)
-  expect(graph).not.toContain('gen ')
-  expect(graph).toContain('coordinator to w')
+test('a chain too short to fold, or whose successor is hidden, stays whole', () => {
+  // With w-4 hidden the three left are each someone's predecessor, so none of them may stand for the others.
+  for (const [length, hidden] of [[3, []], [4, ['w-4']]] as const) {
+    const roster: Swarm['members'] = [{ ...teamOf(['coordinator'])[0]!, status: 'working' }, ...chainOf('w', length)]
+    const swarm = handoverSwarm([{ seq: 1, agent: 'coordinator', to: ['w'], text: '@w', time: '' }], roster)
+    expect(visibleMembers(swarm, 1, new Set(hidden)).map(member => member.name)).toEqual(['coordinator', 'w', 'w-2', 'w-3'])
+    const graph = drawGraph(swarm, 1, new Set(hidden), false, true, false, 0, false, Infinity).svg!
+    expect([...graph.matchAll(/<g class="node/g)]).toHaveLength(4)
+    expect(graph).not.toContain('gen ')
+    expect(graph).toContain('coordinator to w')
+  }
 })
 
 test('a replay that has not reached the live end of a chain draws the members it has', () => {

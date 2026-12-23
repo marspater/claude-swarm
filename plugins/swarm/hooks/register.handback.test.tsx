@@ -2318,35 +2318,33 @@ test('F04: a project below its repository root keeps paths= relative to the proj
   expect((await edit(`${mine}/services/service-a/pkg/x.ts`, 'alice-1'))[2]).toContain('worktree')
 })
 
-test('F04b: an isolated member of a project below its repository root runs Bash in that project folder of its own worktree', async ($, on) => {
-  const SVC_A = '/repo/services/service-a'
-  const MONO_RUN = `${SVC_A}/.swarm/mono-20261126-100000`
-  const state = {
-    title: 'Monorepo',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', id: 'alice-1', paths: 'lib/', last_read_seq: 1 },
-      erin: { role: 'worker', id: 'erin-1', isolated: '1', last_read_seq: 1 },
-    },
-  }
+/** A run in the project folder CWD of a repository whose root is TOP: @alice claims lib/, @erin has a worktree of its own. */
+const monorepo = async ($: Engine, on: On, cwd: string, top: string): Promise<(command: string, agentId?: string) => Promise<string | undefined>> => {
   const { answer, board } = owning(on, {
     board: () => posts({ agent: 'coordinator', to: ['alice', 'erin'], text: '@alice @erin BRIEF' }),
-    roster: () => JSON.stringify(state),
-    cwd: () => SVC_A,
-    read: path => path === `${SVC_A}/.swarm/current` ? 'mono-20261126-100000\n' : undefined,
-    exists: path => path === `${SVC_A}/.swarm/current`,
+    roster: () => JSON.stringify({
+      title: 'Monorepo',
+      members: {
+        coordinator: { role: 'coordinator', last_read_seq: 1 },
+        alice: { role: 'worker', id: 'alice-1', paths: 'lib/', last_read_seq: 1 },
+        erin: { role: 'worker', id: 'erin-1', isolated: '1', last_read_seq: 1 },
+      },
+    }),
+    cwd: () => cwd,
+    read: path => path === `${cwd}/.swarm/current` ? 'mono-20261126-100000\n' : undefined,
+    exists: path => path === `${cwd}/.swarm/current`,
   })
-  on('process.run', (_, e) => {
-    if (e.argv[0] === 'git' && e.argv[2] === SVC_A && e.argv[3] === 'rev-parse') {
-      return { value: { exitCode: 0, stdout: '/repo\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-    }
-    return answer(board(e))
-  })
+  on('process.run', (_, e) => e.argv[0] === 'git' && e.argv[2] === cwd && e.argv[3] === 'rev-parse' ? answer(`${top}\n`) : answer(board(e)))
   idleHost(on, agent('alice-1', 'alice'), agent('erin-1', 'erin'))
   const clock = mock.clock(on)
-  await drives($, MONO_RUN, SVC_A)
+  await drives($, `${cwd}/.swarm/mono-20261126-100000`, cwd)
   await clock.advance(2000)
-  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'erin-1', command })).deny
+
+  return async (command, agentId = 'erin-1') => (await toolCall($, { tool: 'Bash', agentId, command })).deny
+}
+
+test('F04b: an isolated member of a project below its repository root runs Bash in that project folder of its own worktree', async ($, on) => {
+  const bash = await monorepo($, on, '/repo/services/service-a', '/repo')
   // The shell is at services/service-a inside /repo/.claude/worktrees/agent-erin-1: its siblings are the member's own.
   expect(await bash('echo x > ../service-b/x.ts')).toBeUndefined()
   expect(await bash('echo x > src/x.ts')).toBeUndefined()
@@ -2355,41 +2353,13 @@ test('F04b: an isolated member of a project below its repository root runs Bash 
 })
 
 test("F04c: a project below the root of the coordinator's own worktree is guarded in the members' worktrees beside it", async ($, on) => {
-  const SVC_A = '/repo/.claude/worktrees/coord/services/service-a'
-  const MONO_RUN = `${SVC_A}/.swarm/mono-20261126-100000`
-  const state = {
-    title: 'Monorepo',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', id: 'alice-1', paths: 'lib/', last_read_seq: 1 },
-      erin: { role: 'worker', id: 'erin-1', isolated: '1', last_read_seq: 1 },
-    },
-  }
-  const { answer, board } = owning(on, {
-    board: () => posts({ agent: 'coordinator', to: ['alice', 'erin'], text: '@alice @erin BRIEF' }),
-    roster: () => JSON.stringify(state),
-    cwd: () => SVC_A,
-    read: path => path === `${SVC_A}/.swarm/current` ? 'mono-20261126-100000\n' : undefined,
-    exists: path => path === `${SVC_A}/.swarm/current`,
-  })
-  on('process.run', (_, e) => {
-    if (e.argv[0] === 'git' && e.argv[2] === SVC_A && e.argv[3] === 'rev-parse') {
-      return { value: { exitCode: 0, stdout: '/repo/.claude/worktrees/coord\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-    }
-    return answer(board(e))
-  })
-  idleHost(on, agent('alice-1', 'alice'), agent('erin-1', 'erin'))
-  const clock = mock.clock(on)
-  await drives($, MONO_RUN, SVC_A)
-  await clock.advance(2000)
-  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'erin-1', command })).deny
+  const bash = await monorepo($, on, '/repo/.claude/worktrees/coord/services/service-a', '/repo/.claude/worktrees/coord')
   // The members' worktrees lie under /repo, beside the coordinator's: paths= are read from the project folder in each.
   expect(await bash('echo x > src/x.ts')).toBeUndefined()
   expect(await bash('echo x > lib/x.ts')).toContain('claimed by @alice')
   expect(await bash('echo x > .swarm/mono-20261126-100000/board.jsonl')).toContain('.swarm/')
   // A member of the shared checkout writes into no member's worktree, wherever the session's folder is.
-  const shared = (await toolCall($, { tool: 'Bash', agentId: 'alice-1', command: 'echo x > /repo/.claude/worktrees/agent-erin-1/services/service-a/lib/x.ts' })).deny
-  expect(shared).toContain("@erin's worktree")
+  expect(await bash('echo x > /repo/.claude/worktrees/agent-erin-1/services/service-a/lib/x.ts', 'alice-1')).toContain("@erin's worktree")
 })
 
 test('the Members tab renders a coordinator and 12 visible working members within host limits, crowning only the coordinator', async ($, on) => {
@@ -2934,121 +2904,86 @@ for (const works of [true, false]) test(`a compaction the session's own call can
     .toEqual([3, 1, { stage: 'not-owed', why: 'compaction failed in this session' }, 1])
 })
 
-test('an advisor on the member\'s own model is logged with the reason, and a step that consulted it leaves the conversation\'s size as it was', async ($, on) => {
-  const state = {
-    title: 'Demo swarm', usage: { tokens: {} as Record<string, number> },
-    members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 } },
-  }
-  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }), roster: () => JSON.stringify(state) })
+/** Member @parser (agent a1) of a run whose host names ADVISOR as the advisor's model and reports USAGE for the member:
+ *  `step` runs one of its model steps, on `now.model`, with an advisor call in it while `now.consulted`. */
+const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[]) => {
+  const { answer, board } = owning(on, {
+    board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }),
+    roster: () => JSON.stringify({
+      title: 'Demo swarm', usage: { tokens: {} },
+      members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 } },
+    }),
+  })
+  const now = { advisor: 'opus', model: 'claude-opus-5-6', consulted: false, read: 0 }
   const advisorLines: Record<string, unknown>[] = []
-  const stepDetails: string[] = []
+  const details: string[] = []
   on('process.run', (_, e) => {
     if (e.argv[3] === 'event' && e.argv[4] === 'advisor') advisorLines.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
-    if (e.argv[3] === 'account' && !String(e.argv[7]).startsWith('advisor:')) stepDetails.push(String(e.argv[7]))
-    return e.argv[3] === 'account' ? answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false })) : answer(board(e))
+    if (e.argv[3] !== 'account') return answer(board(e))
+    details.push(String(e.argv[7]))
+
+    return answer(JSON.stringify({ title: 'Demo swarm', total: 0, budget: 0, paused: false }))
   })
-  let advisorModel = 'opus'
-  on('settings.read', () => ({ value: { advisorModel } }))
-  on('agent.list', () => ({ value: [{
-    id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running',
-    usage: [{ model: 'claude-opus-5-6', input_tokens: 100, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }],
-  }] as never }))
-  on('tool.call', () => ({ result: {} }))
-  let consulted = false
-  let read = 60_000
+  on('settings.read', () => ({ value: { advisorModel: now.advisor } }))
+  idleHost(on, { ...agent('a1', 'parser'), ...(usage && { usage }) })
   on('turn.step', async function* (_, e) {
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
-      serverToolUses: consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [],
-      usage: { model: 'claude-opus-5-6', input_tokens: 4, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: read } } as never
+      serverToolUses: now.consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [], usage: spent(now.model, 4, now.read) } as never
   })
   const clock = mock.clock(on)
-  const step = async (index: number) => {
-    for await (const _ of $.turn.step({ turnId: 'member-turn', index, model: 'claude-opus-5-6', messageCount: 1, agentId: 'a1' })) { /* no chunks */ }
+  const step = async (index: number): Promise<void> => {
+    for await (const _ of $.turn.step({ turnId: 'member-turn', index, model: now.model, messageCount: 1, agentId: 'a1' })) { /* no chunks */ }
     await clock.advance(1)
   }
+
+  return { now, advisorLines, details, clock, step }
+}
+const spent = (model: string, input: number, read = 0) =>
+  ({ model, input_tokens: input, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: read })
+const SAME_MODEL = { member: 'parser', model: 'claude-opus-5-6', seconds: 1, reason: 'same model as the member' }
+
+test('an advisor on the member\'s own model is logged with the reason, and a step that consulted it leaves the conversation\'s size as it was', async ($, on) => {
+  const { now, advisorLines, details, clock, step } = consulting($, on, [spent('claude-opus-5-6', 100)])
+  now.read = 60_000
   await settle(clock, $)
   await step(0)
   // Seen live: an Opus member's 41-second Opus advisor call was logged with no charge and no word of why; its step read
   // 121k where the steps around it read 58k and 62k, the advisor's reading in it.
-  consulted = true
-  read = 121_000
+  now.consulted = true
+  now.read = 121_000
   await step(1)
-  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-6', seconds: 1, reason: 'same model as the member' }])
-  expect(stepDetails.map(detail => detail.split(',').at(-1))).toEqual(['60004', '60004'])
+  expect(advisorLines).toEqual([SAME_MODEL])
+  expect(details.filter(one => !one.startsWith('advisor:')).map(one => one.split(',').at(-1))).toEqual(['60004', '60004'])
   // an advisor of another family is read off the agent's own usage, and says nothing of the kind
-  advisorModel = 'sonnet'
+  now.advisor = 'sonnet'
   await step(2)
   expect(advisorLines.at(-1)).toEqual({ member: 'parser', model: 'claude-sonnet-5-6', seconds: 1 })
 })
 
 test('CR4899284427: identical ids say the same-model limitation even when the host reported no usage at all', async ($, on) => {
-  const state = {
-    title: 'Demo swarm', usage: { tokens: {} as Record<string, number> },
-    members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 } },
-  }
-  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }), roster: () => JSON.stringify(state) })
-  const advisorLines: Record<string, unknown>[] = []
-  on('process.run', (_, e) => {
-    if (e.argv[3] === 'event' && e.argv[4] === 'advisor') advisorLines.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
-    return e.argv[3] === 'account' ? answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false })) : answer(board(e))
-  })
-  on('settings.read', () => ({ value: { advisorModel: 'opus' } }))
   // A host older than 2.1.334 reports no per-agent usage: the same model id on both sides is still the reason no
   // program can separate the advisor's tokens, which an upgrade cannot change.
-  idleHost(on, agent('a1', 'parser'))
-  let consulted = false
-  let ownModel = 'claude-opus-5-6'
-  on('turn.step', async function* (_, e) {
-    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
-      serverToolUses: consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [],
-      usage: { model: ownModel, input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
-  })
-  const clock = mock.clock(on)
-  const step = async (index: number, model: string) => {
-    ownModel = model
-    for await (const _ of $.turn.step({ turnId: 'member-turn', index, model, messageCount: 1, agentId: 'a1' })) { /* no chunks */ }
-    await clock.advance(1)
-  }
+  const { now, advisorLines, clock, step } = consulting($, on)
   await settle(clock, $)
-  await step(0, 'claude-opus-5-6')
-  consulted = true
-  await step(1, 'claude-opus-5-6')
-  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-6', seconds: 1, reason: 'same model as the member' }])
+  await step(0)
+  now.consulted = true
+  await step(1)
+  expect(advisorLines).toEqual([SAME_MODEL])
   // Resumed on another model, the advisor's earlier id is still one the member ran on: the host keeps one entry for
   // both, and nothing an upgrade does can split it, so the same-model reason stands there too.
-  await step(2, 'claude-sonnet-5-6')
-  expect(advisorLines.at(-1)).toEqual({ member: 'parser', model: 'claude-opus-5-6', seconds: 1, reason: 'same model as the member' })
+  now.model = 'claude-sonnet-5-6'
+  await step(2)
+  expect(advisorLines).toEqual([SAME_MODEL, SAME_MODEL])
 })
 
 // A host with no per-agent usage and an advisor on a model the member never ran: nothing of the call can be read, and
 // the reason is the host's own, which an upgrade does fix.
 test('an advisor on a model the member never ran keeps the host\'s reason when it reported no usage', async ($, on) => {
-  const state = {
-    title: 'Demo swarm', usage: { tokens: {} as Record<string, number> },
-    members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a8', last_read_seq: 1 } },
-  }
-  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }), roster: () => JSON.stringify(state) })
-  const advisorLines: Record<string, unknown>[] = []
-  on('process.run', (_, e) => {
-    if (e.argv[3] === 'event' && e.argv[4] === 'advisor') advisorLines.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
-    return e.argv[3] === 'account' ? answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false })) : answer(board(e))
-  })
-  on('settings.read', () => ({ value: { advisorModel: 'opus' } }))
-  idleHost(on, agent('a8', 'parser'))
-  let consulted = false
-  on('turn.step', async function* (_, e) {
-    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
-      serverToolUses: consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [],
-      usage: { model: 'claude-sonnet-5-6', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
-  })
-  const clock = mock.clock(on)
-  const step = async (index: number) => {
-    for await (const _ of $.turn.step({ turnId: 'sonnet-turn', index, model: 'claude-sonnet-5-6', messageCount: 1, agentId: 'a8' })) { /* no chunks */ }
-    await clock.advance(1)
-  }
+  const { now, advisorLines, clock, step } = consulting($, on)
+  now.model = 'claude-sonnet-5-6'
   await settle(clock, $)
   await step(0)
-  consulted = true
+  now.consulted = true
   await step(1)
   expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-6', seconds: 1, usage: 'not reported', reason: 'host reported none' }])
 })
@@ -3056,45 +2991,15 @@ test('an advisor on a model the member never ran keeps the host\'s reason when i
 // Seen live: a member resumed on another model keeps its earlier id's usage entry, and an advisor of that family charged
 // those member tokens a second time under the new model.
 test('an advisor is not charged the member\'s own tokens from a model id it has since left', async ($, on) => {
-  const state = {
-    title: 'Demo swarm', usage: { tokens: {} as Record<string, number> },
-    members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a9', last_read_seq: 1 } },
-  }
-  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }), roster: () => JSON.stringify(state) })
-  const advisorDetails: string[] = []
-  on('process.run', (_, e) => {
-    if (e.argv[3] === 'account' && String(e.argv[7]).startsWith('advisor:')) advisorDetails.push(String(e.argv[7]))
-    return e.argv[3] === 'account' ? answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false })) : answer(board(e))
-  })
-  on('settings.read', () => ({ value: { advisorModel: 'opus' } }))
   // The member's own 900 is under the id it left; the advisor's 40 is under another id of that family.
-  on('agent.list', () => ({ value: [{
-    id: 'a9', description: '@parser', type: 'swarm:worker', status: 'running',
-    usage: [
-      { model: 'claude-opus-5-6', input_tokens: 900, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
-      { model: 'claude-opus-5-4', input_tokens: 40, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
-    ],
-  }] as never }))
-  on('tool.call', () => ({ result: {} }))
-  let ownModel = 'claude-opus-5-6'
-  let consulted = false
-  on('turn.step', async function* (_, e) {
-    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
-      serverToolUses: consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [],
-      usage: { model: ownModel, input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
-  })
-  const clock = mock.clock(on)
-  const step = async (index: number, model: string) => {
-    ownModel = model
-    for await (const _ of $.turn.step({ turnId: 'moved-turn', index, model, messageCount: 1, agentId: 'a9' })) { /* no chunks */ }
-    await clock.advance(1)
-  }
+  const { now, details, clock, step } = consulting($, on, [spent('claude-opus-5-6', 900), spent('claude-opus-5-4', 40)])
   await settle(clock, $)
-  await step(0, 'claude-opus-5-6')
+  await step(0)
   // resumed on another model, it consults the Opus advisor: only that other id's 40 can be the advisor's
-  consulted = true
-  await step(1, 'claude-sonnet-5-6')
-  expect(advisorDetails).toEqual(['advisor:40,0,0,0'])
+  now.consulted = true
+  now.model = 'claude-sonnet-5-6'
+  await step(1)
+  expect(details.filter(one => one.startsWith('advisor:'))).toEqual(['advisor:40,0,0,0'])
 })
 
 test('a turn\'s end charge names the model the host reported, and its retry names it again', async ($, on) => {
