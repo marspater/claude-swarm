@@ -450,8 +450,8 @@ async function noteCacheLifetimes($: EngineInterface, dir: string, name: string,
   if (cacheLifetimes.has(`${dir}\n${name}`)) return
   // Cast: Claude Code 2.1.330, which CI validates against, declares no `promptCache`. A host without it names no cache,
   // and no lifetime is logged for this conversation.
-  const usage: { promptCache?: { isWarm?: boolean; expiresAt?: number } } | undefined = await $.session.usage().catch(() => undefined)
-  const cache = usage?.promptCache
+  const usage = await $.session.usage().catch(() => undefined)
+  const cache = (usage as (typeof usage & { promptCache?: { isWarm?: boolean; expiresAt?: number } }) | undefined)?.promptCache
   if (!cache?.isWarm || cache.expiresAt === undefined) return
   noteCacheLifetime($, dir, name, cache.expiresAt - await $.clock.now() > SHORT_CACHE_MS ? '1h' : '5m')
 }
