@@ -5,7 +5,7 @@ description: Use when editing or reviewing Swarm's Python board, verifier, persi
 
 # Swarm Python
 
-Work in `plugins/swarm`. Read the relevant gotchas in root `CLAUDE.md`.
+Work in `plugins/swarm`. Read root `CLAUDE.md`, and the notes in `.claude/skills/swarm-internals/` for the area you change.
 
 1. Trace the CLI action to the owning transition: `main` in `skills/swarm/scripts/board/commands.py` and the module of `board/` it calls, or `verify.py`. Read the nearest regression in `tests/test_board.py` or `tests/test_verify.py`. Preserve the existing late import from board to verifier, and import inside `board/` only from the modules before yours (`board/__init__.py` gives the order).
 2. For state changes, trace the write under its lock, what a second process observes, and how a retry of the same request behaves. Check existing persisted records with omitted fields and the partial-failure path. Keep decisions based on stored fields, digests, and exit status.

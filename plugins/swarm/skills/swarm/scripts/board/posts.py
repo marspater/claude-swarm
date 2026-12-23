@@ -22,9 +22,8 @@ def idle_complete(state: dict, posts: "list[dict]", items: "list[dict]", landed)
     attention item that asks anything of anyone, at least one active member and no writer or verifier among them, and
     each of those a report on the board since the coordinator last addressed it. Read off those fields, never off a
     post's words. Kept apart from resting(), whose takeover by `bind --takeover` must not follow this: a writer-free
-    run whose members all reported is still one a new conversation has no reason to take. Mirrors hooks/roster.ts
-    idleComplete, a roster entry that is no object among them: both read past an entry no action could read as a
-    member, rather than one side crashing where the other says the run is done."""
+    run whose members all reported is still one a new conversation has no reason to take. A roster entry that is no
+    object is read past, as an entry no action could read as a member."""
     if landed or state.get("closed") or has_pending_milestones(state):
         return False
     if [item for item in items if item["kind"] not in ASKS_NOTHING]:

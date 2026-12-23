@@ -3202,38 +3202,6 @@ class BoardRegressions(unittest.TestCase):
         run(d, "ready", "scout", "--uncovered=[]", stdin="FINDING the settings are sound")
         assert close(d)[0] == 0
 
-    def test_a_0_4_8_roster_past_the_ceiling_keeps_its_gap(self):
-        """BOARD-6: a run 0.4.8 wrote held its member's context but no `ceiling` flag, and closed in full."""
-        d = self.init_run()
-        # members.json and board.jsonl as 0.4.8's board.py wrote them (b45063a): init, member, post, account, ready.
-        roster = {"title": "Old run", "members": {
-            "coordinator": {"role": "coordinator", "last_read_seq": 0},
-            "scout": {"role": "worker", "last_read_seq": 0, "profile": "investigator", "writes": "0", "owns": "engines",
-                      "id": "scout-address", "effort": "medium", "sized": "1", "model": "opus", "alloc": 500000,
-                      "held": 292002}},
-            "limits": {"budget": "3000000"}, "auto_budget": "fixed",
-            "usage": {"tokens": {"7604d0318c96b177c2c754f3ab63e2936a644520a4ed57e60c5fa0c7d15be361": 30},
-                      "turns": {"1" * 64: 30},
-                      "steps": {"7604d0318c96b177c2c754f3ab63e2936a644520a4ed57e60c5fa0c7d15be361": 1},
-                      "detail": {"7604d0318c96b177c2c754f3ab63e2936a644520a4ed57e60c5fa0c7d15be361": {
-                          "start": [1, 2, 1000, 291000, 50]}},
-                      "charged": {"7604d0318c96b177c2c754f3ab63e2936a644520a4ed57e60c5fa0c7d15be361": {"start": 30}},
-                      "marks": {"7604d0318c96b177c2c754f3ab63e2936a644520a4ed57e60c5fa0c7d15be361": [1, 30]}}}
-        board = [{"seq": 1, "agent": "coordinator", "text": "@scout BRIEF\nOwns: engines", "time": "2026-12-03T21:39:17+0100",
-                  "to": ["scout"], "addressed": ["scout"]},
-                 {"seq": 2, "agent": "scout", "text": "FINDING awaiting coordinator review\nFINDING engines-1 stale cache\n"
-                  "Not covered: the settings check", "time": "2026-12-03T21:39:18+0100", "to": ["coordinator"],
-                  "kind": "finding"}]
-        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
-            json.dump(roster, f)
-        with open(os.path.join(d, "board.jsonl"), "w", encoding="utf-8") as f:
-            f.writelines(json.dumps(post) + "\n" for post in board)
-        run(d, "read", "coordinator")
-        code, _, err = engine.board(d, "close")
-        assert code == 1 and "@scout stopped (report #2)" in err and not saved(d).get("closed"), err
-        assert saved(d)["members"]["scout"]["ceiling"] == "1"  # kept from the first write after the load
-        assert engine.board(d, "close", "--partial=the user ended it")[0] == 0
-
     def test_open_gaps_reads_a_long_replacement_chain_once(self):
         """BOARD-5: each successor was resolved again for every member before it, so a chain of 20 took seconds."""
         sys.path.insert(0, os.path.dirname(BOARD))
@@ -3894,6 +3862,25 @@ class BoardRegressions(unittest.TestCase):
         assert (ledger[1]["wakes"], ledger[1]["cold_wakes"], ledger[1]["peak_held"], ledger[1]["avg_held"],
                 ledger[1]["reread_tax"]) == (1, 0, None, None, 0), ledger[1]
 
+    def test_stats_prices_each_loop_by_the_cache_lifetime_its_log_names(self):
+        sys.path.insert(0, os.path.dirname(BOARD))
+        import board  # noqa: E402
+        step = lambda actor, **fields: {"kind": "step", "actor": actor, "charged": 1, **fields}
+        log = [
+            step("lead", input=1_000, cache_read=100_000, cache_write=10_000, output=200),
+            step("coordinator", input=500, cache_read=30_000, cache_write=4_000, output=100),
+            step("coordinator", input=0, cache_read=0, cache_write=0, output=0, end=True),
+            step("w"),  # charged with no detail: nothing to price
+            {"kind": "cache", "actor": "lead", "ttl": "5m"}, {"kind": "cache", "actor": "lead", "ttl": "1h"},
+            {"kind": "cache", "actor": "coordinator", "ttl": "5m"}, {"kind": "cache", "actor": "w", "ttl": "weekly"},
+        ]
+        # 1,000 + 10,000 read + 1,000 output, and the write at 12,500 or 20,000: the newest lifetime logged decides.
+        self.assertEqual(board.priced_loops(log), {
+            "lead": {"steps": 1, "lifetime": "1h", "5m": 24_500, "1h": 32_000, "priced": 32_000},
+            "coordinator": {"steps": 1, "lifetime": "5m", "5m": 9_000, "1h": 12_000, "priced": 9_000},
+        })
+        self.assertIsNone(board.priced_loops(log[:3])["lead"]["priced"])
+
     def test_stats_cold_steps_come_from_the_billing_and_are_banded(self):
         sys.path.insert(0, os.path.dirname(BOARD))
         import board  # noqa: E402
@@ -4023,17 +4010,12 @@ class BoardRegressions(unittest.TestCase):
         with open(os.path.join(d, "verification.json"), "w", encoding="utf-8") as f:
             json.dump({"candidate": "c3", "superseded": [{"candidate": "c1"}, {"candidate": "c2"}, {"candidate": "c1"}, "x"]}, f)
         roster = saved(d)
-        roster["policy"] = {"gate": "on"}
+        roster["policy"] = {"gate": "on", "detached_checks": "off"}
         with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
             json.dump(roster, f)
         run(d, "event", "command", json.dumps({"tool": "verify", "command": "test", "args": []}))
         bare = self.init_run("bare")
         run(bare, "event", "command", json.dumps({"tool": "verify", "command": "test", "args": []}))  # refused, and counted
-        legacy_run = self.init_run("legacy")  # a run from before 0.5.0: no policy at all
-        roster = saved(legacy_run)
-        del roster["policy"]
-        with open(os.path.join(legacy_run, "members.json"), "w", encoding="utf-8") as f:
-            json.dump(roster, f)
         out = json.loads(run(self.swarm, "stats", "--json"))
         mine = next(r for r in out["runs"] if r["name"] == os.path.basename(d))
         assert mine["causes"] == {"unit": 1, "unknown": 2}, mine["causes"]
@@ -4066,8 +4048,6 @@ class BoardRegressions(unittest.TestCase):
         assert empty["check_failures"] == {}, empty
         assert empty["verifier_starts_saved"] == 0, empty
         assert empty["detached_reruns"] == 1, empty
-        old = next(r for r in out["runs"] if r["name"] == os.path.basename(legacy_run))
-        assert {"detached_checks": "off", "wake_on_ready": "on"}.items() <= old["policy"].items(), old
         assert "tokens by wake cause" in run(self.swarm, "stats")  # the table still prints
 
     def test_stats_turn_ledger_groups_action_and_work_sets_by_wake(self):
@@ -5439,7 +5419,7 @@ class BoardRegressions(unittest.TestCase):
         # A kind of vector added to the file and checked here by nobody would let drift through unseen.
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
-                                "relayed_actions", "brief", "policy", "wakes", "tools", "idle_complete", "available",
+                                "relayed_actions", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
                                 "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
@@ -5463,16 +5443,16 @@ class BoardRegressions(unittest.TestCase):
             assert board.idle_complete(case["state"], case["posts"], case["items"], case["landed"]) == case["expect"], case
         for key, val in vectors["policy"]["new"].items():
             assert board.POLICY[key][1] == val, (key, val)
-        for key, val in vectors["policy"]["legacy"].items():
-            assert board.POLICY[key][2] == val, (key, val)
-        # Every key the hooks mirror (hooks/roster.ts LEGACY_POLICY, compared whole): a new one with no vector passed here
+        # Every key the hooks mirror (hooks/roster.ts DEFAULT_POLICY, compared whole): a new one with no vector passed here
         # unseen. detached_checks and gate are the board's alone.
-        assert set(vectors["policy"]["new"]) == set(vectors["policy"]["legacy"]) == set(board.POLICY) - {"detached_checks", "gate"}
+        assert set(vectors["policy"]["new"]) == set(board.POLICY) - {"detached_checks", "gate"}
         for case in vectors["policy"]["cases"]:
-            actual = {k: v for k, v in board.policy_of({"policy": case["raw"]}).items() if k in vectors["policy"]["legacy"]}
+            actual = {k: v for k, v in board.policy_of({"policy": case["raw"]}).items() if k in vectors["policy"]["new"]}
             assert actual == case["expect"], case
         for case in vectors["wakes"]:
             assert board.wakes_coordinator(case["occasion"]) == case["expect"], case
+        for case in vectors["wakes_lead"]:  # what reaches the user's conversation while an agent coordinates
+            assert board.wakes_lead(case["occasion"]) == case["expect"], case
         # the hooks write a step's tool counts, the board parses them: one format on both sides
         for case in vectors["tools"]:
             expect = None if case["counts"] is None else {name: {"calls": calls, "bytes": size} for name, calls, size in case["counts"]}
@@ -8189,7 +8169,7 @@ class DetachedChecks(unittest.TestCase):
             f.write(text)
         return path
 
-    def test_policy_comes_from_init_and_limit_and_reads_off_when_absent(self):
+    def test_detached_checks_come_from_init_and_limit(self):
         d, _ = self._fresh("detached_checks=on", "detached_checks=off")
         assert saved(d)["title"] == "Detached", saved(d)["title"]
         assert {"detached_checks": "off", "gate": "off"}.items() <= saved(d)["policy"].items(), saved(d)  # the last one wins
@@ -8207,11 +8187,6 @@ class DetachedChecks(unittest.TestCase):
         code, _, err = engine.board(d, "limit", "detached_checks=maybe")
         assert code, err
         assert "detached_checks takes on/off" in err, err
-        roster = saved(d)
-        del roster["policy"]  # a run started before 0.5.0
-        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
-            json.dump(roster, f)
-        assert not board_module().detached(saved(d))
 
     def test_after_checks_is_a_verifiers_and_overrides_the_policy(self):
         d, project = self._fresh()
@@ -8241,14 +8216,6 @@ class DetachedChecks(unittest.TestCase):
         assert table(d)["detached"] is True, table(d)  # the policy the candidate was prepared under
         run(d, "limit", "detached_checks=off")  # takes effect at the next candidate: this one still holds
         assert board_module().held_verifiers(d, saved(d)) == {"held"}
-        roster = saved(d)
-        del roster["policy"]
-        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
-            json.dump(roster, f)
-        found = table(d)
-        del found["detached"]  # a candidate prepared before 0.5.0 recorded it: the run's policy, absent, reads as off
-        put_table(d, found)
-        assert board_module().held_verifiers(d, saved(d)) == set()
 
     def test_red_checks_start_no_verifier_and_green_ones_one_candidate_post(self):
         d, project = self._fresh("detached_checks=off")  # the hold comes from after_checks=1 alone
@@ -10317,7 +10284,7 @@ class M2BoardTests(unittest.TestCase):
         d = run(os.path.join(project, ".swarm", "m2"), "init", "M2 run", *(extra.split() if extra else ())).strip()
         return d, project, git
 
-    def test_policy_init_limit_and_legacy_reads(self):
+    def test_policy_comes_from_init_and_limit(self):
         d, project, _ = self._git_project("wake_on_ready=on accept=user close=preapproved")
         pol = saved(d)["policy"]
         assert pol["wake_on_ready"] == "on", pol
@@ -10338,11 +10305,6 @@ class M2BoardTests(unittest.TestCase):
         run(d, "limit", "auto_grant=on", "protected=docs/*.md")
         assert saved(d)["policy"]["auto_grant"] == "on"
         assert saved(d)["policy"]["protected"] == "docs/*.md"
-        # Legacy roster reads legacy defaults.
-        legacy = saved(d)
-        del legacy["policy"]
-        assert board_module().policy_of(legacy)["wake_on_ready"] == "on"
-        assert board_module().policy_of(legacy)["accept"] == "coordinator"
 
     def test_grant_and_post_needs_auto_grant_off_and_on(self):
         d, project, _ = self._git_project()
@@ -11239,7 +11201,7 @@ class M3BoardTests(unittest.TestCase):
         # What a turn reads and decides nothing on (DECIDED_ACTIONS' own comment), and the calls no coordinator turn makes:
         # the hooks' and the pane's own bookkeeping, and a member's own report.
         read_only = {"read", "show", "status", "plan", "attention", "tail", "wake", "locate", "restore", "agent-run"}
-        not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "ready", "revise", "verdict",
+        not_a_turn = {"account", "event", "claim", "unclaim", "woke", "rearm", "started", "revoke", "handing", "ready", "revise", "verdict",
                       "sync", "adopt", "approve"}
         actions = set(board_module().ARG_COUNTS)
         groups = {"decided": decided, "relayed": relayed, "read_only": read_only, "not_a_turn": not_a_turn}
@@ -11692,11 +11654,6 @@ class M3BoardTests(unittest.TestCase):
         assert "Handover record:" not in brief, brief
         assert "Revision:" not in brief, brief
         assert not os.path.exists(os.path.join(d, "handovers"))
-        # A run whose roster has no policy at all reads as off too.
-        roster = saved(d)
-        del roster["policy"]
-        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
-            json.dump(roster, f)
         code, _, err = engine.board(d, "handover", "w2")
         assert code != 0, err
         assert "handover records are off" in err, err
@@ -12943,7 +12900,9 @@ class FreshVerifier(unittest.TestCase):
     def test_the_plan_sends_a_successor_the_command_with_no_turn_of_the_coordinators(self):
         d, cand = self._planned()
         started = []
-        with engine.patched("spawn_dispatch", started.append):
+        # The patch reaches only a call made in this process, so CI's SWARM_TEST_PROCESSES is put aside for these.
+        with engine.patched("spawn_dispatch", started.append), mock.patch.dict(os.environ):
+            os.environ.pop("SWARM_TEST_PROCESSES", None)
             verdict(d, "v", "blocked", candidate=cand, note="no boot")
             assert started == [d], started
             # Until the command is there nobody starts the successor, and nobody is asked to run anything.
@@ -13088,6 +13047,190 @@ class FreshVerifier(unittest.TestCase):
         roster = saved(d)
         assert not roster["members"]["v"].get("killed"), roster["members"]["v"]
         assert "v-2" not in roster["members"], sorted(roster["members"])
+
+
+
+class AgentCoordinator(unittest.TestCase):
+    """`coordinator=agent`: the run's coordinator is an agent of its own, one at a time, by the address on its entry."""
+
+    def _fresh(self, *policy):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        return run(os.path.join(temp.name, ".swarm", "lead"), "init", "Lead", *policy).strip()
+
+    def test_who_coordinates_is_set_at_init_and_never_changes(self):
+        for policy, expected in (((), "session"), (("coordinator=session",), "session"), (("coordinator=agent",), "agent")):
+            d = self._fresh(*policy)
+            assert saved(d)["policy"]["coordinator"] == expected, (policy, saved(d)["policy"])
+            for value in ("session", "agent"):
+                code, _, err = engine.board(d, "limit", "coordinator=" + value)
+                assert code and "coordinator= is set at init" in err, (value, err)
+            assert saved(d)["policy"]["coordinator"] == expected, saved(d)["policy"]
+        with tempfile.TemporaryDirectory() as temp:
+            code, _, err = engine.board(os.path.join(temp, ".swarm", "bad"), "init", "Bad", "coordinator=lead")
+            assert code and "coordinator" in err, err
+
+    def _team(self):
+        """An open run with an agent for its coordinator, one started worker, and the two addresses."""
+        d = self._fresh("coordinator=agent")
+        run(d, "member", "parser", "role=worker", "paths=src/parser.py")
+        run(d, "started", "parser", "agent-parser", "")
+        run(d, "started", "coordinator", "agent-c1", "")
+        return d
+
+    def _summary(self, d):
+        with open(run(d, "export").strip(), encoding="utf-8") as f:
+            return f.read()
+
+    def _refused(self, words, d, *args, **kw):
+        before = saved(d)
+        code, _, err = engine.board(d, *args, **kw)
+        assert code and words in err, (args, code, err)
+        assert saved(d) == before, args
+
+    def test_one_agent_at_a_time_holds_the_lease(self):
+        self._refused("not made with coordinator=agent", self._fresh(), "started", "coordinator", "agent-c1", "")
+        d = self._team()
+        assert saved(d)["members"]["coordinator"]["id"] == "agent-c1"
+        run(d, "started", "coordinator", "agent-c1", "")  # told twice of one start
+        self._refused("holds the coordinator's role", d, "started", "coordinator", "agent-c2", "")
+        self._refused("holds the coordinator's role", d, "started", "coordinator", "agent-c2", "agent-c1")
+        self._refused("unique within the run", d, "started", "coordinator", "agent-parser", "agent-c1")
+        self._refused("the coordinator is the conversation itself", d, "member", "coordinator", "id=agent-c2")
+
+    def test_a_coordinators_wake_is_claimed_and_answered_like_a_members(self):
+        """Any post up to the newest may carry one, since an idle run wakes it too: only the agent that holds the role claims."""
+        d = self._team()
+        run(d, "post", "parser", "--ask", stdin="@coordinator Which grammar?")
+        for address, seq in (("agent-parser", "1"), ("agent-c1", "0"), ("agent-c1", "2")):
+            assert run(d, "claim", "coordinator", address, seq) == "", (address, seq)
+        token = run(d, "claim", "coordinator", "agent-c1", "1").strip()
+        assert re.fullmatch("[a-f0-9]{32}", token), token
+        assert run(d, "claim", "coordinator", "agent-c1", "1") == ""  # one at a time, until it runs out
+        run(d, "woke", "coordinator", "1", token)
+        told = saved(d)["members"]["coordinator"]["told"]
+        assert (told["seq"], told["times"]) == (1, 1), told
+        run(d, "rearm", "5", "agent-parser")
+        assert "told" in saved(d)["members"]["coordinator"]
+        run(d, "rearm", "5", "agent-c1")  # its turn ended: that wake was answered, the post read or not
+        assert "told" not in saved(d)["members"]["coordinator"]
+        for _ in range(3):  # sends that failed: past the last one nothing more is claimed for it
+            assert run(d, "claim", "coordinator", "agent-c1", "1").strip()
+            state = saved(d)
+            state["members"]["coordinator"]["wake_claim"]["until"] = 0
+            with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+                json.dump(state, f)
+        assert run(d, "claim", "coordinator", "agent-c1", "1") == ""
+        run(d, "revoke", "agent-c1", "unreachable")
+        assert not {"wake_claim", "told", "id"} & set(saved(d)["members"]["coordinator"])
+        session = self._fresh()
+        run(session, "post", "coordinator", "--no-ask", stdin="on my own")
+        assert run(session, "claim", "coordinator", "", "1") == ""  # the conversation itself is claimed for by nobody
+
+    def test_a_coordinator_is_asked_once_for_the_record_its_successor_starts_on(self):
+        d = self._team()
+        self._refused("does not hold the coordinator's role", d, "handing", "agent-parser")
+        for _ in range(2):  # asked twice changes nothing
+            run(d, "handing", "agent-c1")
+            assert saved(d)["members"]["coordinator"]["handing"] == "asked"
+        run(d, "event", "turn-end", json.dumps({"member": "coordinator", "kept": "An earlier turn."}))
+        path = run(d, "handover", "coordinator", stdin=json.dumps({"dead_ends": ["pinned the grammar: two dialects"]})).strip()
+        run(d, "event", "turn-end", json.dumps({"member": "coordinator", "kept": "Next is the lexer."}))
+        assert saved(d)["members"]["coordinator"]["handing"] == "filed"
+        assert run(d, "revoke", "agent-c1", "rollover").strip() == path
+        assert run(d, "revoke", "agent-c1", "rollover").strip() == path  # and again, for hooks that were reloaded between
+        with open(path, encoding="utf-8") as f:
+            record = json.load(f)
+        assert (record["reason"], record["dead_ends"], record["closing_words"]) == (
+            "restart", ["pinned the grammar: two dialects"], ["Next is the lexer."]), record
+        run(d, "started", "coordinator", "agent-c2", "")
+        assert not {"handing", "revoked", "dead_ends", "held"} & set(saved(d)["members"]["coordinator"])
+        run(d, "handing", "agent-c2")  # this one files nothing, and its successor starts all the same
+        assert run(d, "revoke", "agent-c2", "rollover").strip() == ""
+        run(d, "started", "coordinator", "agent-c3", "")
+
+    def test_only_an_agent_that_coordinates_files_a_record_of_its_own(self):
+        session = self._fresh("handover=on")
+        self._refused("takes a member name", session, "handover", "coordinator", stdin="")
+        d = self._fresh("coordinator=agent", "handover=off")
+        self._refused("handover records are off", d, "handover", "coordinator", stdin="")  # nobody holds the role yet
+        run(d, "started", "coordinator", "agent-c1", "")
+        assert run(d, "handover", "coordinator", stdin="").strip().endswith("coordinator-1.json")
+
+    def test_a_revoked_agent_never_coordinates_again_and_stays_known(self):
+        d = self._team()
+        key, root = "a" * 64, os.path.dirname(d)
+        run(d, "bind", key)
+        self._refused("does not hold", d, "revoke", "agent-parser", "rollover")
+        self._refused("revoke takes", d, "revoke", "agent-c1", "tired")
+        run(d, "account", "b" * 64, "coordinator", "900", "wake:100,0,0,10,71000")
+        assert saved(d)["members"]["coordinator"]["held"] == 71000
+        run(d, "revoke", "agent-c1", "rollover")
+        entry = saved(d)["members"]["coordinator"]
+        assert (entry.get("id"), entry["former"], entry["revoked"], entry.get("held")) == (None, ["agent-c1"], "rollover", None), entry
+        self._refused("no longer holds the coordinator's role", d, "started", "coordinator", "agent-c1", "")
+        assert run(root, "agent-run", key, "agent-c1").strip() == d  # so the hooks still refuse what it calls
+        run(d, "revoke", "agent-c1", "start-failed")  # its successor did not start
+        assert saved(d)["members"]["coordinator"]["revoked"] == "start-failed"
+        run(d, "started", "coordinator", "agent-c2", "")
+        run(d, "revoke", "agent-c1", "unreachable")  # a late one takes nothing from the agent that holds it now
+        entry = saved(d)["members"]["coordinator"]
+        assert (entry["id"], entry["former"], entry.get("revoked")) == ("agent-c2", ["agent-c1"], None), entry
+
+    def test_a_conversation_that_takes_the_run_over_revokes_an_agent_it_cannot_reach(self):
+        d = self._team()
+        run(d, "bind", "a" * 64)
+        run(d, "bind", "a" * 64)
+        assert saved(d)["members"]["coordinator"]["id"] == "agent-c1"
+        state = saved(d)
+        state["milestone_boundary"] = {"accepted": "M1", "next": "M2"}
+        with open(os.path.join(d, "members.json"), "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        run(d, "bind", "c" * 64, "--takeover")
+        entry = saved(d)["members"]["coordinator"]
+        assert (entry.get("id"), entry["revoked"]) == (None, "unreachable"), entry
+
+    def test_the_leader_posts_to_the_coordinator_alone_and_is_asked_by_name(self):
+        d = self._team()
+        run(d, "post", "lead", "--no-ask", "--brief=coordinator", "@coordinator BRIEF\nBuild it. Let @parser do the parser.")
+        charter = board_posts(d)[-1]
+        assert (charter["agent"], charter["to"], charter["brief"]) == ("lead", ["coordinator"], "coordinator"), charter
+        run(d, "post", "lead", "--ask", stdin="Which file is slow? @all")
+        asked = board_posts(d)[-1]
+        assert (asked["to"], asked["ask"]) == (["coordinator"], True), asked
+        self._refused("the leader's post takes", d, "post", "lead", "--no-ask", "--brief=parser", "@parser go")
+        self._refused("empty post", d, "post", "lead", "--no-ask", stdin=" ")
+        assert "#%d" % asked["seq"] in run(d, "read", "coordinator", "--attention")
+        run(d, "post", "coordinator", "--ask", "@lead Raise the budget?")
+        assert board_posts(d)[-1]["to"] == ["lead"], board_posts(d)[-1]
+        run(d, "post", "coordinator", "--no-ask", "--re=%d" % asked["seq"], "@lead parser.py")
+        for args in (("status",), ("attention",), ("plan",), ("show",), ("show", "--post=1"), ("read", "parser", "--all"), ("wake",)):
+            run(d, *args)
+        for name in ("member lead role=worker", "member tests role=worker group=lead", "replace parser lead"):
+            self._refused("", d, *name.split())
+        plain = self._fresh()
+        run(plain, "member", "lead", "role=worker")  # in a session run it is a name like any other
+        run(plain, "post", "coordinator", "--no-ask", "@lead go")
+        assert board_posts(plain)[-1]["to"] == ["lead"] and board_posts(plain)[-1]["agent"] == "coordinator"
+
+    def test_the_leaders_steps_are_charged_to_it_and_counted_in_the_run(self):
+        d = self._team()
+        run(d, "account", "b" * 64, "coordinator", "900", "wake:100,0,0,10,5000", "claude-sonnet-5-6")
+        run(d, "account", "c" * 64, "lead", "300", "user:30,0,0,1,40000", "claude-opus-5-6")
+        state = saved(d)
+        assert state["usage"]["tokens"] == {"coordinator": 900, "lead": 300}, state["usage"]
+        assert state["members"]["coordinator"]["held"] == 5000, state["members"]["coordinator"]
+        assert "unregistered" not in run(d, "attention")
+        summary = self._summary(d)
+        assert "| @lead | leader | claude-opus-5-6 |" in summary, summary
+        assert "| @lead | claude-opus-5-6 | 1 |" in summary, summary
+        stats = json.loads(run(os.path.dirname(d), "stats", "--json"))
+        assert '"lead": 300' in json.dumps(stats), stats
+        # A run with the conversation for its coordinator says nothing of a leader.
+        plain = self._fresh()
+        run(plain, "account", "b" * 64, "coordinator", "900", "wake:100,0,0,10,5000")
+        assert "held" not in saved(plain)["members"]["coordinator"]
+        assert "@lead" not in self._summary(plain)
 
 
 if __name__ == "__main__":

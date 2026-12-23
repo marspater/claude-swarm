@@ -26,7 +26,7 @@ from .journal import (
     COORDINATOR, EVENTS_FILE, SHARED_LOCK, append_post, event, events_of, is_post, load_state, lock_held, private,
 )
 from .metrics import (
-    accepted_units, cold_step, cold_steps, context_ledger, held_band, peak_held_share, verifier_rework, warm_over_ttl,
+    accepted_units, cold_step, cold_steps, context_ledger, held_band, peak_held_share, priced_loops, verifier_rework, warm_over_ttl,
 )
 from .posts import (
     ANSWERS, CAUSES, KIND_WORDS, OUTCOMES, RULINGS, answers_in, answers_of, edges, idle_complete, journal_view,
@@ -43,7 +43,7 @@ from .triage import attention, next_action
 from .waiters import end_gate, foreign_group, gate_event, queue_checks, stop_gate
 from .wakes import (
     SUPPRESSED_EVENTS, SUPPRESSED_FILE, WAKE_ATTEMPTS, available_to_act, can_receive_turn, fail_owned,
-    ready_successor, record_suppressed, rejects_ready, suppression_of, wakes_coordinator,
+    ready_successor, record_suppressed, rejects_ready, suppression_of, wakes_coordinator, wakes_lead,
 )
 
 # Every name above is a re-export: listed, so a linter does not read them as unused imports.
@@ -60,11 +60,11 @@ __all__ = [
     "idle_complete", "is_ancestor", "is_post", "journal_view", "land_milestone", "landed_commit", "latest_reports",
     "ledger", "load", "load_state", "lock_held", "main", "member_generation", "next_action", "open_gaps",
     "open_gates", "own_report", "parse_tools_detail", "path_covers", "peak_held_share", "peeked_line", "planned",
-    "policy_of", "predecessor_work", "private", "project_is_repo", "queue_checks", "readiness", "ready_successor",
+    "policy_of", "predecessor_work", "priced_loops", "private", "project_is_repo", "queue_checks", "readiness", "ready_successor",
     "record_suppressed", "rejected", "rejects_ready", "rerun_no_owner", "resting", "retire_milestone_members",
     "rework", "route_of", "rulings_in", "running_record", "sameness_measured", "save", "shown", "sized_effort",
     "start_note", "stop_gate", "successor", "superseded_checks", "suppression_of", "table_of", "targets",
     "unaddressed_gaps", "unfenced", "unquoted", "usage_key", "validate_member", "verdict_word", "verifier_gone",
-    "verifier_rework", "waiter_running", "wakes_coordinator", "warm_over_ttl", "withdrawn_in", "work_apart",
+    "verifier_rework", "waiter_running", "wakes_coordinator", "wakes_lead", "warm_over_ttl", "withdrawn_in", "work_apart",
     "write_handover", "writes",
 ]

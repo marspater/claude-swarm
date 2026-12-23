@@ -2,7 +2,8 @@
 import json
 import time
 
-from .journal import COORDINATOR, event, run_file, saved_keys
+from .journal import COORDINATOR, LEAD, event, run_file, saved_keys
+from .lease import ROLLOVER
 from .posts import OWN_WORK_CAUSES, runnable, unread_of
 from .roster import successor
 
@@ -42,6 +43,8 @@ def post_wake(occasion, policy):
     post = occasion.get("post") or {}
     if COORDINATOR not in (post.get("to") or ()):
         return None
+    if post.get("agent") == LEAD:  # the user's own word, asked or told: no policy key holds it back
+        return "unread"
     if post.get("approval"):
         return "approval"
     if post.get("milestone"):
@@ -61,6 +64,29 @@ def post_wake(occasion, policy):
     if post.get("outcome"):
         return outcome_wake(post, occasion, policy)
     return kind_wake(post, occasion, policy)
+
+
+def wakes_lead(occasion):
+    """Whether OCCASION wakes the leader of a run an agent coordinates, and under what trigger, or None: what only the
+    user can settle, and the run's end. Everything else is the coordinator's. Mirrors hooks/roster.ts wakesLead."""
+    on = occasion.get("on")
+    policy = occasion.get("policy") or {}
+    if on == "post":
+        post = occasion.get("post") or {}
+        approval = post.get("approval")
+        if post.get("ask") is True and LEAD in (post.get("to") or ()):
+            return "ask"
+        # A landed candidate's close waits on the user. A refused accept names a `why`, which is the coordinator's to settle.
+        return "approval" if isinstance(approval, dict) and approval.get("what") == "close" and policy.get("close") == "user" else None
+    if on == "accept":  # a candidate that passed and waits on the word `accept=user` keeps for the user
+        return "approval" if policy.get("accept") == "user" else None
+    if on == "pause":
+        return "pause" if occasion.get("paused_by") in ("budget", "milestone-budget") else None
+    if on == "closed":
+        return None if occasion.get("closed_by") == "user" or occasion.get("killed") else "closed"
+    if on == "revoked":  # a rollover has a successor on its way
+        return "revoked" if occasion.get("why") and occasion.get("why") != ROLLOVER else None
+    return None
 
 
 def outcome_wake(post, occasion, policy):

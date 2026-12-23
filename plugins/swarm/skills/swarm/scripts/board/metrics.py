@@ -13,7 +13,7 @@ from .budget import (
     keys_by_name, usage_keys,
 )
 from .candidate import LIVE_CHECK
-from .journal import COORDINATOR, RUN_NAME, SWARM_DIR, VERIFICATION_FILE, events_of, is_post, load_state
+from .journal import COORDINATOR, LEAD, RUN_NAME, SWARM_DIR, VERIFICATION_FILE, events_of, is_post, load_state
 from .posts import CAUSES
 from .roster import assigned, detached, kind_of, own_report, policy_of
 
@@ -51,7 +51,7 @@ def closeout(state, posts):
         if isinstance(left, list) and left:
             lines.append("- Not covered by @%s (report #%d): %s." % (name, report["seq"], "; ".join(one_line(one) for one in left)))
     tokens = state.get("usage", {}).get("tokens", {})
-    keys = {name: ks for name, ks in keys_by_name(members).items() if name == COORDINATOR or members[name].get("id")}
+    keys = {name: ks for name, ks in keys_by_name(members).items() if name in (COORDINATOR, LEAD) or members[name].get("id")}
     by_name = {name: sum(tokens[key] for key in held) for name, ks in keys.items()
                if (held := [key for key in ks if type(tokens.get(key)) is int])}
     total = sum(count for count in tokens.values() if type(count) is int)
@@ -222,7 +222,7 @@ def advisor_lines(log, members, keys, cell, own_models=None):
     lines = ["## Advisor", "", "| Member | Calls | Seconds | Failed | Model | Input | Output | Charged |",
              "| --- " * 8 + "|"]
     notes = []
-    for name in members:
+    for name in (*members, LEAD):
         calls = [entry for entry in consulted if entry.get("member") == name]
         mine = [entry for entry in paid if entry.get("actor") == name]
         if not calls and not mine:
@@ -260,7 +260,7 @@ def modeless_charges(log):
 def model_rows(members, by_model, modeless, cell):
     """The `Models` table's rows: each member's models, and its charges the log named none for."""
     rows = []
-    for name in members:
+    for name in (*members, LEAD):
         for model, count in by_model.get(name, {}).items():
             rows.append("| %s |" % " | ".join(cell(v) for v in ("@" + name, model, count)))
         if name in modeless:
@@ -286,7 +286,7 @@ def model_lines(log, members, keys, ran, cell):
              "| Member | Model | Reports |", "| --- | --- | --- |"]
     lines += model_rows(members, by_model, modeless, cell)
     lines.append("")
-    for name in members:
+    for name in (*members, LEAD):
         if name in modeless:
             lines.append(modeless_note(name, modeless[name], tokens.get(name, 0)))
     if modeless:
@@ -572,6 +572,35 @@ def context_ledger(members, log):
     return ledger
 
 
+# What a token costs beside one of fresh input, the one place that says so: a cache read, a cache write by how long it
+# is kept, an output token. `charged` weighs a read alone; these weigh what the provider bills.
+PRICE_READ = 0.1
+PRICE_OUTPUT = 5
+PRICE_WRITE = {"5m": 1.25, "1h": 2}
+
+
+def priced_loops(log):
+    """{actor: its steps priced in fresh-input tokens}: `5m` and `1h` price its cache writes at each lifetime, `lifetime`
+    is the one the hooks logged for that loop (a `cache` event, the newest), and `priced` the figure at it, None while
+    the log names none. A step the log holds no detail for is not counted."""
+    lifetimes = {e.get("actor"): e.get("ttl") for e in log if e["kind"] == "cache" and e.get("ttl") in PRICE_WRITE}
+    figure = lambda e, key: e[key] if type(e.get(key)) is int else 0
+    sums = {}
+    for e in log:
+        if e["kind"] != "step" or type(e.get("input")) is not int:
+            continue
+        got = sums.setdefault(e.get("actor"), {"steps": 0, "rest": 0.0, "written": 0})
+        got["steps"] += 0 if e.get("end") else 1
+        got["rest"] += e["input"] + PRICE_READ * figure(e, "cache_read") + PRICE_OUTPUT * figure(e, "output")
+        got["written"] += figure(e, "cache_write")
+    loops = {}
+    for actor, got in sums.items():
+        at = {life: round(got["rest"] + price * got["written"]) for life, price in PRICE_WRITE.items()}
+        kept = lifetimes.get(actor)
+        loops[actor] = {"steps": got["steps"], "lifetime": kept, **at, "priced": at[kept] if kept else None}
+    return loops
+
+
 def cold_steps(members, log):
     """The run's cold steps by the band of context they had to re-read: how many, what they were charged, and the
     mean context and gap behind each band. This is where a cap pays for itself: the band whose steps are charged
@@ -663,6 +692,8 @@ def run_stats(path):
     coord_adv = advisor_of({COORDINATOR})
     ver_adv = sum(advisor_of(usage_keys(m)) for name, m in members.items() if name != COORDINATOR and kind_of(m) == "verifier")
     roles = {"coordinator": coordinator - coord_adv, "verifier": verifier - ver_adv, "advisor": advisor}
+    if LEAD in tokens:  # the user's conversation, in a run whose coordinator is an agent
+        roles[LEAD] = tokens[LEAD] - advisor_of({LEAD})
     roles["workers"] = total - sum(roles.values())
     posts = []
     with open(os.path.join(path, "board.jsonl"), "rb") as f:
@@ -692,6 +723,7 @@ def run_stats(path):
         # much of the run was spent on candidates its verifiers sent back.
         "context_ledger": context_ledger(members, log),
         "cold_steps": cold_steps(members, log),
+        "priced": priced_loops(log),
         "warm_over_ttl": warm_over_ttl(members, log),
         "verifier_rework": verifier_rework(members, log),
         "accepted_units": units,
@@ -750,8 +782,8 @@ def tool_stats(members, log):
         actor = ev.get("actor")
         if ev.get("wake") == "advisor":
             role = "advisor"
-        elif actor == COORDINATOR:
-            role = "coordinator"
+        elif actor in (COORDINATOR, LEAD):
+            role = actor
         elif actor in members and kind_of(members[actor]) == "verifier":
             role = "verifier"
         else:
@@ -869,6 +901,20 @@ def printed(heads, rows):
     widths = [max(len(line[i]) for line in table) for i in range(len(table[0]))]
     for line in table:
         print("  ".join(cell.ljust(width) for cell, width in zip(line, widths)).rstrip())
+
+
+def priced_cells(loops):
+    """The `priced` table's rows for one run: the leader's and the coordinator's loops apart, every other loop as the team."""
+    apart = [name for name in (LEAD, COORDINATOR) if name in loops]
+    team = [one for name, one in loops.items() if name not in apart]
+    rows = [(name, loops[name]) for name in apart]
+    if team:
+        known = all(one["priced"] is not None for one in team)
+        rows.append(("team", {"steps": sum(one["steps"] for one in team), "lifetime": None,
+                              "priced": sum(one["priced"] for one in team) if known else None,
+                              **{life: sum(one[life] for one in team) for life in PRICE_WRITE}}))
+    return [[name, str(one["steps"]), one["lifetime"] or "-", "-" if one["priced"] is None else f"{one['priced']:,}",
+             *(f"{one[life]:,}" for life in PRICE_WRITE)] for name, one in rows]
 
 
 def merged_turns(rows):
@@ -990,6 +1036,11 @@ def stats(root, args):
             ([[one["band"], str(one["steps"]), str(one["members"]), f"{one['charged']:,}",
                "-" if one["held"] is None else f"{one['held']:,}", "-" if one["gap"] is None else str(one["gap"])]
               for one in bands]))
+    print("\npriced cost per loop, in fresh-input tokens (a cache read x%s, a cache write x%s kept five minutes or x%s kept"
+          " an hour, output x%s; `kept` is the lifetime the run's log names for the loop, and `priced` is empty where it"
+          " names none):" % (PRICE_READ, PRICE_WRITE["5m"], PRICE_WRITE["1h"], PRICE_OUTPUT))
+    printed(("run", "loop", "steps", "kept", "priced", "at 5m", "at 1h"),
+            ([[row["name"], *cells] for row in rows for cells in priced_cells(row.get("priced") or {})]))
     print("\nverifier steps by the gap before them (would the verifier a fresh one replaced have gone cold?):")
     printed(("run", "gap", "steps", "cold", "mean cache read", "mean held", "read/held", "charged"),
             ([[row["name"], one["gap"], str(one["steps"]), str(one["cold"]), f"{one['cache_read']:,}", f"{one['held']:,}",

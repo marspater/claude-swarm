@@ -13,7 +13,7 @@ from .candidate import (
 )
 from .commits import project_is_repo
 from .handover import handover_path
-from .journal import COORDINATOR, INFORMATIONAL, VERIFICATION_FILE
+from .journal import COORDINATOR, LEAD, INFORMATIONAL, VERIFICATION_FILE
 from .posts import (
     SEE_POST, disputers, disputes, idle_complete, latest_reports, ledger, readiness, rejected, repeated, runnable,
     stronger, unanswered, unmet, unread_of, verdict_word,
@@ -82,7 +82,7 @@ def attention(state, posts, d=None):
     # A member that restarted spent under several keys: they are one actor.
     owner = {key: name for name, member in members.items() if name != COORDINATOR for key in usage_keys(member)}
     actors = {}
-    for key in tokens.keys() - {COORDINATOR}:
+    for key in tokens.keys() - {COORDINATOR, LEAD}:
         actors[owner.get(key, key)] = actors.get(owner.get(key, key), 0) + tokens[key]
     # Two members are compared with each other: one doing most of a pair's work is common, nearly all of it is not.
     pair = sum(actors.values()) if len(actors) == 2 else 0

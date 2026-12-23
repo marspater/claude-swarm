@@ -41,12 +41,6 @@ export const beehivePalette = {
     dark: '#fde08d',
     darkP3: 'color(display-p3 .9733 .8825 .5954)',
   },
-  waxFill: {
-    light: '#b46b46',
-    lightP3: 'color(display-p3 .6663 .4331 .3019)',
-    dark: '#c9835b',
-    darkP3: 'color(display-p3 .7489 .5259 .3836)',
-  },
   waxTrack: {
     light: '#e4ddd1',
     lightP3: 'color(display-p3 .8894 .8676 .8244)',
@@ -66,12 +60,6 @@ export const beehivePalette = {
     lightP3: 'color(display-p3 .8286 .7974 .747)',
     dark: '#453e36',
     darkP3: 'color(display-p3 .266 .2441 .2153)',
-  },
-  propolisInk: {
-    light: '#362218',
-    lightP3: 'color(display-p3 .2039 .1373 .102)',
-    dark: '#2e1d14',
-    darkP3: 'color(display-p3 .1725 .1176 .0863)',
   },
   wingBack: {
     light: '#4b8f91',
@@ -188,12 +176,6 @@ function themeVars(entries: readonly (readonly [string, PaletteToken])[]): strin
 export const statusCss = themeVars(
   (Object.entries(statusTokens) as [StatusToken, PaletteToken][]).map(([key, token]) => [`status-${key}`, token] as const),
 )
-
-/** Warm wax-hairline section divider SVG. */
-export const hairlineDivider =
-  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 1" preserveAspectRatio="none">' +
-  `<style>${themeVars([['hairline', beehivePalette.waxHairline]])}rect{fill:var(--hairline)}</style>` +
-  '<rect width="200" height="1"/></svg>'
 
 /** Wax-hairline section divider with a centered 3-cell interlocking honeycomb ornament. */
 export function hexDivider(width: number): string {
@@ -365,6 +347,52 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><style>${statusCss}${extraCss}${motion}</style>${glyph}</svg>`
 }
 
+/** Who has the run in the two-cell mark, by how far the core stands from the leader's cell (left) toward the coordinator's. */
+const HOLDER_X = { leader: 0, between: 8, coordinator: 16 } as const
+export type HolderSpot = keyof typeof HOLDER_X
+export const HOLDER_MARK_PX = { width: 28, height: 12 } as const
+/** How long the run takes to change hands in the mark. */
+export const PASS_MS = 900
+const CELL_CORE = 'M6 4L7.73 5V7L6 8L4.27 7V5Z'
+
+/**
+ * 28x12 mark of who has the run: the leader's cell, the coordinator's, and one core that rests in the holder's. The core
+ * crosses once when the run changes hands (PASSED), then stands still.
+ */
+export function holderMark(spot: HolderSpot, tone: StatusToken, passed?: { readonly from: HolderSpot; readonly elapsed?: number }): string {
+  const color = `var(--status-${tone})`
+  const shift = passed ? HOLDER_X[passed.from] - HOLDER_X[spot] : 0
+  const motion = shift ? playOnce('.core', 'sw-pass', PASS_MS, passed?.elapsed, `transform:translateX(${shift}px)`) : ''
+  const cell = (of: HolderSpot) =>
+    `<path transform="translate(${HOLDER_X[of]} 0)" d="${DOT_HEX_OUTER}" fill="${color}" fill-opacity="${of === spot ? '.18' : '0'}" stroke="${of === spot ? color : 'var(--status-inactive)'}" stroke-width="1.3" stroke-linejoin="round"/>`
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 12"><style>${statusCss}${motion}</style>` +
+    '<path d="M12 6H13M15 6H16" stroke="var(--status-inactive)" stroke-width="1.1" stroke-linecap="round"/>' +
+    `${cell('leader')}${cell('coordinator')}` +
+    `<g class="core"><path transform="translate(${HOLDER_X[spot]} 0)" d="${CELL_CORE}" fill="${color}"/></g></svg>`
+  )
+}
+
+/** How long one half of a succession takes: the old coordinator leaving its cell, or the new one filling it. */
+export const SUCCESSION_MS = 700
+
+/**
+ * 12x12 status mark of a coordinator being succeeded, in two halves that each play once: `leaving` shrinks the old core
+ * away and rests on an empty dashed cell, `arriving` grows the new core in a whole one and rests on it.
+ */
+export function successionMark(half: 'leaving' | 'arriving', elapsed?: number): string {
+  const color = 'var(--status-coordinating)'
+  const isLeaving = half === 'leaving'
+  const motion = playOnce('.core', 'sw-succeed', SUCCESSION_MS, elapsed, `transform:scale(${isLeaving ? 1 : 0});opacity:${isLeaving ? 1 : 0}`)
+  // The core's resting state is the drawing's own attributes: gone after leaving, whole after arriving.
+  const core = isLeaving && !motion ? '' : `<path class="core" d="M6 3.1L8.9 6L6 8.9L3.1 6Z" fill="${color}"/>`
+  const rest = `.core{transform-box:fill-box;transform-origin:center${isLeaving ? ';transform:scale(0);opacity:0' : ''}}`
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><style>${statusCss}${core ? rest : ''}${motion}</style>` +
+    `<path d="${DOT_HEX_OUTER}" fill="none" stroke="${color}" stroke-width="1.35" stroke-linejoin="round"${isLeaving ? ' stroke-dasharray="2.5 2" stroke-dashoffset="-1" stroke-linecap="round"' : ''}/>${core}</svg>`
+  )
+}
+
 /** 16x16 pointy-top glowing honey-emerald hex cell with staggered zero-clipping hex-pulse rings. */
 export function liveIndicator(elapsed: number): string {
   const hex = 'M8 4L11.46 6V10L8 12L4.54 10V6Z'
@@ -453,9 +481,27 @@ const MAX_NOTCHES = 200
 const MAX_BAR_WIDTH = 100_000
 // One breath of a bar's used part, in and out.
 const BREATH_MS = 4200
+/** How long a bar takes to go from the ratio it showed to the one it shows. */
+export const GROW_MS = 700
+/** The ratio a bar showed before, and how long ago it changed. */
+export interface BarGrowth { readonly from: number; readonly elapsed?: number }
+
+/**
+ * A move that plays once and rests on the drawing itself: FROM is only where it starts, so past MS, or with no
+ * ELAPSED, there is no animation at all and the source stays the same. `loopDelay` resumes it where a redraw finds it.
+ */
+function playOnce(target: string, name: string, ms: number, elapsed: number | undefined, from: string): string {
+  if (elapsed === undefined || !(elapsed >= 0 && elapsed < ms)) return ''
+  return (
+    `${target}{animation:${name} ${ms}ms ${easeInOut} ${loopDelay(elapsed, ms)} 1 both}` +
+    `@keyframes ${name}{from{${from}}}` +
+    `@media(prefers-reduced-motion:reduce){${target}{animation:none}}`
+  )
+}
 /**
  * Rounded beeswax progress bar with explicit outer viewBox, comb notches, 3:1+ track border, and smooth reduced-motion
- * opt-out shimmer. BREATHE lays a slow glow over the used part alone, clipped to it, which rises and fades.
+ * opt-out shimmer. BREATHE lays a slow glow over the used part alone, clipped to it, which rises and fades. GROWTH takes
+ * the used part from the ratio it had to RATIO once, then rests.
  */
 export function progressBar(
   ratio: number,
@@ -464,6 +510,7 @@ export function progressBar(
   elapsed = 0,
   width = 200,
   breathe = false,
+  growth?: BarGrowth,
 ): string {
   // Bounded, so `clamped * w * 10` stays finite and the drawing a size a surface can hold.
   const w = Number.isFinite(width) && width > 0 ? Math.min(MAX_BAR_WIDTH, Math.max(24, Math.round(width))) : 200
@@ -472,6 +519,10 @@ export function progressBar(
   const glowing = animate && fillW > 12
   const breathing = breathe && fillW > 0
   const shineW = Math.round(Math.max(18, Math.min(54, fillW * 0.45)))
+  const grownFrom = growth ? Math.max(0, Math.min(1, growth.from)) : clamped
+  const growCss = fillW > 0 && grownFrom !== clamped
+    ? playOnce('.grow', 'sw-grow', GROW_MS, growth?.elapsed, `transform:scaleX(${(grownFrom / clamped).toFixed(3)})`)
+    : ''
 
   const fillToken: Record<BarTone, PaletteToken> = {
     accent: beehivePalette.honeyDeep,
@@ -495,7 +546,8 @@ export function progressBar(
       ? `.breath{opacity:0;animation:sw-breath ${BREATH_MS}ms ${easeInOut} ${loopDelay(elapsed, BREATH_MS)} infinite}` +
         '@keyframes sw-breath{0%,100%{opacity:0}50%{opacity:.38}}' +
         '@media(prefers-reduced-motion:reduce){.breath{animation:none;opacity:0}}'
-      : '')
+      : '') +
+    growCss
 
   const defs =
     `<defs><clipPath id="bt"><rect x="0" y="0" width="${w}" height="6" rx="3"/></clipPath>` +
@@ -527,7 +579,8 @@ export function progressBar(
   const breath = breathing ? `<rect class="breath" x="0" y="0" width="${fillW}" height="6" fill="#fff"/>` : ''
   const fillOverlay = `${breath}${sheen}${notches}${shimmer}`
   const clippedOverlay = fillOverlay ? `<g clip-path="url(#bf)">${fillOverlay}</g>` : ''
-  const fillGroup = fillW > 0 ? `<rect x="0" y="0" width="${fillW}" height="6" rx="3" fill="var(--fill)"/>${clippedOverlay}` : ''
+  const fill = fillW > 0 ? `<rect x="0" y="0" width="${fillW}" height="6" rx="3" fill="var(--fill)"/>${clippedOverlay}` : ''
+  const fillGroup = growCss ? `<g class="grow">${fill}</g>` : fill
 
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} 6" width="${w}" height="6"><style>${style}</style>${defs}` +

@@ -465,7 +465,9 @@ test('hiding inactive workers dynamically re-layouts visible members symmetrical
   expect(rightWorkers.length).toBeGreaterThanOrEqual(2)
 })
 
-test('large active swarms (N=15 and N=24) with dense hub, mutual, and peer edges route cleanly without overlap or clipping', async () => {
+// Two dense layouts: about two seconds alone, past the runner's five beside the other test files on a busy machine.
+const DENSE_LAYOUTS_MS = 30_000
+test('large active swarms (N=15 and N=24) with dense hub, mutual, and peer edges route cleanly without overlap or clipping', { timeoutMs: DENSE_LAYOUTS_MS }, async () => {
   const baseMember = { id: undefined, profile: undefined, model: '', effort: '', depends: [], owns: '', detail: '', unread: 0, posts: 1 }
   for (const n of [15, 24]) {
     const workers = Array.from({ length: n - 1 }, (_, i) => `worker-${String(i + 1).padStart(2, '0')}`)
@@ -701,7 +703,7 @@ test('a route left out for size takes every quieter one with it', () => {
   expect(namedLeftOut).toBeGreaterThan(0)
 })
 
-test('a redraw of an unchanged layout reuses its routes, and another layout in between changes nothing drawn', () => {
+test('a redraw of an unchanged layout reuses its routes, and another layout in between changes nothing drawn', { timeoutMs: DENSE_LAYOUTS_MS }, () => {
   const names = ['coordinator', ...Array.from({ length: 17 }, (_, i) => `member-${i}`)]
   const posts: Post[] = names.flatMap((agent, i) => [
     { seq: i * 2 + 1, agent, to: [names[(i + 1) % 18]!, names[(i + 5) % 18]!], text: `@${names[(i + 1) % 18]} @${names[(i + 5) % 18]}`, time: '' },

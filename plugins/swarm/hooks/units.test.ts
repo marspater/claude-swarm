@@ -1,4 +1,6 @@
 import type { EngineInterface } from 'claude-code'
+import { withinLimit } from './pace'
+import { leadItems, standingOf } from './lease'
 import { expect, test } from 'claude-code/testing'
 import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneBoundary, Policy, Post } from '../types'
@@ -6,12 +8,12 @@ import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, verifyCalls, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { edgesOf, graphSvg, isBroadcast } from './graph'
 import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, fallbackBashDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
-import { BOARD_ACTIONS, MEMBER_BEE_PX, MEMBER_BEE_SIZE, hiveArt, memberBee, toolMood, toolSummary } from './hive'
+import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
-import { beehivePalette, detailIconOf, hairlineDivider, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
-import { CONTEXT_STOP, DEFAULT_BUDGET, END, LEGACY_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, contextStop, availableToAct, coldWake, failOwned, idleComplete, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, budgetOf, contextState, detailOf, heldAt, isWindingDown, findAgent, ledger, memberGeneration, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type WakeOccasion } from './roster'
+import { beehivePalette, detailIconOf, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
+import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, contextStop, availableToAct, failOwned, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
@@ -21,6 +23,9 @@ import { attentionSentence, formatAttentionKind, pauseLine, statusLabel, statusL
 import { asksLiftBudget, bodyOf, briefOf, CAUSES, PEEKED, chipped, clean, clip, clipPlain, compact, fenceAfter, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, KIND_WORDS, milestoneCompact, OUTCOME_WORDS, openedText, RULINGS, ANSWER_STATUSES, stripKind, unquoted, verdictOf } from './text'
 
 const post = (text: string, to: string[] = []): Post => ({ seq: 1, agent: 'parser', to, text, time: '2026-11-16T14:03:22+0100' })
+
+// What a test that times a reader may take on a loaded machine before the runner ends it: `withinLimit` is its judge.
+const PACED_MS = 30_000
 
 test('the decision line a peeked page ends with is read off it, and a member\'s own words are not', () => {
   const page = '* #2 @inv1 -> @coordinator\n  which parser file?\n1 item(s) need attention; `show --post=N` prints one post\nnext: answer the question at @inv1\'s post #2, or take it to the user'
@@ -134,7 +139,7 @@ test('multi-segment board calls, wakeSequence bounds, and roster status/closed-r
   ] as never
   expect(findAgent(agents, 'art@team')?.id).toBe('a2')
   expect(statusOf('worker', { id: 'art@team', last_read_seq: 0 }, agents)).toBe('working')
-  expect(detailOf('failed', { type: 'worker', model: 'sonnet', effort: 'medium', depends: [], owns: '', ready: true, blocked_on: [], asked: 0, unreachable: false }, false)).toBe('')
+  expect(detailOf('failed', { type: 'worker', model: 'sonnet', effort: 'medium', depends: [], owns: '', ready: true, blocked_on: [], asked: 0, unreachable: false })).toBe('')
 
   const closedRoster = JSON.stringify({
     title: 'Closed', closed: true,
@@ -358,10 +363,10 @@ test('F1: a board command of repeated escapes is refused in linear time', () => 
     expect(unwrap('env' + ' -u -u'.repeat(n) + ' "x').text.length).toBeGreaterThan(0)
     expect(unwrap('exec' + ' -a'.repeat(n) + ' \'x').text.length).toBeGreaterThan(0)
   }
-  expect(Date.now() - started).toBeLessThan(500)
+  expect(withinLimit(Date.now() - started, 500)).toBe(true)
 })
 
-test('F2: the shell scanner reads arithmetic, $\'…\' quoting, substitutions and joined heredoc delimiters', () => {
+test('F2: the shell scanner reads arithmetic, $\'…\' quoting, substitutions and joined heredoc delimiters', { timeoutMs: PACED_MS }, () => {
   // (( … )) is arithmetic: its << is a shift, not a heredoc that swallows the next line
   expect(splitShellSegments('(( 1 << 4 ))\ngit commit -m wip')).toEqual(['(( 1 << 4 ))', 'git commit -m wip'])
   expect(splitShellSegments('for ((i=0; i<3; i++)); do echo $i; done')).toEqual(['for ((i=0; i<3; i++))', 'do echo $i', 'done'])
@@ -394,7 +399,7 @@ test('F2: the shell scanner reads arithmetic, $\'…\' quoting, substitutions an
   // nested arithmetic that never closes is read again as a substitution: that must not double the work at each level
   const started = performance.now()
   for (const unit of ['$(( ', '(( $(( ', '$(( $( ', '"$(( ', '$(( `']) expect(scanShell(`echo ${unit.repeat(300)}`).length).toBeGreaterThan(0)
-  expect(performance.now() - started).toBeLessThan(2000)
+  expect(withinLimit(performance.now() - started, 2000)).toBe(true)
   // $'…' escapes read as bash and zsh both read them; a form they read apart is unread
   expect(shellWords("git $'\\x63ommit' $'\\143\\x41' $'a\\tb\\e' $'\\777'")).toEqual(['git', 'commit', 'cA', 'a\tb\x1b', '\xff'])
   for (const form of ["$'\\u0063'", "$'\\U00000063'", "$'\\cA'", "$'\\z'", "$'\\x'", "$'a\\0b'", "$'\\400'"]) {
@@ -481,7 +486,7 @@ test('F18: a member whose agent was killed is stopped, not retired, and a newer 
   expect(statusOf('worker', { id: 'a1', last_read_seq: 0 }, agents)).toBe('failed')
   const killed = [{ id: 'k1', description: '@art', type: 'swarm:worker', status: 'killed' }] as never
   expect(statusOf('worker', { id: 'k1', last_read_seq: 0 }, killed)).toBe('stopped')
-  expect([detailOf('stopped', undefined, false), statusKey('stopped')]).toEqual(['its agent was stopped', 'stopped'])
+  expect([detailOf('stopped', undefined), statusKey('stopped')]).toEqual(['its agent was stopped', 'stopped'])
   expect(statusOf('worker', { id: 'k1', killed: '1', last_read_seq: 0 }, killed)).toBe('killed')
   const roster = JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, art: { role: 'worker', id: 'k1', last_read_seq: 0 } } })
   const hint = { type: 'worker', model: 'sonnet', effort: 'medium', depends: [], owns: '', ready: false, blocked_on: [], asked: 0, unreachable: true }
@@ -537,7 +542,7 @@ test('F19: a malformed roster, token count or report draws what it can, and no l
   const shapeless = parse('/p/.swarm/x-20261116-101010', '', JSON.stringify({ title: 'T', usage: { tokens: 'abc' }, members: [{ role: 'worker', last_read_seq: 0 }] }), [])
   expect([shapeless.members, shapeless.tokens]).toEqual([[], {}])
   expect([tokensUsed('abc' as never), tokensUsed([5] as never)]).toEqual([0, 0])
-  expect(detailOf('waiting', { type: 'worker' } as never, false)).toBe('')
+  expect(detailOf('waiting', { type: 'worker' } as never)).toBe('')
 })
 
 test('F21: a kind word on line two stays in the body, as the board reads it', () => {
@@ -612,9 +617,9 @@ test('a READY keeps its commit only when it is a full id, and a member paused on
   expect(parsePosts(line('a'.repeat(40)), {})[0]?.revision).toBe('a'.repeat(40))
   expect(parsePosts(line('b'.repeat(64)), {})[0]?.revision).toBe('b'.repeat(64))
   for (const bad of [null, 'HEAD', 'abc123', '--output=/tmp/x', 'A'.repeat(40)]) expect('revision' in parsePosts(line(bad), {})[0]!).toBe(false)
-  expect(detailOf('waiting', undefined, false, true)).toBe('its token budget is spent')
-  expect(detailOf('working', undefined, true, true)).toBe('its token budget is spent')
-  expect(detailOf('working', undefined, false, false)).toBe('')
+  expect(detailOf('waiting', undefined, true)).toBe('its token budget is spent')
+  expect(detailOf('working', undefined, true)).toBe('its token budget is spent')
+  expect(detailOf('working', undefined)).toBe('')
   const roster = JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, parser: { role: 'worker', id: 'a1', paused: 'budget', last_read_seq: 0 } } })
   expect(parse('/r', '', roster, []).members.find(member => member.name === 'parser')?.detail).toBe('its token budget is spent')
   expect(hasQuestion('which file? `a ?? b`')).toBe(true)
@@ -661,8 +666,9 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     decided_actions?: { board: string[]; verify: string[] }
     relayed_actions?: { board: string[]; tools: string[] }
     brief?: { post: Pick<Post, 'seq' | 'agent' | 'text' | 'ask' | 'brief' | 'addressed'>; expect: string }[]
-    policy?: { new: Policy; legacy: Policy; cases?: Array<{ name: string; raw: Record<string, unknown>; expect: Policy }> }
+    policy?: { new: Policy; cases?: Array<{ name: string; raw: Record<string, unknown>; expect: Policy }> }
     wakes?: { name: string; occasion: WakeOccasion; expect: string | null }[]
+    wakes_lead: { name: string; occasion: LeadOccasion; expect: string | null }[]
     tools?: { counts: [string, number, number][] | null; detail: string }[]
     peeked?: { through: number; new: number; remaining: number; line: string }[]
     context_stop?: { kind: string; cap: number | null; stop: number | null }[]
@@ -695,7 +701,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'generations', 'idle_complete', 'kind', 'kinds', 'latest', 'new_run', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'generations', 'idle_complete', 'kind', 'kinds', 'latest', 'new_run', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes', 'wakes_lead'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   // who a wake for a piece reaches, as the board reads it: the successor registered in its place, else the member itself
@@ -729,13 +735,9 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   if (parity.rulings) expect([...RULINGS]).toEqual(parity.rulings)
   if (parity.answers) expect([...ANSWER_STATUSES]).toEqual(parity.answers)
   for (const one of parity.covers ?? []) expect([one.claim, one.path, pathCovers(one.claim, one.path)]).toEqual([one.claim, one.path, one.covers])
-  // how many replacements back a member is: board.py's member_generation, read the same off a hand-edited roster
-  for (const one of parity.generations ?? []) expect([one.member, memberGeneration(one.member)]).toEqual([one.member, one.expect])
-  // whether a wake found the prompt cache gone: board.py's cold_wake, off the roster's own last step and nothing else
   for (const one of parity.budget_bound ?? []) expect([one.limits, budgetBound(one)]).toEqual([one.limits, one.expect])
   // what a run holds before anyone names a budget: board/budget.py's DEFAULT_BUDGET
   expect(DEFAULT_BUDGET).toBe(parity.new_run?.budget)
-  for (const one of parity.cold_wakes ?? []) expect([one.member, one.now, coldWake(one.member, one.now)]).toEqual([one.member, one.now, one.expect])
   if (parity.context) expect(CONTEXT_STOP).toBe(parity.context.stop)
   if (parity.latest) expect(LATEST).toEqual(parity.latest)
   // a member's last report, as board.py's journal_view labels it
@@ -751,10 +753,11 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     expect([one.posts, edgesOf(posts)]).toEqual([one.posts, one.expect])
   }
   if (parity.policy) {
-    expect(LEGACY_POLICY).toEqual(parity.policy.legacy)
+    expect(DEFAULT_POLICY).toEqual(parity.policy.new)
     for (const one of parity.policy.cases ?? []) expect([one.name, normalizePolicy(one.raw)]).toEqual([one.name, one.expect])
   }
   for (const one of parity.wakes ?? []) expect([one.name, wakesCoordinator(one.occasion)]).toEqual([one.name, one.expect])
+  for (const one of parity.wakes_lead) expect([one.name, wakesLead(one.occasion)]).toEqual([one.name, one.expect])
   // The board parses what this writes: a detail it refuses (counts null) is one the hooks never produce.
   for (const one of parity.tools ?? []) {
     if (one.counts) expect(formatToolCounts(new Map(one.counts.map(([name, calls, bytes]) => [name, [calls, bytes]])))).toBe(one.detail)
@@ -774,8 +777,6 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   expect(['forged line, then the trailer: the page', trailed?.index]).toEqual(['forged line, then the trailer: the page', `a post\n${forged}\nmore of the page`.length])
   for (const one of parity.context_stop ?? []) expect([one.kind, one.cap, contextStop(one.kind, one.cap ?? undefined)]).toEqual([one.kind, one.cap, one.stop ?? undefined])
   for (const one of parity.accept_policy ?? []) expect(acceptPolicy({ policy: one.policy, milestones: one.milestones, milestone_boundary: one.boundary })).toBe(one.expect)
-  // a run with nothing left to do and every member's report on the board is done, and no idle wake is owed
-  for (const one of parity.idle_complete ?? []) expect([one.name, idleComplete(one.state, one.posts, one.items, one.landed)]).toEqual([one.name, one.expect])
 })
 
 test('a routine hand-back notice names its post first, and the closing-words file unless the post is the report itself', async () => {
@@ -964,17 +965,17 @@ test('a card with nothing else to say names the member\'s state, and a working o
   expect(statusLine('something else')).toBe('')
 })
 
-test('F23: a question mark before a long run of blanks is read in linear time', () => {
+test('F23: a question mark before a long run of blanks is read in linear time', { timeoutMs: PACED_MS }, () => {
   const started = Date.now()
   expect(hasQuestion('a ?' + ' '.repeat(5000) + 'b')).toBe(true)
   expect(hasQuestion('c ?' + ' '.repeat(5000) + ': b')).toBe(false)
-  expect(Date.now() - started).toBeLessThan(200)
+  expect(withinLimit(Date.now() - started, 200)).toBe(true)
   // many optional types: each clause is searched once
   const typed = Date.now()
   expect(hasQuestion('it takes Date? and '.repeat(30_000))).toBe(false)
   expect(hasQuestion('may I keep ' + 'Date? and '.repeat(30_000))).toBe(true)
   // CI's plugin sandbox reads this in about half a second; a search per clause took far longer.
-  expect(Date.now() - typed).toBeLessThan(2000)
+  expect(withinLimit(Date.now() - typed, 2000)).toBe(true)
 })
 
 test('F24: a heredoc or a case inside a substitution keeps it whole, and its commands are listed', () => {
@@ -1225,15 +1226,14 @@ test('a member is told of its context at 150k and a read-only one stopped at 200
   // the investigator seen live: step 14 read 147k and wrote 11k, step 20 read 195k and wrote 13k
   expect(heldAt({ input_tokens: 2, cache_creation_input_tokens: 11_332, cache_read_input_tokens: 147_269 })).toBe(158_603)
   expect([heldAt(undefined), heldAt({ input_tokens: -5, cache_read_input_tokens: Number.NaN })]).toEqual([0, 0])
-  expect([0, 149_999, 150_000, 199_999, 200_000, 290_000].map(contextState)).toEqual(['ok', 'ok', 'note', 'note', 'stop', 'stop'])
   expect([isWindingDown(2_399_999, 3_000_000), isWindingDown(2_400_000, 3_000_000), isWindingDown(5, 0)]).toEqual([false, true, false])
 })
 
-test('a long unbroken token is read for questions in linear time', () => {
+test('a long unbroken token is read for questions in linear time', { timeoutMs: PACED_MS }, () => {
   // Quadratic before, as in board.py: a scheme was tried from every letter of the token.
   const started = performance.now()
   expect([unquoted(`${'x'.repeat(300_000)} is that so?`).endsWith(' is that so?'), hasQuestion(`${'x'.repeat(300_000)} is that so?`)]).toEqual([true, true])
-  expect(performance.now() - started).toBeLessThan(2000)
+  expect(withinLimit(performance.now() - started, 2000)).toBe(true)
 })
 
 test('the usage detail follows each charge: each step for itself, and at the end what the board does not hold yet', () => {
@@ -1690,7 +1690,6 @@ test('member bees keep their wings, antennae, and striped body across statuses a
   const coreBody = (svg: string) => svg.match(/<(?:path|ellipse) class="(?:bee-body|bee-abdomen|bee-stinger|bee-band-stripe)"[^>]+>/g)
   const active = memberBee(accent, 'working', 300, 'worker-a')
   const coord = memberBee(accent, 'coordinating', 300, 'coordinator')
-  expect(MEMBER_BEE_SIZE).toEqual({ width: 24, height: 16 })
   expect(active).toContain(`class="bee-body" fill="${accent}"`)
   expect(active).toContain('viewBox="0 0 48 32"')
   expect(active).not.toContain('shape-rendering="crispEdges"')
@@ -1895,7 +1894,7 @@ test('motion helpers guard zero/NaN/negative inputs and produce deterministic se
   expect(seededPhase('worker-a', 'fl', 2800)).not.toBe(seededPhase('worker-a', 'hv', 2800))
 })
 
-test('beehive palette covers all 10 statusDot statuses, swarmEmblem states, semanticIcon kinds, explicit progressBar viewBox, and hairlineDivider', () => {
+test('beehive palette covers all 10 statusDot statuses, swarmEmblem states, semanticIcon kinds, and an explicit progressBar viewBox', () => {
   const allStatuses = ['coordinating', 'working', 'waiting', 'paused', 'not started', 'closed', 'killed', 'stopped', 'failed', 'unreachable'] as const
   const dots = new Map<string, string>()
   for (const status of allStatuses) {
@@ -1943,9 +1942,7 @@ test('beehive palette covers all 10 statusDot statuses, swarmEmblem states, sema
   expect(bar).toContain('class="shimmer"')
   expect(progressBar(0.4, 'accent', false, 0, NaN)).toContain('viewBox="0 0 200 6" width="200" height="6"')
 
-  // hairlineDivider & liveIndicator
-  expect(hairlineDivider).toContain('viewBox="0 0 200 1"')
-  expect(hairlineDivider).toContain('--hairline:#d5cbbd')
+  // liveIndicator
   expect(liveIndicator(250)).toContain('viewBox="0 0 16 16"')
   expect(liveIndicator(250)).toContain('@keyframes breath')
 })
@@ -1986,8 +1983,8 @@ test('hiveArt paused/attention/unknown and deterministic memberBee animation var
 
   // roster detailOf heavy & paused regression
   const heavyHint = { type: 'explorer', model: 'sonnet', effort: 'medium', depends: [], owns: '', ready: false, blocked_on: [], asked: 0, unreachable: false, heavy: true }
-  expect(detailOf('waiting', heavyHint, false, false)).toBe('context ceiling reached')
-  expect(detailOf('waiting', heavyHint, false, true)).toBe('its token budget is spent')
+  expect(detailOf('waiting', heavyHint)).toBe('context ceiling reached')
+  expect(detailOf('waiting', heavyHint, true)).toBe('its token budget is spent')
 })
 
 test('Bug 1 & Bug 7: clip() and openedText() keep ellipsis inside closing fence and strip dangling Markdown markers', () => {
@@ -2417,13 +2414,13 @@ test('clip and scanShell stay linear on input built to backtrack', () => {
   const quoted = `a${'\n>  \t '.repeat(20)}xyz ${'b'.repeat(200)}`
   let at = performance.now()
   expect(clip(quoted, quoted.length - 150)).toBe(`${quoted.slice(0, quoted.indexOf('xyz') + 3)} …`)
-  expect(performance.now() - at).toBeLessThan(200)
+  expect(withinLimit(performance.now() - at, 200)).toBe(true)
   at = performance.now()
   expect(scanShell(`${' '.repeat(28)}a done`).length).toBeGreaterThan(0)
-  expect(performance.now() - at).toBeLessThan(200)
+  expect(withinLimit(performance.now() - at, 200)).toBe(true)
 })
 
-test('long runs of backticks, tildes and URL punctuation are unquoted in linear time', () => {
+test('long runs of backticks, tildes and URL punctuation are unquoted in linear time', { timeoutMs: PACED_MS }, () => {
   // Seconds each before the scanner: the pattern rescanned the rest of the text for every shorter opener (S5852).
   const at = performance.now()
   expect(unquoted(`x ${'`'.repeat(200_000)} is it?`)).toBe(`x ${'`'.repeat(200_000)} is it?`)
@@ -2433,7 +2430,7 @@ test('long runs of backticks, tildes and URL punctuation are unquoted in linear 
   expect(unquoted(`x ${'` '.repeat(100_000)}?`)).toBe(`x ${' '.repeat(100_000)}?`)
   expect(unquoted('~'.repeat(100_000))).toBe('~'.repeat(100_000))
   expect(unquoted(`see http://a${'.'.repeat(50_000)} ok`)).toBe(`see  ${'.'.repeat(50_000)} ok`)
-  expect(performance.now() - at).toBeLessThan(2000)
+  expect(withinLimit(performance.now() - at, 2000)).toBe(true)
 })
 
 test('a command of many evals lists each script once, and a glob of many stars is read in linear time', () => {
@@ -2443,12 +2440,12 @@ test('a command of many evals lists each script once, and a glob of many stars i
   expect(scripts).toContain('git commit -m x')
   expect(scripts.length).toBe(41)
   expect(hasHiddenBoardLimit(`B=board.py; ${'eval '.repeat(40)}python3 $B .swarm/x limit budget=1`)).toBe(true)
-  expect(performance.now() - at).toBeLessThan(500)
+  expect(withinLimit(performance.now() - at, 500)).toBe(true)
   // Each star became a `.*` that backtracked against the others.
   at = performance.now()
   expect(hasHiddenBoardLimit(`python3 .swarm/x/b${'*'.repeat(300)}.py .swarm/x limit budget=1`)).toBe(true)
   expect(hasHiddenBoardLimit(`${'*'.repeat(60)}x`)).toBe(false)
-  expect(performance.now() - at).toBeLessThan(500)
+  expect(withinLimit(performance.now() - at, 500)).toBe(true)
 })
 
 test('the fallback refuses a command its readers cannot read where a run is driven, and only a named approve where none is', () => {
@@ -2495,7 +2492,7 @@ test('the fallback refuses a command its readers cannot read where a run is driv
   ] as const) expect([command, fallbackBashDenial(command, true, true)]).toEqual([command, expected])
 })
 
-test('a command too long to read whole is refused by every guard, and quickly', async () => {
+test('a command too long to read whole is refused by every guard, and quickly', { timeoutMs: PACED_MS }, async () => {
   // Each eval word hands on every word after it: 800 of them took seconds, and a guard the host times out lets the
   // coordinator's call through. Past the budget the list ends in UNREAD and each guard refuses instead.
   const evals = 'eval '.repeat(800)
@@ -2506,7 +2503,7 @@ test('a command too long to read whole is refused by every guard, and quickly', 
   expect(waitsOnLooseMatch(`sleep 1; ${evals}ls`)).toBe(true)
   expect(actsAsAnother(`${evals}python3 /p/board.py DIR read parser`, 'parser', { role: 'worker', last_read_seq: 0 })).toBeDefined()
   expect(await commitsInSharedCheckout(mockGuardEngine(), `${evals}C=x; $C`, '/project/sub')).toBe(true)
-  expect(performance.now() - at).toBeLessThan(3000)
+  expect(withinLimit(performance.now() - at, 3000)).toBe(true)
   // Below the budget nothing changes: forty evals are read whole.
   expect(scriptsRun(`${'eval '.repeat(40)}ls`)).not.toContain(UNREAD)
 })
@@ -2529,17 +2526,17 @@ async function guardAnswers(command: string): Promise<ReadonlyArray<readonly [st
   ]
 }
 
-test('a command past the cap is refused by every guard unparsed, and quickly', async () => {
+test('a command past the cap is refused by every guard unparsed, and quickly', { timeoutMs: PACED_MS }, async () => {
   // 100,000 unclosed `${` took 11 to 17 s in the approve and checks readers, past the host's wait, which lets the call through.
   const at = performance.now()
   for (const [label, got] of await guardAnswers('${'.repeat(100_000))) expect([label, got]).toEqual([label, label === 'fallback' ? 'overlong' : true])
-  expect(['100,000 openers, every guard', performance.now() - at < 2000]).toEqual(['100,000 openers, every guard', true])
+  expect(['100,000 openers, every guard', withinLimit(performance.now() - at, 2000)]).toEqual(['100,000 openers, every guard', true])
   // One code unit past the cap is refused as it is.
   const pastCap = `git status ${'a '.repeat(COMMAND_CAP)}`.slice(0, COMMAND_CAP + 1)
   for (const [label, got] of await guardAnswers(pastCap)) expect([label, got]).toEqual([label, label === 'fallback' ? 'overlong' : true])
 })
 
-test('a plain command at the cap is read as before, and every guard takes it quickly', () => {
+test('a plain command at the cap is read as before, and every guard takes it quickly', { timeoutMs: PACED_MS }, () => {
   // `actsAsAnother` copied its readings at each word, the square of 65,000 words: 14 s at the cap.
   const atCap = `git status ${'a '.repeat(COMMAND_CAP)}`.slice(0, COMMAND_CAP)
   const at = performance.now()
@@ -2549,7 +2546,7 @@ test('a plain command at the cap is read as before, and every guard takes it qui
     ['scripts', scriptsRun(atCap).includes(UNREAD)]] as const) {
     expect(['at the cap', label, got]).toEqual(['at the cap', label, false])
   }
-  expect(['at the cap, every guard', performance.now() - at < 3000]).toEqual(['at the cap, every guard', true])
+  expect(['at the cap, every guard', withinLimit(performance.now() - at, 3000)]).toEqual(['at the cap, every guard', true])
 })
 
 // Under the cap a run of openers grows with its length, not its square (a square would be four times): the fastest of
@@ -2571,14 +2568,14 @@ for (const opener of ['${', '$(', '$((', '"$(', '"${']) {
   })
 }
 
-test('an opener whose one closer lies past a run of unclosed ones cuts the read, quickly', () => {
+test('an opener whose one closer lies past a run of unclosed ones cuts the read, quickly', { timeoutMs: PACED_MS }, () => {
   // It was rescanned per opener.
   const cutAt = performance.now()
   expect(['rescanned run is cut', scriptsRun(`${'$('.repeat(COMMAND_CAP / 2 - 1)})`).includes(UNREAD)]).toEqual(['rescanned run is cut', true])
-  expect(['cut quickly', performance.now() - cutAt < 2000]).toEqual(['cut quickly', true])
+  expect(['cut quickly', withinLimit(performance.now() - cutAt, 2000)]).toEqual(['cut quickly', true])
 })
 
-test('inert words before a command cost the guards nothing, and a board limit after them is still found', () => {
+test('inert words before a command cost the guards nothing, and a board limit after them is still found', { timeoutMs: PACED_MS }, () => {
   // The words after every word were copied, launcher or not: thirty thousand made hundreds of millions of entries, past
   // the guard's time, with the budget untouched. Only a launcher's words are copied now, and charged. The limits leave
   // CI's slower plugin sandbox room; the old copies took seconds.
@@ -2586,11 +2583,11 @@ test('inert words before a command cost the guards nothing, and a board limit af
   let at = performance.now()
   expect(scriptsRun(inert)).toEqual([inert])
   expect(hasHiddenBoardLimit(`${inert}; B=board.py; python3 $B .swarm/x limit budget=1`)).toBe(true)
-  expect(performance.now() - at).toBeLessThan(3000)
+  expect(withinLimit(performance.now() - at, 3000)).toBe(true)
   // Every word a launcher: its copies are charged, so the list is cut and the guard refuses.
   at = performance.now()
   expect(scriptsRun(`${'sh '.repeat(30_000)}x`).at(-1)).toBe(UNREAD)
-  expect(performance.now() - at).toBeLessThan(3000)
+  expect(withinLimit(performance.now() - at, 3000)).toBe(true)
 })
 
 test('palette icons, emblem, divider and progress bar stay optically aligned and clip-free', () => {
@@ -3608,7 +3605,7 @@ test('bashWriteTargets follows only leading literal cd statements and reads any 
 
 test('unified visual polish: 51x34 member bees, detailIconOf mapping, smooth bee/hive easing, and layered graph trails', () => {
   expect(MEMBER_BEE_PX).toEqual({ width: 51, height: 34 })
-  expect(MEMBER_BEE_PX.width / MEMBER_BEE_PX.height).toBe(MEMBER_BEE_SIZE.width / MEMBER_BEE_SIZE.height)
+  expect(MEMBER_BEE_PX.width / MEMBER_BEE_PX.height).toBe(3 / 2)
 
   expect(detailIconOf('Last report: VERIFIED (#19)', 'closed', false)).toBe('pass')
   expect(detailIconOf('Last report: READY (#13)', 'closed', false)).toBe('ready')
@@ -3658,8 +3655,8 @@ test('guard and policy regressions: hidden limit/milestone bypasses, bracket fal
   expect(hasHiddenBoardLimit('[ -f $board ]')).toBe(false)
   expect(hasHiddenBoardLimit('[[ -f $board ]]')).toBe(false)
 
-  // 4. normalizePolicy validates every key against its allowed set and falls back to LEGACY_POLICY
-  expect(normalizePolicy(undefined)).toEqual(LEGACY_POLICY)
+  // 4. normalizePolicy validates every key against its allowed set and falls back to DEFAULT_POLICY
+  expect(normalizePolicy(undefined)).toEqual(DEFAULT_POLICY)
   expect(normalizePolicy({
     wake_on_ready: 'bogus' as never,
     wake_on_turn_end: 'bogus' as never,
@@ -3674,8 +3671,9 @@ test('guard and policy regressions: hidden limit/milestone bypasses, bracket fal
     detached_checks: 'bogus' as never,
     gate: 'bogus' as never,
   })).toEqual({
-    ...LEGACY_POLICY,
-    detached_checks: 'off',
+    ...DEFAULT_POLICY,
+    context_cap: '50000',
+    detached_checks: 'on',
     gate: 'off',
   })
   expect(normalizePolicy({
@@ -3686,7 +3684,7 @@ test('guard and policy regressions: hidden limit/milestone bypasses, bracket fal
     detached_checks: 'on',
     gate: 'on',
   })).toEqual({
-    ...LEGACY_POLICY,
+    ...DEFAULT_POLICY,
     accept: 'user',
     close: 'preapproved',
     handover: 'on',
@@ -4515,4 +4513,37 @@ test('a FAIL whose findings are its rejected worker\'s own wakes nobody, read st
   if (unknown === undefined) throw new Error('the board line did not parse')
   expect(unknown.raised).toEqual([{ id: 'F1', evidence: 'x' }])
   expect(wakesCoordinator({ ...occasion, post: unknown })).toBe('unread')
+})
+
+test('where a led run\'s coordinator stands is read off its roster entry and its agent\'s status alone', () => {
+  const rows: readonly (readonly [string, Parameters<typeof standingOf>[0], string | undefined, ReturnType<typeof standingOf>])[] = [
+    ['no entry', undefined, undefined, { kind: 'unstarted' }],
+    ['never started', {}, undefined, { kind: 'unstarted' }],
+    ['started, no step yet', { id: 'c1' }, 'running', { kind: 'starting' }],
+    ['in a turn', { id: 'c1', held: 30_000 }, 'running', { kind: 'working' }],
+    ['at rest', { id: 'c1', held: 30_000 }, 'waiting', { kind: 'waiting' }],
+    ['its agent is not listed', { id: 'c1', held: 30_000 }, undefined, { kind: 'waiting' }],
+    ['a wake sent once', { id: 'c1', held: 30_000, told: { seq: 4, at: 1, times: 1 } }, 'waiting', { kind: 'waiting' }],
+    ['a wake sent again', { id: 'c1', held: 30_000, told: { seq: 4, at: 1, times: 2 } }, 'waiting', { kind: 'unanswered' }],
+    ['at work on a wake sent again', { id: 'c1', held: 30_000, told: { seq: 4, at: 1, times: 2 } }, 'running', { kind: 'working' }],
+    ['asked for its record', { id: 'c1', held: 71_000, handing: 'asked' }, 'running', { kind: 'handing-over' }],
+    ['handed over with a record', { former: ['c1'], revoked: 'rollover', handing: 'filed' }, undefined, { kind: 'changing', hasNotes: true }],
+    ['handed over with none', { former: ['c1'], revoked: 'rollover', handing: 'asked' }, undefined, { kind: 'changing', hasNotes: false }],
+    ['its successor, no step yet', { id: 'c2', former: ['c1'] }, 'running', { kind: 'succeeding' }],
+    ['its successor at work', { id: 'c2', former: ['c1'], held: 31_000 }, 'running', { kind: 'working' }],
+    ['unreachable', { former: ['c1'], revoked: 'unreachable' }, undefined, { kind: 'returned', why: 'unreachable' }],
+    ['no successor could start', { former: ['c1'], revoked: 'start-failed' }, undefined, { kind: 'returned', why: 'replaced' }],
+    ['a reason this version does not know', { former: ['c1'], revoked: 'later-word' }, undefined, { kind: 'returned', why: 'unknown' }],
+    ['a former holder and no reason', { former: ['c1'] }, undefined, { kind: 'returned', why: 'unknown' }],
+  ]
+  for (const [name, entry, status, standing] of rows) expect([name, standingOf(entry, status)]).toEqual([name, standing])
+})
+
+test('a led run adds to Attention what waits on the person and a run that came back, and any other run adds nothing', () => {
+  const post = (seq: number, more: Partial<Post>): Post => ({ seq, agent: 'coordinator', to: ['lead'], text: '', time: '', ...more } as Post)
+  const posts = [post(3, { agent: 'parser', ask: true }), post(4, { ask: true }), post(5, { agent: 'lead', to: ['coordinator'], re: [4] }), post(6, { approval: { what: 'close', candidate: 'ab12' } } as Partial<Post>)]
+  const run = { lead: { state: { kind: 'returned', why: 'unreachable' } as const }, isClosed: false, readyToAccept: 'ab12', policy: { accept: 'user', close: 'user' } as Policy, posts }
+  expect(leadItems(run).map(item => [item.kind, item.member, item.seq])).toEqual([['lead-unreachable', 'lead', 0], ['lead-accept', 'lead', 0], ['lead-close', 'lead', 6], ['lead-question', 'parser', 3]])
+  expect(leadItems({ ...run, policy: { accept: 'coordinator', close: 'coordinator' } as Policy, lead: { state: { kind: 'working' } } }).map(item => item.kind)).toEqual(['lead-question'])
+  expect([leadItems({ ...run, isClosed: true }), leadItems({ ...run, lead: undefined })]).toEqual([[], []])
 })

@@ -128,6 +128,9 @@ export function lsFiles(argv: readonly string[], tracked: readonly string[] = []
   const exitCode = broken.includes(key) ? 128 : Number(!tracked.some(path => fold(path) === fold(key) || fold(path).startsWith(`${fold(key)}/`)))
   return { value: { exitCode, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
 }
+/** A run that wakes its coordinator on every READY, turn end and note, closes by itself and keeps no handover records. */
+export const EVERY_WAKE = { wake_on_ready: 'on', wake_on_turn_end: 'on', wake_on_note: 'on', close: 'coordinator', handover: 'off' } as const
+
 export const posts = (...list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[]) =>
   list.map((post, index) => JSON.stringify({ ...post, seq: index + 1, time: '2026-11-16T14:03:22+0100' })).join('\n') + '\n'
 
@@ -144,7 +147,7 @@ export function quietRun(on: On, member: 'parser' | 'checker', options: {
   status?: () => string
   hold?: (path: string) => Promise<void> | undefined
 } = {}) {
-  const state: { title: string; closed?: boolean; members: Record<string, { role: string; id?: string; last_read_seq: number }> } = { title: 'Quiet swarm', members: {
+  const state: { title: string; closed?: boolean; policy: Record<string, string>; members: Record<string, { role: string; id?: string; last_read_seq: number }> } = { title: 'Quiet swarm', policy: { ...EVERY_WAKE }, members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     [member]: { role: 'worker', id: 'a1', last_read_seq: 1 },
     lexer: { role: 'worker', id: 'a2', last_read_seq: 1 },
@@ -188,7 +191,7 @@ export function quietRun(on: On, member: 'parser' | 'checker', options: {
       return { result: { stdout: typeof command === 'string' && command.includes(' ready ') ? 'posted #2 -> @coordinator\n' : '' } }
     }
     : () => ({ result: {} }))
-  return { ...engine, state, list, kept, posted }
+  return { ...engine, board, state, list, kept, posted }
 }
 // A member's hand-back from a1, as it arrives with no frame of the host's.
 export const plainHandBack = ($: Engine, report: string) => $.prompt.submit({ text: `Another Claude session sent a message:\n<agent-message from="a1">\n[Subagent hand-back] ${report}</agent-message>`, origin: { kind: 'peer' }, wait: false })
@@ -254,7 +257,7 @@ export function compactCommand(on: On, compact: (messages: unknown[]) => Promise
 // A run where @inv1 has handed back and @inv2 still works: POST, @inv1's post #2, is on the board once the
 // coordinator's first turn has ended.
 export async function askRun($: Engine, on: On, post: Record<string, unknown>) {
-  const state = { title: 'Ask swarm', members: {
+  const state = { title: 'Ask swarm', policy: EVERY_WAKE, members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
     inv2: { role: 'worker', profile: 'investigator', id: 'inv2-1', last_read_seq: 1 },
@@ -279,7 +282,7 @@ export async function askRun($: Engine, on: On, post: Record<string, unknown>) {
 // read does (once PEEK lets go, when given), and a mark (`read coordinator --through=N`) exits with MARK, kept in MARKS.
 // SUBMIT holds a prompt as `owning` does. inv1's question (#2) is on the board once it returns.
 export async function carriedRun($: Engine, on: On, options: { peek?: () => Promise<void> | undefined; mark?: number; submit?: () => Promise<void> | undefined } = {}) {
-  const state = { title: 'Ask swarm', members: {
+  const state = { title: 'Ask swarm', policy: EVERY_WAKE, members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
     inv2: { role: 'worker', profile: 'investigator', id: 'inv2-1', last_read_seq: 1 },
@@ -570,7 +573,7 @@ export const hostHandBack = ($: Engine, id: string, report: string) => {
 // 0.5.0: a run whose candidate's checks run detached. @parser (a1) has ended its turn and @v, a verifier with no agent
 // yet, waits for the checks. FILES.check is the attention report's `check`, FILES.verification the record on disk.
 export async function checkRun($: Engine, on: On) {
-  const state = { title: 'Check swarm', members: {
+  const state = { title: 'Check swarm', policy: EVERY_WAKE, members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     parser: { role: 'worker', id: 'a1', last_read_seq: 1 },
     v: { role: 'verifier', last_read_seq: 0 },
@@ -692,3 +695,101 @@ export async function drivenRun($: Engine, on: On, files: {
   return { seen, clock }
 }
 export const ROSTER_STATE = JSON.parse(ROSTER) as Record<string, unknown>
+
+/** An open run made with `coordinator=agent`, its conversation bound to it: @parser (a1) and @lexer (a2) work. The board keeps the lease as `board/lease.py` does. */
+export async function ledRun($: Engine, on: On, entry: Record<string, unknown> = { id: 'c1' }, more: Record<string, unknown> = {},
+  printed: () => unknown = () => ({ stdout: '' })) {
+  const state: { members: Record<string, Record<string, unknown>> } & Record<string, unknown> = {
+    title: 'Led swarm', policy: { coordinator: 'agent' }, limits: { budget: '3000000' }, usage: { tokens: { coordinator: 1000 } },
+    members: {
+      coordinator: { role: 'coordinator', last_read_seq: 1, ...entry },
+      parser: { role: 'worker', id: 'a1', isolated: '0', paths: 'src/parser.ts', last_read_seq: 1 },
+      lexer: { role: 'worker', id: 'a2', isolated: '0', paths: 'src/lexer.ts', last_read_seq: 1 },
+    },
+    ...more,
+  }
+  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [{ agent: 'lead', to: ['coordinator'], text: '@coordinator BRIEF', ask: false, brief: 'coordinator' }]
+  const agents: Record<string, unknown>[] = [
+    { id: 'c1', description: '@coordinator: runs the board', type: 'swarm:coordinator', status: 'running' },
+    { id: 'a1', description: '@parser: parser', type: 'swarm:worker', status: 'running' },
+    { id: 'a2', description: '@lexer: lexer', type: 'swarm:worker', status: 'running' },
+  ]
+  const engine = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state) })
+  const ran: string[] = []
+  const stopped: string[] = []
+  const isRefusing = { started: false }
+  // Messages to agents, in the order they and the board's commands and the prompts came. `isLost`: the host delivers none.
+  const sends: { to: unknown; text: string; after: string | undefined }[] = []
+  // `promptsAtRevoke`: how many prompts this conversation had when the role was taken back.
+  const reach = { isLost: false, promptsAtRevoke: -1 }
+  // What the board's attention report adds to its empty one.
+  const report: Record<string, unknown> = {}
+  // What a peek prints: the unread page, or nothing to carry.
+  const page = { text: '' }
+  // The board commands that ran, without the debug log's lines.
+  const board = () => engine.seen.commands.filter(command => !/^(?:event|attention|account|agent-run) /.test(command))
+  on('session.send', (_, e) => {
+    sends.push({ to: e.to, text: e.text, after: engine.seen.commands.findLast(command => command.startsWith('claim')) })
+    return reach.isLost ? { isDelivered: false, reason: 'gone' } : { isDelivered: true }
+  })
+  on('process.run', async (_, e) => {
+    const stdout = engine.board(e)
+    const [action, ...args] = e.argv.slice(3)
+    const lease = state.members.coordinator!
+    const at = await clock.now() / 1000
+    const claim = lease.wake_claim as { token: string; seq: number; attempts: number; until: number } | undefined
+    if (action === 'claim' && args[0] === 'coordinator') {
+      if (lease.id !== args[1] || (claim && (claim.until > at || claim.attempts >= 3))) return engine.answer('')
+      lease.wake_claim = { token: 'c'.repeat(32), seq: Number(args[2]), attempts: (claim?.attempts ?? 0) + 1, until: at + 15 }
+      return engine.answer('c'.repeat(32))
+    }
+    if (action === 'woke') {
+      delete lease.wake_claim
+      lease.told = { seq: Number(args[1]), at, times: ((lease.told as { times: number } | undefined)?.times ?? 0) + 1 }
+    }
+    if (action === 'rearm' && args.includes(String(lease.id))) delete lease.told
+    if (action === 'read' && args.includes('--peek')) return engine.answer(page.text)
+    const through = args.find(arg => arg.startsWith('--through='))
+    if (action === 'read' && through) {
+      lease.last_read_seq = Number(through.slice('--through='.length))
+      delete lease.told
+    }
+    if (action === 'attention') return engine.answer(JSON.stringify({ items: [], members: {}, ...report }))
+    if (action === 'agent-run') return engine.answer(`${OWNED}\n`)
+    if (action === 'account') return engine.answer(JSON.stringify({ title: 'Led swarm', total: 1000, budget: 3_000_000, paused: false }))
+    if (action === 'started' && args[0] === 'coordinator') {
+      if (isRefusing.started) return { value: { exitCode: 1, stdout: '', stderr: 'no', isStdoutTruncated: false, isStderrTruncated: false } }
+      delete lease.revoked
+      delete lease.handing
+      delete lease.held
+      lease.id = args[1]
+    }
+    if (action === 'handing') lease.handing = 'asked'
+    if (action === 'handover' && args[0] === 'coordinator') {
+      lease.handing = 'filed'
+      return engine.answer(`${OWNED}/handovers/coordinator-1.json`)
+    }
+    if (action === 'revoke' && lease.id !== args[0]) lease.revoked = args[1]
+    if (action === 'revoke' && lease.id === args[0]) {
+      reach.promptsAtRevoke = engine.seen.prompts.length
+      delete lease.id
+      delete lease.told
+      delete lease.wake_claim
+      Object.assign(lease, { former: [...(lease.former as string[] | undefined ?? []), args[0]], revoked: args[1] })
+    }
+    if (action === 'revoke' && args[1] === 'rollover' && lease.handing === 'filed') return engine.answer(`${OWNED}/handovers/coordinator-1.json\n`)
+    return engine.answer(stdout)
+  })
+  on('agent.list', () => ({ value: agents as never }))
+  on('tool.call', (_, e) => {
+    if (e.tool === 'TaskStop') stopped.push(String((e as { task_id?: unknown }).task_id))
+    else ran.push(e.tool)
+    return { result: printed() }
+  })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" plan` })
+  await $.turn.complete({ ...ends, turnId: 'setup' })
+  engine.seen.commands.length = ran.length = 0
+  return { ...engine, board, state, list, agents, ran, stopped, isRefusing, sends, reach, page, report, clock }
+}

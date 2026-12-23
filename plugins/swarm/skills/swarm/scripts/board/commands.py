@@ -38,6 +38,8 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py .swarm locate KEY NAME [HINT]      find the one open run that has member NAME without binding it
        board.py .swarm agent-run KEY ID [ADDRESS]  find the run owning agent ID, or the address it was started under
        board.py DIR started NAME ID EXPECTED [isolated=0|1]  record a started agent's ID if it matches EXPECTED
+       board.py DIR handing ID                    mark that the coordinator's agent ID was asked for its handoff record: the hooks' own, with coordinator=agent
+       board.py DIR revoke ID WHY                 take the coordinator's role from agent ID (unreachable, rollover or start-failed): the hooks' own, with coordinator=agent
        board.py DIR close [--partial=REASON]      mark the run finished; --partial ends it with a scope left unfinished at the context ceiling
        board.py DIR kill [REASON]                 end the run now, whatever its state: retire every member, close it, post SHUTDOWN
        board.py DIR account TURN_HASH ACTOR_KEY TOKENS  record a completed turn once (a turn's end report, what no step of it reported, ends with end=1)
@@ -107,12 +109,13 @@ from .commits import (
     INTEGRATION, branch_starts, carried, changed_files, checkout_start, foreign_unpassed, fresh, is_ancestor, lineage,
     lineage_commits, own_range, predecessor_work, project_base, repeats_work, run_start, work_apart,
 )
-from .handover import HANDOVER_USAGE, START_FROM, handover_cause, handover_due, land_milestone, write_handover
+from .handover import HANDOVER_USAGE, START_FROM, close_record, handover_cause, handover_due, land_milestone, write_handover
 from .journal import (
-    BIND_KEY, COMMIT, COORDINATOR, EVENTS_FILE, LOCK_FILE, OWED_WAIT_S, RUN_NAME, SWARM_DIR, UNLOGGED,
+    BIND_KEY, COMMIT, COORDINATOR, EVENTS_FILE, LEAD, LOCK_FILE, OWED_WAIT_S, RUN_NAME, SWARM_DIR, UNLOGGED,
     VERIFICATION_FILE, append_post, binding_file, event, events_of, load_state, lock_flag, logged_args, private,
     saved_runs, wait_for_gate,
 )
+from .lease import FILED, ROLLOVER, UNREACHABLE, ask_record, leads, led_by_agent, revoke, take
 from .metrics import advisor_lines, closeout, compaction_lines, model_lines, refusal_lines, stats
 from .posts import (
     ANSWERS, BRIEF_FLAG, CAUSES, KIND_WORDS, NEEDS_FLAG, OUTCOMES, REQUEST, SEE_POST, answered, brief_target,
@@ -145,7 +148,7 @@ from .wakes import WAKE_ATTEMPTS, WAKE_LEASE_SECONDS, ignored, unwoken_of
 
 ARG_COUNTS = {
     "init": (1, None), "restore": (1, 1), "adopt": (2, None), "locate": (2, None),
-    "agent-run": (2, 3), "started": (3, 4), "member": (1, None),
+    "agent-run": (2, 3), "started": (3, 4), "revoke": (2, 2), "handing": (1, 1), "member": (1, None),
     "limit": (0, None), "dispatch": (0, 1), "plan": (0, 0), "attention": (0, 1), "retry": (1, 1),
     "replace": (2, None), "post": (1, None), "verdict": (1, None), "ready": (1, None), "revise": (1, None),
     "confirm": (1, 2), "read": (1, 6), "show": (0, 2), "wake": (0, 0),
@@ -219,7 +222,7 @@ def account(d, args):
         sys.exit("invalid advisor families")
     if model and not re.fullmatch(r"[A-Za-z0-9._:@/\[\]-]{1,100}", model):
         sys.exit("invalid model id")
-    if not BIND_KEY.fullmatch(turn) or (actor != COORDINATOR and not BIND_KEY.fullmatch(actor)):
+    if not BIND_KEY.fullmatch(turn) or (actor not in (COORDINATOR, LEAD) and not BIND_KEY.fullmatch(actor)):
         sys.exit("invalid usage key")
     if not re.fullmatch(r"[1-9][0-9]{0,15}", count):
         sys.exit("expected a positive token count")
@@ -260,7 +263,10 @@ def account(d, args):
             if row[0] == 0 or detail[1] in took:
                 took[detail[1]] = took.get(detail[1], 0) + turns[turn]
             row[:] = [had + more for had, more in zip(row, [1, *map(int, detail.groups()[1:5])])]
-            if detail[6]:  # kept on the roster, so it outlasts the hooks' own memory of it across a restart
+            lease = state["members"][COORDINATOR]
+            if detail[6] and actor == COORDINATOR and lease.get("id"):
+                lease["held"] = int(detail[6])
+            elif detail[6]:  # kept on the roster, so it outlasts the hooks' own memory of it across a restart
                 run_cap = cap(state)
                 pol_handover = policy_of(state)["handover"] == "on"
                 for m_name, member in state["members"].items():
@@ -516,7 +522,7 @@ def init_args(args):
             envelope = int(val or 0)
             title = title[:match.start()].rstrip()
             continue
-        allowed, _new, _legacy = POLICY[key]
+        allowed, _default = POLICY[key]
         if key in TOKEN_POLICY:
             val = token_policy_value("init", key, val)
         elif allowed is None:
@@ -528,7 +534,7 @@ def init_args(args):
             sys.exit("init: %s takes %s" % (key, "/".join(allowed)))
         found.setdefault(key, val)
         title = title[:match.start()].rstrip()
-    policy = {key: found.get(key, new_val) for key, (_allowed, new_val, _legacy) in POLICY.items() if key != "context_cap"}
+    policy = {key: found.get(key, default) for key, (_allowed, default) in POLICY.items() if key != "context_cap"}
     if policy.get("handover") != "on" and "auto_handover" not in found:
         policy["auto_handover"] = "off"  # its default follows the records it needs: only one asked for by name is refused
     if found.get("context_cap"):
@@ -572,7 +578,7 @@ def new_policy(policy: "dict | str | None") -> dict:
     """A new run's policy: POLICY itself, the defaults, or those with detached_checks set to the word POLICY is."""
     if isinstance(policy, dict):
         return policy
-    made = {key: new_val for key, (_allowed, new_val, _legacy) in POLICY.items()}
+    made = {key: default for key, (_allowed, default) in POLICY.items()}
     if isinstance(policy, str):
         made["detached_checks"] = policy
     return made
@@ -707,7 +713,8 @@ def main(argv):
         ids = set(args[1:])
 
         def has_agent(state):
-            return state.get("binding") == args[0] and any(m.get("id") in ids for m in state["members"].values())
+            return state.get("binding") == args[0] and any(
+                m.get("id") in ids or ids & set(m.get("former", ())) for m in state["members"].values())
 
         matches = [(os.path.join(d, name), name, state) for name, state in saved_runs(d) if has_agent(state)]
         open_matches = [path for path, _, state in matches if not state.get("closed")]
@@ -850,7 +857,7 @@ def main(argv):
         members = state["members"]
         budget, total = budget_usage(state)
         over_budget = bool(budget and total >= budget)
-        if state.get("closed") and cmd in {"member", "started", "replace", "post", "verdict", "limit", "retry", "pause", "resume", "handover", "milestone", "grant", "approve"}:
+        if state.get("closed") and cmd in {"member", "started", "revoke", "handing", "replace", "post", "verdict", "limit", "retry", "pause", "resume", "handover", "milestone", "grant", "approve"}:
             sys.exit("the run is closed")
 
         def unread(name):
@@ -898,7 +905,7 @@ def main(argv):
                         post["owes_prepare"] = True
                 # A verifier that starts on green checks hears of the work from the CANDIDATE post that says so.
                 recipients = post["to"] = [name for name in recipients if name not in held]
-            marked = progress(state, members[sender])
+            marked = sender != LEAD and progress(state, members[sender])
             if save_roster:
                 state["pending_post"] = post
                 if submitted:
@@ -1746,7 +1753,7 @@ def main(argv):
             write, and the roster is saved with the BRIEF pending in it: cut short before that save @OLD stands as it
             was, after it the next load posts the BRIEF. TRIGGER is the `handover_due` reason when the engine does it."""
             # A removed member can still be replaced: that is how the members waiting for it get a successor.
-            if old == COORDINATOR or new in members or not usable_name(new, members):
+            if old == COORDINATOR or new in members or leads(state, new) or not usable_name(new, members):
                 sys.exit("replace needs an existing member and a new, unused name that is not a group's")
             if members[old].get("replaced_by"):
                 sys.exit("@%s was already replaced by @%s; replace @%s instead" % (old, members[old]["replaced_by"], members[old]["replaced_by"]))
@@ -2003,7 +2010,12 @@ def main(argv):
                 if args[3] not in {"isolated=0", "isolated=1"}:
                     sys.exit("started optional 4th argument must be isolated=0 or isolated=1")
                 isolated = args[3].partition("=")[2]
-            if member.get("killed") or name == COORDINATOR:
+            if name == COORDINATOR:
+                if take(state, address, expected):
+                    save(d, state)
+                    event(d, "transition", what="coordinator-started")
+                return
+            if member.get("killed"):
                 sys.exit("the assignment is no longer active")
             if member.get("milestone_held") == "1":
                 cur_ms = next((m.get("name") for m in (state.get("milestones") or []) if m.get("stage") == "started"), "current")
@@ -2036,6 +2048,18 @@ def main(argv):
                 member.pop("isolated", None)
             save(d, state)
 
+        elif cmd == "revoke":  # the hooks' own: a coordinator's agent loses the role before anyone else acts in it
+            if revoke(state, args[0], args[1]):
+                save(d, state)
+                event(d, "transition", what="coordinator-revoked", why=args[1])
+            if args[1] == ROLLOVER:  # the handoff record its successor is started on, asked again after a reload too
+                print(close_record(d, state))
+
+        elif cmd == "handing":  # the hooks' own: the coordinator's agent is asked for its record, once
+            if ask_record(state, args[0]):
+                save(d, state)
+                event(d, "transition", what="coordinator-handing", held=members[COORDINATOR].get("held"))
+
         elif cmd == "member":
             name = args[0].lstrip("@").lower()
             # a member registered before names had to end in a letter or digit stays manageable
@@ -2049,6 +2073,8 @@ def main(argv):
             member = members.setdefault(name, {"role": "worker", "last_read_seq": len(posts), "generation": 0})
             previous = member.copy()
             changes = assignments(args[1:], MEMBER_FIELDS)
+            if leads(state, name) or leads(state, changes.get("group", "")):
+                sys.exit("@lead is the user's conversation in this run: no member or group takes that name")
             if re.fullmatch(r"\+[0-9]{1,15}", changes.get("budget", "")):
                 # An increment on the budget in force for it now, under the lock, as `limit budget=+N` does.
                 standing = 0 if created else member_budget(state, member)
@@ -2275,11 +2301,13 @@ def main(argv):
             # Beside the limits: policy keys, no --raise.
             policy_raw = [(match[1], match[2]) for match in map(POLICY_ARG.fullmatch, args) if match]
             for key, val in policy_raw:
+                if key == "coordinator":
+                    sys.exit("coordinator= is set at init, for the whole run: it does not change with limit")
                 if key in INIT_ONLY_POLICY:
                     sys.exit("accept= and close= are the user's terms for this run, set at init: they do not change with limit")
             policy = []
             for key, val in policy_raw:
-                allowed, _new, _legacy = POLICY[key]
+                allowed, _default = POLICY[key]
                 if key in TOKEN_POLICY:
                     val = token_policy_value("limit", key, val)
                 elif allowed is None:
@@ -2497,7 +2525,6 @@ def main(argv):
                 nxt["stage"] = "started"
                 nxt["base"] = boundary.get("landed") or state.get("start")
                 nxt["spent_at_start"] = total
-                nxt["started_seq"] = len(posts)
                 rec_rel = boundary.get("record")
                 state.pop("milestone_boundary", None)
                 if state.get("paused_by") == "milestone-boundary":
@@ -2590,7 +2617,6 @@ def main(argv):
                     if is_first:
                         entry["base"] = state["start"]
                         entry["spent_at_start"] = total
-                        entry["started_seq"] = len(posts)
                         for m_n, m_e in members.items():
                             if m_n != COORDINATOR and not m_e.get("killed") and m_e.get("role", "worker") != "verifier" and not m_e.get("milestone"):
                                 m_e["milestone"] = ms_name
@@ -2644,10 +2670,12 @@ def main(argv):
             print("delivery to @%s will be tried again" % name)
 
         elif cmd == "handover":
-            if policy_of(state)["handover"] != "on":
-                sys.exit("handover records are off for this run: limit handover=on")
             target = known(args[0])
-            if target == COORDINATOR:
+            # An agent that coordinates leaves its successor a record whatever the key says, which is about the members'.
+            is_role = target == COORDINATOR and led_by_agent(state) and bool(members[COORDINATOR].get("id"))
+            if policy_of(state)["handover"] != "on" and not is_role:
+                sys.exit("handover records are off for this run: limit handover=on")
+            if target == COORDINATOR and not is_role:
                 sys.exit("handover takes a member name, not coordinator")
             fcntl.flock(lock, fcntl.LOCK_UN)
             raw_in = sys.stdin.read().strip()
@@ -2657,7 +2685,7 @@ def main(argv):
                 sys.exit("the run is closed")
             if target not in members:
                 sys.exit("unknown member @%s" % target)
-            if policy_of(state)["handover"] != "on":
+            if policy_of(state)["handover"] != "on" and not is_role:
                 sys.exit("handover records are off for this run: limit handover=on")
             if raw_in:
                 try:
@@ -2678,10 +2706,12 @@ def main(argv):
                     ]
             meta = {}
             try:
-                write_handover(d, state, posts, target, "request", out=meta)
+                write_handover(d, state, posts, target, "restart" if is_role else "request", out=meta)
             except OSError as err:
                 save(d, state)
                 sys.exit("could not write the handover record: %s" % err)
+            if is_role and members[COORDINATOR].get("handing"):
+                members[COORDINATOR]["handing"] = FILED
             save(d, state)
             print(meta["path"])
 
@@ -2807,6 +2837,24 @@ def main(argv):
                 if len(args) != 1:
                     sys.exit("verdict takes the verifier's name, and --re=N[,N] for the posts it answers; it asks nothing, "
                              "and the verdict itself is a JSON object on stdin. Nothing was posted")
+            if cmd == "post" and args and leads(state, args[0]):
+                # The leader writes to the coordinator alone, whatever names its text holds: the team is the coordinator's.
+                if needs or handback or brief_flags not in ([], [COORDINATOR]):
+                    sys.exit("the leader's post takes --ask or --no-ask, --re and --brief=coordinator. Nothing was posted")
+                text = " ".join(args[1:]).strip()
+                if not text:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    text = sys.stdin.read().strip()
+                    state, posts = relocked()
+                    members = state["members"]
+                if state.get("closed"):
+                    sys.exit("the run is closed")
+                if not text:
+                    sys.exit("empty post")
+                if brief_flags:
+                    question["brief"] = COORDINATOR
+                post_message(LEAD, text, [COORDINATOR], told=False, **question)
+                return
             sender = known(args[0])
 
             def cut_short():
@@ -2901,6 +2949,8 @@ def main(argv):
             # A brief reaches the members it is for, and only them: a member its prose names has nothing briefed to it
             # and was woken for it (seen in #24 and #25: @fix-swift twice, 54k tokens, named only in the text).
             recipients = briefs or recipients
+            if cmd == "post" and led_by_agent(state) and LEAD in mentions(text):
+                recipients = [*recipients, LEAD]
             if sender == COORDINATOR and not given and not recipients:
                 # Seen 2026-12-10: after the last milestone landed its team was retired, and the follow-up posted to it
                 # went to nobody with exit 0. By the mentions the post is addressed with, as `targets` reads them.
@@ -3836,8 +3886,10 @@ def main(argv):
             seq = int(args[2])
             previous = member.get("wake_claim", {})
             now = time.time()
-            if (name == COORDINATOR or not waiting(member) or member.get("id") != args[1]
-                    or seq not in unwoken(name) or previous.get("until", 0) > now):
+            # A coordinator is woken for more than its posts (an idle run, a member to start), so its claim names any
+            # post up to the newest, and only an agent that holds the role has one to give.
+            owes = not state.get("closed") and 0 < seq <= len(posts) if name == COORDINATOR else waiting(member) and seq in unwoken(name)
+            if not member.get("id") or member["id"] != args[1] or not owes or previous.get("until", 0) > now:
                 return
             # Failed attempts belong to the member, not to one post: a newer mention does not start the count
             # again, or a member that cannot be reached would never be reported while posts keep arriving.
@@ -3848,7 +3900,7 @@ def main(argv):
                     member["wake_claim"] = dict(previous, seq=seq)
                     save(d, state)
                 return
-            taken = hand_over(name)
+            taken = None if name == COORDINATOR else hand_over(name)
             if taken:  # no token, so the hooks send nothing; the successor's BRIEF brings the coordinator to start it
                 sys.exit("@%s is not woken: @%s takes over its piece" % (name, taken))
             member = members[name]
@@ -3897,6 +3949,9 @@ def main(argv):
             started = time.time() - duration / 1000
             changed = False
             for name, member in members.items():
+                if name == COORDINATOR:  # a turn it ended answers every wake it was sent, read or not
+                    changed |= member.get("id") in args[1:] and member.pop("told", None) is not None
+                    continue
                 if (member.get("killed") or member.get("paused") or member.get("id") not in args[1:] or not unread(name) or unwoken(name)
                         or ignored(name, members, posts)):
                     continue
@@ -3936,6 +3991,9 @@ def main(argv):
                 # Still this conversation's, and nothing to restore: the pointer goes on naming its open run.
                 print(os.path.abspath(d))
                 return
+            holder = members[COORDINATOR].get("id")
+            if holder and state.get("binding") not in (None, args[0]):
+                revoke(state, holder, UNREACHABLE)  # an agent of the conversation that had the run, which this one cannot reach
             state["binding"] = args[0]
             save(d, state)
             os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
@@ -4139,6 +4197,9 @@ def main(argv):
             lines.append("| %s |" % " | ".join(cell(v) for v in (
                 "@" + COORDINATOR, COORDINATOR, ", ".join(ran.get(COORDINATOR, {})) or "the conversation's", "", "the run",
                 "", f"{tokens.get(COORDINATOR, 0):,}")))
+            if LEAD in tokens:
+                lines.append("| %s |" % " | ".join(cell(v) for v in (
+                    "@" + LEAD, "leader", ", ".join(ran.get(LEAD, {})) or "the conversation's", "", "the user's conversation", "", f"{tokens[LEAD]:,}")))
             for name, member in members.items():
                 if name != COORDINATOR:
                     # Seen live: members registered and never spawned read as unfinished work with a plain "no".
@@ -4161,7 +4222,7 @@ def main(argv):
                 # budget took for the row; a run from before that was kept shows the raw counts weighed, marked `~`.
                 took = usage.get("charged", {}) if isinstance(usage.get("charged"), dict) else {}
                 lines += ["## Usage", "", "| Member | Type | Wake | %s | Charged |" % " | ".join(DETAIL_COLUMNS), "| --- " * 9 + "|"]
-                for name, member in members.items():
+                for name, member in [*members.items(), (LEAD, {})]:
                     rows, took_by = {}, {}
                     for key in keys[name]:
                         for wake, row in detail.get(key, {}).items():
@@ -4172,7 +4233,7 @@ def main(argv):
                         exact = took_by[wake]
                         charged = f"{exact:,}" if type(exact) is int else "~%s" % f"{row[1] + row[2] + row[4] + round(row[3] * 0.1):,}"
                         lines.append("| %s |" % " | ".join(cell(v) for v in (
-                            "@" + name, "coordinator" if name == COORDINATOR else kind_of(member), wake,
+                            "@" + name, {COORDINATOR: COORDINATOR, LEAD: "leader"}.get(name) or kind_of(member), wake,
                             *(f"{n:,}" for n in row), charged)))
                 lines.append("")
                 lines += pre_run_line(events_of(d))

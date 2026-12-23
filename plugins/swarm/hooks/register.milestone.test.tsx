@@ -1114,7 +1114,7 @@ test('M3: handover tool validation, stop prompt, context cap, guard, and pane ha
 // Without handover on, a stopped read-only member is not asked for dead ends: the prompt names no handover. A worker
 // under a cap is told at three quarters of it, once, with the result of a call that was let through.
 test('M3: with no handover a stopped member is not asked for dead_ends, and a worker is told its cap at 90k of 120k', async ($, on) => {
-  const policy: Record<string, string> = { wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '', accept: 'coordinator', close: 'coordinator' }
+  const policy: Record<string, string> = { wake_on_ready: 'off', wake_on_turn_end: 'off', wake_on_note: 'off', auto_grant: 'off', protected: '', accept: 'coordinator', close: 'coordinator', handover: 'off' }
   const state = { title: 'M3 cap', policy, members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     w: { role: 'worker', id: 'w1', last_read_seq: 1 },

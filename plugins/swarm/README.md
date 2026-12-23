@@ -147,6 +147,7 @@ The coordinator can select these profiles when splitting a task. You can also as
 | `swarm/references/team-management.md` | Coordinator, read when needed | The roster, workspaces, permissions, adding, replacing and removing members, shutdown, recovery, closing a run |
 | `swarm/references/messaging.md` | Coordinator, read when needed | The board protocol: mentions, kinds of post, delivery, troubleshooting |
 | `swarm/references/rlm.md` | Coordinator, read only for content over about 5,000 lines or 50K tokens | The RLM pattern for content too large for one context: partition the data, one Haiku analyst at low effort per slice, one synthesizer |
+| `swarm/references/leading.md` | You as leader, read only when a coordinator agent runs the board (`coordinator=agent`) | The start, the charter, what the leader does while the run is on, and the report at the end |
 | `swarm/references/design-verification.md` | `swarm:verifier`, read by it only when the run has design work | Rendering and measuring design work, the redline, and how to report it |
 | `swarm/references/apple-design.md` | `swarm:designer`, read by it only for a macOS, iOS or iPadOS target | Native rules that complement the designer's own: HIG idiom, Liquid Glass, SF Symbols, Dynamic Type, app icons, SwiftUI-ready specs. It points to `liquid-glass.md` beside it for release changes and API patterns |
 

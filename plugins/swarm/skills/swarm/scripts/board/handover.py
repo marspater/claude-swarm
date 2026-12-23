@@ -8,6 +8,7 @@ from common import atomic_write
 from .budget import budget_usage, cold_wake, member_budget, used_by
 from .candidate import table_of
 from .journal import COMMIT, COORDINATOR, append_post, event, events_of, is_handback
+from .lease import FILED
 from .posts import ledger, readiness
 from .roster import assigned, cap, kind_of, member_generation, policy_of, writes
 from .store import save
@@ -110,20 +111,36 @@ def first_failure(chk):
 
 
 def handover_closing_words(d, name):
-    """NAME's distinct closing words from run D's turn-end events, oldest first."""
+    """NAME's distinct closing words from run D's turn-end events, oldest first; a coordinator's last alone, as it ends
+    a turn at every wake and its latest words say where it stands."""
     closing_words = []
     for ev in events_of(d):
         kept = ev.get("kept")
         if ev.get("kind") == "turn-end" and ev.get("member") == name and isinstance(kept, str) and kept and kept not in closing_words:
             closing_words.append(kept)
-    return closing_words
+    return closing_words[-1:] if name == COORDINATOR else closing_words
+
+
+def close_record(d, state):
+    """The path of the record the outgoing coordinator filed, its closing words added: they came after it. '' for none."""
+    entry = state["members"][COORDINATOR]
+    if entry.get("handing") != FILED:
+        return ""
+    path = handover_path(d, COORDINATOR, entry["handover"])
+    try:
+        with open(path, encoding="utf-8") as f:
+            record = json.load(f)
+        atomic_write(path, json.dumps(dict(record, closing_words=handover_closing_words(d, COORDINATOR)), indent=1) + "\n")
+    except (OSError, ValueError):  # the successor starts all the same, on what of it can be read
+        pass
+    return path
 
 
 def write_handover(d, state, posts, name, reason, successor=None, ready=None, *, swallow_error=False, out=None, **extra):
     """Build and write a version-1 handover record for NAME, set member.handover, and emit the handover event."""
     members = state["members"]
-    if name == COORDINATOR and reason != "milestone":
-        raise ValueError("coordinator handover is only valid for milestone")
+    if name == COORDINATOR and reason not in ("milestone", "restart"):
+        raise ValueError("coordinator handover is only valid for a milestone or its own restart")
     member = members[name]
     n = (member.get("handover") if type(member.get("handover")) is int else 0) + 1
     written_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")

@@ -260,7 +260,7 @@ export async function runFromAt($: EngineInterface, root: string, names: string[
 }
 
 /** Runs one board command for the tool and answers in the tool's words: a failure is a deny, a long answer is cut to a page. */
-export async function boardAnswer($: EngineInterface, dir: string, args: string[], stdin: string | undefined, e: BoardInput, onRefresh: () => void): Promise<{ deny: string } | { result: string }> {
+export async function boardAnswer($: EngineInterface, dir: string, args: string[], stdin: string | undefined, e: BoardInput, onRefresh: () => void, page = PAGE): Promise<{ deny: string } | { result: string }> {
   const { action } = e
   const result = await boardCommand($, dir, args, stdin)
   if (result.exitCode !== 0) {
@@ -278,10 +278,10 @@ export async function boardAnswer($: EngineInterface, dir: string, args: string[
   }
   if (result.isStdoutTruncated) return { deny: 'The board response exceeded the tool limit. Use show with a post number, or ask the coordinator for help if it is a single long post.' }
   if (action === 'read' || !BOARD_READS.includes(action)) $.clock.after(0, onRefresh)
-  if (action === 'show' && result.stdout.length > PAGE) {
-    if (e.seq) return { result: `${head(result.stdout, PAGE)}\n(Cut here: the post is longer than one page.)` }
+  if (action === 'show' && result.stdout.length > page) {
+    if (e.seq) return { result: `${head(result.stdout, page)}\n(Cut here: the post is longer than one page.)` }
     // `show` has no page of its own: the newest posts are kept, from the start of a line.
-    const kept = result.stdout.slice(-PAGE)
+    const kept = result.stdout.slice(-page)
     const nl = kept.indexOf('\n')
     let body = nl >= 0 ? kept.slice(nl + 1) : kept
     if (body.length > 0 && body.charCodeAt(0) >= 0xdc00 && body.charCodeAt(0) <= 0xdfff) body = body.slice(1)

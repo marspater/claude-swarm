@@ -9,7 +9,7 @@ export type Mood = NonNullable<Swarm['mood']>
 // The board's subcommands, as tests/parity.json lists them: a word after `board.py <folder>` that is none of these
 // names a file, not a board call.
 export const BOARD_ACTIONS = new Set(['init', 'event', 'member', 'limit', 'grant', 'approve', 'handover', 'milestone', 'dispatch', 'plan', 'attention', 'retry', 'replace', 'post', 'read', 'show', 'ready', 'confirm',
-  'revise', 'wake', 'claim', 'unclaim', 'woke', 'rearm', 'pause', 'resume', 'bind', 'restore', 'adopt', 'locate', 'agent-run', 'started', 'close', 'kill',
+  'revise', 'wake', 'claim', 'unclaim', 'woke', 'rearm', 'pause', 'resume', 'bind', 'restore', 'adopt', 'locate', 'agent-run', 'started', 'revoke', 'handing', 'close', 'kill',
   'account', 'status', 'prune', 'tail', 'sync', 'export', 'verdict', 'checks'])
 /** The board subcommand a Bash command runs, if it runs one. */
 const boardAction = (command: string) => {
@@ -198,7 +198,6 @@ function sleepMarks(elapsed: number, moodPhase: number): { style: string; art: s
   }
 }
 
-export const MEMBER_BEE_SIZE = { width: 24, height: 16 } as const
 // Rendered member-card bee dimensions (+3px W, +2px H over 48x32): exact 3:2 ratio with zero text overlap.
 export const MEMBER_BEE_PX = { width: 51, height: 34 } as const
 

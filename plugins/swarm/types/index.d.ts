@@ -44,6 +44,8 @@ export type Policy = {
   /** The context the hooks compact the coordinator's conversation at, when the window allows no lower one ('' = theirs). */
   compact_at?: string
   fresh_verifier?: 'on' | 'off'
+  /** Who coordinates: the user's conversation, or an agent of its own. Set by init alone. */
+  coordinator?: 'session' | 'agent'
 }
 
 export type Milestone = {
@@ -54,7 +56,6 @@ export type Milestone = {
   stage: 'planned' | 'started' | 'accepted'
   base?: string
   spent_at_start?: number
-  started_seq?: number
   candidate?: string
   landed?: string
   spent?: number
@@ -188,20 +189,8 @@ export type Member = {
   detail: string
   /** Paused on its own token budget. */
   isPaused?: boolean
-  /** Read-only specialist or capped member that reached the context ceiling; the board wakes it no more. */
-  isHeavy?: boolean
   /** Latest written handover record number for this member. */
   handover?: number
-  /** Context ceiling marker set by `account` when the member hits its stop. */
-  ceiling?: string
-  /** Dead ends recorded on the member for its successor. */
-  dead_ends?: string[]
-  /** Milestone this member belongs to. */
-  milestone?: string
-  /** `'1'` when the member belongs to a milestone that has not started yet. */
-  milestone_held?: '1'
-  /** `'1'` when a verifier waits for a candidate's detached checks: only a candidate wakes it. */
-  checks_held?: '1'
   /** Retired on the roster, but its underlying agent is still running. */
   isZombie?: boolean
   /** The usage keys of the addresses it ran under before its current one: its spend is theirs and its current key's. */
@@ -254,7 +243,20 @@ export type Swarm = {
   closedBy?: string | null
   milestones?: Milestone[]
   milestoneBoundary?: MilestoneBoundary | null
+  /** In a run made with `coordinator=agent`: where its coordinator stands and the context it holds (hooks/lease.ts `standingOf`). */
+  lead?: { state: CoordinatorStanding; held?: number }
 }
+
+/** Why the leader has a run again. `unknown` is for a run whose record names no reason: it is never guessed. */
+export type ReturnReason = 'unreachable' | 'replaced' | 'unknown'
+/**
+ * Where the coordinator of a run made with `coordinator=agent` stands, from the roster's own fields. `hasNotes` says
+ * whether the last coordinator's handover record was written; absent, the pane says nothing about it.
+ */
+export type CoordinatorStanding =
+  | { readonly kind: 'unstarted' | 'starting' | 'working' | 'waiting' | 'unanswered' | 'handing-over' }
+  | { readonly kind: 'changing' | 'succeeding'; readonly hasNotes?: boolean }
+  | { readonly kind: 'returned'; readonly why: ReturnReason }
 
 export type Tab = 'board' | 'attention' | 'members' | 'graph'
 

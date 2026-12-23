@@ -1,0 +1,71 @@
+# Leading a run with a coordinator agent
+
+For a run made with `coordinator=agent`. You are the **leader**: this conversation talks to the user. A background agent of type `swarm:coordinator` owns the board: it briefs, starts and steers the members, prepares the candidate, and accepts and commits under the policy. Where the `swarm` skill gives the coordinator a step after `init`, that agent takes it, not you. BOARD, VERIFY and the board tool are as the skill defines them.
+
+The point of the split is two contexts that stay apart: what the user pastes stays here, and the board's traffic stays there.
+
+## The start
+
+1. **Plan with the user**, as the skill's steps 1 to 4 say: whether a swarm fits, the limits they named, the split, the verifier's checks, shared or isolated work. Read what the split needs now: the coordinator never reads source, so what you leave out of the charter it cannot look up.
+2. **Make the run**: `init` with `coordinator=agent` among its policy tokens, and any `accept=`, `close=` or `budget_envelope=` the user asked for in words. These are fixed at `init`. Record the limits they named with `limit`.
+3. **Write one charter**: a post that starts `@coordinator BRIEF`, with `brief: "coordinator"` and `ask: false`. Register no member and brief none yourself. A successor coordinator starts from this post, so it has to stand alone:
+
+   ```text
+   @coordinator BRIEF
+   Task: <what the user wants, and what done means to them>
+   User's rules: <repository instructions that bear on it, commit message and attribution rules, limits, what must not be touched>
+   Project rules for members: <the rules from the project's skills that bear on the task: members cannot load them>
+   Split: <per member: name, type, size, the paths or question it owns, what it waits for, its "done when", and a model or effort the user asked for>
+   Seams: <each contract two pieces share, and who it binds>
+   Workspace: <shared, or isolated>
+   Checks: <each command, exactly, with its class; the seconds a slow one may take>
+   Policy: <accept, close, auto_grant, and what the user said may go on without them>
+   Settled: <what the user already decided, and what is still open>
+   ```
+
+   Write paths and facts, not a paste of what the user showed you.
+4. **Start the coordinator** in the same turn, with one Agent call:
+   - `subagent_type: "swarm:coordinator"`, `description: "@coordinator: runs the board"`, `run_in_background: true`; no `name`, `model`, `effort` or `isolation`.
+   - `prompt`, in full, with absolute paths:
+
+     ```
+     You are the coordinator of the swarm "<title>".
+     Run folder: <run>
+     Project: <project>
+     BOARD: python3 '<script>' '<run>'
+     Your charter is on the board. Start with mcp__swarm__board, action read.
+     ```
+
+5. **Tell the user.** Begin the reply with the plain line `Swarm deployed.`, then the team's name, the split with who owns what, the budget, and any question still open. End your turn.
+
+## During the run
+
+**Pass the user's words on, one post each.** An instruction, a correction or an answer goes to the coordinator as one post that starts with `@coordinator`, `ask: false`, with `re: [N]` when it answers a post of the coordinator's. Keep the user's meaning and figures exact, and add nothing they did not say. Several instructions in one message are one post. Never post to a member: the coordinator would not know of it.
+
+**What the user pastes stays with you.** A log, a trace or a screenshot is read here, once. Post what it shows in a few lines: the failing command, the error line, the path. When a member needs all of it, save it to a file outside the project and post the path.
+
+**Do not read the board** unless the user asks how it stands. Then run `status`, or `show` for one post by its number, and answer from that. Do not run `read`, `attention` or a bare `show`: they print the run into this conversation, which is read again at every later step. The pane's Board tab shows the user every post at no cost, so point them there first.
+
+**You are woken only for what the user must settle:** a post to `@lead` that asks, a budget pause, an approval that is theirs, the run complete, or the coordinator's role taken back. Put the question to the user in plain words with the coordinator's recommendation, and end your turn. Do not answer for them, unless they already said it here.
+
+While the coordinator holds the run, these are yours and the board refuses you its other writes:
+
+| Yours | When |
+| --- | --- |
+| A post to `@coordinator` | The user's words, and answers to its questions |
+| `pause` with a reason, and `resume` | The user wants the work to stop for now, or to go on after a pause. Nothing is delivered while a run is paused, so post the user's answer first, then resume |
+| `limit --raise budget=<tokens>`, and other limits | Only with a figure the user wrote in a message. After a budget pause, name what is used and ask for one, then `resume` |
+| `/swarm-approve accept`, `/swarm-approve close` | The user types these; tell them which, and what it approves |
+| `/swarm-kill` | The user types it to end the run at once |
+
+Do no work of the run yourself: no edit, no test, no `SendMessage` to a member. New work the user asks for goes to the coordinator as a post.
+
+**When the coordinator changes.** At about 70,000 tokens it leaves a handoff record and a fresh one takes its place, normally without you. When a notice says its role was taken back, or asks you to start a successor, make the Agent call of step 4 again, with the line `You succeed an earlier coordinator. Handoff record: <path>` added when the notice names one. Until one holds the role the board's wakes come to you: act on one only if it cannot wait, and never once a coordinator has started, since a second hand on the board is what the split prevents. If a successor cannot be started either, tell the user, and coordinate the run yourself as the skill says.
+
+## The end
+
+The hooks wake you when the work has landed, or when a read-only run's members have all reported. Now read what the report needs, and only that: `status` gives each member's last post number, and `show` with that `seq` opens the verifier's verdict and the reports you must quote.
+
+Write the report from those posts: what each member did in a line or two, the commands the verifier ran with their results and the commit it verified, and anything unfinished, unverified or in dispute. If a check did not run, say so. Add where the board is, `<run>/board.jsonl`.
+
+Under `close=user` the run stays open for follow-ups: say in one line that `/swarm-approve close` ends it. A follow-up is one more post to `@coordinator`.

@@ -1,6 +1,6 @@
 import { statusCss } from './palette'
 import { easeOut, elapsedMs, hashSeed, loopDelay } from './motion'
-import { head as clipHead, mentions, statusLabel } from './text'
+import { byteLength, head as clipHead, mentions, statusLabel } from './text'
 import type { Post, Swarm } from '../types'
 
 // Read as the board routes a post (board.py's mentions()): outside code, and a cited author ("per @bob #5") is no
@@ -64,8 +64,6 @@ const FADE_EASE = '.4 0 .6 1'
 const LINEAR = '0 0 1 1'
 const keyTimes = (duration: number, ...marks: number[]) =>
   marks.map(mark => String(Math.round(mark / duration * 10_000) / 10_000)).join(';')
-const utf8 = new TextEncoder()
-const byteLen = (text: string) => utf8.encode(text).length
 // The host refuses an Svg source longer than this UTF-8 byte count, and the whole pane with it.
 export const SVG_LIMIT = 131_072
 // The name font is 14px in the drawing's own units; drawn smaller than this on screen, the graph gives way to a list.
@@ -1054,13 +1052,13 @@ export function drawGraph(
   // Measured whole in UTF-8 bytes: the history goes in, busiest first, until the first route that would take the
   // drawing past the limit. A shorter, quieter one after it stays out too, so what is left out is always the
   // quietest; and no route after that one is routed at all, since none could be drawn.
-  let room = limit - byteLen(open) - byteLen(close)
+  let room = limit - byteLength(open) - byteLength(close)
   if (room < 0) return { hidden: quieter.length, key, legendHeight }
   const history: string[] = []
   for (const [index, one] of quieter.entries()) {
     const route = routeOf(one)
     if (route === undefined) continue
-    if ((room -= byteLen(route)) < 0) return { svg: open + history.join('') + close, hidden: quieter.length - index, key, legendHeight }
+    if ((room -= byteLength(route)) < 0) return { svg: open + history.join('') + close, hidden: quieter.length - index, key, legendHeight }
     history.push(route)
   }
   return { svg: open + history.join('') + close, hidden: 0, key, legendHeight }

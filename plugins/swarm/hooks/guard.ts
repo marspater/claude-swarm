@@ -1017,6 +1017,44 @@ export function mayLimit(command: string): boolean {
     hasHiddenBoardLimit(command) || hasHiddenBoardMilestone(command) || boardCalls(command).some(call => call.action === 'limit' || call.action === 'milestone')
 }
 
+// The words revoke, handing or started alone. Matches "board.py /r revoke a b"; rejects "revoked" and "restarted".
+// https://regex101.com/?flavor=javascript&regex=%5Cb%28%3F%3Arevoke%7Chanding%7Cstarted%29%5Cb&flags=g&testString=board.py%20%2Fr%20revoke%20a%20b%0Arevoked%0Arestarted
+const ROLE_WORD = /\b(?:revoke|handing|started)\b/
+/** Whether a command records who coordinates the run (`revoke`, `handing`, `started coordinator`), or may, hidden: the hooks' own. */
+export function runsRoleChange(command: string): boolean {
+  return ['revoke', 'handing', 'started'].some(action => hasHiddenBoardAction(command, action, ROLE_WORD)) ||
+    boardCalls(command).some(call => call.action === 'revoke' || call.action === 'handing' || (call.action === 'started' && call.subarg === 'coordinator'))
+}
+
+// The word post alone. Matches "board.py /r post lead hi"; rejects "posts" and "repost".
+// https://regex101.com/?flavor=javascript&regex=%5Cbpost%5Cb&flags=g&testString=board.py%20%2Fr%20post%20lead%20hi%0Aposts%0Arepost
+const POST_WORD = /\bpost\b/
+/** Whether a command posts to the board under a name other than SENDER, or may, hidden. */
+export function postsAsOther(command: string, sender: string): boolean {
+  return hasHiddenBoardAction(command, 'post', POST_WORD) || boardCalls(command).some(call => call.action === 'post' && call.subarg !== sender)
+}
+
+/**
+ * Whether a command runs the board's or the verifier's script for anything but board calls ALLOWS takes. One whose
+ * script or action cannot be read counts: a refusal costs a retyped command, a miss would write as another role.
+ */
+export function runsEngineBeyond(command: string, allows: (call: ParsedBoardCall) => boolean): boolean {
+  if (isOverlong(command)) return true
+  if (!SHELL_META.test(command) && !command.includes('board') && !command.includes('verify')) return false
+  const { statements, isCut, expand } = possibleCommands(command)
+  if (isCut) return true
+  const runs = (text: string, words: readonly string[], script: string, file: string, name: string, pattern: RegExp): boolean => {
+    const { at, ambiguous } = findScriptAt(words, file, pattern, expand)
+    if (at >= 0) return launches(words.map((word, i) => i === at ? file : word), file) !== undefined
+    return (ambiguous || runsModule(words, name, expand) || pattern.test(text)) && launches(words, file, script) !== undefined
+  }
+  return statements.some(({ text, words, script }) => {
+    const calls = boardCalls(text)
+    if (calls.length) return !calls.every(allows)
+    return runs(text, words, script, 'board.py', 'board', BOARD_PY) || runs(text, words, script, VERIFY_SCRIPT, 'verify', VERIFY_PY)
+  })
+}
+
 // The engine's file name part as a word of its own, read off the raw text. Matches "python3 /p/board.py /r x" and
 // "python3 -m swarm.board"; rejects "python3 /p/dashboard.py" and "board-tool".
 // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5Cw-%5D%29board%28%3F%21%5B%5Cw-%5D%29&flags=gm&testString=python3%20%2Fp%2Fboard.py%20%2Fr%20approve%20accept%0Apython3%20-m%20swarm.board%20%2Fr%20approve%0Apython3%20%2Fp%2Fdashboard.py%20approve%0Aboard-tool

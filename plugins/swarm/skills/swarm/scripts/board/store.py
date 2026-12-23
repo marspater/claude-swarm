@@ -113,10 +113,6 @@ def load(d, *, repair=True):
             posts.append(post)
             if not line.endswith(b"\n") and writable:
                 f.write(b"\n")
-    for member in state["members"].values():
-        # A roster from before the `ceiling` flag (0.4.8) kept only the context the member held: read from that.
-        if not member.get("ceiling") and kind_of(member) in READ_ONLY and type(member.get("held")) is int and member["held"] >= CONTEXT_STOP:
-            member["ceiling"] = "1"
     pending = state.pop("pending_post", None)
     pending_void = state.pop("pending_void", None)
     pending_from = state.pop("pending_from", None)
