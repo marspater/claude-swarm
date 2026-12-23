@@ -6393,6 +6393,80 @@ class PieceHandover(unittest.TestCase):
         }
         assert not any(light.values()), {why: said for why, said in light.items() if said}
 
+    def finished(self) -> str:
+        """`crew` with a brief @w shares with @x, and a READY of @w's that leaves nothing uncovered: post #3."""
+        d = self.crew()
+        run(d, "member", "x", "paths=docs")
+        run(d, "post", "coordinator", "--no-ask", "--brief=w,x", "Seams: tokens are tuples")
+        run(d, "read", "w")
+        run(d, "ready", "w", "--uncovered=[]", stdin="parser done")
+        return d
+
+    def test_a_finished_members_successor_is_briefed_with_the_new_ask_alone(self):
+        # Seen live: a worker had finished, was asked to delete one folder, and its successor was handed the whole task again.
+        d = self.finished()
+        seq = self.cold(d)
+        assert "@w-2 takes over" in engine.board(d, "claim", "w", "a1", str(seq))[2]
+        brief = last_post(d, brief="w-2")
+        assert (brief["to"], brief["ask"], brief["agent"]) == (["w-2"], False, "coordinator"), brief
+        for said in ("Shared brief #2: Seams: tokens are tuples", "Paths: src", "@w's work is done and reported in #3",
+                     "#%d " % seq, "@w One more case", "Read #3 before you start", "Handover record: ", "w-1.json"):
+            assert said in brief["text"], (said, brief["text"])
+        assert "Build the parser" not in brief["text"], brief["text"]
+        assert seq in questions(d)  # quoting it answers nothing: it is the successor's to answer
+        # Its own successor, once it finishes too, still has the brief shared with the first holder, and only the new ask.
+        run(d, "member", "w-2", "id=a2")
+        run(d, "read", "w-2")
+        run(d, "ready", "w-2", "--uncovered=[]", stdin="case added")
+        done = board_posts(d)[-1]["seq"]
+        run(d, "post", "coordinator", "--ask", "@w-2 Rename the flag")
+        run(d, "replace", "w-2", "w-3")
+        text = last_post(d, brief="w-3")["text"]
+        assert "Shared brief #2: " in text and "reported in #%d" % done in text and "Rename the flag" in text, text
+        assert "Build the parser" not in text and "One more case" not in text, text
+
+    def test_a_finished_member_replaced_with_nothing_waiting_hands_on_no_task(self):
+        d = self.finished()
+        run(d, "replace", "w", "w-2")
+        text = last_post(d, brief="w-2")["text"]
+        assert "none waits for you yet" in text and "Build the parser" not in text, text
+
+    def test_a_member_whose_work_is_not_finished_hands_on_its_whole_brief(self):
+        def unreported(d):
+            run(d, "ready", "w", stdin="done")  # it does not say what it left
+
+        def left_over(d):
+            self.hold(d, "w", held=1)  # light: the READY alone hands nothing on
+            run(d, "ready", "w", '--uncovered=["the lexer"]', stdin="done")
+
+        def rejected(d):
+            run(d, "member", "v", "role=verifier")
+            fail(d, "v", ["w"], "the parser drops a token")
+
+        def rescoped(d):
+            run(d, "member", "w", "paths=src,lib")
+        later = {
+            "no uncovered field": unreported, "work left over": left_over, "rejected": rejected, "another scope": rescoped,
+            "revised": lambda d: run(d, "revise", "w", "--no-ask", "a flaw"),
+            "handed back since": lambda d: run(d, "post", "w", "--no-ask", "--handback", "half of the next case"),
+        }
+        for why, happens in later.items():
+            with self.subTest(why):
+                d = self.finished()
+                happens(d)
+                run(d, "post", "coordinator", "--ask", "@w One more case")
+                run(d, "replace", "w", "w-2")
+                text = last_post(d, brief="w-2")["text"]
+                assert "Build the parser" in text and "work is done" not in text and "Read them before you start" in text, text
+
+    def test_a_member_briefed_again_after_its_ready_hands_on_the_new_brief(self):
+        d = self.finished()
+        run(d, "post", "coordinator", "--no-ask", "--brief=w", "@w Build the printer")
+        run(d, "read", "w")  # read and asking nothing: only the brief itself can hand it on
+        run(d, "replace", "w", "w-2")
+        text = last_post(d, brief="w-2")["text"]
+        assert "Build the printer" in text and "Build the parser" not in text and "work is done" not in text, text
+
     def test_a_held_or_claimed_member_is_refused_before_a_handover(self):
         for fields in ({"paused": "spent"}, {"milestone_held": "1"},
                        {"wake_claim": {"token": "t", "seq": 1, "attempts": 1, "until": time.time() + 60}}):

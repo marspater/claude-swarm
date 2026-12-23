@@ -108,7 +108,7 @@ from .commits import (
     INTEGRATION, branch_starts, carried, changed_files, checkout_start, foreign_unpassed, fresh, is_ancestor, lineage,
     lineage_commits, own_range, predecessor_work, project_base, repeats_work, run_start, work_apart,
 )
-from .handover import HANDOVER_USAGE, START_FROM, close_record, handover_cause, handover_due, land_milestone, write_handover
+from .handover import HANDOVER_USAGE, START_FROM, close_record, finished_ready, handover_cause, handover_due, land_milestone, write_handover
 from .journal import (
     BIND_KEY, COMMIT, COORDINATOR, EVENTS_FILE, LEAD, LOCK_FILE, OWED_WAIT_S, RUN_NAME, SWARM_DIR, UNLOGGED,
     VERIFICATION_FILE, append_post, binding_file, event, events_of, load_state, lock_flag, logged_args, private,
@@ -1855,6 +1855,10 @@ def main(argv):
             briefs = [(p, [n for n in briefed(p) if n != new]) for p in posts if p["agent"] == COORDINATOR and old in briefed(p)]
             own = [p for p, reached in briefs if reached == [old]]
             shared = [p for p, reached in briefs if len(reached) > 1]
+            done = finished_ready(members[old], posts, old)
+            if done:  # a predecessor's own brief quotes those shared with the members before it, and is left out here
+                line = set(lineage(new, members))
+                shared = [p for p in posts if p["agent"] == COORDINATOR and len(briefed(p)) > 1 and line & set(briefed(p))]
 
             def brief_body(post):  # a brief by its field may have no BRIEF word: its first line loses its mentions
                 lines = post["text"].split("\n")
@@ -1865,13 +1869,23 @@ def main(argv):
                 first = (lines[0][head.end():] if head and head[1] == "BRIEF" else re.sub(r"^(?:@[\w-]+[ \t,:]*)*", "", lines[0], flags=re.A)).strip()
                 return "\n".join(([first] if first else []) + lines[1:])
 
-            parts = ["Shared brief #%d: %s" % (p["seq"], brief_body(p)) for p in shared] + [brief_body(p) for p in own[-1:]]
-            body = "\n".join(parts) or "(@%s had no brief on the board)" % old
             history = " ".join("#%d" % p["seq"] for p in posts if p["agent"] == old) or "none"
             # what the old member was sent and never read (or left unanswered) would otherwise be lost with it
             owed_seqs = sorted({p["seq"] for p in posts if old in p["to"] and p["seq"] > members[old]["last_read_seq"]}
                                | set(open_questions))
             owed = " ".join("#%d" % seq for seq in owed_seqs)
+            parts = ["Shared brief #%d: %s" % (p["seq"], brief_body(p)) for p in shared]
+            if done:  # its own brief would have the successor do that work again
+                waiting = [p for p in posts if p["seq"] in owed_seqs and p not in shared
+                           and (p["seq"] in open_questions or (p["agent"] == COORDINATOR and p["seq"] > done["seq"]))]
+                parts += ["Paths: " + ", ".join(claims(entry))] if claims(entry) else []
+                parts.append("@%s's work is done and reported in #%d: do only what %s, and none of that work again." % (
+                    old, done["seq"], "the posts quoted here ask" if waiting else
+                    "the coordinator's next post to you asks (none waits for you yet)"))
+                parts += [show(p).rstrip("\n") for p in waiting]
+            else:
+                parts += [brief_body(p) for p in own[-1:]]
+            body = "\n".join(parts) or "(@%s had no brief on the board)" % old
             if policy_of(state)["handover"] == "on":
                 meta = {}
                 rec = write_handover(d, state, posts, old, "replace", successor=new, ready=ready_post,
@@ -1918,8 +1932,9 @@ def main(argv):
                 tail = ("\nThe verifier's open findings on this work are yours. Answer each in your READY's answers, "
                         "{\"F1\": {\"status\": \"fixed\" or \"disputed\", \"evidence\": \"...\"}}:\n- " + "\n- ".join(inherited)) if inherited else ""
             post_message(COORDINATOR, "@%s BRIEF (replaces %s)\n%s\nPredecessor: %s was retired. %sIts posts: %s. "
-                         "Read them before you start, with the show command for %s, and do not redo what they report as done.%s%s%s"
-                         % (new, old, body, old, "".join(one + " " for one in work), history, old, start_from,
+                         "Read %s before you start, with the show command for %s, and do not redo what they report as done.%s%s%s"
+                         % (new, old, body, old, "".join(one + " " for one in work), history,
+                            "#%d" % done["seq"] if done else "them", "that post" if done else old, start_from,
                             " It left these posts addressed to it unread or unanswered, which are now yours to answer: %s." % owed if owed else "",
                             tail),
                          [new], save_roster=True, told=not trigger, brief=new)

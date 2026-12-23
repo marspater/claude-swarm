@@ -710,6 +710,12 @@ def own_report(name, posts):
             or next((post for post in reversed(mine) if is_handback(post)), None))
 
 
+def newest_statement(member, own):
+    """The newest of OWN, MEMBER's posts, that states where its current assignment stands, a report or a hand-back, or
+    None. Unlike `own_report`, a hand-back after a report counts: work ran after that report."""
+    return next((post for post in reversed(assigned(member, own)) if post.get("kind") in REPORT_KINDS or is_handback(post)), None)
+
+
 def open_gaps(members, posts):
     """[(name, its newest statement's number or None)] for each member stopped at the context ceiling, live or retired,
     whose scope nobody finished: neither it nor a successor down its `replaced_by` chain has, as its newest statement
@@ -723,9 +729,7 @@ def open_gaps(members, posts):
     for name, member in members.items():
         if not isinstance(member, dict):  # a hand-edited roster: no entry to read, and it holds no scope
             continue
-        own = assigned(member, mine.get(name, []))
-        newest[name] = next((post for post in reversed(own) if post.get("kind") in REPORT_KINDS
-                             or is_handback(post)), None)
+        newest[name] = newest_statement(member, mine.get(name, []))
 
     def covered(name):
         seen = set()

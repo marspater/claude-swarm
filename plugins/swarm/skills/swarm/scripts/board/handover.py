@@ -9,8 +9,8 @@ from .budget import budget_usage, cold_wake, member_budget, used_by
 from .candidate import table_of
 from .journal import COMMIT, COORDINATOR, append_post, event, events_of, is_handback
 from .lease import FILED
-from .posts import ledger, readiness
-from .roster import assigned, cap, kind_of, member_generation, policy_of, writes
+from .posts import ledger, readiness, rejected
+from .roster import assigned, briefed, cap, kind_of, member_generation, newest_statement, policy_of, writes
 from .store import save
 from .waiters import stop_gate
 
@@ -55,6 +55,16 @@ def handover_remaining(member, posts, name):
     mine_ready = [p for p in assigned(member, posts) if p.get("agent") == name and p.get("kind") == "ready"]
     newest = mine_ready[-1] if mine_ready else None
     return list(newest["uncovered"]) if newest and isinstance(newest.get("uncovered"), list) else None
+
+
+def finished_ready(member, posts, name):
+    """The READY that ended NAME's assignment, or None: its newest statement, with nothing left uncovered, and neither
+    rejected nor followed by a new brief since. Not `readiness`, which holds a READY back once the coordinator asks its
+    author for more: the ask that hands a finished piece on is one."""
+    post = newest_statement(member, [post for post in posts if post["agent"] == name])
+    if not post or post.get("kind") != "ready" or post.get("uncovered") != []:
+        return None
+    return None if any(later["seq"] > post["seq"] and name in [*rejected(later), *briefed(later)] for later in posts) else post
 
 
 def handover_findings(state, posts, name, reason, successor):
