@@ -4929,6 +4929,20 @@ function noteOwnStep(agentId: string, usage: (Spent & { readonly model?: string 
 /** The agent's own spending by model, or undefined where it is not known whole. */
 const ownSpentOf = (agentId: string): ReadonlyMap<string, Spent> | undefined =>
   startsSeen.has(agentId) && !stepsMissed.has(agentId) ? ownSteps.get(agentId) : undefined
+/** An agent and its spending at one moment: the host's total by model, and its own steps' (`ownSpentOf`). */
+interface UsageReading { readonly agent?: AgentInfo; readonly perModel?: Parameters<typeof advisorSpent>[0]; readonly ownSpent?: ReadonlyMap<string, Spent> }
+/**
+ * Both totals, copied together. Asked for as a step ends: a charge can wait in its queue while the member goes on, and
+ * the host counts a step before these hooks do, so a total read at the charge would hold a step missing from the other.
+ */
+async function readUsage($: EngineInterface, agentId: string): Promise<UsageReading> {
+  const agents = await $.agent.list().catch((): AgentInfo[] => [])
+  const agent = agents.find(one => one.id === agentId)
+  // `AgentInfo.usage` is there from host 2.1.334 on; the declarations this plugin is type-checked against are older, hence the cast.
+  const perModel = (agent as { usage?: NonNullable<Parameters<typeof advisorSpent>[0]> } | undefined)?.usage?.map(entry => ({ ...entry }))
+  const own = ownSpentOf(agentId)
+  return { agent, perModel, ownSpent: own && new Map(own) }
+}
 function noteOwnModel(agentId: string, model: string): Set<string> {
   const seen = advisorOwnModels.get(agentId) ?? new Set<string>()
   if (model) seen.add(model)
@@ -4952,27 +4966,22 @@ function advisorOutcome(use: Consult): Readonly<Record<string, unknown>> {
  */
 async function advised(
   $: EngineInterface, turnId: string, index: string | number, agentId: string,
-  consults: readonly Consult[], ownModel: string, owner: TurnOwner, expectedEpoch: number,
+  consults: readonly Consult[], ownModel: string, owner: TurnOwner, expectedEpoch: number, reading: Promise<UsageReading>,
 ): Promise<void> {
-  const [setting, agents] = await Promise.all([
+  const [setting, { agent, perModel, ownSpent }] = await Promise.all([
     $.settings.read({ key: 'advisorModel' }).catch(() => undefined),
-    $.agent.list().catch((): AgentInfo[] => []),
+    reading,
   ])
   if (expectedEpoch !== sessionEpoch || isEnding) return
   const model = advisorWireModels.get(agentId) ?? (typeof setting === 'string' ? latestOf(setting.trim()) ?? '' : '')
   const dir = typeof owner === 'string' ? owner : agentRuns.get(agentId)
   const member = memberOfAgent(agentId)?.[0] ?? agentId
-  // The agent's own usage, one entry per model (`AgentInfo.usage` from host 2.1.334 on; the declarations this plugin is
-  // type-checked against are older, hence the cast). An advisor on the member's own model id adds to the member's own
+  // The agent's own usage, one entry per model. An advisor on the member's own model id adds to the member's own
   // entry: its share is what the member's steps do not account for, known only where these hooks saw them all. Elsewhere,
   // and on a host with no `usage`, no figure of the advisor's can be read, and its calls say so. Seen
   // live: an Opus member's 41-second Opus advisor call was logged with no charge and no word of why.
-  const agent = agents.find(one => one.id === agentId)
-  const perModel = (agent as { usage?: NonNullable<Parameters<typeof advisorSpent>[0]> } | undefined)?.usage
   // Why the advisor's tokens could not be charged apart, so the export prints it rather than implying the host failed.
   const own = noteOwnModel(agentId, ownModel)
-  // Read after the host's total, so a step that ended meanwhile is taken off rather than charged as the advisor's.
-  const ownSpent = ownSpentOf(agentId)
   const gap = advisorGap(model, own, perModel !== undefined, ownSpent !== undefined)
   for (const use of consults) {
     logEvent($, dir, 'advisor', {
@@ -7578,8 +7587,9 @@ export const register: Register = on => {
         const paused = response.stopReason === 'pause_turn' ? 'paused' : undefined
         const open: Consult['open'] = response.toolUses.length ? 'tool' : paused
         const asked = consults.map((use): Consult => ({ ...use, open, stopReason: response.stopReason }))
+        const reading = readUsage($, agentId)
         // One at a time: two steps that read the same total would each charge the same tokens.
-        advising = advising.then(() => advised($, e.turnId, e.index, agentId, asked, spent?.model ?? '', owner ?? rGen, sEpoch)).catch(() => undefined)
+        advising = advising.then(() => advised($, e.turnId, e.index, agentId, asked, spent?.model ?? '', owner ?? rGen, sEpoch, reading)).catch(() => undefined)
       }
     } catch {
       // A usage failure must not change the response.
@@ -7626,7 +7636,7 @@ export const register: Register = on => {
           const agentId = e.agentId
           const ownModel = e.usage?.model ?? [...(advisorOwnModels.get(agentId) ?? [])].at(-1) ?? ''
           const finalAdvised = advising.then(() =>
-            advised($, e.turnId, 'end', agentId, [], ownModel, at, sEpoch),
+            advised($, e.turnId, 'end', agentId, [], ownModel, at, sEpoch, readUsage($, agentId)),
           ).catch(() => undefined)
           advising = finalAdvised
           await finalAdvised

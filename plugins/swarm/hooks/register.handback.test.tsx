@@ -2949,7 +2949,7 @@ const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[
       members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', ...parser, last_read_seq: 1 } },
     }),
   })
-  const now = { advisor: 'opus', model: 'claude-opus-5-6', consulted: false, read: 0, isOpen: false, beside: 0, stop: 'tool_use' }
+  const now = { advisor: 'opus', model: 'claude-opus-5-6', consulted: false, read: 0, isOpen: false, beside: 0, stop: 'tool_use', charging: Promise.resolve(), answering: Promise.resolve() }
   const advisorLines: Record<string, unknown>[] = []
   const details: string[] = []
   on('process.run', (_, e) => {
@@ -2960,9 +2960,13 @@ const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[
 
     return answer(JSON.stringify({ title: 'Demo swarm', total: 0, budget: 0, paused: false }))
   })
-  on('settings.read', () => ({ value: { advisorModel: now.advisor } }))
+  on('settings.read', async () => {
+    await now.charging
+    return { value: { advisorModel: now.advisor } }
+  })
   idleHost(on, { ...agent('a1', 'parser'), ...(usage && { usage }) })
   on('turn.step', async function* (_, e) {
+    await now.answering
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: Array.from({ length: now.beside }, () => ({ id: 'r', name: 'Read', input: { file_path: '/project/a.ts' } })), stopReason: now.stop,
       serverToolUses: now.consulted ? [{ name: 'advisor', startedAt: 0, ...(!now.isOpen && { endedAt: 1000 }) }] : [], usage: spent(now.model, 4, now.read) } as never
   })
@@ -3033,6 +3037,38 @@ test('an advisor on the member\'s own model is charged what the member\'s steps 
   total.input_tokens = 712
   await step(2)
   expect(charges()).toEqual(['advisor:700,0,0,0'])
+})
+
+test('a step the host has counted and these hooks have not is never charged as the advisor\'s, however late the charge runs', async ($, on) => {
+  const total = spent('claude-opus-5-6', 4)
+  const { now, details, clock, step } = consulting($, on, [total], {})
+  on('agent.spawn', () => ({ model: 'claude-opus-5-6', agentId: 'a1' }))
+  await settle(clock, $)
+  await $.agent.spawn({
+    tool_use_id: 'p1', prompt: 'Use the board.', description: '@parser: go', subagentType: 'swarm:worker',
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
+  })
+  await step(0)
+  // The first call's charge is held, so the second's waits in the queue behind it.
+  let release = (): void => undefined
+  now.charging = new Promise(resolve => { release = resolve })
+  now.consulted = true
+  total.input_tokens = 708
+  await step(1)
+  total.input_tokens = 1412
+  await step(2)
+  // The next step is in the host's total before it ends here.
+  now.consulted = false
+  let answer = (): void => undefined
+  now.answering = new Promise(resolve => { answer = resolve })
+  const third = step(3)
+  total.input_tokens = 9412
+  release()
+  await clock.advance(1)
+  const charges = details.filter(one => one.startsWith('advisor:'))
+  answer()
+  await third
+  expect(charges).toEqual(['advisor:700,0,0,0', 'advisor:700,0,0,0'])
 })
 
 test('CR4899284427: identical ids say the same-model limitation even when the host reported no usage at all', async ($, on) => {
