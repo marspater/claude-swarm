@@ -388,6 +388,36 @@ test('a conversation compacted once is compacted again only when it has grown 60
   expect(run.done()).toBe(2)
 })
 
+test('a compaction Swarm did not ask for is logged as the host\'s, and its own as its own', async ($, on) => {
+  const run = await floorRun($, on)
+  const hosted = () => run.stages.filter(one => one.stage === 'host')
+  await run.turn([120_000])
+  expect([run.done(), hosted().length]).toEqual([1, 0])
+  // Seen live: the user's /compact, 196k to 119k, in a run whose report said the conversation was never compacted.
+  await run.compact({ trigger: 'manual' })
+  await run.clock.advance(1)
+  expect(hosted()).toEqual([{ stage: 'host', trigger: 'manual' }])
+  await run.compact({ trigger: 'auto' })
+  await run.compact({ trigger: 'precompute' })  // prepared, and nothing replaced yet
+  await run.compact({ trigger: 'manual', agentId: 'inv1-1' })  // a member's own conversation
+  await run.clock.advance(1)
+  expect(hosted().map(one => (one as { trigger?: string }).trigger)).toEqual(['manual', 'auto'])
+})
+
+test('the event of the compaction Swarm itself asked the session for is not logged as the host\'s', async ($, on) => {
+  const run = await floorRun($, on, { direct: true })
+  run.host.during = () => run.compact({ trigger: 'plugin' })
+  await run.turn([120_000])
+  expect(run.stages.map(one => one.stage).filter(stage => stage === 'done' || stage === 'host')).toEqual(['done'])
+})
+
+test('a compaction the host skipped is not logged as one', async ($, on) => {
+  const run = await floorRun($, on, { skip: 'too short' })
+  await run.compact({ trigger: 'manual' })
+  await run.clock.advance(1)
+  expect(run.stages.filter(one => one.stage === 'host')).toEqual([])
+})
+
 test('a compaction the session\'s own call makes has the next step measure the floor', async ($, on) => {
   const run = await floorRun($, on, { direct: true })
   await run.turn([120_000])

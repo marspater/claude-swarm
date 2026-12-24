@@ -4,7 +4,7 @@ import os
 import time
 
 from .budget import (
-    LOOP_STEPS, LOOP_TOKENS, PAIR_SHARE, SPEND_FLOOR, SPEND_SHARE, budget_usage, envelope_note, heavy, spent, usage_key, usage_keys,
+    LOOP_STEPS, LOOP_TOKENS, PAIR_SHARE, SPEND_FLOOR, SPEND_SHARE, budget_usage, envelope_note, heavy, pause_remedy, spent, usage_key, usage_keys,
     used_by,
 )
 from .candidate import (
@@ -108,8 +108,8 @@ def attention(state, posts, d=None):
     for name, member in team.items():
         if member.get("paused"):
             items.append({"kind": "member_paused", "member": name, "seq": 0,
-                          "text": "@%s is paused: %s. With the user's word, raise it with member %s budget=+<tokens>, then resume %s"
-                                  % (name, member["paused"], name, name)})
+                          "text": "@%s is paused: %s. %s" % (name, member["paused"], pause_remedy(name, member)),
+                          **({"paused_by": member["paused_by"]} if member.get("paused_by") else {})})
         elif member.get("role") in {"worker", "verifier"} and member.get("id"):
             key = usage_key(member)
             mark = usage.get("marks", {}).get(key, [0, 0])  # steps and tokens when it last posted or read

@@ -3195,6 +3195,175 @@ class BoardRegressions(unittest.TestCase):
         assert "ended with 2 charge(s)" not in report, report
         assert "ended with 1 charge(s) no step of the run reported, 1,240 tokens in all" in report, report
 
+    def test_what_the_conversation_spent_before_its_run_draws_on_no_budget(self):
+        # Seen live: 322,897 tokens of planning before `bind` were charged to the run, whose budget then paused it.
+        for title, actor in (("led", "lead"), ("sessioned", "coordinator")):
+            d = run(os.path.join(self.swarm, title), "init", title, "coordinator=" + ("agent" if actor == "lead" else "session")).strip()
+            run(d, "limit", "budget=1000")
+            told = json.loads(run(d, "account", "%064x" % 1, actor, "322897", "user:20,180000,1400000,2877", "claude-sonnet-5-6", "apart=before"))
+            assert (told["total"], told["paused"], told["apart"], told["accepted"]) == (0, False, "before", 322897), told
+            retried = json.loads(run(d, "account", "%064x" % 1, actor, "322897", "user:20,180000,1400000,2877", "claude-sonnet-5-6", "apart=before"))
+            assert (retried["total"], retried["accepted"]) == (0, 322897), retried
+            run(d, "account", "%064x" % 2, actor, "300", "user:100,100,1000,0", "claude-sonnet-5-6")
+            run(d, "event", "coordinator-turn", json.dumps({"turn": "t1", "actor": actor, "wake": "user", "outcome": "decided", "charged": 300}))
+            run(d, "account", "%064x" % 3, actor, "200", "user:100,100,0,0", "claude-sonnet-5-6")
+            state = saved(d)
+            assert state["usage"]["tokens"] == {actor: 500}, state["usage"]
+            assert state["usage"]["apart"]["before"]["tokens"] == {actor: 322897}, state["usage"]
+            assert not state.get("paused") and "last_step_at" not in state["members"].get("lead", {}), state
+            assert [e.get("apart") for e in board_events(d) if e["kind"] == "step"] == ["before", None, None]
+            report = exported(d)
+            for part in ("- The user's conversation (@%s) spent 322,897 before the run, 300 starting it, 200 during it; 322,897 of it outside the budget." % actor,
+                         "Before the run: @%s spent 322,897 tokens in the turn that made it, before its `init`. They are outside the budget and in no row above." % actor,
+                         "Tokens: 500 in all of a 1,000 budget", "Outside the budget: 322,897 of @%s's." % actor):
+                assert part in report, (part, report)
+            assert "most of it on `user` wakes" not in report and "no step of the run reported" not in report, report
+            row = next(one for one in json.loads(run(self.swarm, "stats", "--json"))["runs"] if one["tokens"] == 500)
+            assert row["context_ledger"] == [] or row["context_ledger"][0]["charged"] == 500, row["context_ledger"]
+        run(d, "member", "w", "id=agent-w")
+        key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
+        assert engine.board(d, "account", "%064x" % 9, key, "10", "start:10,0,0,0", "m", "apart=before")[0] != 0  # a member starts in the run
+
+    def test_with_an_agent_coordinating_only_the_leader_is_counted_apart_after_landing(self):
+        state = {"policy": {"coordinator": "agent"}, "members": {"coordinator": {"role": "coordinator", "last_read_seq": 0}}}
+        with engine.patched("table_of", lambda d: {"accepted": True, "landed": "c"}), \
+                engine.patched("load", lambda d, repair: (state, [])), engine.patched("attention", lambda *a: {"resting": True}):
+            from board import commands  # late, as the module is
+            assert [commands.owes_only_close("d", state, who) for who in ("lead", "coordinator", "f" * 64)] == [True, False, False]
+
+    def test_the_log_of_a_run_that_counted_nothing_apart_still_splits_the_leaders_line(self):
+        # The run this was found in: nine requests before `bind` in the first turn's end, and a status question after the
+        # commit, all of it "on `user` wakes".
+        def step(charged, **more):
+            return {"kind": "step", "actor": "lead", "charged": charged, "wake": "user", "time": "", **more}
+        log = [step(80), step(340, end=True), {"kind": "coordinator-turn", "time": ""}, step(120),
+               {"kind": "command", "tool": "verify", "command": "commit", "time": ""}, step(210), {**step(5), "actor": "coordinator"}]
+        from board import metrics
+        assert metrics.conversation_phases(log, "lead", True) == {"before": 340, "starting": 80, "during": 120, "landed": 210}
+        assert metrics.conversation_phases(log, "lead", False)["during"] == 330
+        # Beside a coordinator's agent, whose turn may end first, the leader's own turn ends the start.
+        log[1:1] = [{"kind": "coordinator-turn", "actor": "coordinator", "time": ""}, step(7)]
+        assert metrics.conversation_phases(log, "lead", True)["starting"] == 87
+
+    def test_the_board_states_the_budget_in_force_and_keeps_it_when_the_team_grows(self):
+        # Seen live: the leader told the user "default 3M" of a run the board had set to 2,580,000.
+        d = os.path.join(self.swarm, "said")
+        out = subprocess.run([sys.executable, "-B", engine.BOARD, d, "init", "Said"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        d = out.stdout.strip()
+        assert "budget: 3,000,000 tokens for now." in out.stderr and "quote no figure as final" in out.stderr, out.stderr
+        enroll(d, "notify owns=a", "v role=verifier")
+        run(d, "member", "wiring", "profile=investigator", "writes=0")
+        assert "budget: 2,580,000 tokens for now." in run(d, "dispatch")
+        run(d, "member", "notify", "id=n-1")
+        assert "budget: 2,580,000 tokens, fixed when the first member started. Only the user raises it" in run(d, "status")
+        # Added after the start: the total stands, the member has a share, and the answer says what the team now needs.
+        grown = run(d, "member", "briefing", "owns=b")
+        assert "This team is now estimated at 3,460,000" in grown and "limit --raise budget=<tokens>" in grown, grown
+        state = saved(d)
+        assert (state["limits"]["budget"], state["members"]["briefing"]["alloc"]) == ("2580000", 700000), state
+        assert "estimated" not in run(d, "member", "briefing", "size=m")  # said once, not at every change
+        run(d, "limit", "--raise", "budget=5000000")
+        assert "budget: 5,000,000 tokens, as the user set it" in run(d, "status")
+        assert "estimated" not in run(d, "member", "last", "owns=c")
+
+    def test_a_compaction_swarm_did_not_ask_for_is_reported(self):
+        # Seen live: "The conversation was never compacted" of a run whose user ran /compact, 195,698 to 119,361.
+        d = run(os.path.join(self.swarm, "host"), "init", "Host", "coordinator=agent").strip()
+
+        def held(n, tokens, actor="lead"):
+            run(d, "account", "%064x" % n, actor, "10", "user:10,0,0,0,%d" % tokens, "m")
+        held(1, 195_698)
+        held(2, 150_000)  # another model's count of the same text, no compaction
+        assert "## Compaction" not in exported(d)
+        run(d, "event", "compaction", json.dumps({"stage": "not-owed", "why": "an agent coordinates the run"}))
+        held(3, 99_000)
+        report = exported(d)
+        assert "seen in its size: 150,000 to 99,000 tokens between two steps" in report, report
+        assert "The user's conversation was compacted 1 time(s): 0 by Swarm, 1 by the user or the host; 0 attempt(s) of Swarm's failed." in report, report
+        assert "Peak context of the user's conversation: 195,698 tokens." in report, report
+        # One the host raised its event for is that line, and not counted again from the size after it.
+        run(d, "event", "compaction", json.dumps({"stage": "host", "trigger": "manual", "before": 99_000, "after": 40_000}))
+        held(4, 41_000)
+        report = exported(d)
+        assert "host (manual, 99,000 to 40,000 tokens)" in report and "compacted 2 time(s): 0 by Swarm, 2 by" in report, report
+        assert report.index("not-owed") < report.index("seen in its size") < report.index("host (manual"), report
+        # A coordinator's agent that starts anew, or another conversation that takes the run over, compacted nothing.
+        held(5, 80_000, "coordinator")
+        held(6, 20_000, "coordinator")
+        run(d, "bind", "a" * 64)
+        held(7, 9_000)
+        assert "compacted 2 time(s)" in exported(d)
+
+    def test_usage_names_a_turn_with_no_trigger_and_counts_the_turns_that_did_nothing(self):
+        d = run(os.path.join(self.swarm, "noop"), "init", "Noop", "coordinator=agent").strip()
+        run(d, "member", "w", "id=agent-w")
+        key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
+        for n, (actor, wake) in enumerate((("coordinator", "wake"), ("coordinator", "unread"), ("lead", "user"), (key, "wake"))):
+            run(d, "account", "%064x" % n, actor, "100", wake + ":100,0,0,0", "m")
+        turn = {"turn": "t", "outcome": "noop", "charged": 100}
+        for more in ({"wake": "wake"}, {"wake": "unread"}, {"wake": "unread"}, {"wake": "user"}, {"wake": "unread", "outcome": "decided"}):
+            run(d, "event", "coordinator-turn", json.dumps({**turn, **more}))
+        run(d, "event", "transition", json.dumps({"what": "closed"}))
+        run(d, "event", "coordinator-turn", json.dumps({**turn, "wake": "user"}))  # the run was over
+        report = exported(d)
+        for part in ("| @coordinator | coordinator | (no trigger recorded) | 1 | 100 | 0 | 0 | 0 | 100 | 1 (100) |",
+                     "| @coordinator | coordinator | unread | 1 | 100 | 0 | 0 | 0 | 100 | 2 (200) |",
+                     "| @lead | leader | user | 1 | 100 | 0 | 0 | 0 | 100 | 1 (100) |",
+                     "| @w | worker | wake | 1 | 100 | 0 | 0 | 0 | 100 | - |",  # a member woken by a post is woken by just that
+                     "No-op turns: 4 coordinating turn(s) decided and relayed nothing, 400 tokens in all."):
+            assert part in report, (part, report)
+
+    def test_an_advisor_call_that_shared_its_response_is_no_failure(self):
+        # Seen live: two calls made beside another tool, for which no advisor ran, were counted as the host's failures.
+        d = self.init_run()
+        run(d, "member", "w", "id=agent-w")
+        key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
+        for fields in ({"unanswered": "tool"}, {"unanswered": "paused"}, {"error": "the response ended before the advisor answered"},
+                       {"error": "the response ended (max_tokens) before the advisor answered"}, {"seconds": 40}):
+            run(d, "event", "advisor", json.dumps({"member": "w", "model": "opus-x", **fields}))
+        run(d, "account", "%064x" % 1, key, "300", "start:300,0,0,0", "m")
+        run(d, "account", "%064x" % 2, key, "100", "advisor:100,0,0,0", "opus-x")
+        report = exported(d)
+        for part in ("| Member | Calls | Seconds | Failed | Not answered |", "| @w | 5 | 40 | 1 | 3 | opus-x | 100 | 0 | 100 |",
+                     "- 1 call(s) by @w were made in the same response as another tool",
+                     "- 1 call(s) by @w were still open when the host paused the response",
+                     "- 1 call(s) by @w got no answer before their response ended",
+                     "- The advisor: 100 of 400 tokens (25%), for 1 answered call(s)."):
+            assert part in report, (part, report)
+
+    def test_a_member_past_its_advisor_calls_is_paused_and_a_raise_frees_it(self):
+        d = self.init_run()
+        for wrong in ("0", "two", "-1"):
+            run(d, "limit", "advisor_calls=" + wrong, ok=False)
+        run(d, "limit", "advisor_calls=2")
+        run(d, "member", "w", "budget=1000")
+        run(d, "started", "w", "agent-w", "")
+        assert saved(d)["members"]["w"]["advisor_calls"] == 2
+        key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
+
+        def consulted(n):
+            return json.loads(run(d, "account", "%064x" % n, key, "10", "advisor:10,0,0,0", "m")).get("member_paused")
+        assert [consulted(1), consulted(2), consulted(3)] == [None, None, "w"]
+        member = saved(d)["members"]["w"]
+        assert (member["paused"], member["paused_by"]) == ("limit of 2 advisor call(s) passed", "advisor"), member
+        item = next(one for one in json.loads(run(d, "attention", "--json"))["items"] if one["kind"] == "member_paused")
+        assert "limit advisor_calls=<count>" in item["text"] and "budget=" not in item["text"], item
+        assert item["paused_by"] == "advisor", item
+        code, _, err = engine.board(d, "resume", "w")
+        assert code and "has had 3 advisor answers, over the 2 each member may have" in err, err
+        run(d, "limit", "advisor_calls=3")
+        run(d, "resume", "w")
+        member = saved(d)["members"]["w"]
+        assert "paused" not in member and "paused_by" not in member, member
+        assert member["advisor_calls"] == 2  # the cap its requests carry stays: another would rewrite its cache
+        # Its token budget pauses it as before, and says so.
+        assert json.loads(run(d, "account", "%064x" % 4, key, "980", "start:980,0,0,0", "m"))["member_paused"] == "w"
+        assert "paused_by" not in saved(d)["members"]["w"]
+        run(d, "limit", "advisor_calls=")
+        run(d, "member", "x")
+        run(d, "started", "x", "agent-x", "")
+        assert "advisor_calls" not in saved(d)["members"]["x"]
+
     def test_an_end_charge_takes_a_tools_detail_with_the_mark_after_it(self):
         # The retried end report the hooks send carries both: the tools detail, then `end=1` last.
         d = self.init_run()
@@ -3259,9 +3428,9 @@ class BoardRegressions(unittest.TestCase):
         report = exported(d)
         for part in ("`wake` member=w, trigger=post, source=#3, extra=1", "`rate-limit` window=5h", "`api-failure` member=w, class=overloaded",
                      "## Compaction", "Peak coordinator context: 180,000 tokens.", "failed: stopped for this session (route: command)",
-                     "The conversation was never compacted; 1 attempt(s) failed.",
+                     "No compaction of the user's conversation was seen; 1 attempt(s) of Swarm's failed.",
                      "## Refusals", "| @w | Bash | 2 | no commits here |", "| @w | Agent | 1 | limit |",
-                     "charge not reported by the host", "| @w | 2 | 5 | 0 | m |",
+                     "charge not reported by the host", "| @w | 2 | 5 | 0 | 0 | m |",
                      "- 1 call(s) by @w carry no usage: the host reported none for them",
                      # and the one that says the advisor answered on the member's own model names that
                      "- 1 call(s) by @w carry no charge of their own: the advisor answered on m"):
@@ -3274,7 +3443,7 @@ class BoardRegressions(unittest.TestCase):
         assert "## Compaction" not in text and "## Refusals" not in text
         run(d, "event", "compaction", json.dumps({"stage": "done"}))
         with open(run(d, "export").strip(), encoding="utf-8") as f:
-            assert "The conversation was compacted (1 done); 1 attempt(s) failed." in f.read()
+            assert "The user's conversation was compacted 1 time(s): 1 by Swarm, 0 by the user or the host; 1 attempt(s) of Swarm's failed." in f.read()
 
     def test_an_advisor_on_the_members_own_model_says_why_it_carries_no_charge(self):
         # Seen live: an Opus member's 109-second Opus advisor call exported as "0 | 0 | charge not reported by the
@@ -3287,7 +3456,7 @@ class BoardRegressions(unittest.TestCase):
         run(d, "event", "advisor", json.dumps({"member": "w", "model": "claude-opus-5-6", "seconds": 108.6,
                                                "reason": "same model as the member"}))
         report = exported(d)
-        assert "| @w | 1 | 109 | 0 | claude-opus-5-6 | - | - | counted in its own model's total |" in report, report
+        assert "| @w | 1 | 109 | 0 | 0 | claude-opus-5-6 | - | - | counted in its own model's total |" in report, report
         assert "- 1 call(s) by @w carry no charge of their own: the advisor answered on claude-opus-5-6, the model" in report, report
         assert "the advisorModel setting" in report, report
         assert "charge not reported by the host" not in report, report
@@ -3308,7 +3477,7 @@ class BoardRegressions(unittest.TestCase):
             run(other, "account", "%064x" % 1, key, "500", "start:10,400,900,0", "claude-opus-5-6")
             run(other, "event", "advisor", json.dumps(dict(fields, member="w")))
             text = exported(other)
-            assert "| @w | 1 | 41 | 0 | %s | - | - | %s |" % (fields["model"], cell) in text, (fields, text)
+            assert "| @w | 1 | 41 | 0 | 0 | %s | - | - | %s |" % (fields["model"], cell) in text, (fields, text)
             assert said in text, (fields, text)
             assert action in text, (fields, text)
         # A saved line whose model is no string raises nothing, which would take every later export of the run with it.
@@ -3907,7 +4076,7 @@ class BoardRegressions(unittest.TestCase):
         assert saved(d)["usage"]["tokens"][key] == 136140  # the advisor's tokens are the run's: the budget reads them
         report = exported(d)
         for part in ("| @coordinator | coordinator | claude-opus-5-6 |", "## Models", "| @w | claude-fable-5-2 | 1 |",
-                     "## Advisor", "| @w | 3 | 198 | 1 | claude-fable-5-2 | 117,096 | 18,544 | 135,640 |",
+                     "## Advisor", "| @w | 3 | 198 | 1 | 0 | claude-fable-5-2 | 117,096 | 18,544 | 135,640 |",
                      "| @w | worker | advisor | 1 | 117,096 | 0 | 0 | 18,544 | 135,640 |",
                      "| @coordinator | coordinator | user | 1 | 100 | 700 | 1,000 | 0 | 900 |",
                      "## Timeline", "`post` seq=1, sender=coordinator", "holds 3 step charge(s)"):
@@ -3915,7 +4084,7 @@ class BoardRegressions(unittest.TestCase):
         # A member that restarts on a new address keeps its advisor's tokens in the summary: they are read by name.
         run(d, "member", "w", "id=agent-w2")
         with open(run(d, "export").strip(), encoding="utf-8") as f:
-            assert "| @w | 3 | 198 | 1 | claude-fable-5-2 | 117,096 | 18,544 | 135,640 |" in f.read()
+            assert "| @w | 3 | 198 | 1 | 0 | claude-fable-5-2 | 117,096 | 18,544 | 135,640 |" in f.read()
 
     def test_a_partial_pass_clears_rework_only_for_its_workers(self):
         members = {"coordinator": {"role": "coordinator"}, "a": {"role": "worker"}, "b": {"role": "worker"}, "v": {"role": "verifier"}}
@@ -11409,6 +11578,31 @@ class M4BoardTests(unittest.TestCase):
         verified(d, self.project, "test", cand, "v")
         run(d, "verdict", "v", stdin=json.dumps({"outcome": "pass", "candidate": cand, "rejects": [], "findings": [], "rulings": {}}))
         return cand
+
+    def test_what_the_conversation_spends_once_only_the_close_is_owed_is_counted_apart(self):
+        # Seen live: 218,731 tokens of a status question and unrelated cleanup, after the commit landed.
+        d, _ = self._git_init("detached_checks=off")
+        enroll(d, "w", "v role=verifier")
+        run(d, "member", "v", "id=v-1")
+
+        def charged(n, actor="coordinator"):
+            return json.loads(run(d, "account", "%064x" % n, actor, "100", "user:100,0,0,0", "m")).get("apart")
+        cand = self._land_shared(d, "w", 1)
+        assert charged(1) is None
+        verified(d, self.project, "accept", cand)
+        assert charged(2) is None  # accepted, its commit still to make
+        verified(d, self.project, "commit", cand, "-m", "land")
+        run(d, "read", "coordinator")
+        assert charged(3) == "landed"
+        assert charged(4, hashlib.sha256(b"swarm-agent:v-1").hexdigest()) is None  # a member's turn is the run's
+        run(d, "post", "coordinator", "--ask", "@w One more case, please")
+        assert charged(5) is None  # a follow-up is work of the run's again
+        usage = saved(d)["usage"]
+        assert (usage["tokens"]["coordinator"], usage["apart"]["landed"]["tokens"]) == (300, {"coordinator": 100}), usage
+        report = exported(d)
+        assert "After it landed: @coordinator spent 100 tokens while the run waited only for its close." in report, report
+        assert "100 after it landed" in report.split("- The user's conversation", 1)[1].split("\n", 1)[0] or \
+            "200 after it landed" in report, report
 
     def test_pass_under_a_milestone_narrowed_accept_wakes_the_coordinator(self):
         self._git_init()

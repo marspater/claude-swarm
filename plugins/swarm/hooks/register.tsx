@@ -5,10 +5,10 @@ import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Reg
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
 import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
-import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
+import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, UNKNOWN_READ, acceptPolicy, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isPdf, isWindingDown, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, UNKNOWN_READ, acceptPolicy, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isPdf, isWindingDown, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type HolderSpot, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -1026,8 +1026,13 @@ let memberPausesOwed: { name: string; read: number }[] = []
 // Each read of the owned roster, numbered as it begins.
 let rosterReads = 0
 let memberPausesTold = new Set<string>()
-const memberPauseNotice = (name: string) =>
-  `@${name} has spent its own token budget and is paused: its tool calls are refused. With the user's word, raise its budget with the board's member ${name} budget=+<tokens> and then run resume ${name}, or replace it.`
+const memberPauseNotice = (name: string) => memberNamed(ownedRoster?.members ?? {}, name)?.paused_by === 'advisor'
+  ? `@${name} passed the run's limit on advisor calls and is paused: its tool calls are refused. Raise it with the board's limit advisor_calls=<count>, or lift it with limit advisor_calls=, and then run resume ${name}, or replace it.`
+  : `@${name} has spent its own token budget and is paused: its tool calls are refused. With the user's word, raise its budget with the board's member ${name} budget=+<tokens> and then run resume ${name}, or replace it.`
+/** What lifts a member's own pause, before the `resume` that ends it. */
+const pauseRemedy = (name: string, member: Roster[string] | undefined): string => member?.paused_by === 'advisor'
+  ? "Raise or lift the run's limit on advisor calls (the board's limit advisor_calls=<count>)"
+  : `With the user's word, raise its budget (the board's member ${name} budget=+<tokens>)`
 let budgetPauseNotifiedFor = ''
 let pausing = 0
 let pauseQuiet = 0
@@ -3890,9 +3895,10 @@ const runCompact = (dir: string, title: string) =>
 const rereadSkill = (root: string): string =>
   ` Then Read ${root}/skills/swarm/SKILL.md again before the next step whose rules are no longer in view.`
 let compactedAt = -1
-// The run's compaction in its debug log, by stage: not-owed (with the reason), owed, done, skipped, failed.
+// The run's compaction in its debug log, by stage: not-owed (with the reason), owed, done, skipped, failed, and host:
+// one of this conversation that Swarm did not ask for, the user's /compact or the host's own.
 const COMPACTION = 'compaction'
-const Stage = { notOwed: 'not-owed', owed: 'owed', done: 'done', skipped: 'skipped', failed: 'failed' } as const
+const Stage = { notOwed: 'not-owed', owed: 'owed', done: 'done', skipped: 'skipped', failed: 'failed', host: 'host' } as const
 type Stage = (typeof Stage)[keyof typeof Stage]
 // Where a compaction was asked: the session's own call, or the /compact command queued for the idle session.
 const Route = { session: 'session', command: 'command' } as const
@@ -3901,7 +3907,7 @@ type Route = (typeof Route)[keyof typeof Route]
 // session; `temporary` (no event by the time limit, or a coordinator turn running) is asked once more after a pause.
 const Failure = { unsupported: 'unsupported', temporary: 'temporary' } as const
 type Failure = (typeof Failure)[keyof typeof Failure]
-type CompactionLine = { readonly stage: Stage; readonly why?: string; readonly held?: number; readonly least?: number; readonly floor?: number; readonly route?: Route; readonly failure?: Failure; readonly stopped?: boolean; readonly milestone?: string }
+type CompactionLine = { readonly stage: Stage; readonly why?: string; readonly held?: number; readonly least?: number; readonly floor?: number; readonly route?: Route; readonly failure?: Failure; readonly stopped?: boolean; readonly milestone?: string; readonly trigger?: string; readonly before?: number; readonly after?: number }
 // The last decision logged, so a reason asked many times a minute is one line. Cleared by each outcome and by a new
 // run: the next decision after either is news even when it repeats the one before.
 let compactionDecision = ''
@@ -4719,6 +4725,13 @@ function noteOwnModel(agentId: string, model: string): Set<string> {
   return seen
 }
 let advising: Promise<unknown> = Promise.resolve()
+/** One advisor call of a member's response; `open` says why no advisor ran in it, when the response ended before an answer. */
+interface Consult { readonly startedAt: number; readonly endedAt?: number; readonly open?: 'tool' | 'paused'; readonly stopReason?: string | null }
+/** How an advisor call ended, for its line in the debug log: answered in so many seconds, left open (`unanswered`), or cut off. */
+function advisorOutcome(use: Consult): Readonly<Record<string, unknown>> {
+  if (use.endedAt !== undefined) return { seconds: Math.round((use.endedAt - use.startedAt) / 100) / 10 }
+  return use.open ? { unanswered: use.open } : { error: `the response ended (${use.stopReason ?? 'cut off'}) before the advisor answered` }
+}
 /**
  * A member's advisor calls, put in the debug log and charged to the run. The advisor answers on its own model inside
  * the member's step, whose usage holds the member's tokens alone, so the advisor's are read off the agent's own
@@ -4728,7 +4741,7 @@ let advising: Promise<unknown> = Promise.resolve()
  */
 async function advised(
   $: EngineInterface, turnId: string, index: string | number, agentId: string,
-  consults: readonly { startedAt: number; endedAt?: number }[], ownModel: string, owner: TurnOwner, expectedEpoch: number,
+  consults: readonly Consult[], ownModel: string, owner: TurnOwner, expectedEpoch: number,
 ): Promise<void> {
   const [setting, agents] = await Promise.all([
     $.settings.read({ key: 'advisorModel' }).catch(() => undefined),
@@ -4750,7 +4763,7 @@ async function advised(
   for (const use of consults) {
     logEvent($, dir, 'advisor', {
       member, model,
-      ...(use.endedAt === undefined ? { error: 'the response ended before the advisor answered' } : { seconds: Math.round((use.endedAt - use.startedAt) / 100) / 10 }),
+      ...advisorOutcome(use),
       ...(gap?.noFigure && { usage: 'not reported' }),
       ...(gap !== undefined && { reason: gap.reason }),
     })
@@ -4791,7 +4804,7 @@ function haltForMilestone(dir: string, milestone: string, standing: { paused?: s
   appliedRev = ++rosterRev
   halted = { dir, why: `paused (${standing?.paused ?? `milestone ${milestone} budget spent`})` }
 }
-type AccountEntry = { title: string; total: number; budget: number; paused: boolean; member_paused?: unknown; milestone_paused?: unknown; accepted?: unknown }
+type AccountEntry = { title: string; total: number; budget: number; paused: boolean; member_paused?: unknown; milestone_paused?: unknown; accepted?: unknown; apart?: unknown }
 /** board.py account's answer, or undefined when it printed no JSON object. */
 function parsedEntry(stdout: string): AccountEntry | undefined {
   try {
@@ -4820,6 +4833,11 @@ async function chargedActor(charged: ReturnType<typeof chargedRun>, address: str
 }
 // A usage detail's figures before the context held, which an agent that lost the role leaves out: it is not its successor's.
 const SPENT_FIELDS = 4
+// The last word of a report that is no step of the run: a turn's end, and what a turn spent before it bound the run
+// (board/budget.py END_CHARGE, BEFORE_CHARGE).
+const END_MARK = 'end=1'
+const BEFORE_MARK = 'apart=before'
+const REPORT_MARKS: ReadonlyMap<number, typeof END_MARK | typeof BEFORE_MARK> = new Map([[END, END_MARK], [BEFORE, BEFORE_MARK]])
 
 // Charges `amount` tokens to the actor's run under `report`, a name the board records once: a model step
 // (`<turn>:<index>`) as it answers, and a turn's end (`<turn>`) for what no step reported. False when the board
@@ -4838,7 +4856,7 @@ async function account(
   wakeAs = '',
   advisorHistory: string[] = [],
   tools = '',
-  end = false,
+  mark: '' | typeof END_MARK | typeof BEFORE_MARK = '',
 ): Promise<number | false | undefined> {
   const at = typeof owner === 'string' ? owner : undefined
   const isCurrent = () => expectedEpoch === sessionEpoch && !isEnding && (at !== undefined || owner === generation)
@@ -4889,15 +4907,16 @@ async function account(
   // The model is a label on the charge: one the board would refuse is left off, never the reason the charge fails.
   const label = /^[A-Za-z0-9._:@/[\]-]{1,100}$/.test(model) ? [model] : []
   if (label.length && advisorHistory.length > 1) label.push(advisorHistory.join(','))
-  // A turn's end is marked as that, so the board can say what the turn's steps did not report: the planning done
-  // before the run was bound lands there, and no step's amount names it.
-  const result = await boardCommand($, dir, ['account', turn, actor, String(amount), ...(detail ? [`${wake}:${lostRole(charged, [address]) ? detail.split(',').slice(0, SPENT_FIELDS).join(',') : detail}`, ...label, ...(tools ? [tools] : [])] : []), ...(end ? ['end=1'] : [])])
+  // A turn's end is marked as that, so the board can say what the turn's steps did not report; what the turn spent before
+  // the run was bound carries a mark of its own, and the board keeps it out of the budget.
+  const result = await boardCommand($, dir, ['account', turn, actor, String(amount), ...(detail ? [`${wake}:${lostRole(charged, [address]) ? detail.split(',').slice(0, SPENT_FIELDS).join(',') : detail}`, ...label, ...(tools ? [tools] : [])] : []), ...(mark ? [mark] : [])])
   if (result.exitCode !== 0 || result.stdout.trim() === '') return false
   if (expectedEpoch !== sessionEpoch || isEnding) return amount
   // The board took the charge (exit 0): an answer it printed malformed is charged in full, never retried as a failure.
   const entry = parsedEntry(result.stdout)
   if (!entry) return amount
   const accepted = typeof entry.accepted === 'number' && Number.isFinite(entry.accepted) ? entry.accepted : amount
+  if (entry.apart) stepped.tookOutside(turnId, accepted)
   const pausedName = typeof entry.member_paused === 'string' ? entry.member_paused : ''
   const milestoneName = typeof entry.milestone_paused === 'string' ? entry.milestone_paused : ''
   // The answer is as old as the charge. The user may have raised the budget and resumed since: a pause the roster no
@@ -4975,7 +4994,7 @@ async function account(
 // A pause is no retirement: what the member found so far is paid for, so its last report carries it. That report is
 // never refused (see the tool.call guard), or the host asks for it again and again at the member's full context.
 const HAND_BACK = 'Make no other tool call but one: if your findings are not on the board yet, put them there now, which is taken while the run is paused: use the board\'s post action, asking nothing (ask false; --no-ask in a board command), with handback true (--handback in a board command) and a text that mentions @coordinator (everything you have found so far, what you covered, what you did not). Use ready instead only if the whole assignment is done. Then end your turn now with your final report (SubagentHandback, if you were told to use it).'
-const MEMBER_PAUSED = `This Swarm member has spent its own token budget, so this tool call was not run. ${HAND_BACK} The coordinator decides whether you go on.`
+const MEMBER_PAUSED = `This Swarm member has spent its own token budget or passed its limit on advisor calls, so this tool call was not run. ${HAND_BACK} The coordinator decides whether you go on.`
 /** The refusal the roster alone settles, with no lookup that can fail: a retired member, or one paused on its own budget. */
 function stoppedMember(agentId: string, reporting = false): string | undefined {
   const address = teammates.get(agentId)
@@ -5254,7 +5273,8 @@ function noteTurnCall(name: string): void {
 
 /**
  * The coordinator's turn, once its charges are on the board, as one `coordinator-turn` event: what woke it (`wake`,
- * `source`), the tokens the board took for it (`charged`, its ledger entry's acknowledged total) and what it did
+ * `source`), the tokens the run was charged for it (`charged`: what the board took, less what it counted apart), whose
+ * turn it was (`actor`, the leader's own beside a coordinator's agent) and what it did
  * (`outcome`, read off the names of the calls that ran: turns.ts). Logged in the run the turn was charged to, else the
  * one this conversation drives, so a turn outside an owned, open run logs nothing. A turn this module did not see
  * start (a reload mid-turn) is not logged, nor is an end reported twice: `takeCoordinatorTurn` hands the record out
@@ -5274,8 +5294,10 @@ async function logCoordinatorTurn($: EngineInterface, ended: NonNullable<typeof 
   const dir = typeof owner === 'string' ? owner : await read($, run)
   // A /clear while the run was read: the run read is the new session's, and the turn is not its.
   if (epoch !== sessionEpoch || isEnding) return
+  const spent = stepped.of(turnId)
   logEvent($, dir, 'coordinator-turn', {
-    turn: turnId, wake: ended.wake, source: ended.source, charged: stepped.of(turnId)?.charged ?? 0,
+    turn: turnId, actor: ended.agentId === undefined && isAgentLed(ownedRoster) ? LEAD : COORDINATOR,
+    wake: ended.wake, source: ended.source, charged: (spent?.charged ?? 0) - (spent?.outside ?? 0),
     outcome: turnOutcome(ended.calls.keys()), actions: turnActions(ended.calls),
   })
 }
@@ -6661,6 +6683,7 @@ export const register: Register = on => {
     const maxEffort = state.limits?.max_effort
     let name = 'coordinator'
     let kind = 'coordinator'
+    let caller: Roster[string] | undefined
     if (id) {
       const memberById = (address?: string) => Object.entries(state.members).find(([, member]) =>
         member.id && (member.id === id || member.id === address))
@@ -6676,6 +6699,7 @@ export const register: Register = on => {
       }
       // Before the host publishes an address, use no name or type exception.
       if (member) memberMessages.add(JSON.stringify([dir, id]))
+      caller = member?.[1]
       name = member?.[0] ?? ''
       kind = member ? member[1].profile || member[1].role || 'worker' : ''
     }
@@ -6698,7 +6722,7 @@ export const register: Register = on => {
         const families = advisorFamilies.get(id) ?? new Set<string>()
         families.add(familyOf(model))
         advisorFamilies.set(id, families)
-      }))
+      }, id ? advisorCap(caller, state.limits) : undefined))
   }).catch((_, e, next) => next.called ? next(e) : { deny: 'Swarm could not apply the run’s advisor limits to this model request.' })
 
   // A refused start is in the run's debug log, as a refused tool call is.
@@ -6871,7 +6895,7 @@ export const register: Register = on => {
         }
         if (entry?.paused || resumed?.paused) {
           const pausedReason = entry?.paused || resumed?.paused
-          return { deny: `@${memberName} is paused (${pausedReason}). So it is not resumed. With the user's word, raise its budget (the board's member ${memberName} budget=+<tokens>) and run resume ${memberName}: the board then wakes it itself.` }
+          return { deny: `@${memberName} is paused (${pausedReason}). So it is not resumed. ${pauseRemedy(memberName, entry?.paused ? entry : resumed)} and run resume ${memberName}: the board then wakes it itself.` }
         }
         const kind = targetEntry.profile || targetEntry.role || 'worker'
         const rawModel = targetEntry.model === 'inherit' ? e.parentModel : (latestOf(targetEntry.model) ?? targetEntry.model) || DEFAULT_MODEL[kind] || ''
@@ -6953,7 +6977,7 @@ export const register: Register = on => {
       }
       // Its every tool call would be refused: the start would buy one turn that ends at once.
       if (member.paused) {
-        return { deny: `@${named} is paused (${member.paused}). So it is not started. With the user's word, raise its budget (the board's member ${named} budget=+<tokens>) and run resume ${named}, then start it.` }
+        return { deny: `@${named} is paused (${member.paused}). So it is not started. ${pauseRemedy(named, member)} and run resume ${named}, then start it.` }
       }
       if (member.milestone_held === '1') {
         return { deny: `@${named} belongs to milestone ${member.milestone}, which has not started: it starts with that milestone, after the current one lands. Start a member of the current milestone instead.` }
@@ -7143,8 +7167,10 @@ export const register: Register = on => {
   })
 
   // How a compaction the /compact command asked for ended (see `compactByCommand`); any other passes as it is.
-  on('session.compact', async (_, e, next) => {
+  on('session.compact', async ($, e, next) => {
     const sEpoch = sessionEpoch
+    // Read before the compaction: afterwards an ask of Swarm's own may be settled already.
+    const isOwn = e.trigger === 'plugin' && owedCompaction?.isAsked === true
     // The coordinator's own conversation compacted: the reference texts were part of what the summary replaced, so each
     // phase is owed its reference again — marked told, the next wake of that phase would tell it not to read the file.
     // Only a compaction that happened says that: one the host skipped, or one that failed, left the references in the
@@ -7162,6 +7188,9 @@ export const register: Register = on => {
     if (!watched || e.agentId !== undefined || e.trigger === 'auto' || e.trigger === 'precompute') {
       const result = await next(e)
       summarised(result)
+      if (e.agentId === undefined && e.trigger !== 'precompute' && !isOwn && result.skip === undefined && sEpoch === sessionEpoch) {
+        logCompaction($, await read($, run).catch(() => ''), { stage: Stage.host, trigger: e.trigger, before: result.tokensBefore, after: result.tokensAfter })
+      }
       return result
     }
     watched.started = true
@@ -7261,7 +7290,7 @@ export const register: Register = on => {
         const toolsArg = takeActorTools(e.agentId ?? 'coordinator')
         if (toolsArg) stepTools.set(stepKey, toolsArg)
         stepped.named(turn, e.index, spent.model)
-        // The turn's end waits for this charge. Planning steps that begin before a run is bound fall to that end.
+        // The turn's end waits for this charge, and settles the planning steps that answered before a run was bound.
         turn.landing = turn.landing
           .then(() => at === undefined ? undefined : account($, e.turnId, stepKey, e.agentId, delta, at, sEpoch,
             // A member's step also says what context it read: the board keeps it, to refuse a wake that would only pay for it again.
@@ -7271,16 +7300,18 @@ export const register: Register = on => {
           .then(landed => {
             if (sEpoch === sessionEpoch && !isEnding && landed !== false) {
               stepTools.delete(stepKey)
-              stepped.landed(turn, landed ?? 0, e.index)
+              stepped.landed(turn, landed ?? 0, e.index, at === undefined)
             }
           })
-        if (snapshot && !snapshot.isClosed && at === snapshot.dir && windingDown !== snapshot.dir && isWindingDown(tokensUsed(snapshot.tokens) + delta, boundOf(snapshot))) {
+        // This conversation's steps draw on no budget once the run waits only for its close.
+        const isApart = e.agentId === undefined && snapshot?.isResting === true
+        if (snapshot && !isApart && !snapshot.isClosed && at === snapshot.dir && windingDown !== snapshot.dir && isWindingDown(tokensUsed(snapshot.tokens) + delta, boundOf(snapshot))) {
           windingDown = snapshot.dir
           windBudget = boundOf(snapshot)
           windTold.clear()
           notesOwed.push(`The run has spent 80% of its token budget of ${compact(boundOf(snapshot))}${snapshot.budgetEnvelope ? ' (the user\'s envelope)' : ''} and pauses at 100%. Its members are being told to post what they have. Decide now what the rest is worth: narrow the remaining work, or ask the user about the budget before the pause.`)
         }
-        if (snapshot && !snapshot.isClosed && at === snapshot.dir && snapshot.budget > 0 && tokensUsed(snapshot.tokens) + delta >= boundOf(snapshot) && !halted) {
+        if (snapshot && !isApart && !snapshot.isClosed && at === snapshot.dir && snapshot.budget > 0 && tokensUsed(snapshot.tokens) + delta >= boundOf(snapshot) && !halted) {
           appliedRev = ++rosterRev
           halted = { dir: snapshot.dir, why: `paused (token budget of ${compact(boundOf(snapshot))} spent)`, isEstimate: true }
         }
@@ -7291,8 +7322,12 @@ export const register: Register = on => {
       if (e.agentId !== undefined && (consults.length > 0 || advisorUsers.has(e.agentId))) {
         const agentId = e.agentId
         advisorUsers.add(agentId)
+        // A call with no answer: the response ended for a tool beside it, or was paused, and no advisor ran in it.
+        const paused = response.stopReason === 'pause_turn' ? 'paused' : undefined
+        const open: Consult['open'] = response.toolUses.length ? 'tool' : paused
+        const asked = consults.map((use): Consult => ({ ...use, open, stopReason: response.stopReason }))
         // One at a time: two steps that read the same total would each charge the same tokens.
-        advising = advising.then(() => advised($, e.turnId, e.index, agentId, consults, spent?.model ?? '', owner ?? rGen, sEpoch)).catch(() => undefined)
+        advising = advising.then(() => advised($, e.turnId, e.index, agentId, asked, spent?.model ?? '', owner ?? rGen, sEpoch)).catch(() => undefined)
       }
     } catch {
       // A usage failure must not change the response.
@@ -7356,8 +7391,9 @@ export const register: Register = on => {
           try {
             for (const [index, amount] of [...owing.pending]) {
               if (sEpoch !== sessionEpoch || isEnding) break
-              const report = index === END ? endReport(turnId, owing) : `${turnId}:${index}`
-              const accepted = await account($, turnId, report, owing.agentId, amount, under, sEpoch, withHeld(stepped.detail(owing, index), owing.agentId), stepped.model(owing, index), '', [], stepTools.get(report) ?? '', index === END).catch(() => false as const)
+              const report = index === END ? endReport(turnId, owing) : `${turnId}:${index === BEFORE ? 'before' : index}`
+              const detail = stepped.detail(owing, index)
+              const accepted = await account($, turnId, report, owing.agentId, amount, under, sEpoch, index === BEFORE ? detail : withHeld(detail, owing.agentId), stepped.model(owing, index), '', [], stepTools.get(report) ?? '', REPORT_MARKS.get(index)).catch(() => false as const)
               // Taken already (0) or nothing to charge (undefined) is settled too: left owing, it is sent at every turn's end.
               if (accepted !== false) {
                 stepTools.delete(report)
@@ -7369,6 +7405,8 @@ export const register: Register = on => {
             settling.delete(key)
           }
         }
+        if (turn?.unsent.size && e.agentId === undefined && await read($, run)) stepped.bound(turn)
+        if (sEpoch !== sessionEpoch || isEnding) return next(e)
         if (turn) await settle(e.turnId, turn, at)
         if (sEpoch !== sessionEpoch || isEnding) return next(e)
         const owed = stepped.charge(e.turnId, e.usage, undefined, e.agentId)
@@ -7378,7 +7416,7 @@ export const register: Register = on => {
         const endModel = e.usage?.model ?? ''
         if (ended && owed > 0 && !ended.pending.has(END)) {
           stepped.held(ended, owed, endModel)
-          const taken = await account($, e.turnId, endReport(e.turnId, ended), e.agentId, owed, turnRuns.get(e.turnId) ?? at, sEpoch, withHeld(stepped.detail(ended, END), e.agentId), endModel, '', [], '', true).catch(() => false as const)
+          const taken = await account($, e.turnId, endReport(e.turnId, ended), e.agentId, owed, turnRuns.get(e.turnId) ?? at, sEpoch, withHeld(stepped.detail(ended, END), e.agentId), endModel, '', [], '', END_MARK).catch(() => false as const)
           // The ledger may have been cleared meanwhile (a new session): nothing is left to mark.
           if (sEpoch !== sessionEpoch || isEnding) return next(e)
           if (taken !== false) stepped.landed(ended, taken ?? 0, END)
@@ -8761,7 +8799,7 @@ export const register: Register = on => {
                   onPress: () => control($, shown.dir, ['resume']),
                 })}
                 {item.kind === 'paused' && isDriven && pausedAction === 'none' && disabledControl($, e, `attention-resume-run-${itemKey}`, 'Resume run')}
-                {item.kind === 'member_paused' && isDriven && pillButton($, e, {
+                {item.kind === 'member_paused' && item.paused_by !== 'advisor' && isDriven && pillButton($, e, {
                   key: `attention-resume-${itemKey}`,
                   label: '+250k & resume',
                   variant: 'primary',

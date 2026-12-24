@@ -580,7 +580,7 @@ test('each coordinator turn logs what woke it and what it did: decided, relayed 
   await tool({ action: 'read' })
   await $.turn.complete({ ...done, turnId: 'u1' })
   await clock.advance(0)
-  expect(turns()).toEqual([{ turn: 'u1', wake: 'user', source: '', charged: 0, outcome: 'decided', actions: { 'board member': 1, 'board read': 1 } }])
+  expect(turns()).toEqual([{ turn: 'u1', actor: 'coordinator', wake: 'user', source: '', charged: 0, outcome: 'decided', actions: { 'board member': 1, 'board read': 1 } }])
 
   // a member's turn end wakes it, and it only reads, and tries a call that is refused: nothing ran that decides
   await $.prompt.submit({ text: 'Another Claude session sent a message:\n<agent-message from="a1">\nthe build broke</agent-message>', origin: { kind: 'peer' }, wait: false })
@@ -589,7 +589,7 @@ test('each coordinator turn logs what woke it and what it did: decided, relayed 
   await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
   await $.turn.complete({ ...done, turnId: 'w1' })
   await clock.advance(0)
-  expect(turns().at(-1)).toEqual({ turn: 'w1', wake: 'member', source: 'turn-end:@parser', charged: 0, outcome: 'noop', actions: { 'board read': 1 } })
+  expect(turns().at(-1)).toEqual({ turn: 'w1', actor: 'coordinator', wake: 'member', source: 'turn-end:@parser', charged: 0, outcome: 'noop', actions: { 'board read': 1 } })
 
   // a typed verify.py accept decides; a wake passed on alone relays
   await $.turn.start({ text: 'accept it', turnId: 'u2' })

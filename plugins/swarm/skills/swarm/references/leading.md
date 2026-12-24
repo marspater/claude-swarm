@@ -36,7 +36,7 @@ The point of the split is two contexts that stay apart: what the user pastes sta
      Your charter is on the board. Start with mcp__swarm__board, action read.
      ```
 
-5. **Tell the user.** Begin the reply with the plain line `Swarm deployed.`, then the team's name, the split with who owns what, the budget, and any question still open. End your turn.
+5. **Tell the user.** Begin the reply with the plain line `Swarm deployed.`, then the team's name, the split with who owns what, the budget as the board last printed it (`init` and `status` say whether it can still change), and any question still open. End your turn.
 
 ## During the run
 

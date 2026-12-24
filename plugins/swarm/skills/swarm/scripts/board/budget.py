@@ -156,6 +156,34 @@ def allocate(state):
         state.setdefault("limits", {})["budget"] = str(total)
 
 
+def budget_line(state: dict) -> str:
+    """The run's budget as it stands and who sets it: the figure the user is told, read here and never from memory. Seen
+    live: a leader told the user "default 3M" of a run the board had set to 2,580,000, which then paused under it."""
+    budget = budget_usage(state)[0]
+    if not budget:
+        return "budget: none, so nothing pauses this run"
+    if not state.get("auto_budget"):
+        return f"budget: {budget:,} tokens, as the user set it"
+    if state["auto_budget"] is True:
+        return (f"budget: {budget:,} tokens for now. The board sets it from the registered team until the first member "
+                "starts, and it is fixed then: quote no figure as final before that, and read it with status")
+    return f"budget: {budget:,} tokens, fixed when the first member started. Only the user raises it"
+
+
+def outgrown(state: dict) -> str:
+    """What to say when a member registered after the budget was fixed brings the team's estimate past it, else ''. The
+    total stays: the member gets a share to be stopped at, and more tokens are the user's to give."""
+    bound = budget_bound(state)
+    if not bound or state.get("auto_budget") in (None, True):
+        return ""
+    shares, coordinator, reserve = allocation(state)
+    estimate = sum(shares.values()) + coordinator + reserve
+    if estimate <= bound:
+        return ""
+    return (f"{budget_line(state)}. This team is now estimated at {estimate:,}, so the run may pause before it is done: ask "
+            "the user now whether to raise it, and once they name a figure run limit --raise budget=<tokens>")
+
+
 def pause_over_budget(state, names):
     """Pauses each of NAMES already at its own budget, as `account` does when a turn crosses it: a budget lowered
     under what a member has spent stops it now, not a turn later."""
@@ -166,6 +194,7 @@ def pause_over_budget(state, names):
                 and used_by(state, member) >= own):
             # Already paused, it keeps its pause, under the budget now in force, as the run's own pause does.
             was, member["paused"] = member.get("paused"), spent(own)
+            member.pop("paused_by", None)
             if not was:
                 print("paused: @%s, %s. With the user's word, raise it with member %s budget=+<tokens>, then resume %s" % (name, member["paused"], name, name))
 
@@ -251,6 +280,47 @@ def parse_tools_detail(raw):
 
 
 END_CHARGE = "end=1"  # the hooks' mark on a turn's end report: the part of the turn no step of it reported
+# What the user's conversation spent outside the run it drives, kept under `usage.apart` by these names and in no total
+# a budget reads: `before` the run was bound (the hooks' own mark on that charge), and once it `landed` and only `close`
+# is owed (`account` decides that). Seen live: 541,628 tokens of the two in a run of 2.9M, which paused it.
+BEFORE, LANDED = "before", "landed"
+BEFORE_CHARGE = "apart=" + BEFORE
+
+
+def apart_tokens(state: dict, phase: str, actor: str) -> int:
+    """What ACTOR's conversation spent in PHASE (BEFORE or LANDED), outside the run's budget."""
+    apart = state.get("usage", {}).get("apart")
+    count = ((apart.get(phase) or {}).get("tokens") or {}).get(actor) if isinstance(apart, dict) else None
+    return count if type(count) is int else 0
+
+
+def advisor_limit(state: dict) -> int:
+    """The advisor calls each member may make (`limit advisor_calls=`), or 0 for no limit."""
+    return int(state.get("limits", {}).get("advisor_calls") or 0)
+
+
+def advisor_answers(state: dict, member: dict) -> int:
+    """How many advisor answers MEMBER was charged for, at every address it had. One the host bills no figure of its own
+    for (an advisor on the member's own model) is not among them: only the request's own cap holds that one."""
+    detail = state.get("usage", {}).get("detail", {})
+    return sum(row[0] for key in usage_keys(member) if (row := detail.get(key, {}).get("advisor")))
+
+
+def member_stop(state: dict, member: dict) -> "dict[str, str]":
+    """The fields that pause MEMBER once it is past a limit of its own, {} while it is not."""
+    own, calls = member_budget(state, member), advisor_limit(state)
+    if own and used_by(state, member) >= own:
+        return {"paused": spent(own)}
+    if calls and advisor_answers(state, member) > calls:
+        return {"paused": "limit of %d advisor call(s) passed" % calls, "paused_by": "advisor"}
+    return {}
+
+
+def pause_remedy(name: str, member: dict) -> str:
+    """What lifts the pause MEMBER's own limit set, before the `resume` that ends it."""
+    if member.get("paused_by") == "advisor":
+        return "Raise the limit with limit advisor_calls=<count>, or lift it with limit advisor_calls=, then resume %s" % name
+    return "With the user's word, raise it with member %s budget=+<tokens>, then resume %s" % (name, name)
 
 
 def room_left(state: dict, member: dict) -> "str | None":

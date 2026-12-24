@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
+import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { LATEST } from './models'
 
 // The advisor pin of Phase 1 of the context-bounds plan, as the request handler combines it: `requestAdvisor` is the one
@@ -82,4 +82,24 @@ test('a completion that awaited across a newer /swarm:swarm leaves its pin alone
   // The stale load's release reads the same generation: a kill, a /clear or a newer pin moved past it, and it stays.
   expect(samePin(4, 4)).toBe(true)
   expect(samePin(4, 5)).toBe(false)
+})
+
+test('a member\'s requests carry the advisor calls it may make, a tighter cap of the host\'s kept', () => {
+  const uses = (sent: string) => (JSON.parse(sent) as { tools: { max_uses?: number }[] }).tools[0]?.max_uses
+  const capped = (body: string, calls?: number) => filterAdvisor(body, [], undefined, undefined, undefined, undefined, calls)
+  expect(uses(capped(adviser(OPUS), 2))).toBe(2)
+  expect(capped(adviser(OPUS))).toBe(adviser(OPUS))
+  const hosted = (max_uses: number) => JSON.stringify({ tools: [{ name: 'advisor', model: OPUS, max_uses }], messages: [] })
+  expect([uses(capped(hosted(1), 2)), uses(capped(hosted(5), 2))]).toEqual([1, 2])
+  // One the host declares later, inside the transcript, is held to the same.
+  const added = JSON.stringify({ messages: [{ role: 'system', content: [{ type: 'tool_addition', tool: { type: 'tool_definition', definition: { name: 'advisor', model: OPUS } } }] }] })
+  expect(capped(added, 2)).toContain('"max_uses":2')
+})
+
+test('a member keeps the cap it started with: a limit set later would rewrite its cache', () => {
+  const limits = { advisor_calls: '5' }
+  expect(advisorCap({ id: 'a1', advisor_calls: 2 }, limits)).toBe(2)
+  expect(advisorCap({ id: 'a1' }, limits)).toBeUndefined()  // it started with none
+  expect([advisorCap({}, limits), advisorCap(undefined, limits)]).toEqual([5, 5])  // its address is not on the board yet
+  expect([advisorCap(undefined, {}), advisorCap(undefined, { advisor_calls: 'many' }), advisorCap(undefined, undefined)]).toEqual([undefined, undefined, undefined])
 })

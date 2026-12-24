@@ -402,6 +402,26 @@ test('at 80% of the run budget an investigator is told to post and carry on with
   }
 })
 
+for (const resting of [true, false]) {
+  test(`this conversation's own spending ${resting ? 'winds down nothing once the run waits only for its close' : 'counts while the run has work left'}`, async ($, on) => {
+    let output = 10
+    on('turn.step', async function* (_, e) {
+      return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
+        usage: { model: 'm', input_tokens: 2, output_tokens: output, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }
+    })
+    await drivenRun($, on, {
+      roster: () => ({ title: 'Landed', limits: { budget: '1000000' }, usage: { tokens: { coordinator: 100 } }, members: { coordinator: { role: 'coordinator', last_read_seq: 3 }, inv: { role: 'worker', id: 'inv-1', last_read_seq: 1 } } }),
+      report: () => ({ items: [], members: {}, resting }),
+      agents: [{ id: 'inv-1', description: '@inv', type: 'swarm:worker', status: 'running' }],
+    })
+    // Seen live: 218,731 tokens of a question and a cleanup after the commit, which the run paused under.
+    output = 1_100_000
+    for await (const _ of $.turn.step({ turnId: 'later', index: 0, model: 'm', messageCount: 1 })) { /* no chunks */ }
+    expect(String((await toolCall($, { tool: 'Bash', command: 'true' })).context).includes('spent 80% of its token budget')).toBe(!resting)
+    expect(((await toolCall($, { tool: 'Read', file_path: '/project/src/a.ts', agentId: 'inv-1' })).deny ?? '').includes('token budget of 1.0M spent')).toBe(!resting)
+  })
+}
+
 // The board raises a spent budget to the envelope in the same save: nothing pauses, or is told to stop, before that total.
 test('with an envelope nobody winds down or is halted at the first budget, and both are judged by the envelope', async ($, on) => {
   const noteAfter = await kindsRun($, on, { budget: '1000000', budget_envelope: '2000000' })
@@ -2919,7 +2939,7 @@ const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[
       members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 } },
     }),
   })
-  const now = { advisor: 'opus', model: 'claude-opus-5-6', consulted: false, read: 0 }
+  const now = { advisor: 'opus', model: 'claude-opus-5-6', consulted: false, read: 0, isOpen: false, beside: 0, stop: 'tool_use' }
   const advisorLines: Record<string, unknown>[] = []
   const details: string[] = []
   on('process.run', (_, e) => {
@@ -2932,8 +2952,8 @@ const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[
   on('settings.read', () => ({ value: { advisorModel: now.advisor } }))
   idleHost(on, { ...agent('a1', 'parser'), ...(usage && { usage }) })
   on('turn.step', async function* (_, e) {
-    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
-      serverToolUses: now.consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [], usage: spent(now.model, 4, now.read) } as never
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: Array.from({ length: now.beside }, () => ({ id: 'r', name: 'Read', input: { file_path: '/project/a.ts' } })), stopReason: now.stop,
+      serverToolUses: now.consulted ? [{ name: 'advisor', startedAt: 0, ...(!now.isOpen && { endedAt: 1000 }) }] : [], usage: spent(now.model, 4, now.read) } as never
   })
   const clock = mock.clock(on)
   const step = async (index: number): Promise<void> => {
@@ -2946,6 +2966,22 @@ const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[
 const spent = (model: string, input: number, read = 0) =>
   ({ model, input_tokens: input, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: read })
 const SAME_MODEL = { member: 'parser', model: 'claude-opus-5-6', seconds: 1, reason: 'same model as the member' }
+
+test('an advisor call left open says why: beside another tool, in a paused response, or cut off', async ($, on) => {
+  const { now, advisorLines, clock, step } = consulting($, on, [spent('claude-opus-5-6', 100)])
+  await settle(clock, $)
+  now.model = 'claude-sonnet-5-6'
+  await step(0)
+  Object.assign(now, { consulted: true, isOpen: true })
+  // Seen live: both calls the report had as failures of the host shared their response with a Read and a Bash.
+  for (const [index, ending] of [{ beside: 1, stop: 'tool_use' }, { beside: 0, stop: 'pause_turn' }, { beside: 0, stop: 'max_tokens' }].entries()) {
+    Object.assign(now, ending)
+    await step(index + 1)
+  }
+  expect(advisorLines.map(({ unanswered, error, seconds }) => unanswered ?? error ?? seconds)).toEqual([
+    'tool', 'paused', 'the response ended (max_tokens) before the advisor answered',
+  ])
+})
 
 test('an advisor on the member\'s own model is logged with the reason, and a step that consulted it leaves the conversation\'s size as it was', async ($, on) => {
   const { now, advisorLines, details, clock, step } = consulting($, on, [spent('claude-opus-5-6', 100)])

@@ -2,14 +2,14 @@
 // be introduced or referenced later in the transcript. Only edit structured tool controls.
 import { advisorPreference, familyOf, LATEST } from './models'
 
-type Tool = { name?: string; type?: string; model?: string; definition?: Tool }
+type Tool = { name?: string; type?: string; model?: string; max_uses?: number; definition?: Tool }
 type Block = { type: string; tool?: Tool; tool_name?: string; content?: string | Block[] }
 type Message = { role: string; content: string | Block[] }
 
 const isAdvisor = (tool?: Tool) => tool?.name === 'advisor' || tool?.type?.startsWith('advisor_') === true
 
-export function filterAdvisor(body: string, barred: readonly string[], preferred?: string, memberModel?: string, maxEffort?: string, onAdvisor?: (model: string) => void): string {
-  if (!barred.length && !preferred && !memberModel && !maxEffort) return body
+export function filterAdvisor(body: string, barred: readonly string[], preferred?: string, memberModel?: string, maxEffort?: string, onAdvisor?: (model: string) => void, maxUses?: number): string {
+  if (!barred.length && !preferred && !memberModel && !maxEffort && !maxUses) return body
   const request = JSON.parse(body) as { model?: string; output_config?: { effort?: string | number }; tools?: Tool[]; messages?: Message[]; tool_choice?: Tool }
   if (!Array.isArray(request.messages)) return body
   const forbidden = (tool: Tool) => {
@@ -47,8 +47,16 @@ export function filterAdvisor(body: string, barred: readonly string[], preferred
       changed = true
     }
   }
+  const limitUses = (tool: Tool): void => {
+    if (!maxUses || (tool.max_uses !== undefined && tool.max_uses <= maxUses)) return
+    tool.max_uses = maxUses
+    changed = true
+  }
   const declaration = request.tools?.find(isAdvisor)
-  if (declaration) select(declaration)
+  if (declaration) {
+    select(declaration)
+    limitUses(declaration)
+  }
   let blocked = declaration === undefined || forbidden(declaration)
   if (declaration?.model && !blocked) onAdvisor?.(declaration.model)
   if (declaration && blocked) {
@@ -75,7 +83,10 @@ export function filterAdvisor(body: string, barred: readonly string[], preferred
       const tool = block.tool?.definition ?? block.tool
       if (!tool || !isAdvisor(tool)) return true
       if (block.type === 'tool_addition') {
-        if (block.tool?.type === 'tool_definition') select(tool)
+        if (block.tool?.type === 'tool_definition') {
+          select(tool)
+          limitUses(tool)
+        }
         blocked = block.tool?.type === 'tool_definition' ? forbidden(tool) : !declaration || forbidden(declaration)
       }
       if (!blocked && block.type === 'tool_addition' && tool.model) onAdvisor?.(tool.model)
@@ -90,6 +101,18 @@ export function filterAdvisor(body: string, barred: readonly string[], preferred
     changed = true
   }
   return changed ? JSON.stringify(request) : body
+}
+
+/**
+ * The advisor calls a member's request allows in one turn: the API refuses the ones past it (`max_uses`), the only
+ * place an advisor call can be refused, since no tool hook runs for it. It is what the board fixed when the member
+ * started, and the run's limit until the board has its address: another figure later would edit the tools of a
+ * conversation under way, which rewrites its whole cache and voids its thinking. The API counts a turn at a time, so the
+ * board also pauses a member whose turns together pass the limit (board.py `member_stop`).
+ */
+export function advisorCap(member: { readonly id?: string; readonly advisor_calls?: number } | undefined, limits: Readonly<Record<string, string>> | undefined): number | undefined {
+  const calls = member?.id ? member.advisor_calls : Number(limits?.advisor_calls)
+  return calls !== undefined && Number.isSafeInteger(calls) && calls > 0 ? calls : undefined
 }
 
 /**
