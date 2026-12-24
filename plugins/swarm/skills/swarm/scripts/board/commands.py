@@ -2,7 +2,7 @@
 
 usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens>]  prints the run folder it created; use that as DIR from then on. The plan's checks run detached, outside every turn, unless off; budget_envelope= as in limit
        board.py DIR member NAME [key=value ...]   add or update (role= profile= writes= consult= group= depends= after= owns= paths= goals=<id,id> model= effort= size=<s|m|l> id= isolated= budget=<tokens> or budget=+<tokens> to add to the one in force, killed=1 why=<reason it was retired>, after_checks=1|0 on a verifier: start it only once the detached checks pass, or at the last READY; unset follows the run's policy)
-       board.py DIR limit [--raise] [key=value ...]  set run limits (--raise to raise or lift the budget): max_workers= max_members= budget=<tokens> (budget=+<tokens> adds to the saved one) budget_envelope=<tokens> (the user's ceiling: a spent budget rises to it once, with no pause; --raise to set or raise it, empty clears it, a budget cut clears it) member_budget=<tokens> advisor_calls=<count> (the advisor calls each member may make: its requests carry the cap from its start, and one past it over several turns is paused) <model>=<types>, and detached_checks=on|off (no --raise: where the checks run, from the next candidate on)
+       board.py DIR limit [--raise] [key=value ...]  set run limits (--raise to raise or lift the budget): max_workers= max_members= budget=<tokens> (budget=+<tokens> adds to the saved one) budget_envelope=<tokens> (the user's ceiling: a spent budget rises to it once, with no pause; --raise to set or raise it, empty clears it, a budget cut clears it) member_budget=<tokens> advisor_calls=<count> (the advisor calls each member may make: its requests carry the cap from its start, and one past it over several turns is paused, counting an advisor on the member's own model only where its tokens can be measured apart) <model>=<types>, and detached_checks=on|off (no --raise: where the checks run, from the next candidate on)
        board.py DIR checks                        run the detached checks of the candidate on the table again, once they ended timeout or infrastructure; checks --owed is the waiter that runs them, which nobody types
        board.py DIR event KIND [JSON]                   add a line to the run's debug log, events.jsonl (the hooks' own)
        board.py DIR goals [ID=LABEL ...] [ID.PART=LABEL ...] [done=ID:EVIDENCE] [open=ID:REASON]  register what the user asked for, a label of at most 48 characters each, a goal's own subtasks as its parts, and print where each stands (an empty label drops one). member NAME goals=ID[,ID.PART] ties the members whose work settles it, and the board derives its state; done= records an outward action no member owns, with what shows it; open= says why one is left open (open=ID: takes that back)
@@ -113,7 +113,7 @@ from .commits import (
     INTEGRATION, branch_starts, carried, changed_files, checkout_start, foreign_unpassed, fresh, is_ancestor, lineage,
     lineage_commits, own_range, predecessor_work, project_base, repeats_work, run_start, work_apart, write_diff,
 )
-from .goals import change_goals, goals_text, tie_refusal
+from .goals import change_goals, goals_text, tie_refusal, tied
 from .handover import HANDOVER_USAGE, START_FROM, close_record, finished_ready, handover_cause, handover_due, land_milestone, write_handover
 from .journal import (
     ROSTER_FILE, STAMP,
@@ -2139,8 +2139,10 @@ def main(argv):
                 changes["budget"] = str(standing + int(changes["budget"][1:]))
             if created and "killed" in changes:
                 sys.exit("@%s is not on the roster, so there is nobody to retire. Nothing was changed" % name)
-            # A retired member's record is history: its role still says whose verdicts and reports its posts were.
-            if previous.get("killed") and changes.keys() - {"killed", "why"}:
+            # A retired member's record is history: its role still says whose verdicts and reports its posts were. Only
+            # its goals can still be let go, or what it never reported would hold them open for good.
+            is_letting_go = "goals" in changes and set(tied(changes)) <= set(tied(previous))
+            if previous.get("killed") and changes.keys() - {"killed", "why", *(["goals"] if is_letting_go else [])}:
                 sys.exit("@%s has been retired, so its assignment no longer changes. To put a member in its place, %s"
                          % (name, put_in_place([name], state)))
             if "id" in changes and changes["id"] != member.get("id"):
@@ -2259,6 +2261,9 @@ def main(argv):
                                     recipients, kind="revise", subject=name, save_roster=True)
             if "killed" in changes and not previous.get("killed"):
                 stop_gate(d, state, name, "killed", persist=False)
+                if tied(member) and latest_reports(posts).get(name, {}).get("kind") != "ready":
+                    print("note: @%s never reported, so its goals (%s) stay open: once its piece is done elsewhere or not needed, let them go with `member %s goals=`"
+                          % (name, ", ".join(tied(member)), name))
                 # Whoever only came after the retired member, and waits for nobody else, starts now: no READY will say so.
                 through = readiness(members, posts)
                 freed = [n for n, entry in team_of(members).items()
@@ -3793,7 +3798,9 @@ def main(argv):
                     print("@%s's report #%d left %d item(s) uncovered, open until each is settled:\n%s\n%s" % (
                         name, seq, len(still), "\n".join("  %d. %s" % one for one in still), LEFTOVER_HOW % ((name, seq) * 2)))
                 elif member.get("leftover"):
-                    print("every item @%s's report #%d left uncovered is settled" % (name, member["leftover"]["seq"]))
+                    given = sorted({item["to"] for item in member["leftover"]["items"] if item.get("status") == "assigned"})
+                    print("every item @%s's report #%d left uncovered is settled%s" % (name, member["leftover"]["seq"], (
+                        ". Brief %s on its part: only a report after that brief counts for it" % ", ".join("@" + to for to in given)) if given else ""))
             held = member.get("leftover")
             if settling and isinstance(held, dict) and str(held.get("seq")) == args[1]:  # confirmed before
                 if state.get("closed"):

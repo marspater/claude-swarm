@@ -12145,6 +12145,9 @@ class TaskGoals(unittest.TestCase):
         put_saved(d, state)
         run(d, "ready", "helper", stdin="my own piece is done")
         assert self._goals(d)["wired"][0] == "work", "a report sent before @helper was told of the part is not on it"
+        run(d, "post", "coordinator", "--no-ask", stdin="@helper the build is green again")
+        run(d, "ready", "helper", stdin="my own piece, once more")
+        assert self._goals(d)["wired"][0] == "work", "a word that briefs nobody gives @helper no part to report on"
         run(d, "post", "coordinator", "--brief=helper", stdin="@helper BRIEF\nWire the OPML path too")
         assert self._goals(d)["wired"][0] == "work"
         run(d, "ready", "helper", stdin="the path is wired")
@@ -12218,6 +12221,24 @@ class TaskGoals(unittest.TestCase):
             ("ok", "open", "the run closed before this was finished")], items
         assert "0 of 1 done" in run(d, "goals")  # a closed run's goals are read, and changed no more
         assert "the run is closed" in engine.board(d, "goals", "late=Another")[2]
+
+    def test_an_owner_retired_before_it_reported_holds_the_goal_open_until_its_piece_is_let_go(self):
+        d = self._run()
+        run(d, "goals", "both=Both files agree")
+        enroll(d, "wa paths=a.py goals=both", "wb paths=b.py goals=both", "wc goals=both", "v role=verifier")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done")
+        run(d, "ready", "wc", stdin="nothing was needed")
+        assert "goal" not in run(d, "member", "wc", "killed=1"), "its report is in"
+        said = run(d, "member", "wb", "killed=1", "why=stuck")
+        assert "`member wb goals=`" in said, said
+        assert self._goals(d)["both"] == ("open", 0)
+        assert "@wb was retired: stuck" in run(d, "goals")
+        run(d, "goals", "late=Another")
+        for change in ("goals=both,late", "effort=high"):
+            assert "its assignment no longer changes" in engine.board(d, "member", "wb", change)[2], change
+        run(d, "member", "wb", "goals=")
+        assert self._goals(d)["both"][0] == "reported", "the piece was let go"
 
     def test_a_goal_is_as_far_as_the_least_of_its_parts(self):
         """The user's own subtasks, and a member tied to the goal itself, which stands beside them under what it owns."""

@@ -54,11 +54,10 @@ def tie_refusal(state: dict[str, Any], member: dict[str, Any]) -> str | None:
 
 
 def owners_of(goal_id: str, members: dict[str, Any]) -> list[str]:
-    """The members that answer for goal GOAL_ID now: one replaced since is answered for by its successor, and one
-    retired with nobody in its place stands only when no other member holds the goal."""
-    held = [name for name, member in members.items()
+    """The members tied to goal GOAL_ID, each answered for by its successor once replaced; one retired with nobody in
+    its place is still among them."""
+    return [name for name, member in members.items()
             if name != COORDINATOR and isinstance(member, dict) and goal_id in tied(member) and successor(name, members) == name]
-    return [name for name in held if not members[name].get("killed")] or held
 
 
 def goal_of(goal_id: str) -> str:
@@ -94,13 +93,13 @@ def in_short(texts: list[str]) -> str:
 
 
 def is_part_awaited(member: dict[str, Any], report: dict[str, Any], members: dict[str, Any], posts: list[dict[str, Any]]) -> bool:
-    """Whether a part REPORT left out is with another member that has not reported since it was told of it: a report
-    counts once the coordinator or the leader wrote to that member after giving it the part. One sent before that is on
-    its earlier work. A confirmation is no such word: it goes to whoever waits for the finding."""
+    """Whether a part REPORT left out is with another member that has not reported since it was briefed on it: a report
+    counts once a post after the assignment briefs that member, by its `brief` field. One sent before that is on its
+    earlier work, whatever else it was written meanwhile."""
     def is_awaited(item: dict[str, Any]) -> bool:
         holder = successor(str(item.get("to")), members)
-        told = next((post["seq"] for post in posts if post["seq"] > (item.get("at") or 0) and post["agent"] in (COORDINATOR, LEAD)
-                     and post.get("kind") != "ready" and any(successor(name, members) == holder for name in post.get("to", []))), None)
+        told = next((post["seq"] for post in posts if post["seq"] > (item.get("at") or 0)
+                     and any(successor(name, members) == holder for name in briefed(post))), None)
         return told is None or not any(
             post["agent"] == holder and post.get("kind") in ("ready", "finding") and post["seq"] > told for post in posts)
 
@@ -230,6 +229,12 @@ class Board:
             return "verified", self.passed, self.caveat
         return "reported", seq, ""
 
+    def owners(self, goal_id: str) -> list[str]:
+        """The members whose pieces say how far GOAL_ID is. One retired with nobody in its place counts beside the others
+        while its piece is open: what it never reported is still undone, until `member NAME goals=` lets it go."""
+        held = owners_of(goal_id, self.members)
+        return [name for name in held if not self.members[name].get("killed") or self.piece(name)[0] == "open"] or held
+
     def standing(self, pieces: list[Standing], record: Any) -> Standing:
         """How far a goal is: the least of its PIECES, or what a command recorded of one that has none."""
         if isinstance(record, dict) and record.get("state") == "open":
@@ -258,9 +263,9 @@ class Board:
 
     def goal(self, goal: dict[str, Any], parts: list[dict[str, Any]]) -> dict[str, Any]:
         """GOAL with its `parts`: the PARTS registered for it, then each member tied to the goal itself."""
-        held = [(part, owners_of(part["id"], self.members)) for part in parts]
+        held = [(part, self.owners(part["id"])) for part in parts]
         steps = [self.standing([self.piece(name) for name in owners], part.get("record")) for part, owners in held]
-        direct = owners_of(goal["id"], self.members)
+        direct = self.owners(goal["id"])
         owners = list(dict.fromkeys([*(name for _, some in held for name in some), *direct]))
         return {**self.view(goal["id"], goal["label"], owners, self.standing([*steps, *map(self.piece, direct)], goal.get("record"))),
                 "parts": [*(self.view(part["id"], part["label"], some, step) for (part, some), step in zip(held, steps)), *map(self.scope, direct)]}
