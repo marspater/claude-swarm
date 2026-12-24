@@ -650,7 +650,7 @@ export function detailIconOf(detail: string, status: string, isBroken: boolean):
   if (detail.includes('NOT PASSED') || detail.includes('NOT VERIFIED') || isBroken || status === 'killed') return 'error'
   if (detail.includes('VERIFIED')) return 'pass'
   if (detail.includes('READY') || detail === 'reported ready') return 'ready'
-  if (detail === 'its token budget is spent') return 'paused'
+  if (detail === 'its token budget is spent' || detail === 'its advisor calls are spent') return 'paused'
   if (detail === 'No outcome recorded') return 'info'
   return 'warn'
 }

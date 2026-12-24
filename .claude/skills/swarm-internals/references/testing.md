@@ -29,3 +29,4 @@
 - `BoardRegressions` removes its temp folder with `addCleanup`, not `tearDown`, so a test's own cleanups (`SlowGit.reap`) run while the folder exists. `tests/engine.py` adds `close=coordinator` unless `close=` is a trailing policy token as `init` parses it (`names_close`).
 - `work_apart` reads a branch as of the second before `started_at` (a test's draft commit is backdated), lists only branches `start` does not hold (`--no-merged`) and at most `APART_SCAN` of them.
 - A test that needs a real checks run uses `subprocess` and waits for the `.checks-waiter` lock to free before its temp folder goes.
+- `register.status.test.tsx` holds what the person is told of a run. `$.ui.status` and `$.ui.notify` unanswered by a test are dropped with a line in its report, never thrown: a test that reads them answers both.

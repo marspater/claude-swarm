@@ -641,7 +641,7 @@ test('token-economy #1 & #2: auto-injects roster model on spawn and registers co
   expect(boardSpec).toBeDefined()
   expect(boardSpec!.isDeferred).toBe(false)
   expect(Object.keys(boardSpec!.inputSchema.properties).sort()).toEqual(['action', 'answers', 'ask', 'brief', 'candidate', 'commit', 'dead_ends', 'declares', 'findings', 'handback', 'member', 'name', 'needs', 'newName', 'options', 'out', 'outcome', 'paths', 're', 'rejects', 'rulings', 'seq', 'text', 'title', 'uncovered'])
-  expect(boardSpec!.inputSchema.properties.action!.enum!.length).toBe(24)
+  expect(boardSpec!.inputSchema.properties.action!.enum!.length).toBe(25)
   // a verdict's finding names its root cause from the closed set, and the schema takes no other value
   expect(JSON.stringify(boardSpec!.inputSchema.properties.findings)).toContain('"cause":{"enum":["compile","unit","integration","seam","hygiene","spec-miss","design","review","infra"]')
   expect(boardSpec!.inputSchema.properties.action!.enum).toContain('dispatch')

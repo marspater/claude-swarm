@@ -734,7 +734,7 @@ export function drawGraph(
       return member.status
     }
     if (swarm.isPaused) return member.status === 'not started' ? 'not started' : 'paused'
-    if (member.status === 'paused' || member.detail === 'its token budget is spent') return 'paused'
+    if (member.status === 'paused' || member.isPaused || member.detail === 'its token budget is spent') return 'paused'
     return member.status
   }
   const n0 = (value: number) => String(Math.round(value * 10) / 10)

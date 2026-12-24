@@ -90,7 +90,7 @@ export const COORDINATOR_TAKES: Record<string, [needs: string[], may: string[]]>
   init: [['name', 'title'], []], member: [['name'], ['options']], limit: [[], ['options']], grant: [['name', 'paths'], ['re']], milestone: [['name'], ['options']], dispatch: [[], []], plan: [[], []], attention: [[], []],
   post: [['text', 'ask'], ['re', 'brief']], read: [[], ['options']], show: [[], ['member', 'seq']], confirm: [['seq'], ['name']], retry: [['name'], []],
   replace: [['name', 'newName'], ['options']], pause: [[], ['text']], resume: [[], ['name']], handover: [['name'], ['dead_ends']], status: [[], []], close: [[], ['text']],
-  export: [[], ['out']], checks: [[], []],
+  export: [[], ['out']], checks: [[], []], goals: [[], ['options']],
 }
 
 // The longest text the board tool takes for a post, a report or a reason.

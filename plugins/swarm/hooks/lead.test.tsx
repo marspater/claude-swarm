@@ -2,11 +2,11 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
 import {
   CoordinatorCard, HolderLine, LeaderCard, PHASE_VIEWS, coordinatorRow, holderOf, holderText, leaderRow, meterRatio, meterText, meterWidth, phaseOf,
-  seenChange, type CoordinatorCardProps, type CoordinatorState, type LeadWait, type LeaderCardProps, type Phase, type RunStage,
+  seenChange, type ContextRoom, type CoordinatorCardProps, type CoordinatorState, type LeadWait, type LeaderCardProps, type Phase, type RunStage,
 } from './lead'
 import { GROW_MS, PASS_MS, SUCCESSION_MS, holderMark, progressBar, successionMark } from './palette'
 import { BOARD, PANE, ROSTER, demoPane } from './register.fixtures'
-import { attentionSentence, estimateRows, formatAttentionKind, pauseLine, visualWidth } from './text'
+import { attentionSentence, compact, estimateRows, formatAttentionKind, pauseLine, visualWidth } from './text'
 import { findKey, type AnyRenderEvent } from './view'
 
 // The components are pure, so a table that hands back each element's name draws them as plain data.
@@ -42,14 +42,18 @@ const WIDTHS = [20, 27, 28, 30, 38, 39, 40, 41, 42, 47, 48, 56, 60, 79, 80, 120]
 const L = 'The leader (this conversation)'
 const C = 'The coordinator has the run'
 const FULL = { held: RESTART, restartAt: RESTART }
+const LANDING = { ...FULL, isLanding: true }
 const SOME = { held: 42_000, restartAt: RESTART }
-const MESSAGES: Readonly<Record<Phase, readonly [CoordinatorState, { held?: number; restartAt: number }, word: string, detail: string, header: string]>> = {
+const MESSAGES: Readonly<Record<Phase, readonly [CoordinatorState, ContextRoom, word: string, detail: string, header: string]>> = {
   unstarted: [{ kind: 'unstarted' }, { restartAt: RESTART }, 'not started', 'no coordinator has started yet', `${L} has the run · no coordinator has started yet`],
   starting: [{ kind: 'starting' }, { restartAt: RESTART }, 'starting', 'started, no step taken yet', `${C} · starting`],
   working: [{ kind: 'working' }, SOME, 'working', 'running the team', `${C} · working`],
   waiting: [{ kind: 'waiting' }, SOME, 'waiting', 'waiting for news on the board', `${C} · waiting for news on the board`],
   'working-full': [{ kind: 'working' }, FULL, 'working', 'hands over to a fresh coordinator after this turn', `${C} · hands over after this turn`],
   'waiting-full': [{ kind: 'waiting' }, FULL, 'waiting', 'hands over to a fresh coordinator next', `${C} · hands over next`],
+  // Full with a candidate about to land: the hooks replace nobody before it is settled.
+  'working-landing': [{ kind: 'working' }, LANDING, 'working', 'hands over to a fresh coordinator once this candidate is settled', `${C} · hands over once this candidate is settled`],
+  'waiting-landing': [{ kind: 'waiting' }, LANDING, 'waiting', 'hands over to a fresh coordinator once this candidate is settled', `${C} · hands over once this candidate is settled`],
   unanswered: [{ kind: 'unanswered' }, SOME, 'not answering', 'has not answered; Swarm tries again', `${C} · not answering, Swarm tries again`],
   'handing-over': [{ kind: 'handing-over' }, FULL, 'handing over', 'has one turn to write notes; a new one starts either way', `${C} · handing over to a new one`],
   changing: [{ kind: 'changing' }, SOME, 'being replaced', 'a new coordinator is starting', 'The run is passing to a new coordinator'],
@@ -71,8 +75,11 @@ test('every state of the coordinator says its own words on its card and in the h
     const card = coordinatorCard({ state, room })
     const said = textsOf(card).map(wordsOf)
     expect([phase, said]).toEqual([phase, expect.arrayContaining([`${word} · 340k tokens`, detail, '@coordinator  background agent · opus high', 'runs the team: briefs, checks, landing the work'])])
-    expect(wordsOf(HolderLine($, DESKTOP, { ...COMMON, state, room }))).toBe(header)
-    expect(wordsOf(HolderLine($, TERMINAL, { ...COMMON, state, room }))).toBe(header)
+    // Beside whoever holds the role, its context against the size a fresh one takes over at.
+    const isHeld = PHASE_VIEWS[phase as Phase].holder === 'coordinator' && room.held !== undefined
+    const line = isHeld ? `${header} · context ${compact(room.held ?? 0)} · restarts at ${compact(room.restartAt)}` : header
+    expect(wordsOf(HolderLine($, DESKTOP, { ...COMMON, state, room }))).toBe(line)
+    expect(wordsOf(HolderLine($, TERMINAL, { ...COMMON, state, room }))).toBe(line)
     // A run only looked at is no conversation of the reader's.
     expect(holderText(phase as Phase, 'open', false)).toBe(header.replace('this conversation', "the user's conversation"))
   }

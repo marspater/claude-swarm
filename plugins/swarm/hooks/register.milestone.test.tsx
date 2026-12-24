@@ -1592,11 +1592,9 @@ test('M2: wake_on_turn_end=off passes a notification whose status is missing or 
   expect(message.drop).toBeUndefined()
 })
 
-test('the header names the candidate ready to accept and offers /swarm-approve only for the run this session drives, which approves that candidate alone', async ($, on) => {
+test('the pane names the candidate ready to accept and offers /swarm-approve only for the run this session drives, which approves that candidate alone', async ($, on) => {
   const older = '/project/.swarm/older-20261101-090000'
   const policy = { accept: 'user' }
-  // Matches 'Ready to accept c1 · waiting for you: /swarm-approve accept · 3 posts'; rejects '2 waiting · 3 posts'.
-  const READY_LINE = /Ready to accept/
   const { seen, answer, board } = owning(on, {
     board: () => BOARD, roster: () => ROSTER,
     read: path => path === `${older}/members.json` ? JSON.stringify({ title: 'Older swarm', members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }) : undefined,
@@ -1611,11 +1609,10 @@ test('the header names the candidate ready to accept and offers /swarm-approve o
   await drives($)
   await clock.advance(2000)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await ui.find({ type: 'Text', text: READY_LINE }))?.text).toContain('Ready to accept c-live · waiting for you: /swarm-approve accept')
+  const banner = async (): Promise<string | undefined> => (await ui.find({ key: 'needs-you' }))?.text
+  expect(await banner()).toBe('NEEDS YOUThe work is verified and waits for approvalCandidate c-liveNext: /swarm-approve accept')
   await ui.press({ key: 'run-prev' })
-  const browsedHeader = (await ui.find({ type: 'Text', text: READY_LINE }))?.text
-  expect(browsedHeader).toContain('Ready to accept c-older · waiting for the user to accept it')
-  expect(browsedHeader).not.toContain('/swarm-approve')
+  expect(await banner()).toBe('WAITS FOR THE USERThe work is verified and waits for approvalCandidate c-older')
   await ui.unmount()
   // the approval names the candidate shown for the driven run, never the browsed one
   await $.command.run({ command: 'swarm-approve', args: 'accept' } as never)
@@ -2601,7 +2598,7 @@ test('a run that waits on the person says so in the header and on the coordinato
   const { clock } = await drivenRun($, on, { roster: () => ({ ...ROSTER_STATE, title }), report: () => report })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   const shows = async (line: RegExp) => Boolean(await ui.find({ type: 'Text', text: line }))
-  expect(['accept header', await shows(/^Ready to accept c1 · waiting for you: \/swarm-approve accept · \d+ posts$/)]).toEqual(['accept header', true])
+  expect(['accept banner', await shows(/^Next: \/swarm-approve accept$/), await shows(/^Candidate c1$/), await shows(/^\d+ posts$/)]).toEqual(['accept banner', true, true, true])
   expect(['no member counts', await shows(/\d+ working · \d+ waiting/)]).toEqual(['no member counts', false])
   await ui.press({ key: 'tab-members' })
   expect(['accept card', Boolean(await ui.find({ type: 'Text', text: /^waiting for you: \/swarm-approve accept$/ }))]).toEqual(['accept card', true])

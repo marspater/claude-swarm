@@ -8,7 +8,7 @@
  * nothing, so a turn that only read is honestly `noop`.
  */
 export const DECIDED_ACTIONS = Object.freeze({
-  board: Object.freeze(['init', 'member', 'limit', 'replace', 'confirm', 'pause', 'resume', 'retry', 'close', 'kill', 'prune', 'bind', 'post', 'grant', 'handover', 'milestone', 'checks', 'export']),
+  board: Object.freeze(['init', 'member', 'limit', 'replace', 'confirm', 'pause', 'resume', 'retry', 'close', 'kill', 'prune', 'bind', 'post', 'grant', 'handover', 'milestone', 'checks', 'export', 'goals']),
   verify: Object.freeze(['prepare', 'accept', 'commit']),
 } as const)
 /** The calls that only pass work on: a turn with one and no decision is `relayed` (tests/parity.json `relayed_actions`). */

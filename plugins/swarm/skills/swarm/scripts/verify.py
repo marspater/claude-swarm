@@ -3682,10 +3682,10 @@ def skipped_checks(commands, classes):
             for command, cls in zip(commands, classes)]
 
 
-def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=None, *, detached=False):
+def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=None, *, detached=False, on_step=None):
     """Each of CANDIDATE's checks run once in its checkout, in order, until DEADLINE: (results, {index: what cut that
     check short}). A result is {command, class, exit, seconds, log, reason}, reason None for a pass. ON_START is called
-    with each check's process as it starts and with None as it ends. DETACHED prints nothing: `test` shows each one."""
+    with each check's process as it starts and with None as it ends, ON_STEP with each check's index before it. DETACHED prints nothing: `test` shows each one."""
     results, aborted = [], {}
     commands, classes = candidate["checks"], candidate["classes"]
     for index, command in enumerate(commands):
@@ -3697,6 +3697,8 @@ def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=
             print(f"$ {command}", flush=True)
         log = logs / log_name(candidate["candidate"], number, index + 1)
         started = time.monotonic()
+        if on_step is not None:
+            on_step(index)
         returncode, reason = run_one(command, candidate["path"], log, min(timeout, remaining), output_dir, on_start, detached)
         elapsed = time.monotonic() - started
         if on_start is not None:
@@ -3922,9 +3924,10 @@ def checks_in(run, project, identifier, token, state):
     return candidate
 
 
-def mark_running(run, identifier, token, process):
-    """Who runs the checks: this process, the waiter's session it is in, and the running check's own group."""
-    atomic_write(run / RUNNING_FILE, json.dumps({"candidate": identifier, "token": token, "pid": os.getpid(),
+def mark_running(run, identifier, token, process, step=None):
+    """Who runs the checks: this process, the waiter's session it is in, and the running check's own group. STEP names
+    the check that runs, for the person who watches: its place, how many there are, its command and its start."""
+    atomic_write(run / RUNNING_FILE, json.dumps({"candidate": identifier, "token": token, "pid": os.getpid(), "step": step,
                                                  "pgid": os.getpgid(0), "check_pgid": None if process is None else process.pid}))
 
 
@@ -4187,10 +4190,17 @@ def detached_checks(run, project, identifier, token):
     start = TreeStart(began, time.time_ns(), untracked_sources(Path(candidate["path"])), retired)
     logs, number, output_dir = attempt_logs(run, candidate)
 
-    def on_start(process):
-        mark_running(run, identifier, token, process)
+    step = None
 
-    results, _ = run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start, detached=True)
+    def on_start(process):
+        mark_running(run, identifier, token, process, step)
+
+    def on_step(index):
+        nonlocal step
+        step = {"index": index + 1, "count": len(candidate["checks"]), "command": candidate["checks"][index], "started": time.time()}
+
+    results, _ = run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start, detached=True, on_step=on_step)
+    step = None  # what runs from here on compares with the start commit: none of the candidate's own checks
     verdicts = (same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir, on_start=on_start)
                 if candidate.get("baseline") else {})
     settle(results, verdicts, started_failing(run, candidate, project))
@@ -4820,7 +4830,7 @@ def close_landed(run):
 def note_landing(run, candidate, revision):
     """Record REVISION as the commit accepted CANDIDATE landed as, and settle its milestone. Under the board lock."""
     # The commit this candidate landed as: HEAD moving to it is no change to what was accepted (see `stands`).
-    candidate["landed"] = revision
+    candidate["landed"], candidate["landed_at"] = revision, int(time.time())
     # The commit is published and its recovery record gone: failing here would hide a landing that happened. The two
     # writes stand apart: a shared candidate without `landed` gives the board's fallback nothing to settle from.
     try:
@@ -5088,6 +5098,8 @@ def _accept_locked(run, project, identifier):
         state["start"] = landed
     save(run, state)
     candidate["accepted"] = True
+    if guidance is None:  # no commit follows: an isolated candidate, or a project with no repository
+        candidate["landed_at"] = int(time.time())
     save_candidate(run, candidate)
     milestone_note = ""
     if candidate.get("mode") == "isolated" and candidate.get("commit"):

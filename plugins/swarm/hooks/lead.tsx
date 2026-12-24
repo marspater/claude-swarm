@@ -17,9 +17,10 @@ export type RunStage = 'open' | 'paused' | 'closed'
 export type LeadWait = keyof typeof WAIT_WORDS
 /**
  * The context the coordinator holds now (its last step's, not its spend) and the figure it restarts at. The card says it
- * hands over next once HELD is RESTART_AT or more: the hooks' own rule must be that comparison, or the words are false.
+ * hands over next once HELD is RESTART_AT or more, and once the candidate is settled while one is about to land: the
+ * hooks' own rule must be that comparison, or the words are false.
  */
-export interface ContextRoom { readonly held?: number; readonly restartAt: number }
+export interface ContextRoom { readonly held?: number; readonly restartAt: number; readonly isLanding?: boolean }
 
 /** A value the pane saw change: what it was, and when. With no SINCE it is as it was first seen, and nothing moves. */
 export interface Seen<TValue> { readonly value: TValue; readonly from?: TValue; readonly since?: number }
@@ -76,6 +77,16 @@ export const PHASE_VIEWS = {
     holder: 'coordinator', word: 'waiting', status: 'waiting', icon: 'warn',
     detail: 'hands over to a fresh coordinator next',
     header: () => 'The coordinator has the run · hands over next',
+  },
+  'working-landing': {
+    holder: 'coordinator', word: 'working', status: 'coordinating', icon: 'info',
+    detail: 'hands over to a fresh coordinator once this candidate is settled',
+    header: () => 'The coordinator has the run · hands over once this candidate is settled',
+  },
+  'waiting-landing': {
+    holder: 'coordinator', word: 'waiting', status: 'waiting', icon: 'info',
+    detail: 'hands over to a fresh coordinator once this candidate is settled',
+    header: () => 'The coordinator has the run · hands over once this candidate is settled',
   },
   unanswered: {
     holder: 'coordinator', word: 'not answering', status: 'unreachable', icon: 'warn',
@@ -135,13 +146,6 @@ export const PHASE_VIEWS = {
 } as const satisfies Record<string, PhaseView>
 export type Phase = keyof typeof PHASE_VIEWS
 
-/** The toast each return to the leader shows, once; a planned handover shows none. */
-export const RETURN_TOASTS = {
-  unreachable: 'Swarm: the coordinator could not be reached, so this conversation has the run again.',
-  replaced: 'Swarm: the coordinator was replaced and no new one has started, so this conversation has the run again.',
-  unknown: 'Swarm: the coordinator no longer has the run, and no reason was recorded. This conversation has it again.',
-} as const satisfies Record<ReturnReason, string>
-
 /** What waits for the person: HERE in the conversation that drives the run, AWAY where the run is only looked at. */
 export const WAIT_WORDS = {
   budget: { here: 'a token budget is spent: raise it to go on', away: 'a token budget is spent' },
@@ -160,6 +164,7 @@ export const leaderMeta = (isDriven: boolean): string => isDriven ? 'this conver
 
 const NOTES_SUFFIX = { true: '-notes', false: '-bare' } as const
 const FULL_PHASES = { working: 'working-full', waiting: 'waiting-full' } as const
+const LANDING_PHASES = { working: 'working-landing', waiting: 'waiting-landing' } as const
 
 /** Whether the coordinator's context reached the figure it restarts at; an unknown context never has. */
 export const isFull = (room: ContextRoom): boolean => room.held !== undefined && Boolean(room.restartAt) && room.held >= room.restartAt
@@ -169,7 +174,7 @@ export function phaseOf(state: CoordinatorState, room: ContextRoom): Phase {
   if (state.kind === 'changing' || state.kind === 'succeeding') {
     return state.hasNotes === undefined ? state.kind : `${state.kind}${NOTES_SUFFIX[`${state.hasNotes}`]}`
   }
-  if ((state.kind === 'working' || state.kind === 'waiting') && isFull(room)) return FULL_PHASES[state.kind]
+  if ((state.kind === 'working' || state.kind === 'waiting') && isFull(room)) return (room.isLanding ? LANDING_PHASES : FULL_PHASES)[state.kind]
   return state.kind
 }
 
@@ -253,8 +258,11 @@ export interface HolderLineProps extends LeadProps { readonly holder?: Seen<Hold
 export function HolderLine($: EngineInterface, e: AnyRenderEvent, props: HolderLineProps): Drawing {
   if (props.mode === 'session') return null
   const phase = phaseOf(props.state, props.room)
-  const text = holderText(phase, props.stage, props.isDriven)
-  if (text === undefined) return null
+  const said = holderText(phase, props.stage, props.isDriven)
+  if (said === undefined) return null
+  // The size of its context against the size a fresh one takes over at, beside whoever holds the role.
+  const isHeld = PHASE_VIEWS[phase].holder === 'coordinator' && props.room.held !== undefined
+  const text = isHeld ? `${said} · ${meterText(props.room, METER_WORDS_COLUMNS)}` : said
   const { Box, Text } = $.ui.resolve(e)
   const { holder } = PHASE_VIEWS[phase]
   const isReturned = props.state.kind === 'returned'

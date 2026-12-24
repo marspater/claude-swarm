@@ -100,22 +100,32 @@ export function standingOf(entry: Pick<Roster[string], 'id' | 'revoked' | 'handi
   return { kind: isBusy ? 'working' : 'waiting' }
 }
 
+/** Opens the kind of every item that waits on the person. */
+export const LEAD_ITEM = 'lead-'
 /**
  * What a led RUN's Attention tab adds to the board's own items, for the person: what waits on them, and a run that came
  * back to its leader. Drawn by the pane alone: the hooks decide on the board's items, never on these.
  */
-export function leadItems(run: Pick<Swarm, 'lead' | 'isClosed' | 'readyToAccept' | 'policy' | 'posts'>): AttentionItem[] {
+export function leadItems(run: Pick<Swarm, 'lead' | 'isClosed' | 'readyToAccept' | 'policy' | 'posts' | 'landed'>): AttentionItem[] {
   if (!run.lead || run.isClosed) return []
-  const item = (kind: string, member = LEAD, seq = 0): AttentionItem => ({ kind: `lead-${kind}`, member, seq, text: '' })
+  const item = (kind: string, member = LEAD, seq = 0): AttentionItem => ({ kind: `${LEAD_ITEM}${kind}`, member, seq, text: '' })
   const { state } = run.lead
-  const landed = run.policy?.close === 'user' ? run.posts.findLast(post => post.approval?.what === 'close') : undefined
+  const closed = run.posts.findLast(post => post.approval?.what === 'close')
+  const isLanded = run.policy?.close === 'user' && awaitsClose(run)
   return [
     ...(state.kind === 'returned' ? [item(state.why)] : []),
     ...(run.readyToAccept && run.policy?.accept === 'user' ? [item('accept')] : []),
-    ...(landed ? [item('close', LEAD, landed.seq)] : []),
+    ...(isLanded ? [item('close', LEAD, closed?.seq)] : []),
     ...openAsks(run.posts).map(post => item('question', post.agent, post.seq)),
   ]
 }
+
+/**
+ * Whether the last work landed and nothing was asked for since. Read off the board's `landed`, since a shared candidate's
+ * commit puts no post on the board (seen 2026-12-24: nobody was told); off the approval post where a board has no `landed`.
+ */
+export const awaitsClose = (run: Pick<Swarm, 'landed' | 'posts'>): boolean =>
+  run.landed === undefined ? run.posts.some(post => post.approval?.what === 'close') : run.landed?.final === true
 
 /** The questions put to the leader that no later post of its own cites, oldest first. */
 export const openAsks = (posts: readonly Post[]): readonly Post[] => posts.filter(post => post.ask === true && post.to.includes(LEAD) &&

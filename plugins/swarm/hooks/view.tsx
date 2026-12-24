@@ -7,6 +7,7 @@ import { acceptPolicy, isChecking, isGating } from './roster'
 import { emblemStateOf, liveIndicator, memberAccents, memberHex, progressBar, semanticIcon, swarmEmblem, verdictIconOf } from './palette'
 import { graphHeight, graphWidth } from './graph'
 import { noteRenderCause } from './render-log'
+import { userWaits } from './status'
 
 export const PANE = 'swarm'
 const TITLE = 'Swarm Board'
@@ -88,6 +89,7 @@ export function shortcutBadge(shown: Swarm | undefined): ShortcutBadge {
     // No member works while a candidate's checks run: without this row the run read as finished (seen 2026-12-23).
     [isChecking(shown) || isGating(shown), 'checks running'],
     [waitsForAcceptance(shown), 'waiting for you'],
+    [userWaits(shown).some(wait => wait.kind === 'close'), 'landed, needs you'],
     [shown.isResting === true, 'landed'],
   ] as const).find(([holds]) => holds)?.[1]
   const text = [activity, attention > 0 ? attentionCount(attention) : undefined].filter(Boolean).join(' · ')
@@ -306,17 +308,19 @@ function shortcutButton($: EngineInterface, e: AnyRenderEvent, badge: ShortcutBa
   )
 }
 
-export function shortcut($: EngineInterface, e: AnyRenderEvent, isFrosted: boolean, singleCaption = false, shown?: Swarm, emblemOffset = 0, besidePeer = false) {
-  const { Box } = $.ui.resolve(e)
+export function shortcut($: EngineInterface, e: AnyRenderEvent, isFrosted: boolean, singleCaption = false, shown?: Swarm, emblemOffset = 0, besidePeer = false, line = '') {
+  const { Box, Text } = $.ui.resolve(e)
+  const caption = line && <Box key="swarm-band-line" flexShrink={1} minWidth={0}><Text size="caption" dimColor tabular wrap="truncate-end">{line}</Text></Box>
   const badge = shortcutBadge(shown)
   const button = shortcutButton($, e, badge, badge.text !== '' && !singleCaption)
   if (e.surface === 'terminal') return button
   const state = shown ? emblemStateOf(shown) : 'idle'
   if (e.surface !== 'desktop') {
     return (
-      <Box flexDirection="row" alignItems="center" flexShrink={0} columnGap="xs">
+      <Box flexDirection="row" alignItems="center" flexShrink={line ? 1 : 0} minWidth={0} columnGap="xs">
         {imageSlot($, e, { source: swarmEmblem(state, emblemOffset), alt: 'Swarm', width: 16, height: 16 })}
         {button}
+        {caption}
       </Box>
     )
   }
@@ -329,7 +333,8 @@ export function shortcut($: EngineInterface, e: AnyRenderEvent, isFrosted: boole
     <Box
       flexDirection="row"
       alignItems="center"
-      flexShrink={0}
+      flexShrink={line ? 1 : 0}
+      minWidth={0}
       columnGap="xs"
       // Over a backdrop the card is glass (a BackdropKit theme): a solid ground would stand on it as a coloured block.
       backgroundColor={isFrosted ? undefined : 'userMessageBackground'}
@@ -344,6 +349,7 @@ export function shortcut($: EngineInterface, e: AnyRenderEvent, isFrosted: boole
     >
       {imageSlot($, e, { source: swarmEmblem(state, emblemOffset), alt: 'Swarm', width: 16, height: 16 })}
       {button}
+      {caption}
     </Box>
   )
 }
