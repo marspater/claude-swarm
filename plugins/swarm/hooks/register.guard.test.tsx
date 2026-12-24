@@ -4251,6 +4251,15 @@ test('a compaction takes the leader\'s guide out of its conversation, and the ne
   expect(await says('After its own read')).toBe(false)
 })
 
+test('the instructions of the session\'s servers reach the conversation and the members that can call them, and no other', async ($, on) => {
+  on('prompt.attachment', (_, e) => ({ text: e.text }))
+  const led = await ledRun($, on)
+  led.agents.push({ id: 'v1', description: '@ver', type: 'swarm:verifier', status: 'running' }, { id: 'x1', description: 'other', type: 'general-purpose', status: 'running' })
+  const reads = async (agentId?: string) =>
+    (await $.prompt.attachment({ type: 'mcp_instructions_delta', text: 'SERVERS', origin: { kind: 'engine' }, ...(agentId && { agentId }) } as never)).text
+  expect([await reads(), await reads('c1'), await reads('a1'), await reads('v1'), await reads('x1')]).toEqual(['SERVERS', null, null, 'SERVERS', 'SERVERS'])
+})
+
 test('the leader hears of a finished run once, when the coordinator\'s own turn is over', async ($, on) => {
   const led = await ledRun($, on, { id: 'c1' }, { policy: { coordinator: 'agent', close: 'user' } })
   await restRole($, led)

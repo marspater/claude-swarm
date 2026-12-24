@@ -1002,6 +1002,8 @@ let phaseTold: ReadonlySet<Phase> = new Set<Phase>()
 // Whether this conversation holds the guide of a run's leader: `lost` once a compaction replaced what it had read.
 let leadGuide: 'unread' | 'held' | 'lost' = 'unread'
 const LEAD_GUIDE = '/skills/swarm/references/leading.md'
+// The members whose tools hold no MCP server of the session's: the verifier has the browser, the designer all of them.
+const NO_SERVER_TYPES: readonly string[] = [COORDINATOR_TYPE, 'swarm:worker', ...SPECIALISTS.map(kind => `swarm:${kind}`)]
 /** The leader's guide as text for this conversation, '' when it cannot be read. */
 const readLeadGuide = async ($: EngineInterface): Promise<string> => (await $.fs.read(`${$.plugin.root}${LEAD_GUIDE}`).catch(() => undefined))?.trim() ?? ''
 /** The run a typed `/swarm:swarm resume` named, and none (`''`) when it named one not. */
@@ -7882,6 +7884,13 @@ export const register: Register = on => {
   })
   // A member the kill retired may still hand back or message: that would start a paid turn for nothing. Only a
   // notification whose envelope names one of its agents as the sender is dropped; anything in doubt goes through.
+  // The instructions of the session's MCP servers are for whoever can call them: 32,000 characters that a member whose
+  // tools= leave those servers out read again at every step. The conversation keeps its own.
+  on('prompt.attachment', { type: 'mcp_instructions_delta' }, async ($, e, next) => {
+    if (e.agentId === undefined) return next(e)
+    const type = (await $.agent.list().catch((): AgentInfo[] => [])).find(one => one.id === e.agentId)?.type ?? ''
+    return NO_SERVER_TYPES.includes(type) ? { text: null } : next(e)
+  })
   on('prompt.submit', async ($, e, next) => {
     // Seen live: a member's turn ended on a routine READY while three others worked, and its hand-back and its task
     // notification each started a coordinator turn the board's own notice would start again.
