@@ -17,13 +17,13 @@ from .budget import DEFAULT_BUDGET, allocation, budget_bound, budget_usage, cold
 from .candidate import (
     FAILING, GATE_RUNNING_PREFIX, JSON_EXT, checks_running, gate_file, gate_waiter_running, held_verifiers,
     open_gates, rerun_no_owner, resting, route_of, running_record, sameness_measured, start_note, superseded_checks,
-    table_of, verifier_gone, waiter_running,
+    TURN_FILES, table_of, verifier_gone, waiter_running,
 )
 from .commands import ARG_COUNTS, close_by_policy, main, peeked_line
 from .commits import commit_before, is_ancestor, predecessor_work, project_is_repo, withdrawn_in, work_apart
 from .handover import handover_due, handover_next_check, land_milestone, retire_milestone_members, write_handover
 from .journal import (
-    COORDINATOR, EVENTS_FILE, LEAD, SHARED_LOCK, append_post, event, events_of, is_post, load_state, lock_held, private,
+    COORDINATOR, EVENTS_FILE, LEAD, RUN_NAME, SHARED_LOCK, append_post, event, events_of, is_post, load_state, lock_held, private,
 )
 from .metrics import (
     accepted_units, cold_step, cold_steps, context_ledger, held_band, peak_held_share, priced_loops, verifier_rework, warm_over_ttl,
@@ -34,7 +34,7 @@ from .posts import (
 )
 from .roster import (
     CONTEXT_STOP, DEFAULTS, LATEST, MEMBER_CAP, POLICY, POLICY_TAIL, accept_policy, assigned, assignment_start,
-    briefed, claims, context_stop, dependencies, detached, gate_on, landed_commit, member_generation, open_gaps,
+    briefed, claims, context_stop, dependencies, detached, gate_on, landed_commit, may_have_written, member_generation, open_gaps,
     own_report, planned, policy_of, sized_effort, successor, targets, validate_member, writes,
 )
 from .store import load, save
@@ -50,7 +50,7 @@ from .wakes import (
 __all__ = [
     "DEFAULT_BUDGET", "ANSWERS", "ARG_COUNTS", "CAUSES", "CONTEXT_STOP", "COORDINATOR", "DEFAULTS", "EVENTS_FILE", "FAILING", "LEAD",
     "GATE_RUNNING_PREFIX", "JSON_EXT", "KIND_WORDS", "LATEST", "MEMBER_CAP", "OUTCOMES", "POLICY", "POLICY_TAIL",
-    "REPORT_WORD", "RULINGS", "SHARED_LOCK", "SHELL_SPAN", "SHELL_WITH", "SUPPRESSED_EVENTS",
+    "REPORT_WORD", "RULINGS", "RUN_NAME", "SHARED_LOCK", "TURN_FILES", "may_have_written", "SHELL_SPAN", "SHELL_WITH", "SUPPRESSED_EVENTS",
     "SUPPRESSED_FILE", "WAKE_ATTEMPTS", "accept_policy", "accepted_units", "allocation", "answers_of",
     "append_post", "assigned", "assignment_start", "attention", "available_to_act", "briefed",
     "budget_bound", "budget_usage", "can_receive_turn", "checks_running", "claims", "close_by_policy", "cold_step", "cold_steps",

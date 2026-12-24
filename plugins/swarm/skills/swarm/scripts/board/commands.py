@@ -98,9 +98,10 @@ from .budget import (
 )
 from .candidate import (
     BUSY, CHECKS_RUNNING, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_PASSED, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX,
-    JSON_EXT, LIVE_CHECK, NO_RECOVERY, QUEUED_STALE_S, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
+    JSON_EXT, LIVE_CHECK, NO_RECOVERY, note_turn_files, QUEUED_STALE_S, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
     gate_running_record, gate_waiter_running, gated_ready, held_verifiers, holding, open_gates, queued_check,
-    ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured, stale_candidate_refusal, tree_note,
+    ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured,
+    stale_candidate_refusal, tree_note,
     stale_pass, start_note, superseded_checks, table_of, verified_pass, void_pass, waiter_running, waiting_verifiers,
     write_table,
 )
@@ -128,7 +129,7 @@ from .roster import (
     added_limit_errors, assignment_scope, assignments, briefed, cap, claimed_twice, claims, clean_protected,
     context_stop, crosses_milestones, cyclic, dependencies, detached, effort_of, family, family_limit_errors,
     has_pending_milestones, held_refusal, hold_milestones, is_protected, keeps_accepted_milestone, kind_of,
-    landed_commit, limit_errors, member_generation, member_logged, merge_after, milestone_refusal, model_of,
+    landed_commit, limit_errors, may_have_written, member_generation, member_logged, merge_after, milestone_refusal, model_of,
     next_milestone_context, next_name, off_claims, open_gaps, owes_uncovered, planned, policy_of, put_in_place,
     roster_counts, set_reviews, soft, started_as, stranded, successor, targets, team_of, token_policy_value,
     usable_name, validate_member, widens, writes,
@@ -1863,7 +1864,7 @@ def main(argv):
             briefs = [(p, [n for n in briefed(p) if n != new]) for p in posts if p["agent"] == COORDINATOR and old in briefed(p)]
             own = [p for p, reached in briefs if reached == [old]]
             shared = [p for p, reached in briefs if len(reached) > 1]
-            done = finished_ready(members[old], posts, old)
+            done = finished_ready(members, posts, old)
             if done:  # a predecessor's own brief quotes those shared with the members before it, and is left out here
                 line = set(lineage(new, members))
                 shared = [p for p in posts if p["agent"] == COORDINATOR and len(briefed(p)) > 1 and line & set(briefed(p))]
@@ -3946,7 +3947,10 @@ def main(argv):
                 # What tells a writer at rest from one at work (`verify.writers_since`). A duration of 0 is the hooks'
                 # second try at a wake, and no turn's end.
                 if duration and member.get("id") in args[1:]:
-                    event(d, "turn-over", member=name, at_ns=time.time_ns())
+                    at_ns = time.time_ns()
+                    event(d, "turn-over", member=name, at_ns=at_ns)
+                    if name != COORDINATOR and may_have_written(member):
+                        note_turn_files(d, at_ns)
                 if name == COORDINATOR:  # a turn it ended answers every wake it was sent, read or not
                     changed |= member.get("id") in args[1:] and member.pop("told", None) is not None
                     continue

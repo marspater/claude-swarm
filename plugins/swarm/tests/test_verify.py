@@ -4109,10 +4109,14 @@ class LandingDataLoss(Folders):
         board, post, gate = team(proj, "Two verifiers")
         run(*post, "member", "v2", "role=verifier")
         run(*post, "ready", "w", text="done")
-        cand = json.loads(run(*gate, "prepare", "shared", "--check", "sleep 2"))["candidate"]
+        started = self._folder() / "started"
+        cand = json.loads(run(*gate, "prepare", "shared", "--check", "touch %s; sleep 2" % shlex.quote(str(started))))["candidate"]
         # Both are sent the same candidate: the second starts while the first one's checks run.
         first = subprocess.Popen([*gate, "test", cand, "v"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        time.sleep(0.8)
+        deadline = time.monotonic() + 30
+        while not started.exists() and first.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert started.exists(), "the first one's checks never started"
         second = subprocess.Popen([*gate, "test", cand, "v2"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         out, err = first.communicate(timeout=60)
         assert first.returncode == 0 and "VERIFIED " + cand in out, (out, err)
@@ -4511,9 +4515,11 @@ class LandingDataLoss(Folders):
         os.chmod(board / ".lock", 0o400)
         try:
             # A real process: the lock it falls back to is the shared one, which other readers hold with it.
-            subprocess.run([*post, "attention", "--json"], capture_output=True, text=True)
+            said = subprocess.run([*post, "attention", "--json"], capture_output=True, text=True)
         finally:
             os.chmod(board / ".lock", 0o600)
+        assert said.returncode == 0, said.stderr
+        assert "items" in json.loads(said.stdout), said.stdout
         assert journal.read_bytes() == cut
 
     def test_a_pointer_that_never_had_a_registration_survives_another_change_to_gitmodules(self):
@@ -5227,6 +5233,114 @@ class DetachedChecks(Folders):
         verify.event(board, "step", actor="w")
         self._checks(cand, self._queue(board))
         self.assertEqual(self._check(board)["reason"], "dirty", self._check(board))
+
+    def _scripted(self, name, *lines):
+        """A run whose one check is a script of LINES, with BOARD in them its board command, RUNDIR its
+        folder and STEP a step of @w's (`_step`), queued: (board, the board command as arguments)."""
+        script = self.root / (name + ".sh")
+        board, _ = self._run("sh " + shlex.quote(str(script)), name=name)
+        post = [sys.executable, SCRIPTS / "board.py", board]
+        run(*post, "member", "w", "id=id-w")
+        command = " ".join(shlex.quote(str(part)) for part in post)
+        script.write_text("\n".join(line.replace("BOARD", command).replace("RUNDIR", shlex.quote(str(board)))
+                                    .replace("STEP", self._step(board)) for line in lines) + "\n")
+        self._queue(board)
+        return board, post
+
+    def _set_aside(self, board):
+        return sorted(verify.read_leftovers(self.proj, board)["output"])
+
+    def test_a_writers_file_a_check_touches_or_rewrites_is_never_check_output(self):
+        for name, later in (("touch", "touch new.py"), ("chmod", "chmod 755 new.py"),
+                            ("rewritten", "cp new.py n.tmp && mv n.tmp new.py")):
+            with self.subTest(name):
+                board, post = self._scripted(name, "STEP", "echo work > new.py", "BOARD rearm 900 id-w", "sleep 0.1", later)
+                run(*post, "checks", "--owed")
+                check = self._check(board)
+                self.assertEqual((check["state"], check["reason"]), ("infrastructure", "dirty"), check)
+                self.assertIn("before a writer's last turn had ended", check["changed"]["why"])
+                self.assertEqual(self._set_aside(board), [])
+
+    def test_output_of_an_earlier_candidate_written_anew_after_a_writers_turn_is_output_again(self):
+        board, post = self._scripted("anew", "STEP", "BOARD rearm 900 id-w", "sleep 0.1", self.WRITES)
+        for again in (False, True):
+            with self.subTest(again=again):
+                if again:
+                    run(*self.gate, "prepare", "shared", "--check", "sh " + shlex.quote(str(self.root / "anew.sh")))
+                    self._queue(board)
+                run(*post, "checks", "--owed")
+                self.assertEqual(self._check(board)["state"], "green", self._check(board))
+                self.assertEqual(len(self._set_aside(board)), 2)
+
+    def test_a_turns_end_whose_files_are_not_on_record_leaves_new_files_source(self):
+        board, post = self._scripted("unlisted", "STEP", "BOARD rearm 900 id-w", "rm RUNDIR/.turn-files.json", self.WRITES)
+        run(*post, "checks", "--owed")
+        self.assertIn("is not on record", self._check(board)["changed"]["why"])
+        self.assertEqual(self._set_aside(board), [])
+
+    def test_a_writer_retired_while_the_checks_run_may_have_written_there(self):
+        board, post = self._scripted("retired", "echo work > new.py", "BOARD member w killed=1")
+        verify.event(board, "step", actor="w")
+        run(*post, "checks", "--owed")
+        self.assertIn("@w may have written there", self._check(board)["changed"]["why"])
+        self.assertEqual(self._set_aside(board), [])
+
+    def test_a_writer_retired_before_the_checks_started_wrote_none_of_it(self):
+        board, post = self._scripted("before", self.WRITES)
+        run(*post, "member", "x", "role=worker", "id=id-x")
+        verify.event(board, "step", actor="x")
+        run(*post, "member", "x", "killed=1")
+        run(*post, "checks", "--owed")
+        self.assertEqual(self._check(board)["state"], "green", self._check(board))
+
+    def test_another_runs_writer_in_the_checkout_may_have_written_there(self):
+        def at_work(other, log):
+            verify.event(other, "step", actor="z")
+
+        def ended_since(other, log):
+            verify.event(other, "step", actor="z")
+            verify.event(other, "turn-over", member="z", at_ns=time.time_ns() + 3600 * 10**9)
+
+        def at_rest(other, log):
+            at_work(other, log)
+            verify.event(other, "turn-over", member="z", at_ns=time.time_ns())
+            run(sys.executable, SCRIPTS / "board.py", other, "ready", "z", text="done")
+
+        def isolated(other, log):
+            at_work(other, log)
+            run(sys.executable, SCRIPTS / "board.py", other, "member", "z", "isolated=1")
+
+        def closed(other, log):
+            at_work(other, log)
+            state = json.loads((other / "members.json").read_text())
+            (other / "members.json").write_text(json.dumps({**state, "closed": True}))
+            time.sleep(0.05)  # the file system's clock is a coarse one
+
+        def quiet(other, log):
+            at_work(other, log)
+            os.utime(log, (1, 1))
+        for happens, state in ((at_work, "infrastructure"), (ended_since, "infrastructure"), (at_rest, "green"),
+                               (isolated, "green"), (closed, "green"), (quiet, "green")):
+            with self.subTest(happens.__name__):
+                board, post = self._scripted(happens.__name__, self.WRITES)
+                other = Path(run(sys.executable, SCRIPTS / "board.py", board.parent / "other", "init", "Other").strip())
+                run(sys.executable, SCRIPTS / "board.py", other, "member", "z", "id=id-z")
+                happens(other, other / "events.jsonl")
+                run(*post, "checks", "--owed")
+                check = self._check(board)
+                self.assertEqual(check["state"], state, check)
+                self.assertEqual(bool(self._set_aside(board)), state == "green")
+                if state != "green":
+                    self.assertIn("of the run " + other.name, check["changed"]["why"])
+
+    def test_one_candidates_output_leaves_the_next_its_whole_allowance(self):
+        with mock.patch.object(verify, "LEFT_DIGEST_BYTES", 100):
+            board, _ = self._run("true", name="allowance")
+            for name in ("a.bin", "b.bin"):
+                (self.proj / name).write_bytes(b"x" * 60)
+                entry = verify.output_entry(self.proj / name, verify.LeftBudget())
+                self.assertIn(name, verify.record_output(board, self.proj, {"candidate": name}, {name: entry}))
+            self.assertEqual(verify.untracked_sources(self.proj), set())
 
     def test_new_files_stay_dirty_when_the_log_cannot_tell(self):
         for name, command, why in (("gone", "rm %s", "No such file"), ("cut", "echo '{\"kind\": \"st' >> %s", "cannot be read")):

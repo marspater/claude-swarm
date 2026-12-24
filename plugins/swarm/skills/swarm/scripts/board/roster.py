@@ -425,6 +425,11 @@ def writes(entry):
             and entry.get("consult") != "1" and kind_of(entry) not in READ_ONLY)
 
 
+def may_have_written(member: dict) -> bool:
+    """Whether MEMBER, retired since or not, may have written files: anyone but a member that only reads."""
+    return bool(claims(member)) or writes({**member, "killed": None})
+
+
 def off_claims(name, member, members, files):
     """[(name, why)] for each of FILES (from `changed_files`) that NAME may not change, judged as the hooks' Edit guard
     judges an edit: another active writer's claim keeps it out, and with paths= of its own only what they cover is its."""

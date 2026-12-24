@@ -1021,7 +1021,7 @@ test('spend guards: a read that would take a member past its stop is refused bef
   // 125,000 bytes are 50k tokens. `long.log` is past what the hooks read at once: 40-byte lines, as far as they see.
   const sizes: Record<string, number | undefined> = {
     '/project/a.ts': 125_000, '/project/b.ts': 125_000, '/project/c.ts': 125_000, '/project/long.log': 90_000_000,
-    '/project/shot.png': 3_000_000, '/project/nosize.ts': undefined,
+    '/project/shot.png': 3_000_000, '/project/tiny.png': 2_000, '/project/tiny.pdf': 2_000, '/project/nosize.ts': undefined,
   }
   const { answer, board } = owning(on, {
     board: () => posts({ agent: 'coordinator', to: ['scout'], text: '@scout BRIEF' }),
@@ -1046,9 +1046,10 @@ test('spend guards: a read that would take a member past its stop is refused bef
   const clock = mock.clock(on)
   await drives($)
   await clock.advance(2000)
-  const reads = async (agentId: string, ...calls: (readonly [file: string, slice?: { limit?: number; offset?: number; allow_large?: boolean }])[]) =>
+  const reads = async (agentId: string, ...calls: (readonly [file: string, slice?: { limit?: number; offset?: number; pages?: string; allow_large?: boolean }])[]) =>
     (await Promise.all(calls.map(([file, slice]) => toolCall($, { tool: 'Read', file_path: `/project/${file}`, ...slice, agentId } as ToolInput)))).map(result => result.deny)
   const refused = expect.stringContaining('This read does not fit, so nothing was read')
+  const fewerPages = expect.stringMatching(/^This read does not fit.*Read fewer pages with pages, or report with ready/)
   // a slice of it would be refused the same way, so none is advised
   const unsized = expect.stringMatching(/^The size of this file could not be read, so nothing was read: (?!.*slice).*Check the path, or report with ready/)
 
@@ -1063,6 +1064,9 @@ test('spend guards: a read that would take a member past its stop is refused bef
     { name: 'the lines asked for: 125 bytes each, 400 of them 20k tokens', holds: 170_000, calls: [['a.ts', { offset: 601 }], ['a.ts', { limit: 400 }]], expected: [undefined, refused] },
     { name: 'a limit that is no count reads the whole file', holds: 180_000, calls: [['a.ts', { limit: -1 }]], expected: [refused] },
     { name: 'an image counts by its own cap, not its bytes', holds: 190_000, calls: [['shot.png']], expected: [undefined] },
+    { name: 'however few its bytes', holds: 196_000, calls: [['tiny.png']], expected: [refused] },
+    { name: 'a PDF counts the pages asked for, not its bytes', holds: 170_000, calls: [['tiny.pdf', { pages: '3-5' }], ['tiny.pdf', { pages: '1-20' }], ['tiny.pdf']], expected: [undefined, fewerPages, fewerPages] },
+    { name: 'pages that cannot be told count as the most one Read returns', holds: 120_000, calls: [['tiny.pdf', { pages: 'x' }], ['tiny.pdf', { pages: '9-2' }], ['tiny.pdf', { pages: '4' }]], expected: [fewerPages, fewerPages, undefined] },
     { name: 'an unreadable size near the stop', holds: 176_000, calls: [['gone.ts'], ['nosize.ts']], expected: [unsized, unsized] },
     { name: 'an unreadable size far from it', holds: 100_000, calls: [['gone.ts'], ['nosize.ts']], expected: [undefined, undefined] },
     { name: 'an unreadable size with the host\'s own cap lifted', holds: 30_000, calls: [['gone.ts', { allow_large: true }]], expected: [unsized] },

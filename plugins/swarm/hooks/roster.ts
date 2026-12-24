@@ -470,15 +470,32 @@ export const VERIFIER_STOP = 300_000
 const BYTES_PER_TOKEN = 2.5
 /** What a read whose size is not known counts as: the most tokens of text one Read returns by default. */
 export const UNKNOWN_READ = 25_000
-// What a file that is not read as text adds at most, whatever its bytes: an image's visual-token limit (4,784), and a
-// PDF's 20 pages a Read, each up to 3,000 tokens of text and 1,568 of image (the docs' vision and PDF pages).
+// What a file that is not read as text adds at most, whatever its bytes, which compression makes few: an image's
+// visual-token limit (4,784), and for each page of a PDF up to 3,000 tokens of text and 1,568 of image (the docs' vision
+// and PDF pages). One Read returns at most 20 pages, and a PDF of more than 10 only by its `pages`.
 const IMAGE_READ = 4_784
-const PDF_READ = 20 * (3_000 + 1_568)
-const MEDIA_READS: ReadonlyMap<string, number> = new Map([
-  ['png', IMAGE_READ], ['jpg', IMAGE_READ], ['jpeg', IMAGE_READ], ['gif', IMAGE_READ], ['webp', IMAGE_READ], ['pdf', PDF_READ],
-])
-/** The most a read of PATH adds to a context when it is not read as text, or undefined. */
-export const mediaRead = (path: string): number | undefined => MEDIA_READS.get(path.slice(path.lastIndexOf('.') + 1).toLowerCase())
+const PDF_PAGE_READ = 3_000 + 1_568
+const PDF_PAGES_MAX = 20
+const PDF_PAGES_WHOLE = 10
+const IMAGE_TYPES: ReadonlySet<string> = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp'])
+const PDF_TYPE = 'pdf'
+// A page or a range of them: "3" → ("3"), "10-20" → ("10", "20"); rejects "x" and "3-".
+// https://regex101.com/?flavor=javascript&regex=%5E%28%5Cd%2B%29%28%3F%3A-%28%5Cd%2B%29%29%3F%24&flags=gm&testString=3%0A10-20%0Ax%0A3-
+const PDF_PAGES = /^(\d+)(?:-(\d+))?$/
+/** How many pages a PDF Read's `pages` asks for: the most one Read returns when it cannot be told. */
+function pdfPages(pages: unknown): number {
+  if (pages === undefined) return PDF_PAGES_WHOLE
+  const asked = PDF_PAGES.exec(String(pages).trim())
+  const count = asked ? Number(asked[2] ?? asked[1]) - Number(asked[1]) + 1 : PDF_PAGES_MAX
+  return count >= 1 ? Math.min(count, PDF_PAGES_MAX) : PDF_PAGES_MAX
+}
+const fileType = (path: string): string => path.slice(path.lastIndexOf('.') + 1).toLowerCase()
+export const isPdf = (path: string): boolean => fileType(path) === PDF_TYPE
+/** The most a read of PATH, of PAGES for a PDF, adds to a context when it is not read as text, or undefined. */
+export function mediaRead(path: string, pages?: unknown): number | undefined {
+  if (isPdf(path)) return pdfPages(pages) * PDF_PAGE_READ
+  return IMAGE_TYPES.has(fileType(path)) ? IMAGE_READ : undefined
+}
 /** The tokens BYTES of text add to a context, or undefined for a count that is none. */
 export const readTokens = (bytes: number | undefined): number | undefined => bytes !== undefined && Number.isFinite(bytes) && bytes >= 0 ? Math.ceil(bytes / BYTES_PER_TOKEN) : undefined
 /** What one model step read to answer: the context its member holds now. */

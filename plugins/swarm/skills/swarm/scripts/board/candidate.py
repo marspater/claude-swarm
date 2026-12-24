@@ -1,11 +1,12 @@
 """The candidate on the table and each member's gate, as the files say they stand. Starts and stops nothing."""
+import contextlib
 import json
 import os
 import re
 import sys
 import time
 
-from common import atomic_write
+from common import atomic_write, git
 
 from .commits import changed_files
 from .journal import COORDINATOR, VERIFICATION_FILE, lock_held
@@ -197,6 +198,10 @@ def gate_item(d, state, posts):
     return None
 
 
+TURN_FILES = ".turn-files.json"  # {"at_ns", "names"}: `note_turn_files`' record of the last writer's turn end
+TURN_FILES_TIMEOUT = 10  # seconds for each of its Git calls
+
+
 def table_of(d):
     """verification.json of run D as a dict, or None."""
     try:
@@ -205,6 +210,22 @@ def table_of(d):
     except (OSError, ValueError):
         return None
     return table if isinstance(table, dict) else None
+
+
+def note_turn_files(d: str, at_ns: int) -> None:
+    """A writer's turn ended at AT_NS while the checks of run D's shared candidate run: record the checkout's untracked
+    files, but the output an earlier check is known to have written: these checks may write it anew. One named there may
+    be the writer's, whatever its times say later (`verify.check_output_of`). A listing Git fails leaves the record of an earlier end, which verify reads as none for this one."""
+    table = table_of(d)
+    if not table or table.get("mode") != "shared" or (check_of(table) or {}).get("state") != "running":
+        return
+    import verify  # late
+    with contextlib.suppress(OSError, ValueError):
+        root = os.fsdecode(git(table["path"], "rev-parse", "--show-toplevel", timeout=TURN_FILES_TIMEOUT) or b"").rstrip("\n")
+        listed = git(root, "ls-files", "-z", "--others", "--exclude-standard", timeout=TURN_FILES_TIMEOUT) or b""
+        found = {name for name in listed.split(b"\0") if name}
+        names = sorted(map(os.fsdecode, found - verify.set_aside(root, sorted(found))))
+        atomic_write(os.path.join(d, TURN_FILES), json.dumps({"at_ns": at_ns, "names": names}))
 
 
 def check_of(table):

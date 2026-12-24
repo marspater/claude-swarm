@@ -8,7 +8,7 @@ import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME,
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, UNKNOWN_READ, acceptPolicy, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, UNKNOWN_READ, acceptPolicy, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isPdf, isWindingDown, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type HolderSpot, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -531,16 +531,17 @@ async function readBytes($: EngineInterface, path: string, size: number, limit?:
   // Lines past what the hooks can read: as long as those before them are on average.
   return limit === undefined ? size : Math.min(size, limit * FS_READ_MAX / lines.length)
 }
-type ReadCall = { readonly tool: string; readonly file_path?: unknown; readonly limit?: unknown; readonly offset?: unknown; readonly allow_large?: unknown }
+type ReadCall = { readonly tool: string; readonly file_path?: unknown; readonly limit?: unknown; readonly offset?: unknown; readonly pages?: unknown; readonly allow_large?: unknown }
 /** The tokens a Read is about to add to its member's context (0 for any other tool), and whether the file's size told them. */
 async function readEstimate($: EngineInterface, e: ReadCall): Promise<{ readonly adds: number; readonly isSized: boolean }> {
   if (e.tool !== 'Read') return { adds: 0, isSized: true }
   const path = String(e.file_path)
-  const media = mediaRead(path)
+  const media = mediaRead(path, e.pages)
+  if (media !== undefined) return { adds: media, isSized: true }
   let bytes: number | undefined
   try {
     const { size } = await $.fs.stat(path)
-    bytes = media === undefined ? await readBytes($, path, size, lineCount(e.limit), lineCount(e.offset)) : size
+    bytes = await readBytes($, path, size, lineCount(e.limit), lineCount(e.offset))
   } catch {
     // Unknown, as a size the host leaves out is.
   }
@@ -549,7 +550,7 @@ async function readEstimate($: EngineInterface, e: ReadCall): Promise<{ readonly
   if (tokens === undefined) return { adds: e.allow_large ? Infinity : UNKNOWN_READ, isSized: false }
   // The host returns at most UNKNOWN_READ tokens of text from one Read unless `allow_large` lifts that: a large file
   // read whole is refused or cut there, so counting its full size would block the step's other reads for nothing.
-  return { adds: Math.min(media ?? (e.allow_large ? Infinity : UNKNOWN_READ), tokens), isSized: true }
+  return { adds: Math.min(e.allow_large ? Infinity : UNKNOWN_READ, tokens), isSized: true }
 }
 const READ_UNCHECKED = 'Swarm could not check whether this read fits in your context, so nothing was read. Try it once more; if it is refused again, report this sentence to the coordinator.'
 
@@ -573,7 +574,7 @@ async function contextCeiling($: EngineInterface, agentId: string, e: ReadCall, 
       const report = isVerifier ? 'give your verdict, saying in text what you did not reach' : 'report with ready, listing in uncovered what you did not reach'
       const holds = `the ${compact(held + reads)} you hold with this step's other reads, past your stop of ${compact(stop)}`
       if (!isSized) return `The size of this file could not be read, so nothing was read: it could take you from ${holds}. Check the path, or ${report}.`
-      return `This read does not fit, so nothing was read: it would add about ${compact(adds)} tokens to ${holds}. Read a slice with limit, or ${report}.`
+      return `This read does not fit, so nothing was read: it would add about ${compact(adds)} tokens to ${holds}. Read ${isPdf(String(e.file_path)) ? 'fewer pages with pages' : 'a slice with limit'}, or ${report}.`
     }
     if (adds) readsBy.set(agentId, reads + adds)
     return undefined

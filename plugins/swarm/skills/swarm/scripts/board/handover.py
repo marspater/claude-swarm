@@ -9,7 +9,7 @@ from .budget import budget_usage, cold_wake, member_budget, used_by
 from .candidate import table_of
 from .journal import COMMIT, COORDINATOR, append_post, event, events_of, is_handback
 from .lease import FILED
-from .posts import ledger, readiness, rejected
+from .posts import ledger, readiness, rejected, unmet
 from .roster import assigned, briefed, cap, kind_of, member_generation, newest_statement, policy_of, writes
 from .store import save
 from .waiters import stop_gate
@@ -57,12 +57,16 @@ def handover_remaining(member, posts, name):
     return list(newest["uncovered"]) if newest and isinstance(newest.get("uncovered"), list) else None
 
 
-def finished_ready(member, posts, name):
-    """The READY that ended NAME's assignment, or None: its newest statement, with nothing left uncovered, and neither
-    rejected nor followed by a new brief since. Not `readiness`, which holds a READY back once the coordinator asks its
-    author for more: the ask that hands a finished piece on is one."""
-    post = newest_statement(member, [post for post in posts if post["agent"] == name])
+def finished_ready(members, posts, name):
+    """The READY that ended NAME's assignment, or None: its newest statement, with nothing left uncovered, neither
+    rejected nor followed by a new brief since, and made on dependencies that still stand. Not NAME's own `readiness`,
+    which holds a READY back once the coordinator asks its author for more: the ask that hands a finished piece on is one."""
+    post = newest_statement(members[name], [post for post in posts if post["agent"] == name])
     if not post or post.get("kind") != "ready" or post.get("uncovered") != []:
+        return None
+    # A dependency that reported anew since counts as `readiness` counts it: this READY was not made on that report.
+    stood = {other: report for other, report in readiness(members, posts).items() if report["seq"] < post["seq"]}
+    if unmet(members[name], members, stood, post["seq"]):
         return None
     return None if any(later["seq"] > post["seq"] and name in [*rejected(later), *briefed(later)] for later in posts) else post
 

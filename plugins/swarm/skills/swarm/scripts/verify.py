@@ -22,12 +22,12 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, NoReturn
+from typing import Any, Callable, NamedTuple, NoReturn
 import uuid
 
 sys.dont_write_bytecode = True
 from common import GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, planned, private, readiness, route_of, save, shown, successor, withdrawn_in, writes
+from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, private, readiness, route_of, save, shown, successor, withdrawn_in, writes
 
 RUN_CLOSED = "the run is closed"
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
@@ -3112,13 +3112,14 @@ def set_aside(root: "Path | str", names: "list[bytes]", *, deadline: "float | No
         output = json.loads((Path(os.fsdecode(git_dir.rstrip(b"\n"))) / LEFTOVERS_FILE).read_text(encoding="utf-8"))["output"]
     except (OSError, ValueError, KeyError, TypeError):
         return set()
-    budget, aside = LeftBudget(), set()
+    aside = set()
     for name in names if isinstance(output, dict) else ():
         info = output.get(os.fsdecode(name))
         if not isinstance(info, dict) or info.get("digest") in (None, UNREADABLE):
             continue
         with suppress(OSError):
-            now = output_entry(Path(root) / os.fsdecode(name), budget)
+            # A budget of its own: each was within one when recorded, and no other candidate's output may turn it to source.
+            now = output_entry(Path(root) / os.fsdecode(name), LeftBudget())
             if all(info.get(key) == value for key, value in now.items()):
                 aside.add(name)
     return aside
@@ -4000,13 +4001,19 @@ def tree_changes(run: Path, candidate: "dict[str, Any]", why: "str | None" = Non
     return {**(capped(names) or {"paths": [], "count": 0}), "why": why}
 
 
-def writers_since(run: Path, token: str) -> "tuple[list[str], int]":
-    """(the writers that may be at work in the checkout, when the last turn of any other ended, in ns, 0 for none), by
-    the run's log for the checks TOKEN names. At work is one with a `step` line and no `turn-over` line after it (a step
-    is logged once the model answered, before the tools it called have run), or one that may be editing now. One killed
-    before the checks started is not. A log that does not hold their start, or a line of it that cannot be read, is a
-    ValueError."""
-    started, stepped, ended = False, {}, {}
+class TreeStart(NamedTuple):
+    """What the checkout held as a candidate's checks started: what they wrote is told from a writer's by it."""
+    began: int  # the file system's own time of the start
+    listed: int  # the clock's time as UNTRACKED was listed, comparable to a `turn-over` line's
+    untracked: "set[bytes]"
+    retired: "set[str]"  # the members already retired: one retired later may have written while the checks ran
+
+
+def turns_in(run: Path, token: "str | None" = None) -> "tuple[dict[str, bool], dict[str, int]]":
+    """({actor with a step: whether its last came after the checks TOKEN names started}, {member whose turn ended after
+    its last step: when, in ns}) by RUN's log. A log that does not hold TOKEN's start, or a line of it that cannot be
+    read, is a ValueError."""
+    started, stepped, ended = token is None, {}, {}
     for line in (run / EVENTS_FILE).read_bytes().splitlines():
         if not line.strip():
             continue
@@ -4028,30 +4035,95 @@ def writers_since(run: Path, token: str) -> "tuple[list[str], int]":
             ended[str(entry.get("member"))] = entry["at_ns"]
     if not started:
         raise ValueError("the run's log does not say when the checks started")
+    return stepped, ended
+
+
+def writers_since(run: Path, token: "str | None", retired: "set[str]") -> "tuple[list[str], int]":
+    """(the writers that may be at work in the checkout, when the last turn of any other ended, in ns, 0 for none), by
+    the run's log for the checks TOKEN names, or by all of it for None. At work is one with a `step` line and no
+    `turn-over` line after it (a step is logged once the model answered, before the tools it called have run), or one
+    that may be editing now. One of RETIRED, who were before the checks started, is not, unless it stepped since; for
+    None, where no line says what came since, they are left out."""
+    stepped, ended = turns_in(run, token)
     state, posts = load(run, repair=False)
     members = state["members"]
     # One killed since may have written before it was; an actor the roster does not hold is nobody known to only read.
-    readers = {COORDINATOR, LEAD, *(name for name, member in members.items()
-                                    if not claims(member) and not writes({**member, "killed": None}))}
+    readers = {COORDINATOR, LEAD, *(name for name, member in members.items() if not may_have_written(member))}
+    if token is None:
+        readers |= retired
     working = {name for name, during in stepped.items() if name not in readers and name not in ended
-               and (during or not members.get(name, {}).get("killed"))}
+               and (during or name not in retired)}
     working |= {name for name, member in members.items() if may_be_editing(name, member, posts)}
     return sorted(working), max((at for name, at in ended.items() if name not in readers), default=0)
 
 
-def check_output_of(run: Path, candidate: "dict[str, Any]", created: "set[bytes]", began: int) -> "dict[str, Any]":
-    """{path: its record} of CREATED, the untracked files that are new since the checks started, when each is the
-    checks' own output: a shared candidate's, written after every writer's last turn ended. ValueError says why they are not.
-    BEGAN is the file system's own time of the start: a file older than that was there, unseen (an ignore rule gone)."""
+# A run whose log took no line for this long before the checks started has nobody at work: a session that ended without
+# closing its run leaves a step with no turn's end behind, and would have every new file read as its writer's for good.
+OTHER_RUN_QUIET_NS = 3600 * 10**9
+
+
+def other_runs(run: Path, root: Path, names: "set[bytes]") -> "list[Path]":
+    """The runs beside RUN whose members may write one of NAMES, files of ROOT's checkout: those of its own project,
+    and of every project a file lies in.
+    shortcut: a run of a project elsewhere in the checkout that writes outside its own folder is not found; keep a
+    registry of runs beside the verification lock if that is ever seen."""
+    folders = {run.parent, *(folder / ".swarm" for name in names for folder in (root / os.fsdecode(name)).parents
+                             if folder == root or root in folder.parents)}
+    return sorted(path.parent for folder in folders for path in folder.glob("*/members.json")
+                  if RUN_NAME.fullmatch(path.parent.name) and not path.parent.samefile(run))
+
+
+def refuse_other_writers(run: Path, root: Path, created: "set[bytes]", start: TreeStart) -> None:
+    """ValueError when a writer of another run (`other_runs`) may have written one of CREATED since START. Its log holds
+    no line for these checks, so any turn of its that is open now, or ended since, counts."""
+    for other in other_runs(run, root, created):
+        log = other / EVENTS_FILE
+        if not log.exists() or log.stat().st_mtime_ns < start.listed - OTHER_RUN_QUIET_NS:
+            continue
+        state = load_state(other)
+        # Its roster as it stood when the checks started: written since, it no longer says who was retired by then.
+        settled = (other / "members.json").stat().st_ctime_ns < start.began
+        if settled and state.get("closed"):
+            continue
+        apart = {name for name, member in state["members"].items()
+                 if member.get("isolated") == "1" or (settled and member.get("killed"))}
+        working, rested = writers_since(other, None, apart)
+        if working or rested >= start.listed:
+            raise ValueError("%s of the run %s may have written there while the checks ran, so a new file is not known to "
+                             "be the checks' own" % (", ".join("@" + shown(name) for name in working) or "a writer",
+                                                     shown(other.name)))
+
+
+def files_at_rest(run: Path, rested: int, start: TreeStart) -> "set[bytes]":
+    """The untracked files that were there once the last writer's turn had ended, at RESTED: START's, or for a turn that
+    ended since, the board's record of that end. ValueError when it kept none."""
+    if rested < start.listed:
+        return start.untracked
+    try:
+        noted = json.loads((run / TURN_FILES).read_text(encoding="utf-8"))
+        if noted["at_ns"] == rested:
+            return {os.fsencode(name) for name in noted["names"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass  # as one that is of another turn's end
+    raise ValueError("which files were there when a writer's last turn ended is not on record")
+
+
+def check_output_of(run: Path, candidate: "dict[str, Any]", created: "set[bytes]", start: TreeStart) -> "dict[str, Any]":
+    """{path: its record} of CREATED, the untracked files that are new since START, when each is the checks' own output:
+    a shared candidate's, and absent when every writer's last turn had ended. ValueError says why they are not. A file
+    older than the start was there, unseen (an ignore rule gone). No later time is evidence: a check that touches a
+    writer's file moves its ctime, and one that rewrites it gives it a new inode."""
     if candidate["mode"] != "shared":
         raise ValueError("files the checks write are set aside in a shared checkout only")
-    writers, rested = writers_since(run, candidate["check"]["token"])
+    writers, rested = writers_since(run, candidate["check"]["token"], start.retired)
     if writers:
         raise ValueError("%s may have written there while the checks ran, so a new file is not known to be the checks' own"
                          % ", ".join("@" + shown(name) for name in writers))
     found = repository(Path(candidate["path"]))
     if found is None:
         raise ValueError("not a git repository")
+    refuse_other_writers(run, found[0], created, start)
+    at_rest = files_at_rest(run, rested, start)
     budget, output = LeftBudget(), {}
     for name in sorted(created):
         path = found[0] / os.fsdecode(name)
@@ -4059,25 +4131,24 @@ def check_output_of(run: Path, candidate: "dict[str, Any]", created: "set[bytes]
         if entry["digest"] in (None, UNREADABLE):
             raise ValueError("%s cannot be read as check output: no plain file, or more than is read" % shown(name))
         born = os.lstat(path).st_ctime_ns  # never the mtime, which a tool can set
-        if born < began:
+        if born < start.began:
             raise ValueError("%s is older than the checks" % shown(name))
-        if born <= rested:
+        if name in at_rest:
             raise ValueError("%s was there before a writer's last turn had ended" % shown(name))
         output[os.fsdecode(name)] = entry
     return output
 
 
-def judge_tree(run: Path, candidate: "dict[str, Any]", untracked_before: "set[bytes]",
-               began: int) -> "tuple[dict[str, Any] | None, dict[str, Any]]":
+def judge_tree(run: Path, candidate: "dict[str, Any]", start: TreeStart) -> "tuple[dict[str, Any] | None, dict[str, Any]]":
     """(what a `dirty` tree differs in, or None for the candidate as prepared; the files its checks wrote beside it).
     The candidate's own digest, taken without those files, is what says that nothing else changed."""
     why = None
     try:
-        if not dirty(candidate, untracked_before):
+        if not dirty(candidate, start.untracked):
             return None, {}
-        created = untracked_sources(Path(candidate["path"])) - untracked_before
-        output = check_output_of(run, candidate, created, began) if created else {}
-        if output and not dirty(candidate, untracked_before, created):
+        created = untracked_sources(Path(candidate["path"])) - start.untracked
+        output = check_output_of(run, candidate, created, start) if created else {}
+        if output and not dirty(candidate, start.untracked, created):
             return None, output
     except (OSError, ValueError) as error:
         why = str(error)
@@ -4111,8 +4182,9 @@ def detached_checks(run, project, identifier, token):
         save_candidate(run, candidate)
         mark_running(run, identifier, token, None)
         began = os.stat(run / RUNNING_FILE).st_ctime_ns
+        retired = {name for name, member in load_state(run)["members"].items() if member.get("killed")}
     check_event(run, candidate)
-    untracked_before = untracked_sources(Path(candidate["path"]))
+    start = TreeStart(began, time.time_ns(), untracked_sources(Path(candidate["path"])), retired)
     logs, number, output_dir = attempt_logs(run, candidate)
 
     def on_start(process):
@@ -4129,7 +4201,7 @@ def detached_checks(run, project, identifier, token):
         same_on_start(run, project, candidate, results, timeout, deadline, output_dir, on_start)
     removed_by_change(results, started_runnable(run, candidate, project), candidate)
     # Before the outcome: checks that changed what they read say nothing of the work, whatever they exited.
-    changed, output = judge_tree(run, candidate, untracked_before, began)
+    changed, output = judge_tree(run, candidate, start)
     with board_lock(run):
         candidate = checks_in(run, project, identifier, token, "running")
         written = []

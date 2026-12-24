@@ -6461,6 +6461,23 @@ class PieceHandover(unittest.TestCase):
                 text = last_post(d, brief="w-2")["text"]
                 assert "Build the parser" in text and "work is done" not in text and "Read them before you start" in text, text
 
+    def test_a_ready_is_a_finished_assignment_only_while_what_it_was_built_on_stands(self):
+        revise, again = ("revise", "w", "--no-ask"), ("ready", "w", "--uncovered=[]")
+        for why, since, finished in (("stands", (), True), ("withdrawn", (revise,), False),
+                                     ("reported anew", (revise, again), False)):
+            with self.subTest(why):
+                d = self.finished()
+                run(d, "member", "b", "id=b1", "paths=lib", "depends=w")
+                run(d, "post", "coordinator", "--no-ask", "--brief=b", "@b Build the printer")
+                run(d, "read", "b")
+                run(d, "ready", "b", "--uncovered=[]", stdin="printer done")
+                for command in since:
+                    run(d, *command, stdin="the tokens change")
+                run(d, "replace", "b", "b-2")
+                text = last_post(d, brief="b-2")["text"]
+                self.assertEqual("work is done" in text, finished, text)
+                self.assertEqual("Build the printer" in text, not finished, text)
+
     def test_an_investigators_finding_is_no_finished_assignment(self):
         d = self.crew()
         run(d, "member", "i", "profile=investigator", "id=i1")
