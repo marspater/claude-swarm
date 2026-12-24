@@ -38,11 +38,13 @@ export type PhaseSignal = {
   /** The run waits, its last candidate landed and nothing posted since. */
   readonly resting?: boolean
   readonly closed: boolean
+  /** The run never had a member that writes, so a report owes no candidate, though it still wakes the coordinator. */
+  readonly isReadOnly?: boolean
 }
 
 const VERIFICATION_ITEMS: ReadonlySet<string> = new Set(['checks', 'dispatch', 'stale'])
 const REWORK_ITEMS: ReadonlySet<string> = new Set(['rework', 'dispute'])
-const INVESTIGATION_ITEMS: ReadonlySet<string> = new Set(['review'])
+const INVESTIGATION_ITEMS: ReadonlySet<string> = new Set(['review', 'uncovered'])
 
 const kindsIn = (signal: PhaseSignal, kinds: ReadonlySet<string>): boolean =>
   signal.items.some(item => kinds.has(item.kind))
@@ -62,7 +64,7 @@ const owesPrepare = (post: Post): boolean => post.owes_prepare === true
  */
 const OPENS: Record<Phase, (signal: PhaseSignal) => boolean> = {
   verification: signal => Boolean(signal.checks) || (signal.gates?.length ?? 0) > 0 ||
-    kindsIn(signal, VERIFICATION_ITEMS) || anyPost(signal, owesPrepare),
+    kindsIn(signal, VERIFICATION_ITEMS) || (signal.isReadOnly !== true && anyPost(signal, owesPrepare)),
   rework: signal => kindsIn(signal, REWORK_ITEMS) || anyPost(signal, asksForRework),
   milestones: signal => Boolean(signal.boundary) || anyPost(signal, startsMilestone),
   finishing: signal => Boolean(signal.readyToAccept) || signal.resting === true || signal.closed ||
@@ -81,7 +83,7 @@ const INTRO: Record<Phase, string> = {
   rework: 'Rework is open on this run, so its reference follows, sent once: read references/rework.md no more.',
   milestones: 'The run is at a milestone step, so its reference follows, sent once: read references/milestones.md no more.',
   finishing: 'The run is at its landing and closing step, so its reference follows, sent once: read references/finishing.md no more.',
-  investigations: 'This is a read-only investigation, so its reference follows, sent once: read references/investigations.md no more.',
+  investigations: 'Findings are open on this run, so the reference for them follows, sent once: read references/investigations.md no more.',
 }
 
 /** The text a wake gains, and the phases it inlined: `text` is '' when this wake opens nothing new. */

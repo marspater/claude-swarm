@@ -347,31 +347,8 @@ export function statusDot(status: string, elapsed = 0, seed = ''): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><style>${statusCss}${extraCss}${motion}</style>${glyph}</svg>`
 }
 
-/** Who has the run in the two-cell mark, by how far the core stands from the leader's cell (left) toward the coordinator's. */
-const HOLDER_X = { leader: 0, between: 8, coordinator: 16 } as const
-export type HolderSpot = keyof typeof HOLDER_X
-export const HOLDER_MARK_PX = { width: 28, height: 12 } as const
-/** How long the run takes to change hands in the mark. */
-export const PASS_MS = 900
-const CELL_CORE = 'M6 4L7.73 5V7L6 8L4.27 7V5Z'
-
-/**
- * 28x12 mark of who has the run: the leader's cell, the coordinator's, and one core that rests in the holder's. The core
- * crosses once when the run changes hands (PASSED), then stands still.
- */
-export function holderMark(spot: HolderSpot, tone: StatusToken, passed?: { readonly from: HolderSpot; readonly elapsed?: number }): string {
-  const color = `var(--status-${tone})`
-  const shift = passed ? HOLDER_X[passed.from] - HOLDER_X[spot] : 0
-  const motion = shift ? playOnce('.core', 'sw-pass', PASS_MS, passed?.elapsed, `transform:translateX(${shift}px)`) : ''
-  const cell = (of: HolderSpot) =>
-    `<path transform="translate(${HOLDER_X[of]} 0)" d="${DOT_HEX_OUTER}" fill="${color}" fill-opacity="${of === spot ? '.18' : '0'}" stroke="${of === spot ? color : 'var(--status-inactive)'}" stroke-width="1.3" stroke-linejoin="round"/>`
-  return (
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 12"><style>${statusCss}${motion}</style>` +
-    '<path d="M12 6H13M15 6H16" stroke="var(--status-inactive)" stroke-width="1.1" stroke-linecap="round"/>' +
-    `${cell('leader')}${cell('coordinator')}` +
-    `<g class="core"><path transform="translate(${HOLDER_X[spot]} 0)" d="${CELL_CORE}" fill="${color}"/></g></svg>`
-  )
-}
+/** Who has the run: the leader, the coordinator, or nobody while one takes over from the other. */
+export type HolderSpot = 'leader' | 'between' | 'coordinator'
 
 /** How long one half of a succession takes: the old coordinator leaving its cell, or the new one filling it. */
 export const SUCCESSION_MS = 700
@@ -589,6 +566,33 @@ export function progressBar(
   )
 }
 
+// The switch's own tones: honey when it is on, and grey, never white, when it is off.
+const switchTokens = {
+  on: { light: '#996314', lightP3: 'color(display-p3 .5695 .3976 .1553)', dark: '#b98527', darkP3: 'color(display-p3 .6948 .5300 .2314)' },
+  off: { light: '#8f8b86', lightP3: 'color(display-p3 .5580 .5456 .5276)', dark: '#4a4a4a', darkP3: 'color(display-p3 .2902 .2902 .2902)' },
+  knobOff: { light: '#ffffff', lightP3: 'color(display-p3 1 1 1)', dark: '#bdbdbd', darkP3: 'color(display-p3 .7412 .7412 .7412)' },
+} as const satisfies Record<string, PaletteToken>
+export const SWITCH_PX = { width: 24, height: 14 } as const
+
+/** A small switch, set or not. It is one size either way, so pressing it moves nothing beside it. */
+export function toggleSwitch(isOn: boolean): string {
+  const { width, height } = SWITCH_PX
+  const inset = height / 2
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}"><style>${themeVars([['track', isOn ? switchTokens.on : switchTokens.off], ['knob', switchTokens.knobOff]])}</style>` +
+    `<rect width="${width}" height="${height}" rx="${inset}" fill="var(--track)"/>` +
+    `<circle cx="${isOn ? width - inset : inset}" cy="${inset}" r="5" fill="${isOn ? '#fff' : 'var(--knob)'}"/></svg>`
+  )
+}
+
+/** Points right at what a press opens, and down once it is open. */
+export function chevron(isOpen: boolean): string {
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><style>${themeVars([['ink', statusTokens.inactive]])}</style>` +
+    `<path d="${isOpen ? 'M2.5 4.25L6 7.75L9.5 4.25' : 'M4.25 2.5L7.75 6L4.25 9.5'}" fill="none" stroke="var(--ink)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+  )
+}
+
 export type SemanticIconKind = 'pass' | 'ready' | 'warn' | 'error' | 'info' | 'paused'
 
 const ICON_HEX = 'M6 1L10.33 3.5V8.5L6 11L1.67 8.5V3.5Z'
@@ -650,7 +654,7 @@ export function detailIconOf(detail: string, status: string, isBroken: boolean):
   if (detail.includes('NOT PASSED') || detail.includes('NOT VERIFIED') || isBroken || status === 'killed') return 'error'
   if (detail.includes('VERIFIED')) return 'pass'
   if (detail.includes('READY') || detail === 'reported ready') return 'ready'
-  if (detail === 'its token budget is spent') return 'paused'
+  if (detail === 'its token budget is spent' || detail === 'its advisor calls are spent') return 'paused'
   if (detail === 'No outcome recorded') return 'info'
   return 'warn'
 }

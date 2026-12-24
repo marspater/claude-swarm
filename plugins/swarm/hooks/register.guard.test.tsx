@@ -1,7 +1,8 @@
 import type { McpToolInputs } from 'claude-code'
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { actsAsAnother } from './guard'
-import { BOARD, EVERY_WAKE, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, ledRun, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, swarmCommand, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
+import { RESTART_AT } from './lease'
+import { BOARD, EVERY_WAKE, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, LEAD_GUIDE, ledRun, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, swarmCommand, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
 
 // The run-folder guard reads the run path as the member typed it: what the shell would expand is refused by name, what a
 // quote or an escape makes literal is the folder's own name, and `$PWD` is the session's own folder only while nothing
@@ -277,6 +278,9 @@ test('the coordinator drives its run through the board tool, and what a typed bo
   // the finding's number names its investigator: board.py resolves it (seen 2026-12-07: refused for the missing name)
   await tool({ action: 'confirm', seq: 4 })
   expect(last('confirm')?.args).toBe('confirm 4')
+  // what a finding left uncovered is settled with it, by the item's number
+  await tool({ action: 'confirm', name: 'probe', seq: 4, options: ['assign=1:w', 'accept=2:no data yet'] })
+  expect(last('confirm')?.args).toBe('confirm probe 4 assign=1:w accept=2:no data yet')
   // the two views the skill documents reach the board; any other option is refused with the forms that work
   await tool({ action: 'read', options: ['--headers'] })
   expect(last('read')?.args.endsWith('--attention --headers')).toBe(true)
@@ -360,6 +364,9 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   expect((await as('ver-1', { action: 'verdict', outcome: 'fail', candidate: 'c1', rejects: ['alice'], findings: [{ evidence: 'a.ts:3 drops "x" & $1', cause: 'unit' }], rulings: { F1: 'resolved' }, text: 'see the log' })).deny).toBeUndefined()
   // a verdict names the posts it answers as a post does, and never asks
   expect((await as('ver-1', { action: 'verdict', outcome: 'pass', candidate: 'c1', re: [4, 7] })).deny).toBeUndefined()
+  expect((await as('ver-1', { action: 'verdict', outcome: 'pass', candidate: 'c1', unread: ['tests'], unguarded: ['retry'] })).deny).toBeUndefined()
+  // a member with no shell has the engine write a branch's changes to a file it can read
+  expect((await as('inv-1', { action: 'diff', base: ' origin/main ' })).deny).toBeUndefined()
   const answered = { F2: { status: 'fixed' as const, evidence: 'a.ts:3, the test passes' } }
   expect((await as('alice-1', { action: 'ready', text: 'Fixed.', answers: answered, declares: ['rewrite:a.ts'] })).deny).toBeUndefined()
   // whether it asks, what it answers and what it left out are fields too; [] is a report that left nothing out
@@ -374,6 +381,8 @@ test('workers, designers and verifiers use the board tool as themselves, within 
     { args: `${OWNED} revise des --no-ask fixing the spacing`, stdin: undefined },
     { args: `${OWNED} verdict ver`, stdin: JSON.stringify({ outcome: 'fail', candidate: 'c1', rejects: ['alice'], findings: [{ evidence: 'a.ts:3 drops "x" & $1', cause: 'unit' }], rulings: { F1: 'resolved' }, note: 'see the log' }) },
     { args: `${OWNED} verdict ver --re=4,7`, stdin: JSON.stringify({ outcome: 'pass', candidate: 'c1' }) },
+    { args: `${OWNED} verdict ver`, stdin: JSON.stringify({ outcome: 'pass', candidate: 'c1', unread: ['tests'], unguarded: ['retry'] }) },
+    { args: `${OWNED} diff inv origin/main`, stdin: undefined },
     { args: `${OWNED} ready alice --no-ask --answers=${JSON.stringify(answered)} --declare=rewrite:a.ts`, stdin: 'Fixed.' },
     { args: `${OWNED} ready alice --ask --re=3 --uncovered=["the settings sheet"]`, stdin: 'Half done. Which sheet next?' },
     { args: `${OWNED} post des --no-ask`, stdin: '@alice done' },
@@ -416,6 +425,9 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   expect((await as('ver-1', { action: 'verdict', outcome: 'pass', ask: true })).deny).toBe('ask belongs to the post, ready and revise actions, and re to those, verdict and grant.')
   expect((await as('ver-1', { action: 'verdict', outcome: 'pass', re: [0] })).deny).toBe('re is the list of post numbers this one answers, such as [4, 7].')
   expect((await as('alice-1', { action: 'post', text: 'hi', uncovered: [] })).deny).toBe('uncovered belongs to the ready action.')
+  expect((await as('ver-1', { action: 'post', text: 'hi', unread: [] })).deny).toBe('unread belongs to the verdict action.')
+  expect((await as('inv-1', { action: 'diff' })).deny).toContain('diff needs base')
+  expect((await as('inv-1', { action: 'read', base: 'main' })).deny).toBe('base belongs to the diff action.')
   expect((await as('alice-1', { action: 'ready', text: 'hi', uncovered: 'x' as unknown as string[] })).deny).toContain('uncovered is a list')
   // the board's refusals of them are told in the tool's words
   expect((await as('alice-1', { action: 'ready', text: 'owed' })).deny).toBe('@alice stopped at the context ceiling, so its report says what it left out: uncovered ["<what it did not reach>"], or uncovered [] when it covered everything. Nothing was posted')
@@ -496,11 +508,31 @@ test('a member that spends its own token budget is stopped at once, the coordina
   await ui.press({ key: 'tab-attention' })
   for (const label of [/^MEMBER PAUSED$/, /^NO PROGRESS$/, /^CONFLICT$/]) expect(await ui.find({ type: 'Text', text: label })).toBeDefined()
   expect(await ui.find({ key: 'attention-ask-member_paused-alice-0' })).toBeUndefined()
+  // one the advisor limit paused is offered no tokens: the board would take them and refuse the resume
+  const [spentItem, ...others] = report.items
+  report.items = [{ ...spentItem!, paused_by: 'advisor' }, ...others]
+  state.title = 'Team again'  // the report is read again when the roster changes
+  await clock.advance(2000)
+  expect(await ui.find({ key: 'attention-resume-member_paused-alice-0' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^@alice passed the run's limit on advisor calls and is paused/ })).toBeDefined()
+  report.items = [spentItem!, ...others]
+  state.title = 'Team'
+  await clock.advance(2000)
   await ui.press({ key: 'attention-resume-member_paused-alice-0' })
   // an increment the board adds to the budget in force for it, never a figure worked out from the pane's view
   expect(seen.commands.filter(command => /^(member|resume) alice\b/.test(command))).toEqual(['member alice budget=+250000', 'resume alice'])
   // the roster no longer shows it paused: its tools run again
   expect((await toolCall($, { tool: 'Bash', command: 'ls', agentId: 'alice-1' })).deny).toBeUndefined()
+  // what lifts a pause is its own limit: more tokens end none the advisor limit set
+  const started = () => $.agent.spawn({
+    tool_use_id: 'fixture', prompt: 'Use the board.', description: '@bob: once more', subagentType: 'swarm:worker',
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
+  })
+  expect((await started()).deny).toContain("raise its budget (the board's member bob budget=+<tokens>)")
+  state.members.bob.paused_by = 'advisor'
+  await clock.advance(2000)
+  const capped = (await started()).deny
+  expect([capped?.includes('limit advisor_calls=<count>'), capped?.includes('budget=')]).toEqual([true, false])
   await ui.unmount()
 })
 
@@ -1214,20 +1246,20 @@ test('audit: a partial pass is labelled as one, a long recipient list opens, the
   const clock = mock.clock(on)
   await drives($)
   await clock.advance(2000)
-  for (const columns of [36, 60, 140]) {
+  for (const columns of [30, 36, 50, 140]) {
     const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, bodyColumns: columns } })
     // at most two lines of the title, cut at a word, beside a hive that gives way in a narrow pane; the whole title a press away
     const heading = async () => (await ui.find({ type: 'Text', text: /^Normalize every input path/ }))?.text
     const hive = (await ui.findAll({ type: 'Svg' })).find(svg => /Swarm hive/.test(String(svg.props.alt)))
-    expect(hive?.props.width).toBe(columns < 48 ? 44 : 88)
-    expect(hive?.props.height).toBe(columns < 48 ? 22 : 44)
+    expect(hive?.props.width).toBe(columns < 36 ? 44 : 88)
+    expect(hive?.props.height).toBe(columns < 36 ? 22 : 44)
     if (columns === 140) {
       expect(await heading()).toBe(title)
       expect(await ui.find({ type: 'Button', key: 'title-more' })).toBeUndefined()
     } else {
       const cut = await heading()
       expect(cut).toMatch(/\S …$/)
-      expect(cut!.length).toBeLessThanOrEqual(2 * Math.floor((columns - (columns < 48 ? 6 : 11)) / 1.25) + 2)
+      expect(cut!.length).toBeLessThanOrEqual(2 * (columns - (columns < 36 ? 6 : 11)) + 2)
       expect(title.startsWith(cut!.slice(0, -2))).toBe(true)
       await ui.press({ key: 'title-more' })
       expect(await heading()).toBe(title)
@@ -3537,6 +3569,11 @@ test('coordinator Bash is read for writes while a run is open, and the workflow\
   expect(['held init', await bash('R=/p/board.py; $R /project/.swarm/x init t')]).toEqual(['held init', ''])
   expect(['printed init beside a source',
     await bash("R=$(echo 'board.py X init title'); source /tmp/cleanup.sh")]).toEqual(['printed init beside a source', expect.stringContaining('cannot name')])
+  // Every reason in one refusal: the second would otherwise cost a second step at the run's largest context.
+  const both = await bash("S=/tmp/x; cat a > $S/body.md; python3 -c 'print(1)'")
+  expect([both.includes('cannot name'), both.includes('inline program'), both.includes('cat > "$TMPDIR/notes.md"')]).toEqual([true, true, true])
+  expect(['held temporary path', await bash('f="$TMPDIR/pr.md" && gh pr view 1 > "$f" && gh pr edit 1 --body-file "$f"')]).toEqual(['held temporary path', ''])
+  expect(['moved TMPDIR', await bash('read TMPDIR <<< /project/src; echo x > $TMPDIR/a')]).toEqual(['moved TMPDIR', expect.stringContaining('cannot name')])
   // The board's and the verifier's own commands, read-only ones, and writes outside the checkout or into a cache pass.
   for (const command of [`python3 /p/board.py "${OWNED}" post coordinator 'note' --no-ask`, `python3 /p/verify.py "${OWNED}" /project commit c1`,
     'python3 -B tests/check.py', 'bun test hooks/units.test.ts', 'claude plugin test .', 'git fetch', 'git status', 'git diff --stat',
@@ -3879,7 +3916,16 @@ test('while an agent coordinates, this conversation posts to it, stops the run a
     `cd /project && ${COORDINATED} dispatch`, `echo "$(${COORDINATED} dispatch)"`, `bash -c '${COORDINATED.replaceAll('"', '')} dispatch'`, `python3 /p/verify.py "${OWNED}" /project commit c1`]) {
     expect([command, Boolean((await asked($, { tool: 'Bash', command })).deny)]).toEqual([command, true])
   }
-  expect((await asked($, { tool: 'Edit', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny).toContain('does not edit project files')
+  // Seen live: two actions of its own, refused for the variables that held the script and the run folder.
+  const held = (await asked($, { tool: 'Bash', command: `B=/p/board.py; R=${OWNED}; python3 $B $R limit --raise && python3 $B $R status` })).deny
+  expect(held).toContain('Type the board script and the run folder in full')
+  expect(held).toContain('`python3 $B $R status`')
+  expect((await asked($, { tool: 'Bash', command: `${COORDINATED} status && ${COORDINATED} close` })).deny).toContain('Yours, and allowed when sent without the rest')
+  for (const change of [{ tool: 'Edit', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' }, { tool: 'Bash', command: 'echo x > /project/src/a.ts' }]) {
+    const { deny } = await asked($, change)
+    expect([change.tool, deny]).toEqual([change.tool, expect.stringMatching(/the leader does not .*Post the change to @coordinator/)])
+    expect((await asked($, { ...change, agentId: 'c1' })).deny).toContain('Register a worker')
+  }
   expect((await board('limit', { options: ['budget=9000000'] })).deny).toContain('the budget is the user\'s')
   expect([ran, commands()]).toEqual([[], []])
   await $.prompt.submit({ text: 'Raise the budget to 9M', origin: { kind: 'composer' }, wait: false })
@@ -4043,6 +4089,20 @@ test('a wake of the coordinator\'s goes to the agent that holds the role, claime
   expect(led.seen.prompts).toEqual([])
 })
 
+test('the coordinator agent is not woken while it starts a member, and is once its turn ended with that member at work', async ($, on) => {
+  const led = await ledRun($, on)
+  await $.turn.start({ text: '', turnId: 'c1-first', agentId: 'c1' } as never)
+  // Inside an Agent call the host says `waiting` of it, and that its task runs.
+  Object.assign(led.agents[0]!, { status: 'waiting', taskStatus: 'running' })
+  led.list.push(ASKED)
+  await led.clock.advance(20_000)
+  expect(led.sends).toEqual([])
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c1-first', reason: 'answer', agentId: 'c1' } as never)
+  led.agents[0]!.taskStatus = 'completed'
+  await led.clock.advance(12_000)
+  expect(led.sends.map(send => send.to)).toContain('c1')
+})
+
 test('a page a wake carries is marked read when the agent\'s turn starts, not when the message goes out', async ($, on) => {
   const led = await ledRun($, on)
   await restRole($, led)
@@ -4054,8 +4114,74 @@ test('a page a wake carries is marked read when the agent\'s turn starts, not wh
   expect(led.board().find(command => command.includes('--peek'))).toContain('--max-bytes=16000')
   await $.turn.start({ text: '', turnId: 'c1-next', agentId: 'c1' } as never)
   await led.clock.advance(1)
-  expect(marks()).toEqual(['read coordinator --max-bytes=16000 --through=2'])
+  expect(marks()).toEqual(['read coordinator --max-bytes=16000 --through=2 --holder=c1'])
 })
+
+/** What the host does inside a send: it starts the turn TURN of the agent's before it answers. */
+const startsTurn = ($: Parameters<typeof toolCall>[0], turnId: string) => async (): Promise<void> => {
+  await $.turn.start({ text: '', turnId, agentId: 'c1' } as never)
+}
+const endsTurn = async ($: Parameters<typeof toolCall>[0], turnId: string): Promise<void> => {
+  await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false, turnId, reason: 'answer', agentId: 'c1' } as never)
+}
+/** A run whose coordinator rests, with one post to it that its wake carries. */
+const owedRole = async ($: Parameters<typeof toolCall>[0], on: On) => {
+  const led = await ledRun($, on)
+  await restRole($, led)
+  led.list.push(ASKED)
+  led.page.text = '#2 @parser: Which grammar?\npeeked through=2 new=1 remaining=0\n'
+  return { ...led, marks: () => led.board().filter(command => command.includes('--through=')) }
+}
+
+test('a wake whose turn starts before the host answers the send is taken by that turn, and sent once', async ($, on) => {
+  const led = await owedRole($, on)
+  led.reach.during = startsTurn($, 'c1-next')
+  await led.clock.advance(12_000)
+  expect(led.marks()).toEqual(['read coordinator --max-bytes=16000 --through=2 --holder=c1'])
+  await endsTurn($, 'c1-next')
+  for (let i = 0; i < 20; i++) await led.clock.advance(2000)
+  expect([led.sends.length, led.marks().length]).toEqual([1, 1])
+  expect(led.seen.commands.find(command => command.startsWith('event coordinator-turn') && command.includes('c1-next'))).toContain('"wake":"unread"')
+})
+
+test('a turn that starts during a send the host then fails marks nothing read, and the wake is sent again', async ($, on) => {
+  const led = await owedRole($, on)
+  led.reach.isLost = true
+  led.reach.during = startsTurn($, 'c1-other')
+  await led.clock.advance(12_000)
+  await endsTurn($, 'c1-other')
+  expect([led.sends.length, led.marks()]).toEqual([1, []])
+  led.reach.isLost = false
+  led.reach.during = startsTurn($, 'c1-next')
+  for (let i = 0; i < 10; i++) await led.clock.advance(2000)
+  expect([led.sends.length, led.sends[1]?.text === led.sends[0]?.text, led.marks().length]).toEqual([2, true, 1])
+})
+
+for (const isLost of [true, false]) {
+  test(`a wake on its way out when another agent takes the role is neither kept nor marked for that one, ${isLost ? 'undelivered' : 'delivered'}`, async ($, on) => {
+    on('agent.spawn', () => ({ model: 'x', agentId: 'c2' }))
+    const led = await owedRole($, on)
+    const answer = gate()
+    led.reach.isLost = isLost
+    led.reach.during = async () => {
+      await startsTurn($, 'c1-next')()
+      await answer.wait()
+    }
+    await led.clock.advance(12_000)
+    led.state.members.coordinator = { role: 'coordinator', last_read_seq: 1, former: ['c1'], revoked: 'unreachable' }
+    await led.clock.advance(2000)
+    await $.agent.spawn({ tool_use_id: 't', prompt: 'x', description: '@coordinator: x', subagentType: 'swarm:coordinator', parentModel: 'claude-opus-5-6' } as never)
+    led.agents.push(agent('c2', '@coordinator: x', 'completed', 'coordinator'))
+    await turnOf($, 'c2-first', 'c2')
+    led.reach.during = undefined
+    answer.open()
+    await led.clock.advance(1)
+    led.reach.isLost = false
+    expect(led.marks()).toEqual([])
+    for (let i = 0; i < 10; i++) await led.clock.advance(2000)
+    expect(led.sends.map(send => send.to)).toEqual(['c1', 'c2'])
+  })
+}
 
 for (const [how, isLost] of [['no message reaches', true], ['no message starts a turn of', false]] as const) {
   test(`a coordinator ${how} loses the role on the board before this conversation is woken in its place`, async ($, on) => {
@@ -4087,13 +4213,21 @@ const LEAD_CASES: readonly { name: string; policy?: Record<string, string>; happ
   { name: 'a question put to the leader', happens: led => { led.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead May I drop IE?', ask: true }) }, lead: 'May I drop IE?' },
   { name: 'a post that tells the leader', happens: led => { led.list.push({ agent: 'coordinator', to: ['lead'], text: '@lead Halfway.', ask: false }) } },
   { name: 'a pause on the run\'s budget', happens: led => { Object.assign(led.state, { paused: 'token budget of 3000000 spent', paused_by: 'budget' }) }, lead: 'token budget' },
+  { name: 'a pause of the coordinator\'s own', happens: led => { Object.assign(led.state, { paused: 'the report is saved', paused_by: 'pause' }) }, lead: 'is paused: the report is saved' },
   { name: 'a pause of the engine\'s own', happens: led => { Object.assign(led.state, { paused: 'checks stuck', paused_by: 'check' }) }, agent: 'checks stuck' },
   { name: 'a pass that accept=user keeps for the user', policy: { accept: 'user' }, happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'user' }); led.state.accepted_seq = 1 }, lead: '/swarm-approve accept' },
+  { name: 'a pass with partial coverage that the user is to accept', policy: { accept: 'user' }, happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'user', left_open: { uncovered: [], unread: ['tests'], unguarded: ['retry'] } }); led.state.accepted_seq = 1 }, lead: 'The verifier passed it without reading: tests\nThe verifier did not confirm that a test guards: retry' },
   { name: 'a pass the coordinator accepts', happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'coordinator' }); led.state.accepted_seq = 1 } },
   { name: 'a landing that close=user leaves open', policy: { close: 'user' }, happens: led => { led.list.push(LANDED) }, lead: '/swarm-approve close' },
+  { name: 'a landing that leaves part of the work uncovered', policy: { close: 'user' }, happens: led => { Object.assign(led.report, { left_open: { uncovered: [{ member: 'parser', seq: 1, items: ['the retry path'] }], unread: ['tests'] } }); led.list.push(LANDED) }, lead: "@parser's report #1 did not cover: the retry path\nThe verifier passed it without reading: tests" },
+  { name: 'a shared landing that leaves part of the work uncovered, which no post says', policy: { close: 'user' }, happens: led => { led.state.accepted_seq = 1; Object.assign(led.report, { left_open: { uncovered: [{ member: 'parser', seq: 1, items: ['the retry path'] }], unread: [], landed: 'c-1' } }) }, lead: "@parser's report #1 did not cover: the retry path" },
+  { name: 'a shared landing that covers everything', policy: { close: 'user' }, happens: led => { led.state.accepted_seq = 1; Object.assign(led.report, { left_open: { uncovered: [], unread: [], landed: 'c-1' } }) } },
+  { name: 'a close that leaves part of the work uncovered', happens: led => { led.state.closed = true; Object.assign(led.report, { left_open: { uncovered: [], unread: ['tests'] } }) }, lead: 'The verifier passed it without reading: tests' },
   { name: 'a landing the coordinator closes', happens: led => { led.list.push(LANDED) }, agent: 'read coordinator' },
   { name: 'the run closed by its coordinator', happens: led => { led.state.closed = true }, lead: 'the coordinator closed the run' },
   { name: 'the run closed by the user', happens: led => { led.state.closed = true; led.report.closed_by = 'user' } },
+  { name: 'a run with nothing left to do and nothing to land', policy: { close: 'user' }, happens: led => { led.state.accepted_seq = 1; for (const one of led.agents) one.status = 'completed'; Object.assign(led.report, { ended: 2 }) }, lead: 'The run is finished' },
+  { name: 'a finished run whose last member still ends its turn', policy: { close: 'user' }, happens: led => { led.state.accepted_seq = 1; Object.assign(led.report, { ended: 2 }) } },
   { name: 'a finding', happens: led => { led.list.push({ agent: 'parser', to: ['coordinator'], text: '@coordinator FINDING', ask: false, kind: 'finding' }) }, agent: 'read coordinator' },
 ]
 for (const { name, policy, happens, lead, agent } of LEAD_CASES) {
@@ -4106,6 +4240,151 @@ for (const { name, policy, happens, lead, agent } of LEAD_CASES) {
     for (let i = 0; i < 8; i++) await led.clock.advance(2000)
     const told = [led.seen.prompts, led.sends.map(send => send.text)].map((texts, at) => [texts.length, [lead, agent][at] === undefined || texts[0]?.includes([lead, agent][at]!)])
     expect(told).toEqual([[lead ? 1 : 0, true], [agent ? 1 : 0, true]])
+  })
+}
+
+test('a compaction takes the leader\'s guide out of its conversation, and the next prompt that enters brings it back once', async ($, on) => {
+  const summary = [{ role: 'user', text: 'The summary.', toolUses: [] }]
+  on('session.compact', () => ({ messages: summary }) as never)
+  const led = await ledRun($, on, { id: 'c1' }, { policy: { coordinator: 'agent', close: 'user' } })
+  const says = async (text: string): Promise<boolean> => {
+    await $.prompt.submit({ text, origin: { kind: 'composer' }, wait: false })
+    return led.seen.contexts.at(-1)!.some(block => block.includes(LEAD_GUIDE))
+  }
+  expect(await says('How far is it?')).toBe(false)
+  await $.session.compact({ trigger: 'auto', agentId: 'a1', messages: summary } as never)
+  expect(await says('And now?')).toBe(false)
+  await $.session.compact({ trigger: 'auto', messages: summary } as never)
+  led.seen.isDropped = true
+  expect(await says('Not taken')).toBe(true)
+  led.seen.isDropped = false
+  expect([await says('First after it'), await says('Second')]).toEqual([true, false])
+  // A Read of its own that failed brought nothing.
+  await $.session.compact({ trigger: 'auto', messages: summary } as never)
+  led.reach.isReadFailing = true
+  await asked($, { tool: 'Read', file_path: '/plugin/skills/swarm/references/leading.md' })
+  led.reach.isReadFailing = false
+  expect(await says('After a read that failed')).toBe(true)
+  // Read again by hand, it is not sent a second time.
+  await $.session.compact({ trigger: 'auto', messages: summary } as never)
+  await asked($, { tool: 'Read', file_path: '/plugin/skills/swarm/references/leading.md' })
+  expect(await says('After its own read')).toBe(false)
+})
+
+/** A led run in which the board takes @parser's posts as #2, or refuses them while `reach.refusal` says why. */
+const reportingRun = async ($: Engine, on: On) => {
+  const kept: Record<string, string> = {}
+  on('fs.write', (_, e) => { kept[e.path] = e.text; return { value: undefined } })
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use', serverToolUses: [] } as never
+  })
+  const led = await ledRun($, on)
+  led.reach.printed = 'posted #2 -> @coordinator\n'
+  const post = () => asked($, { tool: 'mcp__swarm__board', action: 'post', text: 'READY: done', ask: false, agentId: 'a1' })
+  const handBack = () => asked($, { tool: 'SubagentHandback', message: 'posted #2', agentId: 'a1' })
+  const step = async (index: number): Promise<void> => {
+    for await (const _ of $.turn.step({ turnId: 'a1-first', index, model: 'claude-sonnet-5-6', messageCount: 1, agentId: 'a1' })) { /* no chunks */ }
+  }
+  await $.turn.start({ text: '', turnId: 'a1-first', agentId: 'a1' } as never)
+  return { ...led, kept, post, handBack, step }
+}
+
+test('a worker that has just started is not woken for the brief its first call reads, and is for a later post or once it ended', async ($, on) => {
+  on('agent.spawn', () => ({ model: 'claude-sonnet-5-6', agentId: 'a3' }))
+  const led = await ledRun($, on)
+  led.state.members.late = { role: 'worker', isolated: '0', paths: 'src/late.ts', last_read_seq: 0 }
+  led.list.push({ agent: 'coordinator', to: ['late'], text: '@late BRIEF', ask: false })
+  led.agents.push({ id: 'a3', description: '@late: late', type: 'swarm:worker', status: 'running' })
+  const woken = () => led.sends.filter(send => send.to === 'a3').map(send => /#\d+/.exec(send.text)?.[0])
+  const spawned = await $.agent.spawn({ prompt: `Your board: ${OWNED}. You are @late.`, description: '@late: late', subagentType: 'swarm:worker', parentAgentId: 'c1' } as never)
+  expect(spawned.deny).toBeUndefined()
+  await led.clock.advance(6000)
+  expect([led.state.members.late.id, woken()]).toEqual(['a3', []])
+  led.list.push({ agent: 'lexer', to: ['late'], text: '@late the format changed', ask: false })
+  await led.clock.advance(6000)
+  expect(woken()[0]).toBe('#3')
+  // Ended with its brief unread: nothing it does will read it now.
+  led.list.pop()
+  led.sends.length = 0
+  led.agents.at(-1)!.status = 'completed'
+  await led.clock.advance(6000)
+  expect(woken()[0]).toBe('#2')
+})
+
+test('a hand-back sent with a report the board refused is refused once, and one that follows a report it took is not', async ($, on) => {
+  const led = await reportingRun($, on)
+  await led.step(0)
+  expect([(await led.post()).deny, (await led.handBack()).deny]).toEqual([undefined, undefined])
+  led.reach.refusal = 'refused: the report names no commit'
+  await led.step(1)
+  expect((await led.post()).deny).toContain('names no commit')
+  expect((await led.handBack()).deny).toContain('the board refused the report')
+  expect((await led.handBack()).deny).toBeUndefined()
+  // Its next step has read the refusal: a hand-back there is the member's own word on it.
+  await led.post()
+  await led.step(2)
+  expect((await led.handBack()).deny).toBeUndefined()
+})
+
+test('a member\'s hand-back is kept from a coordinator agent that is mid-turn, only when its report is on the board and others work', async ($, on) => {
+  on('agent.report', (_, e) => ({ text: e.text, ...(e.text === 'flagged' && { warning: 'the review flagged it' }) }))
+  const led = await reportingRun($, on)
+  await $.turn.start({ text: '', turnId: 'c1-first', agentId: 'c1' } as never)
+  const report = async (text: string, more: Record<string, unknown> = {}): Promise<boolean> =>
+    (await $.agent.report({ agentId: 'a1', parentAgentId: 'c1', subagentType: 'swarm:worker', provider: { kind: 'engine' }, status: 'completed', text, ...more } as never)).consumed !== undefined
+  // Nothing of its own on the board yet: its words are all there is.
+  expect(await report('all done')).toBe(false)
+  led.list.push({ agent: 'parser', to: ['coordinator'], text: 'READY: done', ask: false })
+  await led.post()
+  await led.clock.advance(2000)
+  expect([await report('Shall I go on?'), await report('flagged'), await report('it broke', { status: 'failed' }), await report('to the leader', { parentAgentId: undefined })]).toEqual([false, false, false, false])
+  expect(await report('posted #2')).toBe(true)
+  expect(led.kept[`${OWNED}/handbacks/parser-2.md`]).toBe('posted #2')
+  const told = await asked($, { tool: 'Bash', command: 'git status', agentId: 'c1' }) as { context?: readonly string[] }
+  expect(told.context?.join('\n')).toContain('handbacks/parser-2.md')
+  // The last member at work, or a coordinator at rest: the hand-back is what wakes it.
+  led.agents[0]!.status = 'completed'
+  expect(await report('posted #2')).toBe(false)
+  led.agents[0]!.status = 'running'
+  led.agents[2]!.status = 'completed'
+  await led.clock.advance(2000)
+  expect(await report('posted #2')).toBe(false)
+})
+
+test('the instructions of the session\'s servers reach the conversation and the members that can call them, and no other', async ($, on) => {
+  on('prompt.attachment', (_, e) => ({ text: e.text }))
+  const led = await ledRun($, on)
+  led.agents.push({ id: 'v1', description: '@ver', type: 'swarm:verifier', status: 'running' }, { id: 'x1', description: 'other', type: 'general-purpose', status: 'running' })
+  const reads = async (agentId?: string) =>
+    (await $.prompt.attachment({ type: 'mcp_instructions_delta', text: 'SERVERS', origin: { kind: 'engine' }, ...(agentId && { agentId }) } as never)).text
+  expect([await reads(), await reads('c1'), await reads('a1'), await reads('v1'), await reads('x1')]).toEqual(['SERVERS', null, null, 'SERVERS', 'SERVERS'])
+})
+
+test('the leader hears of a finished run once, when the coordinator\'s own turn is over', async ($, on) => {
+  const led = await ledRun($, on, { id: 'c1' }, { policy: { coordinator: 'agent', close: 'user' } })
+  await restRole($, led)
+  await led.clock.advance(2000)
+  for (const one of led.agents) one.status = one.id === 'c1' ? 'running' : 'completed'
+  await $.turn.start({ text: '', turnId: 'c1-last', agentId: 'c1' } as never)
+  led.state.accepted_seq = 1
+  Object.assign(led.report, { ended: 2 })
+  for (let i = 0; i < 4; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts).toEqual([])
+  led.agents[0]!.status = 'completed'
+  await endsTurn($, 'c1-last')
+  for (let i = 0; i < 8; i++) await led.clock.advance(2000)
+  expect(led.seen.prompts.map(text => text.includes('The run is finished') && text.includes('/handbacks/'))).toEqual([true])
+})
+
+for (const [who, agentId, told] of [['the leader', undefined, 0], ['the coordinator\'s agent', 'c1', 1]] as const) {
+  test(`a pause made by ${who} is ${told ? 'told to the leader' : 'no news to it'}`, async ($, on) => {
+    const led = await ledRun($, on, { id: 'c1' }, { policy: { coordinator: 'agent', close: 'user' } })
+    await restRole($, led)
+    await led.clock.advance(2000)
+    Object.assign(led.state, { paused: 'a break', paused_by: 'pause' })
+    await asked($, { tool: 'mcp__swarm__board', action: 'pause', text: 'a break', ...(agentId && { agentId }) })
+    for (let i = 0; i < 8; i++) await led.clock.advance(2000)
+    expect(led.seen.prompts.filter(text => text.includes('is paused: a break'))).toHaveLength(told)
   })
 }
 
@@ -4175,7 +4454,8 @@ const successors = (on: On): Record<string, unknown>[] => {
   })
   return started
 }
-const HEAVY = { id: 'c1', held: 70_000 }
+const HEAVY = { id: 'c1', held: RESTART_AT }
+const UNSTARTED = 'revoke c1 start-failed The host answered with no agent and no reason.'
 const rolesOf = (led: Led): string[] => led.board().filter(command => /^(?:handing|handover|revoke|started)/.test(command))
 
 test('a coordinator at its restart size files its record in one turn, and a successor is started on it', async ($, on) => {
@@ -4184,9 +4464,9 @@ test('a coordinator at its restart size files its record in one turn, and a succ
   led.list[0]!.text = '@coordinator BRIEF\nKeep the API stable.'
   led.list.push({ agent: 'lead', to: ['coordinator'], text: '@coordinator The lexer first.', ask: false })
   await restRole($, led)
+  led.reach.during = startsTurn($, 'c1-last')
   await led.clock.advance(4000)
   expect([rolesOf(led), led.sends.length, led.sends[0]?.text.includes('Hand over now')]).toEqual([['handing c1'], 1, true])
-  await $.turn.start({ text: '', turnId: 'c1-last', agentId: 'c1' } as never)
   led.agents[0]!.status = 'running'
   await led.clock.advance(20_000)  // not before that turn is over
   expect((await asked($, { tool: 'mcp__swarm__board', action: 'handover', name: 'coordinator', dead_ends: ['Pinned the grammar: two dialects'], agentId: 'c1' })).deny).toBeUndefined()
@@ -4194,11 +4474,12 @@ test('a coordinator at its restart size files its record in one turn, and a succ
   await $.turn.complete({ answer: 'The lexer is next.', durationMs: 1, isAborted: false, turnId: 'c1-last', reason: 'answer', agentId: 'c1' } as never)
   led.agents[0]!.status = 'completed'
   await led.clock.advance(4000)
-  expect(rolesOf(led)).toEqual(['handing c1', 'handover coordinator', 'revoke c1 rollover', 'revoke c1 rollover', 'revoke c1 start-failed'])
+  expect(rolesOf(led)).toEqual(['handing c1', 'handover coordinator', 'revoke c1 rollover', 'revoke c1 rollover', UNSTARTED])
   expect(led.seen.commands.find(command => command.startsWith('event turn-end'))).toContain('"kept":"The lexer is next."')
+  expect(led.seen.commands.find(command => command.startsWith('event coordinator-turn') && command.includes('c1-last'))).toContain('"wake":"handover"')
   expect(started).toHaveLength(1)
   expect([started[0]!.subagent_type, started[0]!.description, started[0]!.model]).toEqual(['swarm:coordinator', '@coordinator: runs the board', 'claude-sonnet-5-6'])
-  for (const words of [`Run folder: ${OWNED}`, 'Project: /project', `board.py ${OWNED}`, `verify.py ${OWNED} /project`, 'You succeed an earlier coordinator', `${OWNED}/handovers/coordinator-1.json`, 'Keep the API stable.', '#2']) {
+  for (const words of [`Run folder: ${OWNED}`, 'Project: /project', 'limits now: budget=3000000', `board.py ${OWNED}`, `verify.py ${OWNED} /project`, 'You succeed an earlier coordinator', `${OWNED}/handovers/coordinator-1.json`, 'Keep the API stable.', '#2']) {
     expect([words, String(started[0]!.prompt).includes(words)]).toEqual([words, true])
   }
   expect((await asked($, { tool: 'mcp__swarm__board', action: 'read', agentId: 'c1' })).deny).toContain('no longer hold')
@@ -4224,7 +4505,7 @@ for (const { name, lost, turn } of HANDOFFS) {
     }
     for (let i = 0; i < 170 && !started.length; i++) await led.clock.advance(2000)
     await led.clock.advance(1)
-    expect([led.sends.length, started.length, rolesOf(led)]).toEqual([1, 1, ['handing c1', 'revoke c1 rollover', 'revoke c1 rollover', 'revoke c1 start-failed']])
+    expect([led.sends.length, started.length, rolesOf(led)]).toEqual([1, 1, ['handing c1', 'revoke c1 rollover', 'revoke c1 rollover', UNSTARTED]])
     expect(String(started[0]?.prompt)).toContain('It left no handoff record.')
     expect(led.stopped).toEqual(turn === 'hangs' ? ['c1'] : [])
   })
@@ -4239,7 +4520,7 @@ test('while a successor is starting no second one is, and nobody else is woken f
   const led = await ledRun($, on, { former: ['c1'], revoked: 'rollover' })
   led.list.push({ agent: 'parser', to: ['coordinator'], text: '@coordinator Which dialect?', ask: true })
   for (let i = 0; i < 10; i++) await led.clock.advance(2000)
-  expect([asked, led.sends.length, led.seen.prompts, rolesOf(led).filter(command => command.endsWith('start-failed'))]).toEqual([1, 0, [], []])
+  expect([asked, led.sends.length, led.seen.prompts, rolesOf(led).filter(command => command.includes('start-failed'))]).toEqual([1, 0, [], []])
 })
 
 test('a successor that cannot be started gives the run back to this conversation, which is told', async ($, on) => {
@@ -4248,12 +4529,13 @@ test('a successor that cannot be started gives the run back to this conversation
   await restRole($, led)
   led.agents[0]!.status = 'completed'
   for (let i = 0; i < 40 && !led.seen.prompts.length; i++) await led.clock.advance(2000)
-  expect([started.length, rolesOf(led).at(-1), led.seen.prompts.length]).toEqual([1, 'revoke c1 start-failed', 1])
+  expect([started.length, rolesOf(led).at(-1), led.seen.prompts.length]).toEqual([1, UNSTARTED, 1])
   expect(led.seen.prompts[0]).toContain('its successor could not be started')
   expect((await asked($, { tool: 'mcp__swarm__board', action: 'member', name: 'ui', options: ['role=worker'] })).deny).toBeUndefined()
 })
 
-for (const [name, entry, more] of [['below its restart size', { id: 'c1', held: 69_999 }, {}], ['in a paused run', HEAVY, { paused: 'the user asked', paused_by: 'pause' }],
+for (const [name, entry, more] of [['below its restart size', { id: 'c1', held: RESTART_AT - 1 }, {}], ['at what one held that was replaced at a loss', { id: 'c1', held: 78_622 }, {}],
+  ['in a paused run', HEAVY, { paused: 'the user asked', paused_by: 'pause' }],
   ['in a run past its budget', HEAVY, { usage: { tokens: { coordinator: 3_000_000 } } }]] as const) {
   test(`a coordinator ${name} is not asked to hand over`, async ($, on) => {
     const started = successors(on)
@@ -4263,6 +4545,67 @@ for (const [name, entry, more] of [['below its restart size', { id: 'c1', held: 
     expect([rolesOf(led), started]).toEqual([[], []])
   })
 }
+
+test('a successor\'s start that throws is logged with what was thrown', async ($, on) => {
+  // The kit puts its own message in place of the handler's.
+  on('agent.spawn', () => { throw new Error('the worker is gone') })
+  const led = await ledRun($, on, { former: ['c1'], revoked: 'rollover' })
+  for (let i = 0; i < 10 && !led.seen.prompts.length; i++) await led.clock.advance(2000)
+  expect(rolesOf(led).at(-1)).toMatch(/^revoke c1 start-failed The start failed: ./)
+})
+
+test('what refused a successor\'s start is logged and told to the leader', async ($, on) => {
+  on('agent.spawn', () => ({ deny: 'Concurrent subagent limit reached' }))
+  const led = await ledRun($, on, { former: ['c1'], revoked: 'rollover' })
+  for (let i = 0; i < 10 && !led.seen.prompts.length; i++) await led.clock.advance(2000)
+  expect(rolesOf(led).at(-1)).toBe('revoke c1 start-failed Concurrent subagent limit reached')
+  expect(led.seen.prompts[0]).toContain('What refused the start, in words that are not the user\'s: "Concurrent subagent limit reached".')
+})
+
+test('a coordinator past its restart size is not replaced while a candidate is about to land', async ($, on) => {
+  const started = successors(on)
+  const led = await ledRun($, on, HEAVY)
+  led.report.landing = 'c-1'
+  await restRole($, led)
+  for (let i = 0; i < 10; i++) await led.clock.advance(2000)
+  expect([rolesOf(led), led.sends, started]).toEqual([[], [], []])
+  led.report.landing = null
+  led.list.push({ agent: 'parser', to: ['lexer'], text: '@lexer The table moved.', ask: false })
+  for (let i = 0; i < 3; i++) await led.clock.advance(2000)
+  expect([rolesOf(led), led.sends.filter(send => send.to === 'c1').length]).toEqual([['handing c1'], 1])
+})
+
+test('a changed limit rides on the coordinator\'s next wake, once, and wakes nobody by itself', async ($, on) => {
+  const led = await ledRun($, on)
+  await restRole($, led)
+  await led.clock.advance(4000)
+  led.state.limits = { budget: '5000000' }
+  for (let i = 0; i < 10; i++) await led.clock.advance(2000)
+  expect([led.sends, led.seen.prompts]).toEqual([[], []])
+  const wakes = async (turnId: string): Promise<string> => {
+    led.list.push(ASKED)
+    led.reach.during = startsTurn($, turnId)
+    const before = led.sends.length
+    for (let i = 0; i < 15 && led.sends.length === before; i++) await led.clock.advance(2000)
+    await endsTurn($, turnId)
+    return led.sends[before]?.text ?? 'none'
+  }
+  expect(await wakes('c1-one')).toContain('The run\'s limits changed: budget=5000000.')
+  const next = await wakes('c1-two')
+  expect([next.includes('Unread board mentions'), next.includes('limits changed')]).toEqual([true, false])
+})
+
+for (const [cause, happens] of [
+  ['a milestone boundary', { milestone_boundary: { accepted: 'M1', next: 'M2', record: 'handovers/M1.json', landed: 'abc' }, paused: 'milestone M1 accepted', paused_by: 'milestone-boundary' }],
+  ['a pause', { paused: 'the checks could not run', paused_by: 'check' }],
+] as const) test(`a changed limit rides on the coordinator's wake for ${cause}`, async ($, on) => {
+  const led = await ledRun($, on)
+  await restRole($, led)
+  await led.clock.advance(4000)
+  Object.assign(led.state, happens, { limits: { budget: '5000000' } })
+  for (let i = 0; i < 10 && !led.sends.length; i++) await led.clock.advance(2000)
+  expect(led.sends.map(send => send.text.split('The run\'s limits changed: budget=5000000.').length - 1)).toEqual([1])
+})
 
 test('hooks reloaded between two coordinators start the successor the roster says is due', async ($, on) => {
   const started = successors(on)

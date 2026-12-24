@@ -118,7 +118,10 @@ def test_ids(module):
 
     def walk(suite):
         for item in suite:
-            walk(item) if isinstance(item, unittest.TestSuite) else ids.append(item.id())
+            if isinstance(item, unittest.TestSuite):
+                walk(item)
+            else:
+                ids.append(item.id())
     sys.path.insert(0, ROOT)
     walk(unittest.defaultTestLoader.loadTestsFromName("tests." + module))
     return ids

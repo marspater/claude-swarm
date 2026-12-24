@@ -24,7 +24,30 @@ export interface CandidateCheck {
   readonly reason: string | null
   readonly class: string | null
   readonly tries: number
+  /** The check that runs now, while one does: its place, how many there are, its command and its start. */
+  readonly step?: CheckStep
 }
+export interface CheckStep { readonly index: number; readonly count: number; readonly command: string; readonly started: number }
+
+/** How far a goal is, as the board derives it: `open` is left open, with the reason in `why`; `done` needed no landing. */
+export type GoalState = 'todo' | 'work' | 'reported' | 'verified' | 'landed' | 'done' | 'open'
+/** One piece of a goal: a subtask registered for it, or a member tied to it. SEQ is the post that shows how far it is, 0 for none. */
+export interface GoalPart {
+  readonly id: string
+  readonly label: string
+  readonly state: GoalState
+  readonly owners: readonly string[]
+  readonly seq: number
+  readonly why: string
+}
+/** One goal of the task (or, with none registered, one worker's scope), as far as the least of its `parts`. */
+export interface Goal extends GoalPart { readonly parts: readonly GoalPart[] }
+/** `left` is what the owners' reports did not cover, by member: a note, and no reason by itself that a goal is open. */
+export interface Goals { readonly registered: boolean; readonly items: readonly Goal[]; readonly left: Readonly<Record<string, readonly string[]>> }
+/** The end of a run with nothing to land, once its goals are settled: when the last member reported, in epoch seconds. */
+export interface Finish { readonly at: number | null }
+/** The last accepted candidate, once its work is in the project; `final` while nothing asked for since is still ahead. `at` is epoch seconds. */
+export interface Landing { readonly candidate: string; readonly commit: string | null; readonly at: number | null; readonly final: boolean }
 
 export type Policy = {
   detached_checks?: 'on' | 'off'
@@ -121,6 +144,10 @@ export type Post = {
   ask?: boolean
   re?: number[]
   uncovered?: string[]
+  /** What a verifier did not read of the candidate its verdict names: a pass that lists some has partial coverage. */
+  unread?: string[]
+  /** The fixes whose new test it did not confirm reaches the changed code. */
+  unguarded?: string[]
   /** A member's closing report, posted by the member or by the hooks for it (`post --handback`). Other posts have none. */
   handback?: true
   /** The members a coordinator's post briefs, comma-joined (`post --brief`). */
@@ -205,7 +232,8 @@ export type Member = {
 }
 
 /** One thing that needs someone, and the board post (0 for none) that shows it. */
-export type AttentionItem = { kind: string; member: string; seq: number; text: string }
+/** `paused_by` is `advisor` on a `member_paused` whose cause is the run's limit on advisor calls, which no raised budget lifts. */
+export type AttentionItem = { kind: string; member: string; seq: number; text: string; paused_by?: string }
 
 export type Swarm = {
   mood?: 'sleep' | 'forage' | 'inspect' | 'build' | 'verify' | 'relay' | 'paused' | 'attention'
@@ -213,9 +241,12 @@ export type Swarm = {
   dir: string
   /** The coordinator closed the run: nothing more is woken or called. */
   isClosed: boolean
+  /** The run is paused with work ahead: one paused at its end is `finished`. */
   isPaused?: boolean
   /** Why a paused open run stays paused (roster.ts `pauseCause`); absent when it is not paused. */
   pauseCause?: 'boundary' | 'milestone-budget' | 'budget' | 'other'
+  /** The words a pause of cause `other` was made with: shown, never decided on. */
+  pauseReason?: string
   /** The last candidate landed and nothing is asked of anyone since (`attention --json`'s `resting`). */
   isResting?: true
   /** The newest posts only; `total` counts them all. */
@@ -234,6 +265,20 @@ export type Swarm = {
   tokens: Record<string, number>
   /** The current unaccepted candidate's detached checks; null for none. Absent in a state stored by an older version. */
   check?: CandidateCheck | null
+  /** Where the task stands: its goals, or each worker's scope. Absent when the board gave no report. */
+  goals?: Goals
+  landed?: Landing | null
+  finished?: Finish
+  /** A shared candidate was accepted and its commit is still to be made. */
+  isCommitOwed?: true
+  /** What the verifier could not vouch for in the candidate on the table, which is the one to accept or that landed. */
+  coverage?: Pick<Post, 'unread' | 'unguarded'>
+  /** The run waits at a milestone's boundary and starts the next one with nobody asked. */
+  isMovingOn?: true
+  /** When the run started, in epoch ms. */
+  startedAt?: number
+  /** Of the workers whose work a candidate waits for, how many stand reported ready. */
+  readiness?: { readonly ready: number; readonly of: number }
   /** Open per-worker READY gates (queued or running); empty when none or absent. */
   gates?: OpenGate[]
   policy?: Policy
@@ -241,8 +286,11 @@ export type Swarm = {
   closedBy?: string | null
   milestones?: Milestone[]
   milestoneBoundary?: MilestoneBoundary | null
-  /** In a run made with `coordinator=agent`: where its coordinator stands and the context it holds (hooks/lease.ts `standingOf`). */
-  lead?: { state: CoordinatorStanding; held?: number }
+  /**
+   * In a run made with `coordinator=agent`: where its coordinator stands (hooks/lease.ts `standingOf`), the context it holds, how many held
+   * the role before, what refused the last one's successor, and whether a candidate is about to land, before which none is replaced.
+   */
+  lead?: { state: CoordinatorStanding; held?: number; former?: number; refusal?: string; isLanding?: true }
 }
 
 /** Why the leader has a run again. `unknown` is for a run whose record names no reason: it is never guessed. */
@@ -256,19 +304,21 @@ export type CoordinatorStanding =
   | { readonly kind: 'changing' | 'succeeding'; readonly hasNotes?: boolean }
   | { readonly kind: 'returned'; readonly why: ReturnReason }
 
-export type Tab = 'board' | 'attention' | 'members' | 'graph'
+export type Tab = 'board' | 'attention' | 'members' | 'graph' | 'goals'
 
 declare module 'claude-code' {
   interface McpToolInputs {
     mcp__swarm__board: {
       /** A member's actions, then the coordinator's. */
-      action: 'read' | 'show' | 'post' | 'verdict' | 'ready' | 'revise' | 'handover' | 'status' |
-        'init' | 'member' | 'limit' | 'grant' | 'milestone' | 'dispatch' | 'plan' | 'attention' | 'confirm' | 'retry' | 'replace' | 'pause' | 'resume' | 'close' | 'export' | 'checks'
+      action: 'read' | 'show' | 'post' | 'verdict' | 'ready' | 'revise' | 'handover' | 'status' | 'diff' |
+        'init' | 'member' | 'limit' | 'grant' | 'milestone' | 'dispatch' | 'plan' | 'attention' | 'confirm' | 'retry' | 'replace' | 'pause' | 'resume' | 'close' | 'export' | 'checks' | 'goals'
       member?: string
       seq?: number
       text?: string
       /** ready: the full commit id the report covers. */
       commit?: string
+      /** diff: the ref whose changes up to HEAD are written to a file. */
+      base?: string
       /** verdict: the outcome, the candidate it answers, the workers a fail rejects, its defects and its rulings. */
       outcome?: VerdictOutcome
       candidate?: string
@@ -285,10 +335,14 @@ declare module 'claude-code' {
       brief?: string
       /** ready: what the report left out, [] when it covered everything. */
       uncovered?: string[]
+      /** verdict: what the verifier did not read, [] when it read everything. */
+      unread?: string[]
+      /** verdict: each fix whose new test was not confirmed to reach the changed code, [] when every one was. */
+      unguarded?: string[]
       title?: string
       name?: string
       newName?: string
-      /** member, limit, replace: `key=value` settings. */
+      /** member, limit, replace: `key=value` settings; goals: `id=label`, `done=id:evidence`, `open=id:reason`. */
       options?: string[]
       out?: string
       /** grant: comma-separated paths. */

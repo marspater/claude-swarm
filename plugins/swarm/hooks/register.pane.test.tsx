@@ -153,7 +153,10 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
     const ui = await $.ui.mount({ ...PANE, surface })
 
     expect((await ui.find({ type: 'Text', text: /Demo swarm/ }))?.text).toBe('Demo swarm')
-    expect(await ui.find({ type: 'Text', text: /1 working · 1 waiting · 3 posts/ })).toBeDefined()
+    expect((await ui.find({ key: 'run-line' }))?.text).toBe('1 working · <1m')
+    await ui.press({ key: 'run-details' })
+    expect(await ui.find({ type: 'Text', text: /^1 waiting · 3 posts$/ })).toBeDefined()
+    await ui.press({ key: 'run-details' })
     // the half-written fourth line is left for the next poll
     expect(await ui.find({ type: 'Markdown', text: /line 4 fails/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /BRIEF/ })).toBeDefined()
@@ -235,8 +238,9 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
     await ui.press({ key: 'hide-retired' })
     expect(await ui.find({ type: 'Text', text: /Retired · 1/ })).toBeUndefined()
     expect(await ui.find({ type: 'Text', text: /Standing by/ })).toBeDefined()
-    expect(await ui.find({ type: 'Button', text: /^Show retired \(\d+\)$/ })).toBeDefined()
+    expect((await ui.find({ key: 'hide-retired' }))?.props.label).toBe(surface === 'terminal' ? '○ Retired 1' : 'Retired 1: hidden')
     await ui.press({ key: 'hide-retired' })
+    expect((await ui.find({ key: 'hide-retired' }))?.props.label).toBe(surface === 'terminal' ? '● Retired 1' : 'Retired 1: shown')
     expect(await ui.find({ type: 'Text', text: /Retired · 1/ })).toBeDefined()
 
     await ui.press({ key: 'tab-graph' })
@@ -269,7 +273,7 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
       const focusedGraph = String((await findSvg(ui, /^Post 3 · @verifier to @parser\./))?.props.source)
       expect(focusedGraph).toContain('verifier · waiting')
       expect(focusedGraph).not.toContain('old · retired')
-      expect(await ui.find({ type: 'Button', text: /^Show retired \(\d+\)$/ })).toBeDefined()
+      expect((await ui.find({ key: 'hide-retired' }))?.props.label).toBe('Retired 1: hidden')
       await ui.press({ key: 'hide-retired' })
       await ui.press({ key: 'replay-back' })
       expect(await findSvg(ui, /^Live activity$/)).toBeUndefined()
@@ -1170,12 +1174,13 @@ test('attention items open their post, members say what they wait for, and a spe
   await spend('first')
   await clock.advance(1)
   expect(state.paused).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: /700 of 1k tokens/ })).toBeDefined()
+  expect((await ui.find({ key: 'run-line' }))?.text).toContain('700 of 1k')
+  await ui.press({ key: 'run-details' })
   // an envelope the user named stands beside the budget, and one the budget has reached says nothing more
   for (const [envelope, isShown] of [['5000', true], ['1000', false]] as const) {
     Object.assign(state.limits, { budget_envelope: envelope })
     await clock.advance(2000)
-    expect([envelope, Boolean(await ui.find({ type: 'Text', text: /of 1k tokens · envelope 5k/ }))]).toEqual([envelope, isShown])
+    expect([envelope, Boolean(await ui.find({ type: 'Text', text: /^700 of 1k · envelope 5k$/ }))]).toEqual([envelope, isShown])
   }
   Object.assign(state.limits, { budget_envelope: undefined })
   await clock.advance(2000)
@@ -2348,6 +2353,51 @@ test('each model step is charged once, a spent budget stops members mid-turn and
   expect(binds()).toBe(2)
 })
 
+test('what a turn spent before it bound its run is reported apart, and the step that bound it as the step it is', async ($, on) => {
+  // Seen live: nine planning requests, 322,897 tokens, fell to the end of the turn that made the run and into its budget.
+  const { seen, board, answer } = owning(on, {
+    board: () => posts({ agent: 'coordinator', to: [], text: 'plan' }),
+    roster: () => JSON.stringify({ title: 'Demo swarm', usage: { tokens: {} }, members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }),
+  })
+  const clock = mock.clock(on)
+  on('process.run', (_, e) => {
+    const stdout = board(e)
+    if (e.argv[3] !== 'account') return answer(stdout)
+    const isBefore = e.argv.includes('apart=before')
+    return answer(JSON.stringify({ title: 'Demo swarm', total: 0, budget: 0, paused: false, accepted: Number(e.argv[6]), ...(isBefore && { apart: 'before' }) }))
+  })
+  on('tool.call', () => ({ result: {} }))
+  let fresh = 0
+  const used = () => ({ model: 'm', input_tokens: fresh, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 })
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const, usage: used() }
+  })
+  const step = async (index: number, tokens: number) => {
+    fresh = tokens
+    for await (const _ of $.turn.step({ turnId: 't', index, model: 'm', messageCount: 1 })) { /* no chunks */ }
+    await clock.advance(1)
+  }
+  // [actor, tokens, wake, whether it is marked as spent before the run]
+  const charges = () => seen.commands.filter(command => command.startsWith('account')).map(command => command.split(' '))
+    .map(([, , actor, tokens, detail = '', ...rest]) => [actor, tokens, detail.split(':')[0], rest.includes('apart=before')])
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await $.turn.start({ text: 'plan it', turnId: 't' })
+  await step(0, 5000)
+  await step(1, 7000)
+  await step(2, 300)  // its answer calls the board: this request is the run's first
+  expect(charges()).toEqual([])
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await step(3, 40)
+  fresh = 12_340
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId: 't', usage: used() })
+  await clock.advance(1)
+  expect(charges()).toEqual([
+    ['coordinator', '40', 'user', false], ['coordinator', '12000', 'user', true], ['coordinator', '300', 'user', false],
+  ])
+  const turn = seen.commands.filter(command => command.startsWith('event coordinator-turn')).at(-1) ?? ''
+  expect(turn).toContain('"charged":340')
+})
+
 test('a turn\'s end whose write failed is charged in full when it is reported again, under the same report', async ($, on) => {
   const run = await nearBudget($, on)
   const ten = { model: 'm', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
@@ -2751,7 +2801,7 @@ test('the pane pauses, resumes and answers attention items on the board itself, 
   // the header toggle runs the board's own pause and resume, and the pane shows the result at once
   await ui.press({ key: 'run-pause' })
   expect(ran()).toEqual(['pause the user paused it from the pane'])
-  expect(await ui.find({ type: 'Text', text: /^Paused · / })).toBeDefined()
+  expect((await ui.find({ key: 'needs-you' }))?.text).toStartWith('PAUSED')
   expect((await ui.find({ key: 'run-pause' }))?.text).toBe('Resume run')
   // a command the board refuses is told in the person's words: the board's are the coordinator's
   refusal = 'token budget spent (1200 of 1000), so the run stays paused. Ask the user for a higher budget; once they name a figure, run limit --raise budget=<tokens>, then resume'
@@ -3868,7 +3918,12 @@ test('hardening: transitive predecessor chain, overlapping paths, spawnIsolation
     'a-3': { role: 'worker', last_read_seq: 1 },
     x: { role: 'worker', id: 'x-old', killed: '1', paths: 'src/api', last_read_seq: 1 },
     y: { role: 'worker', paths: 'src/api/routes.ts', last_read_seq: 1 },
-    wt: { role: 'worker', last_read_seq: 1 },
+    wt: { role: 'worker', paths: 'src/read', last_read_seq: 1 },
+    // What a reader's paths= name is what it reads: it held no file, and one that starts takes none.
+    'r-old': { role: 'worker', writes: '0', id: 'r-old', killed: '1', paths: 'src/read', last_read_seq: 1 },
+    reader: { role: 'worker', writes: '0', paths: 'src/api', last_read_seq: 1 },
+    'was-writer': { role: 'worker', writes: '0', wrote: '1', id: 'x-old', killed: '1', paths: 'src/turned', last_read_seq: 1 },
+    late: { role: 'worker', paths: 'src/turned', last_read_seq: 1 },
     exact: { role: 'worker', model: 'claude-opus-4-6', last_read_seq: 1 },
   })
   const { answer, board } = owning(on, {
@@ -3879,7 +3934,7 @@ test('hardening: transitive predecessor chain, overlapping paths, spawnIsolation
     if (e.argv.includes('started')) startedCalls.push([...e.argv.slice(4)])
     return answer(board(e))
   })
-  on('agent.list', () => ({ value: [agent('a-old', 'a', 'waiting'), agent('x-old', 'x')] as never }))
+  on('agent.list', () => ({ value: [agent('a-old', 'a', 'waiting'), agent('x-old', 'x'), agent('r-old', 'r-old')] as never }))
   on('agent.spawn', () => ({ model: 'sonnet', agentId: 'wt-1' }))
   let wtSpawn: Awaited<ReturnType<typeof $.agent.spawn>> | undefined
   on('tool.call', async (_, e) => {
@@ -3908,6 +3963,13 @@ test('hardening: transitive predecessor chain, overlapping paths, spawnIsolation
     provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
   })
   expect(pathDeny.deny).toContain('@x, which previously owned overlapping paths, is still running as agent x-old')
+
+  const startOf = (name: string) => $.agent.spawn({
+    tool_use_id: `t-${name}`, prompt: 'Use the board.', description: `@${name}: go`, subagentType: 'swarm:worker',
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
+  })
+  expect((await startOf('reader')).deny ?? '').not.toContain('previously owned overlapping paths')
+  expect((await startOf('late')).deny).toContain('@was-writer, which previously owned overlapping paths')
 
   // Exact model guidance does not tell coordinator to pass exact ID.
   const modelDeny = await $.agent.spawn({
@@ -4361,7 +4423,7 @@ test('a run an agent coordinates draws its leader and its coordinator on cards o
   const state = {
     title: 'Demo', policy: { coordinator: 'agent' } as Record<string, string>, usage: { tokens: { coordinator: 9000, lead: 4000 } },
     members: {
-      coordinator: { role: 'coordinator', id: 'c1', held: 71_000, last_read_seq: 0 } as Record<string, unknown>,
+      coordinator: { role: 'coordinator', id: 'c1', held: 121_000, last_read_seq: 0 } as Record<string, unknown>,
       parser: { role: 'worker', id: 'a1', last_read_seq: 0 },
     },
   }
@@ -4373,23 +4435,25 @@ test('a run an agent coordinates draws its leader and its coordinator on cards o
   await clock.advance(2000)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'tab-members' })
+  await ui.press({ key: 'run-details' })
+  const holder = async (): Promise<string | undefined> => (await ui.find({ key: 'run-holder' }))?.text
   const drawn = async (text: RegExp): Promise<boolean> => await ui.find({ type: 'Text', text }) !== undefined
   // At its restart size and at rest: the header and its card say the handover comes next, and the meter says against what.
-  expect(await drawn(/^The coordinator has the run · hands over next$/)).toBe(true)
+  expect(await holder()).toBe('hands over to a fresh coordinator next · context 121k · restarts at 120k')
   expect([await drawn(/^Leader$/), await drawn(/^@coordinator$/), await drawn(/^hands over to a fresh coordinator next$/)]).toEqual([true, true, true])
-  expect(await drawn(/^context 71k · restarts at 70k$/)).toBe(true)
+  expect(await drawn(/^context 121k · restarts at 120k$/)).toBe(true)
   expect([await drawn(/^standing by · 4k tokens$/), await drawn(/^waiting · 9k tokens$/)]).toEqual([true, true])
   // The team's groups hold the team alone: the coordinator is on no second card.
   expect((await ui.findAll({ type: 'Text', text: /^@?coordinator$/ })).length).toBe(1)
   // Its agent could not be reached: the leader has the run again, on the header and on both cards.
   Object.assign(state.members.coordinator, { id: undefined, held: undefined, former: ['c1'], revoked: 'unreachable' })
   await clock.advance(2000)
-  expect(await drawn(/^The leader \(this conversation\) has the run again · the coordinator could not be reached$/)).toBe(true)
+  expect(await holder()).toBe('could not be reached; no longer has the run')
   expect([await drawn(/^has the run/), await drawn(/^could not be reached; no longer has the run$/), await drawn(/^context /)]).toEqual([true, true, false])
   // The same run, coordinated by this conversation: nothing of the two cards or the line.
   state.policy = {}
   Object.assign(state.members.coordinator, { former: undefined, revoked: undefined })
   await clock.advance(2000)
-  expect([await drawn(/^Leader$/), await drawn(/has the run/), await drawn(/^context /)]).toEqual([false, false, false])
+  expect([await drawn(/^Leader$/), await drawn(/has the run/), await drawn(/^context /), await holder()]).toEqual([false, false, false, undefined])
   await ui.unmount()
 })

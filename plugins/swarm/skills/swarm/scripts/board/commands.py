@@ -1,10 +1,11 @@
 """Shared message board for a swarm: numbered posts, @mentions, unread cursors.
 
 usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens>]  prints the run folder it created; use that as DIR from then on. The plan's checks run detached, outside every turn, unless off; budget_envelope= as in limit
-       board.py DIR member NAME [key=value ...]   add or update (role= profile= writes= consult= group= depends= after= owns= paths= model= effort= size=<s|m|l> id= isolated= budget=<tokens> or budget=+<tokens> to add to the one in force, killed=1 why=<reason it was retired>, after_checks=1|0 on a verifier: start it only once the detached checks pass, or at the last READY; unset follows the run's policy)
-       board.py DIR limit [--raise] [key=value ...]  set run limits (--raise to raise or lift the budget): max_workers= max_members= budget=<tokens> (budget=+<tokens> adds to the saved one) budget_envelope=<tokens> (the user's ceiling: a spent budget rises to it once, with no pause; --raise to set or raise it, empty clears it, a budget cut clears it) member_budget=<tokens> <model>=<types>, and detached_checks=on|off (no --raise: where the checks run, from the next candidate on)
+       board.py DIR member NAME [key=value ...]   add or update (role= profile= writes= consult= group= depends= after= owns= paths= goals=<id,id> model= effort= size=<s|m|l> id= isolated= budget=<tokens> or budget=+<tokens> to add to the one in force, killed=1 why=<reason it was retired>, after_checks=1|0 on a verifier: start it only once the detached checks pass, or at the last READY; unset follows the run's policy)
+       board.py DIR limit [--raise] [key=value ...]  set run limits (--raise to raise or lift the budget): max_workers= max_members= budget=<tokens> (budget=+<tokens> adds to the saved one) budget_envelope=<tokens> (the user's ceiling: a spent budget rises to it once, with no pause; --raise to set or raise it, empty clears it, a budget cut clears it) member_budget=<tokens> advisor_calls=<count> (the advisor calls each member may make: its requests carry the cap from its start, and one past it over several turns is paused, counting an advisor on the member's own model only where its tokens can be measured apart) <model>=<types>, and detached_checks=on|off (no --raise: where the checks run, from the next candidate on)
        board.py DIR checks                        run the detached checks of the candidate on the table again, once they ended timeout or infrastructure; checks --owed is the waiter that runs them, which nobody types
        board.py DIR event KIND [JSON]                   add a line to the run's debug log, events.jsonl (the hooks' own)
+       board.py DIR goals [ID=LABEL ...] [ID.PART=LABEL ...] [done=ID:EVIDENCE] [open=ID:REASON]  register what the user asked for, a label of at most 48 characters each, a goal's own subtasks as its parts, and print where each stands (an empty label drops one). member NAME goals=ID[,ID.PART] ties the members whose work settles it, and the board derives its state; done= records an outward action no member owns, with what shows it; open= says why one is left open (open=ID: takes that back)
        board.py DIR plan                          the team as a table: type, model, effort, dependencies, ownership
        board.py DIR attention [--json]            what needs someone: a paused run or member, unread posts, unanswered questions, findings to review, rework, disputed findings, heavy spend, loops, unstarted, unreachable, ignoring or blocked members, stale verification, conflicting commits
        board.py DIR retry NAME                    let delivery try an unreachable or unresponsive member again
@@ -16,12 +17,13 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py DIR read ME --max-bytes=N          page the unread output without consuming the next unread post; a post longer than a page is cut and names the show command that prints it whole
        board.py DIR read coordinator --attention  the same, then what attention prints once nothing unread is left
        board.py DIR read coordinator --peek       print what the read would print and mark nothing, then a last line "peeked through=N new=E remaining=R": the post that read would mark read through, the new posts it showed, those left for the next page
-       board.py DIR read coordinator --through=N  the read of the posts up to #N alone, never paged (--max-bytes is ignored): a peek's page marked read as reading it would have marked it (the hooks' wake that carries the posts)
+       board.py DIR read coordinator --through=N [--holder=ID]  the read of the posts up to #N alone, never paged (--max-bytes is ignored): a peek's page marked read as reading it would have marked it (the hooks' wake that carries the posts); refused when the agent ID that was shown it holds the role no more
        board.py DIR show [NAME | --post=N [--json]]  print history, optionally for one member or post; marks nothing
-       board.py DIR verdict NAME [--re=N[,N]]     a verifier's verdict, a JSON object on stdin (--re names the posts it answers; a verdict never asks): {"outcome": "pass"|"fail"|"blocked", "candidate": ID, "rejects": [worker...], "findings": [{"id", "revision", "status": "open"|"resolved", "evidence", "cause"}], "rulings": {"F1": "resolved"|"open"}, "note": TEXT}; a finding with no id is new, the board numbers it, and it names its root cause: compile, unit, integration, seam, hygiene, spec-miss, design, review or infra (one raised again keeps its own)
+       board.py DIR verdict NAME [--re=N[,N]]     a verifier's verdict, a JSON object on stdin (--re names the posts it answers; a verdict never asks): {"outcome": "pass"|"fail"|"blocked", "candidate": ID, "rejects": [worker...], "findings": [{"id", "revision", "status": "open"|"resolved", "evidence", "cause"}], "rulings": {"F1": "resolved"|"open"}, "unread": [WHAT...], "unguarded": [FIX...], "note": TEXT}; a finding with no id is new, the board numbers it, and it names its root cause: compile, unit, integration, seam, hygiene, spec-miss, design, review or infra (one raised again keeps its own)
        board.py DIR ready NAME [--ask|--no-ask] [--re=N[,N]] [COMMIT|HEAD] [--answers=JSON] [--declare=KIND:TARGET ...] [--uncovered=JSON]  record readiness and tell the coordinator, the dependents it lets start, and the verifiers once every worker is ready; HEAD is the checkout's own commit. --answers answers each open finding, {"F1": {"status": "fixed"|"disputed", "evidence": TEXT}}; --declare takes rewrite:<path>, reformat:<path>, newline:<path> or removed:<symbol>, as prepare's --allow; --uncovered lists what the report left out (["x"], or [] for nothing), required of a member stopped at the context ceiling and of its successor; a COMMIT may change only files the member's paths= cover and no other writer claims
        board.py DIR sync NAME [--check-only]      from NAME's checkout, merge the READY commits of its dependencies that HEAD lacks; --check-only lists them
-       board.py DIR confirm NAME SEQ              accept an investigator finding and release its dependents
+       board.py DIR confirm NAME SEQ [assign=N[,N]:MEMBER ...] [accept=N[,N]:REASON ...]  accept an investigator finding and release its dependents. What the finding left uncovered stays open, in attention, until each item, by its number in the report, is given to a member or accepted uncovered with a reason: with the confirm or by the same command later
+       board.py DIR diff NAME BASE                 for a read-only member, which has no shell: write what the project's HEAD changed since it parted from BASE, or what A..B changed, to a file in DIR/diffs, and print where each file is in it. A project folder that only holds repositories takes FOLDER:BASE
        board.py DIR revise NAME --ask|--no-ask [--re=N[,N]] [REASON]  withdraw readiness before starting a fix
        board.py DIR wake                          list pending wakes, including the post sequence
        board.py DIR claim NAME ID SEQ             claim delivery through SEQ and print its token
@@ -39,10 +41,10 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py .swarm agent-run KEY ID [ADDRESS]  find the run owning agent ID, or the address it was started under
        board.py DIR started NAME ID EXPECTED [isolated=0|1]  record a started agent's ID if it matches EXPECTED
        board.py DIR handing ID                    mark that the coordinator's agent ID was asked for its handoff record: the hooks' own, with coordinator=agent
-       board.py DIR revoke ID WHY                 take the coordinator's role from agent ID (unreachable, rollover or start-failed): the hooks' own, with coordinator=agent
+       board.py DIR revoke ID WHY [REFUSAL]       take the coordinator's role from agent ID (unreachable, rollover or start-failed, with what refused the successor's start): the hooks' own, with coordinator=agent
        board.py DIR close [--partial=REASON]      mark the run finished; --partial ends it with a scope left unfinished at the context ceiling
        board.py DIR kill [REASON]                 end the run now, whatever its state: retire every member, close it, post SHUTDOWN
-       board.py DIR account TURN_HASH ACTOR_KEY TOKENS  record a completed turn once (a turn's end report, what no step of it reported, ends with end=1)
+       board.py DIR account TURN_HASH ACTOR_KEY TOKENS  record a completed turn once (a turn's end report, what no step of it reported, ends with end=1; what the turn that made the run spent before it, with apart=before)
        board.py DIR status                        members, unread counts, who mentioned whom
        board.py DIR export [--out=PATH]           write a Markdown report of the run (default DIR/summary.md; PATH stays inside the project or run) and print its path
        board.py .swarm stats [--runs=N] [--json]  one row per run, archived ones too, newest first: tokens by role and by wake, coordinator context at the first dispatch, failed verdicts, ceiling stops, compactions, refusals, elapsed time, tokens per accepted milestone and rework rate, then each member's context ledger (wakes, cold wakes, peak and mean held context, the tokens cold wakes read again), the peak-context distribution a cap is set under, and the run's cold steps by the band of context they re-read; --json adds each run's finding causes, coordinator turns (decided, relayed, noop, by wake), candidates, verifier starts, seconds from the last READY to each verdict, replaced members, widened claims, handovers, reconstruction, workers and policy; reads only, takes no lock, is no board tool
@@ -57,7 +59,8 @@ last_read_seq,last_nudged_seq,wake_claim,told,killed,replaced_by,retired_at,stoo
 delivered,clipped,generation,last_step_at,room_told,predecessor_commit,handed_over,last_landed_seq,start_on,rotating}}}; a retired member's "stood" is the commit that counted as READY when it left; a verifier's "tested" is the
 candidate it is testing and has posted no verdict on, and "delivered" the current READY posts it works from that
 `read` has shown it in full ("clipped" those it could show only in part); "ceiling" marks a member whose context
-reached its stop (context_stop), and "why" says why a member was retired. "generation" is how many replacements back a member is: 0
+reached its stop (context_stop), and "why" says why a member was retired, and "leftover" holds what
+an investigator's confirmed finding left uncovered, {"seq", "items": [{"text", "status", "to", "at", "why"}]}. "generation" is how many replacements back a member is: 0
 for one started under its own name, and one more for each `replace` that made it a successor. "last_step_at" is the UTC epoch second of the member's last charged step, which tells a wake
 that found its prompt cache warm from one that found it cold. "room_told" marks an investigator whose `ready` was refused once
 for leaving part of its brief out far below every bound (ROOM_SHARE). "predecessor_commit" is the commit a successor builds on, and
@@ -88,57 +91,63 @@ import time
 import uuid
 from collections import Counter
 
-from common import atomic_write, path_covers
+from common import HEAD_COMMIT, RUN_CLOSED, atomic_write, path_covers
 
 from .budget import (
-    DEFAULT_BUDGET, DETAIL_COLUMNS, END_CHARGE, TURNS_KEPT, USAGE_DETAIL, allocation, budget_bound, budget_envelope,
-    budget_pause, budget_usage, charged_member, cold_wake, envelope_note, heavy, keys_by_name, member_budget,
-    parse_tools_detail, pause_over_budget, progress, raise_to_envelope, readdressed, room_left, spent, usage_key,
-    usage_keys, used_by,
+    BEFORE, BEFORE_CHARGE, DEFAULT_BUDGET, DETAIL_COLUMNS, END_CHARGE, LANDED, TURNS_KEPT, USAGE_DETAIL, advisor_answers,
+    advisor_limit, allocation, apart_tokens, budget_bound, budget_envelope, budget_line, budget_pause, budget_usage, cap_advisor,
+    charged_member, cold_wake, envelope_note, heavy, keys_by_name, member_budget, member_stop, outgrown,
+    parse_tools_detail, pause_over_budget, pause_remedy, progress, raise_to_envelope, read_whole, readdressed, room_left,
+    spent, usage_key, usage_keys, used_by,
 )
 from .candidate import (
     BUSY, CHECKS_RUNNING, CHECKS_WAITER, FAILING, GATE_FLAG, GATE_PASSED, GATE_RUNNING_PREFIX, GATE_WAITER_PREFIX,
     JSON_EXT, LIVE_CHECK, NO_RECOVERY, note_turn_files, QUEUED_STALE_S, RERUNNABLE, ROUTE_WHY, UNPOSTED, candidate_stands, check_of, detached_for, gate_file,
     gate_running_record, gate_waiter_running, gated_ready, held_verifiers, holding, open_gates, queued_check,
-    ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured,
+    changed_tests, ready_to_accept, rerun_no_owner, resting, route_of, running_record, sameness_measured,
     stale_candidate_refusal, tree_note,
     stale_pass, start_note, superseded_checks, table_of, verified_pass, void_pass, waiter_running, waiting_verifiers,
     write_table,
 )
 from .commits import (
     INTEGRATION, branch_starts, carried, changed_files, checkout_start, foreign_unpassed, fresh, is_ancestor, lineage,
-    lineage_commits, own_range, predecessor_work, project_base, repeats_work, run_start, work_apart,
+    lineage_commits, own_range, predecessor_work, project_base, repeats_work, run_start, work_apart, write_diff,
 )
+from .goals import change_goals, goals_text, tie_refusal, tied
 from .handover import HANDOVER_USAGE, START_FROM, close_record, finished_ready, handover_cause, handover_due, land_milestone, write_handover
 from .journal import (
+    ROSTER_FILE, STAMP,
     BIND_KEY, COMMIT, COORDINATOR, EVENTS_FILE, LEAD, LOCK_FILE, OWED_WAIT_S, RUN_NAME, SWARM_DIR, UNLOGGED,
     VERIFICATION_FILE, append_post, binding_file, event, events_of, load_state, lock_flag, logged_args, private,
     saved_runs, wait_for_gate,
 )
 from .lease import FILED, ROLLOVER, UNREACHABLE, ask_record, leads, led_by_agent, revoke, take
-from .metrics import advisor_lines, closeout, compaction_lines, model_lines, refusal_lines, stats
+from .metrics import (
+    advisor_lines, closeout, compaction_lines, conversation_of, model_lines, noop_turns, refusal_lines, stats, wake_label,
+)
 from .posts import (
-    ANSWERS, BRIEF_FLAG, CAUSES, KIND_WORDS, NEEDS_FLAG, OUTCOMES, REQUEST, SEE_POST, answered, brief_target,
+    NOT_PASSED,
+    ANSWERS, BRIEF_FLAG, CAUSES, COVERAGE, KIND_WORDS, NEEDS_FLAG, OUTCOMES, REQUEST, SEE_POST, answered, brief_target,
     disputers, disputes, evidence, finding_id, gaps_text, in_play, journal_view, latest_reports, ledger,
     question_flags, readiness, rejected, repeated, replies_in, report_label, rulings_in, runnable, show, unanswered,
-    unmet, unread_of, verdict_fields, verdict_text, verdict_word,
+    unmet, coverage_note, unread_of, verdict_fields, verdict_text, verdict_word,
 )
 from .roster import (
     ACCEPT_ORDER, AGENT_STATE, CROSSED_MILESTONES, DEFAULTS, EFFORT_LEVELS, FAMILIES, INHERITED, INIT_ONLY_POLICY,
-    INIT_TAIL, LIMITS, MEMBER_FIELDS, POLICY, POLICY_ARG, READ_ONLY, RESERVED, TOKEN_POLICY, accept_policy,
+    INIT_TAIL, LIMITS, MEMBER_FIELDS, POLICY, POLICY_ARG, READ_ONLY, RESERVED, SCOPE_TOKENS, TOKEN_POLICY, accept_policy,
     added_limit_errors, assignment_scope, assignments, briefed, cap, claimed_twice, claims, clean_protected,
     context_stop, crosses_milestones, cyclic, dependencies, detached, effort_of, family, family_limit_errors,
     has_pending_milestones, held_refusal, hold_milestones, is_protected, keeps_accepted_milestone, kind_of,
     landed_commit, limit_errors, may_have_written, member_generation, member_logged, merge_after, milestone_refusal, model_of,
-    next_milestone_context, next_name, off_claims, open_gaps, owes_uncovered, planned, policy_of, put_in_place,
-    roster_counts, set_reviews, soft, started_as, stranded, successor, targets, team_of, token_policy_value,
+    next_milestone_context, next_name, off_claims, only_reads, open_gaps, open_leftovers, owes_uncovered, planned, policy_of, put_in_place,
+    reading_size, roster_counts, set_reviews, soft, started_as, stranded, successor, targets, team_of, token_policy_value,
     usable_name, validate_member, widens, writes,
 )
 from .store import load, save
 from .text import (
     NAME, REPORT_WORD, SUMMARY_CHARS, body_lines, mentions, one_of, plain, result_line, shell_order, shown,
 )
-from .triage import FAILED_IN_A_ROW, REWORK_PAUSE, attention, attention_text
+from .triage import FAILED_IN_A_ROW, LEFTOVER_HOW, REWORK_PAUSE, attention, attention_text
 from .waiters import (
     VERIFY_SCRIPT, check_event, end_check, end_gate, foreign_group, gate_event, new_check, owe_checks, queue_checks,
     recover_checks, run_verify_checks, signal_group, spawn_dispatch, spawn_gate, stop_checks, stop_gate, stop_gates,
@@ -146,40 +155,57 @@ from .waiters import (
 )
 from .wakes import WAKE_ATTEMPTS, WAKE_LEASE_SECONDS, ignored, unwoken_of
 
+ADOPT_LOCK = ".adopt.lock"
+IGNORE_FILE = ".gitignore"
+NOTHING_CHANGED = "; nothing was changed"
+
 ARG_COUNTS = {
     "init": (1, None), "restore": (1, 1), "adopt": (2, None), "locate": (2, None),
-    "agent-run": (2, 3), "started": (3, 4), "revoke": (2, 2), "handing": (1, 1), "member": (1, None),
+    "agent-run": (2, 3), "started": (3, 4), "revoke": (2, 3), "handing": (1, 1), "member": (1, None),
     "limit": (0, None), "dispatch": (0, 1), "plan": (0, 0), "attention": (0, 1), "retry": (1, 1),
     "replace": (2, None), "post": (1, None), "verdict": (1, None), "ready": (1, None), "revise": (1, None),
-    "confirm": (1, 2), "read": (1, 6), "show": (0, 2), "wake": (0, 0),
+    "confirm": (1, None), "diff": (2, 2), "read": (1, 6), "show": (0, 2), "wake": (0, 0),
     "claim": (3, 3), "unclaim": (3, 3), "woke": (3, 3), "rearm": (2, None), "bind": (1, 2),
     "pause": (0, None), "resume": (0, 1), "close": (0, 1), "kill": (0, None), "status": (0, 0), "account": (3, 7), "tail": (0, 1),
-    "event": (1, 2), "checks": (0, 1),
+    "event": (1, 2), "checks": (0, 1), "goals": (0, None),
     "prune": (0, 2), "sync": (1, 2), "export": (0, 1),
     "grant": (2, 3), "approve": (1, 2), "handover": (1, 1), "milestone": (1, None),
 }
-READ_COMMANDS = {"show", "status", "plan", "attention", "wake", "export"}
+READ_COMMANDS = {"diff", "show", "status", "plan", "attention", "wake", "export"}
 USAGE = __doc__.split("\n\n")[1]
 
 
-def pre_run_line(log):
-    """The lines under Usage for what the coordinator spent before the run began: the charge a turn's end reports,
-    which is exactly the part of the turn no step of it reported, and so where the planning done before `init`
-    opened the run is billed. Bounded to the first turn — a later turn's end was spent inside the run — and silent
-    when that turn's end reported nothing."""
+def apart_lines(state: dict) -> "list[str]":
+    """The lines under Usage for what the user's conversation spent outside the run: before it was bound, and once it
+    had landed and only its close was owed."""
+    actor = conversation_of(state)
+    words = {BEFORE: "Before the run: @%s spent %s tokens in the turn that made it, before its `init`.",
+             LANDED: "After it landed: @%s spent %s tokens while the run waited only for its close."}
+    lines = [said % (actor, f"{count:,}") + " They are outside the budget and in no row above."
+             for phase, said in words.items() if (count := apart_tokens(state, phase, actor))]
+    return [line for said in lines for line in (said, "")]
+
+
+def pre_run_line(log, actor=COORDINATOR):
+    """The lines under Usage for what the user's conversation (ACTOR) spent before the run began, in a log that does not
+    count it apart: the charge a turn's end reports, which is exactly the part of the turn no step of it reported, and so
+    where the planning done before `init` opened the run is billed. Bounded to the first turn — a later turn's end was
+    spent inside the run — and silent when that turn's end reported nothing."""
+    if any(entry.get("apart") == BEFORE for entry in log):
+        return []
     first = []
     for entry in log:
-        if entry["kind"] == "coordinator-turn":
-            break  # the first turn ended: what follows is the run's own work
-        if entry["kind"] == "step" and entry.get("actor") == COORDINATOR:
+        if entry["kind"] == "coordinator-turn" and entry.get("actor", actor) == actor:
+            break  # its first turn ended: what follows is the run's own work
+        if entry["kind"] == "step" and entry.get("actor") == actor:
             first.append(entry)
     marked = [entry for entry in first if entry.get("end")]
     spent = sum(entry["charged"] for entry in marked if type(entry.get("charged")) is int)
     if not spent:
         return []
-    return ["Before the run: the coordinator's first turn ended with %d charge(s) no step of the run reported, %s tokens "
+    return ["Before the run: the %s's first turn ended with %d charge(s) no step of the run reported, %s tokens "
             "in all — the planning it did before `init` opened the run. Counted once, in the rows above."
-            % (len(marked), f"{spent:,}"), ""]
+            % ("leader" if actor == LEAD else COORDINATOR, len(marked), f"{spent:,}"), ""]
 
 
 def peeked_line(through: int, new: int, remaining: int) -> str:
@@ -194,10 +220,19 @@ def budget_report(state: dict) -> dict:
     return {"title": state["title"], "total": total, "budget": budget, **({"budget_envelope": envelope} if envelope else {})}
 
 
+def owes_only_close(d: str, state: dict, actor: str) -> bool:
+    """Whether ACTOR is the user's conversation and the run rests on a landed candidate with nothing owed but its close:
+    what `attention` reports as `resting`, asked only once a candidate landed."""
+    if actor != (LEAD if led_by_agent(state) else COORDINATOR) or not landed_commit(table_of(d)):
+        return False
+    state, posts = load(d, repair=False)
+    return attention(state, posts, d)["resting"]
+
+
 def account(d, args):
     tools_detail = None
-    end = bool(args) and args[-1] == END_CHARGE
-    if end:  # last, so a tools= detail before it still reads
+    end, before = args[-1] == END_CHARGE, args[-1] == BEFORE_CHARGE
+    if end or before:  # last, so a tools= detail before it still reads
         args = args[:-1]
     if len(args) > 4 and args[-1].startswith("tools="):
         tools_detail = parse_tools_detail(args[-1])
@@ -218,18 +253,31 @@ def account(d, args):
         sys.exit("invalid usage key")
     if not re.fullmatch(r"[1-9][0-9]{0,15}", count):
         sys.exit("expected a positive token count")
+    if before and actor not in (COORDINATOR, LEAD):
+        sys.exit("only the user's conversation spends anything before a run is bound")
     state = load_state(d)
     if state.get("closed"):  # a turn that ends after the run did is not the run's
         print(json.dumps({**budget_report(state), "paused": False}))
         return
     usage = state.setdefault("usage", {})
-    tokens = usage.setdefault("tokens", {})
     turns = usage.setdefault("turns", {})
     recorded = turn not in turns
+    # A retried report is answered as it was booked: what the run owed then may have changed since.
+    if not recorded:
+        apart = (usage.get("turns_apart") or {}).get(turn, "")
+    elif before:
+        apart = BEFORE
+    else:
+        apart = LANDED if owes_only_close(d, state, actor) else ""
     if recorded:
+        # What is outside the run has books of its own, in the same shape, which no total or budget reads.
+        book = usage.setdefault("apart", {}).setdefault(apart, {}) if apart else usage
+        tokens = book.setdefault("tokens", {})
+        if apart:
+            usage.setdefault("turns_apart", {})[turn] = apart
         turns[turn] = int(count)
         tokens[actor] = tokens.get(actor, 0) + turns[turn]
-        steps = usage.setdefault("steps", {})
+        steps = book.setdefault("steps", {})
         steps[actor] = steps.get(actor, 0) + 1
         # The member's own clock, read by `stats` to tell a wake that found its prompt cache warm from one that did not.
         stepped = state["members"].get(charged_member(state, actor))
@@ -238,19 +286,23 @@ def account(d, args):
         # answered in a conversation of its own, an `end=` report bills what earlier steps missed without being one,
         # and a charge that arrives at an address the member was restarted from belongs to the agent that left: all
         # three bill their tokens and none of them says anything about the cache this member left behind.
-        own = isinstance(stepped, dict) and not end and (actor == COORDINATOR or actor == usage_key(stepped))
+        own = isinstance(stepped, dict) and not end and not before and (actor == COORDINATOR or actor == usage_key(stepped))
         steps_here = own and not (detail and detail[1] == "advisor")
         # Whether this step found the cache gone, decided here off the roster field `last_step_at` alone and recorded
         # on the step either way: the log then holds what the board decided, warm or cold, instead of a gap a later
         # reader has to guess a TTL and a cache write from.
         cold = steps_here and cold_wake(stepped, now)
+        if cold and actor == COORDINATOR and detail and detail[6]:
+            # Its cache may hold for an hour (`cacheTtl` in its agent file, a main conversation on a subscription): past
+            # five minutes only the counts tell whether it did.
+            cold = read_whole(int(detail[6]), int(detail[4]), int(detail[3]))
         if steps_here:
             stepped["last_step_at"] = now
         if detail:
             # Kept beside the weighted count, never in place of it: budgets and pauses read `tokens` alone.
-            row = usage.setdefault("detail", {}).setdefault(actor, {}).setdefault(detail[1], [0] * len(DETAIL_COLUMNS))
+            row = book.setdefault("detail", {}).setdefault(actor, {}).setdefault(detail[1], [0] * len(DETAIL_COLUMNS))
             # What the budget took for the row, as it took it: the raw counts weigh to it only within rounding.
-            took = usage.setdefault("charged", {}).setdefault(actor, {})
+            took = book.setdefault("charged", {}).setdefault(actor, {})
             took[detail[1]] = took.get(detail[1], 0) + turns[turn]
             row[:] = [had + more for had, more in zip(row, [1, *map(int, detail.groups()[1:5])])]
             lease = state["members"][COORDINATOR]
@@ -282,12 +334,13 @@ def account(d, args):
         # Only a retried report repeats a turn, and it does so at once: the oldest entries are never asked about again.
         for old in list(turns)[:-TURNS_KEPT]:
             del turns[old]
+            usage.get("turns_apart", {}).pop(old, None)
     rose_from = raise_to_envelope(state)
     budget, total = budget_usage(state)
     paused = bool(budget and total >= budget and not state.get("paused"))
     if paused:
         state["paused"], state["paused_by"] = spent(budget), "budget"
-    result = {**budget_report(state), "paused": paused}
+    result = {**budget_report(state), "paused": paused, **({"apart": apart} if apart else {})}
     if not state.get("paused"):
         for ms in (state.get("milestones") if isinstance(state.get("milestones"), list) else ()):
             if isinstance(ms, dict) and ms.get("stage") == "started" and ms.get("budget"):
@@ -302,12 +355,12 @@ def account(d, args):
                     event(d, "milestone", name=ms["name"], stage="overrun", budget=ms["budget"], used=ms_used)
                 break
     result["accepted"] = turns[turn]
-    # A member over its own budget stops alone: the others keep running.
+    # A member over its own budget, or past its advisor calls, stops alone: the others keep running.
     for name, member in state["members"].items():
-        own = member_budget(state, member)
         if (name != COORDINATOR and not member.get("killed") and member.get("id") and actor in usage_keys(member)
-                and own and used_by(state, member) >= own and not member.get("paused")):
-            member["paused"] = spent(own)
+                and not member.get("paused") and (stop := member_stop(state, member))):
+            member.pop("paused_by", None)
+            member.update(stop)
             result["member_paused"] = name
     if recorded or rose_from or paused or "member_paused" in result or "milestone_paused" in result:
         save(d, state)
@@ -318,8 +371,8 @@ def account(d, args):
         event(d, "step", actor=name, charged=int(count), **({"model": model} if model else {}), **(dict(zip(
             ("wake", "input", "cache_write", "cache_read", "output", "held"),
             (detail[1], *(int(n) if n else None for n in detail.groups()[1:])))) if detail else {}),
-            **({"tools": tools_detail} if tools_detail else {}), **({"cold": 1 if cold else 0} if steps_here else {}),
-            **({"end": True} if end else {}))
+            **({"tools": tools_detail} if tools_detail else {}), **({"cold": int(bool(cold))} if steps_here else {}),
+            **({"end": True} if end else {}), **({"apart": apart} if apart else {}))
     print(json.dumps(result))
 
 
@@ -347,7 +400,7 @@ def prune(root, args):
                 if line.startswith(b"worktree ")}
 
     gone = set()  # worktrees a dry run reports it would remove: a real prune has removed them before it looks
-    with open(os.path.join(root, ".adopt.lock"), "w") as choosing:
+    with open(os.path.join(root, ADOPT_LOCK), "w") as choosing:
         fcntl.flock(choosing, fcntl.LOCK_EX)  # no run is adopted or bound while runs move
         runs = list(saved_runs(root))
         if git_dir:
@@ -461,7 +514,7 @@ def prune(root, args):
                 try:
                     held = open(os.path.join(source, LOCK_FILE), "a")
                 except OSError:  # a read-only copy has no board command writing in it
-                    held = open(os.path.join(source, "members.json"), "rb")
+                    held = open(os.path.join(source, ROSTER_FILE), "rb")
                 with held:
                     # A board command at work in the folder finishes first: moved under it, its next write would fail.
                     # Taken after the .swarm folder's lock, as `adopt` takes the two.
@@ -553,14 +606,14 @@ def new_run_folder(parent, name):
 def ignore_swarm(parent):
     """Keep the whole .swarm folder PARENT out of git; a .gitignore already there is the project's own."""
     try:
-        with open(os.path.join(parent, ".gitignore"), "x", encoding="utf-8") as f:
+        with open(os.path.join(parent, IGNORE_FILE), "x", encoding="utf-8") as f:
             f.write("*\n")
     except FileExistsError:
-        with open(os.path.join(parent, ".gitignore"), encoding="utf-8") as f:
+        with open(os.path.join(parent, IGNORE_FILE), encoding="utf-8") as f:
             if "*" not in [line.strip() for line in f]:
                 print("note: %s does not ignore everything, so run data will show in git status. "
                       "Verification leaves it out of the source fingerprint either way."
-                      % os.path.join(parent, ".gitignore"), file=sys.stderr)
+                      % os.path.join(parent, IGNORE_FILE), file=sys.stderr)
 
 
 def new_policy(policy: "dict | str | None") -> dict:
@@ -595,7 +648,7 @@ def init(d, title, policy=None, envelope=0):
     os.makedirs(parent, exist_ok=True)
     # Under the lock `prune` and `adopt` hold: the pointer written here is not one `prune` is about to take away,
     # and of two runs started at once neither reads a .gitignore the other is still writing.
-    with open(os.path.join(parent, ".adopt.lock"), "w") as choosing:
+    with open(os.path.join(parent, ADOPT_LOCK), "w") as choosing:
         fcntl.flock(choosing, fcntl.LOCK_EX)
         run = new_run_folder(parent, name)
         d = os.path.join(parent, run)
@@ -614,7 +667,7 @@ def init(d, title, policy=None, envelope=0):
         if drift is not None:
             state["mode_drift"] = drift
         # The commit the run starts from: `ready` holds no member to a file committed before it.
-        head = verify.git(os.path.dirname(parent), "rev-parse", "--verify", "-q", "HEAD^{commit}", optional=True)
+        head = verify.git(os.path.dirname(parent), "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True)
         if head:
             state["start"] = head.decode().strip()
             state["started_at"] = int(time.time())  # `work_apart` reads no commit made after it
@@ -622,12 +675,11 @@ def init(d, title, policy=None, envelope=0):
         atomic_write(os.path.join(parent, "current"), run + "\n")
     print(d)
     note_apart(work_apart(os.path.dirname(parent), state.get("start", ""), state.get("started_at")))
+    print("note: " + budget_line(state), file=sys.stderr)
     if envelope:
-        print("note: the budget starts at %s tokens and follows the team once it is registered. When it is spent it rises "
-              "once to the user's envelope of %s, and the run pauses there" % (f"{DEFAULT_BUDGET:,}", f"{envelope:,}"), file=sys.stderr)
+        print(f"note: when it is spent it rises once to the user's envelope of {envelope:,}, and the run pauses there", file=sys.stderr)
         return
-    print("note: the run pauses at %s tokens until the team is registered; `plan` then shows the budget allocated from it. "
-          "When the user names another total, set it with limit --raise budget=<tokens>, or limit --raise budget= for none" % f"{DEFAULT_BUDGET:,}", file=sys.stderr)
+    print("note: when the user names another total, set it with limit --raise budget=<tokens>, or limit --raise budget= for none", file=sys.stderr)
 
 
 def close_by_policy(d):
@@ -644,7 +696,7 @@ def close_by_policy(d):
             event(d, "transition", what="close-refused", why="gaps")
             post = {"seq": len(posts) + 1, "agent": COORDINATOR,
                     "text": gaps_text(gaps),
-                    "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "to": [COORDINATOR], "ask": False,
+                    "time": time.strftime(STAMP), "to": [COORDINATOR], "ask": False,
                     "approval": {"what": "close"}}
             state["pending_post"] = post
             save(d, state)
@@ -729,7 +781,7 @@ def main(argv):
         # It is always taken before a run's own lock, never after, so the two cannot deadlock.
         if os.path.isdir(d):
             try:
-                choosing = open(os.path.join(d, ".adopt.lock"), "w")
+                choosing = open(os.path.join(d, ADOPT_LOCK), "w")
                 fcntl.flock(choosing, fcntl.LOCK_EX)  # held until the process exits
             except OSError:
                 if cmd != "locate":
@@ -752,7 +804,7 @@ def main(argv):
             sys.exit(3)
         if not named_eligible and named_all:
             sys.exit(5)
-        chosen = named_eligible[0] if len(named_eligible) == 1 else pool[0] if pool else None
+        chosen = next(iter(named_eligible or pool), None)  # several were refused as ambiguous above
         if chosen is None:
             # A run this conversation could drive is open and does not know the name: an unregistered member.
             sys.exit(4 if open_runs else 0)
@@ -763,11 +815,11 @@ def main(argv):
         adopted = True
     else:
         adopted = False
-    if not os.path.exists(os.path.join(d, "members.json")):
+    if not os.path.exists(os.path.join(d, ROSTER_FILE)):
         sys.exit("no swarm run at %s; `init` prints the run folder to use as DIR" % d)
     if cmd == "bind" and not adopted:  # a run must not change owner while `adopt` is choosing one
         binding_file(os.path.dirname(os.path.abspath(d)), args[0])
-        choosing = open(os.path.join(os.path.dirname(os.path.abspath(d)), ".adopt.lock"), "w")
+        choosing = open(os.path.join(os.path.dirname(os.path.abspath(d)), ADOPT_LOCK), "w")
         fcntl.flock(choosing, fcntl.LOCK_EX)
 
     private(d)  # a run made before runs were private is closed on its next command
@@ -819,7 +871,7 @@ def main(argv):
         try:
             lock = open(os.path.join(d, LOCK_FILE), "rb")
         except FileNotFoundError:  # an old read-only copy may lack a lock file
-            lock = open(os.path.join(d, "members.json"), "rb")
+            lock = open(os.path.join(d, ROSTER_FILE), "rb")
         lock_mode = fcntl.LOCK_SH
     with lock, lock_flag(lock_mode == fcntl.LOCK_SH), (
             member_logged(d, args) if cmd == "member" else contextlib.nullcontext({})) as member_log:
@@ -846,8 +898,8 @@ def main(argv):
         members = state["members"]
         budget, total = budget_usage(state)
         over_budget = bool(budget and total >= budget)
-        if state.get("closed") and cmd in {"member", "started", "revoke", "handing", "replace", "post", "verdict", "limit", "retry", "pause", "resume", "handover", "milestone", "grant", "approve"}:
-            sys.exit("the run is closed")
+        if state.get("closed") and (cmd in {"member", "started", "revoke", "handing", "replace", "post", "verdict", "limit", "retry", "pause", "resume", "handover", "milestone", "grant", "approve"} or (cmd == "goals" and args)):
+            sys.exit(RUN_CLOSED)
 
         def unread(name):
             return unread_of(name, members, posts)
@@ -865,7 +917,7 @@ def main(argv):
 
         def post_message(sender, text, recipients, *, save_roster=False, told=True, void_rejects=None, **extra):
             post = {"seq": len(posts) + 1, "agent": sender, "text": text,
-                    "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "to": recipients, "ask": False, **extra}
+                    "time": time.strftime(STAMP), "to": recipients, "ask": False, **extra}
             if post.get("kind") == "ready":
                 current = readiness(members, [*posts, post])
                 subject = post.get("subject", sender)
@@ -949,7 +1001,7 @@ def main(argv):
                 entry["alloc"] = members[old]["alloc"]
             entry["last_read_seq"] = len(posts)
             entry["checks_held"] = "1"
-            if after and word == "NOT PASSED":
+            if after and word == NOT_PASSED:
                 # A fail rejected work nobody has reworked yet. A blocked verdict rejected none: the candidate on the
                 # table is still the one to test, so its successor starts on it as soon as its checks allow.
                 entry["after_candidate"] = after
@@ -1103,11 +1155,12 @@ def main(argv):
                 return True
             if policy_of(state)["close"] == "preapproved":
                 return close_run(by="engine")
-            post = post_message(COORDINATOR, "@coordinator Candidate %s landed. Report it. %s" % (cand, (
+            partly = coverage_note(posts, cand)
+            post = post_message(COORDINATOR, "@coordinator Candidate %s landed. Report it. %s%s" % (cand, (
                                     "The run stays open for the user's follow-ups (close=user): they end it with "
                                     "/swarm-approve close, and you do not ask them to."
                                     if policy_of(state)["close"] == "user" else
-                                    "Close the run once the user says they are finished (close=coordinator).")),
+                                    "Close the run once the user says they are finished (close=coordinator)."), "\n" + partly if partly else ""),
                                 [COORDINATOR], told=False, approval={"what": "close", "candidate": cand})
             posts.append(post)
             return True
@@ -1140,7 +1193,7 @@ def main(argv):
             # that feeds `git rev-parse` into another, so it cannot pass the ID itself in one call.
             import verify  # late: verify.py imports this module; its git() ignores an inherited GIT_DIR
             here = os.getcwd()
-            found = verify.git(here, "rev-parse", "--verify", "HEAD^{commit}", optional=True)
+            found = verify.git(here, "rev-parse", "--verify", HEAD_COMMIT, optional=True)
             if found is None:
                 sys.exit("HEAD is no commit here: run `%s` from your checkout%s" % (cmd, tail))
             # HEAD of a checkout with edits in it is not the work being reported: the edits are. A new file
@@ -1765,7 +1818,7 @@ def main(argv):
                 why = milestone_refusal(new, given["milestone"], entry.get("role", "worker"), given.get("id"),
                                         state.get("milestones") if isinstance(state.get("milestones"), list) else [])
                 if why:
-                    sys.exit(why + "; nothing was changed")
+                    sys.exit(why + NOTHING_CHANGED)
                 if not given["milestone"]:
                     entry.pop("milestone", None)
             if members[old].get("profile") in READ_ONLY and "profile" in given and given["profile"] not in READ_ONLY and "writes" not in given:
@@ -1810,12 +1863,16 @@ def main(argv):
             if entry.get("role") != "verifier" and "after_checks" not in given:
                 entry.pop("after_checks", None)  # a verifier's own, dropped with its role as `reviews` is
             validate_member(new, entry, given, members)
+            why = tie_refusal(state, entry) if {"goals", "role"} & given.keys() else None
+            if why:
+                sys.exit(why + NOTHING_CHANGED)
             if "reviews" in given:
                 set_reviews(entry, given["reviews"], members)
             elif entry.get("role") != "verifier":
                 entry.pop("reviews", None)
             if given.get("id"):  # started as it is registered, as in `member`
                 started_as(entry)
+                cap_advisor(state, entry)
             if given.get("group") in {"", "-"}:
                 entry.pop("group", None)
             if "depends" in given:
@@ -1849,10 +1906,10 @@ def main(argv):
                          % (looped, old))
             # Whoever waited for the old member waits for the successor now: a milestone it names holds them all.
             if ({"depends", "after", "milestone"} & given.keys()) and crosses_milestones(new, members):
-                sys.exit(CROSSED_MILESTONES + "; nothing was changed")
+                sys.exit(CROSSED_MILESTONES + NOTHING_CHANGED)
             hold_milestones(state)
             if given.get("id") and entry.get("milestone_held") == "1":
-                sys.exit(held_refusal(state, new, entry) + "; nothing was changed")
+                sys.exit(held_refusal(state, new, entry) + NOTHING_CHANGED)
             errors = added_limit_errors(state, before_counts, before_family)
             if errors:
                 sys.exit("over the run's limits, nothing was changed: " + "; ".join(errors))
@@ -2038,6 +2095,7 @@ def main(argv):
             readdressed(state, member)
             member["id"] = address
             started_as(member)
+            cap_advisor(state, member)
             if isolated is not None:
                 member["isolated"] = isolated
             else:
@@ -2045,9 +2103,10 @@ def main(argv):
             save(d, state)
 
         elif cmd == "revoke":  # the hooks' own: a coordinator's agent loses the role before anyone else acts in it
-            if revoke(state, args[0], args[1]):
+            if revoke(state, *args):
                 save(d, state)
-                event(d, "transition", what="coordinator-revoked", why=args[1])
+                refusal = {"refusal": args[2]} if args[2:] and args[2] else {}
+                event(d, "transition", what="coordinator-revoked", why=args[1], **refusal)
             if args[1] == ROLLOVER:  # the handoff record its successor is started on, asked again after a reload too
                 print(close_record(d, state))
 
@@ -2080,8 +2139,10 @@ def main(argv):
                 changes["budget"] = str(standing + int(changes["budget"][1:]))
             if created and "killed" in changes:
                 sys.exit("@%s is not on the roster, so there is nobody to retire. Nothing was changed" % name)
-            # A retired member's record is history: its role still says whose verdicts and reports its posts were.
-            if previous.get("killed") and changes.keys() - {"killed", "why"}:
+            # A retired member's record is history: its role still says whose verdicts and reports its posts were. Only
+            # its goals can still be let go, or what it never reported would hold them open for good.
+            is_letting_go = "goals" in changes and set(tied(changes)) <= set(tied(previous))
+            if previous.get("killed") and changes.keys() - {"killed", "why", *(["goals"] if is_letting_go else [])}:
                 sys.exit("@%s has been retired, so its assignment no longer changes. To put a member in its place, %s"
                          % (name, put_in_place([name], state)))
             if "id" in changes and changes["id"] != member.get("id"):
@@ -2120,6 +2181,11 @@ def main(argv):
                 if standing and "killed" not in previous:
                     member["stood"] = standing  # the commit that counted when it left: work built on it stays good
             validate_member(name, member, changes, members)
+            if previous.get("id") and writes({**previous, "killed": None}) and not writes({**member, "killed": None}):
+                member["wrote"] = "1"  # it reads from now on, and what it wrote before stays its own
+            why = tie_refusal(state, member) if {"goals", "role"} & changes.keys() else None
+            if why:
+                sys.exit(why)
             if {"paths", "apart"} & changes.keys():
                 # Not named `repeated`: that is a function this command reads elsewhere, and a local would hide it.
                 done_apart = repeats_work(d, state, name, member)
@@ -2130,6 +2196,8 @@ def main(argv):
                 sys.exit(held_refusal(state, name, member))
             if changes.get("id"):  # after validation, which takes any effort= as named: one left empty comes from the size
                 started_as(member)
+                if changes["id"] != previous.get("id"):
+                    cap_advisor(state, member)
             if changes.get("group") in {"", "-"}:
                 member.pop("group", None)
             if "role" in changes or "consult" in changes:
@@ -2193,6 +2261,9 @@ def main(argv):
                                     recipients, kind="revise", subject=name, save_roster=True)
             if "killed" in changes and not previous.get("killed"):
                 stop_gate(d, state, name, "killed", persist=False)
+                if tied(member) and latest_reports(posts).get(name, {}).get("kind") != "ready":
+                    print("note: @%s never reported, so its goals (%s) stay open: once its piece is done elsewhere or not needed, let them go with `member %s goals=`"
+                          % (name, ", ".join(tied(member)), name))
                 # Whoever only came after the retired member, and waits for nobody else, starts now: no READY will say so.
                 through = readiness(members, posts)
                 freed = [n for n, entry in team_of(members).items()
@@ -2218,6 +2289,13 @@ def main(argv):
                                  freed, save_roster=True)
                     return run_plan(COORDINATOR)
             save(d, state)
+            if created and (short := outgrown(state)):
+                print("note: " + short)
+            if {"paths", "writes", "profile"} & changes.keys() and claims(member) and only_reads(member) and not member.get("killed"):
+                tokens = reading_size(os.path.dirname(os.path.dirname(os.path.abspath(d))), claims(member))
+                print("@%s has about %dk tokens to read in its paths=%s%s" % (name, round(tokens / 1000), ",".join(claims(member)), (
+                    ". One member reads about %dk and still has room to report: split the scope, or tell the user what will be left out"
+                    % (SCOPE_TOKENS // 1000)) if tokens > SCOPE_TOKENS else ""))
             if changes.get("killed"):
                 run_plan(COORDINATOR)  # so may a retirement, of the last worker that was not ready
 
@@ -2232,7 +2310,7 @@ def main(argv):
             if args:
                 return serve_checks()
             if state.get("closed"):
-                sys.exit("the run is closed")
+                sys.exit(RUN_CLOSED)
             table = table_of(d)
             check = check_of(table)
             now = check.get("state") if check else "not queued for any candidate"
@@ -2276,9 +2354,10 @@ def main(argv):
                 serve_owed()  # the waiter a refused dispatch started
             else:
                 if state.get("closed"):
-                    sys.exit("the run is closed")
+                    sys.exit(RUN_CLOSED)
                 before = state.get("owed_dispatch") if isinstance(state.get("owed_dispatch"), dict) else None
                 outcome = run_plan(COORDINATOR)
+                print(budget_line(state))
                 current = state.get("owed_dispatch")
                 # Served by hand (attention asked for it): cleared, unless a newer refusal came meanwhile or it failed.
                 if before and outcome in ("done", None) and isinstance(current, dict) and current.get("token") == before.get("token"):
@@ -2335,13 +2414,15 @@ def main(argv):
                              % changes["budget"])
                 changes["budget"] = str(standing + int(changes["budget"][1:]))
             if any(changes[k] != "" and not re.fullmatch(r"[0-9]{1,15}", changes[k])
-                   for k in changes if k in ("max_workers", "max_members", "budget", "budget_envelope", "member_budget")):
-                sys.exit("limits are max_workers=N max_members=N budget=TOKENS budget_envelope=TOKENS member_budget=TOKENS and <model>=<types>, "
+                   for k in changes if k in ("max_workers", "max_members", "budget", "budget_envelope", "member_budget", "advisor_calls")):
+                sys.exit("limits are max_workers=N max_members=N budget=TOKENS budget_envelope=TOKENS member_budget=TOKENS advisor_calls=N and <model>=<types>, "
                          "for models: " + " ".join(FAMILIES))
             if changes.get("max_effort") not in (None, "", *EFFORT_LEVELS):
                 sys.exit("invalid max_effort")
             if changes.get("advisor") not in (None, "", "off", "opus", "fable"):
                 sys.exit("advisor takes opus, fable, or off")
+            if changes.get("advisor_calls") and not int(changes["advisor_calls"]):
+                sys.exit("advisor_calls takes a count from 1 for each member; advisor=off takes the advisor away")
             for model in FAMILIES:
                 if changes.get(model):  # stored as the list it is: "architect,,architect" and "," are not two more forms
                     changes[model] = ",".join(dict.fromkeys(token for token in changes[model].split(",") if token))
@@ -2440,6 +2521,8 @@ def main(argv):
             print("limits: " + (" ".join("%s=%s" % kv for kv in state["limits"].items()) or "none"))
             if policy:
                 print("policy: " + ", ".join("%s=%s" % (k, "off" if v is None else v) for k, v in policy))
+            if changes and led_by_agent(state) and members[COORDINATOR].get("id"):
+                print("The coordinator is told of the limits with its next wake: post nothing about them.")
             for error in limit_errors(state):
                 print("over limit: " + error)
 
@@ -2540,7 +2623,7 @@ def main(argv):
                     "agent": COORDINATOR,
                     "text": "MILESTONE %s started (%s). Start its members: %s.%s" % (
                         nxt_name, nxt.get("scope", ""), m_list_str, rec_part),
-                    "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    "time": time.strftime(STAMP),
                     "to": [COORDINATOR],
                     "ask": False,
                     "milestone": {"name": nxt_name, "stage": "started", "record": rec_rel},
@@ -2647,6 +2730,12 @@ def main(argv):
                     a_txt = (" accept %s" % ms["accept"]) if ms.get("accept") else ""
                     print("milestone %s %s%s%s" % (ms["name"], ms["stage"], b_txt, a_txt))
 
+        elif cmd == "goals":
+            if args:
+                change_goals(state, args, len(posts))
+                save(d, state)
+            print(goals_text(attention(state, posts, d)["goals"]))
+
         elif cmd == "attention":
             if args and args != ["--json"]:
                 sys.exit("attention accepts only --json")
@@ -2678,7 +2767,7 @@ def main(argv):
             state, posts = relocked()
             members = state["members"]
             if state.get("closed"):
-                sys.exit("the run is closed")
+                sys.exit(RUN_CLOSED)
             if target not in members:
                 sys.exit("unknown member @%s" % target)
             if policy_of(state)["handover"] != "on" and not is_role:
@@ -2776,6 +2865,8 @@ def main(argv):
                         print("accepted %s in the shared checkout: the coordinator's commit lands it" % cand)
                     else:
                         print("landed %s: commit %s" % (cand, (landed.get("commit") or "")[:12]))
+                    if partly := coverage_note(posts, cand):
+                        print(partly)
                 else:
                     why = next((p["approval"].get("why") for p in posts if p["seq"] > last
                                 and isinstance(p.get("approval"), dict) and p["approval"].get("what") == "accept"), None)
@@ -2844,7 +2935,7 @@ def main(argv):
                     state, posts = relocked()
                     members = state["members"]
                 if state.get("closed"):
-                    sys.exit("the run is closed")
+                    sys.exit(RUN_CLOSED)
                 if not text:
                     sys.exit("empty post")
                 if brief_flags:
@@ -2876,7 +2967,7 @@ def main(argv):
                 state, posts = relocked()
                 members = state["members"]
                 if state.get("closed"):
-                    sys.exit("the run is closed")
+                    sys.exit(RUN_CLOSED)
                 if sender not in members or (members[sender].get("killed") and cut_short() is None):
                     sys.exit(f"@{sender} has been retired")
                 if sender != COORDINATOR and members[sender].get("id") != sender_id:
@@ -2889,7 +2980,7 @@ def main(argv):
             given = None
             if cmd == "verdict":
                 try:
-                    given = verdict_fields(text)
+                    given = verdict_fields(text, policy_of(state)["fresh_verifier"] == "on")
                 except ValueError as error:
                     sys.exit("%s. Nothing was posted" % error)
                 if members[sender].get("role") != "verifier":
@@ -2938,6 +3029,13 @@ def main(argv):
                 sys.exit("a pass names the candidate `verify.py test` passed for you. Wait for the candidate; report anything "
                          "else as blocked or as a note. A pass a later fail or blocked verdict withdrew is restored only by "
                          "running the test again, or, for detached checks, by posting the pass again.")
+            if passed and (unsaid := [field for field in COVERAGE if given[field] is None]) and (tests := changed_tests(d, passed)):
+                # Seen live: a pass whose note said "test diff only skimmed" was accepted as any other, and the tests were
+                # the evidence. Three of its five fixes had a test that never reached them. The fields say it where the
+                # acceptor and the closeout read it.
+                sys.exit("candidate %s changes test files (%s), so its pass also gives %s. Nothing was posted" % (
+                    passed["candidate"], ", ".join(tests[:3]) + (" and %d more" % (len(tests) - 3) if len(tests) > 3 else ""),
+                    "; and ".join("%s, %s" % (field, COVERAGE[field][0]) for field in unsaid)))
             if given:
                 text = verdict_text(given, given["candidate"], passed and (passed.get("commit") or passed.get("digest")) or "")
             recipients = [name for name in targets(text, members, sender=sender) if name != sender]
@@ -2964,7 +3062,8 @@ def main(argv):
                 # The members the brief is for: one the text only refers to runs nothing.
                 without = [name for name in briefs if kind_of(members[name]) in READ_ONLY]
                 if without:
-                    sys.exit("%s no shell (%s read and search only), so the brief cannot have %s run `%s`. Run it yourself, "
+                    sys.exit("%s no shell (%s read and search only), so the brief cannot have %s run `%s`. For a branch's diff, "
+                             "name the base: the member's own board action, diff with base, writes it to a file it can read. Else run it yourself, "
                              "writing its output outside the project (under $TMPDIR), and name the file it is in; or give that "
                              "step to a member with a shell. Nothing was posted"
                              % (" and ".join("@" + name for name in without) + (" has" if len(without) == 1 else " have"),
@@ -2972,20 +3071,20 @@ def main(argv):
                                 "it" if len(without) == 1 else "them", next(part for part in order.groups() if part).strip()))
             stuck, verdict = "", {}
             if given:  # read by the board from these fields alone; the text is written from them
-                verdict = {"outcome": given["outcome"], "rulings": {name: ruling for name, (ruling, _) in given["ruled"].items()}}
+                verdict = {"outcome": given["outcome"], **{field: given[field] for field in COVERAGE if given[field] is not None}, "rulings": {name: ruling for name, (ruling, _) in given["ruled"].items()}}
                 if passed:
                     verdict.update(candidate=passed["candidate"], digest=passed.get("commit") or passed.get("digest"))
                     if passed.get("mode"):  # how it lands, read by the wake rules: an isolated acceptance needs no turn
                         verdict["mode"] = passed["mode"]
             if passed and passed.get("partial"):  # a pass of some workers' pieces, never the run's
                 verdict.update(partial=True, members=passed.get("members", []))
-            if word == "NOT PASSED" and given:
+            if word == NOT_PASSED and given:
                 verdict["rejects"] = list(given["rejects"])
             elif given and members[sender].get("ceiling"):
                 verdict["reason"] = "ceiling"  # its pass ended at the context stop: `heavy` wakes it no more
             answer = why = current = None
             should_void = False
-            if word in {"NOT PASSED", "NOT VERIFIED"} and given:
+            if word in {NOT_PASSED, "NOT VERIFIED"} and given:
                 answer, held, why, current, sure = answered(d, sender, given["candidate"], members, posts)
                 if answer:  # the candidate a verdict answers, so `resume` knows whose review is finished
                     verdict["candidate"] = answer
@@ -3027,7 +3126,7 @@ def main(argv):
                 unknown = sorted(set(given["ruled"]) - set(standing), key=lambda name: int(name[1:]))
                 if unknown:
                     sys.exit("%s is no finding of this run since the last accepted candidate. Nothing was posted" % unknown[0])
-            if given and word == "NOT PASSED" and verdict.get("rejects"):
+            if given and word == NOT_PASSED and verdict.get("rejects"):
                 # Each new defect gets its id here: the worker answers by id, and the next verdict rules by id. Ids come
                 # from the board alone; one raised again must be an id of a worker this verdict rejects.
                 number = 1 + max((int(name[1:]) for entry in posts for name in entry.get("findings", [])), default=0)
@@ -3047,7 +3146,7 @@ def main(argv):
                 verdict["raised"] = given["raised"]
                 text = verdict_text(given, answer or given["candidate"],
                                     passed and (passed.get("commit") or passed.get("digest")) or "")
-            if word == "NOT PASSED" and verdict.get("rejects"):
+            if word == NOT_PASSED and verdict.get("rejects"):
                 # What a fix did not settle, kept on the post: the ledger forgets it at the next accepted candidate.
                 seq = len(posts) + 1
                 was = ledger(state, posts)
@@ -3058,7 +3157,7 @@ def main(argv):
                             and now.get(name, {}).get("open") and now[name]["judged"].get(owner) == seq]
                 if survived:
                     verdict["survived"] = survived
-            if word == "NOT PASSED" and members[sender].get("role") == "verifier" and not state.get("paused"):
+            if word == NOT_PASSED and members[sender].get("role") == "verifier" and not state.get("paused"):
                 # Paused by the verdict itself, so a resumed run is stopped again only by a further one. Counted as the
                 # board will count it once posted: a second verdict on one candidate is no new failure.
                 seq = len(posts) + 1
@@ -3133,7 +3232,7 @@ def main(argv):
             # A fresh verifier for the next candidate: this one has spent its pass on the work it just judged, and
             # a paused or closed run asks for no successor. The spawn is the coordinator's, once the next candidate
             # is actionable (Mode B): nothing is started, and no candidate is prepared while its workers rework.
-            rotates = bool(given and word in {"NOT PASSED", "NOT VERIFIED"} and not stuck and not state.get("closed")
+            rotates = bool(given and word in {NOT_PASSED, "NOT VERIFIED"} and not stuck and not state.get("closed")
                            and policy_of(state)["fresh_verifier"] == "on")
             if rotates:
                 members[sender]["rotating"] = len(posts) + 1
@@ -3164,6 +3263,10 @@ def main(argv):
             if still:
                 print("OPEN: %s still open to you; only --re=N closes it, and a post naming nobody wakes nobody: "
                       "post %s --no-ask --re=%d <answer>" % (", ".join("#%d from @%s" % pair for pair in still), sender, still[0][0]))
+            for name in briefs:
+                if writes(members[name]):
+                    print("@%s may edit: %s" % (name, ", ".join(claims(members[name]))) if claims(members[name])
+                          else "@%s has no paths=" % name)
             if current is not None and answer != current:
                 print("note: this verdict is recorded as answering candidate %s, %s, so candidate %s, the one being verified "
                       "now, keeps its test and its pass. If it is about %s, post it again with that id in its first line"
@@ -3551,7 +3654,7 @@ def main(argv):
             agent = member.get("id")
             fcntl.flock(lock, fcntl.LOCK_UN)
             here = os.getcwd()
-            head = verify.git(here, "rev-parse", "--verify", "HEAD^{commit}", optional=True)
+            head = verify.git(here, "rev-parse", "--verify", HEAD_COMMIT, optional=True)
             if head is None:
                 sys.exit("HEAD is no commit here: run `sync` from your checkout")
             # A merge belongs in the member's own worktree: run from the project, it would land on the user's branch.
@@ -3637,7 +3740,22 @@ def main(argv):
             print("in sync: HEAD contains every dependency's READY commit" if not pieces else
                   "synced: check the merged work, then report with ready %s HEAD" % name)
 
+        elif cmd == "diff":
+            name = known(args[0])
+            if state.get("closed") or members[name].get("killed") or kind_of(members[name]) not in READ_ONLY:
+                sys.exit("diff is for an active explorer, investigator or architect of an open run: any other member runs git itself")
+            fcntl.flock(lock, fcntl.LOCK_UN)  # it reads the repository alone, and a large one takes a while
+            try:
+                print("\n".join(write_diff(d, name, args[1])))
+            except (OSError, ValueError) as error:
+                sys.exit("no diff was written: %s" % error)
+
         elif cmd == "confirm":
+            settling = [arg for arg in args if arg.startswith(("assign=", "accept="))]
+            args = [arg for arg in args if arg not in settling]
+            if len(args) not in (1, 2):
+                sys.exit("confirm takes the finding's number, with or without its investigator before it, then any assign=<n>[,<n>]:<member> "
+                         "and accept=<n>[,<n>]:<reason>")
             if len(args) == 1:  # the finding's number alone: its `kind` and `agent` fields name the investigator
                 author = next((p["agent"] for p in posts if str(p["seq"]) == args[0] and p.get("kind") == "finding"), None)
                 if author is None:
@@ -3645,19 +3763,88 @@ def main(argv):
                 args = [author, args[0]]
             name = known(args[0])
             member = members[name]
+
+            def settle(left):
+                """LEFT's items as SETTLING leaves them. Exits, with nothing changed, on one it cannot take."""
+                entries = [dict(item) for item in left]
+                for arg in settling:
+                    how, _, rest = arg.partition("=")
+                    numbers, _, rest = rest.partition(":")
+                    rest = rest.strip()
+                    if not re.fullmatch(r"[1-9]\d{0,3}(?:,[1-9]\d{0,3})*", numbers, re.ASCII) or not rest:
+                        sys.exit("%s is the items' numbers, then a colon and %s, such as %s. Nothing was changed" % (
+                            how, *(("a member", "assign=1,2:parser") if how == "assign" else ("a reason", "accept=3:no such data exists yet"))))
+                    at = [int(number) for number in numbers.split(",")]
+                    if max(at) > len(entries):
+                        sys.exit("@%s's report left %d item(s) uncovered: there is no item %d. Nothing was changed" % (name, len(entries), max(at)))
+                    if how == "assign":
+                        to = known(rest)
+                        if to == COORDINATOR or members[to].get("role") != "worker" or members[to].get("killed") or members[to].get("ceiling") or members[to].get("consult") == "1":
+                            sys.exit("@%s is no active worker, investigator, explorer or architect to give an item to. Nothing was changed" % to)
+                        fate = {"status": "assigned", "to": to, "at": len(posts)}
+                    else:
+                        try:
+                            fate = {"status": "accepted", "why": plain(rest, "reason", 500)}
+                        except ValueError as error:
+                            sys.exit("%s. Nothing was changed" % error)
+                    for number in at:
+                        entries[number - 1] = {"text": entries[number - 1]["text"], **fate}
+                return entries
+
+            def say_open():
+                still = open_leftovers(name, members, posts)
+                if still:
+                    seq = member["leftover"]["seq"]
+                    print("@%s's report #%d left %d item(s) uncovered, open until each is settled:\n%s\n%s" % (
+                        name, seq, len(still), "\n".join("  %d. %s" % one for one in still), LEFTOVER_HOW % ((name, seq) * 2)))
+                elif member.get("leftover"):
+                    given = sorted({item["to"] for item in member["leftover"]["items"] if item.get("status") == "assigned"})
+                    print("every item @%s's report #%d left uncovered is settled%s" % (name, member["leftover"]["seq"], (
+                        ". Brief %s on its part with re=%d: only a report after that brief counts for it" % (
+                            ", ".join("@" + to for to in given), member["leftover"]["seq"])) if given else ""))
+            held = member.get("leftover")
+            if settling and isinstance(held, dict) and str(held.get("seq")) == args[1]:  # confirmed before
+                if state.get("closed"):
+                    sys.exit(RUN_CLOSED)
+                held["items"] = settle(held["items"])
+                save(d, state)
+                say_open()
+                return
+            latest = latest_reports(posts).get(name, {})
+            uncovered = [{"text": " ".join(str(one).split()), "status": "open"}
+                         for one in (latest["uncovered"] if isinstance(latest.get("uncovered"), list) else [])]
+            if (settling and uncovered and latest.get("kind") == "ready" and str(latest["seq"]) == args[1] and not state.get("closed")
+                    and member.get("role") == "worker" and not member.get("killed") and not writes(member)):
+                # An architect's or a report writer's READY is no finding to confirm, yet what it left out is settled the same way.
+                member["leftover"] = {"seq": latest["seq"], "items": settle(uncovered)}
+                save(d, state)
+                say_open()
+                return
             if state.get("closed") or member.get("role") != "worker" or member.get("killed") or kind_of(member) != "investigator":
                 sys.exit("only findings from active investigators on an open run can be confirmed")
-            latest = latest_reports(posts).get(name, {})
             if latest.get("kind") != "finding" or str(latest["seq"]) != args[1]:
                 sys.exit("only the investigator's latest unconfirmed finding can be confirmed")
             through = readiness(members, posts)
             if unmet(member, members, through, latest["seq"]) or any(through[dep]["seq"] > latest["seq"] for dep in dependencies(member) if dep in through):
                 sys.exit("the finding's prerequisites changed; ask for an updated finding")
             recipients = [dep for dep, entry in team_of(members).items() if name in dependencies(entry) or entry.get("role") == "verifier"]
+            entries = settle(uncovered)
+            member.pop("leftover", None)  # an earlier report's: this one says what is left now
+            if entries:
+                member["leftover"] = {"seq": latest["seq"], "items": entries}
+            is_shell_missing = not state.get("no_shell_said") and all(kind_of(entry) in READ_ONLY for entry in team_of(members).values())
+            if is_shell_missing:
+                state["no_shell_said"] = True  # once per run: saved with the post below
             posted = post_message(COORDINATOR, "READY %s\nConfirmed %s's finding #%d. Read it with show --post=%d (or the board tool's show action with seq: %d)."
-                                  % (name, name, latest["seq"], latest["seq"], latest["seq"]), recipients, kind="ready", subject=name, revision=None)
+                                  % (name, name, latest["seq"], latest["seq"], latest["seq"]), recipients, save_roster=True, kind="ready",
+                                  subject=name, revision=None)
             posts.append(posted)
+            if is_shell_missing:
+                print("note: no active member has a shell, so nobody can run a check a finding names. Register the author of the "
+                      "report as a worker with writes=0")
             run_plan(COORDINATOR)  # a confirmed finding may be the report that completes the team
+            member = members[name]  # the plan lets the lock go, and reads the roster again
+            say_open()
 
         elif cmd == "read":
             # A reader pays in full only for posts addressed to it; the rest of the board costs it a line each.
@@ -3665,9 +3852,10 @@ def main(argv):
             readers = [a for a in args if not a.startswith("--")]
             limits = [a for a in args if a.startswith("--max-bytes=")]
             bounds = [a for a in args if a.startswith("--through=")]
+            holders = [a for a in args if a.startswith("--holder=")]
             attend = "--attention" in args
-            if ((headers and everything) or len(readers) != 1 or len(limits) > 1 or len(bounds) > 1 or len(set(args)) != len(args)
-                    or set(args) - {*readers, *limits, *bounds, "--headers", "--all", "--attention", "--peek"}):
+            if ((headers and everything) or len(readers) != 1 or len(limits) > 1 or len(bounds) > 1 or len(holders) > 1 or len(set(args)) != len(args)
+                    or set(args) - {*readers, *limits, *bounds, *holders, "--headers", "--all", "--attention", "--peek"}):
                 sys.exit("read requires one member and accepts --all, --headers, --max-bytes=N, --attention, --peek or --through=N")
             if limits and not re.fullmatch(r"--max-bytes=[0-9]{1,9}", limits[0]):
                 sys.exit("--max-bytes must be between 256 and 1000000")
@@ -3682,6 +3870,10 @@ def main(argv):
                 sys.exit("--peek and --through are for the coordinator only")
             if bounds and not (re.fullmatch(r"--through=\d{1,9}", bounds[0], re.ASCII) and int(bounds[0].partition("=")[2]) <= len(posts)):
                 sys.exit("--through takes the number of a post on the board")
+            if holders and not bounds:
+                sys.exit("--holder is for --through only")
+            if holders and holders[0].partition("=")[2] != members[me].get("id"):  # the cursor is the role's, the page was one agent's
+                sys.exit("that agent no longer coordinates this run, so nothing was marked read")
             # A post past the bound arrived after the page it marks was shown: it stays unread.
             bound = int(bounds[0].partition("=")[2]) if bounds else len(posts)
             if bounds:
@@ -3783,10 +3975,13 @@ def main(argv):
             if replayed:
                 say(f"{replayed} earlier report(s) you work from, shown in full")
             if replayed == len(replay):
-                layout = ("one line per post" if headers else "all posts are shown in full" if everything else
-                          "posts marked * mention you and are shown in full")
-                say(f"{emitted} new post(s); {layout}" if emitted else
-                    f"{remaining} new post(s) deferred to next page" if remaining else "no new posts")
+                layout = "all posts are shown in full" if everything else "posts marked * mention you and are shown in full"
+                if headers:
+                    layout = "one line per post"
+                if emitted:
+                    say(f"{emitted} new post(s); {layout}")
+                else:
+                    say(f"{remaining} new post(s) deferred to next page" if remaining else "no new posts")
             if remaining:
                 say(f"{remaining} more post(s) remain. Read again for the next page.")
             if reader.get("role") == "worker" and not reader.get("killed") and reader.get("writes") != "0" and kind_of(reader) not in READ_ONLY:
@@ -3989,7 +4184,7 @@ def main(argv):
                          "nothing posted since)")
             if state.get("closed"):
                 if state.get("binding") != args[0]:
-                    sys.exit("the run is closed")
+                    sys.exit(RUN_CLOSED)
                 # Still this conversation's, and nothing to restore: the pointer goes on naming its open run.
                 print(os.path.abspath(d))
                 return
@@ -4011,9 +4206,14 @@ def main(argv):
             if own and used >= own:
                 sys.exit("@%s has used %s of its %s tokens. With the user's word, raise it first: member %s budget=+<tokens>"
                          % (name, f"{used:,}", f"{own:,}", name))
+            stop = member_stop(state, member)
+            if stop:  # what stops it now, which may be another limit than the one that paused it
+                sys.exit("@%s has had %d advisor answers, over the %d each member may have. %s"
+                         % (name, advisor_answers(state, member), advisor_limit(state), pause_remedy(name, stop)))
             del member["paused"]
+            member.pop("paused_by", None)
             # Its tool calls were refused, so it stopped mid-work with nothing unread to wake it for.
-            return post_message(COORDINATOR, "@%s Your token budget pause is lifted. Go on from where it stopped you." % name,
+            return post_message(COORDINATOR, "@%s Your pause is lifted. Go on from where it stopped you." % name,
                                 [name], save_roster=True)
 
         elif cmd in {"pause", "resume"}:
@@ -4121,7 +4321,7 @@ def main(argv):
                 save(d, state)
             else:
                 post = {"seq": len(posts) + 1, "agent": COORDINATOR, "text": "SHUTDOWN\nThe user killed the run: " + reason,
-                        "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "to": [], "ask": False}
+                        "time": time.strftime(STAMP), "to": [], "ask": False}
                 members[COORDINATOR]["last_read_seq"] = post["seq"]  # nothing is owed on a run nobody will read again
                 state["pending_post"] = post  # roster and post land together, as in `replace`
                 save(d, state)
@@ -4185,11 +4385,12 @@ def main(argv):
             def cell(value):
                 return str(value).replace("|", "\\|").replace("\n", " ") or "-"
 
-            lines = ["# " + state["title"], "",
-                     "Status: %s. %d posts." % (
-                         ("closed, partial: " + cell(state["partial"].get("reason", "")) if isinstance(state.get("partial"), dict)
-                          else "closed") if state.get("closed") else "paused: " + state["paused"]
-                         if state.get("paused") else "open", len(posts)), ""] + closeout(state, posts) + ["## Team", "",
+            log, actor = events_of(d), conversation_of(state)
+            run_status = "paused: " + state["paused"] if state.get("paused") else "open"
+            if state.get("closed"):
+                cut = state.get("partial")
+                run_status = "closed, partial: " + cell(cut.get("reason", "")) if isinstance(cut, dict) else "closed"
+            lines = ["# " + state["title"], "", "Status: %s. %d posts." % (run_status, len(posts)), ""] + closeout(state, posts, log, bool(landed_commit(table_of(d)))) + ["## Team", "",
                      "| Member | Type | Model | Effort | Owns | Ready | Tokens |", "| --- | --- | --- | --- | --- | --- | --- |"]
             authors = {post["agent"] for post in posts}
             usage = state.get("usage", {})
@@ -4214,16 +4415,18 @@ def main(argv):
                         if not (member.get("id") or name in authors)
                         else "" if member.get("role") == "verifier" else "no",
                         f"{used_by(state, member):,}")))
-            lines += ["", "Tokens: %s in all%s, %s of them the coordinator's." % (
-                f"{total:,}", " of a %s budget%s" % (f"{budget:,}", envelope_note(state)) if budget else "", f"{tokens.get(COORDINATOR, 0):,}"),
-                ""]
+            lines += ["", "Tokens: %s in all%s, %s of them the coordinator's.%s" % (
+                f"{total:,}", " of a %s budget%s" % (f"{budget:,}", envelope_note(state)) if budget else "", f"{tokens.get(COORDINATOR, 0):,}",
+                f" Outside the budget: {outside:,} of @{actor}'s." if (outside := sum(
+                    apart_tokens(state, phase, actor) for phase in (BEFORE, LANDED))) else ""), ""]
             detail = usage.get("detail", {})
             keys = {name: sorted(ks) for name, ks in keys_by_name(members).items()}  # a restarted member's addresses, summed
             if detail:
                 # By what started the turn: the table that says which wakes are worth avoiding. `Charged` is what the
                 # budget took for the row.
                 took = usage.get("charged", {})
-                lines += ["## Usage", "", "| Member | Type | Wake | %s | Charged |" % " | ".join(DETAIL_COLUMNS), "| --- " * 9 + "|"]
+                noops = noop_turns(log, actor, detail.get(LEAD, {}))
+                lines += ["## Usage", "", "| Member | Type | Wake | %s | Charged | No-op turns |" % " | ".join(DETAIL_COLUMNS), "| --- " * 10 + "|"]
                 for name, member in [*members.items(), (LEAD, {})]:
                     rows, took_by = {}, {}
                     for key in keys[name]:
@@ -4232,16 +4435,19 @@ def main(argv):
                             took_by[wake] = took_by.get(wake, 0) + took.get(key, {}).get(wake, 0)
                     for wake, row in sorted(rows.items()):
                         lines.append("| %s |" % " | ".join(cell(v) for v in (
-                            "@" + name, {COORDINATOR: COORDINATOR, LEAD: "leader"}.get(name) or kind_of(member), wake,
-                            *(f"{n:,}" for n in row), f"{took_by[wake]:,}")))
+                            "@" + name, {COORDINATOR: COORDINATOR, LEAD: "leader"}.get(name) or kind_of(member), wake_label(name, wake),
+                            *(f"{n:,}" for n in row), f"{took_by[wake]:,}",
+                            "%d (%s)" % (noops[name, wake][0], f"{noops[name, wake][1]:,}") if (name, wake) in noops else "")))
                 lines.append("")
-                lines += pre_run_line(events_of(d))
-            log = events_of(d)
+                if noops:
+                    turns, idle = (sum(row[at] for row in noops.values()) for at in (0, 1))
+                    lines += [f"No-op turns: {turns} coordinating turn(s) decided and relayed nothing, {idle:,} tokens in all.", ""]
+                lines += apart_lines(state) + pre_run_line(log, actor)
             lines += model_lines(log, members, keys, ran, cell)
             # The advisor answers on its own model, inside a member's step: no roster row and no family limit of the
             # run's covers it unless it is counted and shown here.
             lines += advisor_lines(log, members, cell)
-            lines += compaction_lines(log, cell) + refusal_lines(log, cell)
+            lines += compaction_lines(log, cell, actor) + refusal_lines(log, cell)
             lines += ["## Verification", ""]
             try:
                 with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
@@ -4251,13 +4457,17 @@ def main(argv):
             if isinstance(candidate, dict):
                 passed = candidate.get("verified_by") and not candidate.get("accepted")
                 stale = passed and stale_pass(d, candidate, bool(state.get("closed")))
+                verdict_line = "not passed"
+                if candidate.get("accepted"):
+                    verdict_line = "accepted"
+                elif stale:
+                    verdict_line = "passed earlier, now stale: %s; verified by @%s" % (stale, candidate["verified_by"])
+                elif passed:
+                    verdict_line = "passed, verified by @%s" % candidate["verified_by"]
                 lines.append("Candidate %s (%s%s), %s: %s." % (
                     candidate.get("candidate"), candidate.get("mode"),
                     ", partial: " + ", ".join("@" + n for n in candidate.get("members", [])) if candidate.get("partial") else "",
-                    candidate.get("commit") or candidate.get("digest"),
-                    "accepted" if candidate.get("accepted") else
-                    "passed earlier, now stale: %s; verified by @%s" % (stale, candidate["verified_by"]) if stale else
-                    "passed, verified by @%s" % candidate["verified_by"] if passed else "not passed"))
+                    candidate.get("commit") or candidate.get("digest"), verdict_line))
                 if candidate.get("allowed"):
                     lines.append("The coordinator allowed these past the diff guards: %s." % "; ".join(map(str, candidate["allowed"])))
                 if candidate.get("waived"):
@@ -4288,14 +4498,17 @@ def main(argv):
             print(path)
 
         elif cmd == "status":
-            status = " (closed)" if state.get("closed") else " (paused)" if state.get("paused") else ""
+            status = " (paused)" if state.get("paused") else ""
+            if state.get("closed"):
+                status = " (closed)"
             print("%s: %d posts%s" % (state["title"], len(posts), status))
             if total or budget:
                 amount = f"{total} of {budget}" if budget else str(total)
                 print(f"Usage: {amount} tokens{envelope_note(state)}")
+            print(budget_line(state))
             for name, m in members.items():
                 mine = [p["seq"] for p in posts if p["agent"] == name]
-                extra = " ".join("%s=%s" % kv for kv in m.items() if not kv[0].startswith("last_") and kv[0] not in {"wake_claim", "told", "synced_deps", "start", "tested", "delivered", "clipped"})
+                extra = " ".join("%s=%s" % kv for kv in m.items() if not kv[0].startswith("last_") and kv[0] not in {"wake_claim", "told", "synced_deps", "start", "tested", "delivered", "clipped", "refusal"})
                 print("  @%-14s last post %-5s unread mentions %d  %s" % (name, "#%d" % mine[-1] if mine else "-", len(unread(name)), extra))
             edges = Counter((p["agent"], n) for p in posts for n in p["to"])
             for (a, b), count in edges.most_common():

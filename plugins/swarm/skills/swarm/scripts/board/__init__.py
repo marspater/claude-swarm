@@ -3,8 +3,8 @@
 What verify.py and the tests read off `board` is re-exported here; a module of the package imports from the module that
 defines a name, never from here. `board.py` beside this folder is the entry point.
 
-Each module imports only from those before it: text, journal, roster, budget, posts, commits, wakes, candidate, store,
-waiters, handover, triage, metrics, commands. verify.py imports this package, so a module takes verify inside a function.
+Each module imports only from those before it: text, journal, roster, lease, budget, posts, commits, wakes, candidate, store,
+waiters, handover, goals, triage, metrics, commands. verify.py imports this package, so a module takes verify inside a function.
 """
 import sys
 
@@ -16,7 +16,7 @@ from common import path_covers  # noqa: E402
 from .budget import DEFAULT_BUDGET, allocation, budget_bound, budget_usage, cold_wake, heavy, parse_tools_detail, usage_key
 from .candidate import (
     FAILING, GATE_RUNNING_PREFIX, JSON_EXT, checks_running, gate_file, gate_waiter_running, held_verifiers,
-    open_gates, rerun_no_owner, resting, route_of, running_record, sameness_measured, start_note, superseded_checks,
+    landing_candidate, open_gates, rerun_no_owner, resting, route_of, running_record, sameness_measured, start_note, superseded_checks,
     TURN_FILES, table_of, verifier_gone, waiter_running,
 )
 from .commands import ARG_COUNTS, close_by_policy, main, peeked_line
@@ -30,7 +30,7 @@ from .metrics import (
 )
 from .posts import (
     ANSWERS, CAUSES, KIND_WORDS, OUTCOMES, RULINGS, answers_of, edges, idle_complete, journal_view,
-    latest_reports, ledger, readiness, rejected, rework, rulings_in, unaddressed_gaps, verdict_word,
+    latest_reports, ledger, readiness, rejected, rework, rulings_in, unaddressed_gaps, coverage_note, verdict_word,
 )
 from .roster import (
     CONTEXT_STOP, DEFAULTS, LATEST, MEMBER_CAP, POLICY, POLICY_TAIL, accept_policy, assigned, assignment_start,
@@ -64,7 +64,7 @@ __all__ = [
     "record_suppressed", "rejected", "rejects_ready", "rerun_no_owner", "resting", "retire_milestone_members",
     "rework", "route_of", "rulings_in", "running_record", "sameness_measured", "save", "shown", "sized_effort",
     "start_note", "stop_gate", "successor", "superseded_checks", "suppression_of", "table_of", "targets",
-    "unaddressed_gaps", "unfenced", "unquoted", "usage_key", "validate_member", "verdict_word", "verifier_gone",
+    "unaddressed_gaps", "unfenced", "unquoted", "coverage_note", "usage_key", "validate_member", "verdict_word", "verifier_gone",
     "verifier_rework", "waiter_running", "wakes_coordinator", "wakes_lead", "warm_over_ttl", "withdrawn_in", "work_apart",
     "write_handover", "writes",
 ]

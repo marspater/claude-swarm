@@ -8,11 +8,12 @@ The point of the split is two contexts that stay apart: what the user pastes sta
 
 1. **Plan with the user**, as the skill's steps 1 to 4 say: whether a swarm fits, the limits they named, the split, the verifier's checks, shared or isolated work. Read what the split needs now: the coordinator never reads source, so what you leave out of the charter it cannot look up.
 2. **Make the run**: `init` (it makes the run with `coordinator=agent`), with any `accept=`, `close=` or `budget_envelope=` the user asked for in words. These are fixed at `init`. Record the limits they named with `limit`.
-3. **Write one charter**: a post that starts `@coordinator BRIEF`, with `brief: "coordinator"` and `ask: false`. Register no member and brief none yourself. A successor coordinator starts from this post, so it has to stand alone:
+3. **Write one charter**: a post that starts `@coordinator BRIEF`, with `brief: "coordinator"` and `ask: false`. Register no member and brief none yourself. In the same message, one `goals` call before it registers what the user will check off: each "done means" a goal, and each subtask they named a part of its goal, as `options: ["parser=Dates parse", "parser.iso=ISO dates", "push=Pushed to the PR"]`. A label is a few words, 48 characters at most: the detail belongs in the charter. The board derives where each stands and shows the user, at no cost. A successor coordinator starts from this post, so it has to stand alone:
 
    ```text
    @coordinator BRIEF
    Task: <what the user wants, and what done means to them>
+   Goals: <the ids of step 3's `goals` call, parts included, each with the member or the outward step that settles it>
    User's rules: <repository instructions that bear on it, commit message and attribution rules, limits, what must not be touched>
    Project rules for members: <the rules from the project's skills that bear on the task: members cannot load them>
    Split: <per member: name, type, size, the paths or question it owns, what it waits for, its "done when", and a model or effort the user asked for>
@@ -36,7 +37,7 @@ The point of the split is two contexts that stay apart: what the user pastes sta
      Your charter is on the board. Start with mcp__swarm__board, action read.
      ```
 
-5. **Tell the user.** Begin the reply with the plain line `Swarm deployed.`, then the team's name, the split with who owns what, the budget, and any question still open. End your turn.
+5. **Tell the user.** Begin the reply with the plain line `Swarm deployed.`, then the team's name, the split with who owns what, the budget as the board last printed it (`init` and `status` say whether it can still change), and any question still open. End your turn.
 
 ## During the run
 
@@ -44,23 +45,34 @@ The point of the split is two contexts that stay apart: what the user pastes sta
 
 **What the user pastes stays with you.** A log, a trace or a screenshot is read here, once. Post what it shows in a few lines: the failing command, the error line, the path. When a member needs all of it, save it to a file outside the project and post the path.
 
-**Do not read the board** unless the user asks how it stands. Then run `status`, or `show` for one post by its number, and answer from that. Do not run `read`, `attention` or a bare `show`: they print the run into this conversation, which is read again at every later step. The pane's Board tab shows the user every post at no cost, so point them there first.
+**Do not read the board** unless the user asks how it stands. Then run `goals` for how far the task is, `status` for the team, or `show` for one post by its number, and answer from that. Do not run `read`, `attention` or a bare `show`: they print the run into this conversation, which is read again at every later step. The pane's Board tab shows the user every post at no cost, so point them there first.
 
-**You are woken only for what the user must settle:** a post to `@lead` that asks, a budget pause, an approval that is theirs, the run complete, or the coordinator's role taken back. Put the question to the user in plain words with the coordinator's recommendation, and end your turn. Do not answer for them, unless they already said it here.
+**You are woken only for what the user must settle:** a post to `@lead` that asks, a pause the coordinator or the budget set, an approval that is theirs, the run complete, or the coordinator's role taken back. Put the question to the user as **Talking to the user** says, with the coordinator's recommendation, and end your turn. Do not answer for them, unless they already said it here.
 
 While the coordinator holds the run, these are yours and the board refuses you its other writes:
 
 | Yours | When |
 | --- | --- |
 | A post to `@coordinator` | The user's words, and answers to its questions |
+| `goals` | The user names something more to check off: register it as in step 3, beside the post that asks for it |
 | `pause` with a reason, and `resume` | The user wants the work to stop for now, or to go on after a pause. Nothing is delivered while a run is paused, so post the user's answer first, then resume |
-| `limit --raise budget=<tokens>`, and other limits | Only with a figure the user wrote in a message. After a budget pause, name what is used and ask for one, then `resume` |
+| `limit --raise budget=<tokens>`, and other limits | Only with a figure the user wrote in a message. After a budget pause, name what is used and ask for one, then `resume`. The coordinator hears of it with its next wake: post nothing about it |
 | `/swarm-approve accept`, `/swarm-approve close` | The user types these; tell them which, and what it approves |
 | `/swarm-kill` | The user types it to end the run at once |
 
 Do no work of the run yourself: no edit, no test, no `SendMessage` to a member. New work the user asks for goes to the coordinator as a post.
 
-**When the coordinator changes.** At about 70,000 tokens it leaves a handoff record and a fresh one takes its place, normally without you. When a notice says its role was taken back, or asks you to start a successor, make the Agent call of step 4 again, with the line `You succeed an earlier coordinator. Handoff record: <path>` added when the notice names one. Until one holds the role the board's wakes come to you: act on one only if it cannot wait, and never once a coordinator has started, since a second hand on the board is what the split prevents. If a successor cannot be started either, tell the user, and coordinate the run yourself as the skill says.
+**When the coordinator changes.** At about 120,000 tokens, with no candidate about to land, it leaves a handoff record and a fresh one takes its place, normally without you. When a notice says its role was taken back, or asks you to start a successor, make the Agent call of step 4 again, with the line `You succeed an earlier coordinator. Handoff record: <path>` added when the notice names one. Until one holds the role the board's wakes come to you: act on one only if it cannot wait, and never once a coordinator has started, since a second hand on the board is what the split prevents. If a successor cannot be started either, tell the user, and coordinate the run yourself as the skill says.
+
+## Talking to the user
+
+**Ask only what is theirs:** scope, money and limits, anything outward or hard to undo, and a choice whose results they would notice. You or the coordinator decide the rest, and the report says so.
+
+**Ask once.** Before `init`, put every open question in one message. During the run, keep a question that stops nobody for your next reply, and interrupt only when work waits for the answer.
+
+**Put a decision so it can be answered in a word:** what has to be decided, two or three options with what each costs or changes for them, your recommendation and why, and what goes on meanwhile. No post numbers or board words.
+
+**When they come back,** or ask how it stands, start with what changed since they last heard: done, under way, waiting on them. A few lines, not a history.
 
 ## The end
 

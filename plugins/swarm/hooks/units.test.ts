@@ -1,20 +1,21 @@
 import type { EngineInterface } from 'claude-code'
 import { withinLimit } from './pace'
-import { leadItems, standingOf } from './lease'
+import { LEADER_DENIAL, leadItems, leaderDenial, leaderMayRun, standingOf } from './lease'
 import { expect, test } from 'claude-code/testing'
 import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneBoundary, Policy, Post, Swarm } from '../types'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
-import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
+import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, boardTurnCall, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { drawGraph, edgesOf, isBroadcast } from './graph'
-import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, fallbackBashDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
 import { shortcutBadge } from './view'
-import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, contextStop, availableToAct, failOwned, isChecking, isGating, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
+import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, finishOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
+import { headLines, bandLine, runLine, userWaits } from './status'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
@@ -620,6 +621,8 @@ test('a READY keeps its commit only when it is a full id, and a member paused on
   for (const bad of [null, 'HEAD', 'abc123', '--output=/tmp/x', 'A'.repeat(40)]) expect('revision' in parsePosts(line(bad))[0]!).toBe(false)
   expect(detailOf('waiting', undefined, true)).toBe('its token budget is spent')
   expect(detailOf('working', undefined, true)).toBe('its token budget is spent')
+  expect(detailOf('working', undefined, true, 'advisor')).toBe('its advisor calls are spent')
+  expect(detailIconOf('its advisor calls are spent', 'waiting', false)).toBe('paused')
   expect(detailOf('working', undefined)).toBe('')
   const roster = JSON.stringify({ title: 'T', members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, parser: { role: 'worker', id: 'a1', paused: 'budget', last_read_seq: 0 } } })
   expect(parse('/r', '', roster, []).members.find(member => member.name === 'parser')?.detail).toBe('its token budget is spent')
@@ -685,6 +688,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     generations?: { member: { generation?: unknown }; expect: number }[]
     budget_bound?: { limits: Record<string, string>; expect: number }[]
     new_run?: { budget: number }
+    goals_calls?: { rest: string; expect: string; read: boolean }[]
     cold_wakes?: { member: { last_step_at?: unknown }; now: number; expect: boolean }[]
     idle_complete?: {
       name: string
@@ -702,7 +706,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'generations', 'idle_complete', 'kind', 'kinds', 'latest', 'new_run', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes', 'wakes_lead'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'generations', 'goals_calls', 'idle_complete', 'kind', 'kinds', 'latest', 'new_run', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes', 'wakes_lead'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   // who a wake for a piece reaches, as the board reads it: the successor registered in its place, else the member itself
@@ -747,6 +751,11 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   // what a coordinator turn did is read off these lists alone: the hooks' own copies are the parity blocks
   if (parity.decided_actions) expect(DECIDED_ACTIONS).toEqual(parity.decided_actions)
   if (parity.relayed_actions) expect(RELAYED_ACTIONS).toEqual(parity.relayed_actions)
+  // `goals` that only lists them is a read: a turn that ran nothing else decided nothing
+  for (const one of parity.goals_calls ?? []) {
+    const ran = turnCalls(`python3 /p/board.py /project/.swarm/r ${one.rest}`)
+    expect([ran, boardTurnCall({ action: 'goals', rest: one.rest }), turnOutcome(ran)]).toEqual([[one.expect], one.expect, one.read ? 'noop' : 'decided'])
+  }
   // whom a post briefs: its `brief` field alone
   for (const one of parity.brief ?? []) expect([one.post, briefOf(one.post)]).toEqual([one.post, one.expect])
   for (const one of parity.edges ?? []) {
@@ -2092,6 +2101,9 @@ test('an advisor call\'s reason is the same-model one whenever the id is one the
   // the figure can be read: another known id with usage reported is charged, and says nothing of the kind
   expect(advisorGap('claude-fable-5-2', new Set(['claude-sonnet-5-6']), true)).toBeUndefined()
   expect(advisorGap('', new Set(), true)).toEqual({ reason: 'advisor model unknown', noFigure: true })
+  // nor on the member's own model, once all the member's own steps are known to take off the total
+  expect(advisorGap('claude-opus-5-6', opus, true, true)).toBeUndefined()
+  expect(advisorGap('claude-opus-5-6', opus, false, true)).toEqual({ reason: 'same model as the member', noFigure: false })
 })
 
 // Seen live: a member resumed on another model keeps its earlier id's usage entry, and an advisor of that family
@@ -2107,6 +2119,10 @@ test('advisor spend skips every id the member ran on, not only the one it runs o
   // the current id alone would have billed the member's earlier 900 as the advisor's
   expect(advisorSpent(usage, 'opus', 'claude-sonnet-5-6', familyOf).input_tokens).toBe(940)
   expect(advisorSpent(usage, 'sonnet', own, familyOf).input_tokens).toBe(0)
+  // with the member's own steps known, what they do not account for is the advisor's, and never less than nothing
+  const steps = new Map([['claude-opus-5-6', { input_tokens: 300, output_tokens: 7, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }]])
+  expect(advisorSpent(usage, 'opus', own, familyOf, steps)).toMatchObject({ input_tokens: 640, output_tokens: 0 })
+  expect(advisorSpent(usage, 'sonnet', own, familyOf, steps).input_tokens).toBe(0)
 })
 
 test('a not-started bee keeps its pips and its antenna inside the icon at the peak of its motion', () => {
@@ -3007,11 +3023,15 @@ for (const [name, fields, text, emblem] of [
   ['a READY gate open, nobody works', { gates: [{ member: 'w', seq: 1 }] }, 'checks running', 'working'],
   ['checks green, nobody works', { check: { candidate: 'c1', token: 't1', state: 'green' } }, '', 'idle'],
   ['checks running on a paused run', { isPaused: true, check: { candidate: 'c1', token: 't1', state: 'running' } }, 'paused', 'paused'],
+  ['landed, and its close is the user\'s', { landed: { candidate: 'c1', commit: null, at: null, final: true }, policy: { close: 'user' }, isResting: true }, 'landed, needs you', 'idle'],
+  ['no coordinator started, in this conversation\'s turn', { lead: { state: { kind: 'returned', why: 'start-failed' } }, members: [{ status: 'coordinating' }] }, 'needs you', 'coordinating'],
+  ['no coordinator started, a member at work', { lead: { state: { kind: 'returned', why: 'start-failed' } }, members: [{ status: 'working' }] }, '1 working', 'working'],
+  ['the coordinator asks the person', { lead: { state: { kind: 'held' } }, posts: [{ seq: 4, agent: 'coordinator', to: ['lead'], ask: true }] }, 'needs you', 'idle'],
   ['checks running on a closed run', { isClosed: true, check: { candidate: 'c1', token: 't1', state: 'running' } }, '', 'closed'],
 ] as const) {
   test(`the shortcut and the emblem say what a run does: ${name}`, () => {
     // Cast: the badge and the emblem read only these fields of a run's snapshot.
-    const shown = { dir: '/p/.swarm/r', isClosed: false, isPaused: false, members: [], attention: [], ...fields } as unknown as Swarm
+    const shown = { dir: '/p/.swarm/r', isClosed: false, isPaused: false, members: [], attention: [], posts: [], ...fields } as unknown as Swarm
     expect([shortcutBadge(shown).text, emblemStateOf(shown)]).toEqual([text, emblem])
   })
 }
@@ -3191,6 +3211,14 @@ test('an unread approval post wakes the coordinator with its candidate as the so
   expect(unreadWake([{ seq: 5, approval: { what: 'close' } }])).toEqual({ triggers: ['unread'], sources: ['#5'] })
 })
 
+test('a leader is told to post its change to the coordinator, and never to register a worker', () => {
+  for (const denied of [coordinatorEdit('/project/src/a.ts', '/project'), coordinatorBashWrite('/project/src/a.ts', '/project'), coordinatorEdit('', '/project')]) {
+    const told = leaderEditDenial(denied!)
+    expect([told.includes('Post the change to @coordinator'), told.includes('Register a worker'), /the coordinator does/.test(told), told.includes('$TMPDIR')]).toEqual([true, false, false, true])
+  }
+  expect(leaderEditDenial('Another refusal of the coordinator.')).toBe('Another refusal of the coordinator.')
+})
+
 test('coordinatorEdit refuses paths inside the project or unresolvable paths and allows outside ones', () => {
   expect(coordinatorEdit('/project/src/a.ts', '/project')).toContain('Register a worker')
   expect(coordinatorEdit('/project/.swarm/run/notes.md', '/project')).toContain('Register a worker')
@@ -3237,13 +3265,19 @@ test('runsInlineProgram reads the interpreters whose program names files the com
     'perl -e x', 'ruby -e x', 'php -r x', "bash -c \"python3 -c 'x'\"", 'deno eval x', 'bun -e x', 'osascript -e x']) {
     expect([command, runsInlineProgram(command)]).toEqual([command, true])
   }
+  // A program read from the interpreter's input is in no file either, whatever feeds it.
+  for (const command of [`python3 <<'EOF'\nopen("src/a.ts", "w")\nEOF`, `python3 - <<'EOF'\nx\nEOF`, `python3 -B - /project <<'EOF'\nx\nEOF`, 'cat x.py | python3', 'cat x.py | python3 -u -',
+    'python3 < x.py', "python3 <<< 'x'", 'python3 /dev/stdin < x.py', 'cat x.js | node', 'cat x.js | bun run -', 'python3 -- - < x.py', "cat x.py | bash -c 'python3'"]) {
+    expect([command, runsInlineProgram(command)]).toEqual([command, true])
+  }
   // An option's value is no script: \`-c\` is still read past it, whatever the interpreter calls the option.
   for (const command of [`python3 -W ignore -c 'open("src/a.ts", "w").write("x")'`, 'python3 -X dev -c x', 'python3 -W ignore -X dev -c x',
     'python3 --check-hash-based-pycs always -c x', 'node -r ./setup.js -e x', 'node --require ./setup.js --eval x', 'ruby -I lib -e x']) {
     expect([command, runsInlineProgram(command)]).toEqual([command, true])
   }
   for (const command of ['python3 tests/check.py', 'python3 -m unittest tests.test_board', 'python3 script.py -c x', 'python3 --version',
-    'python3 -W ignore script.py -c x', 'node -r ./setup.js script.js -e x', 'python3 -- -c x', 'bun test', 'ls -la', 'echo python3 -c x']) {
+    'python3 -W ignore script.py -c x', 'node -r ./setup.js script.js -e x', 'python3 -- -c x', 'bun test', 'ls -la', 'echo python3 -c x',
+    `python3 script.py <<'EOF'\nx\nEOF`, 'cat a.json | python3 -m json.tool', 'cat a | node script.js -', 'python3 script.py < a', 'node --test', 'python3 -V', 'bun run build', 'cat a | jq .']) {
     expect([command, runsInlineProgram(command)]).toEqual([command, false])
   }
 })
@@ -3460,6 +3494,72 @@ test('bashWriteTargets reads every redirection form and the commands that write'
   for (const command of ['ls | xargs rm', 'rm -f src/*.orig', 'touch ~/x', 'export TMPDIR=/project/src; echo x > $TMPDIR/a']) {
     expect([command, read(command).unreadable]).toEqual([command, true])
   }
+})
+
+test('bashWriteTargets: a name the command itself sets to a path under $TMPDIR is that path, and nothing else is', () => {
+  const read = (command: string) => writesOf(command, '/project', '/tmp/T')
+  // Seen live: the leader's `f="$TMPDIR/pr.md" && … > "$f"` was refused, and it wrote the file by other means.
+  for (const [command, target] of [
+    ['f="$TMPDIR/pr.md" && gh pr view 1 > "$f" && gh pr edit 1 --body-file "$f"', '/tmp/T/pr.md'],
+    ['f="$TMPDIR/a"; sleep 1 & wait; for i in "$x" b; do echo $i > "$f"; done', '/tmp/T/a'],
+    ['d=${TMPDIR}/x; echo a > ${d}/b.md', '/tmp/T/x/b.md'], ['S=$TMPDIR; echo a >> "$S"/b', '/tmp/T/b'], ['f="$TMPDIR/a" && echo x > "$f.md"', '/tmp/T/a.md'],
+    ['f="$TMPDIR/a" &&\n  cat > "$f" <<EOF\nx\nEOF\necho done', '/tmp/T/a'],
+  ] as const) expect([command, read(command)]).toEqual([command, { targets: [target], unreadable: false }])
+  // The variable moved, the name set again, or a path no reader follows.
+  for (const command of [
+    'read TMPDIR <<< /project/src; echo x > $TMPDIR/a', 'for TMPDIR in /project/src; do echo x > $TMPDIR/a; done', 'unset TMPDIR; echo x > $TMPDIR/project/src/a',
+    'printf -v TMPDIR /project/src; echo x > "$TMPDIR/a"', 'TMPDIR+=/../../project; echo x > "$TMPDIR/a"', ': ${TMPDIR::=/project/src}; echo x > $TMPDIR/a',
+    'f=$TMPDIR/a; f=/project/src/a; echo x > $f', 'f=$TMPDIR/a; read f <<< /project/src/a; echo x > $f', 'f=$TMPDIR/a; : ${f::=/project/src/a}; echo x > $f',
+    'f=$TMPDIR/a; f[g[0]]=src/out; echo x > "$f"', 'f=$TMPDIR/a; : ${f[$i]:=x}; echo x > $f', 'f=$TMPDIR/a; printf -vf /project/src/a; echo x > $f', 'f=$TMPDIR/a; eval "f=/project/src/a"; echo x > $f',
+    'f=$TMPDIR/a; for f in /project/src/a; do echo x > $f; done', 'true || f=$TMPDIR/a; echo x > $f', 'f=$TMPDIR/a | true; echo x > $f', 'f=$TMPDIR/a & echo x > $f',
+    'f=$TMPDIR/../project/src/a; echo x > $f', 'f=$TMPDIRX/a; echo x > $f', 'f=/project/src/a; echo x > $f', "f='$TMPDIR/a'; echo x > $f",
+    'f=$TMPDIR/a; echo x > src/$f', 'f=$TMPDIR/a; echo x > $fx', 'f=$TMPDIR/a; echo x > $f:h', "f=$TMPDIR/a; echo x > '$f'/b", 'path=$TMPDIR/a; echo x > $path',
+    'f=$TMPDIR/a; bash -c \'echo x > "$f"\'',
+    // A line after the one that sets it: bash runs it with the old value when the name is read-only.
+    ...['f=$TMPDIR/a\necho x > $f', 'f=$TMPDIR/a;\necho x > $f', 'f=$TMPDIR/a && true\necho x > $f', 'f=$TMPDIR/a; true;  \n\necho x > $f', 'f=$TMPDIR/a # note\necho x > $f'],
+    // A name held in another variable, for each builtin that sets one, its option's value attached or not.
+    ...['wait -n -p "$g"', 'wait -np"$g"', 'read -a"$g"', 'printf -v"$g" x', 'vared "$g"', 'integer "$g"', 'zstat -A "$g" x'].map(sets => `f="$TMPDIR/a"; g=f; sleep 1 & ${sets}; echo x > "$f"`),
+    // One expansion in another is not followed: read to its end from each opener, a deep one took 9 s at 48 KB.
+    'f=$TMPDIR/a; echo "${${${x}}}" > $f',
+    // Nor is a path that, spelled at each of its uses, outgrows the longest command.
+    `f=$TMPDIR/${'a'.repeat(1000)}; echo ${'$f '.repeat(40)}> $f`,
+    // Nor are more names than a person sets: each is looked for in every statement, and 5,000 took 12 s.
+    `${Array.from({ length: 9 }, (_, at) => `x${at}=$TMPDIR/a; `).join('')}echo x > $x1`,
+  ]) {
+    // A file named for the unexpanded `$f` is in the project: what matters is that none is read as a temporary one.
+    const { targets, unreadable } = read(command)
+    expect([command, unreadable || (targets.length > 0 && targets.every(target => target.startsWith('/project/')))]).toEqual([command, true])
+  }
+})
+
+test('a refused leader command is told which part is its own, which is not and which no reader can name', () => {
+  const run = '/Users/x/project/.swarm/r'
+  const script = '/p/skills/swarm/scripts/board.py'
+  // Seen live: both actions were the leader's, held back by the variables the script and the run folder were in.
+  const held = enginePartsOf(`B=${script}; R=${run}; python3 $B $R limit --raise budget=5000000 && python3 $B $R status`, leaderMayRun)
+  expect(held?.refused).toEqual([])
+  expect(held?.unread).toEqual(['python3 $B $R limit --raise budget=5000000', 'python3 $B $R status'])
+  expect(leaderDenial(held)).toContain('Type the board script and the run folder in full')
+  const mixed = enginePartsOf(`python3 ${script} ${run} status && python3 ${script} ${run} member x killed=1`, leaderMayRun)
+  expect(mixed).toEqual({ allowed: [`python3 ${script} ${run} status`], refused: [`python3 ${script} ${run} member x killed=1`], unread: [] })
+  const said = leaderDenial(mixed)
+  expect(said).toContain(`Not yours in this command: \`python3 ${script} ${run} member x killed=1\`.`)
+  expect(said).toContain(`Yours, and allowed when sent without the rest: \`python3 ${script} ${run} status\`.`)
+  // What the parts say and what is refused are one reading.
+  for (const [command, isRefused] of [[`python3 ${script} ${run} status`, false], [`python3 ${script} ${run} accept`, true], [`python3 /p/verify.py ${run} /p accept c1`, true], ['ls', false], ['x'.repeat(200_000), true]] as const) {
+    expect([command.slice(0, 80), runsEngineBeyond(command, leaderMayRun)]).toEqual([command.slice(0, 80), isRefused])
+  }
+  expect(leaderDenial(undefined)).toBe(LEADER_DENIAL)
+})
+
+test('what a landed result does not cover is said by member and post, and nothing when nothing is open', () => {
+  expect(leftOpen(undefined)).toBe('')
+  expect(leftOpen({ left_open: { uncovered: [], unread: [] } })).toBe('')
+  const said = leftOpen({ left_open: { uncovered: [{ member: 'wiring', seq: 7, items: ['the retry path', 'the sheet'] }], unread: ['tests'] } })
+  expect(said).toContain("@wiring's report #7 did not cover: the retry path; the sheet\nThe verifier passed it without reading: tests")
+  expect(leftOpen({ left_open: { uncovered: [], unread: [], unguarded: ['retry'] } })).toContain('The verifier did not confirm that a test guards: retry')
+  expect(postFields({ unread: ['tests', 3], unguarded: ['retry', 3] })).toEqual({ unread: ['tests'], unguarded: ['retry'] })
+  expect(postFields({ unread: 'tests' })).toEqual({})
 })
 
 test('bashWriteTargets: a recursive copy or move of one folder writes the destination as a tree', () => {
@@ -4265,7 +4365,7 @@ test('bashWriteTargets: a git pathspec with a quoted glob or an escape writes th
     // Bash runs the word after `+=` or an array element too, which no reader takes for the command: unread, so refused.
     'X+=1 rm -r src', 'A[0]=1 rm -r src',
     // A variable set under a name built when the line runs, or a file the shell reads first, may be a Git one.
-    'G=GIT_DIR; export $G=/o/.git; git rm a', 'declare -x "$G=/x"; git rm a', 'printf -v "$G" /x; git rm a', 'eval "$SETUP"; git rm a',
+    'G=GIT_DIR; export $G=/o/.git; git rm a', 'read -a"$G" <<< /o/.git; git rm a', 'declare -x "$G=/x"; git rm a', 'printf -v "$G" /x; git rm a', 'eval "$SETUP"; git rm a',
     'source ./env.sh; git rm a', '. ./env.sh && git rm a', "BASH_ENV=./env.sh bash -c 'git rm a'",
     "bash --rcfile ./env.sh -c 'git rm a'", "bash --init-file=./env.sh -c 'git rm a'",
     // A sourced file may `cd` or redefine the command, so no write beside it is known, git's or another's (found in review).
@@ -4413,6 +4513,8 @@ test('each phase opens from the board’s structured fields, and a run with none
   expect(phasesOpen(phaseSignal({ items: [attention('dispatch')] }))).toEqual(['verification'])
   expect(phasesOpen(phaseSignal({ items: [attention('stale')] }))).toEqual(['verification'])
   expect(phasesOpen(phaseSignal({ posts: [reported({ owes_prepare: true })] }))).toEqual(['verification'])
+  // An audit's last report owes no candidate: its wake carries no verification guide.
+  expect(phasesOpen(phaseSignal({ posts: [reported({ owes_prepare: true })], isReadOnly: true }))).toEqual([])
   // Rework: the board's items, and the verdict or REVISE that asks for changes.
   expect(phasesOpen(phaseSignal({ items: [attention('rework')] }))).toEqual(['rework'])
   expect(phasesOpen(phaseSignal({ items: [attention('dispute')] }))).toEqual(['rework'])
@@ -4546,8 +4648,133 @@ test('where a led run\'s coordinator stands is read off its roster entry and its
 test('a led run adds to Attention what waits on the person and a run that came back, and any other run adds nothing', () => {
   const post = (seq: number, more: Partial<Post>): Post => ({ seq, agent: 'coordinator', to: ['lead'], text: '', time: '', ...more } as Post)
   const posts = [post(3, { agent: 'parser', ask: true }), post(4, { ask: true }), post(5, { agent: 'lead', to: ['coordinator'], re: [4] }), post(6, { approval: { what: 'close', candidate: 'ab12' } } as Partial<Post>)]
-  const run = { lead: { state: { kind: 'returned', why: 'unreachable' } as const }, isClosed: false, readyToAccept: 'ab12', policy: { accept: 'user', close: 'user' } as Policy, posts }
+  const run = { lead: { state: { kind: 'returned', why: 'unreachable' } as const }, isClosed: false, readyToAccept: 'ab12', policy: { accept: 'user', close: 'user' } as Policy, posts, members: [] as Swarm['members'] }
   expect(leadItems(run).map(item => [item.kind, item.member, item.seq])).toEqual([['lead-unreachable', 'lead', 0], ['lead-accept', 'lead', 0], ['lead-close', 'lead', 6], ['lead-question', 'parser', 3]])
   expect(leadItems({ ...run, policy: { accept: 'coordinator', close: 'coordinator' } as Policy, lead: { state: { kind: 'working' } } }).map(item => item.kind)).toEqual(['lead-question'])
   expect([leadItems({ ...run, isClosed: true }), leadItems({ ...run, lead: undefined })]).toEqual([[], []])
+  // A member at work on more is not a run that waits for its close, whatever the board could see of it.
+  const landed = { candidate: 'ab12', commit: null, at: null, final: true }
+  const kinds = (status: string): string[] => leadItems({ ...run, landed, members: [{ name: 'w', role: 'worker', status }] as unknown as Swarm['members'] }).map(item => item.kind)
+  expect([kinds('waiting').includes('lead-close'), kinds('working').includes('lead-close')]).toEqual([true, false])
+})
+
+// Each state a run is in, by the fields the board reports: the words the status line, the band and the pane share.
+test('the run line names each state of a run from its fields, and counts goals, tokens and time', () => {
+  const base = { dir: '/p/.swarm/r', title: 'T', isClosed: false, isPaused: false, attention: [], posts: [], tokens: { lead: 1000, coordinator: 2000, w: 3000 }, budget: 10_000,
+    members: [{ name: 'coordinator', role: 'coordinator', status: 'idle' }, { name: 'w', role: 'worker', id: 'w1', status: 'waiting' }], startedAt: 60_000, readiness: { ready: 1, of: 3 } }
+  const [worker, verifier] = [{ name: 'w', role: 'worker', id: 'w1', status: 'working' }, { name: 'v', role: 'verifier', id: 'v1', status: 'working' }]
+  const landed = { candidate: 'c1', commit: '69f4fb7ef79505250b7018ab407e7c4c31425efb', at: 180, final: true }
+  // Cast: both lines read only these fields of a snapshot.
+  const lines = (fields: object): string[] => [runLine, bandLine].map(say => say({ ...base, ...fields } as unknown as Swarm, 3_660_000))
+  const tail = ' · 6k of 10k tokens · 1h 0m'
+  for (const [fields, text] of [
+    [{ members: [] }, `started, no member at work yet${tail}`],
+    [{ members: [worker] }, `1 member working, 1 of 3 ready${tail}`],
+    [{}, `waiting, 1 of 3 ready${tail}`],
+    [{ attentionUnavailable: true }, `nobody working, and the board's report could not be read${tail}`],
+    [{ check: { state: 'green' }, members: [verifier] }, `checks passed, verifying${tail}`],
+    // Passed checks wait for a verdict on that candidate alone: one already given leaves the team to say where it stands.
+    [{ check: { state: 'green', candidate: 'c1' } }, `checks passed, waiting for the verdict${tail}`],
+    [{ check: { state: 'green', candidate: 'c1' }, posts: [{ seq: 2, outcome: 'fail', candidate: 'c1', to: [] }] }, `waiting, 1 of 3 ready${tail}`],
+    [{ check: { state: 'timeout', candidate: 'c1' } }, `checks failed${tail}`],
+    [{ readyToAccept: 'c1' }, `verified, landing${tail}`],
+    [{ isCommitOwed: true }, `verified, landing${tail}`],
+    [{ readyToAccept: 'c1', policy: { accept: 'user' } }, `needs you: the work is verified and waits for approval${tail}`],
+    // The clock stops at the landing and goes on with a member at work again; a coordinator that still works holds the notice back.
+    [{ landed, policy: { close: 'user' } }, 'needs you: the work landed as 69f4fb7 · 6k of 10k tokens · 2m'],
+    [{ landed, policy: { close: 'coordinator' } }, 'landed, open for follow-ups · 6k of 10k tokens · 2m'],
+    [{ landed, policy: { close: 'user' }, members: [{ name: 'coordinator', role: 'coordinator', status: 'coordinating' }] }, 'landed, finishing up · 6k of 10k tokens · 2m'],
+    [{ landed, policy: { close: 'user' }, members: [worker] }, `1 member working, 1 of 3 ready${tail}`],
+    [{ isPaused: true, pauseCause: 'milestone-budget' }, `needs you: a milestone's token budget is spent${tail}`],
+    [{ isPaused: true, pauseCause: 'boundary', isMovingOn: true }, `paused between milestones${tail}`],
+    [{ isPaused: true, pauseCause: 'boundary', policy: { milestone_compact: 'on' } }, `paused: a milestone landed, and the next has not started${tail}`],
+    [{ isPaused: true, pauseCause: 'boundary' }, `paused: a milestone landed, and the next has not started${tail}`],
+    [{ isPaused: true, pauseCause: 'other', pauseReason: 'the user paused it from the pane' }, `paused: the user paused it from the pane${tail}`],
+    [{ goals: { registered: true, items: [{ state: 'landed' }, { state: 'done' }, { state: 'open' }] } }, `waiting, 1 of 3 ready · 2 of 3 goals done${tail}`],
+    [{ goals: { registered: false, items: [{ state: 'work' }] } }, `waiting, 1 of 3 ready · 0 of 1 scopes done${tail}`],
+    [{ isClosed: true }, 'closed · 6k of 10k tokens'],
+  ] as const) {
+    // The band's badge says that the run waits and how many work: its caption has the rest, in every state of an open run.
+    const caption = 'isClosed' in fields ? '' : text.replace(/^(?:needs you: |paused: |1 member working, )/, '')
+    expect([fields, ...lines(fields)]).toEqual([fields, text, caption])
+  }
+})
+
+test('the header says a run in one short line, the step its end waits for, and nothing its banner says', () => {
+  const working = [{ name: 'w', role: 'worker', id: 'w1', status: 'working' }]
+  const base = { dir: '/p/.swarm/r', title: 'T', isClosed: false, attention: [], posts: [], tokens: { w: 6000 }, budget: 10_000, startedAt: 60_000, policy: { close: 'user' },
+    members: [{ name: 'coordinator', role: 'coordinator', status: 'idle' }, { name: 'w', role: 'worker', id: 'w1', status: 'waiting' }],
+    goals: { registered: true, left: {}, items: [{ label: 'A', state: 'done' }, { label: 'B', state: 'open' }] } }
+  const landed = { candidate: 'c1', commit: '69f4fb7ef79505250b7018ab407e7c4c31425efb', at: 180, final: true }
+  const [figures, next] = ['1 of 2 goals · 6k of 10k', 'Next: /swarm-approve close, or ask for more']
+  for (const [fields, isDriven, line, tone, step, note] of [
+    [{ members: working }, true, `1 working · ${figures} · 1h 0m`, 'good', '', ''],
+    [{}, true, `Waiting · ${figures} · 1h 0m`, 'calm', '', ''],
+    [{ landed }, true, `Landed as 69f4fb7 in 2m · ${figures}`, 'good', next, 'Not done: B'],
+    [{ finished: { at: 180 } }, true, `Finished in 2m · ${figures}`, 'good', next, 'Not done: B'],
+    [{ finished: { at: 180 } }, false, `Finished in 2m · ${figures}`, 'good', 'Waits for the user to close it', 'Not done: B'],
+    [{ landed, policy: { close: 'coordinator' } }, true, `Landed as 69f4fb7 in 2m · ${figures}`, 'good', 'Next: ask the coordinator to close it when done', 'Not done: B'],
+    [{ landed: { ...landed, at: null } }, true, `Landed as 69f4fb7 · ${figures}`, 'good', next, 'Not done: B'],
+    [{ landed, policy: { close: 'preapproved' } }, true, `Landed as 69f4fb7 in 2m · ${figures}`, 'good', '', 'Not done: B'],
+    // More asked for since the end: the run is at work, and there is nothing to close.
+    [{ finished: { at: 180 }, members: working }, true, `1 working · ${figures} · 1h 0m`, 'good', '', ''],
+    // The banner says what waits: the line says it no second time, and still counts who works.
+    [{ isPaused: true, pauseCause: 'budget' }, true, `${figures} · 1h 0m`, 'calm', '', ''],
+    [{ readyToAccept: 'c1', policy: { accept: 'user' }, members: working }, true, `1 working · ${figures} · 1h 0m`, 'good', '', ''],
+    [{ isClosed: true, finished: { at: 180 } }, true, `Closed · ${figures} · 2m`, 'calm', '', ''],
+    [{ goals: undefined, budget: 0 }, true, 'Waiting · 6k tokens · 1h 0m', 'calm', '', ''],
+  ] as const) {
+    // Cast: the header reads only these fields of a snapshot.
+    expect([fields, headLines({ ...base, ...fields } as unknown as Swarm, 3_660_000, isDriven)]).toEqual([fields, { line, tone, next: step, note }])
+  }
+  // The shortcut's badge names that end too.
+  expect(shortcutBadge({ ...base, finished: { at: 180 } } as unknown as Swarm).text).toBe('finished, needs you')
+})
+
+test('an approval and a landing name what they settle, what they do not, and what the pass could not vouch for', () => {
+  // The board says it of the candidate on the table: the pass itself may be older than the posts the snapshot keeps.
+  const { coverage } = parse('/r', '', JSON.stringify({ title: 'T', members: {} }), [], 300,
+    { items: [], members: {}, left_open: { uncovered: [], unread: ['b.py', 'c.py'], unguarded: ['the retry'] } })
+  // Cast: a wait reads only these fields of a snapshot.
+  const details = (fields: object): string[] => userWaits({ dir: '/r', members: [], posts: [], ...fields } as unknown as Swarm).map(wait => wait.detail)
+  expect(details({ readyToAccept: 'c1', policy: { accept: 'user' }, coverage })).toEqual(['Candidate c1. Not read by the verifier: b.py; c.py. No test confirmed to guard: the retry'])
+  expect(details({ readyToAccept: 'c2', policy: { accept: 'user' } })).toEqual(['Candidate c2'])
+  // Before the landing no goal is done yet: an approval counts what the candidate verified, a landing what is in the project.
+  const goals = { registered: true, items: [{ label: 'Dates parse', state: 'verified' }, { label: 'Pushed', state: 'todo' }] }
+  expect(details({ readyToAccept: 'c2', policy: { accept: 'user' }, goals })).toEqual(['Candidate c2. 1 of 2 goals verified. Not verified: Pushed'])
+  expect(details({ landed: { candidate: 'c2', commit: null, at: null, final: true }, policy: { close: 'user' }, goals })).toEqual(['0 of 2 goals done. Not done: Dates parse, Pushed'])
+  // A run may hold twenty goals: a notice names three and counts the rest.
+  const many = { registered: true, items: ['A', 'B', 'C', 'D', 'E'].map(label => ({ label, state: 'verified' })) }
+  expect(details({ landed: { candidate: 'c2', commit: null, at: null, final: true }, policy: { close: 'user' }, goals: many })).toEqual(['0 of 5 goals done. Not done: A, B, C and 2 more'])
+  // What the reports did not cover is counted, never listed: the Goals tab has the words.
+  expect(details({ finished: { at: 9 }, policy: { close: 'user' }, goals: { registered: true, items: [{ label: 'A', state: 'done' }], left: { v: ['x', 'y'], w: ['z'] } } })).toEqual(['1 of 1 goals done. 3 parts not covered'])
+  expect(details({ landed: { candidate: 'c1', commit: null, at: null, final: true }, policy: { close: 'user' }, coverage })).toEqual(['Not read by the verifier: b.py; c.py. No test confirmed to guard: the retry'])
+})
+
+test('the snapshot carries the words of a pause somebody made, what refused a coordinator\'s start and a candidate about to land', () => {
+  const read = (fields: object, coordinator: object, report: object): Swarm => parse('/r', '', JSON.stringify({
+    title: 'T', policy: { coordinator: 'agent' }, members: { coordinator: { role: 'coordinator', last_read_seq: 0, ...coordinator } }, ...fields,
+  }), [], 300, { items: [], members: {}, ...report })
+  const returned = read({}, { former: ['c1'], revoked: 'start-failed', refusal: 'no slot is free' }, { landing: 'c9' })
+  expect(returned.lead).toEqual({ state: { kind: 'returned', why: 'replaced' }, former: 1, refusal: 'no slot is free', isLanding: true })
+  expect(userWaits(returned).map(wait => [wait.kind, wait.detail])).toEqual([['returned', 'What refused the start: no slot is free']])
+  expect(read({}, { id: 'c1' }, { landing: null }).lead).toEqual({ state: { kind: 'starting' } })
+  expect(read({ paused: 'waiting for the user', paused_by: 'pause' }, { id: 'c1' }, {}).pauseReason).toBe('waiting for the user')
+  // A spent budget is told from its figures, never from the board's own sentence.
+  expect(read({ paused: 'token budget spent (9 of 5)', limits: { budget: '5' }, usage: { tokens: { w: 9 } } }, { id: 'c1' }, {})).not.toHaveProperty('pauseReason')
+})
+
+test('goals, a landing and a running check are kept only in their own shape', () => {
+  const part = { id: 'a.x', label: 'X', state: 'done', owners: ['w'], seq: 3, why: '' }
+  const goal = { id: 'a', label: 'A', state: 'landed', owners: ['w'], seq: 3, why: '', parts: [part] }
+  expect(goalsOf({ registered: true, items: [{ ...goal, parts: [part, { ...part, state: 'ticked' }, 7] }, { id: 'b', label: 'B', state: 'ticked' }, null], left: { w: ['the lexer'], v: 'none' } }))
+    .toEqual({ registered: true, items: [goal], left: { w: ['the lexer'] } })
+  // A board of an older version names no parts and nothing left.
+  expect(goalsOf({ registered: true, items: [{ id: 'a', label: 'A', state: 'work' }] })).toEqual({ registered: true, items: [{ id: 'a', label: 'A', state: 'work', owners: [], seq: 0, why: '', parts: [] }], left: {} })
+  expect([finishOf(null), finishOf(7), finishOf({ at: 'x' }), finishOf({ at: 9 })]).toEqual([undefined, undefined, { at: null }, { at: 9 }])
+  expect([goalsOf(undefined), goalsOf({ items: 3 }), landingOf(null), landingOf({ commit: 'x' })]).toEqual([undefined, undefined, null, null])
+  expect(landingOf({ candidate: 'c1', commit: null, at: 'x', final: 1 })).toEqual({ candidate: 'c1', commit: null, at: null, final: false })
+  const running = { candidate: 'c1', token: 't1', state: 'running', queued: 1, started: 2, finished: null }
+  expect(checkOf({ ...running, step: { index: 1, count: 2, command: 'make', started: 3 } })?.step).toEqual({ index: 1, count: 2, command: 'make', started: 3 })
+  expect(checkOf({ ...running, step: { index: 1 } })).not.toHaveProperty('step')
 })

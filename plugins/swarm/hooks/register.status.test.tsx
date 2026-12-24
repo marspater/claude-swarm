@@ -1,0 +1,393 @@
+import { expect, mock, test, type Engine } from 'claude-code/testing'
+import { OWNED, PANE, agent, demoPane, drives, owning, posts, toolCall, type Draft, type On } from './register.fixtures'
+import { GOAL_VIEWS } from './goals'
+import { RESTART_AT } from './lease'
+import { toggleSwitch } from './palette'
+import { compact } from './text'
+
+const LANDED_AT = 1_798_113_286
+const COMMIT = '69f4fb7ef79505250b7018ab407e7c4c31425efb'
+const POLL_MS = 2000
+
+interface Notice { readonly text: string; readonly key?: string }
+interface Told { readonly status: (string | undefined)[]; readonly notices: Notice[]; readonly events: string[] }
+/** What the host was asked to show the person: the pinned line and the system's own notices. */
+function told(on: On): Told {
+  const seen: Told = { status: [], notices: [], events: [] }
+  on('ui.status', (_, e) => { seen.status.push(e.text); return { value: undefined } })
+  on('ui.notify', (_, e) => { seen.notices.push({ text: e.text, key: e.key }); return { value: { isSent: true, channel: 'desktop' } as never } })
+  return seen
+}
+
+interface Run { title: string; closed?: boolean; paused?: string; paused_by?: string; started_at: number; limits: Record<string, string>; usage: { tokens: Record<string, number> }; policy: Record<string, string>; members: Record<string, Record<string, unknown>> }
+/** A run an agent coordinates, with one worker, whose attention report the test sets field by field. */
+function ledRun(on: On, options: { coordinator?: 'agent' | 'session'; atClock?: () => Promise<void> } = {}) {
+  const state: Run = {
+    title: 'Finish the export', started_at: 1, limits: { budget: '5000000' }, usage: { tokens: { lead: 800_000, coordinator: 400_000, w: 1_700_000 } },
+    policy: { coordinator: options.coordinator ?? 'agent', close: 'user' },
+    members: { coordinator: { role: 'coordinator', ...(options.coordinator !== 'session' && { id: 'co-1', held: 58_000 }), last_read_seq: 9 }, wiring: { role: 'worker', id: 'w-1', last_read_seq: 9 } },
+  }
+  const report: Record<string, unknown> = { items: [], members: { wiring: { ready: false } }, quiet: null, policy: { ...state.policy, accept: 'coordinator' },
+    goals: { registered: true, items: [
+      { id: 'parser', label: 'Dates parse', state: 'work', owners: ['wiring'], seq: 0, why: '' },
+      { id: 'push', label: 'Pushed to the PR', state: 'todo', owners: [], seq: 0, why: '' }] }, landed: null }
+  const list: Draft[] = [{ agent: 'lead', to: ['coordinator'], text: '@coordinator BRIEF' }, { agent: 'coordinator', to: ['wiring'], text: '@wiring BRIEF' }]
+  const agents = [agent('co-1', 'coordinator', 'running', 'coordinator'), agent('w-1', 'wiring')]
+  const seen = told(on)
+  const engine = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state) })
+  const board = { isDown: false }
+  on('process.run', (_, e) => {
+    if (e.argv[3] !== 'attention') return engine.answer(engine.board(e))
+    return board.isDown ? { value: { exitCode: 1, stdout: '', stderr: 'locked', isStdoutTruncated: false, isStderrTruncated: false } } : engine.answer(JSON.stringify(report))
+  })
+  on('agent.list', () => ({ value: agents as never }))
+  on('tool.call', () => ({ result: {} }))
+  // `atClock` runs before each look at the clock is answered. Cast: the wrapper takes the one event the clock names here.
+  const { atClock } = options
+  const clock = mock.clock(!atClock ? on : ((name: string, answer: (...asked: unknown[]) => unknown) =>
+    on(name as 'clock.now', (async (...asked: unknown[]) => { if (name === 'clock.now') await atClock(); return answer(...asked) }) as never)) as On)
+  const rest = (): void => { for (const one of agents) one.status = 'completed' }
+  /** One change on the board, and the poll that reads it. */
+  const next = async (change: () => void): Promise<void> => {
+    change()
+    state.members.coordinator!.last_read_seq = Number(state.members.coordinator!.last_read_seq) + 1
+    await clock.advance(POLL_MS)
+    await clock.advance(1)
+  }
+  return { ...engine, state, report, list, agents, clock, rest, next, told: seen, down: board }
+}
+const opened = async ($: Engine, run: ReturnType<typeof ledRun>): Promise<void> => {
+  await drives($)
+  await run.clock.advance(POLL_MS)
+}
+const landing = (over: Record<string, unknown> = {}) => ({ candidate: 'b2f6e0ad987541bd', commit: COMMIT, at: LANDED_AT, final: true, ...over })
+
+// The analysed run of 2026-12-24: a shared candidate landed by `commit`, so no post on the board carries an approval,
+// the coordinator's agent ended, and nobody told the user.
+test('a landing that no post announces is told once by the plugin, with no prompt and no model step', async ($, on) => {
+  const run = ledRun(on)
+  await opened($, run)
+  expect(run.told.status.at(-1)).toContain('1 member working, 0 of 1 ready · 0 of 2 goals done · 2.9M of 5.0M tokens')
+
+  // Landed, and the coordinator is still in its turn: it may yet record the push.
+  await run.next(() => { run.report.landed = landing(); run.report.resting = true })
+  expect(run.seen.toasts.filter(text => text.includes('landed'))).toEqual([])
+
+  await run.next(() => {
+    run.rest()
+    run.report.goals = { registered: true, items: [
+      { id: 'parser', label: 'Dates parse', state: 'landed', owners: ['wiring'], seq: 2, why: '' },
+      { id: 'push', label: 'Pushed to the PR', state: 'todo', owners: [], seq: 0, why: '' }] }
+  })
+  const words = 'Swarm: the work landed as 69f4fb7. Next: /swarm-approve close, or ask for more. 1 of 2 goals done. Not done: Pushed to the PR.'
+  expect(run.seen.toasts.filter(text => text.includes('landed'))).toEqual([words])
+  expect(run.told.notices).toEqual([{ text: words, key: 'swarm-close' }])
+  expect(run.told.status.at(-1)).toContain('needs you: the work landed as 69f4fb7 · 1 of 2 goals done')
+
+  await run.next(() => undefined)
+  expect(run.told.notices.length).toBe(1)
+  expect(run.seen.prompts).toEqual([])
+
+  // A follow-up: the run is at work again, and its own landing is news of its own.
+  await run.next(() => { run.report.landed = landing({ final: false }) })
+  expect(run.told.status.at(-1)).not.toContain('needs you')
+  await run.next(() => { run.report.landed = landing({ candidate: 'next' }) })
+  expect(run.told.notices.length).toBe(2)
+  expect(run.seen.prompts).toEqual([])
+})
+
+test('a spent budget, an approval owed and a returned role are each told once, and a second pause again', async ($, on) => {
+  const run = ledRun(on)
+  await opened($, run)
+  const kinds = (): (string | undefined)[] => run.told.notices.map(notice => notice.key)
+  await run.next(() => { run.rest(); run.report.ready_to_accept = 'c1'; run.report.accept = 'user'; run.report.policy = { ...run.state.policy, accept: 'user' } })
+  expect(kinds()).toEqual(['swarm-accept'])
+  expect(run.told.status.at(-1)).toContain('needs you: the work is verified and waits for approval')
+  await run.next(() => { run.report.ready_to_accept = null; run.state.paused = 'stopped to ask'; run.state.paused_by = 'pause' })
+  expect(run.told.status.at(-1)).toContain('paused: stopped to ask · ')
+  await run.next(() => { delete run.state.paused })
+  await run.next(() => { run.state.paused = 'stopped to ask' })
+  expect(kinds()).toEqual(['swarm-accept', 'swarm-pause', 'swarm-pause'])
+  await run.next(() => { run.state.usage.tokens.w = 9_000_000; run.state.paused_by = 'budget' })
+  expect(kinds().at(-1)).toBe('swarm-budget')
+  expect(run.told.status.at(-1)).toContain('needs you: the token budget is spent')
+  await run.next(() => {
+    delete run.state.paused
+    run.state.usage.tokens.w = 1
+    run.state.members.coordinator = { role: 'coordinator', last_read_seq: 20, revoked: 'unreachable', former: ['co-1'] }
+  })
+  expect(kinds().at(-1)).toBe('swarm-returned')
+  expect(run.seen.toasts.filter(text => text.includes('could not be reached')).length).toBe(1)
+})
+
+test('the pinned line follows the run through its checks and goes with it', async ($, on) => {
+  const run = ledRun(on, { coordinator: 'session' })
+  await opened($, run)
+  const line = (): string | undefined => run.told.status.at(-1)
+  const now = run.clock.now() / 1000
+  const check = (state: string, more: Record<string, unknown> = {}) => ({ candidate: 'c1', token: 't1', state, queued: now, started: null, finished: null, reason: null, class: null, tries: 1, ...more })
+  run.rest()
+  await run.next(() => { run.report.check = check('queued') })
+  expect(line()).toContain('checks queued <1m')
+  await run.next(() => { run.report.check = check('running', { started: now, step: { index: 2, count: 5, command: 'swift test', started: now } }) })
+  expect(line()).toContain('checks running <1m (2 of 5: swift test)')
+  // Its age alone moves the line, with nothing on the board changed.
+  await run.clock.advance(61_000)
+  expect(line()).toContain('checks running 1m (2 of 5')
+  await run.next(() => { run.report.check = check('code-failure') })
+  expect(line()).toContain('checks failed')
+  await run.next(() => { run.report.check = check('green'); run.report.ready_to_accept = 'c1' })
+  expect(line()).toContain('verified, landing')
+  // A board that gives no report is said to give none: its waiting would be a guess.
+  await run.next(() => { run.down.isDown = true })
+  expect(line()).toContain('nobody working, and the board\'s report could not be read')
+  await run.next(() => { run.state.closed = true })
+  expect(line()).toBe(undefined)
+})
+
+test('a conversation that drives no run is shown no line and told nothing', async ($, on) => {
+  const seen = told(on)
+  demoPane(on, () => posts({ agent: 'coordinator', to: [], text: 'started' }), () => JSON.stringify({ title: 'Theirs', members: { coordinator: { role: 'coordinator' } } }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await clock.advance(POLL_MS * 2)
+  expect([seen.status, seen.notices]).toEqual([[], []])
+})
+
+interface Mounted { find(query: { readonly key: string }): Promise<{ readonly text?: string } | undefined> }
+const textAt = async (pane: Mounted, key: string): Promise<string | undefined> => (await pane.find({ key }))?.text
+/** The header's own lines, top to bottom. */
+const headOf = (pane: Mounted): Promise<(string | undefined)[]> => Promise.all(['run-line', 'run-next-step', 'run-note'].map(key => textAt(pane, key)))
+
+test('the header tells an ended run and its next step, and its Details the figures', async ($, on) => {
+  const run = ledRun(on)
+  await opened($, run)
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await headOf(pane)).toEqual([expect.stringMatching(/^1 working · 0 of 2 goals · 2\.9M of 5\.0M · /), undefined, undefined])
+  run.state.started_at = LANDED_AT - 600
+  await run.next(() => {
+    run.rest()
+    run.report.landed = landing()
+    run.report.goals = { registered: true, left: { wiring: ['the index', 'the glossary'] }, items: [
+      { id: 'parser', label: 'Dates parse', state: 'landed', owners: ['wiring'], seq: 2, why: '', parts: [] },
+      { id: 'docs', label: 'The docs are right', state: 'open', owners: ['wiring'], seq: 2, why: 'not done: the index', parts: [] }] }
+  })
+  const ended = ['Landed as 69f4fb7 in 10m · 1 of 2 goals · 2.9M of 5.0M', 'Next: /swarm-approve close, or ask for more', 'Not done: The docs are right']
+  expect(await headOf(pane)).toEqual(ended)
+  expect(await pane.find({ key: 'needs-you' })).toBeUndefined()
+  // The title and the hive share a row; what the run says of itself is under both, so the hive stands beside no line of it.
+  type Row = { readonly props?: { readonly key?: string }; readonly children?: readonly Row[] }
+  const rows = ((await pane.find({ key: 'run-header' })) as Row | undefined)?.children ?? []
+  const holds = (row: Row, key: string): boolean => row.props?.key === key || (row.children ?? []).some(child => holds(child, key))
+  expect([rows.findIndex(row => holds(row, 'hive')), rows.findIndex(row => holds(row, 'run-line'))]).toEqual([0, 1])
+  // The figures open on a press, and close on another.
+  expect(await pane.find({ key: 'run-facts' })).toBeUndefined()
+  await pane.press({ key: 'run-details' })
+  for (const [name, value] of [['Goals', '1 of 22 parts not covered'], ['Tokens', '2.9M of 5.0Mleader 800k · coordinator 400k · team 1.7M'], ['Coordinator', `context 58k · restarts at ${compact(RESTART_AT)}`], ['Team', '0 working · 1 waiting · 2 posts']] as const) {
+    expect([name, await textAt(pane, `fact-${name}`)]).toEqual([name, expect.stringContaining(value)])
+  }
+  expect((await pane.find({ key: 'run-details' }))?.props.label).toBe('Details: open')
+  await pane.press({ key: 'run-details' })
+  expect(await pane.find({ key: 'run-facts' })).toBeUndefined()
+  // Something else waits as well: the banner has it first, and the landing beneath it. Neither hides the other.
+  await run.next(() => { run.list.push({ agent: 'wiring', to: ['lead'], text: '@lead which glossary?', ask: true }) })
+  expect(await textAt(pane, 'needs-you')).toMatch(/^NEEDS YOU@wiring asks .*Also: the work landed as 69f4fb7 · \/swarm-approve close, or ask for more/s)
+  await run.next(() => { run.list.pop() })
+  expect(await headOf(pane)).toEqual(ended)
+  // More asked for: the run is at work again, and nothing is to close.
+  await run.next(() => { run.agents[1]!.status = 'running' })
+  expect(await headOf(pane)).toEqual([expect.stringMatching(/^1 working · 1 of 2 goals/), undefined, undefined])
+  await pane.unmount()
+})
+
+test('a run with nothing to land ends as finished, though the board holds it paused', async ($, on) => {
+  const run = ledRun(on)
+  await opened($, run)
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  run.state.started_at = LANDED_AT - 600
+  const paused = { kind: 'paused', member: 'coordinator', seq: 0, text: 'the run is paused' }
+  await run.next(() => {
+    run.rest()
+    Object.assign(run.state, { paused: 'the audit is saved', paused_by: 'pause' })
+    run.report.items = [paused]
+    run.report.finished = { at: LANDED_AT }
+    run.report.goals = { registered: true, left: { wiring: ['the index'] }, items: [{ id: 'audit', label: 'The audit', state: 'done', owners: ['wiring'], seq: 2, why: '', parts: [] }] }
+  })
+  expect(await headOf(pane)).toEqual(['Finished in 10m · 1 of 1 goals · 2.9M of 5.0M', 'Next: /swarm-approve close, or ask for more', undefined])
+  // No word of a pause, and no step that would end one.
+  expect([await pane.find({ key: 'needs-you' }), await pane.find({ key: 'run-pause' })]).toEqual([undefined, undefined])
+  await pane.press({ key: 'tab-attention' })
+  expect(await pane.find({ type: 'Text', text: /READY TO CLOSE/ })).toBeDefined()
+  expect(await pane.find({ key: 'attention-resume-run-paused-coordinator-0' })).toBeUndefined()
+  expect(run.told.notices.map(notice => notice.text)).toEqual(['Swarm: the work is finished. Next: /swarm-approve close, or ask for more. 1 of 1 goals done. 1 part not covered.'])
+  expect(run.told.status.at(-1)).toBe('needs you: the work is finished · 1 of 1 goals done · 2.9M of 5.0M tokens · 10m')
+  // The same run with its end not reached is a paused one.
+  await run.next(() => { delete run.report.finished })
+  expect(await textAt(pane, 'needs-you')).toStartWith('PAUSED')
+  await pane.unmount()
+})
+
+test('a goal is a card whose subtasks and uncovered parts open on a press', async ($, on) => {
+  const run = ledRun(on)
+  await opened($, run)
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const covered = Array.from({ length: 7 }, (_, at) => `file ${at + 1}`)
+  await run.next(() => {
+    run.report.goals = { registered: true, left: { wiring: covered }, items: [
+      { id: 'parser', label: 'Dates parse', state: 'work', owners: ['wiring'], seq: 0, why: '', parts: [
+        { id: 'parser.iso', label: 'ISO dates', state: 'done', owners: ['wiring'], seq: 2, why: '' },
+        { id: 'parser.rfc', label: 'RFC dates', state: 'todo', owners: [], seq: 0, why: '' }] },
+      { id: 'push', label: 'Pushed to the PR', state: 'todo', owners: [], seq: 0, why: '', parts: [] }] }
+  })
+  await pane.press({ key: 'tab-goals' })
+  const isDrawn = async (text: string): Promise<boolean> => await pane.find({ type: 'Text', text }) !== undefined
+  // Closed: the goal, its state, and how many of its subtasks are settled. No subtask, and no word of a report.
+  expect([await isDrawn('Dates parse'), await isDrawn(GOAL_VIEWS.work.word), await isDrawn('ISO dates'), await isDrawn('file 1')]).toEqual([true, true, false, false])
+  const bars = (await pane.findAll({ type: 'Svg' })).map(svg => String(svg.props.alt))
+  expect(bars).toContain('1 of 2')
+  expect((await pane.find({ key: 'goal-open-parser' }))?.props.label).toBe('Dates parse: In work, closed')
+  // A goal with nothing under it is no control.
+  expect(await pane.find({ key: 'goal-open-push' })).toBeUndefined()
+  await pane.press({ key: 'goal-open-parser' })
+  expect([await isDrawn('ISO dates'), await isDrawn('RFC dates'), await isDrawn('not started'), await isDrawn('file 1')]).toEqual([true, true, true, false])
+  await pane.press({ key: 'goal-left-parser' })
+  expect([await isDrawn('file 5'), await isDrawn('file 6'), await isDrawn('and 2 more')]).toEqual([true, false, true])
+  // A subtask's post is the evidence for it.
+  await pane.press({ key: 'part-post-parser-parser.iso' })
+  expect((await pane.find({ key: 'tab-board' }))?.props.variant).toBe('primary')
+  await pane.press({ key: 'tab-goals' })
+  await pane.press({ key: 'goal-open-parser' })
+  expect(await isDrawn('ISO dates')).toBe(false)
+  await pane.unmount()
+})
+
+test('the tabs open with Goals, then Board, each on the digit of its place', async ($, on) => {
+  await opened($, ledRun(on))
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const tabs = (await pane.findAll({ type: 'Button' })).filter(button => String(button.key).startsWith('tab-'))
+  expect(tabs.map(button => [button.key, button.props.hotkey])).toEqual([['tab-goals', '1'], ['tab-board', '2'], ['tab-attention', '3'], ['tab-members', '4'], ['tab-graph', '5']])
+  await pane.unmount()
+})
+
+test('what is shown is a switch whose words and size stay as they are, and nothing in the graph bar is white', async ($, on) => {
+  await opened($, ledRun(on))
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.press({ key: 'tab-graph' })
+  const face = async (key: string) => {
+    const button = await pane.find({ key })
+    const image = (await pane.findAll({ type: 'Svg' })).find(svg => String(svg.props.source) === toggleSwitch(String(button?.props.label).endsWith(': shown')))
+    return { label: button?.props.label, isPlain: button?.props.plain, said: button?.text, size: [image?.props.width, image?.props.height] }
+  }
+  const [on1, off, on2] = [await face('hide-retired'), await (await pane.press({ key: 'hide-retired' }), face('hide-retired')), await (await pane.press({ key: 'hide-retired' }), face('hide-retired'))]
+  expect([on1.label, off.label, on2.label]).toEqual(['Retired 0: shown', 'Retired 0: hidden', 'Retired 0: shown'])
+  expect([on1.isPlain, on1.size, off.size]).toEqual([true, [24, 14], [24, 14]])
+  // A press marks the replay's own Pause, and Go live is a plain step: only the tab bar has a white button.
+  const white = async (): Promise<unknown[]> => (await pane.findAll({ type: 'Button' })).filter(button => button.props.variant === 'primary').map(button => button.key)
+  await pane.press({ key: 'replay-back' })
+  expect(await white()).toEqual(['tab-graph'])
+  await pane.press({ key: 'replay-play' })
+  expect([await white(), (await pane.find({ key: 'replay-play' }))?.text]).toEqual([['tab-graph'], 'Pause'])
+  await pane.unmount()
+})
+
+test('the pane says first what waits for the person, on every size of it', async ($, on) => {
+  const run = ledRun(on)
+  await opened($, run)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await run.next(() => { run.rest(); run.report.landed = landing() })
+  // Everything drawn, in its order on the pane.
+  const text = async (): Promise<string> => JSON.stringify(await pane.findAll({}))
+
+  // The close is the person's: no item of theirs offers to ask the coordinator for it.
+  await pane.press({ key: 'tab-attention' })
+  expect(await text()).toContain('READY TO CLOSE')
+  expect(await pane.find({ key: 'attention-ask-lead-close-lead-0' })).toBe(undefined)
+  await pane.press({ key: 'tab-goals' })
+  // Minimised, the pane still says so; the band drops its line where only the button has room.
+  const widget = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, placement: 'widget' } })
+  expect(await widget.find({ type: 'Text', text: 'Needs you' })).toBeDefined()
+  await widget.unmount()
+  const bandLines = await Promise.all([60, 34].map(async bodyColumns => {
+    const band = await $.ui.mount({
+      component: 'AbovePrompt', plugin: 'swarm', surface: 'desktop',
+      props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 3, bodyColumns, scroll: { offset: 0, bodyRows: 3 }, view: {} },
+    })
+    const line = (await band.find({ key: 'swarm-band-line' }))?.text
+    await band.unmount()
+    return line
+  }))
+  expect(bandLines).toEqual([expect.stringContaining('the work landed as 69f4fb7'), undefined])
+
+  // A pause somebody made is no call for help: it says so, with the reason given.
+  await run.next(() => { run.state.paused = 'stopped to ask'; run.state.paused_by = 'pause' })
+  const banner = async (): Promise<string | undefined> => (await pane.find({ key: 'needs-you' }))?.text
+  expect(await banner()).toStartWith('PAUSEDThe run is pausedstopped to ask')
+  const drawn = await text()
+  expect(drawn.indexOf('PAUSED')).toBeLessThan(drawn.indexOf('Finish the export'))
+  await run.next(() => { delete run.state.paused })
+  expect([await banner(), await textAt(pane, 'run-next-step')]).toEqual([undefined, 'Next: /swarm-approve close, or ask for more'])
+
+  await run.next(() => { run.report.goals = { registered: false, items: [{ id: 'wiring', label: 'the export wiring', state: 'work', owners: ['wiring'], seq: 0, why: '' }] } })
+  expect(await text()).toContain('No goals were registered')
+  expect(await text()).toContain('the export wiring')
+
+  // What the verifier could not vouch for is on its verdict; one that covered everything has nothing to say.
+  await run.next(() => {
+    for (const listed of [{ unread: [], unguarded: [] }, { unread: ['Tests/ExportTests.swift'], unguarded: ['the retry'] }]) {
+      run.list.push({ agent: 'verifier', to: ['coordinator'], text: 'the pass', outcome: 'pass', candidate: 'c1', ask: false, ...listed })
+    }
+  })
+  await pane.press({ key: 'tab-board' })
+  expect((await pane.findAll({ type: 'Text', text: /^(?:Not read by the verifier|No test confirmed)/ })).map(line => line.text))
+    .toEqual(['Not read by the verifier: Tests/ExportTests.swift', 'No test confirmed to guard: the retry'])
+})
+
+test('a line drawn for a run this conversation has left is not pinned', async ($, on) => {
+  let calls = 0, heldAt = 0
+  let open = (): void => undefined
+  const run = ledRun(on, { atClock: async () => {
+    calls++
+    if (calls === heldAt) await new Promise<void>(resolve => { open = resolve })
+  } })
+  await opened($, run)
+  const before = calls
+  await run.clock.advance(POLL_MS)
+  const inOnePoll = calls - before
+  expect(inOnePoll).toBeGreaterThan(0)
+  heldAt = calls + inOnePoll  // the poll's last look at the clock is the line's own
+  run.state.usage.tokens.w = 3_700_000
+  await run.clock.advance(POLL_MS)
+  const pinned = run.told.status.length
+  await $.session.start({ cwd: '/elsewhere', surface: 'desktop', isInteractive: true })
+  open()
+  await run.clock.advance(1)
+  expect(run.told.status.slice(pinned).filter(Boolean)).toEqual([])
+})
+
+test('the leader registers the goals and asks how they stand, before an agent coordinates the run and after', async ($, on) => {
+  const run = ledRun(on)
+  delete run.state.members.coordinator!.id  // as `init` leaves it: no coordinator was started yet
+  await opened($, run)
+  const asks = (...options: string[]) => toolCall($, { tool: 'mcp__swarm__board', action: 'goals', ...(options.length && { options }) })
+  expect((await asks('parser=Dates parse')).deny).toBe(undefined)
+  await run.next(() => { run.state.members.coordinator!.id = 'co-1' })
+  expect((await asks('docs=The docs are right')).deny).toBe(undefined)
+  expect((await asks()).deny).toBe(undefined)
+  expect(run.seen.commands.filter(command => command.startsWith('goals'))).toEqual(['goals parser=Dates parse', 'goals docs=The docs are right', 'goals'])
+  expect((await toolCall($, { tool: 'mcp__swarm__board', action: 'member', name: 'wb' })).deny).toContain('an agent coordinates this run')
+})
+
+test('goals are the coordinator\'s to register: a member is refused, and the options reach the board as typed', async ($, on) => {
+  const run = ledRun(on, { coordinator: 'session' })
+  await opened($, run)
+  await toolCall($, { tool: 'mcp__swarm__board', action: 'goals', options: ['parser=Dates parse', 'parser.iso=ISO dates', 'done=push:https://example.test/pull/7'] })
+  expect(run.seen.commands).toContain('goals parser=Dates parse parser.iso=ISO dates done=push:https://example.test/pull/7')
+  // A dot names a goal's part, and no other action takes one.
+  for (const [action, option] of [['goals', 'parser.=x'], ['goals', '.iso=x'], ['limit', 'budget.iso=1']] as const) {
+    expect((await toolCall($, { tool: 'mcp__swarm__board', action, options: [option] })).deny).toContain('options are key=value strings')
+  }
+  const refused = await toolCall($, { tool: 'mcp__swarm__board', action: 'goals', options: ['done=push:trust me'], agentId: 'w-1' })
+  expect(refused.deny).toBeTruthy()
+  const typed = await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" goals done=push:x`, agentId: 'w-1' })
+  expect(typed.deny).toContain('coordinator')
+})

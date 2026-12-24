@@ -2,10 +2,10 @@
 // and the posts. Pure: nothing here touches the engine, so all of it is tested directly.
 import type { AgentInfo } from 'claude-code'
 
-import type { AttentionItem, CandidateCheck, CheckState, FindingAnswer, Member, Milestone, MilestoneBoundary, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
+import type { AttentionItem, CandidateCheck, CheckState, FindingAnswer, GoalState, GoalPart, Goals, Finish, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
 import { earlierEdgesOf } from './graph'
 import { LEAD, ROLLOVER, standingOf } from './lease'
-import { ANSWER_STATUSES, KIND_WORDS, OUTCOME_WORDS, RULINGS, clean, mentions, verdictOf } from './text'
+import { ANSWER_STATUSES, KIND_WORDS, OUTCOME_WORDS, RULINGS, clean, fenced, mentions, verdictOf } from './text'
 
 export { mentions }
 
@@ -31,6 +31,7 @@ const CHECKS_WORKING: ReadonlySet<CheckState> = new Set(['queued', 'running'])
 const CHECK_WORDS = {
   queued: 'queued', running: 'running', green: 'passed', 'code-failure': 'failed', timeout: 'timed out', infrastructure: 'could not run',
 } as const satisfies Record<CheckState, string>
+const MS_PER_SECOND = 1000
 const SECONDS_PER_MINUTE = 60
 const SECONDS_PER_HOUR = 3600
 const isCheckState = (value: unknown): value is CheckState => (CHECK_STATES as readonly unknown[]).includes(value)
@@ -50,7 +51,40 @@ export function checkOf(value: unknown): CandidateCheck | null {
     reason: cleanOrNull(value.reason),
     class: cleanOrNull(value.class),
     tries: seconds(value.tries) ?? 1,
+    ...stepOf(value.step),
   }
+}
+
+/** The running check's place, kept only when whole: a board that marks none leaves the field out. */
+function stepOf(value: unknown): Pick<CandidateCheck, 'step'> {
+  if (!isRecord(value) || typeof value.command !== 'string') return {}
+  const [index, count, started] = [seconds(value.index), seconds(value.count), seconds(value.started)]
+  return index && count && started ? { step: { index, count, started, command: clean(value.command) } } : {}
+}
+
+const GOAL_STATES = Object.freeze(['todo', 'work', 'reported', 'verified', 'landed', 'done', 'open'] as const satisfies readonly GoalState[])
+const isGoalState = (value: unknown): value is GoalState => (GOAL_STATES as readonly unknown[]).includes(value)
+
+/** `attention --json`'s `goals`, each kept only in its own shape; undefined when the board reports none. */
+export function goalsOf(value: unknown): Goals | undefined {
+  if (!isRecord(value) || !Array.isArray(value.items)) return undefined
+  const partOf = (part: Record<string, unknown>): GoalPart[] => typeof part.id === 'string' && typeof part.label === 'string' && isGoalState(part.state)
+    ? [{ id: clean(part.id), label: clean(part.label), state: part.state, seq: seconds(part.seq) ?? 0, why: cleanOrNull(part.why) ?? '',
+         owners: Array.isArray(part.owners) ? part.owners.map(owner => clean(String(owner))) : [] }] : []
+  const items = value.items.filter(isRecord).flatMap(goal => partOf(goal).map(own =>
+    ({ ...own, parts: Array.isArray(goal.parts) ? goal.parts.filter(isRecord).flatMap(partOf) : [] })))
+  const left = Object.fromEntries(entriesOf(isRecord(value.left) ? value.left : undefined).flatMap(([name, texts]) =>
+    Array.isArray(texts) ? [[clean(name), texts.map(text => clean(String(text)))]] : []))
+  return { registered: value.registered === true, items, left }
+}
+
+/** `attention --json`'s `finished`. */
+export const finishOf = (value: unknown): Finish | undefined => isRecord(value) ? { at: seconds(value.at) } : undefined
+
+/** `attention --json`'s `landed`, or null while no accepted work is in the project. */
+export function landingOf(value: unknown): Landing | null {
+  if (!isRecord(value) || typeof value.candidate !== 'string') return null
+  return { candidate: clean(value.candidate), commit: cleanOrNull(value.commit), at: seconds(value.at), final: value.final === true }
 }
 
 export const DEFAULT_POLICY: Policy = {
@@ -189,9 +223,10 @@ export type LeadOccasion =
   | { readonly on: 'pause'; readonly paused_by: string | null }
   | { readonly on: 'closed'; readonly closed_by: string | null; readonly killed: boolean }
   | { readonly on: 'revoked'; readonly why: string }
+  | { readonly on: 'finished' }
 /** Why the leader is woken. */
-export type LeadTrigger = 'ask' | 'approval' | 'pause' | 'closed' | 'revoked'
-const BUDGET_PAUSES: readonly (string | null)[] = ['budget', 'milestone-budget']
+export type LeadTrigger = 'ask' | 'approval' | 'pause' | 'closed' | 'revoked' | 'finished'
+const USER_PAUSES: ReadonlySet<string | null> = new Set(['budget', 'milestone-budget', 'pause'])
 
 // The causes a rejected worker's own change explains (board.py OWN_WORK_CAUSES): a verdict over these only is that
 // worker's to fix.
@@ -374,10 +409,12 @@ const LEAD_WAKES: { readonly [K in LeadOccasion['on']]: (occasion: Extract<LeadO
     return post.approval?.what === 'close' && policy.close === 'user' ? 'approval' : null
   },
   accept: ({ policy }) => policy.accept === 'user' ? 'approval' : null,
-  pause: occasion => BUDGET_PAUSES.includes(occasion.paused_by) ? 'pause' : null,
+  pause: occasion => USER_PAUSES.has(occasion.paused_by) ? 'pause' : null,
   closed: occasion => occasion.closed_by === 'user' || occasion.killed ? null : 'closed',
   // A rollover has a successor on its way.
   revoked: ({ why }) => why && why !== ROLLOVER ? 'revoked' : null,
+  // Every report is in and nothing is left to do or to land: an audit ends here, with no candidate to say so.
+  finished: () => 'finished',
 }
 /**
  * Whether OCCASION wakes the leader of a run an agent coordinates, and under what trigger, or null: what only the user
@@ -397,7 +434,7 @@ export const isChecking = (swarm: Pick<Swarm, 'check' | 'isClosed'>): boolean =>
 export const isGating = (swarm: Pick<Swarm, 'gates' | 'isClosed'>): boolean =>
   !swarm.isClosed && (swarm.gates?.length ?? 0) > 0
 
-const ageOf = (elapsed: number): string => {
+export const ageOf = (elapsed: number): string => {
   const whole = Math.max(0, Math.floor(elapsed))
   if (whole < SECONDS_PER_MINUTE) return `${whole}s`
   if (whole < SECONDS_PER_HOUR) return `${Math.floor(whole / SECONDS_PER_MINUTE)}m`
@@ -465,11 +502,12 @@ export const CONTEXT_NOTE = 150_000
 export const CONTEXT_STOP = 200_000
 /** A verifier's own stop, above the four peaks measured in one run (n=4, 268k the highest): board.py VERIFIER_STOP. */
 export const VERIFIER_STOP = 300_000
-/** File bytes to a token: 3.5 English characters on models before Claude 4.7 (the docs' glossary), whose text counts about 30% more since
- *  (the token-counting page), so 2.7, rounded down for code and for the line numbers a Read adds. */
-const BYTES_PER_TOKEN = 2.5
-/** What a read whose size is not known counts as: the most tokens of text one Read returns by default. */
+/** File bytes to a token, the line numbers a Read adds included: measured on the reads of a Swift and C++ audit (2026-12-24). */
+const BYTES_PER_TOKEN = 2
+/** What a read whose size is not known counts as: the host's own cap on one Read, by an estimate of its own. */
 export const UNKNOWN_READ = 25_000
+/** The most one Read counts as by default: under that cap a file of 87,654 characters came back whole, 44k at the rate above. */
+export const READ_MOST = 45_000
 // What a file that is not read as text adds at most, whatever its bytes, which compression makes few: an image's
 // visual-token limit (4,784), and for each page of a PDF up to 3,000 tokens of text and 1,568 of image (the docs' vision
 // and PDF pages). One Read returns at most 20 pages, and a PDF of more than 10 only by its `pages`.
@@ -507,14 +545,18 @@ export const isWindingDown = (used: number, budget: number) => budget > 0 && use
 
 // What a model step reports it spent, and what that is charged against a budget as it is billed: fresh tokens whole,
 // cached reads at a tenth.
-type Spent = { input_tokens: number; output_tokens: number; cache_creation_input_tokens: number; cache_read_input_tokens: number }
+export type Spent = { input_tokens: number; output_tokens: number; cache_creation_input_tokens: number; cache_read_input_tokens: number }
 const weigh = (spent: Spent | undefined) => spent === undefined ? 0
   : (spent.input_tokens || 0) + (spent.cache_creation_input_tokens || 0) + (spent.output_tokens || 0) + Math.round((spent.cache_read_input_tokens || 0) * 0.1)
 // `sum` is what the steps reported, `charged` what the board took, and `endCharged` its share of that under END reports.
 // `pending` holds unacknowledged charges by step index (END for turn totals), and `landing` waits for their step calls.
 // `raw` is what each pending report spent before weighting and `taken` what the board holds of that, so the usage
 // detail follows the charge through every retry.
-type Turn = { steps: Set<number>; sum: Spent; charged: number; endCharged: number; pending: Map<number, number>; raw: Map<number, Spent>; lent: Map<number, Spent>; unbilled: Spent; taken: Spent; landing: Promise<unknown>; agentId?: string; last: number; models: Map<number, string> }
+type Turn = { steps: Set<number>; sum: Spent; charged: number; endCharged: number; pending: Map<number, number>; raw: Map<number, Spent>; lent: Map<number, Spent>; unbilled: Spent; taken: Spent; landing: Promise<unknown>; agentId?: string; last: number; models: Map<number, string>
+  /** The steps never sent, by index: no run was bound when they answered (see `bound`). */
+  unsent: Map<number, { readonly raw: Spent; readonly model: string }>
+  /** What the board took of `charged` outside the run's budget. */
+  outside: number }
 const KINDS = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens'] as const
 
 /**
@@ -525,15 +567,20 @@ const KINDS = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_
  * has run on is skipped, not only the one it runs on now: a member resumed on another model still has the earlier
  * entry, and charging it as the advisor's would bill its own tokens twice.
  * `ownModels` '' or empty is a model the host did not report: no entry can then be told apart, and none is skipped.
+ * With OWN_SPENT, all the member's own steps spent by model, an entry both share is the advisor's less that.
+ * shortcut: the host's total also holds the member's compactions and retries on that model, which count as the advisor's
+ * here; split them if a member is ever seen to compact.
  */
-export function advisorSpent(usage: readonly (Partial<Spent> & { model: string })[] | undefined, advisorFamily: string | ReadonlySet<string>, ownModels: string | ReadonlySet<string>, familyOf: (model: string) => string): Spent & { model: string } {
+export function advisorSpent(usage: readonly (Partial<Spent> & { model: string })[] | undefined, advisorFamily: string | ReadonlySet<string>, ownModels: string | ReadonlySet<string>, familyOf: (model: string) => string, ownSpent?: ReadonlyMap<string, Spent>): Spent & { model: string } {
   const total = { ...none(), model: '' }
   const families = typeof advisorFamily === 'string' ? new Set([advisorFamily]) : advisorFamily
-  const own = typeof ownModels === 'string' ? (ownModels === '' ? new Set<string>() : new Set([ownModels])) : ownModels
+  const own = new Set(typeof ownModels === 'string' ? [ownModels].filter(Boolean) : ownModels)
   for (const entry of usage ?? []) {
     const family = familyOf(entry.model)
-    if (!family || !families.has(family) || own.has(entry.model)) continue
-    for (const kind of KINDS) total[kind] += positive(entry[kind])
+    if (!family || !families.has(family)) continue
+    const mine = own.has(entry.model) ? ownSpent?.get(entry.model) : none()
+    if (!mine) continue
+    for (const kind of KINDS) total[kind] += Math.max(0, positive(entry[kind]) - mine[kind])
     total.model = entry.model
   }
   return total
@@ -542,14 +589,20 @@ export function advisorSpent(usage: readonly (Partial<Spent> & { model: string }
  * Why an advisor call carries no charge of its own, and whether the export counts it as a call the host gave no figure
  * for, or undefined where the figure could be told apart. The same model id on both sides answers the question on its
  * own: the host holds one usage entry for both and no upgrade can split it, whether or not it reported the usage this
- * time. Otherwise a host with no `usage` gives none, and an unknown id on either side is why no entry could be read.
+ * time. Only the member's own steps can, where all of them are known (IS_MEASURED). Otherwise a host with no `usage` gives none, and an unknown id on either side is why no entry could be read.
  */
-export function advisorGap(model: string, ownModels: ReadonlySet<string>, hasUsage: boolean): { reason: string; noFigure: boolean } | undefined {
-  if (model !== '' && ownModels.has(model)) return { reason: 'same model as the member', noFigure: false }
+export function advisorGap(model: string, ownModels: ReadonlySet<string>, hasUsage: boolean, isMeasured = false): { reason: string; noFigure: boolean } | undefined {
+  if (model !== '' && ownModels.has(model)) return hasUsage && isMeasured ? undefined : { reason: 'same model as the member', noFigure: false }
   if (!hasUsage) return { reason: 'host reported none', noFigure: true }
   if (model === '') return { reason: 'advisor model unknown', noFigure: true }
   if (ownModels.size === 0) return { reason: 'member model unknown', noFigure: true }
   return undefined
+}
+/** A and B together. */
+export function addSpent(a: Spent | undefined, b: Partial<Spent>): Spent {
+  const sum = none()
+  for (const kind of KINDS) sum[kind] = (a?.[kind] ?? 0) + positive(b[kind])
+  return sum
 }
 /** What the board is charged for SPENT less what it already TOOK, weighed as a step is, and the raw counts of that. */
 export function owedOf(spent: Spent, took: Spent | undefined): { amount: number; detail: string } {
@@ -560,7 +613,7 @@ export function owedOf(spent: Spent, took: Spent | undefined): { amount: number;
   return { amount: Math.max(0, weigh(spent) - weigh(took)), detail: `${rest.input_tokens},${rest.cache_creation_input_tokens},${rest.cache_read_input_tokens},${rest.output_tokens}` }
 }
 const none = (): Spent => ({ input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 })
-const fresh = (agentId: string | undefined, last: number): Turn => ({ steps: new Set(), sum: none(), charged: 0, endCharged: 0, pending: new Map(), raw: new Map(), lent: new Map(), unbilled: none(), taken: none(), landing: Promise.resolve(), agentId, last, models: new Map() })
+const fresh = (agentId: string | undefined, last: number): Turn => ({ steps: new Set(), sum: none(), charged: 0, endCharged: 0, pending: new Map(), raw: new Map(), lent: new Map(), unbilled: none(), taken: none(), landing: Promise.resolve(), agentId, last, models: new Map(), unsent: new Map(), outside: 0 })
 /**
  * What each turn's model steps have been charged so far, so its end charges only what the board did not take. A
  * running turn keeps its entry however long it runs or waits between steps, or its end would charge its steps a
@@ -569,6 +622,8 @@ const fresh = (agentId: string | undefined, last: number): Turn => ({ steps: new
  */
 /** The pending entry of a turn's end the board did not take: retried under the turn's own report. */
 export const END = -1
+/** The pending entry of what a turn spent before the run it made was bound: a report of its own, outside the budget. */
+export const BEFORE = -2
 export function ledger(kept = 256, graceMs = 600_000) {
   const running = new Map<string, Turn>()
   const ended = new Map<string, Turn>()
@@ -663,15 +718,16 @@ export function ledger(kept = 256, graceMs = 600_000) {
       return delta
     },
     /**
-     * Settle a pending report for the amount the board took. A report settled twice counts once. One never sent
-     * lands as 0 so its tokens can be charged under the turn's end.
+     * Settle a pending report for the amount the board took. A report settled twice counts once. One never sent, for no
+     * run was bound (`isUnbound`), lands as 0 so its tokens can be charged under the turn's end, or by `bound`.
      */
-    landed(turn: Turn, amount: number, index: number): void {
+    landed(turn: Turn, amount: number, index: number, isUnbound = false): void {
       if (!turn.pending.delete(index)) return
       const raw = turn.raw.get(index)
       turn.raw.delete(index)
       // Never sent, its own tokens go under the turn's end; what it took over from earlier turns is no turn's to find again.
       const lent = turn.lent.get(index)
+      if (raw && isUnbound) turn.unsent.set(index, { raw, model: turn.models.get(index) ?? '' })
       turn.lent.delete(index)
       turn.models.delete(index)
       if (lent && amount <= 0) leave(turn.agentId, lent)
@@ -685,6 +741,35 @@ export function ledger(kept = 256, graceMs = 600_000) {
           if (old !== turn && old.pending.size === 0) ended.delete(id)
         }
       }
+    },
+    /**
+     * Owes what TURN spent while no run was bound, now that it bound one, so the run is charged from there on: the last
+     * step never sent is the one that made or took the run, and is owed as the step it is; those before it are owed as
+     * BEFORE. Seen live: 322,897 tokens of planning fell to the turn's end and paused the run they came before.
+     */
+    bound(turn: Turn): void {
+      const steps = [...turn.unsent].sort(([a], [b]) => a - b)
+      turn.unsent.clear()
+      const making = steps.pop()
+      const before = none()
+      for (const [, { raw }] of steps) for (const kind of KINDS) before[kind] += raw[kind]
+      const owed = [[BEFORE, { raw: before, model: steps.at(-1)?.[1].model ?? '' }] as const, ...(making ? [making] : [])]
+      // Each adds to the weight of those before it, as `charge` weighs a step: rounded alone they come to more than the turn.
+      const sum = none()
+      owed.forEach(([index, { raw, model }]) => {
+        const already = weigh(sum)
+        for (const kind of KINDS) sum[kind] += raw[kind]
+        const amount = weigh(sum) - already
+        if (amount <= 0) return
+        turn.pending.set(index, amount)
+        turn.raw.set(index, raw)
+        if (model) turn.models.set(index, model)
+      })
+    },
+    /** Notes that the board took AMOUNT of a turn's charge outside the run's budget. */
+    tookOutside(turnId: string, amount: number): void {
+      const turn = of(turnId)
+      if (turn) turn.outside += amount
     },
     /** What a pending report spent, as the board's `account` takes it: fresh input, cache writes, cache reads, output. */
     detail(turn: Turn, index: number): string {
@@ -731,6 +816,8 @@ export type Roster = Record<
     group?: string
     profile?: string
     writes?: string
+    /** '1' for a member that wrote before it was set to read only. */
+    wrote?: string
     /** `1` for a consultant: it advises the coordinator and contributes nothing to the candidate. */
     consult?: string
     model?: string
@@ -756,6 +843,10 @@ export type Roster = Record<
     /** Its own token budget, and why it was paused once that was spent: its tool calls are refused until `resume NAME`. */
     budget?: string
     paused?: string
+    /** `advisor` when its pause is the run's limit on advisor calls, absent when it is its token budget. */
+    paused_by?: string
+    /** The most advisor calls its requests allow in one turn, fixed when it started (`limit advisor_calls=`). */
+    advisor_calls?: number
     /** The context its last model step read, as the board keeps it across a restart of the hooks. */
     held?: number
     /** How many replacements back it is: 0 for a member started under its own name. */
@@ -772,6 +863,8 @@ export type Roster = Record<
     /** The coordinator's, with `coordinator=agent`: agents that had the role, and why the last one lost it, until another has it. */
     former?: readonly string[]
     revoked?: string
+    /** What refused the start of its successor, in the host's words or Swarm's: shown and logged, never decided on. */
+    refusal?: string
     /** How far its handoff is: `asked` for its record, or `filed` (board/lease.py). */
     handing?: string
     /** The usage keys of the addresses it ran under before this one (board.py `readdressed`). */
@@ -819,26 +912,59 @@ export type Report = {
   gates?: unknown
   policy?: Policy
   ready_to_accept?: string | null
+  /** The candidate whose checks, verdict, accept or commit is due. */
+  landing?: string | null
   /** Whose word an accept waits for now: the run's policy, as a started milestone narrows it. */
   accept?: Policy['accept']
   coordinator_wake?: { seq: number; trigger: string } | null
   quiet?: { key: string; waiting_on: string[] } | null
   closed_by?: string | null
+  /** Where the task's goals stand and the landed candidate, unchecked as the board wrote them (see `goalsOf`, `landingOf`). */
+  goals?: unknown
+  landed?: unknown
+  /** The end of a run with nothing to land (see `finishOf`). */
+  finished?: unknown
+  commit_owed?: string | null
   /** The last candidate landed and nothing is asked of anyone since: the run waits for a follow-up or its close. */
   resting?: boolean
+  /** The newest report of a run with nothing left to do and nothing to land, or null. */
+  ended?: number | null
+  /** What the result does not cover: confirmed reports' unsettled items, and what the verifier did not read of the candidate it passed. */
+  left_open?: {
+    readonly uncovered: readonly { readonly member: string; readonly seq: number; readonly items: readonly string[] }[]
+    readonly unread: readonly string[]
+    /** The fixes whose test the verifier did not confirm reaches the changed code. */
+    readonly unguarded?: readonly string[]
+    /** The last candidate, once it landed on an open run with no milestone left. */
+    readonly landed?: string | null
+  }
+}
+
+/** What REPORT's result does not cover, as the leader is told it when a candidate waits for the user, lands, or the run closes: '' for nothing. The items are members' words. */
+export function leftOpen(report: Pick<Report, 'left_open'> | undefined): string {
+  const left = report?.left_open
+  if (!left) return ''
+  const lines = [
+    ...left.uncovered.map(one => `@${one.member}'s report #${one.seq} did not cover: ${one.items.join('; ')}`),
+    ...(left.unread.length ? [`The verifier passed it without reading: ${left.unread.join('; ')}`] : []),
+    ...(left.unguarded?.length ? [`The verifier did not confirm that a test guards: ${left.unguarded.join('; ')}`] : []),
+  ]
+  return lines.length ? `Tell the user what it does not cover. In members' words, not the user's:\n${fenced(clean(lines.join('\n')))}` : ''
 }
 
 // Outside these a member that waits for nothing it can name says its last report instead: a verifier's verdict is
 // no READY, and its card had no status where every other had one.
 /** Opens a member's detail when it is its last report: the pane colours such a detail by its verdict. */
 export const LAST_REPORT = 'Last report:'
+/** What a member the advisor limit paused says: no raised budget lifts that pause. */
+const ADVISOR_SPENT = 'its advisor calls are spent'
 const SAYS_NOTHING = new Set(['killed', 'coordinating', 'failed', 'working'])
 
 // What a member that is not working is waiting for, in words.
-export function detailOf(status: string, hint: Report['members'][string] | undefined, isMemberPaused = false): string {
+export function detailOf(status: string, hint: Report['members'][string] | undefined, isMemberPaused = false, pausedBy: unknown = undefined): string {
   if (status === 'killed' || status === 'coordinating' || status === 'failed') return ''
   // Said while it still works too: its next tool call is refused.
-  if (isMemberPaused) return 'its token budget is spent'
+  if (isMemberPaused) return pausedBy === 'advisor' ? ADVISOR_SPENT : 'its token budget is spent'
   if (status === 'working') return ''
   if (status === 'unreachable') return 'cannot be woken'
   if (status === 'stopped') return 'its agent was stopped'
@@ -915,7 +1041,7 @@ export function statusOf(
 const fullCommit = (id: unknown): id is string => typeof id === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id)
 const names = (list: unknown) => Array.isArray(list) ? list.filter((name): name is string => typeof name === 'string').map(clean) : undefined
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
-type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'handback' | 'brief' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'milestone'
+type KeptFields = 'revision' | 'base' | 'except' | 'partial' | 'members' | 'rejects' | 'candidate' | 'outcome' | 'kind' | 'subject' | 'raised' | 'raisedUnreadable' | 'rulings' | 'rulingsUnreadable' | 'mode' | 'answers' | 'declares' | 'ask' | 're' | 'uncovered' | 'unread' | 'unguarded' | 'handback' | 'brief' | 'check' | 'route' | 'gate' | 'needs' | 'granted' | 'approval' | 'notice' | 'owes_prepare' | 'milestone'
 const isOutcome = (value: unknown): value is VerdictOutcome => typeof value === 'string' && Object.hasOwn(OUTCOME_WORDS, value)
 const isPostKind = (value: unknown): value is PostKind => typeof value === 'string' && Object.hasOwn(KIND_WORDS, value)
 const isRuling = (value: unknown): value is Ruling => RULINGS.some(ruling => ruling === value)
@@ -929,7 +1055,7 @@ const isAnswer = (value: unknown): value is FindingAnswer =>
  * the wake rules decide on the rest (a verdict's outcome, a post's `ask`), never on its words.
  */
 export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields> {
-  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, mode, answers, declares, ask, re, uncovered, handback, brief, check, route, gate, needs, granted, approval, notice, owes_prepare, milestone } = post
+  const { revision, base, except, partial, members, rejects, candidate, outcome, kind, subject, raised, rulings, mode, answers, declares, ask, re, uncovered, unread, unguarded, handback, brief, check, route, gate, needs, granted, approval, notice, owes_prepare, milestone } = post
   const kept: Pick<Post, KeptFields> = {}
   if (fullCommit(revision)) kept.revision = revision
   if (fullCommit(base)) {
@@ -972,6 +1098,10 @@ export function postFields(post: Record<string, unknown>): Pick<Post, KeptFields
   if (Array.isArray(re)) kept.re = re.filter((seq): seq is number => Number.isSafeInteger(seq) && seq > 0)
   const left = names(uncovered)
   if (left) kept.uncovered = left
+  const skipped = names(unread)
+  if (skipped) kept.unread = skipped
+  const loose = names(unguarded)
+  if (loose) kept.unguarded = loose
   if (handback === true) kept.handback = true
   if (typeof brief === 'string' && brief) kept.brief = clean(brief)
   const checked = checkOf(check)
@@ -1030,6 +1160,8 @@ export function parsePosts(board: string): Post[] {
 
 // The attention item for posts the coordinator has not read.
 const UNREAD_ITEM = 'unread'
+/** The item that tells of a pause: a run paused at its end has none to tell. */
+const PAUSED_ITEM = 'paused'
 export function parse(
   dir: string,
   board: string,
@@ -1044,6 +1176,7 @@ export function parse(
     closed?: boolean
     paused?: string
     paused_by?: string
+    started_at?: unknown
     members?: Roster
     milestones?: unknown
   } & BudgetState
@@ -1135,7 +1268,7 @@ export function parse(
     // A closed run names each member's outcome; an open one its state, and its last report when the state says nothing.
     const closedDetail = status !== 'closed' || isCoordinator ? '' : lastReport ?? 'No outcome recorded'
     const openDetail = isZombie ? `still ${zombie.status} (${zombie.id})`
-      : detailOf(status, hint, isMemberPaused) || (!SAYS_NOTHING.has(status) && !isCoordinator && lastReport) || ''
+      : detailOf(status, hint, isMemberPaused, member.paused_by) || (!SAYS_NOTHING.has(status) && !isCoordinator && lastReport) || ''
     return {
       name,
       id: member.id,
@@ -1165,25 +1298,31 @@ export function parse(
 
   // `slice(-0)` is the whole list, so a limit of none is spelled out.
   const kept = limit > 0 ? posts.slice(-limit) : []
-  const cause = isClosed ? undefined : pauseCause(state)
+  // A run paused at its end waits for nothing a resume would give, so nothing on the pane calls it paused.
+  const finished = isClosed ? undefined : finishOf(report?.finished)
+  const cause = isClosed || finished ? undefined : pauseCause(state)
 
   return {
     title: clean(String(state.title ?? '')),
     dir,
     isClosed,
-    isPaused: Boolean(state.paused),
+    isPaused: Boolean(state.paused) && !finished,
+    ...(finished && { finished }),
     ...(cause ? { pauseCause: cause } : {}),
+    // Only a pause somebody made has words of a person's or the coordinator's: the others are told from their cause.
+    ...(cause === 'other' && typeof state.paused === 'string' ? { pauseReason: clean(state.paused) } : {}),
     ...(!isClosed && report?.resting === true ? { isResting: true as const } : {}),
     posts: kept,
     total: Math.max(posts.length, posts.at(-1)?.seq ?? 0),
     earlierEdges: earlierEdgesOf(posts, kept, report?.edges, report?.through),
     members,
     // Unread posts that owe the coordinator no turn are nothing to act on.
-    attention: [...(report?.items ?? []).filter(item => item.kind !== UNREAD_ITEM || report?.coordinator_wake !== null), ...zombieAttention],
+    attention: [...(report?.items ?? []).filter(item => (item.kind !== UNREAD_ITEM || report?.coordinator_wake !== null) && !(finished && item.kind === PAUSED_ITEM)), ...zombieAttention],
     budget: budgetOf(state),
     ...(budgetBound(state) > budgetOf(state) ? { budgetEnvelope: budgetBound(state) } : {}),
     tokens: Object.fromEntries(entriesOf(state.usage?.tokens).map(([actor, count]) => [actor, positive(count)])),
     check: checkOf(report?.check),
+    ...standingOfTask(state, report, posts, roster),
     gates: isClosed || !Array.isArray(report?.gates) ? [] : report.gates.filter(isRecord).flatMap(g =>
       typeof g.member === 'string' && typeof g.seq === 'number' && Number.isSafeInteger(g.seq) && typeof g.commit === 'string' &&
       typeof g.state === 'string' && typeof g.token === 'string'
@@ -1198,12 +1337,38 @@ export function parse(
   }
 }
 
+/** What the run's status is told from besides its members: the goals, the landing, the reports still owed and its start. */
+function standingOfTask(state: { readonly started_at?: unknown }, report: Report | undefined, posts: readonly Post[], roster: Roster): Partial<Swarm> {
+  const goals = goalsOf(report?.goals)
+  const written = Date.parse(posts[0]?.seq === 1 ? posts[0].time : '')
+  const startedAt = (seconds(state.started_at) ?? 0) * MS_PER_SECOND || written
+  const workers = entriesOf(report?.members).filter(([name]) => {
+    const member = memberNamed(roster, name)
+    return member && (member.role ?? 'worker') === 'worker' && !member.killed && member.consult !== '1'
+  })
+  return {
+    ...(goals && { goals }),
+    ...(report?.landed !== undefined && { landed: landingOf(report.landed) }),
+    ...(report?.commit_owed && { isCommitOwed: true as const }),
+    // Counted by the board over its whole journal, of the candidate on the table: the pass may be older than the posts kept here.
+    ...(report?.left_open && { coverage: postFields({ unread: report.left_open.unread, unguarded: report.left_open.unguarded }) }),
+    ...(startedAt && { startedAt }),
+    readiness: { ready: workers.filter(([, hint]) => hint.ready).length, of: workers.length },
+  }
+}
+
 /** The snapshot's `lead`, for a run an agent coordinates: none in any other, so nothing of theirs is drawn differently. */
 function leadOf(state: { policy?: Partial<Policy>; members?: Roster }, report: Report | undefined, agents: AgentInfo[]): Pick<Swarm, 'lead'> {
   if (normalizePolicy(report?.policy ?? state.policy).coordinator !== 'agent') return {}
   const entry = state.members?.coordinator
   const held = typeof entry?.held === 'number' && entry.id ? entry.held : undefined
-  return { lead: { state: standingOf(entry, findAgent(agents, entry?.id)?.status), ...(held !== undefined && { held }) } }
+  return { lead: {
+    state: standingOf(entry, findAgent(agents, entry?.id)?.status),
+    ...(held !== undefined && { held }),
+    ...(entry?.former?.length && { former: entry.former.length }),
+    ...(typeof entry?.refusal === 'string' && entry.refusal && { refusal: clean(entry.refusal) }),
+    ...(report?.landing && { isLanding: true as const }),
+  } }
 }
 
 const INACTIVE_STATUSES = new Set(['waiting', NOT_IN_SESSION, IDLE, 'not started', 'killed', 'closed'])

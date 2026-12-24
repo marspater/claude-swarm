@@ -81,9 +81,11 @@ def wakes_lead(occasion):
     if on == "accept":  # a candidate that passed and waits on the word `accept=user` keeps for the user
         return "approval" if policy.get("accept") == "user" else None
     if on == "pause":
-        return "pause" if occasion.get("paused_by") in ("budget", "milestone-budget") else None
+        return "pause" if occasion.get("paused_by") in ("budget", "milestone-budget", "pause") else None  # its coordinator pauses it for the user
     if on == "closed":
         return None if occasion.get("closed_by") == "user" or occasion.get("killed") else "closed"
+    if on == "finished":  # every report is in and nothing is left to do or to land: an audit ends here, with no candidate to say so
+        return "finished"
     if on == "revoked":  # a rollover has a successor on its way
         return "revoked" if occasion.get("why") and occasion.get("why") != ROLLOVER else None
     return None

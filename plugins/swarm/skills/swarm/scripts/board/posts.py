@@ -8,9 +8,12 @@ from collections import Counter
 from .journal import ASKS_NOTHING, COMMIT, COORDINATOR, REPORT_KINDS, VERIFICATION_FILE, is_handback
 from .roster import (
     FAMILIES, assigned, assignment_start, briefed, dependencies, family, has_pending_milestones, held, kind_of,
-    model_of, open_gaps, soft, successor, targets, team_of, writes,
+    model_of, open_gaps, open_leftovers, soft, successor, targets, team_of, writes,
 )
 from .text import NAME, body_lines, mentions, one_of, plain, unfenced
+
+ANSWERS_OPTION = "--re="
+NOT_PASSED = "NOT PASSED"
 
 BRIEF_FLAG = "--brief="
 NEEDS_FLAG = "--needs="
@@ -51,6 +54,11 @@ def idle_complete(state: dict, posts: "list[dict]", items: "list[dict]", landed)
     return True
 
 
+def newest_report(posts: "list[dict]") -> "int | None":
+    """The seq of a member's newest report or hand-back, or None. The coordinator's word on one (`confirm`) is no report."""
+    return max((post["seq"] for post in posts if post.get("agent") != COORDINATOR and (post.get("kind") in REPORT_KINDS or is_handback(post))), default=None)
+
+
 def unaddressed_gaps(members, posts):
     """The ceiling scopes still open that no coordinator post has answered since: [(name, its statement's number)].
     A member that stopped at the ceiling leaving `uncovered` items, with no successor down its `replaced_by` chain that
@@ -62,6 +70,13 @@ def unaddressed_gaps(members, posts):
         # statement-less one has no number of its own to reply to: `answer_boundary` is only the time it must come
         # after, and the post that boundary lands on may belong to another member, so a reply to that one answers that
         # member and not this gap (2026-12-20: `re=[2]` cleared @ab's gap by answering @cd).
+        kept = members[name].get("leftover")
+        if members[name].get("replaced_by"):
+            heir = members.get(successor(name, members))
+            if isinstance(heir, dict) and not heir.get("killed"):
+                continue  # a live successor holds the piece, and its own statement is judged in its turn
+        elif isinstance(kept, dict) and kept.get("seq") == seq and not open_leftovers(name, members, posts):
+            continue  # each item it left out was given to a member or accepted
         boundary = seq if seq is not None else answer_boundary(members[name], posts, name)
         answered = [post for post in posts if post.get("agent") == COORDINATOR and post["seq"] > boundary
                     and (name in post.get("to", []) or (seq is not None and seq in (post.get("re") or [])))]
@@ -258,13 +273,13 @@ def replies_in(args, posts):
     """(the posts --re=N[,N] among ARGS answers, ARGS without it)."""
     replies = []
     for arg in args:
-        if arg.startswith("--re="):
-            for part in arg[len("--re="):].split(","):
+        if arg.startswith(ANSWERS_OPTION):
+            for part in arg[len(ANSWERS_OPTION):].split(","):
                 if not re.fullmatch(r"[0-9]{1,9}", part.strip()) or not 1 <= int(part) <= len(posts):
                     sys.exit("--re takes the numbers of posts on this board that this one answers, such as --re=4,7; %r is "
                              "none. Nothing was posted" % part)
                 replies.append(int(part))
-    return list(dict.fromkeys(replies)), [arg for arg in args if not arg.startswith("--re=")]
+    return list(dict.fromkeys(replies)), [arg for arg in args if not arg.startswith(ANSWERS_OPTION)]
 
 
 def unanswered(members, posts):
@@ -351,7 +366,7 @@ def rework(state, posts):
                 latest.pop(successor(name, members), None)
         elif word == "VERIFIED":
             failed, latest = {}, {}
-        elif word == "NOT PASSED":
+        elif word == NOT_PASSED:
             for name in dict.fromkeys(successor(name, members) for name in rejected(post)):
                 # A verdict made with no candidate on the table is counted on its own.
                 if post.get("candidate") is None or latest.get(name) != post["candidate"]:
@@ -529,30 +544,72 @@ def verdict_findings(given, outcome):
     return raised, ruled
 
 
-def verdict_fields(raw):
+# The causes two workers can share: any other new finding is one worker's, and goes in a verdict that rejects it alone.
+SHARED_CAUSES = ("seam", "integration")
+
+
+def verdict_fields(raw, is_only_verdict=False):
     """The verdict action's input, a JSON object, checked for shape: {"outcome", "candidate", "rejects", "findings",
-    "rulings", "note"}. Raises ValueError with what is wrong. Whether the ids, workers and candidate are this run's is
-    the caller's to check, under the lock."""
+    "rulings", "unread", "unguarded", "note"}. Raises ValueError with what is wrong. Whether the ids, workers and candidate are this run's is
+    the caller's to check, under the lock. IS_ONLY_VERDICT: the run retires its verifier after this one, so all it found goes in it."""
     try:
         given = json.loads(raw)
     except ValueError:
         raise ValueError("a verdict is a JSON object") from None
     if not isinstance(given, dict):
         raise ValueError("a verdict is a JSON object")
-    extra = set(given) - {"outcome", "candidate", "rejects", "findings", "rulings", "note"}
+    extra = set(given) - {"outcome", "candidate", "rejects", "findings", "rulings", "unread", "unguarded", "note"}
     if extra:
-        raise ValueError("a verdict takes outcome, candidate, rejects, findings, rulings and note, not %s" % ", ".join(sorted(extra)))
+        raise ValueError("a verdict takes outcome, candidate, rejects, findings, rulings, unread, unguarded and note, not %s" % ", ".join(sorted(extra)))
     outcome = one_of(given.get("outcome"), tuple(OUTCOMES), "outcome")
     candidate = given.get("candidate")
     if candidate is not None and (not isinstance(candidate, str) or not re.fullmatch(r"[\w.-]{1,100}", candidate)):
         raise ValueError("candidate is the id `prepare` printed")
     rejects = verdict_rejects(given, outcome)
     raised, ruled = verdict_findings(given, outcome)
+    # Each worker a fail rejects must answer every new finding in it. Seen live: five went to three workers, and two could not report.
+    own = next((entry["cause"] for entry in raised if "id" not in entry and entry["cause"] not in SHARED_CAUSES), None)
+    if own and len(rejects) > 1 and not is_only_verdict:
+        raise ValueError("a new %s finding is one worker's, and this fail rejects %s: only a seam or integration finding goes to "
+                         "several. Give each other finding in a verdict of its own, which rejects its owner alone"
+                         % (own, " and ".join("@" + name for name in rejects)))
     note = given.get("note", "")
     if not isinstance(note, str):
         raise ValueError("note is text")
     return {"outcome": outcome, "candidate": candidate, "rejects": rejects, "raised": raised, "ruled": ruled,
-            "note": plain(note.strip(), "note", NOTE_MAX)}
+            **{field: coverage_given(field, given.get(field)) for field in COVERAGE}, "note": plain(note.strip(), "note", NOTE_MAX)}
+
+
+# What a verdict says its verifier could not vouch for, by field: what each lists, for a refusal, and how a note says it.
+COVERAGE = {
+    "unread": ('what you did not read, such as ["tests"], or [] when you read all of it', "its verifier did not read"),
+    "unguarded": ('each fix whose new test you did not confirm reaches the changed code, such as ["retry: the test calls the helper '
+                  'itself"], or [] when every one does', "no test was confirmed to guard"),
+}
+# What one such list may hold: so many entries, each so long.
+COVERAGE_MAX, COVERAGE_CHARS = 20, 200
+
+
+def coverage_given(field, value):
+    """A verdict's list FIELD (`COVERAGE`), [] for nothing, None when the verdict does not say."""
+    if value is None:
+        return None
+    if (not isinstance(value, list) or len(value) > COVERAGE_MAX
+            or not all(isinstance(one, str) and one.strip() and len(one) <= COVERAGE_CHARS for one in value)):
+        raise ValueError("%s is a list of %s: at most %d entries of %d characters" % (field, COVERAGE[field][0], COVERAGE_MAX, COVERAGE_CHARS))
+    return [plain(" ".join(one.split()), field, COVERAGE_CHARS) for one in value]
+
+
+def pass_coverage(posts, candidate):
+    """What the newest pass of CANDIDATE lists under each field of COVERAGE: a pass with partial coverage when any does."""
+    last = next((post for post in reversed(posts) if post.get("outcome") == "pass" and post.get("candidate") == candidate), {})
+    return {field: last.get(field) or [] for field in COVERAGE}
+
+
+def coverage_note(posts, candidate):
+    """The line that tells whoever accepts CANDIDATE that its pass is partial in coverage, or ''."""
+    said = ["%s %s" % (COVERAGE[field][1], "; ".join(left)) for field, left in pass_coverage(posts, candidate).items() if left]
+    return "note: candidate %s passed with partial coverage: %s" % (candidate, ". Also, ".join(said)) if said else ""
 
 
 def verdict_text(given, candidate, line=""):
@@ -560,6 +617,10 @@ def verdict_text(given, candidate, line=""):
     a bullet with its id, each ruling on a line of its own, then the note. LINE follows a pass's candidate id."""
     head = " ".join("@" + name for name in given["rejects"]) or "@" + COORDINATOR
     lines = [" ".join(part for part in (head, OUTCOMES[given["outcome"]], candidate, line) if part)]
+    if given.get("unread"):  # a verdict the board itself writes names none
+        lines.append("%s: %s" % ("Partial coverage, not read" if given["outcome"] == "pass" else "Not read", "; ".join(given["unread"])))
+    if given.get("unguarded"):
+        lines.append("Not confirmed guarded by a test: %s" % "; ".join(given["unguarded"]))
     for entry in given["raised"]:
         body = entry["evidence"].replace("\n", "\n  ")
         lines.append("- %s%s%s" % (entry["id"] + ": " if "id" in entry else "", body,
@@ -619,8 +680,8 @@ def ledger(state, posts):
             continue
         rulings = post.get("rulings", {})
         # A replaced worker's findings are its successor's: the defects are still in the work it took over.
-        names = [successor(name, members) for name in rejected(post)] if word == "NOT PASSED" else []
-        if not names and word == "NOT PASSED":
+        names = [successor(name, members) for name in rejected(post)] if word == NOT_PASSED else []
+        if not names and word == NOT_PASSED:
             continue  # a verdict on a candidate since replaced reviewed none of the standing work: it rules on nothing
         if not names:  # any other post of a verifier's can close an id, and nothing more
             for name, ruling in rulings.items():
@@ -732,7 +793,10 @@ def edges(posts):
 
 def show(post):
     head = "#%d %s @%s -> %s" % (post["seq"], post["time"][11:19], post["agent"], " ".join("@" + t for t in post["to"]) or "-")
-    return head + "\n" + "\n".join("  " + line for line in body_lines(post["text"])) + "\n"
+    left = post["uncovered"] if isinstance(post.get("uncovered"), list) else []
+    # Numbered as `confirm` counts them, so one call settles them.
+    listed = ["Left uncovered:"] + ["%d. %s" % (at, " ".join(str(one).split())) for at, one in enumerate(left, 1)] if left else []
+    return head + "\n" + "\n".join("  " + line for line in [*body_lines(post["text"]), *listed]) + "\n"
 
 
 def report_label(seq: "int | None") -> str:

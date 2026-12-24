@@ -2,6 +2,8 @@
 import os
 import subprocess
 
+RUN_CLOSED = "the run is closed"
+HEAD_COMMIT = "HEAD^{commit}"
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))  # the folder of board.py and verify.py
 GIT_ENV_STRIP = {
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",

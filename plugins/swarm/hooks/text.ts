@@ -504,6 +504,7 @@ const ATTENTION_VIEWS = {
   paused: { label: 'PAUSED', say: () => 'The run is paused.' },
   unread: { label: 'UNREAD BY COORDINATOR', say: (_, seq) => `The coordinator has not read the posts addressed to it, from #${seq} on.` },
   review: { label: 'FINDING TO REVIEW', say: who => `${who} reported a finding. The coordinator reviews its evidence before anyone acts on it.` },
+  uncovered: { label: 'LEFT UNCOVERED', say: who => `${who}'s confirmed report left parts uncovered. The coordinator gives each to a member or records why it stays uncovered.` },
   rework: { label: 'REWORK', say: who => `${who} has failed verification several times in a row.` },
   dispute: { label: 'DISPUTE', say: who => `${who} disputes a finding the verifier keeps open. The coordinator settles it.` },
   spend: { label: 'HIGH SPEND', say: who => `${who} has used a large share of the run's tokens.` },
@@ -525,7 +526,7 @@ const ATTENTION_VIEWS = {
   'retired-running': { label: 'RETIRED BUT RUNNING', say: who => `${who} was retired, but its agent still runs.` },
   // A run with a leader and a coordinator (`coordinator=agent`): what waits for the person, or tells them who has the run.
   'lead-accept': { label: 'READY FOR YOU', say: () => 'The work is verified and waits for your approval. Type /swarm-approve accept.' },
-  'lead-close': { label: 'READY TO CLOSE', say: () => 'The last work landed. Type /swarm-approve close to end the run, or ask for more in the chat.' },
+  'lead-close': { label: 'READY TO CLOSE', say: () => 'The work is over. Type /swarm-approve close to end the run, or ask for more in the chat.' },
   'lead-question': { label: 'QUESTION FOR YOU', say: who => `${who} asked the leader a question. Open the post to read it, then answer in the chat.` },
   'lead-complete': { label: 'RUN COMPLETE', say: () => 'The run is complete. The leader reports the result in the chat.' },
   'lead-unreachable': { label: 'COORDINATOR LOST', say: () => 'The coordinator could not be reached. The leader has the run again.' },
@@ -545,6 +546,7 @@ export const formatAttentionKind = (kind: string): string =>
 export function attentionSentence(item: Readonly<AttentionItem>, pause?: string): string {
   const view = attentionView(item.kind)
   if (!view) return item.text
+  if (item.paused_by === 'advisor') return `@${item.member} passed the run's limit on advisor calls and is paused. Name a higher limit in the chat, or ask to lift it.`
   const said = view.say(`@${item.member}`, item.seq)
   return item.kind === 'paused' && pause ? `${said} ${pause}` : said
 }

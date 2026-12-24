@@ -5,7 +5,7 @@ import { gate, OWNED, owning, posts, settle, toolCall, type Draft } from './regi
 // the team, every peek ends with the `next:` line board.py's attention block ends with, and COMPACT stands in for the
 // session's own compaction call.
 function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; window?: number; messages?: () => number | undefined; grown?: () => number; quiet?: boolean; agents?: string; compact?: () => void; usageHold?: () => Promise<void> | undefined } = {}) {
-  const state: { title: string; closed?: boolean; policy?: { compact_at?: string; coordinator?: 'agent' | 'session' }; members: {
+  const state: { title: string; guide?: string; closed?: boolean; policy?: { compact_at?: string; coordinator?: 'agent' | 'session' }; members: {
     coordinator: { role: string; last_read_seq: number }
     inv1: { role: string; profile: string; id: string; last_read_seq: number }
   } } = { title: 'Diet swarm', members: {
@@ -17,7 +17,7 @@ function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; w
   // finds none, as on disk. The long-conversation note reads that run's own policy, not the parent's.
   const { seen, answer, board } = owning(on, {
     board: () => posts(...list), roster: () => JSON.stringify(state), exists: path => path.endsWith('/current'),
-    read: path => path.endsWith('/current') ? 'diet' : path === '/project/.swarm/members.json' ? '' : undefined,
+    read: path => path.endsWith('/current') ? 'diet' : path === '/project/.swarm/members.json' ? '' : path.endsWith('/references/leading.md') ? state.guide : undefined,
   })
   const usage = { tokens: options.tokens ?? 10_000 }
   // A read the test holds answers once it lets go: the run can change hands while a host call is in flight.
@@ -252,6 +252,11 @@ test('a run made with a coordinator agent tells its maker to lead it, and one ke
   const led = (await init()).context?.join(' ') ?? ''
   expect(led).toContain('You lead it: Read ')
   expect(led).toContain('/skills/swarm/references/leading.md now')
+  // Its guide comes with the note where the hooks can read it, and once: a conversation that holds it is not sent it again.
+  run.state.guide = '# Leading a run\n\nIts text.'
+  expect((await init()).context?.join(' ')).toContain('You lead it by its guide, leading.md, post the charter')
+  run.state.guide = 'A second copy.'
+  expect((await init()).context?.join(' ')).not.toContain('A second copy.')
   expect(led).not.toContain('already holds about')
   run.state.policy = { coordinator: 'session' }
   expect((await init()).context?.join(' ')).not.toContain('You lead it')
@@ -386,6 +391,36 @@ test('a conversation compacted once is compacted again only when it has grown 60
   await run.turn([171_000])
   expect(run.owed().slice(1)).toEqual([{ stage: 'owed', held: 171_000, least: 100_000, floor: 110_000 }])
   expect(run.done()).toBe(2)
+})
+
+test('a compaction Swarm did not ask for is logged as the host\'s, and its own as its own', async ($, on) => {
+  const run = await floorRun($, on)
+  const hosted = () => run.stages.filter(one => one.stage === 'host')
+  await run.turn([120_000])
+  expect([run.done(), hosted().length]).toEqual([1, 0])
+  // Seen live: the user's /compact, 196k to 119k, in a run whose report said the conversation was never compacted.
+  await run.compact({ trigger: 'manual' })
+  await run.clock.advance(1)
+  expect(hosted()).toEqual([{ stage: 'host', trigger: 'manual' }])
+  await run.compact({ trigger: 'auto' })
+  await run.compact({ trigger: 'precompute' })  // prepared, and nothing replaced yet
+  await run.compact({ trigger: 'manual', agentId: 'inv1-1' })  // a member's own conversation
+  await run.clock.advance(1)
+  expect(hosted().map(one => (one as { trigger?: string }).trigger)).toEqual(['manual', 'auto'])
+})
+
+test('the event of the compaction Swarm itself asked the session for is not logged as the host\'s', async ($, on) => {
+  const run = await floorRun($, on, { direct: true })
+  run.host.during = () => run.compact({ trigger: 'plugin' })
+  await run.turn([120_000])
+  expect(run.stages.map(one => one.stage).filter(stage => stage === 'done' || stage === 'host')).toEqual(['done'])
+})
+
+test('a compaction the host skipped is not logged as one', async ($, on) => {
+  const run = await floorRun($, on, { skip: 'too short' })
+  await run.compact({ trigger: 'manual' })
+  await run.clock.advance(1)
+  expect(run.stages.filter(one => one.stage === 'host')).toEqual([])
 })
 
 test('a compaction the session\'s own call makes has the next step measure the floor', async ($, on) => {

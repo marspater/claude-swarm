@@ -1,11 +1,15 @@
 """A run folder's files and locks: the journal of posts, the debug log, the raw roster and the saved runs."""
 import contextlib
+import datetime
 import fcntl  # ponytail: POSIX only; swap in msvcrt.locking if Windows support is needed
 import json
 import os
 import re
 import sys
 import time
+
+ROSTER_FILE = "members.json"
+STAMP = "%Y-%m-%dT%H:%M:%S%z"  # how the board writes a time
 
 COORDINATOR = "coordinator"
 LEAD = "lead"  # the user's conversation in a run whose coordinator is an agent: no member, it posts, is asked and spends
@@ -22,12 +26,19 @@ UNLOGGED = {"tail", "wake", "show", "status", "plan", "attention", "account", "e
 UNLOGGED_ARGS = {"bind", "adopt", "claim", "unclaim", "woke", "rearm", "started", "revoke", "handing"}
 
 
+def stamp_of(text):
+    """A post's or event's time as seconds, or None when it is no such time."""
+    with contextlib.suppress(ValueError, TypeError):
+        return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%S%z").timestamp()
+    return None
+
+
 def event(d, kind, /, **fields):
     """One line of the run's debug log: what happened and when, for whoever reads a run afterwards (`export` prints
     it as the summary's timeline). Appended whole, under no lock, and never the reason a command fails."""
     try:
-        if os.path.isfile(os.path.join(d, "members.json")):
-            line = json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "kind": kind, **fields})
+        if os.path.isfile(os.path.join(d, ROSTER_FILE)):
+            line = json.dumps({"time": time.strftime(STAMP), "kind": kind, **fields})
             with open(os.path.join(d, EVENTS_FILE), "a", encoding="utf-8") as f:
                 # On a line of its own even after a write a crash cut short: a blank line is skipped by the reader.
                 f.write("\n" + line + "\n")
@@ -125,7 +136,7 @@ REPORT_KINDS = frozenset(("finding", "ready", "revise"))
 
 
 def load_state(d):
-    with open(os.path.join(d, "members.json"), encoding="utf-8") as f:
+    with open(os.path.join(d, ROSTER_FILE), encoding="utf-8") as f:
         state = json.load(f)
     members = state.get("members") if isinstance(state, dict) else None
     if not isinstance(members, dict) or COORDINATOR not in members or not isinstance(state.get("title"), str):
@@ -182,7 +193,7 @@ def append_post(d, post):
 def run_file(d, name):
     """NAME inside run folder D, which must be a folder holding a run: refuse anything that would walk out of it."""
     folder = os.path.realpath(d)
-    if not os.path.isfile(os.path.join(folder, "members.json")):
+    if not os.path.isfile(os.path.join(folder, ROSTER_FILE)):
         raise OSError("not a run folder")
     path = os.path.join(folder, name)
     if not path.startswith(folder + os.sep) or os.path.dirname(path) != folder:

@@ -20,7 +20,7 @@ export const COORDINATOR_READ = /\bread\s+(?:["']?--[a-z-]+(?:=[^\s"']+)?["']?\s
 export const wakeMessage = (seq: number) => `Swarm board: call the board tool with action read for mentions through #${seq}.`
 export const wakeSequence = (text: string) => {
   const n = Number(/^Swarm board: call the board tool with action read for mentions through #(\d+)\.$/.exec(text.trim())?.[1])
-  return Number.isSafeInteger(n) && n >= 1 ? n : NaN
+  return Number.isSafeInteger(n) && n >= 1 ? n : Number.NaN
 }
 /** The run folders a member's prompt names: its board command carries the one it belongs to. */
 export const runsNamed = (prompt: string) => {
@@ -41,6 +41,8 @@ export const runsNamed = (prompt: string) => {
  */
 export type Statement = {
   text: string; piped: boolean; next: '&&' | '||' | ';' | ';;' | ';&' | '|' | '&' | ''; inner?: string[]; plain?: string; unread?: true
+  /** A newline ends it and the line it is on: a bash that gives up on a failed assignment goes on from there. */
+  endsLine?: true
   /** The bodies of the heredocs it reads, which a shell reading its input runs as its script. */
   docs?: string[]
   /** Whether a heredoc body it reads is unquoted and holds a `$` or backquote the shell expands. */
@@ -686,6 +688,7 @@ function statementsOf(command: string): Statement[] {
     const isBackground = ch === '&' && !isAnd && command[i + 1] !== '>' && command[i - 1] !== '>' && command[i - 1] !== '<'
     if (ch === ';' || ch === '\n' || isAnd || isOr || isPipe || isBackground) {
       push(i, isPipe, isAnd ? '&&' : isOr ? '||' : isPipe ? '|' : isBackground ? '&' : ';')
+      if (ch === '\n') segments.at(-1)!.endsLine = true
       if (isAnd || isOr || (isPipe && command[i + 1] === '&')) i++
       start = i + 1
       if (ch === '\n' && pendingHeredocs.length > 0) {
@@ -712,7 +715,13 @@ function statementsOf(command: string): Statement[] {
   }
   if (quote !== undefined || braceQuotes.length > 0) unread = true
   push(command.length, false, '')
-  return segments.map(s => ({ ...s, text: s.text.trim(), ...(s.plain === undefined ? {} : { plain: s.plain.trim() }) })).filter(s => s.text)
+  const read = segments.map(s => ({ ...s, text: s.text.trim(), ...(s.plain === undefined ? {} : { plain: s.plain.trim() }) }))
+  // The newline after `a;` ends a statement with no text: the line it closes is `a`'s.
+  return read.filter((s, at) => {
+    const before = read[at - 1]
+    if (!s.text && s.endsLine && before?.next === ';') before.endsLine = true
+    return s.text
+  })
 }
 
 // One word of a case pattern, and a pattern with its optional `(`, its alternatives and its `)`: what a case arm's command follows.
@@ -915,7 +924,8 @@ export function boardCalls(command: string): ParsedBoardCall[] {
         pythonRuns(words.slice(first + 1), 'board.py', '', true) !== 'script') continue
     // The run folder and the action are read as the shell hands them to python: one decoder for every quoting. The word
     // is kept as typed beside the folder it decodes to, so a quoted `[work]` is a name and a bare one is a glob.
-    const typedDir = match[1] !== undefined ? `"${match[1]}"` : match[2] !== undefined ? `'${match[2]}'` : match[3] ?? ''
+    const notDoubled = match[2] === undefined ? match[3] ?? '' : `'${match[2]}'`
+    const typedDir = match[1] === undefined ? notDoubled : `"${match[1]}"`
     const dir = (shellWords(typedDir)[0] ?? '').replace(TRAILING_SLASHES, '')
     const action = (match[4] ?? match[5] ?? match[6])!
     // From the action's name on, without a quote that closed it.
@@ -960,10 +970,16 @@ function verifyAction(text: string): string[] {
   return action ? [action] : []
 }
 
+// What a turn records for the board's `goals` when it only lists them.
+const GOALS_READ = 'goals-read'
+/** CALL as a coordinator turn records it. `goals` changes something only with an `ID=LABEL`, `done=` or `open=` (tests/parity.json `goals_calls`). */
+export const boardTurnCall = ({ action, rest }: Pick<ParsedBoardCall, 'action' | 'rest'>): string =>
+  `board ${action === 'goals' && !rest.includes('=') ? GOALS_READ : action}`
+
 /** The board and verify actions a successful shell line ran, named as a coordinator turn records them (`board read`, `verify accept`). Only a statement
  * that runs the script counts, by the rule of `ranStatements`; one that reads or copies it does not. */
 export function turnCalls(command: string): string[] {
-  return ranStatements(command).flatMap(text => [...boardCalls(text).map(call => `board ${call.action}`), ...verifyAction(text).map(action => `verify ${action}`)])
+  return ranStatements(command).flatMap(text => [...boardCalls(text).map(boardTurnCall), ...verifyAction(text).map(action => `verify ${action}`)])
 }
 
 /** The commands inside a command's substitutions, at any depth: what `R=$(…)` runs and keeps out of the tool result. */
@@ -1187,7 +1203,7 @@ export function shellLaunch(args: readonly string[], shell = 'sh'): { code?: str
       continue
     }
     for (const option of word.slice(1)) {
-      if (codeOptions.includes(`-${option}`) && word[0] === '-') isCode = true
+      if (codeOptions.includes(`-${option}`) && word.startsWith('-')) isCode = true
       else if (option === 's') isStdin = true
       else if (option === 'o' || option === 'O') i++
     }

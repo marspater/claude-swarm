@@ -7,7 +7,7 @@ from common import atomic_write
 
 from .budget import budget_usage, cold_wake, member_budget, used_by
 from .candidate import table_of
-from .journal import COMMIT, COORDINATOR, append_post, event, events_of, is_handback
+from .journal import STAMP, COMMIT, COORDINATOR, append_post, event, events_of, is_handback
 from .lease import FILED
 from .posts import ledger, readiness, rejected, unmet
 from .roster import assigned, briefed, cap, kind_of, member_generation, newest_statement, policy_of, writes
@@ -51,8 +51,8 @@ def handover_verified(candidate_obj, name, revision):
 
 
 def handover_remaining(member, posts, name):
-    """The uncovered list of NAME's newest READY, or None."""
-    mine_ready = [p for p in assigned(member, posts) if p.get("agent") == name and p.get("kind") == "ready"]
+    """The uncovered list of NAME's newest READY or FINDING, or None."""
+    mine_ready = [p for p in assigned(member, posts) if p.get("agent") == name and p.get("kind") in ("ready", "finding")]
     newest = mine_ready[-1] if mine_ready else None
     return list(newest["uncovered"]) if newest and isinstance(newest.get("uncovered"), list) else None
 
@@ -157,7 +157,7 @@ def write_handover(d, state, posts, name, reason, successor=None, ready=None, *,
         raise ValueError("coordinator handover is only valid for a milestone or its own restart")
     member = members[name]
     n = (member.get("handover") if type(member.get("handover")) is int else 0) + 1
-    written_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    written_at = time.strftime(STAMP)
     revision, revision_from, ready_seq = handover_revision(state, posts, name, ready, extra)
     candidate_obj = table_of(d)
     candidate_id = candidate_obj.get("candidate") if isinstance(candidate_obj, dict) else None
@@ -300,7 +300,7 @@ def milestone_post(posts, cur, nxt, landed, rec_rel):
         "seq": len(posts) + 1,
         "agent": COORDINATOR,
         "text": text,
-        "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "time": time.strftime(STAMP),
         "to": [COORDINATOR],
         "ask": False,
         "milestone": {

@@ -36,6 +36,20 @@ def candidate_stands(table: "dict | None", ready: dict) -> bool:
                     for name, seen in table["inputs"].items()))
 
 
+def landing_candidate(table: "dict | None", ready: dict, posts: "list[dict]") -> "str | None":
+    """The candidate on the way to landing: it stands, its checks run or are green, and no verdict went against it. Its
+    checks, its verdict or its accept is what the run waits for then. None for any other, a partial one among them: it is
+    never accepted."""
+    if not isinstance(table, dict) or table.get("partial") or not candidate_stands(table, ready):
+        return None
+    check = check_of(table)
+    if check and check.get("state") not in (*LIVE_CHECK, GATE_PASSED):
+        return None
+    name = table.get("candidate")
+    judged = next((post["outcome"] for post in reversed(posts) if post.get("outcome") and post.get("candidate") == name), "pass")
+    return name if judged == "pass" else None
+
+
 # verify.py's refusal while another verification action holds the checkout, and how long a waiter waits it out.
 BUSY = "another verification action is already running"
 
@@ -364,6 +378,20 @@ def changes_by_worker(d, table, posts):
     return owners
 
 
+# A test file, by a folder or a name every common runner uses: "tests/a.py", "src/__tests__/a.ts", "test_a.py", "a.test.ts",
+# "a_test.go", "FooTests.swift". Not "latest.py", "contest/a.py" or "src/testing.ts".
+TEST_FILE = re.compile(r"(?:^|/)(?:[Tt]ests?|__tests__|[Ss]pecs?)/|(?:^|/)test_[^/]*$|[._-](?:tests?|spec)\.[^/.]+$|(?:Tests?|Spec)\.[^/.]+$")
+
+
+def changed_tests(d, table):
+    """The test files candidate TABLE changes, sorted; none where Git cannot say (no repository)."""
+    import verify  # late: verify.py imports this module
+    try:
+        return [path for path in verify.changed_names(os.path.dirname(os.path.dirname(os.path.abspath(d))), table) if TEST_FILE.search(path)]
+    except ValueError:
+        return []
+
+
 def route_of(d, table, failing, posts):
     """(owner or None, why, the named files the owners changed) for a code failure. Fails closed: whatever cannot be
     read sends it to the coordinator."""
@@ -438,7 +466,10 @@ def check_view(d, state):
     if not check:
         return None
     view = {key: check.get(key) for key in ("token", "state", "queued", "started", "finished", "reason", "tries")}
-    return {"candidate": table.get("candidate"), **view, "class": failing_class(check)}
+    running = running_record(d) if check.get("state") == "running" else {}
+    # Which of the checks runs now, as verify.py marks it beside the process: none once another run's mark is left.
+    step = running.get("step") if running.get("token") == check.get("token") else None
+    return {"candidate": table.get("candidate"), **view, "class": failing_class(check), "step": step}
 
 
 def paths_said(found):

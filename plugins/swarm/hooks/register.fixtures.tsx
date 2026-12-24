@@ -72,7 +72,7 @@ export const ROSTER = JSON.stringify({
 export const OWNED = '/project/.swarm/demo-20261116-101010'
 export type On = Parameters<Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>>[1]
 export function owning(on: On, files: { board: () => string; roster: () => string; session?: () => string; cwd?: () => string; root?: () => string; read?: (path: string) => string | undefined; hold?: (path: string) => Promise<void> | undefined; end?: () => Promise<void>; submit?: () => Promise<void> | undefined; exists?: boolean | ((path: string) => boolean) }) {
-  const seen = { commands: [] as string[], prompts: [] as string[], toasts: [] as string[], isDeaf: false, isDropped: false, restore: '' }
+  const seen = { commands: [] as string[], prompts: [] as string[], contexts: [] as (readonly string[])[], toasts: [] as string[], isDeaf: false, isDropped: false, restore: '' }
   on('command.register', () => ({ value: { command: 'swarm-board' } }))
   on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -102,6 +102,7 @@ export function owning(on: On, files: { board: () => string; roster: () => strin
   })
   on('prompt.submit', async (_, e) => {
     seen.prompts.push(e.text)
+    seen.contexts.push(e.context ?? [])
     // A prompt the test holds is answered once it lets go, deaf or not as the test says by then.
     await files.submit?.()
     if (seen.isDeaf) throw new Error('no prompt is taken')
@@ -728,7 +729,10 @@ export async function drivenRun($: Engine, on: On, files: {
 export const ROSTER_STATE = JSON.parse(ROSTER) as Record<string, unknown>
 
 /** An open run made with `coordinator=agent`, its conversation bound to it: @parser (a1) and @lexer (a2) work. The board keeps the lease as `board/lease.py` does. */
-export async function ledRun($: Engine, on: On, entry: Record<string, unknown> = { id: 'c1' }, more: Record<string, unknown> = {},
+/** The leader's guide as these tests hold it. */
+export const LEAD_GUIDE = '# Leading a run\n\nIts text.'
+const HELD_BY_C1: Record<string, unknown> = { id: 'c1' }
+export async function ledRun($: Engine, on: On, entry = HELD_BY_C1, more: Record<string, unknown> = {},
   printed: () => unknown = () => ({ stdout: '' })) {
   const state: { members: Record<string, Record<string, unknown>> } & Record<string, unknown> = {
     title: 'Led swarm', policy: { coordinator: 'agent' }, limits: { budget: '3000000' }, usage: { tokens: { coordinator: 1000 } },
@@ -745,22 +749,24 @@ export async function ledRun($: Engine, on: On, entry: Record<string, unknown> =
     { id: 'a1', description: '@parser: parser', type: 'swarm:worker', status: 'running' },
     { id: 'a2', description: '@lexer: lexer', type: 'swarm:worker', status: 'running' },
   ]
-  const engine = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state) })
+  const engine = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state), read: path => path.endsWith('/references/leading.md') ? LEAD_GUIDE : undefined })
   const ran: string[] = []
   const stopped: string[] = []
   const isRefusing = { started: false }
   // Messages to agents, in the order they and the board's commands and the prompts came. `isLost`: the host delivers none.
   const sends: { to: unknown; text: string; after: string | undefined }[] = []
-  // `promptsAtRevoke`: how many prompts this conversation had when the role was taken back.
-  const reach = { isLost: false, promptsAtRevoke: -1 }
+  // `during`: what happens before the host answers a send, as the turn it starts does. `promptsAtRevoke`: how many prompts this conversation had when the role was taken back.
+  // `refusal`: why the board refuses each post. `printed`: what it prints for one it takes.
+  const reach: { isLost: boolean; promptsAtRevoke: number; during?: () => Promise<void>; refusal?: string; printed?: string; isReadFailing?: boolean } = { isLost: false, promptsAtRevoke: -1 }
   // What the board's attention report adds to its empty one.
   const report: Record<string, unknown> = {}
   // What a peek prints: the unread page, or nothing to carry.
   const page = { text: '' }
   // The board commands that ran, without the debug log's lines.
   const board = () => engine.seen.commands.filter(command => !/^(?:event|attention|account|agent-run) /.test(command))
-  on('session.send', (_, e) => {
+  on('session.send', async (_, e) => {
     sends.push({ to: e.to, text: e.text, after: engine.seen.commands.findLast(command => command.startsWith('claim')) })
+    await reach.during?.()
     return reach.isLost ? { isDelivered: false, reason: 'gone' } : { isDelivered: true }
   })
   on('process.run', async (_, e) => {
@@ -774,7 +780,8 @@ export async function ledRun($: Engine, on: On, entry: Record<string, unknown> =
       lease.wake_claim = { token: 'c'.repeat(32), seq: Number(args[2]), attempts: (claim?.attempts ?? 0) + 1, until: at + 15 }
       return engine.answer('c'.repeat(32))
     }
-    if (action === 'woke') {
+    if (action === 'claim') return engine.answer('c'.repeat(32))
+    if (action === 'woke' && claim) {
       delete lease.wake_claim
       lease.told = { seq: Number(args[1]), at, times: ((lease.told as { times: number } | undefined)?.times ?? 0) + 1 }
     }
@@ -785,6 +792,8 @@ export async function ledRun($: Engine, on: On, entry: Record<string, unknown> =
       lease.last_read_seq = Number(through.slice('--through='.length))
       delete lease.told
     }
+    if (action === 'post' && reach.refusal) return { value: { exitCode: 1, stdout: '', stderr: reach.refusal, isStdoutTruncated: false, isStderrTruncated: false } }
+    if (action === 'post' && reach.printed) return engine.answer(reach.printed)
     if (action === 'attention') return engine.answer(JSON.stringify({ items: [], members: {}, ...report }))
     if (action === 'agent-run') return engine.answer(`${OWNED}\n`)
     if (action === 'account') return engine.answer(JSON.stringify({ title: 'Led swarm', total: 1000, budget: 3_000_000, paused: false }))
@@ -795,12 +804,13 @@ export async function ledRun($: Engine, on: On, entry: Record<string, unknown> =
       delete lease.held
       lease.id = args[1]
     }
+    if (action === 'started' && args[0] !== 'coordinator' && state.members[args[0]!]) state.members[args[0]!]!.id = args[1]
     if (action === 'handing') lease.handing = 'asked'
     if (action === 'handover' && args[0] === 'coordinator') {
       lease.handing = 'filed'
       return engine.answer(`${OWNED}/handovers/coordinator-1.json`)
     }
-    if (action === 'revoke' && lease.id !== args[0]) lease.revoked = args[1]
+    if (action === 'revoke' && lease.id !== args[0]) Object.assign(lease, { revoked: args[1], refusal: args[2] })
     if (action === 'revoke' && lease.id === args[0]) {
       reach.promptsAtRevoke = engine.seen.prompts.length
       delete lease.id
@@ -815,7 +825,7 @@ export async function ledRun($: Engine, on: On, entry: Record<string, unknown> =
   on('tool.call', (_, e) => {
     if (e.tool === 'TaskStop') stopped.push(String((e as { task_id?: unknown }).task_id))
     else ran.push(e.tool)
-    return { result: printed() }
+    return { result: printed(), ...(e.tool === 'Read' && reach.isReadFailing && { isError: true }) }
   })
   const clock = mock.clock(on)
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })

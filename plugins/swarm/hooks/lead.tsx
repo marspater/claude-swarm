@@ -1,15 +1,14 @@
-// The leader and the coordinator of a run with `coordinator=agent`: their words, their two cards and the header's line on
-// who has the run. Everything is drawn from props; a run with `coordinator=session` gets null from every component here.
+// The leader and the coordinator of a run with `coordinator=agent`: their words and their two cards. Everything is drawn from props; a run with `coordinator=session` gets null from every component here.
 import type { EngineInterface } from 'claude-code'
 
-import type { CoordinatorStanding, MemberStatus, ReturnReason } from '../types'
+import type { CoordinatorStanding, MemberStatus } from '../types'
 import { MEMBER_BEE_PX, memberBee, terminalStatusGlyph } from './hive'
-import { HOLDER_MARK_PX, holderMark, memberAccents, progressBar, semanticIcon, statusDot, statusInk, successionMark, type HolderSpot, type SemanticIconKind } from './palette'
+import { memberAccents, progressBar, semanticIcon, statusDot, statusInk, successionMark, type HolderSpot, type SemanticIconKind } from './palette'
 import { compact } from './text'
 import { imageSlot, slotFloors, type AnyRenderEvent, type HUES } from './view'
 
 export type CoordinatorMode = 'session' | 'agent'
-export type { ReturnReason }
+export type { ReturnReason } from '../types'
 /** Where the coordinator stands: the pane snapshot's own type, so the cards and the roster's reader cannot drift apart. */
 export type CoordinatorState = CoordinatorStanding
 export type RunStage = 'open' | 'paused' | 'closed'
@@ -17,9 +16,10 @@ export type RunStage = 'open' | 'paused' | 'closed'
 export type LeadWait = keyof typeof WAIT_WORDS
 /**
  * The context the coordinator holds now (its last step's, not its spend) and the figure it restarts at. The card says it
- * hands over next once HELD is RESTART_AT or more: the hooks' own rule must be that comparison, or the words are false.
+ * hands over next once HELD is RESTART_AT or more, and once the candidate is settled while one is about to land: the
+ * hooks' own rule must be that comparison, or the words are false.
  */
-export interface ContextRoom { readonly held?: number; readonly restartAt: number }
+export interface ContextRoom { readonly held?: number; readonly restartAt: number; readonly isLanding?: boolean }
 
 /** A value the pane saw change: what it was, and when. With no SINCE it is as it was first seen, and nothing moves. */
 export interface Seen<TValue> { readonly value: TValue; readonly from?: TValue; readonly since?: number }
@@ -35,118 +35,101 @@ const sinceOf = (seen: Seen<unknown> | undefined, now: number): number | undefin
 
 type Drawing = ReturnType<typeof imageSlot>
 type CardHue = (typeof HUES)[number] | 'subtle'
-/** What a phase says and shows. HEADER is given the leader's name, which says whose conversation it is. */
+/** What a phase says and shows. */
 interface PhaseView {
   readonly holder: HolderSpot
   readonly word: string
   readonly status: MemberStatus | 'paused'
   readonly icon: SemanticIconKind
   readonly detail: string
-  readonly header: (leader: string) => string
 }
 
-/** Every state of the coordinator in the person's words: the row's status word, its line, and the header's line. */
+/** Every state of the coordinator in the person's words: the row's status word and its line, which the header's Details says too. */
 export const PHASE_VIEWS = {
   unstarted: {
     holder: 'leader', word: 'not started', status: 'not started', icon: 'info',
     detail: 'no coordinator has started yet',
-    header: leader => `${leader} has the run · no coordinator has started yet`,
   },
   starting: {
     holder: 'coordinator', word: 'starting', status: 'waiting', icon: 'info',
     detail: 'started, no step taken yet',
-    header: () => 'The coordinator has the run · starting',
   },
   working: {
     holder: 'coordinator', word: 'working', status: 'coordinating', icon: 'info',
     detail: 'running the team',
-    header: () => 'The coordinator has the run · working',
   },
   waiting: {
     holder: 'coordinator', word: 'waiting', status: 'waiting', icon: 'info',
     detail: 'waiting for news on the board',
-    header: () => 'The coordinator has the run · waiting for news on the board',
   },
   'working-full': {
     holder: 'coordinator', word: 'working', status: 'coordinating', icon: 'warn',
     detail: 'hands over to a fresh coordinator after this turn',
-    header: () => 'The coordinator has the run · hands over after this turn',
   },
   'waiting-full': {
     holder: 'coordinator', word: 'waiting', status: 'waiting', icon: 'warn',
     detail: 'hands over to a fresh coordinator next',
-    header: () => 'The coordinator has the run · hands over next',
+  },
+  'working-landing': {
+    holder: 'coordinator', word: 'working', status: 'coordinating', icon: 'info',
+    detail: 'hands over to a fresh coordinator once this candidate is settled',
+  },
+  'waiting-landing': {
+    holder: 'coordinator', word: 'waiting', status: 'waiting', icon: 'info',
+    detail: 'hands over to a fresh coordinator once this candidate is settled',
   },
   unanswered: {
     holder: 'coordinator', word: 'not answering', status: 'unreachable', icon: 'warn',
     detail: 'has not answered; Swarm tries again',
-    header: () => 'The coordinator has the run · not answering, Swarm tries again',
   },
   'handing-over': {
     holder: 'coordinator', word: 'handing over', status: 'coordinating', icon: 'info',
     detail: 'has one turn to write notes; a new one starts either way',
-    header: () => 'The coordinator has the run · handing over to a new one',
   },
   changing: {
     holder: 'between', word: 'being replaced', status: 'waiting', icon: 'info',
     detail: 'a new coordinator is starting',
-    header: () => 'The run is passing to a new coordinator',
   },
   'changing-notes': {
     holder: 'between', word: 'being replaced', status: 'waiting', icon: 'info',
     detail: 'left its notes; a new coordinator is starting',
-    header: () => 'The run is passing to a new coordinator',
   },
   'changing-bare': {
     holder: 'between', word: 'being replaced', status: 'waiting', icon: 'warn',
     detail: 'left no notes; a new coordinator is starting',
-    header: () => 'The run is passing to a new coordinator',
   },
   succeeding: {
     holder: 'coordinator', word: 'starting', status: 'waiting', icon: 'info',
     detail: 'new coordinator, no step taken yet',
-    header: () => 'A new coordinator has the run · starting',
   },
   'succeeding-notes': {
     holder: 'coordinator', word: 'starting', status: 'waiting', icon: 'info',
     detail: 'new coordinator, starts from the last one\'s notes',
-    header: () => 'A new coordinator has the run · starting',
   },
   'succeeding-bare': {
     holder: 'coordinator', word: 'starting', status: 'waiting', icon: 'warn',
     detail: 'starts from the board; the last one left no notes',
-    header: () => 'A new coordinator has the run · starting without notes',
   },
   'returned-unreachable': {
     holder: 'leader', word: 'unreachable', status: 'unreachable', icon: 'error',
     detail: 'could not be reached; no longer has the run',
-    header: leader => `${leader} has the run again · the coordinator could not be reached`,
   },
   'returned-replaced': {
     holder: 'leader', word: 'replaced', status: 'killed', icon: 'warn',
     detail: 'replaced; no new coordinator has started',
-    header: leader => `${leader} has the run again · the coordinator was replaced and no new one has started`,
   },
   'returned-unknown': {
     holder: 'leader', word: 'gone', status: 'stopped', icon: 'warn',
     detail: 'no longer has the run; no reason was recorded',
-    header: leader => `${leader} has the run again · the coordinator lost it, and no reason was recorded`,
   },
 } as const satisfies Record<string, PhaseView>
 export type Phase = keyof typeof PHASE_VIEWS
-
-/** The toast each return to the leader shows, once; a planned handover shows none. */
-export const RETURN_TOASTS = {
-  unreachable: 'Swarm: the coordinator could not be reached, so this conversation has the run again.',
-  replaced: 'Swarm: the coordinator was replaced and no new one has started, so this conversation has the run again.',
-  unknown: 'Swarm: the coordinator no longer has the run, and no reason was recorded. This conversation has it again.',
-} as const satisfies Record<ReturnReason, string>
 
 /** What waits for the person: HERE in the conversation that drives the run, AWAY where the run is only looked at. */
 export const WAIT_WORDS = {
   budget: { here: 'a token budget is spent: raise it to go on', away: 'a token budget is spent' },
   accept: { here: 'the work is verified: /swarm-approve accept', away: 'the work is ready to accept' },
-  close: { here: 'the last work landed: /swarm-approve close', away: 'the run is ready to close' },
+  close: { here: 'the work is over: /swarm-approve close', away: 'the run is ready to close' },
   question: { here: 'a question for you is on the board', away: 'a question for the user is on the board' },
   // The run is complete when it is closed, so this one is said on a closed run's card alone.
   complete: { here: 'the run is complete; the leader reports it in the chat', away: 'the run is complete' },
@@ -158,8 +141,8 @@ export const LEADER_ROLE = 'your words, budgets, approvals and the final report'
 const LEADER_ROLE_AWAY = 'the user\'s words, budgets, approvals and the final report'
 export const leaderMeta = (isDriven: boolean): string => isDriven ? 'this conversation' : 'the user\'s conversation'
 
-const NOTES_SUFFIX = { true: '-notes', false: '-bare' } as const
 const FULL_PHASES = { working: 'working-full', waiting: 'waiting-full' } as const
+const LANDING_PHASES = { working: 'working-landing', waiting: 'waiting-landing' } as const
 
 /** Whether the coordinator's context reached the figure it restarts at; an unknown context never has. */
 export const isFull = (room: ContextRoom): boolean => room.held !== undefined && Boolean(room.restartAt) && room.held >= room.restartAt
@@ -167,12 +150,14 @@ export const isFull = (room: ContextRoom): boolean => room.held !== undefined &&
 export function phaseOf(state: CoordinatorState, room: ContextRoom): Phase {
   if (state.kind === 'returned') return `returned-${state.why}`
   if (state.kind === 'changing' || state.kind === 'succeeding') {
-    return state.hasNotes === undefined ? state.kind : `${state.kind}${NOTES_SUFFIX[`${state.hasNotes}`]}`
+    const suffix = state.hasNotes ? '-notes' : '-bare'
+    return state.hasNotes === undefined ? state.kind : `${state.kind}${suffix}`
   }
-  if ((state.kind === 'working' || state.kind === 'waiting') && isFull(room)) return FULL_PHASES[state.kind]
+  if ((state.kind === 'working' || state.kind === 'waiting') && isFull(room)) return (room.isLanding ? LANDING_PHASES : FULL_PHASES)[state.kind]
   return state.kind
 }
 
+/** Who has the run in this state. */
 export const holderOf = (state: CoordinatorState, room: ContextRoom): HolderSpot => PHASE_VIEWS[phaseOf(state, room)].holder
 
 /** What a card says of its state. */
@@ -213,13 +198,6 @@ export function leaderRow(phase: Phase, stage: RunStage, waits: readonly LeadWai
   return byHolder[holder]
 }
 
-export function holderText(phase: Phase, stage: RunStage, isDriven: boolean): string | undefined {
-  if (stage === 'closed') return undefined
-  const view: PhaseView = PHASE_VIEWS[phase]
-  if (stage === 'paused' && view.holder === 'coordinator') return 'The coordinator has the run · paused'
-  return view.header(`The leader (${leaderMeta(isDriven)})`)
-}
-
 const COMPACT_COLUMNS = 42
 // The budget bar's own steps, so the two bars on the pane are one size at every width.
 const BAR_STEPS = [[40, 80], [80, 120]] as const
@@ -237,7 +215,7 @@ const METER_WORDS_COLUMNS = 48
 const PERCENT = 100
 export const meterRatio = ({ held = 0, restartAt }: ContextRoom): number => restartAt ? held / restartAt : 0
 
-/** What both cards and the header line share. NOW is the pane's clock, read at the draw. */
+/** What both cards share. NOW is the pane's clock, read at the draw. */
 interface LeadProps {
   readonly mode: CoordinatorMode
   readonly state: CoordinatorState
@@ -246,27 +224,6 @@ interface LeadProps {
   readonly isDriven: boolean
   readonly columns: number
   readonly now: number
-}
-export interface HolderLineProps extends LeadProps { readonly holder?: Seen<HolderSpot> }
-
-/** The header's line on who has the run, on a line of its own: cut nowhere, at any width. */
-export function HolderLine($: EngineInterface, e: AnyRenderEvent, props: HolderLineProps): Drawing {
-  if (props.mode === 'session') return null
-  const phase = phaseOf(props.state, props.room)
-  const text = holderText(phase, props.stage, props.isDriven)
-  if (text === undefined) return null
-  const { Box, Text } = $.ui.resolve(e)
-  const { holder } = PHASE_VIEWS[phase]
-  const isReturned = props.state.kind === 'returned'
-  const passed = props.holder?.from === undefined ? undefined : { from: props.holder.from, elapsed: sinceOf(props.holder, props.now) }
-  return (
-    <Box key="run-holder" flexDirection="row" alignItems="center" columnGap="xs" minWidth={0}>
-      {imageSlot($, e, { source: holderMark(holder, isReturned ? 'waiting' : 'coordinating', passed), alt: text, ...HOLDER_MARK_PX })}
-      <Box flexShrink={1} minWidth={0}>
-        <Text size="caption" color={isReturned ? 'warning' : undefined} dimColor={!isReturned} wrap="wrap">{text}</Text>
-      </Box>
-    </Box>
-  )
 }
 
 interface CardProps extends LeadProps {
@@ -325,7 +282,7 @@ function leadCard($: EngineInterface, e: AnyRenderEvent, props: CardProps, parts
         : <Text color={ink}>{terminalStatusGlyph(row.status, row.status === 'paused')}</Text>}
       <Box flexShrink={1} minWidth={0}>
         <Text tabular size={caption} dimColor wrap={isCompact ? 'wrap' : 'truncate-end'}>
-          {`${row.word}${props.tokens ? ` ·${unitSpace}${compact(props.tokens)}${unitSpace}tokens` : ''}`}
+          {[row.word, props.tokens && `${compact(props.tokens)}${unitSpace}tokens`].filter(Boolean).join(` ·${unitSpace}`)}
         </Text>
       </Box>
     </Box>
@@ -428,7 +385,7 @@ export function ContextMeter($: EngineInterface, e: AnyRenderEvent, props: Pick<
 // The halves of a succession, by the state each is drawn in: once the new coordinator takes a step the plain dot is back.
 const SUCCESSION_HALF = { changing: 'leaving', succeeding: 'arriving' } as const
 // A coordinator that is not there holds no context: these cards have no meter.
-const WITHOUT_CONTEXT: readonly CoordinatorState['kind'][] = ['unstarted', 'changing', 'returned']
+const WITHOUT_CONTEXT: ReadonlySet<CoordinatorState['kind']> = new Set(['unstarted', 'changing', 'returned'])
 
 /** The coordinator's card: the background agent that runs the team, its state, its context and its tokens. */
 export function CoordinatorCard($: EngineInterface, e: AnyRenderEvent, props: CoordinatorCardProps): Drawing {
@@ -442,7 +399,7 @@ export function CoordinatorCard($: EngineInterface, e: AnyRenderEvent, props: Co
     row: coordinatorRow(phase, props.stage),
     hue: props.hue, hasRun: PHASE_VIEWS[phase].holder === 'coordinator',
     mark: isSucceeded ? successionMark(SUCCESSION_HALF[kind], sinceOf(props.kind, props.now)) : undefined,
-    meter: props.stage === 'closed' || WITHOUT_CONTEXT.includes(kind) ? undefined : ContextMeter($, e, props),
+    meter: props.stage === 'closed' || WITHOUT_CONTEXT.has(kind) ? undefined : ContextMeter($, e, props),
     actions: props.actions,
   })
 }

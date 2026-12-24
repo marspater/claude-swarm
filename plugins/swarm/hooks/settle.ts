@@ -5,7 +5,7 @@
 
 /** The pair a settle fallback is owed for: the frame, then the statuses, sorted so an order change is not a new pair. */
 export function settlePairKey(frame: string, statuses: ReadonlyMap<string, string>): string {
-  return JSON.stringify([frame, [...statuses].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))])
+  return JSON.stringify([frame, [...statuses].sort(([a], [b]) => Number(a > b) - Number(a < b))])
 }
 
 /** Whether a render owes the settle fallback: a pair already armed for is one whose wait is already running. */

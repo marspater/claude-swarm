@@ -1,6 +1,7 @@
 // Who coordinates a run with `coordinator=agent`, read off the roster's coordinator entry (board/lease.py writes it): pure.
 
 import type { ParsedBoardCall } from './command'
+import type { EngineParts } from './guard'
 import type { CoordinatorState, ReturnReason } from './lead'
 import type { AttentionItem, Post, Swarm } from '../types'
 import type { Roster } from './roster'
@@ -31,8 +32,8 @@ export const holderOf = (run: LeasedRun | undefined): string | undefined => run?
 export function lostRole(run: LeasedRun | undefined, ids: readonly (string | undefined)[]): boolean {
   const entry = run?.members[COORDINATOR]
   if (!run || !entry) return false
-  const had = [...entry.former ?? [], ...(run.closed && entry.id ? [entry.id] : [])]
-  return ids.some(id => id !== undefined && had.includes(id))
+  const had = new Set([...entry.former ?? [], ...(run.closed && entry.id ? [entry.id] : [])])
+  return ids.some(id => id !== undefined && had.has(id))
 }
 
 export const ROLE_LOST = 'You no longer hold the coordinator\'s role in this Swarm run, so this call was not run. Make no more tool calls: end your turn now, in one line.'
@@ -41,15 +42,27 @@ export const ROLE_COMMANDS_DENIAL = 'Nothing ran: who coordinates the run is rec
 export const POSTS_AS_ITSELF = 'Nothing ran: the coordinator posts under its own name, with the board tool. @lead is the user\'s conversation, and only it writes under that name.'
 export const INIT_IS_THE_LEADERS = 'A new run is made by the user\'s conversation, never by this run\'s coordinator.'
 
-// What the leader may still ask of the board while an agent coordinates: the run's own stops and figures, and views that mark nothing.
-const LEADER_ACTIONS: readonly string[] = ['post', 'pause', 'resume', 'limit', 'show', 'status', 'plan', 'attention', 'export']
+// What the leader may still ask of the board while an agent coordinates: the run's own stops, figures and goals, and views that mark nothing.
+const LEADER_ACTIONS: readonly string[] = ['post', 'pause', 'resume', 'limit', 'goals', 'show', 'status', 'plan', 'attention', 'export']
 export const LEADER_DENIAL = `Nothing ran: an agent coordinates this run, and the team is its to direct. You may post to it (text starting @coordinator), ${LEADER_ACTIONS.slice(1).join(', ')}. The user ends the run with /swarm-kill or /swarm-approve close.`
+/** LEADER_DENIAL with what each part of the refused command was, so the allowed ones are sent again in one call. */
+export function leaderDenial(parts: EngineParts | undefined): string {
+  if (!parts) return LEADER_DENIAL
+  const { allowed, refused, unread } = parts
+  const list = (said: readonly string[]): string => said.map(part => `\`${part}\``).join(', ')
+  return [
+    LEADER_DENIAL,
+    ...(refused.length ? [`Not yours in this command: ${list(refused)}.`] : []),
+    ...(unread.length ? [`Not readable: ${list(unread)}. Type the board script and the run folder in full, not in variables, or use the board tool.`] : []),
+    ...(allowed.length ? [`Yours, and allowed when sent without the rest: ${list(allowed)}.`] : []),
+  ].join(' ')
+}
 /** Whether the leader may take board ACTION on NAME: a member's own pause is the coordinator's to lift, the run's is not. */
 export const leaderMay = (action: string, name = ''): boolean => LEADER_ACTIONS.includes(action) && !(action === 'resume' && name)
 /** The same of a board command typed in Bash, where a post names its sender. */
 export const leaderMayRun = (call: ParsedBoardCall): boolean => leaderMay(call.action, call.subarg) && (call.action !== 'post' || call.subarg === LEAD)
 
-/** The most characters of one board page the agent that coordinates reads, and of one Bash output: a full page is a tenth of what it may hold. */
+/** The most characters of one board page the agent that coordinates reads, and of one Bash output. */
 export const ROLE_PAGE = 16_000
 // Of a clipped output, the share kept from its start: an exit error or a stack trace ends it.
 const CLIP_HEAD = 0.5
@@ -100,44 +113,64 @@ export function standingOf(entry: Pick<Roster[string], 'id' | 'revoked' | 'handi
   return { kind: isBusy ? 'working' : 'waiting' }
 }
 
+/** Opens the kind of every item that waits on the person. */
+export const LEAD_ITEM = 'lead-'
 /**
  * What a led RUN's Attention tab adds to the board's own items, for the person: what waits on them, and a run that came
  * back to its leader. Drawn by the pane alone: the hooks decide on the board's items, never on these.
  */
-export function leadItems(run: Pick<Swarm, 'lead' | 'isClosed' | 'readyToAccept' | 'policy' | 'posts'>): AttentionItem[] {
+export function leadItems(run: Pick<Swarm, 'lead' | 'isClosed' | 'readyToAccept' | 'policy' | 'posts' | 'landed' | 'finished' | 'members'>): AttentionItem[] {
   if (!run.lead || run.isClosed) return []
-  const item = (kind: string, member = LEAD, seq = 0): AttentionItem => ({ kind: `lead-${kind}`, member, seq, text: '' })
+  const item = (kind: string, member = LEAD, seq = 0): AttentionItem => ({ kind: `${LEAD_ITEM}${kind}`, member, seq, text: '' })
   const { state } = run.lead
-  const landed = run.policy?.close === 'user' ? run.posts.findLast(post => post.approval?.what === 'close') : undefined
+  const closed = run.posts.findLast(post => post.approval?.what === 'close')
+  const isLanded = run.policy?.close === 'user' && awaitsClose(run)
   return [
     ...(state.kind === 'returned' ? [item(state.why)] : []),
     ...(run.readyToAccept && run.policy?.accept === 'user' ? [item('accept')] : []),
-    ...(landed ? [item('close', LEAD, landed.seq)] : []),
+    ...(isLanded ? [item('close', LEAD, closed?.seq)] : []),
     ...openAsks(run.posts).map(post => item('question', post.agent, post.seq)),
   ]
 }
+
+/** Whether a member of the team is at work; the coordinator's own turn is none of theirs. */
+export const isTeamWorking = (run: Pick<Swarm, 'members'>): boolean => run.members.some(one => one.role !== COORDINATOR && one.status === 'working')
+
+/**
+ * Whether the run's work is over, landed or with nothing to land, and nothing asked for since is under way: `final` and
+ * `finished` are the board's word on it, and a member at work shows by its agent alone. Read off the board's `landed`,
+ * since a shared candidate's commit puts no post on the board (seen 2026-12-24: nobody was told); off the approval post
+ * where a board has no `landed`.
+ */
+export const awaitsClose = (run: Pick<Swarm, 'landed' | 'finished' | 'posts' | 'members'>): boolean =>
+  run.landed === undefined ? run.posts.some(post => post.approval?.what === 'close') : (run.landed?.final === true || run.finished !== undefined) && !isTeamWorking(run)
 
 /** The questions put to the leader that no later post of its own cites, oldest first. */
 export const openAsks = (posts: readonly Post[]): readonly Post[] => posts.filter(post => post.ask === true && post.to.includes(LEAD) &&
   !posts.some(answer => answer.agent === LEAD && answer.seq > post.seq && answer.re?.includes(post.seq)))
 
-/** What the coordinator's agent may hold before a fresh one takes its place, at rest: read again at each step, more costs more than a start. */
-export const RESTART_AT = 70_000
+// A restart cost 74k (seen live: 26k for the handover turn, 48k until its successor held 46k and rested). The board counts a read at a
+// tenth: at 120k a fresh one saves 0.1 * (120k - 46k) = 7.4k a step, so it pays within ten steps, about three wakes; at 70k it takes 31.
+/** What the coordinator's agent may hold before a fresh one takes its place, at rest and with no candidate about to land. */
+export const RESTART_AT = 120_000
 /** What the hooks ask of an agent that holds HELD, in the one turn it gets for it. */
 export const handoffAsk = (held: string): string => 'Swarm: Hand over now\n' +
   `Your context is at ${held}, so a fresh coordinator takes your place when this turn ends, whether or not you leave a record. ` +
   'Call the board tool\'s handover with name "coordinator" and dead_ends: at most three entries of what was tried and why it failed. Start nothing new. ' +
   'Then end your turn with what you were about to do next, and each decision the board does not show: those words are kept in the record.'
 /** The first message of a coordinator the hooks start in another's place: the lines the leader's own start gives, the leader's words, and the RECORD's path if one was filed. */
-export function successorPrompt(run: { readonly dir: string; readonly project: string; readonly scripts: string }, posts: readonly Post[], record: string): string {
+export function successorPrompt(run: { readonly dir: string; readonly project: string; readonly scripts: string; readonly limits?: Readonly<Record<string, string>> }, posts: readonly Post[], record: string): string {
   const said = posts.filter(post => post.agent === LEAD)
   const charter = said.findLast(post => post.brief === COORDINATOR)
   const later = said.filter(post => post !== charter && post.seq > (charter?.seq ?? 0)).map(post => `#${post.seq}`)
+  const limits = Object.entries(run.limits ?? {}).map(([name, value]) => `${name}=${value}`).join(', ')
   return [
     `Run folder: ${run.dir}`, `Project: ${run.project}`, `BOARD: python3 ${run.scripts}/board.py ${run.dir}`, `VERIFY: python3 ${run.scripts}/verify.py ${run.dir} ${run.project}`,
     '', 'You succeed an earlier coordinator of this run: its team is at work, so register, brief and start nobody twice.',
     record ? `Its handoff record: ${record}. Read that first.` : 'It left no handoff record.',
     ...(later.length ? [`The leader's later posts to it, which stand: ${later.join(', ')}. Read them with show.`] : []),
+    // A change may have gone out in a wake that nobody received, so they are said as they stand now.
+    ...(limits ? [`The run's limits now: ${limits}.`] : []),
     'Then read the board: the board tool\'s read, attention included.',
     '', charter ? `The charter, post #${charter.seq}, as the leader wrote it:\n\n${charter.text}` : 'The board holds no charter: ask @lead for it before anything else.',
   ].join('\n')

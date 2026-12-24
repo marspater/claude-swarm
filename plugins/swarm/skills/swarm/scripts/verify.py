@@ -26,10 +26,10 @@ from typing import Any, Callable, NamedTuple, NoReturn
 import uuid
 
 sys.dont_write_bytecode = True
-from common import GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, private, readiness, route_of, save, shown, successor, withdrawn_in, writes
+from common import HEAD_COMMIT, RUN_CLOSED, GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
+from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, private, readiness, route_of, save, shown, successor, coverage_note, withdrawn_in, writes
 
-RUN_CLOSED = "the run is closed"
+NO_REPOSITORY = "not a git repository"  # Git's own words, which toplevel() looks for
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
 
 
@@ -130,7 +130,7 @@ def toplevel(project: "Path | str", *, deadline: "float | None" = None) -> "byte
     except GitTimeout:
         raise
     except ValueError as error:
-        if "not a git repository" in str(error) or "Git is required" in str(error):
+        if NO_REPOSITORY in str(error) or "Git is required" in str(error):
             return None
         raise ValueError(f"git could not read {project}: {error}") from None
 
@@ -772,7 +772,7 @@ def pending_changes(project: Path, run_data: "list[bytes] | None" = None, codes:
     deadline = None if timeout is None else time.monotonic() + timeout
     found = repository(project, deadline=deadline)
     if found is None:
-        raise ValueError("not a git repository")
+        raise ValueError(NO_REPOSITORY)
     skip = not_source(found, run_data, deadline=deadline)
     entries = git(project, "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all",
                   ALL_SUBMODULES, index=git_index, timeout=time_left(deadline)).split(b"\0")
@@ -1668,7 +1668,7 @@ def shared_hygiene(run, project, recorded, allowed):
     # with no commit yet, there is nothing to compare them with. Scanned after the fingerprint above was
     # taken: an edit made since is one `test` refuses, so no source passes that this scan did not read.
     found = repository(project)
-    if found is not None and git(project, "rev-parse", "--verify", "-q", "HEAD^{commit}", optional=True):
+    if found is not None and git(project, "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True):
         check_hygiene(run, found[0], "HEAD", None, recorded, not_source(found), allowed)
 
 
@@ -1730,14 +1730,23 @@ def stands_again(previous, candidate, recorded, landed=False):
                 name: report for name, report in recorded.items() if name in previous["members"]})
 
 
+def awaits_commit(candidate, project):
+    """Whether shared CANDIDATE was accepted in a repository and its commit not made: its work is not in the project."""
+    return bool(candidate.get("accepted") and candidate.get("mode") == "shared" and not candidate.get("landed")
+                and repository(project) is not None)
+
+
 def supersede(run, project, mode, previous, candidate, entries):
     """Record on CANDIDATE the PREVIOUS one it replaces: (the comparison of their source entries, {} when unknown)."""
     earlier = previous.get("superseded") if isinstance(previous.get("superseded"), list) else []
+    if previous.get("accepted") and not awaits_commit(previous, project):  # what was replaced before its commit landed with this one
+        earlier = [{key: value for key, value in one.items() if key != "unlanded"} if isinstance(one, dict) else one for one in earlier]
     # With its commit: `prune` removes a checkout left behind only while it is still on the commit made for it.
     # And where its links are: one whose removal here was interrupted is left to `prune`, which reads them from this.
     kept = {key: previous[key] for key in ("worktree", "path", "project", "symlinks") if previous.get(key)}
     candidate["superseded"] = [*earlier, {"candidate": previous["candidate"], "inputs": previous.get("inputs"),
-                                          "commit": previous.get("commit"), **kept}]
+                                          "commit": previous.get("commit"), **kept,
+                                          **({"unlanded": True} if awaits_commit(previous, project) else {})}]
     old_entries = sources_of(run, previous)
     if (isinstance(old_entries, dict) and previous.get("mode") == mode
             and previous.get("project") == str(project)):
@@ -2450,17 +2459,22 @@ def unjudgeable_verdicts(ran):
     return verdicts
 
 
-def changed_dependency_inputs(project, candidate):
-    """The files the candidate changes against its base that are dependency inputs, sorted. An isolated candidate's
-    commits say them; a shared one holds the project's folder, which says them as it differs from its own commit."""
+def changed_names(project, candidate):
+    """The files the candidate changes against its base, sorted. An isolated candidate's commits say them; a shared one
+    holds the project's folder, which says them as it differs from its own commit."""
     worktree, commit = candidate.get("worktree"), candidate.get("commit")
     if worktree and commit:
         names = git(worktree, "diff", "--no-renames", "--name-only", "-z", candidate["base"], commit).split(b"\0")
     else:
         names = (git(project, "diff", "--no-renames", "--name-only", "-z", candidate.get("base") or "HEAD").split(b"\0")
                  + git(project, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0"))
-    return sorted({os.fsdecode(name) for name in names if name.rsplit(b"/", 1)[-1].decode(errors="replace")
-                   in DEPENDENCY_INPUTS or DEPENDENCY_NAMES.fullmatch(name.rsplit(b"/", 1)[-1].decode(errors="replace"))})
+    return sorted({os.fsdecode(name) for name in names if name})
+
+
+def changed_dependency_inputs(project, candidate):
+    """The files the candidate changes against its base that are dependency inputs, sorted."""
+    return [name for name in changed_names(project, candidate)
+            if os.path.basename(name) in DEPENDENCY_INPUTS or DEPENDENCY_NAMES.fullmatch(os.path.basename(name))]
 
 
 def base_checkout(project, candidate):
@@ -2473,7 +2487,7 @@ def base_checkout(project, candidate):
     found = repository(project)
     if found is None:
         raise ValueError("Git names no repository for the project")
-    base = candidate.get("base") or (git(project, "rev-parse", "--verify", "-q", "HEAD^{commit}", optional=True) or b"").decode().strip()
+    base = candidate.get("base") or (git(project, "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True) or b"").decode().strip()
     if not base:
         raise ValueError("the project has no starting commit to measure a candidate's failures against")
     return base, (lambda checkout: checkout / Path(candidate["path"]).relative_to(found[0]))
@@ -2684,7 +2698,7 @@ START_WHERE = {"checks": "folder", "apart": "apart"}
 def start_commit(project, onto=None):
     """(the commit PROJECT's folder holds, or "", and why no quick check can be measured there, or ""). ONTO is the
     plan's `--base`: the folder is that commit's files only when its HEAD is that commit."""
-    found = git(project, "rev-parse", "--verify", "-q", "HEAD^{commit}", optional=True)
+    found = git(project, "rev-parse", "--verify", "-q", HEAD_COMMIT, optional=True)
     if not found:
         return "", "the project has no starting commit (no repository, or no commit yet)"
     head = found.decode().strip()
@@ -3047,7 +3061,7 @@ def settle_left(store: "dict[str, Any]", project: Path, root: Path) -> None:
     for run, commands in sorted(store["pending"].items()):
         # minus_pending takes each command out of this very list: walked as it changes, a second marker for one run was
         # never settled, and its leftovers kept refusing shared candidates.
-        for command in list(commands):
+        for command in commands.copy():
             note_left(store, project, root, command, run)  # an unread folder keeps it: note_left records it so
             minus_pending(store, run, command)
 
@@ -3131,7 +3145,7 @@ def record_output(run: Path, project: Path, candidate: "dict[str, Any]", output:
     checks included."""
     found = repository(project)
     if found is None:
-        raise ValueError("not a git repository")
+        raise ValueError(NO_REPOSITORY)
     store = read_leftovers(project, run)
     by = {"run": str(run), "candidate": candidate["candidate"]}
     store["output"].update({name: {**entry, **by} for name, entry in output.items()})
@@ -3682,10 +3696,10 @@ def skipped_checks(commands, classes):
             for command, cls in zip(commands, classes)]
 
 
-def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=None, *, detached=False):
+def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=None, *, detached=False, on_step=None):
     """Each of CANDIDATE's checks run once in its checkout, in order, until DEADLINE: (results, {index: what cut that
     check short}). A result is {command, class, exit, seconds, log, reason}, reason None for a pass. ON_START is called
-    with each check's process as it starts and with None as it ends. DETACHED prints nothing: `test` shows each one."""
+    with each check's process as it starts and with None as it ends, ON_STEP with each check's index before it. DETACHED prints nothing: `test` shows each one."""
     results, aborted = [], {}
     commands, classes = candidate["checks"], candidate["classes"]
     for index, command in enumerate(commands):
@@ -3697,6 +3711,8 @@ def run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start=
             print(f"$ {command}", flush=True)
         log = logs / log_name(candidate["candidate"], number, index + 1)
         started = time.monotonic()
+        if on_step is not None:
+            on_step(index)
         returncode, reason = run_one(command, candidate["path"], log, min(timeout, remaining), output_dir, on_start, detached)
         elapsed = time.monotonic() - started
         if on_start is not None:
@@ -3922,9 +3938,10 @@ def checks_in(run, project, identifier, token, state):
     return candidate
 
 
-def mark_running(run, identifier, token, process):
-    """Who runs the checks: this process, the waiter's session it is in, and the running check's own group."""
-    atomic_write(run / RUNNING_FILE, json.dumps({"candidate": identifier, "token": token, "pid": os.getpid(),
+def mark_running(run, identifier, token, process, step=None):
+    """Who runs the checks: this process, the waiter's session it is in, and the running check's own group. STEP names
+    the check that runs, for the person who watches: its place, how many there are, its command and its start."""
+    atomic_write(run / RUNNING_FILE, json.dumps({"candidate": identifier, "token": token, "pid": os.getpid(), "step": step,
                                                  "pgid": os.getpgid(0), "check_pgid": None if process is None else process.pid}))
 
 
@@ -4121,7 +4138,7 @@ def check_output_of(run: Path, candidate: "dict[str, Any]", created: "set[bytes]
                          % ", ".join("@" + shown(name) for name in writers))
     found = repository(Path(candidate["path"]))
     if found is None:
-        raise ValueError("not a git repository")
+        raise ValueError(NO_REPOSITORY)
     refuse_other_writers(run, found[0], created, start)
     at_rest = files_at_rest(run, rested, start)
     budget, output = LeftBudget(), {}
@@ -4187,10 +4204,18 @@ def detached_checks(run, project, identifier, token):
     start = TreeStart(began, time.time_ns(), untracked_sources(Path(candidate["path"])), retired)
     logs, number, output_dir = attempt_logs(run, candidate)
 
-    def on_start(process):
-        mark_running(run, identifier, token, process)
+    step = None
 
-    results, _ = run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start, detached=True)
+    def on_start(process):
+        mark_running(run, identifier, token, process, step)
+
+    def on_step(index):
+        nonlocal step
+        step = {"index": index + 1, "count": len(candidate["checks"]), "command": candidate["checks"][index], "started": time.time()}
+
+    results, _ = run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start, detached=True, on_step=on_step)
+    step = None  # what runs from here on compares with the start commit: none of the candidate's own checks
+    mark_running(run, identifier, token, None)
     verdicts = (same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir, on_start=on_start)
                 if candidate.get("baseline") else {})
     settle(results, verdicts, started_failing(run, candidate, project))
@@ -4211,7 +4236,9 @@ def detached_checks(run, project, identifier, token):
             except (OSError, ValueError) as error:
                 if output:  # not on record, they are source: the next candidate would take them
                     changed = tree_changes(run, candidate, str(error))
-        cause = "dirty" if changed else "superseded" if superseded(run, candidate) else None
+        cause = "dirty" if changed else None
+        if not changed and superseded(run, candidate):
+            cause = "superseded"
         return conclude(run, candidate, *outcome(results, cause), results, changed=changed, output=capped(written))
 
 
@@ -4820,7 +4847,9 @@ def close_landed(run):
 def note_landing(run, candidate, revision):
     """Record REVISION as the commit accepted CANDIDATE landed as, and settle its milestone. Under the board lock."""
     # The commit this candidate landed as: HEAD moving to it is no change to what was accepted (see `stands`).
-    candidate["landed"] = revision
+    # Recorded again (a repeated `commit`, a recovered index), it landed when it first did.
+    if candidate.get("landed") != revision or not candidate.get("landed_at"):
+        candidate["landed"], candidate["landed_at"] = revision, int(time.time())
     # The commit is published and its recovery record gone: failing here would hide a landing that happened. The two
     # writes stand apart: a shared candidate without `landed` gives the board's fallback nothing to settle from.
     try:
@@ -5088,6 +5117,8 @@ def _accept_locked(run, project, identifier):
         state["start"] = landed
     save(run, state)
     candidate["accepted"] = True
+    if guidance is None:  # no commit follows: an isolated candidate, or a project with no repository
+        candidate["landed_at"] = int(time.time())
     save_candidate(run, candidate)
     milestone_note = ""
     if candidate.get("mode") == "isolated" and candidate.get("commit"):
@@ -5101,11 +5132,14 @@ def _accept_locked(run, project, identifier):
 def accept(run, project, identifier):
     with board_lock(run):
         candidate, guidance, milestone_note, already_accepted = _accept_locked(run, project, identifier)
+        partly = coverage_note(load(run)[1], identifier)
     if already_accepted:
         if candidate["mode"] == "isolated":
             close_landed(run)
         return
     print(f"ACCEPTED {identifier} {candidate['commit'] or candidate['digest']}")
+    if partly:
+        print(partly)
     if milestone_note:
         print(milestone_note, file=sys.stderr)
     if guidance:

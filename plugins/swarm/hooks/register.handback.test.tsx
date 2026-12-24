@@ -302,6 +302,15 @@ test('spend guards: a read-only member past the context ceiling may only report,
   state.members.scout.last_read_seq = 1
   await $.prompt.submit({ text: `<agent-message from="scout-1">\n[Subagent hand-back] ${frame}  Summary: ${later}</agent-message>`, origin: { kind: 'peer' }, turnId: 'c0', wait: false })
   expect([mirrored.length, seen.prompts.at(-1)?.includes('@scout reported on the board in post #2.'), Object.values(kept).some(text => text.includes("traced $& and $' through"))]).toEqual([6, true, true])
+  // closing words longer than a post are the report itself: one file, though they ask something, and never cut into posts
+  const whole = `${'A finding of the audit. '.repeat(600)}Should the sweep go on?`
+  await $.prompt.submit({ text: `<agent-message from="scout-1">\n[Subagent hand-back] ${frame}  ${whole}</agent-message>`, origin: { kind: 'peer' }, turnId: 'c0', wait: false })
+  expect([mirrored.length, Object.values(kept).includes(whole)]).toEqual([6, true])
+  // the question in them still starts the coordinator's turn while another member works
+  builderStatus = 'running'
+  await clock.advance(2000)
+  const asking = await $.prompt.submit({ text: `<agent-message from="scout-1">\n[Subagent hand-back] ${frame}  ${whole} Now?</agent-message>`, origin: { kind: 'peer' }, turnId: 'c0', wait: false })
+  expect([mirrored.length, asking.drop]).toEqual([6, undefined])
   state.members.scout.last_read_seq = 2
   wokeScout(2)
   ready = 'Status update. Still investigating.'
@@ -401,6 +410,26 @@ test('at 80% of the run budget an investigator is told to post and carry on with
     expect([name, await noteAfter(name, 1000)]).toEqual([name, ['Swarm: the run has spent 80% of its token budget and pauses at 100%. Post what you have so far on the board now, saying what is covered and what is not; then go on only with what is cheap to finish.']])
   }
 })
+
+for (const resting of [true, false]) {
+  test(`this conversation's own spending ${resting ? 'winds down nothing once the run waits only for its close' : 'counts while the run has work left'}`, async ($, on) => {
+    let output = 10
+    on('turn.step', async function* (_, e) {
+      return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
+        usage: { model: 'm', input_tokens: 2, output_tokens: output, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }
+    })
+    await drivenRun($, on, {
+      roster: () => ({ title: 'Landed', limits: { budget: '1000000' }, usage: { tokens: { coordinator: 100 } }, members: { coordinator: { role: 'coordinator', last_read_seq: 3 }, inv: { role: 'worker', id: 'inv-1', last_read_seq: 1 } } }),
+      report: () => ({ items: [], members: {}, resting }),
+      agents: [{ id: 'inv-1', description: '@inv', type: 'swarm:worker', status: 'running' }],
+    })
+    // Seen live: 218,731 tokens of a question and a cleanup after the commit, which the run paused under.
+    output = 1_100_000
+    for await (const _ of $.turn.step({ turnId: 'later', index: 0, model: 'm', messageCount: 1 })) { /* no chunks */ }
+    expect(String((await toolCall($, { tool: 'Bash', command: 'true' })).context).includes('spent 80% of its token budget')).toBe(!resting)
+    expect(((await toolCall($, { tool: 'Read', file_path: '/project/src/a.ts', agentId: 'inv-1' })).deny ?? '').includes('token budget of 1.0M spent')).toBe(!resting)
+  })
+}
 
 // The board raises a spent budget to the envelope in the same save: nothing pauses, or is told to stop, before that total.
 test('with an envelope nobody winds down or is halted at the first budget, and both are judged by the envelope', async ($, on) => {
@@ -640,8 +669,8 @@ test('token-economy #1 & #2: auto-injects roster model on spawn and registers co
   // #2: compressed board schema preserves isDeferred: false, all 10 properties and 19 actions
   expect(boardSpec).toBeDefined()
   expect(boardSpec!.isDeferred).toBe(false)
-  expect(Object.keys(boardSpec!.inputSchema.properties).sort()).toEqual(['action', 'answers', 'ask', 'brief', 'candidate', 'commit', 'dead_ends', 'declares', 'findings', 'handback', 'member', 'name', 'needs', 'newName', 'options', 'out', 'outcome', 'paths', 're', 'rejects', 'rulings', 'seq', 'text', 'title', 'uncovered'])
-  expect(boardSpec!.inputSchema.properties.action!.enum!.length).toBe(24)
+  expect(Object.keys(boardSpec!.inputSchema.properties).sort()).toEqual(['action', 'answers', 'ask', 'base', 'brief', 'candidate', 'commit', 'dead_ends', 'declares', 'findings', 'handback', 'member', 'name', 'needs', 'newName', 'options', 'out', 'outcome', 'paths', 're', 'rejects', 'rulings', 'seq', 'text', 'title', 'uncovered', 'unguarded', 'unread'])
+  expect(boardSpec!.inputSchema.properties.action!.enum!.length).toBe(26)
   // a verdict's finding names its root cause from the closed set, and the schema takes no other value
   expect(JSON.stringify(boardSpec!.inputSchema.properties.findings)).toContain('"cause":{"enum":["compile","unit","integration","seam","hygiene","spec-miss","design","review","infra"]')
   expect(boardSpec!.inputSchema.properties.action!.enum).toContain('dispatch')
@@ -1018,7 +1047,7 @@ test('spend guards: a read that would take a member past its stop is refused bef
       builder: { role: 'worker', id: 'builder-1', paths: 'src', isolated: '0', last_read_seq: 1 },
     },
   }
-  // 125,000 bytes are 50k tokens. `long.log` is past what the hooks read at once: 40-byte lines, as far as they see.
+  // 125,000 bytes are 62.5k tokens. `long.log` is past what the hooks read at once: 40-byte lines, as far as they see.
   const sizes: Record<string, number | undefined> = {
     '/project/a.ts': 125_000, '/project/b.ts': 125_000, '/project/c.ts': 125_000, '/project/long.log': 90_000_000,
     '/project/shot.png': 3_000_000, '/project/tiny.png': 2_000, '/project/tiny.pdf': 2_000, '/project/nosize.ts': undefined,
@@ -1054,14 +1083,14 @@ test('spend guards: a read that would take a member past its stop is refused bef
   const unsized = expect.stringMatching(/^The size of this file could not be read, so nothing was read: (?!.*slice).*Check the path, or report with ready/)
 
   const rows: { name: string; agentId?: string; holds: number; calls: Parameters<typeof reads>[1][]; expected: unknown[] }[] = [
-    { name: 'the third of a batch crosses the stop: each counts as the 25k page one Read returns', holds: 140_000, calls: [['a.ts'], ['b.ts'], ['c.ts']], expected: [undefined, undefined, refused] },
+    { name: 'the third of a batch crosses the stop: each counts as the 45k one Read returns at most', holds: 100_000, calls: [['a.ts'], ['b.ts'], ['c.ts']], expected: [undefined, undefined, refused] },
     { name: 'the next step\'s usage takes the place of the sum', holds: 100_000, calls: [['a.ts'], ['b.ts']], expected: [undefined, undefined] },
     { name: 'a huge file whole counts as the page the host returns of it', holds: 30_000, calls: [['long.log']], expected: [undefined] },
     { name: 'a huge file whole near the stop', holds: 180_000, calls: [['long.log']], expected: [refused] },
     { name: 'a huge file whole with the host\'s own cap lifted', holds: 30_000, calls: [['long.log', { allow_large: true }]], expected: [refused] },
     { name: 'a slice of it, near its head and past what the hooks read', holds: 30_000, calls: [['long.log', { limit: 200 }], ['long.log', { offset: 2_000_000, limit: 200 }]], expected: [undefined, undefined] },
     { name: 'a slice too long to fit', holds: 180_000, calls: [['long.log', { limit: 50_000 }], ['long.log', { offset: 2_000_000, limit: 50_000 }]], expected: [refused, refused] },
-    { name: 'the lines asked for: 125 bytes each, 400 of them 20k tokens', holds: 170_000, calls: [['a.ts', { offset: 601 }], ['a.ts', { limit: 400 }]], expected: [undefined, refused] },
+    { name: 'the lines asked for: 125 bytes each, 400 of them 25k tokens', holds: 170_000, calls: [['a.ts', { offset: 601 }], ['a.ts', { limit: 400 }]], expected: [undefined, refused] },
     { name: 'a limit that is no count reads the whole file', holds: 180_000, calls: [['a.ts', { limit: -1 }]], expected: [refused] },
     { name: 'an image counts by its own cap, not its bytes', holds: 190_000, calls: [['shot.png']], expected: [undefined] },
     { name: 'however few its bytes', holds: 196_000, calls: [['tiny.png']], expected: [refused] },
@@ -1078,13 +1107,13 @@ test('spend guards: a read that would take a member past its stop is refused bef
   }
 
   // what is refused says the figures and the way out, a verifier's its own
-  await step('scout-1', 155_000)
-  expect((await reads('scout-1', ['a.ts'], ['b.ts']))[1]).toBe("This read does not fit, so nothing was read: it would add about 25k tokens to the 180k you hold with this step's other reads, past your stop of 200k. Read a slice with limit, or report with ready, listing in uncovered what you did not reach.")
+  await step('scout-1', 120_000)
+  expect((await reads('scout-1', ['a.ts'], ['b.ts']))[1]).toBe("This read does not fit, so nothing was read: it would add about 45k tokens to the 165k you hold with this step's other reads, past your stop of 200k. Read a slice with limit, or report with ready, listing in uncovered what you did not reach.")
   await step('ver-1', 290_000)
   expect((await reads('ver-1', ['a.ts']))[0]).toMatch(/past your stop of 300k\. Read a slice with limit, or give your verdict/)
   // a read the step makes while it still streams is no part of the usage it reports
   during = () => reads('racer-1', ['a.ts'])
-  await step('racer-1', 160_000)
+  await step('racer-1', 120_000)
   during = undefined
   expect(await reads('racer-1', ['b.ts'])).toEqual([refused])
 })
@@ -1358,7 +1387,7 @@ test('a delayed retirement read cannot mark a replacement run’s member retired
   expect((await toolCall($, { tool: 'Read', file_path: '/project/a.ts', agentId: 'shared-address' } as never)).deny).toBeUndefined()
 })
 
-test('UI audit regressions: compact 12x12 statusDot, Widget !isClosed guard, budget-paused/zombie Needs attention grouping, and disabled Expand @all when !hasBroadcast', async ($, on) => {
+test('UI audit regressions: compact 12x12 statusDot, Widget !isClosed guard, budget-paused/zombie Needs attention grouping, and a dimmed @all switch when !hasBroadcast', async ($, on) => {
   let isClosed = false
   let board = JSON.stringify({ seq: 1, agent: 'coordinator', to: ['worker'], text: '@worker BRIEF\nStart work.', ask: false, brief: 'worker', time: '2026-11-16T14:03:22+0100' }) + '\n'
   const rosterOf = () => JSON.stringify({
@@ -1397,19 +1426,19 @@ test('UI audit regressions: compact 12x12 statusDot, Widget !isClosed guard, bud
   expect(await ui.find({ type: 'Text', text: /@idleMember/ })).toBeUndefined()
   await ui.press({ key: 'hide-inactive' })
 
-  // 2. Graph tab: Expand @all is a dim Text (not a Button) when !hasBroadcast on both desktop and terminal
+  // 2. Graph tab: the @all switch is a dim Text (not a Button) when !hasBroadcast on both desktop and terminal
   await ui.press({ key: 'tab-graph' })
   expect(await ui.find({ type: 'Button', key: 'expand-all' })).toBeUndefined()
-  const disabledDesktop = await ui.find({ type: 'Text', text: /^Expand @all$/ })
+  const disabledDesktop = await ui.find({ type: 'Text', text: /^@all routes$/ })
   expect(disabledDesktop?.props.dimColor).toBe(true)
 
   const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await term.find({ type: 'Button', key: 'expand-all' })).toBeUndefined()
-  const disabledTerm = await term.find({ type: 'Text', text: /^Expand @all$/ })
+  const disabledTerm = await term.find({ type: 'Text', text: /^○ @all routes$/ })
   expect(disabledTerm?.props.dimColor).toBe(true)
   await term.unmount()
 
-  // Once an @all post arrives, Expand @all becomes an interactive Button
+  // Once an @all post arrives, the switch becomes an interactive Button
   board += JSON.stringify({ seq: 2, agent: 'coordinator', to: ['worker'], text: '@all checkpoint', ask: false, time: '2026-11-16T14:03:25+0100' }) + '\n'
   await clock.advance(2000)
   expect(await ui.find({ type: 'Button', key: 'expand-all' })).toBeDefined()
@@ -2077,7 +2106,7 @@ test('a poll that read the run as running does not show it so once a charge has 
   await drives($)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await clock.advance(2000)
-  expect(JSON.stringify(await ui.drawn())).not.toContain('Paused')
+  expect(JSON.stringify(await ui.drawn())).not.toContain('The token budget is spent')
   // The next poll reads a changed roster, still running, and waits for the attention report.
   state.members.alice!.last_read_seq = 1
   held = new Promise<void>(resolve => { letReport = resolve })
@@ -2090,7 +2119,7 @@ test('a poll that read the run as running does not show it so once a charge has 
   // The poll owed in its place runs at once, not two seconds on: it reads the roster that stands.
   await clock.advance(1)
   await tick()
-  expect(JSON.stringify(await ui.drawn())).toContain('Paused')
+  expect(JSON.stringify(await ui.drawn())).toContain('The token budget is spent')
 })
 
 test('a wake whose claim was answered after the run paused is not sent', async ($, on) => {
@@ -2442,11 +2471,11 @@ test('a paused run keeps an unstarted member "not started" on its card, as its b
 test('pane visual polish: centered empty state with exact integer hive scaling', async ($, on) => {
   mock.clock(on)
   // Empty state is centered with generous vertical padding and exact integer hive scaling (1x compact, 2x regular).
-  for (const columns of [36, 80]) {
+  for (const columns of [30, 80]) {
     const empty = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, bodyColumns: columns } })
     const hive = (await empty.findAll({ type: 'Svg' })).find(svg => svg.props.alt === 'Sleeping bees')
-    expect(hive?.props.width).toBe(columns < 48 ? 44 : 88)
-    expect(hive?.props.height).toBe(columns < 48 ? 22 : 44)
+    expect(hive?.props.width).toBe(columns < 36 ? 44 : 88)
+    expect(hive?.props.height).toBe(columns < 36 ? 22 : 44)
     const boxes = await empty.findAll({ type: 'Box' })
     expect(boxes.some(box => box.props.alignItems === 'center' && box.props.paddingY === 'md')).toBe(true)
     await empty.unmount()
@@ -2911,29 +2940,35 @@ for (const works of [true, false]) test(`a compaction the session's own call can
 
 /** Member @parser (agent a1) of a run whose host names ADVISOR as the advisor's model and reports USAGE for the member:
  *  `step` runs one of its model steps, on `now.model`, with an advisor call in it while `now.consulted`. */
-const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[]) => {
+const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[], member: Readonly<Record<string, unknown>> = { id: 'a1' }) => {
+  const parser: Record<string, unknown> = { ...member }
   const { answer, board } = owning(on, {
     board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }),
     roster: () => JSON.stringify({
       title: 'Demo swarm', usage: { tokens: {} },
-      members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 } },
+      members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', ...parser, last_read_seq: 1 } },
     }),
   })
-  const now = { advisor: 'opus', model: 'claude-opus-5-6', consulted: false, read: 0 }
+  const now = { advisor: 'opus', model: 'claude-opus-5-6', consulted: false, read: 0, isOpen: false, beside: 0, stop: 'tool_use', charging: Promise.resolve(), answering: Promise.resolve() }
   const advisorLines: Record<string, unknown>[] = []
   const details: string[] = []
   on('process.run', (_, e) => {
+    if (e.argv[3] === 'started') parser.id = e.argv[5]
     if (e.argv[3] === 'event' && e.argv[4] === 'advisor') advisorLines.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
     if (e.argv[3] !== 'account') return answer(board(e))
     details.push(String(e.argv[7]))
 
     return answer(JSON.stringify({ title: 'Demo swarm', total: 0, budget: 0, paused: false }))
   })
-  on('settings.read', () => ({ value: { advisorModel: now.advisor } }))
+  on('settings.read', async () => {
+    await now.charging
+    return { value: { advisorModel: now.advisor } }
+  })
   idleHost(on, { ...agent('a1', 'parser'), ...(usage && { usage }) })
   on('turn.step', async function* (_, e) {
-    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
-      serverToolUses: now.consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [], usage: spent(now.model, 4, now.read) } as never
+    await now.answering
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: Array.from({ length: now.beside }, () => ({ id: 'r', name: 'Read', input: { file_path: '/project/a.ts' } })), stopReason: now.stop,
+      serverToolUses: now.consulted ? [{ name: 'advisor', startedAt: 0, ...(!now.isOpen && { endedAt: 1000 }) }] : [], usage: spent(now.model, 4, now.read) } as never
   })
   const clock = mock.clock(on)
   const step = async (index: number): Promise<void> => {
@@ -2946,6 +2981,22 @@ const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[
 const spent = (model: string, input: number, read = 0) =>
   ({ model, input_tokens: input, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: read })
 const SAME_MODEL = { member: 'parser', model: 'claude-opus-5-6', seconds: 1, reason: 'same model as the member' }
+
+test('an advisor call left open says why: beside another tool, in a paused response, or cut off', async ($, on) => {
+  const { now, advisorLines, clock, step } = consulting($, on, [spent('claude-opus-5-6', 100)])
+  await settle(clock, $)
+  now.model = 'claude-sonnet-5-6'
+  await step(0)
+  Object.assign(now, { consulted: true, isOpen: true })
+  // Seen live: both calls the report had as failures of the host shared their response with a Read and a Bash.
+  for (const [index, ending] of [{ beside: 1, stop: 'tool_use' }, { beside: 0, stop: 'pause_turn' }, { beside: 0, stop: 'max_tokens' }].entries()) {
+    Object.assign(now, ending)
+    await step(index + 1)
+  }
+  expect(advisorLines.map(({ unanswered, error, seconds }) => unanswered ?? error ?? seconds)).toEqual([
+    'tool', 'paused', 'the response ended (max_tokens) before the advisor answered',
+  ])
+})
 
 test('an advisor on the member\'s own model is logged with the reason, and a step that consulted it leaves the conversation\'s size as it was', async ($, on) => {
   const { now, advisorLines, details, clock, step } = consulting($, on, [spent('claude-opus-5-6', 100)])
@@ -2963,6 +3014,61 @@ test('an advisor on the member\'s own model is logged with the reason, and a ste
   now.advisor = 'sonnet'
   await step(2)
   expect(advisorLines.at(-1)).toEqual({ member: 'parser', model: 'claude-sonnet-5-6', seconds: 1 })
+})
+
+test('an advisor on the member\'s own model is charged what the member\'s steps leave of the host\'s total, once these hooks saw them all', async ($, on) => {
+  const total = spent('claude-opus-5-6', 4)
+  const { now, advisorLines, details, clock, step } = consulting($, on, [total], {})
+  on('agent.spawn', () => ({ model: 'claude-opus-5-6', agentId: 'a1' }))
+  await settle(clock, $)
+  expect((await $.agent.spawn({
+    tool_use_id: 'p1', prompt: 'Use the board.', description: '@parser: go', subagentType: 'swarm:worker',
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
+  })).deny).toBeUndefined()
+  await step(0)
+  now.consulted = true
+  total.input_tokens = 708
+  await step(1)
+  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-6', seconds: 1 }])
+  const charges = () => details.filter(one => one.startsWith('advisor:'))
+  expect(charges()).toEqual(['advisor:700,0,0,0'])
+  // the member's next step is its own, and is not charged as the advisor's
+  now.consulted = false
+  total.input_tokens = 712
+  await step(2)
+  expect(charges()).toEqual(['advisor:700,0,0,0'])
+})
+
+test('a step the host has counted and these hooks have not is never charged as the advisor\'s, however late the charge runs', async ($, on) => {
+  const total = spent('claude-opus-5-6', 4)
+  const { now, details, clock, step } = consulting($, on, [total], {})
+  on('agent.spawn', () => ({ model: 'claude-opus-5-6', agentId: 'a1' }))
+  await settle(clock, $)
+  await $.agent.spawn({
+    tool_use_id: 'p1', prompt: 'Use the board.', description: '@parser: go', subagentType: 'swarm:worker',
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
+  })
+  await step(0)
+  // The first call's charge is held, so the second's waits in the queue behind it.
+  let release = (): void => undefined
+  now.charging = new Promise(resolve => { release = resolve })
+  now.consulted = true
+  total.input_tokens = 708
+  await step(1)
+  total.input_tokens = 1412
+  await step(2)
+  // The next step is in the host's total before it ends here.
+  now.consulted = false
+  let answer = (): void => undefined
+  now.answering = new Promise(resolve => { answer = resolve })
+  const third = step(3)
+  total.input_tokens = 9412
+  release()
+  await clock.advance(1)
+  const charges = details.filter(one => one.startsWith('advisor:'))
+  answer()
+  await third
+  expect(charges).toEqual(['advisor:700,0,0,0', 'advisor:700,0,0,0'])
 })
 
 test('CR4899284427: identical ids say the same-model limitation even when the host reported no usage at all', async ($, on) => {

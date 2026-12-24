@@ -4,28 +4,40 @@ import os
 import time
 
 from .budget import (
-    LOOP_STEPS, LOOP_TOKENS, PAIR_SHARE, SPEND_FLOOR, SPEND_SHARE, budget_usage, envelope_note, heavy, spent, usage_key, usage_keys,
+    LOOP_STEPS, LOOP_TOKENS, PAIR_SHARE, SPEND_FLOOR, SPEND_SHARE, budget_usage, envelope_note, heavy, pause_remedy, spent, usage_key, usage_keys,
     used_by,
 )
 from .candidate import (
-    QUEUED_STALE_S, check_view, checks_item, checks_running, gate_item, gate_waiter_running, open_gates, ready_to_accept,
+    QUEUED_STALE_S, check_view, checks_item, checks_running, gate_item, gate_waiter_running, landing_candidate, open_gates, ready_to_accept,
     recent_stale_pass, resting, table_of, verification_running, waiter_running, waiting_verifiers,
 )
 from .commits import project_is_repo
+from .goals import finished_view, goals_view, landed_view
 from .handover import handover_path
 from .journal import COORDINATOR, LEAD, INFORMATIONAL, VERIFICATION_FILE
 from .posts import (
     SEE_POST, disputers, disputes, idle_complete, latest_reports, ledger, readiness, rejected, repeated, runnable,
-    stronger, unanswered, unmet, unread_of, verdict_word,
+    newest_report, stronger, unaddressed_gaps, unanswered, unmet, unread_of, pass_coverage, verdict_word,
 )
 from .roster import (
-    accept_policy, cap, dependencies, effort_of, gate_on, kind_of, landed_commit, model_of, policy_of, successor,
+    accept_policy, cap, dependencies, effort_of, gate_on, has_pending_milestones, kind_of, landed_commit, model_of, open_leftovers, policy_of, successor,
     team_of,
 )
 from .wakes import (
     WAKE_ATTEMPTS, ignored, ready_successor, record_suppressed, rejects_ready, suppression_of, unreachable,
     unwoken_of, upstream_block, wakes_coordinator,
 )
+
+# How an uncovered item is settled: its report's author and number, twice.
+LEFTOVER_HOW = ("Settle each by its number: `confirm %s %d assign=<n>[,<n>]:<member>` gives it to a member (brief that member), "
+                "`confirm %s %d accept=<n>[,<n>]:<reason>` records it as accepted uncovered")
+LEFTOVER_CHARS = 160
+
+
+def leftover_list(left):
+    """The open items of LEFT (`open_leftovers`) with their numbers, each cut to a line's worth."""
+    return "; ".join("%d. %s" % (number, text if len(text) <= LEFTOVER_CHARS else text[:LEFTOVER_CHARS] + "…") for number, text in left)
+
 
 FAILED_IN_A_ROW = "@%s failed verification %d times in a row"
 REWORK_WARNING, REWORK_PAUSE = 2, 3  # failed verification cycles in a row
@@ -108,8 +120,8 @@ def attention(state, posts, d=None):
     for name, member in team.items():
         if member.get("paused"):
             items.append({"kind": "member_paused", "member": name, "seq": 0,
-                          "text": "@%s is paused: %s. With the user's word, raise it with member %s budget=+<tokens>, then resume %s"
-                                  % (name, member["paused"], name, name)})
+                          "text": "@%s is paused: %s. %s" % (name, member["paused"], pause_remedy(name, member)),
+                          **({"paused_by": member["paused_by"]} if member.get("paused_by") else {})})
         elif member.get("role") in {"worker", "verifier"} and member.get("id"):
             key = usage_key(member)
             mark = usage.get("marks", {}).get(key, [0, 0])  # steps and tokens when it last posted or read
@@ -122,6 +134,13 @@ def attention(state, posts, d=None):
         items.append({"kind": "question", "member": recipient, "seq": seq,
                       "text": "@%s has not answered @%s" % (recipient, asker)})
         asked.setdefault(asker, seq)
+    leftovers = [{"member": name, "seq": members[name]["leftover"]["seq"], "items": [text for _, text in left]}
+                 for name in members if (left := open_leftovers(name, members, posts))]
+    for entry in leftovers:
+        name = entry["member"]
+        items.append({"kind": "uncovered", "member": name, "seq": entry["seq"],
+                      "text": "@%s's confirmed report left %d item(s) uncovered that nobody has settled: %s. %s" % (
+                          name, len(entry["items"]), leftover_list(open_leftovers(name, members, posts)), LEFTOVER_HOW % ((name, entry["seq"]) * 2))})
     # Whose agent the engine could start now: a member that never began is a delivery route only for one of these, and
     # the wake rules read the same answer (see `can_receive_turn`).
     startable = set()
@@ -154,7 +173,7 @@ def attention(state, posts, d=None):
         return verdict_word(post) == "VERIFIED" and not post.get("partial")
 
     verified = [p for p in posts if passed(p)]
-    candidate = None
+    candidate, outdated = None, None
     if d is not None:
         try:
             with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
@@ -165,10 +184,10 @@ def attention(state, posts, d=None):
             and not candidate.get("partial") and not state.get("closed")):
         # A pass on the table is judged as acceptance judges it, not by the posts after it. Seen in an audit: a
         # follow-up worker's READY that changed no file was called stale, and a file edited with no report was not.
-        why = recent_stale_pass(d, candidate, len(posts))
-        if why:
+        outdated = recent_stale_pass(d, candidate, len(posts))
+        if outdated:
             items.append({"kind": "stale", "member": candidate["verified_by"], "seq": verified[-1]["seq"] if verified else 0,
-                          "text": "The pass of candidate %s no longer holds: %s" % (candidate.get("candidate"), why)})
+                          "text": "The pass of candidate %s no longer holds: %s" % (candidate.get("candidate"), outdated)})
     elif verified and verified[-1]["seq"] > state.get("accepted_seq", 0):
         changed = [p for p in posts if p["seq"] > verified[-1]["seq"] and p.get("kind") in {"ready", "revise"}
                    and members.get(p.get("subject", p["agent"]), {}).get("consult") != "1"]
@@ -195,6 +214,12 @@ def attention(state, posts, d=None):
                           owed.get("failed") or "the background step that waits for the verification lock ended before "
                           "the lock was free")})
     closed = bool(state.get("closed"))
+    is_accepted = isinstance(candidate, dict) and bool(candidate.get("accepted"))
+    # A project that is no Git work tree has no commit to wait for.
+    is_landed = is_accepted and bool(landed_commit(candidate) or not project_is_repo(d))
+    holds = not any(item["kind"] == "stale" for item in items) and not (closed and isinstance(candidate, dict) and candidate.get("stale"))
+    goals = goals_view(state, posts, ready, candidate, holds, is_landed)
+    finished = finished_view(state, posts, items, goals, ready, candidate, has_pending_milestones(state), startable)
     if closed:  # a finished run asks for nothing: what was left open is history
         items, asked = [], {}
     view = {name: {"type": kind_of(member), "model": model_of(member), "effort": effort_of(member),
@@ -221,7 +246,9 @@ def attention(state, posts, d=None):
     policy = policy_of(state)
     # One read of the candidate table: it names both the candidate waiting to be accepted and how it lands, which is
     # what the next line says (a shared candidate is committed after the accept, an isolated one is already in).
-    cand_table = table_of(d) if not closed and d is not None else None
+    last_table = table_of(d) if d is not None else None
+    last_cand = (last_table or {}).get("candidate")
+    cand_table = None if closed else last_table
     rta = None if cand_table is None else ready_to_accept(d, posts, cand_table)
     coord_seen = (members.get(COORDINATOR) or {}).get("last_read_seq", 0)
     coord_wake = None
@@ -283,13 +310,26 @@ def attention(state, posts, d=None):
         cand_id = check_now["candidate"] if isinstance(check_now, dict) else ""
         check_state = check_now["state"] if isinstance(check_now, dict) else ""
         quiet = {"key": "%d:%s:%s" % (last_seq, cand_id, check_state),
-                 "waiting_on": sorted({item["kind"] for item in items})}
+                 "waiting_on": sorted({item["kind"] for item in items}) + [
+                     "what @%s's report #%d left uncovered (settle it with confirm)" % gap for gap in unaddressed_gaps(members, posts) if gap[1]]}
     report = {"items": items, "members": view, "sent": sent, "unread": unread, "unread_through": through,
               "check": check_now, "gates": gates, "policy": policy, "ready_to_accept": rta,
               "coordinator_wake": coord_wake, "quiet": quiet, "resting": bool(rests),
+              # The newest report of a run with nothing left to do and nothing to land: its leader is told once for each.
+              "ended": newest_report(posts) if done else None,
               "approved": dict(state.get("approved") or {}), "closed_by": state.get("closed_by"),
               "accept": wake_policy["accept"],
               "commit_owed": commit_owed,
+              # The candidate whose checks, verdict, accept or commit is due: a coordinator is not replaced meanwhile. None once its pass no longer holds.
+              "landing": commit_owed or (None if closed or outdated else landing_candidate(cand_table, ready, posts)),
+              # What the run's result does not cover, by field: the leader's wake at the landing carries it, and at the
+              # close. `landed` is the candidate that landed: a shared checkout's commit writes no post that says so.
+              "left_open": {"uncovered": leftovers, **pass_coverage(posts, last_cand),
+                            "landed": last_cand if not closed and landed_commit(last_table) and not has_pending_milestones(state) else None},
+              # Where the task stands, for the person: each goal's state, the work that is in the project, and the end of
+              # a run that has nothing to put there.
+              "goals": goals, "landed": landed_view(state, posts, candidate, is_landed, has_pending_milestones(state), startable),
+              "finished": finished,
               "candidate_mode": (cand_table or {}).get("mode") if rta else None,
               # Whether a shared candidate's commit exists to be made: a project that is no Git repository lands it
               # another way, so the step below must not promise one.
@@ -307,6 +347,7 @@ NEXT_ACTIONS = {
     "question": "answer the question at {where}, or take it to the user",
     "unread": "read the board from {where} and act on it",
     "review": "rule on the report at {where}",
+    "uncovered": "settle what the report at {where} left uncovered",
     "rework": "decide whether the rework at {where} goes on",
     "dispute": "rule on the disputed finding at {where}",
     "loop": "stop the member looping at {where}",

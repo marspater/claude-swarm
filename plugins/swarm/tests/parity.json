@@ -1832,7 +1832,7 @@
    "expect": "VERIFIED"
   }
  ],
- "actions": ["account", "adopt", "agent-run", "approve", "attention", "bind", "checks", "claim", "close", "confirm", "dispatch", "event", "export", "grant", "handing", "handover", "init", "kill", "limit", "locate", "member", "milestone", "pause", "plan", "post", "prune", "read", "ready", "rearm", "replace", "restore", "resume", "retry", "revise", "revoke", "show", "started", "status", "sync", "tail", "unclaim", "verdict", "wake", "woke"],
+ "actions": ["account", "adopt", "agent-run", "approve", "attention", "bind", "checks", "claim", "close", "confirm", "diff", "dispatch", "event", "export", "goals", "grant", "handing", "handover", "init", "kill", "limit", "locate", "member", "milestone", "pause", "plan", "post", "prune", "read", "ready", "rearm", "replace", "restore", "resume", "retry", "revise", "revoke", "show", "started", "status", "sync", "tail", "unclaim", "verdict", "wake", "woke"],
  "effort": [["worker", "", "medium"], ["worker", "s", "low"], ["worker", "l", "high"], ["investigator", "s", "low"], ["investigator", "l", "high"], ["architect", "s", "medium"], ["architect", "l", "high"], ["explorer", "s", "low"], ["verifier", "m", "medium"]],
  "defaults": {"worker": ["sonnet", "medium"], "verifier": ["sonnet", "medium"], "explorer": ["haiku", "medium"], "investigator": ["opus", "medium"], "architect": ["opus", "high"], "designer": ["opus", "high"]},
  "edges": [
@@ -1877,7 +1877,7 @@
   {"post": {"seq": 6, "agent": "w", "text": "Parser done.", "kind": "ready"}, "expect": "READY"}
  ],
  "causes": ["compile", "unit", "integration", "seam", "hygiene", "spec-miss", "design", "review", "infra"],
- "decided_actions": {"board": ["init", "member", "limit", "replace", "confirm", "pause", "resume", "retry", "close", "kill", "prune", "bind", "post", "grant", "handover", "milestone", "checks", "export"], "verify": ["prepare", "accept", "commit"]},
+ "decided_actions": {"board": ["init", "member", "limit", "replace", "confirm", "pause", "resume", "retry", "close", "kill", "prune", "bind", "post", "grant", "handover", "milestone", "checks", "export", "goals"], "verify": ["prepare", "accept", "commit"]},
  "relayed_actions": {"board": ["dispatch"], "tools": ["SendMessage", "Agent"]},
  "brief": [
   {"post": {"seq": 1, "agent": "coordinator", "text": "@w fix the lexer", "ask": false, "brief": "w"}, "expect": "w"},
@@ -2005,7 +2005,7 @@
   {"name": "accept_preapproved", "occasion": {"on": "accept", "policy": {"wake_on_ready": "off", "wake_on_turn_end": "off", "wake_on_note": "off", "auto_grant": "off", "protected": "", "accept": "preapproved", "close": "coordinator", "coordinator": "agent"}}, "expect": null},
   {"name": "pause_budget", "occasion": {"on": "pause", "paused_by": "budget"}, "expect": "pause"},
   {"name": "pause_milestone_budget", "occasion": {"on": "pause", "paused_by": "milestone-budget"}, "expect": "pause"},
-  {"name": "pause_pause", "occasion": {"on": "pause", "paused_by": "pause"}, "expect": null},
+  {"name": "pause_pause", "occasion": {"on": "pause", "paused_by": "pause"}, "expect": "pause"},
   {"name": "pause_check", "occasion": {"on": "pause", "paused_by": "check"}, "expect": null},
   {"name": "pause_milestone_boundary", "occasion": {"on": "pause", "paused_by": "milestone-boundary"}, "expect": null},
   {"name": "pause_unknown", "occasion": {"on": "pause", "paused_by": null}, "expect": null},
@@ -2016,7 +2016,8 @@
   {"name": "revoked_unreachable", "occasion": {"on": "revoked", "why": "unreachable"}, "expect": "revoked"},
   {"name": "revoked_start_failed", "occasion": {"on": "revoked", "why": "start-failed"}, "expect": "revoked"},
   {"name": "revoked_rollover", "occasion": {"on": "revoked", "why": "rollover"}, "expect": null},
-  {"name": "revoked_never", "occasion": {"on": "revoked", "why": ""}, "expect": null}
+  {"name": "revoked_never", "occasion": {"on": "revoked", "why": ""}, "expect": null},
+  {"name": "finished", "occasion": {"on": "finished"}, "expect": "finished"}
  ],
  "context_stop": [
   {"kind": "worker", "cap": null, "stop": null},
@@ -2154,5 +2155,10 @@
   {"limits": {"budget_envelope": "5000000"}, "expect": 0},
   {"limits": {"budget": "0", "budget_envelope": "5000000"}, "expect": 0}
  ],
- "new_run": {"budget": 3000000}
+ "new_run": {"budget": 3000000},
+ "goals_calls": [
+  {"rest": "goals", "expect": "board goals-read", "read": true},
+  {"rest": "goals push=Pushed", "expect": "board goals", "read": false},
+  {"rest": "goals done=push:https://example.test/pull/7", "expect": "board goals", "read": false}
+ ]
 }
