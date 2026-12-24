@@ -6,7 +6,7 @@ export type RenderCause = (typeof RENDER_CAUSES)[number]
 // One table of names for what asked for a draw: `causes` says whether a poll, a press or a clock asked, which cannot
 // tell a settle's fallback from a diff landing. A draw names the site that asked for it, so a burst on a recording is
 // read against that site rather than guessed at.
-export const INVALIDATE_SITES = ['settle', 'age', 'talk', 'browse', 'edges', 'diff', 'export', 'band', 'open', 'close', 'pages', 'history', 'routes', 'theme', 'title', 'status'] as const
+export const INVALIDATE_SITES = ['settle', 'age', 'talk', 'browse', 'edges', 'diff', 'export', 'band', 'open', 'close', 'pages', 'history', 'routes', 'theme', 'title', 'details', 'goals', 'status'] as const
 export type InvalidateSite = (typeof INVALIDATE_SITES)[number]
 export type RenderTally = {
   readonly renders: number

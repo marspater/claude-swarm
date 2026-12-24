@@ -4,7 +4,7 @@ import type { EngineInterface, ResolveInput } from 'claude-code'
 import type { Milestone, MilestoneBoundary, Post, Swarm } from '../types'
 import { CLIP, counted, formatMarkdown, verdictOf } from './text'
 import { acceptPolicy, isChecking, isGating } from './roster'
-import { emblemStateOf, liveIndicator, memberAccents, memberHex, progressBar, semanticIcon, swarmEmblem, verdictIconOf } from './palette'
+import { SWITCH_PX, chevron, emblemStateOf, liveIndicator, memberAccents, memberHex, progressBar, semanticIcon, swarmEmblem, toggleSwitch, verdictIconOf } from './palette'
 import { graphHeight, graphWidth } from './graph'
 import { noteRenderCause } from './render-log'
 import { userWaits } from './status'
@@ -75,6 +75,13 @@ export function imageSlot(
   )
 }
 
+/** A bar as wide as what holds it, from its left edge: an estimate of that width is short of it, never in the middle of it. */
+export function wideBar($: EngineInterface, e: AnyRenderEvent, props: Parameters<typeof imageSlot>[2]) {
+  const { Box } = $.ui.resolve(e)
+  const bar = imageSlot($, e, props)
+  return bar && <Box flexDirection="row">{bar}</Box>
+}
+
 /** The Swarm Board shortcut's badge: what a live run is doing (paused, working, coordinating, checking, waiting for the person, landed) and its attention count. */
 export function shortcutBadge(shown: Swarm | undefined): ShortcutBadge {
   if (shown === undefined || shown.dir === '' || shown.isClosed) return { text: '', color: 'claude', isPrimary: false }
@@ -92,7 +99,7 @@ export function shortcutBadge(shown: Swarm | undefined): ShortcutBadge {
     // No member works while a candidate's checks run: without this row the run read as finished (seen 2026-12-23).
     [isChecking(shown) || isGating(shown), 'checks running'],
     [waitsForAcceptance(shown), 'waiting for you'],
-    [waits.some(wait => wait.kind === 'close'), 'landed, needs you'],
+    [waits.some(wait => wait.kind === 'close'), `${shown.landed?.final ? 'landed' : 'finished'}, needs you`],
     [shown.isResting === true, 'landed'],
   ] as const).find(([holds]) => holds)?.[1]
   const text = [activity, attention > 0 ? attentionCount(attention) : undefined].filter(Boolean).join(' · ')
@@ -117,7 +124,9 @@ export type AnyRenderEvent = ResolveInput
 
 /**
  * The pane's controls share one pill, so every one has the same height and chrome:
- * - an action is the pill (`pillButton`), primary when it is the step to take or a toggle that is on;
+ * - an action is the pill (`pillButton`), primary when it is the step to take;
+ * - what is shown or not is a switch and a word (`switchButton`), whose word never changes with it;
+ * - what opens in place is a chevron and a line (`disclosure`);
  * - a step that cannot be taken now is that pill's empty outline, as tall as the pills beside it (`disabledControl`);
  * - a tab is a pill inside the one bordered bar that holds the tabs, centred (`TAB_BAR`);
  * - a label that does nothing has no pill at all.
@@ -128,11 +137,13 @@ export const TAB_BAR = { borderStyle: 'round', borderColor: 'subtle', borderDimC
 // A row that holds steps: `stretch` makes an outlined step as tall as the pills, whose own height is fixed. A label
 // in such a row goes through `rowLabel`, or it would sit at the top.
 export const STEP_ROW = { flexDirection: 'row', columnGap: 'xs', rowGap: 'xs', alignItems: 'stretch', flexWrap: 'wrap', minWidth: 0 } as const
+// A row of switches: no pill to stretch beside, and more room between, since no border sets one off from the next.
+export const SWITCH_ROW = { ...STEP_ROW, alignItems: 'center', columnGap: 'sm' } as const
 export const DISABLED_PILL = { borderStyle: 'single', borderColor: 'subtle', paddingX: 'md', paddingY: 0, minHeight: 1.25, flexShrink: 0, alignItems: 'center', justifyContent: 'center' } as const
 
 /**
  * Compact pill button for toolbars and card actions. TONE `caution` marks the one that stops something that runs
- * (Pause run).
+ * (Pause run, a replay's Pause).
  */
 export function pillButton(
   $: EngineInterface,
@@ -179,6 +190,61 @@ export function disabledControl($: EngineInterface, e: AnyRenderEvent, key: stri
   }
   return (
     <Box key={`off-${key}`} {...DISABLED_PILL}>{text}</Box>
+  )
+}
+
+interface SwitchProps { readonly key: string; readonly label: string; readonly isOn: boolean; readonly onPress: () => void | Promise<unknown> }
+
+/** What a switch says where no image is drawn. */
+const switchText = (label: string, isOn: boolean): string => `${isOn ? '●' : '○'} ${label}`
+
+function switchFace($: EngineInterface, e: AnyRenderEvent, label: string, isOn: boolean) {
+  const { Box, Text } = $.ui.resolve(e)
+  return (
+    <Box flexDirection="row" alignItems="center" columnGap="xs">
+      {imageSlot($, e, { source: toggleSwitch(isOn), alt: isOn ? 'shown' : 'hidden', ...SWITCH_PX })}
+      <Text size="caption" weight="medium" dimColor={!isOn}>{label}</Text>
+    </Box>
+  )
+}
+
+/** Whether something is drawn, as a switch: on is shown. The label says what, and stays as it is, so a press moves nothing. */
+export function switchButton($: EngineInterface, e: AnyRenderEvent, { key, label, isOn, onPress }: SwitchProps) {
+  if (e.surface === 'terminal') return pillButton($, e, { key, label: switchText(label, isOn), onPress })
+  const { Button } = $.ui.resolve(e)
+  const press = () => {
+    noteRenderCause('press')
+    return onPress()
+  }
+  return <Button key={key} plain label={`${label}: ${isOn ? 'shown' : 'hidden'}`} onPress={press}>{switchFace($, e, label, isOn)}</Button>
+}
+
+/** A switch with nothing to show, which is no control. */
+export function disabledSwitch($: EngineInterface, e: AnyRenderEvent, key: string, label: string) {
+  if (e.surface === 'terminal') return disabledControl($, e, key, switchText(label, false))
+  const { Box } = $.ui.resolve(e)
+  return <Box key={`off-${key}`}>{switchFace($, e, label, false)}</Box>
+}
+
+interface DisclosureProps { readonly key: string; readonly label: string; readonly isOpen: boolean; readonly onPress: () => void }
+
+/** A line that opens what is under it. */
+export function disclosure($: EngineInterface, e: AnyRenderEvent, { key, label, isOpen, onPress }: DisclosureProps) {
+  const { Box, Button, Text } = $.ui.resolve(e)
+  const press = () => {
+    noteRenderCause('press')
+    onPress()
+  }
+  // The label is what a surface without images draws and what a screen reader says, so it tells whether it is open.
+  return (
+    <Box key={`${key}-row`} flexDirection="row">
+      <Button key={key} plain label={`${label}: ${isOpen ? 'open' : 'closed'}`} onPress={press}>
+        <Box flexDirection="row" alignItems="center" columnGap="xs">
+          {imageSlot($, e, { source: chevron(isOpen), alt: isOpen ? 'open' : 'closed', width: 12, height: 12 }) ?? <Text dimColor>{isOpen ? '▾' : '▸'}</Text>}
+          <Text size="caption" weight="medium" dimColor>{label}</Text>
+        </Box>
+      </Button>
+    </Box>
   )
 }
 
@@ -420,6 +486,15 @@ export function GraphRouteList(
   )
 }
 
+interface BroadcastProps { readonly hasBroadcast: boolean; readonly isExpanded: boolean; readonly onToggleExpand: () => Promise<boolean> }
+
+/** Whether a post to @all is drawn as a route to each member it reached; no control where no post went to @all. */
+export function broadcastSwitch($: EngineInterface, e: AnyRenderEvent, { hasBroadcast, isExpanded, onToggleExpand }: BroadcastProps) {
+  return hasBroadcast
+    ? switchButton($, e, { key: 'expand-all', label: '@all routes', isOn: isExpanded, onPress: onToggleExpand })
+    : disabledSwitch($, e, 'expand-all', '@all routes')
+}
+
 export function GraphControls(
   $: EngineInterface,
   e: RichRenderEvent,
@@ -477,15 +552,13 @@ export function GraphControls(
             {!live && pillButton($, e, {
               key: 'replay-live',
               label: shown.isClosed || isBrowsed ? 'Latest' : 'Go live',
-              variant: 'primary',
               onPress: () => onSeek(0),
             })}
           </Box>
         )}
-        <Box {...STEP_ROW}>
-          {hasBroadcast
-            ? pillButton($, e, { key: 'expand-all', label: isExpanded ? 'Collapse @all' : 'Expand @all', variant: isExpanded ? 'primary' : 'secondary', onPress: onToggleExpand })
-            : disabledControl($, e, 'expand-all', 'Expand @all')}
+        <Box {...SWITCH_ROW}>
+          {rowLabel($, e, 'Show')}
+          {broadcastSwitch($, e, { hasBroadcast, isExpanded, onToggleExpand })}
           {inactiveControl}
           {retiredControl}
         </Box>
@@ -495,7 +568,7 @@ export function GraphControls(
         {step('replay-first', 'First', index > 0 ? shown.posts[0]!.seq : undefined)}
         {step('replay-back', '‹ Prev', index > 0 ? shown.posts[index - 1]!.seq : undefined)}
         {last > 0
-          ? pillButton($, e, { key: 'replay-play', label: playing ? 'Pause' : 'Play', variant: playing ? 'primary' : 'secondary', onPress: onPlay })
+          ? pillButton($, e, { key: 'replay-play', label: playing ? 'Pause' : 'Play', tone: playing ? 'caution' : undefined, onPress: onPlay })
           : disabledControl($, e, 'replay-play', 'Play')}
         {step('replay-next', 'Next ›', index < last ? shown.posts[index + 1]!.seq : undefined)}
         {step('replay-last', 'Last', index < last ? shown.posts[last]!.seq : undefined)}

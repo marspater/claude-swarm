@@ -10,16 +10,17 @@ import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advis
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
 import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, UNKNOWN_READ, acceptPolicy, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
-import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type HolderSpot, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
+import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
-import { CoordinatorCard, HolderLine, LeaderCard, holderOf as holderSpotOf, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
+import { CoordinatorCard, LeaderCard, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
 import { AGENT_BUSY, COORDINATOR, COORDINATOR_TYPE, INIT_IS_THE_LEADERS, LEAD, LEADER_DENIAL, leaderDenial, POSTS_AS_ITSELF, RESTART_AT, ROLE_COMMANDS_DENIAL, ROLE_LOST, ROLE_NOT_HELD, ROLE_PAGE, ROLLOVER, UNREACHABLE, clipMiddle, handoffAsk, holderOf, isAgentLed, leaderMay, leaderMayRun, leadItems, LEAD_ITEM, awaitsClose, lostRole, openAsks, reachOf, successorPrompt } from './lease'
 import { ACTION_FIELDS, BOARD_FIELDS, BOARD_READS, COMMIT_ID, COORDINATOR_TAKES, FIELD_ACTION, PAGE, PAUSE_REPORTS, REPORT_ACTIONS, TEXT_LIMIT, VERDICT_FIELDS, questionArgs, showArgs, type BoardInput } from './board-tool'
 import { MIN_LABEL_PX, SVG_LIMIT, drawGraph, earlierEdgesOf, edgesOf, isBroadcast, labelPx, pairOf, visibleMembers } from './graph'
-import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, pillButton, disabledControl, STEP_ROW, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
+import { HUES, PANE as VIEW_PANE, findKey, textCount, GraphMembersStrip, GraphPostCard, shortcut, openBoard, GraphCanvas, GraphRouteList, GraphControls, MilestoneLine, broadcastSwitch, pillButton, disabledControl, STEP_ROW, SWITCH_ROW, switchButton, wideBar, rowLabel, TAB_BAR, waitsForAcceptance, attentionCount, imageSlot, slotFloors } from './view'
 import { NO_BUDGET, type StandingBudget, type TakenRun, boardAnswer, boardCommand, takenRun, headOf, standingBudget, owedBeforeTail, reportOf, digest, lookupKey, resolveRunDir, openRunHere, leftRunning, workingFolders, AMBIGUOUS, UNREGISTERED, WRONG_RUN, adopt, logEvent, stillPaused, runName, runNames, runFromAt, swarmRoot, isProjectRun, isClosedRun } from './runs'
-import { GoalsView, RunLine, WaitBanner, budgetShares } from './goals'
-import { PAUSE_KEY, bandLine, coverageLines, goalCount, noticeOf, runLine, runPhase, userWaits } from './status'
+import { GoalsView } from './goals'
+import { RunHeader, WaitBanner } from './header'
+import { PAUSE_KEY, bandLine, coverageLines, goalCount, noticeOf, runLine, userWaits } from './status'
 import { countRender, forgetRenders, invalidateRender, noteRenderCause } from './render-log'
 import { owesSettleArm, settlePairKey } from './settle'
 import { sameSnapshot } from './snapshot'
@@ -40,8 +41,7 @@ const NO_RUN_AGENT = 'swarm: agents run only inside a Swarm run the user started
 const NO_RUN_BOARD = 'There is no Swarm run here: the board tool works only inside a Swarm run the user started with /swarm:swarm.'
 
 
-const TABS: Tab[] = ['board', 'attention', 'members', 'graph', 'goals']
-const BUDGET_INKS = { accent: undefined, success: undefined, warning: 'warning', error: 'error' } as const satisfies Record<BarTone, 'warning' | 'error' | undefined>
+const TABS: Tab[] = ['goals', 'board', 'attention', 'members', 'graph']
 const REPLAY_FRAME_MS = 1200
 
 // Every new graph source reloads the host's sandboxed frame, and members report statuses many times a second.
@@ -147,6 +147,9 @@ let runEdge: { dir: string; older?: boolean; newer?: boolean } = { dir: '' }
 const shownSwarm = async ($: EngineInterface) => browsed ?? await read($, swarm)
 // The run whose long title is shown whole; '' for none.
 let titleOpen = ''
+// The run whose Details are open in the header, and what is open on the Goals tab of which run.
+let detailsOf = ''
+let goalsOpen: { readonly dir: string; readonly keys: ReadonlySet<string> } = { dir: '', keys: new Set() }
 // Lightweight in-flight indicators for async pane actions.
 let loadingDiffSeq = 0
 // The request that shows each, 0 for none: one a navigation or a newer request made stale shows nothing, and its end
@@ -436,7 +439,7 @@ function windUp(dir: string, used: number, budget: number): void {
   windTold.clear()
 }
 // What the pane last saw of a led run's coordinator, so that a change is drawn as one: who has the run, its state, its context.
-let leadSeen: { dir: string; holder?: Seen<HolderSpot>; kind?: Seen<Standing['kind']>; held?: Seen<number | undefined> } = { dir: '' }
+let leadSeen: { dir: string; kind?: Seen<Standing['kind']>; held?: Seen<number | undefined> } = { dir: '' }
 // The line pinned under the prompt, the snapshot it was drawn from, and what the person was told of the run: each wait
 // once, by its key. A run left paused by a press in the pane is no news to who pressed.
 let statusShown = ''
@@ -1951,12 +1954,13 @@ function stateColor(isFailed: boolean, detail: string): DetailColor {
   if (isFailed) return 'error'
   return detail === REPORTED_READY ? 'success' : 'warning'
 }
-/** What an open run waits for, first that holds: a pause, the person's acceptance, a follow-up after its landing, an attention item, or nothing. */
-type RunWait = 'paused' | 'accept' | 'rest' | 'attention' | 'none'
+/** What an open run waits for, first that holds: a pause, the person's acceptance, a follow-up after its landing or its end, an attention item, or nothing. */
+type RunWait = 'paused' | 'accept' | 'rest' | 'finished' | 'attention' | 'none'
 function runWaitOf(shown: Swarm): RunWait {
   if (shown.isPaused) return 'paused'
   if (waitsForAcceptance(shown)) return 'accept'
   if (shown.isResting) return 'rest'
+  if (shown.finished) return 'finished'
   return shown.attention.length ? 'attention' : 'none'
 }
 // What the coordinator's card says of an open run when the roster says nothing of it: by what the run waits for, with
@@ -1965,6 +1969,7 @@ const COORDINATOR_DETAILS = {
   paused: { detail: () => 'run paused', icon: 'paused', color: 'warning' },
   accept: { detail: (_, isDriven) => isDriven ? 'waiting for you: /swarm-approve accept' : 'waiting for the user to accept', icon: 'warn', color: 'warning' },
   rest: { detail: () => 'landed · open for follow-ups', icon: 'ready', color: 'success' },
+  finished: { detail: () => 'finished · open for follow-ups', icon: 'ready', color: 'success' },
   attention: { detail: items => `${counted(items, 'item')} to look at`, icon: 'warn', color: 'warning' },
   none: { detail: () => 'nothing needs attention', icon: 'ready', color: 'success' },
 } as const satisfies Record<RunWait, { detail: (items: number, isDriven: boolean) => string; icon: SemanticIconKind; color: DetailColor }>
@@ -1986,7 +1991,6 @@ const APPROVAL_FAILED = {
   accept: { lead: '', silent: 'the acceptance did not land, and the board gave no reason. Ask the coordinator why.' },
   close: { lead: 'the run was not closed: ', silent: 'the run was not closed, and the board gave no reason. Ask the coordinator why.' },
 } as const satisfies Record<'accept' | 'close', { lead: string; silent: string }>
-const REST_CLOSE = { user: ' · /swarm-approve close when done', coordinator: ' · ask the coordinator to close it when done', preapproved: '' } as const satisfies Record<Policy['close'], string>
 /**
  * The member a write is checked for: its call, its roster entry, the roster, the project's folder and the folder its
  * shell is in. Only a relative path is read from the shell's folder: a `cd` in any command moves it, and the claims
@@ -6267,7 +6271,8 @@ export const register: Register = on => {
     isCoordinatorBusy = isEnding = isRefreshOwed = isPaneOpen = isWatched = isBandWatched = false
     activeCoordinatorTurnId = undefined
     // A start that follows no session.end (a reload) still opens its run's pane and reads its state anew.
-    opened = closedRun = titleOpen = ''
+    opened = closedRun = titleOpen = detailsOf = ''
+    goalsOpen = { dir: '', keys: new Set() }
     loadingDiffSeq = 0
     loadingHistory = retryingRun = 0
     exportingRun = 0
@@ -7705,7 +7710,8 @@ export const register: Register = on => {
     isolatedAgents.clear()
     actorTools.clear()
     stepTools.clear()
-    opened = closedRun = titleOpen = ''
+    opened = closedRun = titleOpen = detailsOf = ''
+    goalsOpen = { dir: '', keys: new Set() }
     loadingDiffSeq = 0
     loadingHistory = retryingRun = 0
     exportingRun = 0
@@ -8281,8 +8287,8 @@ export const register: Register = on => {
     const mood = shown.mood ?? 'sleep'
     // Desktop recreates non-interactive <Svg> <img> siblings on every Pane render: continuous=true advances
     // hiveOffset to live wall-clock `now - clock.start` so recreated hive artwork resumes mid-animation.
-    // The hive art is 44x22: a narrow pane draws it at 1x, a wide one at 2x, never at a blurring fractional scale.
-    const isCompactHive = columns < 48
+    // The hive art is 44x22: a very narrow pane draws it at 1x, any other at 2x, never at a blurring fractional scale.
+    const isCompactHive = columns < 36
     const hiveWidth = isCompactHive ? 44 : 88
     const hiveHeight = isCompactHive ? 22 : 44
     const hiveOffset = phase(slot('hive'), shown.dir, `${shown.dir ? 'header' : 'empty'}/${mood}/${tabView}/${isCompactHive ? 's' : 'l'}`, now, false, true)
@@ -8341,21 +8347,11 @@ export const register: Register = on => {
     const retired = retiredOf(shown.members)
     const memberOrder = new Map(shown.members.map((member, idx) => [member.name, idx]))
     const hueOf = (name: string) => HUES[(memberOrder.get(name) ?? -1) % HUES.length] ?? 'subtle'
-    // Both are controls wherever they are drawn, even at (0): a count is no reason to take a control away.
+    // Both are controls wherever they are drawn, even at 0: a count is no reason to take a control away.
     const inactiveToggle = (count: number) =>
-      pillButton($, e, {
-        key: 'hide-inactive',
-        label: `${hiding ? 'Show inactive' : 'Hide inactive'} (${count})`,
-        variant: hiding ? 'primary' : 'secondary',
-        onPress: () => update($, hideInactive, isOn => !isOn),
-      })
+      switchButton($, e, { key: 'hide-inactive', label: `Inactive ${count}`, isOn: !hiding, onPress: () => update($, hideInactive, isOn => !isOn) })
     const retiredToggle = (count: number) =>
-      pillButton($, e, {
-        key: 'hide-retired',
-        label: `${hidingRetired ? 'Show retired' : 'Hide retired'} (${count})`,
-        variant: hidingRetired ? 'primary' : 'secondary',
-        onPress: () => update($, hideRetired, isOn => !isOn),
-      })
+      switchButton($, e, { key: 'hide-retired', label: `Retired ${count}`, isOn: !hidingRetired, onPress: () => update($, hideRetired, isOn => !isOn) })
 
     // A run an agent coordinates: who has it, on the header and on two cards of their own. No other run has `lead`.
     const led = shown.lead
@@ -8366,7 +8362,7 @@ export const register: Register = on => {
     }
     if (led) {
       const was = leadSeen.dir === shown.dir ? leadSeen : { dir: shown.dir }
-      leadSeen = { dir: shown.dir, holder: seenChange(was.holder, holderSpotOf(led.state, room), now), kind: seenChange(was.kind, led.state.kind, now), held: seenChange(was.held, led.held, now) }
+      leadSeen = { dir: shown.dir, kind: seenChange(was.kind, led.state.kind, now), held: seenChange(was.held, led.held, now) }
     }
     const leadProps = led && { mode: 'agent' as const, state: led.state, room, stage: stageOf(), isDriven, columns, now }
     // A run looked at is read once, so what could not be read is read again only on a press, in place.
@@ -8375,11 +8371,6 @@ export const register: Register = on => {
       label: retryingRun !== 0 && retryingRun === browseGen ? 'Retrying…' : 'Retry',
       onPress: () => reloadBrowsed($),
     })
-    const working = shown.members.filter(m => m.status === 'working').length
-    const coordinating = shown.members.filter(m => m.status === 'coordinating').length
-    const waiting = shown.members.filter(m => m.role !== 'coordinator' && AGENT_AT_REST.has(m.status)).length
-    const failed = shown.members.filter(m => m.status === 'failed' || m.status === 'unreachable').length
-    const stopped = shown.members.filter(m => m.status === 'stopped').length
     const tokens = shown.tokens
     const total = tokensUsed(tokens)
     // Why a paused run stays paused, in the person's words: the header and the paused attention item say the same.
@@ -8847,7 +8838,16 @@ export const register: Register = on => {
           </Box>
         )
     } else if (current === 'goals') {
-      body = GoalsView($, e, { goals: shown.goals, isUnavailable: Boolean(shown.attentionUnavailable), columns, onOpenPost: openPost })
+      const openKeys = goalsOpen.dir === shown.dir ? goalsOpen.keys : new Set<string>()
+      body = GoalsView($, e, {
+        goals: shown.goals, isUnavailable: Boolean(shown.attentionUnavailable), columns, onOpenPost: openPost,
+        isOpen: key => openKeys.has(key),
+        onToggle: key => {
+          noteRenderCause('press')
+          goalsOpen = { dir: shown.dir, keys: openKeys.has(key) ? new Set([...openKeys].filter(one => one !== key)) : new Set([...openKeys, key]) }
+          invalidateRender($, 'goals')
+        },
+      })
     } else if (current === 'attention') {
       // A kind this version does not know is still shown, uncoloured.
       const tone = (kind: string) =>
@@ -9350,7 +9350,8 @@ export const register: Register = on => {
         <Box flexDirection="column" marginTop="sm" gap="md">
           {MilestoneLine($, e, { milestones: shown.milestones, boundary: shown.milestoneBoundary, tokensUsed: total, mode: 'list' })}
           {shown.members.length > 0 && (
-            <Box flexDirection="row" justifyContent="flex-end" columnGap="xs">
+            <Box {...SWITCH_ROW} justifyContent="flex-end">
+              {rowLabel($, e, 'Show')}
               {inactiveToggle(inactive.size)}
               {retiredToggle(retired.size)}
             </Box>
@@ -9552,10 +9553,9 @@ export const register: Register = on => {
       const feedMembers = shown.members.filter(member => !hiddenSet.has(member.name) && member.posts > 0)
       body = (
         <Box flexDirection="column" marginTop="sm" gap="sm" minWidth={0}>
-          <Box {...STEP_ROW}>
-            {hasBroadcast
-              ? pillButton($, e, { key: 'expand-all', label: isExpanded ? 'Collapse @all' : 'Expand @all', variant: isExpanded ? 'primary' : 'secondary', onPress: () => update($, expandAll, isOn => !isOn) })
-              : disabledControl($, e, 'expand-all', 'Expand @all')}
+          <Box {...SWITCH_ROW}>
+            {rowLabel($, e, 'Show')}
+            {broadcastSwitch($, e, { hasBroadcast, isExpanded, onToggleExpand: () => update($, expandAll, isOn => !isOn) })}
             {inactiveToggle(hideable.length)}
             {retiredToggle(retiredHideable.length)}
           </Box>
@@ -9569,28 +9569,11 @@ export const register: Register = on => {
       )
     }
 
-    // Two lines of the heading's column: the pane's width less the hive's, at about 1.25 columns a heading character.
+    // Two lines of the heading's column: the pane's width less the hive's and its gap, at a column a character. The
+    // desktop's heading takes .84 of one (measured 2026-12-24), which leaves room for the word a line breaks before.
     const hiveCols = isCompactHive ? 6 : 11
-    const titleRoom = 2 * Math.max(12, Math.floor((columns - (HeaderArt ? hiveCols : 0)) / 1.25))
+    const titleRoom = 2 * Math.max(12, columns - (HeaderArt ? hiveCols : 0))
     const isTitleCut = visualWidth(shown.title) > titleRoom
-    const activeSummary = [
-      coordinating > 0 ? `${coordinating} coordinating` : '',
-      `${working} working`,
-      `${waiting} waiting`,
-    ].filter(Boolean).join(' · ')
-    // A run that waits on the person says so, in place of counts that read as work going on.
-    const waitSummaries: Readonly<Partial<Record<RunWait, string>>> = {
-      rest: `Landed · open for follow-ups${isDriven ? REST_CLOSE[shown.policy?.close ?? 'coordinator'] : ''}`,
-    }
-    const postCount = counted(shown.total ?? shown.posts.length, 'post')
-    // The banner above says what the run waits for: no line says it twice, and none counts the members it left idle.
-    const isBannered = userWaits(shown).length > 0 && !working
-    const waitSummary = isBannered ? postCount : waitSummaries[runWaitOf(shown)]
-    // First that holds names the run's state; an open, unpaused run says what it waits for, else what its members do.
-    const headerState = ([
-      [shown.isClosed, 'Closed'],
-      [shown.isPaused, <Text key="paused" color="warning" weight="medium">Paused</Text>],
-    ] as const).find(([holds]) => holds)?.[1] ?? waitSummary ?? activeSummary
     // Why a paused run stays paused, said only where this conversation drives it and Resume run is not the step.
     const pauseReason = !shown.isClosed && isDriven && pause?.key !== 'other' ? pauseText : undefined
     // A paused run's step in the Run row: what the board's `resume` would take, else the step disabled (its reason is
@@ -9609,63 +9592,37 @@ export const register: Register = on => {
     const budgetPercent = Math.round(budgetRatio * 100)
     const budgetTone: BarTone = budgetRatio >= 0.9 ? 'error' : budgetRatio >= 0.75 ? 'warning' : 'accent'
     const isHeaderLive = !browsed && !shown.isClosed && !shown.isPaused
-    const budgetBarWidth = columns < 40 ? 80 : columns < 80 ? 120 : 180
     const dividerWidth = Math.max(120, Math.min(4096, Math.round((columns - 1) * 8.5)))
-    const budgetOffset = phase(slot('budget'), shown.dir, `${budgetPercent}/${budgetTone}/${isHeaderLive}/${tabView}/${budgetBarWidth}`, now)
+    const budgetOffset = phase(slot('budget'), shown.dir, `${budgetPercent}/${budgetTone}/${isHeaderLive}/${tabView}/${dividerWidth}`, now)
 
     return (
       <Box flexDirection="column" minWidth={0}>
         {WaitBanner($, e, { shown, isDriven, pause: pauseReason, onOpenPost: openPost })}
-        <Box flexDirection="row" alignItems="center" columnGap="sm" minWidth={0}>
-          {/* A narrow pane gives the title the hive's room while keeping exact integer pixel scaling (1x or 2x).
-              The host clamps no lines, so a title longer than two lines of its column is cut at a word. */}
-          {HeaderArt && imageSlot($, e, { key: 'hive', source: hiveArt(mood, hiveOffset), alt: `Swarm hive: ${shown.mood ?? 'sleep'}`, width: hiveWidth, height: hiveHeight })}
-          <Box flexDirection="column" gap="xs" flexGrow={1} flexShrink={1} minWidth={0}>
-            <Text size="heading" weight="semibold" wrap="wrap">{isTitleCut && titleOpen !== shown.dir ? clip(shown.title, titleRoom) : shown.title}</Text>
-            {isTitleCut && (
-              <Box flexDirection="row" alignItems="center">
-                {pillButton($, e, {
-                  key: 'title-more',
-                  label: titleOpen === shown.dir ? 'Show less of the title' : 'Show the whole title',
-                  onPress: () => { titleOpen = titleOpen === shown.dir ? '' : shown.dir; invalidateRender($, 'title') },
-                })}
-              </Box>
-            )}
-            {RunLine($, e, { shown, now, isDriven })}
-            <Text dimColor tabular wrap="truncate-end">
-              {headerState}
-              {!shown.isClosed && failed > 0 && <Text color="error" weight="medium">{` · ${failed} failed`}</Text>}
-              {!shown.isClosed && stopped > 0 && <Text color="error" weight="medium">{` · ${stopped} stopped`}</Text>}
-              {checks && runPhase(shown, now).on !== 'checks' && ` · ${checks}`}
-              {shown.milestones?.length ? ' · ' : ''}
-              {MilestoneLine($, e, { milestones: shown.milestones, boundary: shown.milestoneBoundary, compacting: Boolean(owedCompaction?.milestone), mode: 'header' })}
-              {headerState !== postCount && ` · ${postCount}`}
-            </Text>
-            {/* Its own line, wrapped whole, where the banner opens on something else: the only word on why the Run row's resume is disabled. */}
-            {pauseReason && !userWaits(shown)[0]?.key.startsWith(PAUSE_KEY) && <Text size="caption" color="warning" wrap="wrap">{pauseReason}</Text>}
-            {leadProps && HolderLine($, e, { ...leadProps, holder: leadSeen.holder })}
-            {HeaderArt && shown.budget > 0 && (
-              <Box flexDirection="row" alignItems="center" columnGap="xs">
-                {imageSlot($, e, {
-                  source: progressBar(budgetRatio, budgetTone, isHeaderLive && total > 0, budgetOffset, budgetBarWidth, total > 0 && !shown.isClosed),
-                  alt: `Token budget ${Math.round(budgetRatio * 100)}%`,
-                  width: budgetBarWidth,
-                  height: 6,
-                })}
-                <Text size="caption" color={budgetRatio >= 0.9 ? 'error' : budgetRatio >= 0.75 ? 'warning' : undefined} dimColor={budgetRatio < 0.75} tabular>
-                  {`${Math.round(budgetRatio * 100)}%`}
-                </Text>
-              </Box>
-            )}
-            {budgetShares(shown) !== '' && (
-              <Text key="budget-shares" size="caption" dimColor tabular wrap="wrap">
-                {/* The desktop says the share beside its bar. */}
-                {!HeaderArt && shown.budget > 0 ? <Text color={BUDGET_INKS[budgetTone]}>{`${budgetPercent}% spent: `}</Text> : 'Spent by '}
-                {budgetShares(shown)}
-              </Text>
-            )}
-          </Box>
-        </Box>
+        {RunHeader($, e, {
+          shown, now, columns, isDriven, checks, budgetTone,
+          // The host clamps no lines, so a title longer than two lines of its column is cut at a word.
+          title: isTitleCut && titleOpen !== shown.dir ? clip(shown.title, titleRoom) : shown.title,
+          titleStep: isTitleCut && (
+            <Box flexDirection="row" alignItems="center">
+              {pillButton($, e, {
+                key: 'title-more',
+                label: titleOpen === shown.dir ? 'Show less of the title' : 'Show the whole title',
+                onPress: () => { titleOpen = titleOpen === shown.dir ? '' : shown.dir; invalidateRender($, 'title') },
+              })}
+            </Box>
+          ),
+          hive: HeaderArt ? imageSlot($, e, { key: 'hive', source: hiveArt(mood, hiveOffset), alt: `Swarm hive: ${shown.mood ?? 'sleep'}`, width: hiveWidth, height: hiveHeight }) : null,
+          budgetBar: shown.budget > 0 && wideBar($, e, {
+            source: progressBar(budgetRatio, budgetTone, isHeaderLive && total > 0, budgetOffset, dividerWidth, total > 0 && !shown.isClosed),
+            alt: `Token budget ${budgetPercent}%`, width: dividerWidth, height: 6,
+          }),
+          // The only word on why the Run row's resume is disabled, where the banner opens on something else.
+          pause: userWaits(shown)[0]?.key.startsWith(PAUSE_KEY) ? undefined : pauseReason,
+          lead: led && { state: led.state, room, stage: stageOf() },
+          milestone: MilestoneLine($, e, { milestones: shown.milestones, boundary: shown.milestoneBoundary, compacting: Boolean(owedCompaction?.milestone), mode: 'header' }),
+          isOpen: detailsOf === shown.dir,
+          onToggle: () => { detailsOf = detailsOf === shown.dir ? '' : shown.dir; invalidateRender($, 'details') },
+        })}
         {error && (
           <Box flexDirection="row" alignItems="center" columnGap="xs" marginTop="xs" borderStyle="round" borderColor="warning" borderDimColor paddingX="sm" paddingY="xs" minWidth={0}>
             {HeaderArt && imageSlot($, e, { source: semanticIcon('warn'), alt: 'Warning', width: 12, height: 12 })}
@@ -9683,7 +9640,7 @@ export const register: Register = on => {
               ? disabledControl($, e, 'run-next', 'Next run ›')
               : pillButton($, e, { key: 'run-next', label: 'Next run ›', onPress: async () => { await browse($, -1); void $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined) } })}
             {pillButton($, e, { key: 'run-export', label: exportingRun !== 0 ? 'Exporting…' : 'Export MD', onPress: () => exportRun($, shown.dir) })}
-            {isDriven && !shown.isPaused && pillButton($, e, {
+            {isDriven && !shown.isPaused && !shown.finished && pillButton($, e, {
               key: 'run-pause', label: 'Pause run', tone: 'caution',
               onPress: () => control($, shown.dir, ['pause', 'the user paused it from the pane']),
             })}

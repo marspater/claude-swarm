@@ -31,8 +31,8 @@ export interface CheckStep { readonly index: number; readonly count: number; rea
 
 /** How far a goal is, as the board derives it: `open` is left open, with the reason in `why`; `done` needed no landing. */
 export type GoalState = 'todo' | 'work' | 'reported' | 'verified' | 'landed' | 'done' | 'open'
-/** One goal of the task (or, with none registered, one worker's scope): who answers for it and the post that shows it (0 for none). */
-export interface Goal {
+/** One piece of a goal: a subtask registered for it, or a member tied to it. SEQ is the post that shows how far it is, 0 for none. */
+export interface GoalPart {
   readonly id: string
   readonly label: string
   readonly state: GoalState
@@ -40,7 +40,12 @@ export interface Goal {
   readonly seq: number
   readonly why: string
 }
-export interface Goals { readonly registered: boolean; readonly items: readonly Goal[] }
+/** One goal of the task (or, with none registered, one worker's scope), as far as the least of its `parts`. */
+export interface Goal extends GoalPart { readonly parts: readonly GoalPart[] }
+/** `left` is what the owners' reports did not cover, by member: a note, and no reason by itself that a goal is open. */
+export interface Goals { readonly registered: boolean; readonly items: readonly Goal[]; readonly left: Readonly<Record<string, readonly string[]>> }
+/** The end of a run with nothing to land, once its goals are settled: when the last member reported, in epoch seconds. */
+export interface Finish { readonly at: number | null }
 /** The last accepted candidate, once its work is in the project; `final` while nothing asked for since is still ahead. `at` is epoch seconds. */
 export interface Landing { readonly candidate: string; readonly commit: string | null; readonly at: number | null; readonly final: boolean }
 
@@ -236,6 +241,7 @@ export type Swarm = {
   dir: string
   /** The coordinator closed the run: nothing more is woken or called. */
   isClosed: boolean
+  /** The run is paused with work ahead: one paused at its end is `finished`. */
   isPaused?: boolean
   /** Why a paused open run stays paused (roster.ts `pauseCause`); absent when it is not paused. */
   pauseCause?: 'boundary' | 'milestone-budget' | 'budget' | 'other'
@@ -262,6 +268,7 @@ export type Swarm = {
   /** Where the task stands: its goals, or each worker's scope. Absent when the board gave no report. */
   goals?: Goals
   landed?: Landing | null
+  finished?: Finish
   /** A shared candidate was accepted and its commit is still to be made. */
   isCommitOwed?: true
   /** What the verifier could not vouch for in the candidate on the table, which is the one to accept or that landed. */

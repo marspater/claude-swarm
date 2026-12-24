@@ -1378,7 +1378,7 @@ test('a delayed retirement read cannot mark a replacement run’s member retired
   expect((await toolCall($, { tool: 'Read', file_path: '/project/a.ts', agentId: 'shared-address' } as never)).deny).toBeUndefined()
 })
 
-test('UI audit regressions: compact 12x12 statusDot, Widget !isClosed guard, budget-paused/zombie Needs attention grouping, and disabled Expand @all when !hasBroadcast', async ($, on) => {
+test('UI audit regressions: compact 12x12 statusDot, Widget !isClosed guard, budget-paused/zombie Needs attention grouping, and a dimmed @all switch when !hasBroadcast', async ($, on) => {
   let isClosed = false
   let board = JSON.stringify({ seq: 1, agent: 'coordinator', to: ['worker'], text: '@worker BRIEF\nStart work.', ask: false, brief: 'worker', time: '2026-11-16T14:03:22+0100' }) + '\n'
   const rosterOf = () => JSON.stringify({
@@ -1417,19 +1417,19 @@ test('UI audit regressions: compact 12x12 statusDot, Widget !isClosed guard, bud
   expect(await ui.find({ type: 'Text', text: /@idleMember/ })).toBeUndefined()
   await ui.press({ key: 'hide-inactive' })
 
-  // 2. Graph tab: Expand @all is a dim Text (not a Button) when !hasBroadcast on both desktop and terminal
+  // 2. Graph tab: the @all switch is a dim Text (not a Button) when !hasBroadcast on both desktop and terminal
   await ui.press({ key: 'tab-graph' })
   expect(await ui.find({ type: 'Button', key: 'expand-all' })).toBeUndefined()
-  const disabledDesktop = await ui.find({ type: 'Text', text: /^Expand @all$/ })
+  const disabledDesktop = await ui.find({ type: 'Text', text: /^@all routes$/ })
   expect(disabledDesktop?.props.dimColor).toBe(true)
 
   const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await term.find({ type: 'Button', key: 'expand-all' })).toBeUndefined()
-  const disabledTerm = await term.find({ type: 'Text', text: /^Expand @all$/ })
+  const disabledTerm = await term.find({ type: 'Text', text: /^○ @all routes$/ })
   expect(disabledTerm?.props.dimColor).toBe(true)
   await term.unmount()
 
-  // Once an @all post arrives, Expand @all becomes an interactive Button
+  // Once an @all post arrives, the switch becomes an interactive Button
   board += JSON.stringify({ seq: 2, agent: 'coordinator', to: ['worker'], text: '@all checkpoint', ask: false, time: '2026-11-16T14:03:25+0100' }) + '\n'
   await clock.advance(2000)
   expect(await ui.find({ type: 'Button', key: 'expand-all' })).toBeDefined()
@@ -2097,7 +2097,7 @@ test('a poll that read the run as running does not show it so once a charge has 
   await drives($)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await clock.advance(2000)
-  expect(JSON.stringify(await ui.drawn())).not.toContain('Paused')
+  expect(JSON.stringify(await ui.drawn())).not.toContain('The token budget is spent')
   // The next poll reads a changed roster, still running, and waits for the attention report.
   state.members.alice!.last_read_seq = 1
   held = new Promise<void>(resolve => { letReport = resolve })
@@ -2110,7 +2110,7 @@ test('a poll that read the run as running does not show it so once a charge has 
   // The poll owed in its place runs at once, not two seconds on: it reads the roster that stands.
   await clock.advance(1)
   await tick()
-  expect(JSON.stringify(await ui.drawn())).toContain('Paused')
+  expect(JSON.stringify(await ui.drawn())).toContain('The token budget is spent')
 })
 
 test('a wake whose claim was answered after the run paused is not sent', async ($, on) => {
@@ -2462,11 +2462,11 @@ test('a paused run keeps an unstarted member "not started" on its card, as its b
 test('pane visual polish: centered empty state with exact integer hive scaling', async ($, on) => {
   mock.clock(on)
   // Empty state is centered with generous vertical padding and exact integer hive scaling (1x compact, 2x regular).
-  for (const columns of [36, 80]) {
+  for (const columns of [30, 80]) {
     const empty = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, bodyColumns: columns } })
     const hive = (await empty.findAll({ type: 'Svg' })).find(svg => svg.props.alt === 'Sleeping bees')
-    expect(hive?.props.width).toBe(columns < 48 ? 44 : 88)
-    expect(hive?.props.height).toBe(columns < 48 ? 22 : 44)
+    expect(hive?.props.width).toBe(columns < 36 ? 44 : 88)
+    expect(hive?.props.height).toBe(columns < 36 ? 22 : 44)
     const boxes = await empty.findAll({ type: 'Box' })
     expect(boxes.some(box => box.props.alignItems === 'center' && box.props.paddingY === 'md')).toBe(true)
     await empty.unmount()

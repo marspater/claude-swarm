@@ -1246,20 +1246,20 @@ test('audit: a partial pass is labelled as one, a long recipient list opens, the
   const clock = mock.clock(on)
   await drives($)
   await clock.advance(2000)
-  for (const columns of [36, 60, 140]) {
+  for (const columns of [30, 36, 50, 140]) {
     const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, bodyColumns: columns } })
     // at most two lines of the title, cut at a word, beside a hive that gives way in a narrow pane; the whole title a press away
     const heading = async () => (await ui.find({ type: 'Text', text: /^Normalize every input path/ }))?.text
     const hive = (await ui.findAll({ type: 'Svg' })).find(svg => /Swarm hive/.test(String(svg.props.alt)))
-    expect(hive?.props.width).toBe(columns < 48 ? 44 : 88)
-    expect(hive?.props.height).toBe(columns < 48 ? 22 : 44)
+    expect(hive?.props.width).toBe(columns < 36 ? 44 : 88)
+    expect(hive?.props.height).toBe(columns < 36 ? 22 : 44)
     if (columns === 140) {
       expect(await heading()).toBe(title)
       expect(await ui.find({ type: 'Button', key: 'title-more' })).toBeUndefined()
     } else {
       const cut = await heading()
       expect(cut).toMatch(/\S …$/)
-      expect(cut!.length).toBeLessThanOrEqual(2 * Math.floor((columns - (columns < 48 ? 6 : 11)) / 1.25) + 2)
+      expect(cut!.length).toBeLessThanOrEqual(2 * (columns - (columns < 36 ? 6 : 11)) + 2)
       expect(title.startsWith(cut!.slice(0, -2))).toBe(true)
       await ui.press({ key: 'title-more' })
       expect(await heading()).toBe(title)

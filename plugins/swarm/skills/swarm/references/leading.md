@@ -8,12 +8,12 @@ The point of the split is two contexts that stay apart: what the user pastes sta
 
 1. **Plan with the user**, as the skill's steps 1 to 4 say: whether a swarm fits, the limits they named, the split, the verifier's checks, shared or isolated work. Read what the split needs now: the coordinator never reads source, so what you leave out of the charter it cannot look up.
 2. **Make the run**: `init` (it makes the run with `coordinator=agent`), with any `accept=`, `close=` or `budget_envelope=` the user asked for in words. These are fixed at `init`. Record the limits they named with `limit`.
-3. **Write one charter**: a post that starts `@coordinator BRIEF`, with `brief: "coordinator"` and `ask: false`. Register no member and brief none yourself. In the same message, one `goals` call before it registers what the user will check off, each "done means" and each subtask they named, as `options: ["parser=Dates parse", "push=Pushed to the PR"]`: the board derives where each stands and shows the user, at no cost. A successor coordinator starts from this post, so it has to stand alone:
+3. **Write one charter**: a post that starts `@coordinator BRIEF`, with `brief: "coordinator"` and `ask: false`. Register no member and brief none yourself. In the same message, one `goals` call before it registers what the user will check off: each "done means" a goal, and each subtask they named a part of its goal, as `options: ["parser=Dates parse", "parser.iso=ISO dates", "push=Pushed to the PR"]`. A label is a few words, 48 characters at most: the detail belongs in the charter. The board derives where each stands and shows the user, at no cost. A successor coordinator starts from this post, so it has to stand alone:
 
    ```text
    @coordinator BRIEF
    Task: <what the user wants, and what done means to them>
-   Goals: <the ids of step 3's `goals` call, each with the member or the outward step that settles it>
+   Goals: <the ids of step 3's `goals` call, parts included, each with the member or the outward step that settles it>
    User's rules: <repository instructions that bear on it, commit message and attribution rules, limits, what must not be touched>
    Project rules for members: <the rules from the project's skills that bear on the task: members cannot load them>
    Split: <per member: name, type, size, the paths or question it owns, what it waits for, its "done when", and a model or effort the user asked for>

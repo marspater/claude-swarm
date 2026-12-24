@@ -119,7 +119,7 @@ export const LEAD_ITEM = 'lead-'
  * What a led RUN's Attention tab adds to the board's own items, for the person: what waits on them, and a run that came
  * back to its leader. Drawn by the pane alone: the hooks decide on the board's items, never on these.
  */
-export function leadItems(run: Pick<Swarm, 'lead' | 'isClosed' | 'readyToAccept' | 'policy' | 'posts' | 'landed' | 'members'>): AttentionItem[] {
+export function leadItems(run: Pick<Swarm, 'lead' | 'isClosed' | 'readyToAccept' | 'policy' | 'posts' | 'landed' | 'finished' | 'members'>): AttentionItem[] {
   if (!run.lead || run.isClosed) return []
   const item = (kind: string, member = LEAD, seq = 0): AttentionItem => ({ kind: `${LEAD_ITEM}${kind}`, member, seq, text: '' })
   const { state } = run.lead
@@ -137,12 +137,13 @@ export function leadItems(run: Pick<Swarm, 'lead' | 'isClosed' | 'readyToAccept'
 export const isTeamWorking = (run: Pick<Swarm, 'members'>): boolean => run.members.some(one => one.role !== COORDINATOR && one.status === 'working')
 
 /**
- * Whether the last work landed and nothing asked for since is under way: `final` is the board's word on it, and a member
- * at work shows by its agent alone. Read off the board's `landed`, since a shared candidate's commit puts no post on the
- * board (seen 2026-12-24: nobody was told); off the approval post where a board has no `landed`.
+ * Whether the run's work is over, landed or with nothing to land, and nothing asked for since is under way: `final` and
+ * `finished` are the board's word on it, and a member at work shows by its agent alone. Read off the board's `landed`,
+ * since a shared candidate's commit puts no post on the board (seen 2026-12-24: nobody was told); off the approval post
+ * where a board has no `landed`.
  */
-export const awaitsClose = (run: Pick<Swarm, 'landed' | 'posts' | 'members'>): boolean =>
-  run.landed === undefined ? run.posts.some(post => post.approval?.what === 'close') : run.landed?.final === true && !isTeamWorking(run)
+export const awaitsClose = (run: Pick<Swarm, 'landed' | 'finished' | 'posts' | 'members'>): boolean =>
+  run.landed === undefined ? run.posts.some(post => post.approval?.what === 'close') : (run.landed?.final === true || run.finished !== undefined) && !isTeamWorking(run)
 
 /** The questions put to the leader that no later post of its own cites, oldest first. */
 export const openAsks = (posts: readonly Post[]): readonly Post[] => posts.filter(post => post.ask === true && post.to.includes(LEAD) &&

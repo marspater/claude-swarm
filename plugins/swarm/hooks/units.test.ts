@@ -14,8 +14,8 @@ import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseRefe
 import { elapsedMs, hashSeed, loopDelay, pickVariant, seededPhase } from './motion'
 import { beehivePalette, detailIconOf, emblemStateOf, hexDivider, liveIndicator, progressBar, semanticIcon, statusCss, statusDot, statusInk, statusKey, swarmEmblem } from './palette'
 import { shortcutBadge } from './view'
-import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
-import { bandLine, runLine, userWaits } from './status'
+import { CONTEXT_STOP, DEFAULT_BUDGET, END, DEFAULT_POLICY, acceptPolicy, advisorGap, advisorSpent, budgetBound, checkLabel, checkOf, finishOf, goalsOf, landingOf, contextStop, availableToAct, failOwned, isChecking, isGating, leftOpen, normalizePolicy, readyReachesSuccessor, rejectsWakeable, unreadWake, wakesCoordinator, wakesLead, budgetOf, detailOf, heldAt, isWindingDown, findAgent, ledger, mentions, owedOf, parse, parsePosts, pathCovers, postFields, pauseCause, reportOf, statusOf, targets, tokensUsed, type LeadOccasion, type WakeOccasion } from './roster'
+import { headLines, bandLine, runLine, userWaits } from './status'
 import { questionArgs } from './board-tool'
 import { countRender, forgetRenders, invalidateRender } from './render-log'
 import { settlePairKey, owesSettleArm } from './settle'
@@ -4674,6 +4674,37 @@ test('the run line names each state of a run from its fields, and counts goals, 
   }
 })
 
+test('the header says a run in one short line, the step its end waits for, and nothing its banner says', () => {
+  const working = [{ name: 'w', role: 'worker', id: 'w1', status: 'working' }]
+  const base = { dir: '/p/.swarm/r', title: 'T', isClosed: false, attention: [], posts: [], tokens: { w: 6000 }, budget: 10_000, startedAt: 60_000, policy: { close: 'user' },
+    members: [{ name: 'coordinator', role: 'coordinator', status: 'idle' }, { name: 'w', role: 'worker', id: 'w1', status: 'waiting' }],
+    goals: { registered: true, left: {}, items: [{ label: 'A', state: 'done' }, { label: 'B', state: 'open' }] } }
+  const landed = { candidate: 'c1', commit: '69f4fb7ef79505250b7018ab407e7c4c31425efb', at: 180, final: true }
+  const [figures, next] = ['1 of 2 goals · 6k of 10k', 'Next: /swarm-approve close, or ask for more']
+  for (const [fields, isDriven, line, tone, step, note] of [
+    [{ members: working }, true, `1 working · ${figures} · 1h 0m`, 'good', '', ''],
+    [{}, true, `Waiting · ${figures} · 1h 0m`, 'calm', '', ''],
+    [{ landed }, true, `Landed as 69f4fb7 in 2m · ${figures}`, 'good', next, 'Not done: B'],
+    [{ finished: { at: 180 } }, true, `Finished in 2m · ${figures}`, 'good', next, 'Not done: B'],
+    [{ finished: { at: 180 } }, false, `Finished in 2m · ${figures}`, 'good', 'Waits for the user to close it', 'Not done: B'],
+    [{ landed, policy: { close: 'coordinator' } }, true, `Landed as 69f4fb7 in 2m · ${figures}`, 'good', 'Next: ask the coordinator to close it when done', 'Not done: B'],
+    [{ landed: { ...landed, at: null } }, true, `Landed as 69f4fb7 · ${figures}`, 'good', next, 'Not done: B'],
+    [{ landed, policy: { close: 'preapproved' } }, true, `Landed as 69f4fb7 in 2m · ${figures}`, 'good', '', 'Not done: B'],
+    // More asked for since the end: the run is at work, and there is nothing to close.
+    [{ finished: { at: 180 }, members: working }, true, `1 working · ${figures} · 1h 0m`, 'good', '', ''],
+    // The banner says what waits: the line says it no second time, and still counts who works.
+    [{ isPaused: true, pauseCause: 'budget' }, true, `${figures} · 1h 0m`, 'calm', '', ''],
+    [{ readyToAccept: 'c1', policy: { accept: 'user' }, members: working }, true, `1 working · ${figures} · 1h 0m`, 'good', '', ''],
+    [{ isClosed: true, finished: { at: 180 } }, true, `Closed · ${figures} · 2m`, 'calm', '', ''],
+    [{ goals: undefined, budget: 0 }, true, 'Waiting · 6k tokens · 1h 0m', 'calm', '', ''],
+  ] as const) {
+    // Cast: the header reads only these fields of a snapshot.
+    expect([fields, headLines({ ...base, ...fields } as unknown as Swarm, 3_660_000, isDriven)]).toEqual([fields, { line, tone, next: step, note }])
+  }
+  // The shortcut's badge names that end too.
+  expect(shortcutBadge({ ...base, finished: { at: 180 } } as unknown as Swarm).text).toBe('finished, needs you')
+})
+
 test('an approval and a landing name what they settle, what they do not, and what the pass could not vouch for', () => {
   // The board says it of the candidate on the table: the pass itself may be older than the posts the snapshot keeps.
   const { coverage } = parse('/r', '', JSON.stringify({ title: 'T', members: {} }), [], 300,
@@ -4689,6 +4720,8 @@ test('an approval and a landing name what they settle, what they do not, and wha
   // A run may hold twenty goals: a notice names three and counts the rest.
   const many = { registered: true, items: ['A', 'B', 'C', 'D', 'E'].map(label => ({ label, state: 'verified' })) }
   expect(details({ landed: { candidate: 'c2', commit: null, at: null, final: true }, policy: { close: 'user' }, goals: many })).toEqual(['0 of 5 goals done. Not done: A, B, C and 2 more'])
+  // What the reports did not cover is counted, never listed: the Goals tab has the words.
+  expect(details({ finished: { at: 9 }, policy: { close: 'user' }, goals: { registered: true, items: [{ label: 'A', state: 'done' }], left: { v: ['x', 'y'], w: ['z'] } } })).toEqual(['1 of 1 goals done. 3 parts not covered'])
   expect(details({ landed: { candidate: 'c1', commit: null, at: null, final: true }, policy: { close: 'user' }, coverage })).toEqual(['Not read by the verifier: b.py; c.py. No test confirmed to guard: the retry'])
 })
 
@@ -4706,8 +4739,13 @@ test('the snapshot carries the words of a pause somebody made, what refused a co
 })
 
 test('goals, a landing and a running check are kept only in their own shape', () => {
-  expect(goalsOf({ registered: true, items: [{ id: 'a', label: 'A', state: 'landed', owners: ['w'], seq: 3, why: '' }, { id: 'b', label: 'B', state: 'ticked' }, null] }))
-    .toEqual({ registered: true, items: [{ id: 'a', label: 'A', state: 'landed', owners: ['w'], seq: 3, why: '' }] })
+  const part = { id: 'a.x', label: 'X', state: 'done', owners: ['w'], seq: 3, why: '' }
+  const goal = { id: 'a', label: 'A', state: 'landed', owners: ['w'], seq: 3, why: '', parts: [part] }
+  expect(goalsOf({ registered: true, items: [{ ...goal, parts: [part, { ...part, state: 'ticked' }, 7] }, { id: 'b', label: 'B', state: 'ticked' }, null], left: { w: ['the lexer'], v: 'none' } }))
+    .toEqual({ registered: true, items: [goal], left: { w: ['the lexer'] } })
+  // A board of an older version names no parts and nothing left.
+  expect(goalsOf({ registered: true, items: [{ id: 'a', label: 'A', state: 'work' }] })).toEqual({ registered: true, items: [{ id: 'a', label: 'A', state: 'work', owners: [], seq: 0, why: '', parts: [] }], left: {} })
+  expect([finishOf(null), finishOf(7), finishOf({ at: 'x' }), finishOf({ at: 9 })]).toEqual([undefined, undefined, { at: null }, { at: 9 }])
   expect([goalsOf(undefined), goalsOf({ items: 3 }), landingOf(null), landingOf({ commit: 'x' })]).toEqual([undefined, undefined, null, null])
   expect(landingOf({ candidate: 'c1', commit: null, at: 'x', final: 1 })).toEqual({ candidate: 'c1', commit: null, at: null, final: false })
   const running = { candidate: 'c1', token: 't1', state: 'running', queued: 1, started: 2, finished: null }

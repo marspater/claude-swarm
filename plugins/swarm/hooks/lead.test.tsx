@@ -1,16 +1,18 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
 import {
-  CoordinatorCard, HolderLine, LeaderCard, PHASE_VIEWS, coordinatorRow, holderOf, holderText, leaderRow, meterRatio, meterText, meterWidth, phaseOf,
+  CoordinatorCard, LeaderCard, PHASE_VIEWS, coordinatorRow, holderOf, leaderRow, meterRatio, meterText, meterWidth, phaseOf,
   seenChange, type ContextRoom, type CoordinatorCardProps, type CoordinatorState, type LeadWait, type LeaderCardProps, type Phase, type RunStage,
 } from './lead'
-import { GROW_MS, PASS_MS, SUCCESSION_MS, holderMark, progressBar, successionMark } from './palette'
+import type { Swarm } from '../types'
+import { RunHeader, type HeaderLead } from './header'
+import { GROW_MS, SUCCESSION_MS, progressBar, successionMark } from './palette'
 import { BOARD, PANE, ROSTER, demoPane } from './register.fixtures'
 import { attentionSentence, compact, estimateRows, formatAttentionKind, pauseLine, visualWidth } from './text'
 import { findKey, type AnyRenderEvent } from './view'
 
 // The components are pure, so a table that hands back each element's name draws them as plain data.
-const $ = { ui: { resolve: () => ({ Box: 'Box', Text: 'Text', Svg: 'Svg' }) } } as unknown as EngineInterface
+const $ = { ui: { resolve: () => ({ Box: 'Box', Text: 'Text', Svg: 'Svg', Button: 'Button' }) } } as unknown as EngineInterface
 const DESKTOP = { surface: 'desktop' } as unknown as AnyRenderEvent
 const TERMINAL = { surface: 'terminal' } as unknown as AnyRenderEvent
 
@@ -35,53 +37,55 @@ const NOW = 1_000_000
 const COMMON = { mode: 'agent', state: { kind: 'working' }, room: { held: 42_000, restartAt: RESTART }, stage: 'open', isDriven: true, columns: 60, now: NOW, tokens: 340_000, stackIdentity: false, motionOffset: 0 } as const
 const coordinatorCard = (over: Partial<CoordinatorCardProps> = {}, e = DESKTOP) => CoordinatorCard($, e, { ...COMMON, hue: 'claude', model: 'opus high', ...over })
 const leaderCard = (over: Partial<LeaderCardProps> = {}, e = DESKTOP) => LeaderCard($, e, { ...COMMON, tokens: 120_000, waits: [], ...over })
+// Cast: with its Details open the header reads no more of a snapshot than this, and no goals nor budget are drawn here.
+const RUN = { dir: '/r', title: 'T', isClosed: false, attention: [], posts: [], tokens: {}, budget: 0, members: [] } as unknown as Swarm
+/** The coordinator's line in the header's Details. */
+const holderLine = (lead: Partial<HeaderLead>, e = DESKTOP, columns = 60): Drawn | undefined => allOf(RunHeader($, e, {
+  shown: RUN, now: NOW, columns, isDriven: true, checks: '', milestone: null, budgetTone: 'accent', title: 'T', titleStep: false, hive: null, budgetBar: false,
+  isOpen: true, onToggle: () => undefined, lead: { state: COMMON.state, room: COMMON.room, stage: 'open', ...lead },
+})).find(one => one.props?.key === 'run-holder')
 // The widths the pane's own tests mount, and each side of every step in its layout.
 const WIDTHS = [20, 27, 28, 30, 38, 39, 40, 41, 42, 47, 48, 56, 60, 79, 80, 120] as const
 
-// Each phase: the state it comes from, then the row's word and line and the header's line, as the person reads them.
-const L = 'The leader (this conversation)'
-const C = 'The coordinator has the run'
+// Each phase: the state it comes from, then the row's word and its line, as the person reads them.
 const FULL = { held: RESTART, restartAt: RESTART }
 const LANDING = { ...FULL, isLanding: true }
 const SOME = { held: 42_000, restartAt: RESTART }
-const MESSAGES: Readonly<Record<Phase, readonly [CoordinatorState, ContextRoom, word: string, detail: string, header: string]>> = {
-  unstarted: [{ kind: 'unstarted' }, { restartAt: RESTART }, 'not started', 'no coordinator has started yet', `${L} has the run · no coordinator has started yet`],
-  starting: [{ kind: 'starting' }, { restartAt: RESTART }, 'starting', 'started, no step taken yet', `${C} · starting`],
-  working: [{ kind: 'working' }, SOME, 'working', 'running the team', `${C} · working`],
-  waiting: [{ kind: 'waiting' }, SOME, 'waiting', 'waiting for news on the board', `${C} · waiting for news on the board`],
-  'working-full': [{ kind: 'working' }, FULL, 'working', 'hands over to a fresh coordinator after this turn', `${C} · hands over after this turn`],
-  'waiting-full': [{ kind: 'waiting' }, FULL, 'waiting', 'hands over to a fresh coordinator next', `${C} · hands over next`],
+const MESSAGES: Readonly<Record<Phase, readonly [CoordinatorState, ContextRoom, word: string, detail: string]>> = {
+  unstarted: [{ kind: 'unstarted' }, { restartAt: RESTART }, 'not started', 'no coordinator has started yet'],
+  starting: [{ kind: 'starting' }, { restartAt: RESTART }, 'starting', 'started, no step taken yet'],
+  working: [{ kind: 'working' }, SOME, 'working', 'running the team'],
+  waiting: [{ kind: 'waiting' }, SOME, 'waiting', 'waiting for news on the board'],
+  'working-full': [{ kind: 'working' }, FULL, 'working', 'hands over to a fresh coordinator after this turn'],
+  'waiting-full': [{ kind: 'waiting' }, FULL, 'waiting', 'hands over to a fresh coordinator next'],
   // Full with a candidate about to land: the hooks replace nobody before it is settled.
-  'working-landing': [{ kind: 'working' }, LANDING, 'working', 'hands over to a fresh coordinator once this candidate is settled', `${C} · hands over once this candidate is settled`],
-  'waiting-landing': [{ kind: 'waiting' }, LANDING, 'waiting', 'hands over to a fresh coordinator once this candidate is settled', `${C} · hands over once this candidate is settled`],
-  unanswered: [{ kind: 'unanswered' }, SOME, 'not answering', 'has not answered; Swarm tries again', `${C} · not answering, Swarm tries again`],
-  'handing-over': [{ kind: 'handing-over' }, FULL, 'handing over', 'has one turn to write notes; a new one starts either way', `${C} · handing over to a new one`],
-  changing: [{ kind: 'changing' }, SOME, 'being replaced', 'a new coordinator is starting', 'The run is passing to a new coordinator'],
-  'changing-notes': [{ kind: 'changing', hasNotes: true }, SOME, 'being replaced', 'left its notes; a new coordinator is starting', 'The run is passing to a new coordinator'],
-  'changing-bare': [{ kind: 'changing', hasNotes: false }, SOME, 'being replaced', 'left no notes; a new coordinator is starting', 'The run is passing to a new coordinator'],
-  succeeding: [{ kind: 'succeeding' }, { restartAt: RESTART }, 'starting', 'new coordinator, no step taken yet', 'A new coordinator has the run · starting'],
-  'succeeding-notes': [{ kind: 'succeeding', hasNotes: true }, { restartAt: RESTART }, 'starting', "new coordinator, starts from the last one's notes", 'A new coordinator has the run · starting'],
-  'succeeding-bare': [{ kind: 'succeeding', hasNotes: false }, { restartAt: RESTART }, 'starting', 'starts from the board; the last one left no notes', 'A new coordinator has the run · starting without notes'],
-  'returned-unreachable': [{ kind: 'returned', why: 'unreachable' }, SOME, 'unreachable', 'could not be reached; no longer has the run', `${L} has the run again · the coordinator could not be reached`],
-  'returned-replaced': [{ kind: 'returned', why: 'replaced' }, SOME, 'replaced', 'replaced; no new coordinator has started', `${L} has the run again · the coordinator was replaced and no new one has started`],
-  'returned-unknown': [{ kind: 'returned', why: 'unknown' }, SOME, 'gone', 'no longer has the run; no reason was recorded', `${L} has the run again · the coordinator lost it, and no reason was recorded`],
+  'working-landing': [{ kind: 'working' }, LANDING, 'working', 'hands over to a fresh coordinator once this candidate is settled'],
+  'waiting-landing': [{ kind: 'waiting' }, LANDING, 'waiting', 'hands over to a fresh coordinator once this candidate is settled'],
+  unanswered: [{ kind: 'unanswered' }, SOME, 'not answering', 'has not answered; Swarm tries again'],
+  'handing-over': [{ kind: 'handing-over' }, FULL, 'handing over', 'has one turn to write notes; a new one starts either way'],
+  changing: [{ kind: 'changing' }, SOME, 'being replaced', 'a new coordinator is starting'],
+  'changing-notes': [{ kind: 'changing', hasNotes: true }, SOME, 'being replaced', 'left its notes; a new coordinator is starting'],
+  'changing-bare': [{ kind: 'changing', hasNotes: false }, SOME, 'being replaced', 'left no notes; a new coordinator is starting'],
+  succeeding: [{ kind: 'succeeding' }, { restartAt: RESTART }, 'starting', 'new coordinator, no step taken yet'],
+  'succeeding-notes': [{ kind: 'succeeding', hasNotes: true }, { restartAt: RESTART }, 'starting', "new coordinator, starts from the last one's notes"],
+  'succeeding-bare': [{ kind: 'succeeding', hasNotes: false }, { restartAt: RESTART }, 'starting', 'starts from the board; the last one left no notes'],
+  'returned-unreachable': [{ kind: 'returned', why: 'unreachable' }, SOME, 'unreachable', 'could not be reached; no longer has the run'],
+  'returned-replaced': [{ kind: 'returned', why: 'replaced' }, SOME, 'replaced', 'replaced; no new coordinator has started'],
+  'returned-unknown': [{ kind: 'returned', why: 'unknown' }, SOME, 'gone', 'no longer has the run; no reason was recorded'],
 }
 
 test('every state of the coordinator says its own words on its card and in the header', () => {
   expect(Object.keys(MESSAGES).sort()).toEqual(Object.keys(PHASE_VIEWS).sort())
   // Object.entries widens the keys to string: they are the table's own, a Phase each.
-  for (const [phase, [state, room, word, detail, header]] of Object.entries(MESSAGES)) {
+  for (const [phase, [state, room, word, detail]] of Object.entries(MESSAGES)) {
     expect(phaseOf(state, room)).toBe(phase as Phase)
     const card = coordinatorCard({ state, room })
     const said = textsOf(card).map(wordsOf)
     expect([phase, said]).toEqual([phase, expect.arrayContaining([`${word} · 340k tokens`, detail, '@coordinator  background agent · opus high', 'runs the team: briefs, checks, landing the work'])])
     // Beside whoever holds the role, its context against the size a fresh one takes over at.
     const isHeld = PHASE_VIEWS[phase as Phase].holder === 'coordinator' && room.held !== undefined
-    const line = isHeld ? `${header} · context ${compact(room.held ?? 0)} · restarts at ${compact(room.restartAt)}` : header
-    expect(wordsOf(HolderLine($, DESKTOP, { ...COMMON, state, room }))).toBe(line)
-    expect(wordsOf(HolderLine($, TERMINAL, { ...COMMON, state, room }))).toBe(line)
-    // A run only looked at is no conversation of the reader's.
-    expect(holderText(phase as Phase, 'open', false)).toBe(header.replace('this conversation', "the user's conversation"))
+    const line = isHeld ? `${detail} · context ${compact(room.held ?? 0)} · restarts at ${compact(room.restartAt)}` : detail
+    expect([wordsOf(holderLine({ state, room })), wordsOf(holderLine({ state, room }, TERMINAL))]).toEqual([line, line])
   }
 })
 
@@ -108,7 +112,7 @@ test("what waits for the person outranks the leader's own state, and is asked on
   const waits: readonly (readonly [LeadWait, string, string])[] = [
     ['budget', 'a token budget is spent: raise it to go on', 'a token budget is spent'],
     ['accept', 'the work is verified: /swarm-approve accept', 'the work is ready to accept'],
-    ['close', 'the last work landed: /swarm-approve close', 'the run is ready to close'],
+    ['close', 'the work is over: /swarm-approve close', 'the run is ready to close'],
     ['question', 'a question for you is on the board', 'a question for the user is on the board'],
   ]
   for (const [wait, here, away] of waits) {
@@ -128,15 +132,15 @@ test('a paused run and a closed one are said as such, and a coordinator that los
   expect(coordinatorRow('working', 'paused')).toMatchObject({ word: 'paused', detail: 'paused with the run' })
   expect(coordinatorRow('returned-unreachable', 'paused')).toMatchObject({ word: 'unreachable' })
   expect(leaderRow('working', 'paused', [], true)).toMatchObject({ word: 'paused', detail: 'the run is paused' })
-  expect(holderText('working', 'paused', true)).toBe('The coordinator has the run · paused')
+  expect(wordsOf(holderLine({ stage: 'paused' }))).toMatch(/^paused with the run · context/)
   for (const row of [coordinatorRow('working', 'closed'), leaderRow('unstarted', 'closed', ['close'], true)]) expect(row).toMatchObject({ word: 'run closed', detail: 'the run closed' })
-  expect(HolderLine($, DESKTOP, { ...COMMON, stage: 'closed' })).toBe(null)
+  expect(holderLine({ stage: 'closed' })).toBe(undefined)
 })
 
 test('the attention items, the pause lines and the toasts of a run with a leader say who does what', () => {
   const items: readonly (readonly [string, string, string])[] = [
     ['lead-accept', 'READY FOR YOU', 'The work is verified and waits for your approval. Type /swarm-approve accept.'],
-    ['lead-close', 'READY TO CLOSE', 'The last work landed. Type /swarm-approve close to end the run, or ask for more in the chat.'],
+    ['lead-close', 'READY TO CLOSE', 'The work is over. Type /swarm-approve close to end the run, or ask for more in the chat.'],
     ['lead-question', 'QUESTION FOR YOU', '@parser asked the leader a question. Open the post to read it, then answer in the chat.'],
     ['lead-complete', 'RUN COMPLETE', 'The run is complete. The leader reports the result in the chat.'],
     ['lead-unreachable', 'COORDINATOR LOST', 'The coordinator could not be reached. The leader has the run again.'],
@@ -160,8 +164,8 @@ test('with coordinator=session nothing new is drawn, on any surface, in any stat
   for (const e of [DESKTOP, TERMINAL]) {
     for (const state of states) {
       expect([
-        leaderCard({ mode: 'session', state, waits: ['accept'] }, e), coordinatorCard({ mode: 'session', state }, e), HolderLine($, e, { ...COMMON, mode: 'session', state }),
-      ]).toEqual([null, null, null])
+        leaderCard({ mode: 'session', state, waits: ['accept'] }, e), coordinatorCard({ mode: 'session', state }, e),
+      ]).toEqual([null, null])
     }
   }
 })
@@ -190,23 +194,6 @@ test('the meter stands empty, part full, at the figure and past it', () => {
   // A coordinator that is not there holds none.
   for (const kind of ['unstarted', 'changing'] as const) expect(findKey(coordinatorCard({ state: { kind } }), 'context-meter')).toBe(undefined)
   expect(meterRatio({ held: 5, restartAt: 0 })).toBe(0)
-})
-
-test('the run changing hands crosses the mark once and then stands still', () => {
-  const still = holderMark('leader', 'waiting')
-  const crossing = (elapsed: number) => holderMark('leader', 'waiting', { from: 'coordinator', elapsed })
-  expect(crossing(0)).toContain(`.core{animation:sw-pass ${PASS_MS}ms cubic-bezier(.4,0,.6,1) 0ms 1 both}@keyframes sw-pass{from{transform:translateX(16px)}}`)
-  expect(crossing(0)).toContain('<g class="core"><path')
-  expect(crossing(PASS_MS / 2)).toContain(`-${PASS_MS / 2}ms 1 both`)
-  expect(crossing(PASS_MS)).toBe(still)
-  // No change seen: nothing moves, and the source stays one string from draw to draw.
-  expect(holderMark('leader', 'waiting', { from: 'leader', elapsed: 0 })).toBe(still)
-  expect(holderMark('leader', 'waiting', { from: 'coordinator' })).toBe(still)
-  expect(still).not.toContain('animation')
-  expect(crossing(0)).toContain('@media(prefers-reduced-motion:reduce){.core{animation:none}}')
-  // The header draws those frames at the pane's clock.
-  const line = (since: number) => sourceOf(HolderLine($, DESKTOP, { ...COMMON, state: { kind: 'returned', why: 'unreachable' }, holder: { value: 'leader', from: 'coordinator', since } }), 28)
-  expect([line(NOW), line(NOW - 450), line(NOW - PASS_MS)]).toEqual([crossing(0), crossing(450), still])
 })
 
 test('a coordinator being succeeded empties its cell once, and the new one fills it once', () => {
@@ -265,12 +252,11 @@ test('every line fits its row at every width: words wrap or are cut only where n
     // On one line from 27 columns up; under that the words go beneath the bar, whole.
     expect([columns, taken <= inner]).toEqual([columns, columns >= 27])
     expect(meter.props?.flexWrap).toBe('wrap')
-    for (const [state, room, , detail, header] of longest) {
+    for (const [state, room, , detail] of longest) {
       const card = coordinatorCard({ columns, state, room })
       expect(textsOf(card).find(text => wordsOf(text) === detail)?.props?.wrap).toBe('wrap')
-      expect(textsOf(HolderLine($, DESKTOP, { ...COMMON, columns, state, room }))[0]?.props?.wrap).toBe('wrap')
-      // From 60 columns a card's line is one row, so both cards are a member card's height; from 120 the header's is too.
-      if (columns >= 120) expect(estimateRows(header, Math.floor((columns - 14) / CAPTION))).toBe(1)
+      expect(textsOf(holderLine({ state, room }, DESKTOP, columns))[0]?.props?.wrap).toBe('wrap')
+      // From 60 columns a card's line is one row, so both cards are a member card's height.
       if (columns >= 60) expect(estimateRows(detail, Math.floor((inner - 2) / CAPTION))).toBe(1)
     }
   }

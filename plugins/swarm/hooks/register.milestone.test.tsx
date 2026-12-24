@@ -727,11 +727,11 @@ test('a mounted pane\'s checks age keeps time while the checks run and nothing e
   await clock.advance(2000)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await clock.advance(2000)
-  const label = async () => (await ui.find({ type: 'Text', text: /checks running/ }))?.text
+  const label = async () => (await ui.find({ key: 'run-line' }))?.text
   const before = await label()
   for (let i = 0; i < 5; i++) await clock.advance(2000)
   const after = await label()
-  expect(after).toContain(`checks running ${Math.floor(clock.now() / 1000 - started)}s`)
+  expect(after).toStartWith(`Checks running ${Math.floor(clock.now() / 1000 - started)}s`)
   expect(after).not.toBe(before)
   await ui.unmount()
 })
@@ -981,7 +981,7 @@ test('the pane shows the checks and their age on every surface, read again when 
   const age = Math.floor(clock.now() / 1000 - started)
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Text', text: /checks running/ }))?.text).toContain(`checks running ${age}s`)
+    expect((await ui.find({ key: 'run-line' }))?.text).toStartWith(`Checks running ${age}s`)
     // no member works, and the hive still shows the run at work
     if (surface === 'desktop') expect((await ui.findAll({ type: 'Svg' })).some(art => String(art.props.alt) === 'Swarm hive: verify')).toBe(true)
     await ui.unmount()
@@ -1225,6 +1225,7 @@ test('M4: milestone boundary compaction, spawn deny, --next guard, --raise guard
 
   // Pane shows MilestoneLine header and members rows
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'run-details' })
   expect(await ui.find({ type: 'Text', text: /milestone b \(2\/2\)/ })).toBeDefined()
   await ui.press({ key: 'tab-members' })
   expect(await ui.find({ type: 'Text', text: /✓ a landed 1234567/ })).toBeDefined()
@@ -2161,7 +2162,7 @@ test('pane visual consistency: uniform member card structure across coordinator 
 
   // Graph replay transport buttons all share uniform secondary pill chrome alongside Play.
   await ui.press({ key: 'tab-graph' })
-  for (const key of ['replay-first', 'replay-back', 'replay-play', 'hide-inactive', 'graph-routes']) {
+  for (const key of ['replay-first', 'replay-back', 'replay-play', 'graph-routes']) {
     const btn = await ui.find({ type: 'Button', key })
     expect(btn?.props.variant).toBe('secondary')
     expect(btn?.props.plain).toBeUndefined()
@@ -2599,23 +2600,26 @@ test('the Attention tab and a refused pane step speak to the person, and an unkn
 test('a run that waits on the person says so in the header and on the coordinator\'s card, not as members waiting', async ($, on) => {
   let report: Record<string, unknown> = { items: [], members: {}, policy: { accept: 'user', close: 'user' }, ready_to_accept: 'c1' }
   // The report is read again when the roster changes: each step renames the run.
+  const landed = { candidate: 'c1', commit: null, at: null, final: true }
   let title = 'Demo swarm'
   const { clock } = await drivenRun($, on, { roster: () => ({ ...ROSTER_STATE, title }), report: () => report })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   const shows = async (line: RegExp) => Boolean(await ui.find({ type: 'Text', text: line }))
-  expect(['accept banner', await shows(/^Next: \/swarm-approve accept$/), await shows(/^Candidate c1$/), await shows(/^\d+ posts$/)]).toEqual(['accept banner', true, true, true])
-  expect(['no member counts', await shows(/\d+ working · \d+ waiting/)]).toEqual(['no member counts', false])
+  const head = async () => [(await ui.find({ key: 'run-line' }))?.text, (await ui.find({ key: 'run-next-step' }))?.text]
+  // The banner says what the run waits for: the header's own line says neither that again nor how many members rest.
+  expect(['accept banner', await shows(/^Next: \/swarm-approve accept$/), await shows(/^Candidate c1$/), ...await head()]).toEqual(['accept banner', true, true, '<1m', undefined])
   await ui.press({ key: 'tab-members' })
   expect(['accept card', Boolean(await ui.find({ type: 'Text', text: /^waiting for you: \/swarm-approve accept$/ }))]).toEqual(['accept card', true])
-  report = { items: [], members: {}, policy: { accept: 'user', close: 'user' }, ready_to_accept: null, resting: true }
+  report = { items: [], members: {}, policy: { accept: 'user', close: 'user' }, ready_to_accept: null, resting: true, landed }
   title = 'Demo swarm landed'
   await clock.advance(2000)
-  expect(['rest header, close=user', await shows(/^Landed · open for follow-ups · \/swarm-approve close when done · \d+ posts$/)]).toEqual(['rest header, close=user', true])
+  expect(await head()).toEqual(['Landed', 'Next: /swarm-approve close, or ask for more'])
+  expect(await ui.find({ key: 'needs-you' })).toBeUndefined()
   expect(['rest card', Boolean(await ui.find({ type: 'Text', text: /^landed · open for follow-ups$/ }))]).toEqual(['rest card', true])
   report = { ...report, policy: { accept: 'user', close: 'coordinator' } }
   title = 'Demo swarm landed again'
   await clock.advance(2000)
-  expect(['rest header, close=coordinator', await shows(/^Landed · open for follow-ups · ask the coordinator to close it when done · \d+ posts$/)]).toEqual(['rest header, close=coordinator', true])
+  expect(await head()).toEqual(['Landed', 'Next: ask the coordinator to close it when done'])
   await ui.unmount()
 })
 

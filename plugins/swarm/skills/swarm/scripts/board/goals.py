@@ -3,20 +3,23 @@
 The leader registers them (`goals ID=LABEL …`), a member is tied to the ones it works for (`member NAME goals=ID,ID`),
 and the state is derived here from the board's fields alone. Nobody sets one by saying so in a post: an outward action
 no member's report shows (a push, a comment on an issue) is recorded by a command (`goals done=ID:EVIDENCE`), which a
-goal a member owns refuses."""
+goal a member owns refuses. A goal's own subtasks are its parts, `ID.PART=LABEL`: the goal is as far as the least of them."""
 from __future__ import annotations
 
 import re
-from typing import Any, Container, Iterable
+from typing import Any, Container, Iterable, Tuple
 
-from .journal import COORDINATOR, LEAD
+from .journal import ASKS_NOTHING, COORDINATOR, LEAD
+from .metrics import stamp_of
 from .posts import latest_reports, verdict_word
 from .roster import assigned, briefed, landed_commit, own_report, successor, writes
 from .text import plain
 from .wakes import can_receive_turn, unwoken_of
 
-GOAL_ID = re.compile(r"[a-z][a-z0-9_]{0,23}")
-GOALS_MOST, LABEL_CHARS, WHY_CHARS = 20, 80, 200
+GOAL_ID = re.compile(r"[a-z][a-z0-9_]{0,23}(?:\.[a-z][a-z0-9_]{0,23})?")
+# A label is read at a glance, on one line of a narrow pane: the brief has the rest.
+GOALS_MOST, PARTS_MOST, LABEL_CHARS, WHY_CHARS = 20, 40, 48, 200
+NAMED_CHARS = 60  # of the one uncovered part a goal left open names
 RECORDS = ("done", "open")  # what a command records of a goal, so no goal's own id
 # How far one owner's piece is, least first. A goal several members share is as far as the least of them.
 STEPS = ("todo", "work", "reported", "verified", "landed", "done")
@@ -59,22 +62,36 @@ def owners_of(goal_id: str, members: dict[str, Any]) -> list[str]:
     return [name for name in held if not members[name].get("killed")] or held
 
 
-def left_out(member: dict[str, Any], report: dict[str, Any], members: dict[str, Any], posts: list[dict[str, Any]]) -> list[str]:
-    """What REPORT did not cover and nobody has taken since: `confirm` keeps the list on the roster as `leftover`, where
-    a part given to another member is that member's, or its successor's. One retired with nobody in its place and no
-    report after it leaves the part open again."""
+def goal_of(goal_id: str) -> str:
+    """The goal GOAL_ID is a part of, or '' for a goal of its own."""
+    return goal_id.partition(".")[0] if "." in goal_id else ""
+
+
+def left_out(member: dict[str, Any], report: dict[str, Any], members: dict[str, Any], posts: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    """What REPORT did not cover and no other member has, and those of it still to be decided on: only these hold a goal
+    open. `confirm` keeps the list on the roster as `leftover`, where a part given to another member is that member's, or
+    its successor's, and one accepted is settled. One given to a member retired since, with nobody in its place and no
+    report after it, is open again. No command settles the list of a member's own READY: what a writer left there is work
+    undone, and what a reader left is the limit of its report."""
     def is_taken(item: dict[str, Any]) -> bool:
         holder = successor(str(item.get("to")), members)
         entry = members.get(holder)
         return item.get("status") == "assigned" and isinstance(entry, dict) and (not entry.get("killed") or any(
             post["agent"] == holder and post.get("kind") in ("ready", "finding") and post["seq"] > (item.get("at") or 0) for post in posts))
 
-    kept = member.get("leftover")
+    kept, found = member.get("leftover"), report.get("uncovered")
     if isinstance(kept, dict) and kept.get("seq") == report.get("seq") and isinstance(kept.get("items"), list):
-        return ["%s%s" % (item.get("text"), " (%s)" % item["why"] if item.get("why") else "")
-                for item in kept["items"] if isinstance(item, dict) and not is_taken(item)]
-    found = report.get("uncovered")
-    return [str(text) for text in found] if isinstance(found, list) else []
+        items = [item for item in kept["items"] if isinstance(item, dict) and not is_taken(item)]
+    else:
+        fate = "open" if writes({**member, "killed": None}) else "accepted"
+        items = [{"text": text, "status": fate} for text in (found if isinstance(found, list) else ())]
+    return [str(item.get("text")) for item in items], [str(item.get("text")) for item in items if item.get("status") != "accepted"]
+
+
+def in_short(texts: list[str]) -> str:
+    """TEXTS on one line: the first of them, cut, and how many more there are."""
+    first = texts[0] if len(texts[0]) <= NAMED_CHARS else texts[0][:NAMED_CHARS].rstrip() + "…"
+    return first + (" and %d more" % (len(texts) - 1) if len(texts) > 1 else "")
 
 
 def is_part_awaited(member: dict[str, Any], report: dict[str, Any], members: dict[str, Any], posts: list[dict[str, Any]]) -> bool:
@@ -95,7 +112,8 @@ def is_part_awaited(member: dict[str, Any], report: dict[str, Any], members: dic
 
 
 def change_goals(state: dict[str, Any], args: Iterable[str], seq: int) -> None:
-    """Apply `goals ID=LABEL … [done=ID:EVIDENCE] [open=ID:REASON]` to STATE at post SEQ; ValueError changes nothing."""
+    """Apply `goals ID=LABEL … [ID.PART=LABEL …] [done=ID:EVIDENCE] [open=ID:REASON]` to STATE at post SEQ; ValueError
+    changes nothing."""
     goals = [dict(goal) for goal in goals_of(state)]
     by_id = {goal["id"]: goal for goal in goals}
     for arg in args:
@@ -106,10 +124,12 @@ def change_goals(state: dict[str, Any], args: Iterable[str], seq: int) -> None:
         if key not in RECORDS:
             if not GOAL_ID.fullmatch(key):
                 raise ValueError("a goal's id is lowercase letters, digits and underscores, starting with a letter, "
-                                 "at most 24: not %r" % key)
+                                 "at most 24, and a part's is its goal's, a dot and its own: not %r" % key)
             plain(value, "the label of " + key, LABEL_CHARS)
-            if not value:  # registered by mistake
-                by_id.pop(key, None)
+            if goal_of(key) and goal_of(key) not in by_id:
+                raise ValueError("%s is a part of no goal of this run: register %s=<label> before it" % (key, goal_of(key)))
+            if not value:  # registered by mistake: a goal takes its parts with it
+                by_id = {name: goal for name, goal in by_id.items() if key not in (name, goal_of(name))}
             elif key in by_id:
                 by_id[key]["label"] = value
             else:
@@ -121,6 +141,9 @@ def change_goals(state: dict[str, Any], args: Iterable[str], seq: int) -> None:
             raise ValueError("%s= names no goal of this run: %r. Its goals are: %s" % (key, goal_id.strip(), ", ".join(by_id) or "none"))
         plain(why, key + "=" + goal["id"], WHY_CHARS)
         owners = owners_of(goal["id"], state["members"])
+        parts = [name for name in by_id if goal_of(name) == goal["id"]]
+        if key == "done" and parts:
+            raise ValueError("goal %s is settled by its parts: %s" % (goal["id"], ", ".join(parts)))
         if key == "done" and owners:
             raise ValueError("goal %s is %s's: its READY and the candidate that lands it settle it, not a command"
                              % (goal["id"], ", ".join("@" + name for name in owners)))
@@ -130,8 +153,10 @@ def change_goals(state: dict[str, Any], args: Iterable[str], seq: int) -> None:
             goal["record"] = {"state": key, "why": why, "seq": seq}
         else:  # `open=ID:` takes the mark off again
             goal.pop("record", None)
-    if len(by_id) > GOALS_MOST:
-        raise ValueError("a run has at most %d goals: name what the user would check off, not every step" % GOALS_MOST)
+    count = sum(not goal_of(name) for name in by_id)
+    if count > GOALS_MOST or len(by_id) - count > PARTS_MOST:
+        raise ValueError("a run has at most %d goals, with %d parts among them: name what the user would check off, not every step"
+                         % (GOALS_MOST, PARTS_MOST))
     state["goals"] = list(by_id.values())
 
 
@@ -140,6 +165,9 @@ def ready_seqs(candidate: dict[str, Any]) -> dict[str, Any]:
     inputs = candidate.get("inputs")
     return {name: value[0] if isinstance(value, list) and value else value
             for name, value in (inputs if isinstance(inputs, dict) else {}).items()}
+
+
+Standing = Tuple[str, int, str]  # a step or "open", the post that shows it, and why it is left open
 
 
 class Board:
@@ -165,13 +193,21 @@ class Board:
         self.caveat = "; ".join("%s: %s" % (words, ", ".join(map(str, some))) for words, some in listed.items()
                                 if isinstance(some, list) and some)
 
-    def piece(self, name: str) -> tuple[str, int, str]:
-        """(step or "open", the post that shows it, why it is left open) for owner NAME."""
+    def reports(self, name: str) -> tuple[Any, Any]:
+        """NAME's READY that the board counts, and the newest report in its own words; None for one there is not."""
         member = self.members[name]
         report = self.ready.get(name) or (self.latest.get(name) if member.get("killed") else None)
-        if report and report.get("kind") != "ready":
-            report = None
-        own = own_report(name, assigned(member, self.posts))
+        return report if report and report.get("kind") == "ready" else None, own_report(name, assigned(member, self.posts))
+
+    def uncovered(self, name: str) -> list[str]:
+        """What the report NAME's piece is judged by did not cover, settled or not."""
+        report, own = self.reports(name)
+        return left_out(self.members[name], own, self.members, self.posts)[0] if report and own else []
+
+    def piece(self, name: str) -> Standing:
+        """(step or "open", the post that shows it, why it is left open) for owner NAME."""
+        member = self.members[name]
+        report, own = self.reports(name)
         if report is None:
             if member.get("killed"):
                 return "open", 0, "@%s was retired%s" % (name, ": " + str(member["why"]) if member.get("why") else "")
@@ -180,9 +216,9 @@ class Board:
             return ("work" if member.get("id") else "todo"), 0, ""
         # A report the coordinator confirmed names what it left out in the member's own words, not the confirmation's.
         seq = own["seq"] if own and own["seq"] <= report["seq"] else report["seq"]
-        left = left_out(member, own, self.members, self.posts) if own else []
-        if left:
-            return "open", seq, "not covered: " + "; ".join(left)
+        undecided = left_out(member, own, self.members, self.posts)[1] if own else []
+        if undecided:
+            return "open", seq, "not covered: " + in_short(undecided)
         if own and is_part_awaited(member, own, self.members, self.posts):
             return "work", 0, ""
         if not writes({**member, "killed": None}):
@@ -195,14 +231,14 @@ class Board:
             return "verified", self.passed, self.caveat
         return "reported", seq, ""
 
-    def standing(self, owners: list[str], record: Any) -> tuple[str, int, str]:
+    def standing(self, pieces: list[Standing], record: Any) -> Standing:
+        """How far a goal is: the least of its PIECES, or what a command recorded of one that has none."""
         if isinstance(record, dict) and record.get("state") == "open":
             return "open", 0, str(record.get("why") or "")
-        if not owners:
+        if not pieces:
             if isinstance(record, dict) and record.get("state") == "done":
                 return "done", 0, str(record.get("why") or "")  # its evidence is what the command was given, on no post
             return "todo", 0, ""
-        pieces = [self.piece(name) for name in owners]
         left = next((piece for piece in pieces if piece[0] == "open"), None)
         if left:
             return left
@@ -211,27 +247,44 @@ class Board:
             return "work", 0, ""
         return least
 
-    def view(self, goal_id: str, label: str, owners: list[str], record: Any = None) -> dict[str, Any]:
-        step, seq, why = self.standing(owners, record)
+    def view(self, goal_id: str, label: str, owners: list[str], standing: Standing) -> dict[str, Any]:
+        step, seq, why = standing
         if self.closed and step not in (*SETTLED, "open"):
             step, why = "open", CLOSED_WHY
         return {"id": goal_id, "label": label, "state": step, "owners": owners, "seq": seq, "why": why}
 
+    def scope(self, name: str) -> dict[str, Any]:
+        """Worker NAME's own piece, under what it owns."""
+        return self.view(name, str(self.members[name].get("owns") or "@" + name), [name], self.piece(name))
+
+    def goal(self, goal: dict[str, Any], parts: list[dict[str, Any]]) -> dict[str, Any]:
+        """GOAL with its `parts`: the PARTS registered for it, then each member tied to the goal itself."""
+        held = [(part, owners_of(part["id"], self.members)) for part in parts]
+        steps = [self.standing([self.piece(name) for name in owners], part.get("record")) for part, owners in held]
+        direct = owners_of(goal["id"], self.members)
+        owners = list(dict.fromkeys([*(name for _, some in held for name in some), *direct]))
+        return {**self.view(goal["id"], goal["label"], owners, self.standing([*steps, *map(self.piece, direct)], goal.get("record"))),
+                "parts": [*(self.view(part["id"], part["label"], some, step) for (part, some), step in zip(held, steps)), *map(self.scope, direct)]}
+
 
 def goals_view(state: dict[str, Any], posts: list[dict[str, Any]], ready: dict[str, Any], candidate: Any, holds: bool,
                is_landed: bool) -> dict[str, Any]:
-    """attention --json's `goals`: {"registered", "items"}. A run with no goal registered shows what each worker owns
-    instead, so there is always a list to follow."""
+    """attention --json's `goals`: {"registered", "items", "left"}. A run with no goal registered shows what each worker
+    owns instead, so there is always a list to follow. `left` is what their owners' reports did not cover, by member."""
     board, members = Board(state, posts, ready, candidate, holds, is_landed), state["members"]
     goals = goals_of(state)
     if goals:
-        return {"registered": True, "items": [
-            board.view(goal["id"], goal["label"], owners_of(goal["id"], members), goal.get("record")) for goal in goals]}
-    workers = [name for name, member in members.items()
-               if name != COORDINATOR and isinstance(member, dict) and member.get("role", "worker") == "worker"
-               and member.get("consult") != "1" and successor(name, members) == name
-               and (not member.get("killed") or member.get("last_landed_seq"))]
-    return {"registered": False, "items": [board.view(name, str(members[name].get("owns") or "@" + name), [name]) for name in workers]}
+        names = {goal["id"] for goal in goals}
+        # A part whose goal an edit of the file took away stands as a goal of its own.
+        items = [board.goal(goal, [part for part in goals if goal_of(part["id"]) == goal["id"]])
+                 for goal in goals if goal_of(goal["id"]) not in names]
+    else:
+        items = [{**board.scope(name), "parts": []} for name, member in members.items()
+                 if name != COORDINATOR and isinstance(member, dict) and member.get("role", "worker") == "worker"
+                 and member.get("consult") != "1" and successor(name, members) == name
+                 and (not member.get("killed") or member.get("last_landed_seq"))]
+    owners = dict.fromkeys(name for item in items for name in item["owners"])
+    return {"registered": bool(goals), "items": items, "left": {name: left for name in owners if (left := board.uncovered(name))}}
 
 
 def is_followed_up(members: dict[str, Any], posts: list[dict[str, Any]], through: int, startable: Container[str]) -> bool:
@@ -265,10 +318,31 @@ def landed_view(state: dict[str, Any], posts: list[dict[str, Any]], candidate: A
             "at": candidate.get("landed_at"), "final": not follow_up and not pending}
 
 
+def finished_view(state: dict[str, Any], posts: list[dict[str, Any]], items: list[dict[str, Any]], goals: dict[str, Any],
+                  ready: dict[str, Any], candidate: Any, pending: bool, startable: Container[str]) -> dict[str, Any] | None:
+    """attention --json's `finished`: when the last member reported, in a run whose registered goals are all settled with
+    no candidate made, so nothing will ever land; None in any other. An audit read as paused for good (seen 2026-12-24):
+    its coordinator paused it, waiting for the user's close. ITEMS are the attention's."""
+    members, team = state["members"], [post for post in posts if post["agent"] not in (COORDINATOR, LEAD)]
+    settled = [goal["state"] in SETTLED for goal in goals["items"]]
+    asks = [item for item in items if item["kind"] not in (*ASKS_NOTHING, "paused")]
+    is_held = state.get("paused") and state.get("paused_by") != "pause"
+    if state.get("closed") or is_held or pending or candidate is not None or asks or not (goals["registered"] and settled and all(settled) and team):
+        return None
+    is_reported = all(name in ready for name, member in members.items() if name != COORDINATOR and isinstance(member, dict)
+                      and member.get("role", "worker") == "worker" and member.get("consult") != "1" and not member.get("killed"))
+    if not is_reported or is_followed_up(members, posts, team[-1]["seq"], startable):
+        return None
+    return {"at": stamp_of(team[-1].get("time"))}
+
+
 def goals_text(view: dict[str, Any]) -> str:
-    """The lines `goals` prints: each goal, and how many are settled."""
-    items = view["items"]
-    lines = ["%-10s %s: %s%s%s" % (goal["state"], goal["id"], goal["label"],
-                                   " (%s)" % ", ".join("@" + name for name in goal["owners"]) if goal["owners"] else "",
-                                   " - " + goal["why"] if goal["why"] else "") for goal in items]
-    return "\n".join([*lines, "%d of %d done" % (sum(goal["state"] in SETTLED for goal in items), len(items))])
+    """The lines `goals` prints: each goal with the parts registered for it, and how many goals are settled."""
+    def line(goal: dict[str, Any], indent: str = "") -> str:
+        return "%s%-10s %s: %s%s%s" % (indent, goal["state"], goal["id"], goal["label"],
+                                       " (%s)" % ", ".join("@" + name for name in goal["owners"]) if goal["owners"] else "",
+                                       " - " + goal["why"] if goal["why"] else "")
+    items, left = view["items"], view["left"]
+    lines = [row for goal in items for row in (line(goal), *(line(part, "  ") for part in goal["parts"] if goal_of(part["id"])))]
+    noted = "; parts the reports did not cover: %s" % ", ".join("@%s %d" % (name, len(some)) for name, some in left.items()) if left else ""
+    return "\n".join([*lines, "%d of %d done%s" % (sum(goal["state"] in SETTLED for goal in items), len(items), noted)])

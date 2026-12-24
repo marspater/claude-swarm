@@ -2,6 +2,7 @@ import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { OWNED, PANE, agent, demoPane, drives, owning, posts, toolCall, type Draft, type On } from './register.fixtures'
 import { GOAL_VIEWS } from './goals'
 import { RESTART_AT } from './lease'
+import { toggleSwitch } from './palette'
 import { compact } from './text'
 
 const LANDED_AT = 1_798_113_286
@@ -53,7 +54,7 @@ function ledRun(on: On, options: { coordinator?: 'agent' | 'session'; atClock?: 
     await clock.advance(POLL_MS)
     await clock.advance(1)
   }
-  return { ...engine, state, report, list, clock, rest, next, told: seen, down: board }
+  return { ...engine, state, report, list, agents, clock, rest, next, told: seen, down: board }
 }
 const opened = async ($: Engine, run: ReturnType<typeof ledRun>): Promise<void> => {
   await drives($)
@@ -153,27 +154,144 @@ test('a conversation that drives no run is shown no line and told nothing', asyn
   expect([seen.status, seen.notices]).toEqual([[], []])
 })
 
-test('the pane opens on what waits for the person, and its Goals tab lists each goal with its evidence', async ($, on) => {
+interface Mounted { find(query: { readonly key: string }): Promise<{ readonly text?: string } | undefined> }
+const textAt = async (pane: Mounted, key: string): Promise<string | undefined> => (await pane.find({ key }))?.text
+/** The header's own lines, top to bottom. */
+const headOf = (pane: Mounted): Promise<(string | undefined)[]> => Promise.all(['run-line', 'run-next-step', 'run-note'].map(key => textAt(pane, key)))
+
+test('the header tells an ended run and its next step, and its Details the figures', async ($, on) => {
   const run = ledRun(on)
   await opened($, run)
-  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await headOf(pane)).toEqual([expect.stringMatching(/^1 working · 0 of 2 goals · 2\.9M of 5\.0M · /), undefined, undefined])
+  run.state.started_at = LANDED_AT - 600
   await run.next(() => {
     run.rest()
     run.report.landed = landing()
-    run.report.goals = { registered: true, items: [
-      { id: 'parser', label: 'Dates parse', state: 'landed', owners: ['wiring'], seq: 2, why: '' },
-      { id: 'docs', label: 'The docs are right', state: 'open', owners: ['wiring'], seq: 2, why: 'not covered: the index' }] }
+    run.report.goals = { registered: true, left: { wiring: ['the index', 'the glossary'] }, items: [
+      { id: 'parser', label: 'Dates parse', state: 'landed', owners: ['wiring'], seq: 2, why: '', parts: [] },
+      { id: 'docs', label: 'The docs are right', state: 'open', owners: ['wiring'], seq: 2, why: 'not done: the index', parts: [] }] }
   })
+  const ended = ['Landed as 69f4fb7 in 10m · 1 of 2 goals · 2.9M of 5.0M', 'Next: /swarm-approve close, or ask for more', 'Not done: The docs are right']
+  expect(await headOf(pane)).toEqual(ended)
+  expect(await pane.find({ key: 'needs-you' })).toBeUndefined()
+  // The title and the hive share a row; what the run says of itself is under both, so the hive stands beside no line of it.
+  type Row = { readonly props?: { readonly key?: string }; readonly children?: readonly Row[] }
+  const rows = ((await pane.find({ key: 'run-header' })) as Row | undefined)?.children ?? []
+  const holds = (row: Row, key: string): boolean => row.props?.key === key || (row.children ?? []).some(child => holds(child, key))
+  expect([rows.findIndex(row => holds(row, 'hive')), rows.findIndex(row => holds(row, 'run-line'))]).toEqual([0, 1])
+  // The figures open on a press, and close on another.
+  expect(await pane.find({ key: 'run-facts' })).toBeUndefined()
+  await pane.press({ key: 'run-details' })
+  for (const [name, value] of [['Goals', '1 of 22 parts not covered'], ['Tokens', '2.9M of 5.0Mleader 800k · coordinator 400k · team 1.7M'], ['Coordinator', `context 58k · restarts at ${compact(RESTART_AT)}`], ['Team', '0 working · 1 waiting · 2 posts']] as const) {
+    expect([name, await textAt(pane, `fact-${name}`)]).toEqual([name, expect.stringContaining(value)])
+  }
+  expect((await pane.find({ key: 'run-details' }))?.props.label).toBe('Details: open')
+  await pane.press({ key: 'run-details' })
+  expect(await pane.find({ key: 'run-facts' })).toBeUndefined()
+  // More asked for: the run is at work again, and nothing is to close.
+  await run.next(() => { run.agents[1]!.status = 'running' })
+  expect(await headOf(pane)).toEqual([expect.stringMatching(/^1 working · 1 of 2 goals/), undefined, undefined])
+  await pane.unmount()
+})
+
+test('a run with nothing to land ends as finished, though the board holds it paused', async ($, on) => {
+  const run = ledRun(on)
+  await opened($, run)
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  run.state.started_at = LANDED_AT - 600
+  const paused = { kind: 'paused', member: 'coordinator', seq: 0, text: 'the run is paused' }
+  await run.next(() => {
+    run.rest()
+    Object.assign(run.state, { paused: 'the audit is saved', paused_by: 'pause' })
+    run.report.items = [paused]
+    run.report.finished = { at: LANDED_AT }
+    run.report.goals = { registered: true, left: { wiring: ['the index'] }, items: [{ id: 'audit', label: 'The audit', state: 'done', owners: ['wiring'], seq: 2, why: '', parts: [] }] }
+  })
+  expect(await headOf(pane)).toEqual(['Finished in 10m · 1 of 1 goals · 2.9M of 5.0M', 'Next: /swarm-approve close, or ask for more', undefined])
+  // No word of a pause, and no step that would end one.
+  expect([await pane.find({ key: 'needs-you' }), await pane.find({ key: 'run-pause' })]).toEqual([undefined, undefined])
+  await pane.press({ key: 'tab-attention' })
+  expect(await pane.find({ type: 'Text', text: /READY TO CLOSE/ })).toBeDefined()
+  expect(await pane.find({ key: 'attention-resume-run-paused-coordinator-0' })).toBeUndefined()
+  expect(run.told.notices.map(notice => notice.text)).toEqual(['Swarm: the work is finished. Next: /swarm-approve close, or ask for more. 1 of 1 goals done. 1 part not covered.'])
+  expect(run.told.status.at(-1)).toBe('needs you: the work is finished · 1 of 1 goals done · 2.9M of 5.0M tokens · 10m')
+  // The same run with its end not reached is a paused one.
+  await run.next(() => { delete run.report.finished })
+  expect(await textAt(pane, 'needs-you')).toStartWith('PAUSED')
+  await pane.unmount()
+})
+
+test('a goal is a card whose subtasks and uncovered parts open on a press', async ($, on) => {
+  const run = ledRun(on)
+  await opened($, run)
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const covered = Array.from({ length: 7 }, (_, at) => `file ${at + 1}`)
+  await run.next(() => {
+    run.report.goals = { registered: true, left: { wiring: covered }, items: [
+      { id: 'parser', label: 'Dates parse', state: 'work', owners: ['wiring'], seq: 0, why: '', parts: [
+        { id: 'parser.iso', label: 'ISO dates', state: 'done', owners: ['wiring'], seq: 2, why: '' },
+        { id: 'parser.rfc', label: 'RFC dates', state: 'todo', owners: [], seq: 0, why: '' }] },
+      { id: 'push', label: 'Pushed to the PR', state: 'todo', owners: [], seq: 0, why: '', parts: [] }] }
+  })
+  await pane.press({ key: 'tab-goals' })
+  const isDrawn = async (text: string): Promise<boolean> => await pane.find({ type: 'Text', text }) !== undefined
+  // Closed: the goal, its state, and how many of its subtasks are settled. No subtask, and no word of a report.
+  expect([await isDrawn('Dates parse'), await isDrawn(GOAL_VIEWS.work.word), await isDrawn('ISO dates'), await isDrawn('file 1')]).toEqual([true, true, false, false])
+  const bars = (await pane.findAll({ type: 'Svg' })).map(svg => String(svg.props.alt))
+  expect(bars).toContain('1 of 2')
+  expect((await pane.find({ key: 'goal-open-parser' }))?.props.label).toBe('Dates parse: In work, closed')
+  // A goal with nothing under it is no control.
+  expect(await pane.find({ key: 'goal-open-push' })).toBeUndefined()
+  await pane.press({ key: 'goal-open-parser' })
+  expect([await isDrawn('ISO dates'), await isDrawn('RFC dates'), await isDrawn('not started'), await isDrawn('file 1')]).toEqual([true, true, true, false])
+  await pane.press({ key: 'goal-left-parser' })
+  expect([await isDrawn('file 5'), await isDrawn('file 6'), await isDrawn('and 2 more')]).toEqual([true, false, true])
+  // A subtask's post is the evidence for it.
+  await pane.press({ key: 'part-post-parser-parser.iso' })
+  expect((await pane.find({ key: 'tab-board' }))?.props.variant).toBe('primary')
+  await pane.press({ key: 'tab-goals' })
+  await pane.press({ key: 'goal-open-parser' })
+  expect(await isDrawn('ISO dates')).toBe(false)
+  await pane.unmount()
+})
+
+test('the tabs open with Goals, then Board, each on the digit of its place', async ($, on) => {
+  await opened($, ledRun(on))
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const tabs = (await pane.findAll({ type: 'Button' })).filter(button => String(button.key).startsWith('tab-'))
+  expect(tabs.map(button => [button.key, button.props.hotkey])).toEqual([['tab-goals', '1'], ['tab-board', '2'], ['tab-attention', '3'], ['tab-members', '4'], ['tab-graph', '5']])
+  await pane.unmount()
+})
+
+test('what is shown is a switch whose words and size stay as they are, and nothing in the graph bar is white', async ($, on) => {
+  await opened($, ledRun(on))
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.press({ key: 'tab-graph' })
+  const face = async (key: string) => {
+    const button = await pane.find({ key })
+    const image = (await pane.findAll({ type: 'Svg' })).find(svg => String(svg.props.source) === toggleSwitch(String(button?.props.label).endsWith(': shown')))
+    return { label: button?.props.label, isPlain: button?.props.plain, said: button?.text, size: [image?.props.width, image?.props.height] }
+  }
+  const [on1, off, on2] = [await face('hide-retired'), await (await pane.press({ key: 'hide-retired' }), face('hide-retired')), await (await pane.press({ key: 'hide-retired' }), face('hide-retired'))]
+  expect([on1.label, off.label, on2.label]).toEqual(['Retired 0: shown', 'Retired 0: hidden', 'Retired 0: shown'])
+  expect([on1.isPlain, on1.size, off.size]).toEqual([true, [24, 14], [24, 14]])
+  // A press marks the replay's own Pause, and Go live is a plain step: only the tab bar has a white button.
+  const white = async (): Promise<unknown[]> => (await pane.findAll({ type: 'Button' })).filter(button => button.props.variant === 'primary').map(button => button.key)
+  await pane.press({ key: 'replay-back' })
+  expect(await white()).toEqual(['tab-graph'])
+  await pane.press({ key: 'replay-play' })
+  expect([await white(), (await pane.find({ key: 'replay-play' }))?.text]).toEqual([['tab-graph'], 'Pause'])
+  await pane.unmount()
+})
+
+test('the pane says first what waits for the person, on every size of it', async ($, on) => {
+  const run = ledRun(on)
+  await opened($, run)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await run.next(() => { run.rest(); run.report.landed = landing() })
   // Everything drawn, in its order on the pane.
   const text = async (): Promise<string> => JSON.stringify(await pane.findAll({}))
-  expect(await text()).toContain('NEEDS YOU')
-  const drawn = await text()
-  expect(drawn.indexOf('NEEDS YOU')).toBeLessThan(drawn.indexOf('Finish the export'))
-  expect(await text()).toContain('leader 800k · coordinator 400k · team 1.7M')
-  expect(await text()).toContain(`context 58k · restarts at ${compact(RESTART_AT)}`)
-  await pane.press({ key: 'tab-goals' })
-  await run.clock.advance(1)
-  for (const part of ['Goals 1/2', '1 of 2 goals done', 'Dates parse', GOAL_VIEWS.open.word, 'not covered: the index', 'Open post #2']) expect(await text()).toContain(part)
 
   // The close is the person's: no item of theirs offers to ask the coordinator for it.
   await pane.press({ key: 'tab-attention' })
@@ -199,8 +317,10 @@ test('the pane opens on what waits for the person, and its Goals tab lists each 
   await run.next(() => { run.state.paused = 'stopped to ask'; run.state.paused_by = 'pause' })
   const banner = async (): Promise<string | undefined> => (await pane.find({ key: 'needs-you' }))?.text
   expect(await banner()).toStartWith('PAUSEDThe run is pausedstopped to ask')
+  const drawn = await text()
+  expect(drawn.indexOf('PAUSED')).toBeLessThan(drawn.indexOf('Finish the export'))
   await run.next(() => { delete run.state.paused })
-  expect(await banner()).toStartWith('NEEDS YOUThe work landed as 69f4fb7')
+  expect([await banner(), await textAt(pane, 'run-next-step')]).toEqual([undefined, 'Next: /swarm-approve close, or ask for more'])
 
   await run.next(() => { run.report.goals = { registered: false, items: [{ id: 'wiring', label: 'the export wiring', state: 'work', owners: ['wiring'], seq: 0, why: '' }] } })
   expect(await text()).toContain('No goals were registered')

@@ -2,7 +2,7 @@
 // and the posts. Pure: nothing here touches the engine, so all of it is tested directly.
 import type { AgentInfo } from 'claude-code'
 
-import type { AttentionItem, CandidateCheck, CheckState, FindingAnswer, GoalState, Goals, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
+import type { AttentionItem, CandidateCheck, CheckState, FindingAnswer, GoalState, GoalPart, Goals, Finish, Landing, Member, Milestone, MilestoneBoundary, Policy, Post, PostKind, Ruling, Swarm, VerdictOutcome } from '../types'
 import { earlierEdgesOf } from './graph'
 import { LEAD, ROLLOVER, standingOf } from './lease'
 import { ANSWER_STATUSES, KIND_WORDS, OUTCOME_WORDS, RULINGS, clean, fenced, mentions, verdictOf } from './text'
@@ -68,11 +68,18 @@ const isGoalState = (value: unknown): value is GoalState => (GOAL_STATES as read
 /** `attention --json`'s `goals`, each kept only in its own shape; undefined when the board reports none. */
 export function goalsOf(value: unknown): Goals | undefined {
   if (!isRecord(value) || !Array.isArray(value.items)) return undefined
-  const items = value.items.filter(isRecord).flatMap(goal => typeof goal.id === 'string' && typeof goal.label === 'string' && isGoalState(goal.state)
-    ? [{ id: clean(goal.id), label: clean(goal.label), state: goal.state, seq: seconds(goal.seq) ?? 0, why: cleanOrNull(goal.why) ?? '',
-         owners: Array.isArray(goal.owners) ? goal.owners.map(owner => clean(String(owner))) : [] }] : [])
-  return { registered: value.registered === true, items }
+  const partOf = (part: Record<string, unknown>): GoalPart[] => typeof part.id === 'string' && typeof part.label === 'string' && isGoalState(part.state)
+    ? [{ id: clean(part.id), label: clean(part.label), state: part.state, seq: seconds(part.seq) ?? 0, why: cleanOrNull(part.why) ?? '',
+         owners: Array.isArray(part.owners) ? part.owners.map(owner => clean(String(owner))) : [] }] : []
+  const items = value.items.filter(isRecord).flatMap(goal => partOf(goal).map(own =>
+    ({ ...own, parts: Array.isArray(goal.parts) ? goal.parts.filter(isRecord).flatMap(partOf) : [] })))
+  const left = Object.fromEntries(entriesOf(isRecord(value.left) ? value.left : undefined).flatMap(([name, texts]) =>
+    Array.isArray(texts) ? [[clean(name), texts.map(text => clean(String(text)))]] : []))
+  return { registered: value.registered === true, items, left }
 }
+
+/** `attention --json`'s `finished`. */
+export const finishOf = (value: unknown): Finish | undefined => isRecord(value) ? { at: seconds(value.at) } : undefined
 
 /** `attention --json`'s `landed`, or null while no accepted work is in the project. */
 export function landingOf(value: unknown): Landing | null {
@@ -898,6 +905,8 @@ export type Report = {
   /** Where the task's goals stand and the landed candidate, unchecked as the board wrote them (see `goalsOf`, `landingOf`). */
   goals?: unknown
   landed?: unknown
+  /** The end of a run with nothing to land (see `finishOf`). */
+  finished?: unknown
   commit_owed?: string | null
   /** The last candidate landed and nothing is asked of anyone since: the run waits for a follow-up or its close. */
   resting?: boolean
@@ -1132,6 +1141,8 @@ export function parsePosts(board: string): Post[] {
 
 // The attention item for posts the coordinator has not read.
 const UNREAD_ITEM = 'unread'
+/** The item that tells of a pause: a run paused at its end has none to tell. */
+const PAUSED_ITEM = 'paused'
 export function parse(
   dir: string,
   board: string,
@@ -1268,13 +1279,16 @@ export function parse(
 
   // `slice(-0)` is the whole list, so a limit of none is spelled out.
   const kept = limit > 0 ? posts.slice(-limit) : []
-  const cause = isClosed ? undefined : pauseCause(state)
+  // A run paused at its end waits for nothing a resume would give, so nothing on the pane calls it paused.
+  const finished = isClosed ? undefined : finishOf(report?.finished)
+  const cause = isClosed || finished ? undefined : pauseCause(state)
 
   return {
     title: clean(String(state.title ?? '')),
     dir,
     isClosed,
-    isPaused: Boolean(state.paused),
+    isPaused: Boolean(state.paused) && !finished,
+    ...(finished && { finished }),
     ...(cause ? { pauseCause: cause } : {}),
     // Only a pause somebody made has words of a person's or the coordinator's: the others are told from their cause.
     ...(cause === 'other' && typeof state.paused === 'string' ? { pauseReason: clean(state.paused) } : {}),
@@ -1284,7 +1298,7 @@ export function parse(
     earlierEdges: earlierEdgesOf(posts, kept, report?.edges, report?.through),
     members,
     // Unread posts that owe the coordinator no turn are nothing to act on.
-    attention: [...(report?.items ?? []).filter(item => item.kind !== UNREAD_ITEM || report?.coordinator_wake !== null), ...zombieAttention],
+    attention: [...(report?.items ?? []).filter(item => (item.kind !== UNREAD_ITEM || report?.coordinator_wake !== null) && !(finished && item.kind === PAUSED_ITEM)), ...zombieAttention],
     budget: budgetOf(state),
     ...(budgetBound(state) > budgetOf(state) ? { budgetEnvelope: budgetBound(state) } : {}),
     tokens: Object.fromEntries(entriesOf(state.usage?.tokens).map(([actor, count]) => [actor, positive(count)])),

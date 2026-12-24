@@ -6,6 +6,7 @@ import sys
 
 sys.dont_write_bytecode = True  # a test run leaves no __pycache__ in the plugin folder
 import contextlib
+import datetime
 import fcntl
 import io
 import hashlib
@@ -11964,9 +11965,14 @@ class TaskGoals(unittest.TestCase):
         run(d, "ready", "helper", stdin="the path is wired")
         assert self._goals(d)["wired"][0] == "done"
         state = saved(d)
+        state["members"]["look"]["leftover"]["items"][0].update(status="open")
+        put_saved(d, state)
+        assert self._goals(d)["wired"] == ("open", 1), "nobody has decided on the part"
         state["members"]["look"]["leftover"]["items"][0].update(status="accepted", why="rarely used")
         put_saved(d, state)
-        assert "not covered: the OPML path (rarely used)" in run(d, "goals")
+        assert self._goals(d)["wired"] == ("done", 1), "what the coordinator accepted as it is holds nothing open"
+        assert json.loads(run(d, "attention", "--json"))["goals"]["left"] == {"look": ["the OPML path"]}
+        assert "parts the reports did not cover: @look 1" in run(d, "goals")
         del state["members"]["look"]["leftover"]
         put_saved(d, state)
         run(d, "member", "gone", "killed=1", "why=not needed")
@@ -11993,7 +11999,10 @@ class TaskGoals(unittest.TestCase):
         assert self._goals(d) == {"parser": ("todo", 0), "push": ("todo", 0)}
         for args, why in ((("done=parser:trust me",), "goal parser is @wa's"), (("done=push",), "needs what shows it"),
                           (("done=nope:x",), "names no goal"), (("open=nope:x",), "names no goal"), (("Bad-Id=x",), "a goal's id"),
-                          (("long=" + "x" * 81,), "over 80"), (tuple("g%d=x" % n for n in range(21)), "at most 20")):
+                          (("long=" + "x" * 49,), "over 48"), (tuple("g%d=x" % n for n in range(21)), "at most 20"),
+                          (("nope.a=x",), "is a part of no goal"), (("parser.a.b=x",), "a goal's id"),
+                          (("push.a=x", "done=push:trust me"), "settled by its parts: push.a"),
+                          (tuple("push.p%d=x" % n for n in range(41)), "with 40 parts")):
             code, _, err = engine.board(d, "goals", *args)
             assert code and why in err, (args, err)
         assert [goal["id"] for goal in saved(d)["goals"]] == ["parser", "push"], "a refused command changes nothing"
@@ -12011,8 +12020,8 @@ class TaskGoals(unittest.TestCase):
         enroll(d, "wa paths=a.py", "ask profile=architect consult=1", "v role=verifier")
         run(d, "member", "wa", "owns=the parser")
         view = json.loads(run(d, "attention", "--json"))["goals"]
-        assert view == {"registered": False, "items": [
-            {"id": "wa", "label": "the parser", "state": "todo", "owners": ["wa"], "seq": 0, "why": ""}]}, view
+        assert view == {"registered": False, "left": {}, "items": [
+            {"id": "wa", "label": "the parser", "state": "todo", "owners": ["wa"], "seq": 0, "why": "", "parts": []}]}, view
         state = saved(d)
         state["goals"] = [None, {"id": 3}, {"id": "ok", "label": "Fine"}]  # edited by hand: what can be read is shown
         state["closed"] = True
@@ -12022,6 +12031,85 @@ class TaskGoals(unittest.TestCase):
             ("ok", "open", "the run closed before this was finished")], items
         assert "0 of 1 done" in run(d, "goals")  # a closed run's goals are read, and changed no more
         assert "the run is closed" in engine.board(d, "goals", "late=Another")[2]
+
+    def test_a_goal_is_as_far_as_the_least_of_its_parts(self):
+        """The user's own subtasks, and a member tied to the goal itself, which stands beside them under what it owns."""
+        d = self._run()
+        said = run(d, "goals", "parser=Dates parse", "parser.iso=ISO dates", "parser.rss=RSS dates", "push=Pushed")
+        assert "  todo       parser.iso: ISO dates" in said and "0 of 2 done" in said, said  # a part is counted in its goal
+        enroll(d, "wa paths=a.py goals=parser.iso", "wb paths=b.py goals=parser", "v role=verifier")
+        run(d, "member", "wb", "owns=the glue")
+
+        def parser():
+            goal = json.loads(run(d, "attention", "--json"))["goals"]["items"][0]
+            return goal["state"], goal["owners"], [(part["id"], part["label"], part["state"], part["seq"]) for part in goal["parts"]]
+        assert parser() == ("todo", ["wa", "wb"], [
+            ("parser.iso", "ISO dates", "todo", 0), ("parser.rss", "RSS dates", "todo", 0), ("wb", "the glue", "todo", 0)]), parser()
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done")
+        assert parser()[0] == "work", "a part nobody has started is still ahead"
+        run(d, "ready", "wb", stdin="done")
+        cand = self._pass(d)
+        verified(d, self.project, "accept", cand)
+        verified(d, self.project, "commit", cand, "-m", "land it")
+        assert [part[2] for part in parser()[2]] == ["landed", "todo", "landed"], parser()
+        assert parser()[0] == "work"
+        run(d, "goals", "done=parser.rss:no feed has one", "done=push:https://example.test/pull/7")
+        assert parser()[0] == "landed" and "2 of 2 done" in run(d, "goals")
+        run(d, "goals", "open=parser.rss:the feed is down")
+        assert parser()[0] == "open"
+        run(d, "goals", "parser.iso=")
+        assert [goal["id"] for goal in saved(d)["goals"]] == ["parser", "parser.rss", "push"]
+        run(d, "goals", "parser=")
+        assert [goal["id"] for goal in saved(d)["goals"]] == ["push"], "a goal takes its parts with it"
+
+    def test_what_a_reader_leaves_out_is_noted_and_what_a_writer_leaves_is_undone(self):
+        """No command settles the list of a member's own READY. A finished audit read as 0 of 3 goals (seen 2026-12-24)."""
+        d = self._run("close=user")
+        run(d, "goals", "report=The report is written", "code=The code works")
+        enroll(d, "arch profile=architect writes=0 goals=report", "wa paths=a.py goals=code")
+        run(d, "ready", "arch", "--uncovered=" + json.dumps(["what needs a run"]), stdin="the report")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", "--uncovered=" + json.dumps(["the " + "x" * 80, "the retry"]), stdin="half of it")
+        items = {goal["id"]: goal for goal in json.loads(run(d, "attention", "--json"))["goals"]["items"]}
+        assert (items["report"]["state"], items["report"]["why"]) == ("done", ""), items
+        assert items["code"]["state"] == "open" and items["code"]["why"] == "not covered: the " + "x" * 56 + "… and 1 more", items
+
+    def test_a_run_with_nothing_to_land_is_finished_once_its_goals_are_settled(self):
+        """An audit lands nothing, so its coordinator paused it to wait for the user, and it read as paused for good."""
+        d = self._run("close=user", "coordinator=agent")
+        run(d, "goals", "audit=The audit is done")
+        enroll(d, "arch profile=architect writes=0 goals=audit", "help profile=explorer writes=0")
+        for name in ("arch", "help"):
+            run(d, "member", name, "id=%s-1" % name)
+
+        def finished():
+            return json.loads(run(d, "attention", "--json"))["finished"]
+        run(d, "ready", "arch", stdin="the audit")
+        assert finished() is None, "@help has not reported"
+        run(d, "ready", "help", stdin="what I read")
+        last = board_posts(d)[-1]["time"]
+        assert finished() is None, "the coordinator has not read the reports"
+        run(d, "read", "coordinator")
+        assert finished() == {"at": datetime.datetime.strptime(last, "%Y-%m-%dT%H:%M:%S%z").timestamp()}, finished()
+        run(d, "pause", "waiting for the user to close the run")
+        run(d, "post", "coordinator", "@lead the report is saved")
+        assert finished(), "neither the coordinator's pause nor its word to the leader is work ahead"
+        state = saved(d)
+        for by in ("budget", "check"):  # a pause that asks for something of its own
+            put_saved(d, {**state, "paused_by": by})
+            assert finished() is None, by
+        put_saved(d, state)
+        run(d, "resume")
+        run(d, "post", "coordinator", "@arch look at the parser too")
+        assert finished() is None, "@arch is still to be woken for more"
+        run(d, "read", "arch")
+        run(d, "goals", "push=Pushed")
+        assert finished() is None, "a goal is left"
+        run(d, "goals", "push=")
+        assert finished()
+        run(d, "goals", "audit=")
+        assert finished() is None, "with no goal registered nothing says that the task is done"
 
     def test_only_work_asked_for_since_holds_a_landing_back(self):
         """A landing is told to the user once `final` says nothing more is ahead. Any later post that was not to the

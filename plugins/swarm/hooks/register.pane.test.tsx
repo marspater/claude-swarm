@@ -153,7 +153,10 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
     const ui = await $.ui.mount({ ...PANE, surface })
 
     expect((await ui.find({ type: 'Text', text: /Demo swarm/ }))?.text).toBe('Demo swarm')
-    expect(await ui.find({ type: 'Text', text: /1 working · 1 waiting · 3 posts/ })).toBeDefined()
+    expect((await ui.find({ key: 'run-line' }))?.text).toBe('1 working · <1m')
+    await ui.press({ key: 'run-details' })
+    expect(await ui.find({ type: 'Text', text: /^1 waiting · 3 posts$/ })).toBeDefined()
+    await ui.press({ key: 'run-details' })
     // the half-written fourth line is left for the next poll
     expect(await ui.find({ type: 'Markdown', text: /line 4 fails/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /BRIEF/ })).toBeDefined()
@@ -235,8 +238,9 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
     await ui.press({ key: 'hide-retired' })
     expect(await ui.find({ type: 'Text', text: /Retired · 1/ })).toBeUndefined()
     expect(await ui.find({ type: 'Text', text: /Standing by/ })).toBeDefined()
-    expect(await ui.find({ type: 'Button', text: /^Show retired \(\d+\)$/ })).toBeDefined()
+    expect((await ui.find({ key: 'hide-retired' }))?.props.label).toBe(surface === 'terminal' ? '○ Retired 1' : 'Retired 1: hidden')
     await ui.press({ key: 'hide-retired' })
+    expect((await ui.find({ key: 'hide-retired' }))?.props.label).toBe(surface === 'terminal' ? '● Retired 1' : 'Retired 1: shown')
     expect(await ui.find({ type: 'Text', text: /Retired · 1/ })).toBeDefined()
 
     await ui.press({ key: 'tab-graph' })
@@ -269,7 +273,7 @@ test('the pane draws the board, the members and the graph', async ($, on) => {
       const focusedGraph = String((await findSvg(ui, /^Post 3 · @verifier to @parser\./))?.props.source)
       expect(focusedGraph).toContain('verifier · waiting')
       expect(focusedGraph).not.toContain('old · retired')
-      expect(await ui.find({ type: 'Button', text: /^Show retired \(\d+\)$/ })).toBeDefined()
+      expect((await ui.find({ key: 'hide-retired' }))?.props.label).toBe('Retired 1: hidden')
       await ui.press({ key: 'hide-retired' })
       await ui.press({ key: 'replay-back' })
       expect(await findSvg(ui, /^Live activity$/)).toBeUndefined()
@@ -1170,12 +1174,13 @@ test('attention items open their post, members say what they wait for, and a spe
   await spend('first')
   await clock.advance(1)
   expect(state.paused).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: /700 of 1k tokens/ })).toBeDefined()
+  expect((await ui.find({ key: 'run-line' }))?.text).toContain('700 of 1k')
+  await ui.press({ key: 'run-details' })
   // an envelope the user named stands beside the budget, and one the budget has reached says nothing more
   for (const [envelope, isShown] of [['5000', true], ['1000', false]] as const) {
     Object.assign(state.limits, { budget_envelope: envelope })
     await clock.advance(2000)
-    expect([envelope, Boolean(await ui.find({ type: 'Text', text: /of 1k tokens · envelope 5k/ }))]).toEqual([envelope, isShown])
+    expect([envelope, Boolean(await ui.find({ type: 'Text', text: /^700 of 1k · envelope 5k$/ }))]).toEqual([envelope, isShown])
   }
   Object.assign(state.limits, { budget_envelope: undefined })
   await clock.advance(2000)
@@ -2796,7 +2801,7 @@ test('the pane pauses, resumes and answers attention items on the board itself, 
   // the header toggle runs the board's own pause and resume, and the pane shows the result at once
   await ui.press({ key: 'run-pause' })
   expect(ran()).toEqual(['pause the user paused it from the pane'])
-  expect(await ui.find({ type: 'Text', text: /^Paused · / })).toBeDefined()
+  expect((await ui.find({ key: 'needs-you' }))?.text).toStartWith('PAUSED')
   expect((await ui.find({ key: 'run-pause' }))?.text).toBe('Resume run')
   // a command the board refuses is told in the person's words: the board's are the coordinator's
   refusal = 'token budget spent (1200 of 1000), so the run stays paused. Ask the user for a higher budget; once they name a figure, run limit --raise budget=<tokens>, then resume'
@@ -4418,9 +4423,11 @@ test('a run an agent coordinates draws its leader and its coordinator on cards o
   await clock.advance(2000)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'tab-members' })
+  await ui.press({ key: 'run-details' })
+  const holder = async (): Promise<string | undefined> => (await ui.find({ key: 'run-holder' }))?.text
   const drawn = async (text: RegExp): Promise<boolean> => await ui.find({ type: 'Text', text }) !== undefined
   // At its restart size and at rest: the header and its card say the handover comes next, and the meter says against what.
-  expect(await drawn(/^The coordinator has the run · hands over next · context \d+k · restarts at \d+k$/)).toBe(true)
+  expect(await holder()).toBe('hands over to a fresh coordinator next · context 121k · restarts at 120k')
   expect([await drawn(/^Leader$/), await drawn(/^@coordinator$/), await drawn(/^hands over to a fresh coordinator next$/)]).toEqual([true, true, true])
   expect(await drawn(/^context 121k · restarts at 120k$/)).toBe(true)
   expect([await drawn(/^standing by · 4k tokens$/), await drawn(/^waiting · 9k tokens$/)]).toEqual([true, true])
@@ -4429,12 +4436,12 @@ test('a run an agent coordinates draws its leader and its coordinator on cards o
   // Its agent could not be reached: the leader has the run again, on the header and on both cards.
   Object.assign(state.members.coordinator, { id: undefined, held: undefined, former: ['c1'], revoked: 'unreachable' })
   await clock.advance(2000)
-  expect(await drawn(/^The leader \(this conversation\) has the run again · the coordinator could not be reached$/)).toBe(true)
+  expect(await holder()).toBe('could not be reached; no longer has the run')
   expect([await drawn(/^has the run/), await drawn(/^could not be reached; no longer has the run$/), await drawn(/^context /)]).toEqual([true, true, false])
   // The same run, coordinated by this conversation: nothing of the two cards or the line.
   state.policy = {}
   Object.assign(state.members.coordinator, { former: undefined, revoked: undefined })
   await clock.advance(2000)
-  expect([await drawn(/^Leader$/), await drawn(/has the run/), await drawn(/^context /)]).toEqual([false, false, false])
+  expect([await drawn(/^Leader$/), await drawn(/has the run/), await drawn(/^context /), await holder()]).toEqual([false, false, false, undefined])
   await ui.unmount()
 })
