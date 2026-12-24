@@ -191,20 +191,14 @@ def run_file(d, name):
 
 
 def saved_keys(stored):
-    """The decision keys a stored ledger (SUPPRESSED_FILE's contents) holds: {"keys": [...]} as written now, or the
-    list of "seq:why" keys older runs wrote."""
-    keys = stored.get("keys") if isinstance(stored, dict) else stored
+    """The decision keys a stored ledger (SUPPRESSED_FILE's contents, {"keys": [...]}) holds."""
+    keys = stored.get("keys") if isinstance(stored, dict) else None
     return {key for key in keys if isinstance(key, str)} if isinstance(keys, list) else set()
 
 
-# How the hooks head a member's final report when they put it on the board for it (its turn ended with none there).
-HANDBACK = "HAND-BACK"
-
-
 def is_handback(post):
-    """Whether POST is a member's closing report, its own or the hooks' for it: its `handback` field (post
-    --handback). Legacy: a post written before 0.4.12 has no `ask` field and no `handback`, so its heading is read."""
-    return post.get("handback") is True if "ask" in post else HANDBACK in post["text"][:80]
+    """Whether POST is a member's closing report, its own or the hooks' for it: its `handback` field (post --handback)."""
+    return post.get("handback") is True
 
 
 def binding_file(root, key):

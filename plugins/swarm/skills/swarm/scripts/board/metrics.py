@@ -105,14 +105,11 @@ def refusal_lines(log, cell):
         for (member, tool, why), count in counts.most_common()), ""]
 
 
-# What the hooks write on an advisor call whose charge they could not read (register.tsx `advised`): `usage: not
-# reported` from 0.4.13 on, and the reason among these four from 0.6.4 on.
-ADVISOR_UNREPORTED = "not reported"
 # Why an advisor call was charged nothing of its own. `own`: the advisor answered on a model its member ran on itself,
 # and the host keys usage by model id, so the two share one entry and no figure of the advisor's can be told apart.
 # `host`: the host reported no per-agent usage at all. `advisor` and `member`: one side's model id was unknown, so no
-# entry could be read for it. `legacy`: a record from before 0.6.4, which stated no reason.
-ADVISOR_OWN, ADVISOR_HOST, ADVISOR_MODEL, ADVISOR_MEMBER, ADVISOR_LEGACY = "own", "host", "advisor", "member", "legacy"
+# entry could be read for it.
+ADVISOR_OWN, ADVISOR_HOST, ADVISOR_MODEL, ADVISOR_MEMBER = "own", "host", "advisor", "member"
 ADVISOR_REASONS = {
     "same model as the member": ADVISOR_OWN,
     "host reported none": ADVISOR_HOST,
@@ -126,35 +123,14 @@ ADVISOR_CELLS = {
     ADVISOR_HOST: "charge not reported by the host",
     ADVISOR_MODEL: "advisor model unknown",
     ADVISOR_MEMBER: "the member's own model unknown",
-    ADVISOR_LEGACY: "charge not reported by the host",
 }
 
 
-def advisor_gap(entry, own_models):
-    """Why an advisor CALL carries no charge of its own: one of ADVISOR_OWN, ADVISOR_HOST, ADVISOR_MODEL,
-    ADVISOR_MEMBER or ADVISOR_LEGACY, or None for a call that failed or a record that states nothing about a charge.
-    The reason is read where the hooks wrote one (0.6.4 on); a record from before it carries only `usage`, read the way
-    that version meant it: the advisor's model among the ones its member itself ran on puts both in one entry, else no
-    figure of the call's can be read."""
-    if entry.get("error"):
-        return None
+def advisor_gap(entry):
+    """Why an advisor CALL carries no charge of its own, by the reason the hooks wrote on it: one of ADVISOR_OWN,
+    ADVISOR_HOST, ADVISOR_MODEL or ADVISOR_MEMBER, or None for a call that failed or a record that states none."""
     reason = entry.get("reason")
-    if isinstance(reason, str) and reason in ADVISOR_REASONS:
-        return ADVISOR_REASONS[reason]
-    if entry.get("usage") != ADVISOR_UNREPORTED:
-        return None
-    # A model the record stored as anything but a string names no model of the member's: it falls to the old sentence
-    # rather than raising on the membership test, which would take every later export of the run with it.
-    model = entry.get("model")
-    return ADVISOR_OWN if isinstance(model, str) and model in own_models else ADVISOR_LEGACY
-
-
-def advisor_own_models(own, keys):
-    """The models a member is known to have run on itself, off the roster's `ownModels`: its reports that were not the
-    advisor's, summed over a member that restarted on a new address. A record from before that field kept none, and no
-    model of a run's is evidence in it either way: its legacy calls keep the host-gap sentence rather than claim a merge
-    nothing in the run shows."""
-    return {model for key in keys for model in (own.get(key) if isinstance(own.get(key), dict) else ())}
+    return None if entry.get("error") or not isinstance(reason, str) else ADVISOR_REASONS.get(reason)
 
 
 def advisor_total(entries, *fields):
@@ -176,11 +152,9 @@ def advisor_note(gap, name, count, models):
         return ("- %d call(s) by @%s carry no charge of their own: no advisor model was known for them, so the host's "
                 "usage could be read for none of the models it holds. Name it with the advisorModel setting and later "
                 "calls are charged." % (count, name))
-    if gap == ADVISOR_MEMBER:
-        return ("- %d call(s) by @%s carry no charge of their own: the model @%s itself ran on was reported for none of "
-                "their turns, so the advisor's tokens could not be told apart from the member's own. A call whose turn "
-                "names its model is charged." % (count, name, name))
-    return "- %d call(s) carry no usage: the host did not report their charge." % count
+    return ("- %d call(s) by @%s carry no charge of their own: the model @%s itself ran on was reported for none of "
+            "their turns, so the advisor's tokens could not be told apart from the member's own. A call whose turn "
+            "names its model is charged." % (count, name, name))
 
 
 def advisor_notes(name, calls, gaps):
@@ -210,7 +184,7 @@ def models_ran(keys, ran):
     return by_model
 
 
-def advisor_lines(log, members, keys, cell, own_models=None):
+def advisor_lines(log, members, cell):
     """The summary's `Advisor` section: the calls, the seconds they took, and the charge the run bears for them — or,
     where it bears none, why not."""
     consulted = [entry for entry in log if entry["kind"] == "advisor"]
@@ -218,7 +192,6 @@ def advisor_lines(log, members, keys, cell, own_models=None):
     paid = [entry for entry in log if entry["kind"] == "step" and entry.get("wake") == "advisor"]
     if not consulted and not paid:
         return []
-    own = {name: advisor_own_models(own_models or {}, addresses) for name, addresses in keys.items()}
     lines = ["## Advisor", "", "| Member | Calls | Seconds | Failed | Model | Input | Output | Charged |",
              "| --- " * 8 + "|"]
     notes = []
@@ -227,7 +200,7 @@ def advisor_lines(log, members, keys, cell, own_models=None):
         mine = [entry for entry in paid if entry.get("actor") == name]
         if not calls and not mine:
             continue
-        gaps = [advisor_gap(entry, own.get(name, set())) for entry in calls]
+        gaps = [advisor_gap(entry) for entry in calls]
         charged = advisor_total(mine, "charged")
         counts = ("", "") if not mine else (
             f"{advisor_total(mine, 'input', 'cache_write', 'cache_read'):,}", f"{advisor_total(mine, 'output'):,}")
@@ -330,7 +303,7 @@ def turn_outcomes(log):
     """What the coordinator's turns did, in all and by the wake that started each: their `coordinator-turn` events.
 
     Each turn's `charged` tokens and its `actions` (the calls that ran) are grouped into exact `action_sets` and into
-    `work_sets` with the board reads left out. A turn without `actions` (an older log) is grouped under the empty
+    `work_sets` with the board reads left out. A turn without `actions` is grouped under the empty
     set, so the turns and tokens of either grouping sum to the run's.
     """
     turns = {**dict.fromkeys(TURN_OUTCOMES, 0), "turns": 0, "tokens": 0, "tokens_per_turn": None, "by_wake": {},
@@ -405,13 +378,11 @@ def budget_commands(log):
 
 def finding_causes(posts):
     """{cause: count} over the findings fail verdicts raised, each counted once, by the verdict that gave it its id;
-    one with no cause (raised before 0.4.13) is "unknown", and so is each of a fail written before the verdict action
-    (no `outcome`; the workers it failed in `rejects`)."""
+    one with no cause is "unknown"."""
     counts = Counter()
     for post in posts:
-        # a detached check's or gate's failure is counted apart; a fail from before the verdict action has no `outcome`
-        if "check" not in post and "gate" not in post and (
-                post.get("outcome") == "fail" or ("outcome" not in post and post.get("rejects"))):
+        # a detached check's or gate's failure is counted apart
+        if "check" not in post and "gate" not in post and post.get("outcome") == "fail":
             causes = {entry.get("id"): entry.get("cause") for entry in post.get("raised") or [] if isinstance(entry, dict)}
             counts.update(causes.get(name) if causes.get(name) in CAUSES else "unknown" for name in post.get("findings") or [])
     return dict(counts)
@@ -474,7 +445,7 @@ def candidate_count(path):
 
 def accepted_units(state, path):
     """What a run spent its tokens to produce, for `tokens_per_accepted_milestone`: the milestones it planned and had
-    accepted, or, for a run that planned none (every run before 0.7.0), its one landed candidate."""
+    accepted, or, for a run that planned none, its one landed candidate."""
     milestones = state.get("milestones") if isinstance(state.get("milestones"), list) else []
     if milestones:
         return sum(1 for ms in milestones if isinstance(ms, dict) and ms.get("stage") == "accepted")
@@ -513,12 +484,11 @@ def member_steps(members, log):
 def cold_step(ev, gap):
     """Whether EV had to read its whole context again at full input price instead of from the prompt cache.
 
-    A step of 0.8.0 on records which wake it was (`cold`, 1 or 0), decided by `account` from the member's own
-    `last_step_at` (`cold_wake`) as it charges the step: the figure is the board's, warm or cold, never a later
-    reader's guess. Only a step from before that field existed records nothing, and is read off the counts its report
-    carries: a cache read of almost none of the context, written back whole, is a cold prompt. An older step still
-    reports no counts, so its gap from the member's own previous step is all there is to read, and one past
-    CACHE_TTL_SECONDS counts as cold.
+    A step records which wake it was (`cold`, 1 or 0), decided by `account` from the member's own `last_step_at`
+    (`cold_wake`) as it charges the step: the figure is the board's, never a later reader's guess. A charge that moves
+    no such clock (a turn's `end` report, one at a former address) records nothing, and is read off the counts its
+    report carries: a cache read of almost none of the context, written back whole, is a cold prompt. One with no
+    counts has only its gap from the member's previous step, and past CACHE_TTL_SECONDS it counts as cold.
     """
     held = ev.get("held")
     if type(held) is not int or held <= 0:
@@ -735,9 +705,7 @@ def run_stats(path):
                                and e.get("command") == "test") if detached(state) else 0,
         "ceiling_stops": sum(1 for m in members.values() if m.get("ceiling")),
         "compactions_done": stage("done"), "compactions_failed": stage("failed"),
-        # The hooks' boolean `dropped`. Legacy (logs before 0.4.12 have no such key): `outcome`'s first word `dropped`.
-        "dropped_handbacks": sum(1 for e in log if e["kind"] == "turn-end" and (
-            e["dropped"] is True if "dropped" in e else str(e.get("outcome", "")).startswith("dropped"))),
+        "dropped_handbacks": sum(1 for e in log if e["kind"] == "turn-end" and e.get("dropped") is True),
         "refusals": sum(1 for e in log if e["kind"] == "refused"),
         "elapsed_seconds": round(max(seen) - min(seen)) if seen else None,
         "coordinator_steps": usage.get("steps", {}).get(COORDINATOR, 0) if isinstance(usage.get("steps"), dict) else 0,

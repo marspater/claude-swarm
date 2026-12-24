@@ -3,7 +3,7 @@ import type { EngineInterface, ResolveInput } from 'claude-code'
 
 import type { Milestone, MilestoneBoundary, Post, Swarm } from '../types'
 import { CLIP, counted, formatMarkdown, verdictOf } from './text'
-import { acceptPolicy } from './roster'
+import { acceptPolicy, isChecking, isGating } from './roster'
 import { emblemStateOf, liveIndicator, memberAccents, memberHex, progressBar, semanticIcon, swarmEmblem, verdictIconOf } from './palette'
 import { graphHeight, graphWidth } from './graph'
 import { noteRenderCause } from './render-log'
@@ -74,7 +74,7 @@ export function imageSlot(
   )
 }
 
-/** The Swarm Board shortcut's badge: what a live run is doing (paused, working, coordinating, waiting for the person, landed) and its attention count. */
+/** The Swarm Board shortcut's badge: what a live run is doing (paused, working, coordinating, checking, waiting for the person, landed) and its attention count. */
 export function shortcutBadge(shown: Swarm | undefined): ShortcutBadge {
   if (shown === undefined || shown.dir === '' || shown.isClosed) return { text: '', color: 'claude', isPrimary: false }
   const working = shown.members.filter(m => m.status === 'working').length
@@ -85,11 +85,13 @@ export function shortcutBadge(shown: Swarm | undefined): ShortcutBadge {
     [shown.isPaused, 'paused'],
     [working > 0, `${working} working`],
     [coordinating > 0, `${coordinating} coordinating`],
+    // No member works while a candidate's checks run: without this row the run read as finished (seen 2026-12-23).
+    [isChecking(shown) || isGating(shown), 'checks running'],
     [waitsForAcceptance(shown), 'waiting for you'],
     [shown.isResting === true, 'landed'],
   ] as const).find(([holds]) => holds)?.[1]
   const text = [activity, attention > 0 ? attentionCount(attention) : undefined].filter(Boolean).join(' · ')
-  const calm = working > 0 ? 'success' : 'claude'
+  const calm = working > 0 || isChecking(shown) || isGating(shown) ? 'success' : 'claude'
   return { text, color: shown.isPaused || attention > 0 ? 'warning' : calm, isPrimary: !shown.isPaused || attention > 0 }
 }
 

@@ -1,13 +1,13 @@
 # Leading a run with a coordinator agent
 
-For a run made with `coordinator=agent`. You are the **leader**: this conversation talks to the user. A background agent of type `swarm:coordinator` owns the board: it briefs, starts and steers the members, prepares the candidate, and accepts and commits under the policy. Where the `swarm` skill gives the coordinator a step after `init`, that agent takes it, not you. BOARD, VERIFY and the board tool are as the skill defines them.
+For a run made with `coordinator=agent`, which `init` gives every run that does not say `coordinator=session`. You are the **leader**: this conversation talks to the user. A background agent of type `swarm:coordinator` owns the board: it briefs, starts and steers the members, prepares the candidate, and accepts and commits under the policy. Where the `swarm` skill gives the coordinator a step after `init`, that agent takes it, not you. BOARD, VERIFY and the board tool are as the skill defines them.
 
 The point of the split is two contexts that stay apart: what the user pastes stays here, and the board's traffic stays there.
 
 ## The start
 
 1. **Plan with the user**, as the skill's steps 1 to 4 say: whether a swarm fits, the limits they named, the split, the verifier's checks, shared or isolated work. Read what the split needs now: the coordinator never reads source, so what you leave out of the charter it cannot look up.
-2. **Make the run**: `init` with `coordinator=agent` among its policy tokens, and any `accept=`, `close=` or `budget_envelope=` the user asked for in words. These are fixed at `init`. Record the limits they named with `limit`.
+2. **Make the run**: `init` (it makes the run with `coordinator=agent`), with any `accept=`, `close=` or `budget_envelope=` the user asked for in words. These are fixed at `init`. Record the limits they named with `limit`.
 3. **Write one charter**: a post that starts `@coordinator BRIEF`, with `brief: "coordinator"` and `ask: false`. Register no member and brief none yourself. A successor coordinator starts from this post, so it has to stand alone:
 
    ```text

@@ -95,9 +95,9 @@ export type Post = {
   /** The workers a verifier's NOT PASSED rejects, and the candidate a verifier's verdict answers. */
   rejects?: string[]
   candidate?: string
-  /** A verdict action's post: pass (VERIFIED), fail (NOT PASSED) or blocked (NOT VERIFIED). Older verdicts have none. */
+  /** A verdict action's post: pass (VERIFIED), fail (NOT PASSED) or blocked (NOT VERIFIED). */
   outcome?: VerdictOutcome
-  /** The action a report post came from, and the member one the coordinator wrote is about. Plain and older posts have none. */
+  /** The action a report post came from, and the member one the coordinator wrote is about. Plain posts have none. */
   kind?: PostKind | 'grant'
   subject?: string
   /** A verdict's defects, each with the id the board gave it, and its rulings on earlier ids. */
@@ -117,16 +117,14 @@ export type Post = {
   /** How the candidate a verdict answers lands: an isolated acceptance needs no coordinator turn, a shared one owes
    * its commit to one. */
   mode?: 'shared' | 'isolated'
-  /** Whether the post asks its recipients something (`--ask`), the posts it answers (`--re`), and what a READY left out (`--uncovered`). Older posts have none. */
+  /** Whether the post asks its recipients something (`--ask`), the posts it answers (`--re`), and what a READY left out (`--uncovered`). */
   ask?: boolean
   re?: number[]
   uncovered?: string[]
-  /** A member's closing report, posted by the member or by the hooks for it (`post --handback`). Older and other posts have none. */
+  /** A member's closing report, posted by the member or by the hooks for it (`post --handback`). Other posts have none. */
   handback?: true
-  /** The members a coordinator's post briefs, comma-joined (`post --brief`). Older posts are read by their BRIEF heading. */
+  /** The members a coordinator's post briefs, comma-joined (`post --brief`). */
   brief?: string
-  /** Whom a 0.4.12 brief's first line assigned when it was posted; later posts carry `brief` instead. */
-  addressed?: string[]
   /** A board post about a candidate's detached checks, and where a failed one was routed (`one-owner`, `no-owner`…). */
   check?: Pick<CandidateCheck, 'candidate' | 'token' | 'state'>
   route?: string

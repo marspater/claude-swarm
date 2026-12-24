@@ -209,8 +209,8 @@ def changed_files(home, revision, base, exclude):
 
 
 def run_start(d, repo, start):
-    """The commit the run's work starts after in REPO, or None: START, the project's HEAD when `init` ran (a run from
-    before 0.4.12 recorded none, and goes by the commit its quick checks started on), or, once a candidate landed, the
+    """The commit the run's work starts after in REPO, or None: START, the project's HEAD when `init` ran (a
+    project with no commit yet then has none, and goes by the commit its quick checks started on), or, once a candidate landed, the
     commit it landed as. What came before it is nobody's work in this run."""
     import verify  # late: verify.py imports this module
 

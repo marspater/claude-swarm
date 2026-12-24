@@ -1,18 +1,18 @@
 import { expect, mock, test, type Engine } from 'claude-code/testing'
-import { gate, OWNED, owning, posts, settle, toolCall } from './register.fixtures'
+import { gate, OWNED, owning, posts, settle, toolCall, type Draft } from './register.fixtures'
 
 // A run at TOKENS whose board, usage and compaction these tests drive: the coordinator has read the brief, @inv1 is on
 // the team, every peek ends with the `next:` line board.py's attention block ends with, and COMPACT stands in for the
 // session's own compaction call.
 function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; window?: number; messages?: () => number | undefined; grown?: () => number; quiet?: boolean; agents?: string; compact?: () => void; usageHold?: () => Promise<void> | undefined } = {}) {
-  const state: { title: string; closed?: boolean; policy?: { compact_at?: string }; members: {
+  const state: { title: string; closed?: boolean; policy?: { compact_at?: string; coordinator?: 'agent' | 'session' }; members: {
     coordinator: { role: string; last_read_seq: number }
     inv1: { role: string; profile: string; id: string; last_read_seq: number }
   } } = { title: 'Diet swarm', members: {
     coordinator: { role: 'coordinator', last_read_seq: 1 },
     inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
   } }
-  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [{ agent: 'coordinator', to: ['inv1'], text: '@inv1 BRIEF' }]
+  const list: Draft[] = [{ agent: 'coordinator', to: ['inv1'], text: '@inv1 BRIEF' }]
   // The pointer `init` moves, which names the run it made, and its roster alone: a read of the `.swarm` folder itself
   // finds none, as on disk. The long-conversation note reads that run's own policy, not the parent's.
   const { seen, answer, board } = owning(on, {
@@ -240,6 +240,21 @@ test('the long-conversation note comes before the compaction floor, never at or 
   await run.clock.advance(2000)
   expect(run.stages.filter(one => one.stage === 'owed')).toEqual([])
   expect(run.compactions).toEqual([])
+})
+
+// A new run gets a coordinator agent by default: the conversation that made it is told to lead it, and is promised no
+// compaction, since the board's traffic goes to the agent.
+test('a run made with a coordinator agent tells its maker to lead it, and one kept in the conversation does not', async ($, on) => {
+  const run = dietRun(on, { tokens: 99_999 })
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  const init = () => toolCall($, { tool: 'Bash', command: `python3 /p/board.py /project/.swarm init "Diet swarm"` })
+  run.state.policy = { coordinator: 'agent' }
+  const led = (await init()).context?.join(' ') ?? ''
+  expect(led).toContain('You lead it: Read ')
+  expect(led).toContain('/skills/swarm/references/leading.md now')
+  expect(led).not.toContain('already holds about')
+  run.state.policy = { coordinator: 'session' }
+  expect((await init()).context?.join(' ')).not.toContain('You lead it')
 })
 
 test('the long-conversation note follows the threshold the compaction uses, a narrow window included', async ($, on) => {

@@ -10,7 +10,7 @@ from .roster import (
     FAMILIES, assigned, assignment_start, briefed, dependencies, family, has_pending_milestones, held, kind_of,
     model_of, open_gaps, soft, successor, targets, team_of, writes,
 )
-from .text import NAME, REPORT_WORD, asks, body_lines, mentions, one_of, plain, unfenced, unquoted
+from .text import NAME, body_lines, mentions, one_of, plain, unfenced
 
 BRIEF_FLAG = "--brief="
 NEEDS_FLAG = "--needs="
@@ -103,42 +103,17 @@ def latest_reports(posts):
     return latest
 
 
-def rejected(post, members):
-    """The workers a verifier's NOT PASSED is about: those its first line names, or failing that every worker it reaches.
-    A post records them when it is written, so a later change of groups or roles moves no verdict; older posts are
-    worked out from the roster as it stands."""
+def rejected(post):
+    """The workers a verifier's NOT PASSED is about: the names its verdict recorded when it was written, so a later
+    change of groups or roles moves no verdict."""
     recorded = post.get("rejects")
-    if isinstance(recorded, list) and all(isinstance(name, str) for name in recorded):
-        return recorded
-    if "outcome" in post or "ask" in post:  # a verdict action's post records whom it rejects; a newer post is no verdict
-        return []
-    word = REPORT_WORD.match(post["text"])
-    if not word or word[1] != "NOT PASSED" or members.get(post["agent"], {}).get("role") != "verifier":
-        return []
-    reached = post.get("to", [])
-    head = post["text"].split("\n", 1)[0]
-    named = mentions(head)
-
-    def rejectable(name, explicit=False):
-        entry = members.get(name, {})
-        if entry.get("role") != "worker" or entry.get("consult") == "1":
-            return False
-        return explicit or kind_of(entry) != "investigator"
-
-    head_workers = [name for name in targets(head, members, include_killed=True, sender=post["agent"])
-                    if name in reached and members.get(name, {}).get("role") == "worker"]
-    first = [name for name in head_workers
-             if rejectable(
-                 name, explicit=(name in named or ("all" not in named and members.get(name, {}).get("group") in named)))]
-    if head_workers:
-        return first
-    return [name for name in reached if rejectable(name)]
+    return recorded if isinstance(recorded, list) and all(isinstance(name, str) for name in recorded) else []
 
 
 def readiness(members, posts):
     ready, refused = {}, {}
     for post in posts:
-        for name in rejected(post, members):
+        for name in rejected(post):
             refused[name] = post["seq"]
     # Evaluate the latest reports in board order so prerequisites must still be current.
     # A question the coordinator put to a worker after its READY (`post --ask`) sends it back to work: the READY
@@ -237,7 +212,7 @@ def in_play(d, name, members, posts=()):
     # A confirmed finding is a READY in the coordinator's name with the investigator as its subject, as readiness reads it.
     reported = max((post["seq"] for post in posts if post.get("subject", post["agent"]) == name and post.get("kind") == "ready"), default=0)
     return not any(post["seq"] > reported and post.get("candidate") == candidate.get("candidate")
-                   and name in rejected(post, members) for post in posts)
+                   and name in rejected(post) for post in posts)
 
 
 def question_flags(cmd, args, posts):
@@ -247,7 +222,7 @@ def question_flags(cmd, args, posts):
     The board reads these fields, never the wording, to know what is asked and answered."""
     said = {arg for arg in args if arg in ("--ask", "--no-ask")}
     if len(said) != 1 and (said or cmd != "ready"):
-        # One line with the form to type: a run begun before 0.4.12 meets this on its first post and loses one turn.
+        # One line with the form to type, so a refused post loses one turn at most.
         name = next((arg for arg in args if not arg.startswith("--")), "NAME")
         sys.exit("%s takes --ask when it asks its recipients something, or --no-ask when it does not: exactly one of the "
                  "two, as in %s %s --no-ask %s. Nothing was posted"
@@ -296,30 +271,19 @@ def unanswered(members, posts):
     """Track pending questions per asker and recipient in board order."""
     pending = {}
     for post in posts:
-        text = post["text"]
         sender = post["agent"]
         responder = successor(sender, members)
-        if "ask" in post:  # its fields say what it asks and answers, and whether it is a report: never its first word
-            # A report's question is read whole by `read`, not tracked here; a `revise` is the one kind that is tracked.
-            asking = bool(post["ask"]) and not ((post.get("kind") not in (None, "revise")) or "outcome" in post)
-            cited, named = [str(seq) for seq in post.get("re", [])], []
-        else:
-            # Legacy: a post written before 0.4.12 carries no `ask` field, so its wording is all there is to read.
-            report = post.get("kind") or "outcome" in post or REPORT_WORD.match(text)
-            asking = not report and asks(text)
-            text = unquoted(text)  # `re #99` in a code span cites nothing
-            # "re #4" or "re: #4", and every number of "re #4, #7 and #9" or "re #4 #7 #9"
-            cited = [seq for run in re.findall(r"\bre(?:\s+|\s*:\s*)((?:#[0-9]+(?:\s*(?:,|and|&)?\s*))+)", text, re.IGNORECASE)
-                     for seq in re.findall(r"#([0-9]+)", run)]
-            # A bare "#7" cites too, but only a question put to the poster: "@regions Thanks #7" answers it.
-            named = [] if report or cited else re.findall(r"(?<![A-Za-z0-9_&])#([0-9]+)", text)
+        # Its fields say what it asks and answers, and whether it is a report: never its words. A report's question is
+        # read whole by `read`, not tracked here; a `revise` is the one kind that is tracked.
+        asking = bool(post.get("ask")) and post.get("kind") in (None, "revise") and "outcome" not in post
+        cited = [str(seq) for seq in post.get("re", [])]
         # Only a citation settles: a post that cites nothing may be about anything, and the asker still waits. It
         # settles by the question's number, whoever the post reaches, so a bare `re #7` closes it and wakes nobody.
         # The asker withdraws its own question the same way, and the coordinator's ruling settles it for everyone it
         # was put to: a member asked in the same post owes no second answer.
         for key, seqs in pending.items():
-            for seq in (cited + named if key[1] == responder else cited if sender in (key[0], COORDINATOR) else []):
-                seqs.pop(seq.lstrip("0"), None)
+            for seq in (cited if responder == key[1] or sender in (key[0], COORDINATOR) else []):
+                seqs.pop(seq, None)
         # A worker's READY is its answer to what the coordinator asked of it before: the rework it was sent back for is
         # in the report, and `readiness` held the old READY back until now. Read off the post's kind and its sender,
         # never its words. A member's own question to a peer still closes only by its number.
@@ -356,13 +320,10 @@ def runnable(name, members, posts, ready, held=()):
     if any(n in ready and members[n].get("role") == "worker" for n in (ready if "all" in watched else watched)):
         return True
 
-    def brief(p):  # NAME's brief: by its fields; an older post, any brief that reached it
-        return name in briefed(p) if "ask" in p else name in p["to"] and bool(briefed(p))
-
     # A second brief asks for no review. A READY or REVISE reaches a verifier on its own, and while a worker is
     # unready never does, even when it names one. @all and a group are news it reads on its first turn anyway:
     # only its name or @verifiers asks it to start.
-    briefs = [p["seq"] for p in posts if brief(p)]
+    briefs = [p["seq"] for p in posts if name in briefed(p)]
     # The request is the coordinator's: a member that names the verifier in an interim note starts no review of half
     # the work. Seen live: one such mention cost a verifier a round of interim verdicts, one of them wrong.
     return bool(briefs) and any(p["seq"] > briefs[0] and name in p["to"] and not p.get("kind") and not briefed(p)
@@ -380,9 +341,8 @@ def rework(state, posts):
             # New work: a verdict on it is a new failure, whatever candidate is on the table. A confirmed finding is
             # posted by the coordinator about its investigator.
             latest.pop(successor(post.get("subject", post["agent"]), members), None)
-        # What the post records makes it a verifier's, whatever its author's role is now; an older post records
-        # nothing, and goes by the role.
-        word = verdict_word(post, members)
+        # What the post records makes it a verifier's, whatever its author's role is now.
+        word = verdict_word(post)
         if post["seq"] <= state.get("accepted_seq", 0) or not word:
             continue
         if word == "VERIFIED" and post.get("partial"):  # a partial pass clears only the workers it held
@@ -392,7 +352,7 @@ def rework(state, posts):
         elif word == "VERIFIED":
             failed, latest = {}, {}
         elif word == "NOT PASSED":
-            for name in dict.fromkeys(successor(name, members) for name in rejected(post, members)):
+            for name in dict.fromkeys(successor(name, members) for name in rejected(post)):
                 # A verdict made with no candidate on the table is counted on its own.
                 if post.get("candidate") is None or latest.get(name) != post["candidate"]:
                     failed.setdefault(name, []).append(post["seq"])
@@ -444,9 +404,6 @@ def stronger(state, name):
 # nothing. Ids come from the board, never from a model: a verifier rewords a defect from round to round, so neither a
 # label of its own nor a hash of the text would stay stable.
 FINDING_ID = r"(?<![\w-])(F\d+)\b"
-BULLET = re.compile(r"(?:[-*]|\d+[.)])[ \t]+")  # at the start of a line only: an indented item is detail of the one above
-# `F<n>:` or `[F<n>]` only: "F1 score is low" is prose, no tag.
-ID_TAG = re.compile(r"\s*(?:\[%s\]\s*(?:[:\-—–]\s*)?|%s\s*:\s*)" % (FINDING_ID, FINDING_ID), re.I | re.A)
 CLOSE_WORDS, OPEN_WORDS = "resolved|closed|verified", "still open|open|unresolved|not fixed"
 # A line that is essentially `F<n>: <ruling>`, bulleted or not. After the ruling word comes nothing, or ` — reason`,
 # ` - reason` or `: reason`: "verified the bug still reproduces" and "closed-form estimate" are prose, no rulings.
@@ -455,13 +412,8 @@ RULING_LINE = re.compile(
     % (FINDING_ID, FINDING_ID, CLOSE_WORDS, OPEN_WORDS), re.I | re.M | re.A)
 # An `open` ruling anywhere in the text. Loose on purpose: it can only keep an id open, never close one.
 LOOSE_OPEN = re.compile(r"%s\]?[ \t]*[:\-—–][ \t]*(?:%s)\b" % (FINDING_ID, OPEN_WORDS), re.I | re.A)
-# One answer: `F<n>: fixed|disputed — evidence`. The evidence runs to the end of the line or to the next answer.
-RESPONSE_LINE = re.compile(
-    r"\[?%s\]?[ \t]*[:\-—–][ \t]*(fixed|disputed)\b[ \t]*(?:[:\-—–][ \t]*)?([^\n]*?)"
-    r"(?=[ \t]+(?:[-*][ \t]*)?\[?F\d+\]?[ \t]*[:\-—–][ \t]*(?:fixed|disputed)\b|[ \t]*$)" % FINDING_ID, re.I | re.M | re.A)
 DISPUTE_PAUSE = 1  # reviews in a row that keep open what the worker disputed, before the run is paused
-# A verifier's verdict is the `verdict` action's fields; the first word of its text is written from them. An older post
-# carries no `outcome` and is read by that word, as it was written.
+# A verifier's verdict is the `verdict` action's fields; the first word of its text is written from them.
 OUTCOMES = {"pass": "VERIFIED", "fail": "NOT PASSED", "blocked": "NOT VERIFIED"}
 KIND_WORDS = {"ready": "READY", "revise": "REVISE", "finding": "FINDING"}  # mirrors KIND_WORDS in hooks/text.ts
 RULINGS, ANSWERS = ("resolved", "open"), ("fixed", "disputed")
@@ -474,16 +426,10 @@ OWN_WORK_CAUSES = ("compile", "unit", "hygiene", "review")
 ID = re.compile(r"F[1-9]\d*")
 
 
-def verdict_word(post, members):
-    """VERIFIED, NOT PASSED or NOT VERIFIED when POST is a verifier's verdict, else None: the `outcome` the verdict
-    action records. An older post goes by its first word, when it records a verifier's verdict or its author is one."""
-    if "outcome" in post or "ask" in post:  # a post this version wrote is a verdict by its field alone
-        return OUTCOMES.get(post.get("outcome"))
-    word = REPORT_WORD.match(post["text"])
-    if word and word[1] in OUTCOMES.values() and (
-            "rejects" in post or post.get("rules") or members.get(post["agent"], {}).get("role") == "verifier"):
-        return word[1]
-    return None
+def verdict_word(post):
+    """VERIFIED, NOT PASSED or NOT VERIFIED when POST is a verifier's verdict, else None: by the `outcome` the verdict
+    action records, never by its words."""
+    return OUTCOMES.get(post.get("outcome"))
 
 
 # A verdict's or a READY's text fields are kept twice, in its text and its fields: bounded, so one record stays a
@@ -624,11 +570,8 @@ def verdict_text(given, candidate, line=""):
 
 
 def answers_of(post, known):
-    """{id: (fixed or disputed, the evidence)} for the ids in KNOWN that a READY answers: its `answers` field; an older
-    READY, which has none, by its lines."""
-    if "answers" not in post:
-        return answers_in(post["text"], known)
-    return {name: (answer["status"], answer["evidence"]) for name, answer in post["answers"].items() if name in known}
+    """{id: (fixed or disputed, the evidence)} for the ids in KNOWN that a READY answers, by its `answers` field."""
+    return {name: (answer["status"], answer["evidence"]) for name, answer in post.get("answers", {}).items() if name in known}
 
 
 def rulings_in(text):
@@ -643,40 +586,6 @@ def rulings_in(text):
     for match in LOOSE_OPEN.finditer(text):
         rulings[match[1].upper()] = "open"
     return rulings
-
-
-def answers_in(text, known):
-    """{id: (fixed or disputed, the evidence)} for the ids in KNOWN that a worker's report answers. An answer with no
-    evidence is none, and neither are two different answers to one id, since neither can be trusted."""
-    seen, conflicted = {}, set()
-    for match in RESPONSE_LINE.finditer(unfenced(text, include_indented=True)):
-        name, evidence = match[1].upper(), match[3].strip()
-        if name not in known:
-            continue
-        answer = (match[2].lower(), evidence) if evidence else None
-        if name in seen and seen[name] != answer:
-            conflicted.add(name)
-        seen[name] = answer
-    return {name: answer for name, answer in seen.items() if answer and name not in conflicted}
-
-
-def tagged(text):
-    """[(the id a NOT PASSED puts on a defect, the defect's text)]: an id on a bullet, or one in brackets right after
-    the verdict word for a verdict that is one defect in prose."""
-    lines, found = unfenced(text, include_indented=True).split("\n"), []
-    for line in lines:
-        mark = BULLET.match(line)
-        tag = mark and not RULING_LINE.fullmatch(line) and ID_TAG.match(line, mark.end())
-        if tag:
-            found.append(((tag[1] or tag[2]).upper(), line[tag.end():].strip()))
-    word = REPORT_WORD.match(lines[0])
-    whole = word and re.match(r"[ \t]*\[(F\d+)\]", lines[0][word.end():], re.I | re.A)
-    if whole:
-        summary = re.sub(r"^(?:[ \t.:,;—–-]|@[A-Za-z0-9][A-Za-z0-9_-]*)+", "", lines[0][word.end() + whole.end():]).strip()
-        if not summary:
-            summary = next((line.strip() for line in lines[1:] if line.strip() and not RULING_LINE.fullmatch(line)), "")
-        found.append((whole[1].upper(), summary))
-    return found
 
 
 def ledger(state, posts):
@@ -696,13 +605,10 @@ def ledger(state, posts):
                 finding["answers"][worker] = (*answers.get(name, ("missing", "")), post["seq"])
             continue
         # Only what the post itself records makes it a verifier's verdict or ruling: its author's role may have changed
-        # since, and a later change neither erases a defect nor turns a worker's word into a ruling. A verdict action's
-        # post is read by its fields alone; an older one by its text.
-        fields = "outcome" in post
-        # Legacy only: a post with `ask` and no `outcome` is no verdict, whatever else it holds or says.
-        if not fields and ("ask" in post or ("rejects" not in post and not post.get("rules"))):
+        # since, and a later change neither erases a defect nor turns a worker's word into a ruling.
+        word = verdict_word(post)
+        if word is None:
             continue
-        word = OUTCOMES.get(post["outcome"]) if fields else (w := REPORT_WORD.match(post["text"])) and w[1]
         if word == "VERIFIED":  # a pass closes what it covers: the verifier saw every open id and passed
             for finding in found.values():
                 # Owners are their successors' (as a NOT PASSED's are below), so the workers a pass covered are too.
@@ -711,9 +617,9 @@ def ledger(state, posts):
                     finding["streak"] = 0
                     finding["answers"] = {}
             continue
-        rulings = post.get("rulings", {}) if fields else rulings_in(post["text"])
+        rulings = post.get("rulings", {})
         # A replaced worker's findings are its successor's: the defects are still in the work it took over.
-        names = [successor(name, members) for name in rejected(post, members)] if word == "NOT PASSED" else []
+        names = [successor(name, members) for name in rejected(post)] if word == "NOT PASSED" else []
         if not names and word == "NOT PASSED":
             continue  # a verdict on a candidate since replaced reviewed none of the standing work: it rules on nothing
         if not names:  # any other post of a verifier's can close an id, and nothing more
@@ -723,8 +629,7 @@ def ledger(state, posts):
                     found[name]["streak"] = 0
                     found[name]["answers"] = {}
             continue
-        raised = ({entry["id"]: entry["evidence"] for entry in post.get("raised", [])} if fields
-                  else dict(tagged(post["text"])))
+        raised = {entry["id"]: entry["evidence"] for entry in post.get("raised", [])}
         # A second verdict on one candidate, such as test results added to a source review, is the same review.
         again = post.get("candidate") is not None and all(latest.get(name) == post["candidate"] for name in names)
         commits = {entry["id"]: entry["revision"] for entry in post.get("raised", []) if entry.get("revision")}
@@ -732,7 +637,7 @@ def ledger(state, posts):
         for name, finding in found.items():
             if not set(finding["owners"]) & set(names):
                 # A verdict action's post closes an id it resolves, whoever owns it, as a verifier's other posts do.
-                if fields and finding["open"] and rulings.get(name) == "resolved":
+                if finding["open"] and rulings.get(name) == "resolved":
                     finding.update(open=False, streak=0, answers={})
                 continue
             if not finding["open"] and name not in raised:  # raising a closed id again reopens it; a bare ruling does not
@@ -743,7 +648,7 @@ def ledger(state, posts):
                 finding.pop("revision", None)
                 if name in commits:
                     finding["revision"] = commits[name]
-                if name in causes:  # a finding raised before 0.4.13 takes the first cause given
+                if name in causes:
                     finding.setdefault("cause", causes[name])
             if not finding["open"]:
                 finding["streak"] = 0
@@ -794,12 +699,9 @@ def journal_view(posts):
     for post in posts:
         if post.get("subject", post["agent"]) != post["agent"]:  # a post about another member is no report of its writer's
             continue
-        # fields first (outcome, then kind), as noteReport in hooks/roster.ts; a plain post with `ask` is no report.
-        # Legacy: a post written before 0.4.12 has no `ask` field, so its first word is all there is to read.
+        # By its fields alone (outcome, then kind), as reportOf in hooks/roster.ts: a plain post is no report.
         word = OUTCOMES.get(post.get("outcome")) or KIND_WORDS.get(post.get("kind"))
-        if not word and "ask" not in post and "outcome" not in post and "kind" not in post:
-            word = (w := REPORT_WORD.match(post["text"])) and w[1]
-        if word and word != "BRIEF":  # each member's last report, for a closed run's roster
+        if word:  # each member's last report, for a closed run's roster
             reported[post["agent"]] = {"seq": post["seq"], "word": word, "partial": bool(post.get("partial")),
                                        "members": post.get("members", [])}
     routes = edges(posts)

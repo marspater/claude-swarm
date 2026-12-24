@@ -1,18 +1,14 @@
 import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { wakeMessage } from './command'
-import { BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, askRun, auditEngine, carriedRun, compactCommand, demoPane, drivenRun, economyRun, ends, gate, growPast, killCommand, killable, owning, plainHandBack, posts, quietRun, regrow, settle, toolCall, type On, type ToolInput } from './register.fixtures'
+import { BOARD, EVERY_WAKE, OWNED, PANE, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, askRun, auditEngine, carriedRun, compactCommand, demoPane, drivenRun, economyRun, ends, gate, growPast, killCommand, killable, owning, plainHandBack, posts, quietRun, regrow, settle, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
 
 test('#5: isolated writer cannot edit main checkout, empty cwd falls back to activeDir, and isUnrecorded resume preserves isolated', async ($, on) => {
   let cwdValue = '/project'
-  const state = {
-    title: 'Isolation swarm',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
-      bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '1', last_read_seq: 1 },
-      ghost: { role: 'worker', paths: 'src/ghost', isolated: '1', last_read_seq: 0 },
-    },
-  }
+  const state = swarmOf({
+    alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
+    bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '1', last_read_seq: 1 },
+    ghost: { role: 'worker', paths: 'src/ghost', isolated: '1', last_read_seq: 0 },
+  })
   const startedArgs: string[][] = []
   const { answer, board } = owning(on, {
     board: () => posts({ agent: 'coordinator', to: ['bob'], text: '@bob BRIEF' }),
@@ -23,18 +19,11 @@ test('#5: isolated writer cannot edit main checkout, empty cwd falls back to act
     if (e.argv[3] === 'started') startedArgs.push(e.argv.slice(4))
     return answer(board(e))
   })
-  on('agent.list', () => ({
-    value: [
-      { id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' },
-      { id: 'bob-1', description: '@bob', type: 'swarm:worker', status: 'running' },
-      { id: 'ghost-1', description: '@ghost', type: 'swarm:worker', status: 'completed' },
-    ] as never,
-  }))
+  on('agent.list', () => ({ value: [agent('alice-1', 'alice'), agent('bob-1', 'bob'), agent('ghost-1', 'ghost', 'completed')] as never }))
   on('agent.spawn', () => ({ model: 'sonnet', agentId: 'ghost-1' }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
 
   // Isolated writer bob cannot edit its own paths= directly in the shared main checkout
@@ -67,13 +56,7 @@ test('#5: isolated writer cannot edit main checkout, empty cwd falls back to act
 })
 
 test('#6: member Bash fails closed on guard error except for safe own-member board.py commands', async ($, on) => {
-  const state = {
-    title: 'Catch guard swarm',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
-    },
-  }
+  const state = swarmOf({ alice: { role: 'worker', id: 'alice-1', paths: 'src/alice', isolated: '0', last_read_seq: 1 } })
   const { answer, board } = owning(on, {
     board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }),
     roster: () => JSON.stringify(state),
@@ -85,11 +68,9 @@ test('#6: member Bash fails closed on guard error except for safe own-member boa
     if (!B && e.argv[1]?.endsWith('/board.py')) B = e.argv[1]
     return answer(board(e))
   })
-  on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('alice-1', 'alice'))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
 
   // Force tool.call hook to throw into its outer .catch fallback while alice-1 is a known member in ownedRoster
@@ -126,11 +107,9 @@ test('the coordinator\'s Bash fails closed on a guard error only for a command t
   let failState = false
   on('state.get', (_, e, next) => failState ? { deny: 'state timeout' } : next(e))
   on('process.run', (_, e) => answer(board(e)))
-  on('agent.list', () => ({ value: [] }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on)
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
 
   // each of these reads the run in the guard, which now throws into the hook's .catch fallback
@@ -176,7 +155,10 @@ test('spend guards: a read-only member past the context ceiling may only report,
     '/project/.swarm/tasks/linked.ts': '/project/src/linked.ts',
     '/data/runs/tasks/linked.ts': '/project/src/linked.ts',
   }
-  on('fs.stat', (_, e) => symlinks[e.path] ? { value: { realPath: symlinks[e.path] } as never } : { deny: 'unavailable' })
+  on('fs.stat', (_, e) => {
+    if (e.path === '/project/src/a.ts') return { value: { size: 1, mtimeMs: 1 } as never }
+    return symlinks[e.path] ? { value: { realPath: symlinks[e.path] } as never } : { deny: 'unavailable' }
+  })
   const { seen, answer, board } = owning(on, {
     board: () => posts({ agent: 'coordinator', to: ['scout', 'builder'], text: '@scout @builder BRIEF' },
       ...(ready ? [{ agent: 'scout', to: ['coordinator'], text: ready, kind: 'ready' }] : []),
@@ -204,7 +186,7 @@ test('spend guards: a read-only member past the context ceiling may only report,
   // The fixture's roster literal has no last_nudged_seq on scout; the hooks read it as an optional field of members.json.
   const wokeScout = (seq: number) => { (state.members.scout as Record<string, unknown>).last_nudged_seq = seq }
   on('agent.list', () => ({ value: [
-    { id: 'scout-1', description: '@scout: sweep', type: 'swarm:investigator', status: 'running' },
+    agent('scout-1', 'scout: sweep', 'running', 'investigator'),
     { id: 'builder-1', description: '@builder: build', type: 'swarm:worker', status: builderStatus },
   ] as never }))
   on('tool.call', () => ({ result: {} }))
@@ -220,8 +202,7 @@ test('spend guards: a read-only member past the context ceiling may only report,
     for await (const _ of $.turn.step({ turnId, index, model: 'm', messageCount: 1, agentId })) { /* no chunks */ }
   }
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
   const grep = (agentId: string) => toolCall($, { tool: 'Read', file_path: '/project/src/a.ts', agentId })
 
@@ -447,27 +428,21 @@ test('past 150k of its context an investigator is told to send its reads togethe
 
 test('#7: failed agent.list() does not poison strangers for swarm members', async ($, on) => {
   let listFails = true
-  const state = {
-    title: 'List fail swarm',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
-      bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '0', last_read_seq: 1 },
-    },
-  }
-  const { answer, board } = owning(on, {
+  const state = swarmOf({
+    alice: { role: 'worker', paths: 'src/alice', isolated: '0', last_read_seq: 1 },
+    bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '0', last_read_seq: 1 },
+  })
+  served(on, {
     board: () => posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' }),
     roster: () => JSON.stringify(state),
   })
-  on('process.run', (_, e) => answer(board(e)))
   on('agent.list', () => {
     if (listFails) throw new Error('agent list unavailable')
-    return { value: [{ id: 'alice-unrec', description: '@alice: work', type: 'swarm:worker', status: 'running' }] as never }
+    return { value: [agent('alice-unrec', 'alice: work')] as never }
   })
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
 
   // First call while agent.list() throws: must NOT poison strangers with 'alice-unrec'
@@ -505,11 +480,9 @@ test('#8a & #8c: deleted run stops account retries and concurrent turn.complete 
     }
     return answer(board(e))
   })
-  on('agent.list', () => ({ value: [] }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on)
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
 
   const usage = { model: 'm', input_tokens: 100, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
@@ -532,15 +505,11 @@ test('#8a & #8c: deleted run stops account retries and concurrent turn.complete 
 })
 
 test('#9: no askStall while all workers unstarted, unmet depends excluded from unaddressed, no duplicate relayNotice', async ($, on) => {
-  const state = {
-    title: 'Stall & relay swarm',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 2 },
-      builder: { role: 'worker', last_read_seq: 0 } as Record<string, unknown>,
-      arch: { role: 'worker', profile: 'architect', depends: 'builder', last_read_seq: 0 },
-      scout: { role: 'worker', profile: 'explorer', last_read_seq: 0 } as Record<string, unknown>,
-    },
-  }
+  const state = swarmOf({
+    builder: { role: 'worker', last_read_seq: 0 } as Record<string, unknown>,
+    arch: { role: 'worker', profile: 'architect', depends: 'builder', last_read_seq: 0 },
+    scout: { role: 'worker', profile: 'explorer', last_read_seq: 0 } as Record<string, unknown>,
+  }, { read: 2 })
   let boardText = posts({ agent: 'coordinator', to: ['builder', 'arch'], text: '@builder @arch BRIEF' })
   let agents: { id: string; description: string; type: string; status: string }[] = []
   let archBlockedOn: string[] = ['builder']
@@ -563,8 +532,7 @@ test('#9: no askStall while all workers unstarted, unmet depends excluded from u
   on('agent.list', () => ({ value: agents as never }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId: 'init-t' })
   await clock.advance(2000)
 
@@ -576,8 +544,8 @@ test('#9: no askStall while all workers unstarted, unmet depends excluded from u
   state.members.builder.id = 'builder-1'
   state.members.scout.id = 'scout-1'
   agents = [
-    { id: 'builder-1', description: '@builder', type: 'swarm:worker', status: 'completed' },
-    { id: 'scout-1', description: '@scout', type: 'swarm:explorer', status: 'completed' },
+    agent('builder-1', 'builder', 'completed'),
+    agent('scout-1', 'scout', 'completed', 'explorer'),
   ]
   boardText = posts(
     { agent: 'coordinator', to: ['builder', 'arch'], text: '@builder @arch BRIEF' },
@@ -626,7 +594,7 @@ test('#13: retired member (including general-purpose stand-in) of closed run is 
   on('process.run', (_, e) => answer(e.argv[3] === 'agent-run' ? OWNED : board(e)))
   on('agent.list', () => ({
     value: [
-      { id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' },
+      agent('alice-1', 'alice'),
       { id: 'gp-1', description: '@standin', type: 'general-purpose', status: 'running' },
     ] as never,
   }))
@@ -702,15 +670,11 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
   let contextTokens = 10_000
   let boardText = posts({ agent: 'coordinator', to: ['inv1', 'inv2'], text: '@inv1 @inv2 BRIEF' })
   let attentionCalls = 0
-  const state = {
-    title: 'Economy swarm',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
-      inv2: { role: 'worker', profile: 'investigator', id: 'inv2-1', last_read_seq: 1 },
-      impl: { role: 'worker', id: 'impl-1', last_read_seq: 0 } as Record<string, unknown>,
-    },
-  }
+  const state = swarmOf({
+    inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
+    inv2: { role: 'worker', profile: 'investigator', id: 'inv2-1', last_read_seq: 1 },
+    impl: { role: 'worker', id: 'impl-1', last_read_seq: 0 } as Record<string, unknown>,
+  }, { title: 'Economy swarm' })
   const { seen, answer, board } = owning(on, {
     board: () => boardText,
     roster: () => JSON.stringify(state),
@@ -738,13 +702,7 @@ test('token-economy #3: the coordinating conversation is compacted after deploym
     if (e.argv[3] === 'event' && e.argv[4] === 'compaction') stages.push(JSON.parse(e.argv[5] ?? '{}') as Stage)
     return answer(board(e))
   })
-  on('agent.list', () => ({
-    value: [
-      { id: 'inv1-1', description: '@inv1', type: 'swarm:investigator', status: 'completed' },
-      { id: 'inv2-1', description: '@inv2', type: 'swarm:investigator', status: 'running' },
-      { id: 'impl-1', description: '@impl', type: 'swarm:worker', status: 'completed' },
-    ] as never,
-  }))
+  on('agent.list', () => ({ value: [agent('inv1-1', 'inv1', 'completed', 'investigator'), agent('inv2-1', 'inv2', 'running', 'investigator'), agent('impl-1', 'impl', 'completed')] as never }))
   on('command.run', () => ({ text: '' }))
   on('tool.call', (_, e) => ({ result: { stdout: e.tool === 'Bash' && String(e.command).includes(' init ') ? `${OWNED}\n` : '' } }))
   const clock = mock.clock(on)
@@ -906,8 +864,7 @@ test('CR-3: replaying a turn from a closed/released run after a new run starts d
     }
     return answer(board(e))
   })
-  on('agent.list', () => ({ value: [] }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on)
   const clock = mock.clock(on)
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
 
@@ -936,24 +893,15 @@ test('CR-3: replaying a turn from a closed/released run after a new run starts d
 test('CR2-4: isolated writer cannot edit main checkout when coordinator runs inside a worktree', async ($, on) => {
   const COORD_WT = '/project/.claude/worktrees/coord'
   const WT_RUN = `${COORD_WT}/.swarm/demo-20261116-101010`
-  const state = {
-    title: 'Coord worktree swarm',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '1', last_read_seq: 1 },
-    },
-  }
-  const { answer, board } = owning(on, {
+  const state = swarmOf({ bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '1', last_read_seq: 1 } })
+  served(on, {
     board: () => posts({ agent: 'coordinator', to: ['bob'], text: '@bob BRIEF' }),
     roster: () => JSON.stringify(state),
     cwd: () => COORD_WT,
   })
-  on('process.run', (_, e) => answer(board(e)))
-  on('agent.list', () => ({ value: [{ id: 'bob-1', description: '@bob', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('bob-1', 'bob'))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: COORD_WT, surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${WT_RUN}" read coordinator` })
+  await drives($, WT_RUN, COORD_WT)
   await clock.advance(2000)
 
   // Main checkout (/project/src/bob/b.ts) must be denied for isolated bob even when coordinator runs in /project/.claude/worktrees/coord
@@ -965,26 +913,17 @@ test('CR2-4: isolated writer cannot edit main checkout when coordinator runs ins
 test('CR3-3: linked worktree outside .claude/worktrees still blocks isolated writer from main checkout', async ($, on) => {
   const LINKED = '/work/coord'
   const LINKED_RUN = `${LINKED}/.swarm/demo-20261116-101010`
-  const state = {
-    title: 'Linked worktree swarm',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '1', last_read_seq: 1 },
-    },
-  }
+  const state = swarmOf({ bob: { role: 'worker', id: 'bob-1', paths: 'src/bob', isolated: '1', last_read_seq: 1 } })
   let gitdirLine = 'gitdir: /project/.git/worktrees/coord\n'
-  const { answer, board } = owning(on, {
+  served(on, {
     board: () => posts({ agent: 'coordinator', to: ['bob'], text: '@bob BRIEF' }),
     roster: () => JSON.stringify(state),
     cwd: () => LINKED,
     read: path => path === `${LINKED}/.git` ? gitdirLine : undefined,
   })
-  on('process.run', (_, e) => answer(board(e)))
-  on('agent.list', () => ({ value: [{ id: 'bob-1', description: '@bob', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('bob-1', 'bob'))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: LINKED, surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${LINKED_RUN}" read coordinator` })
+  await drives($, LINKED_RUN, LINKED)
   await clock.advance(2000)
 
   expect((await toolCall($, { tool: 'Edit', file_path: '/project/src/bob/b.ts', old_string: 'a', new_string: 'b', agentId: 'bob-1' })).deny).toContain('isolated to its own worktree')
@@ -1016,11 +955,9 @@ test('CR3-4 & CR3-5: replay without usage retries failed END charge, and cross-s
     }
     return answer(board(e))
   })
-  on('agent.list', () => ({ value: [] }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on)
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
 
   const usage = { model: 'm', input_tokens: 200, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
@@ -1069,19 +1006,98 @@ test('CR3-6: /swarm-kill compaction resets sawSwarmCommand so a later memory-sta
   expect((memInit.context ?? []).some(c => c.includes('A run was made'))).toBe(true)
 })
 
-test('CR3-7: tailed board does not filter out unaddressed specialist with depends based on incomplete tail', async ($, on) => {
+test('spend guards: a read that would take a member past its stop is refused before it runs, with the step\'s other reads counted', async ($, on) => {
+  const specialist = { role: 'worker', profile: 'investigator', writes: '0', last_read_seq: 1 }
   const state = {
-    title: 'Tailed swarm',
+    title: 'Sweep', policy: EVERY_WAKE,
     members: {
-      coordinator: { role: 'coordinator', last_read_seq: 10 },
-      builder: { role: 'worker', id: 'builder-1', last_read_seq: 10 },
-      arch: { role: 'worker', profile: 'architect', depends: 'builder', last_read_seq: 0 },
-      scout: { role: 'worker', profile: 'explorer', id: 'scout-1', last_read_seq: 0 },
+      coordinator: { role: 'coordinator', last_read_seq: 1 },
+      scout: { ...specialist, id: 'scout-1' },
+      racer: { ...specialist, id: 'racer-1' },
+      ver: { role: 'verifier', id: 'ver-1', last_read_seq: 1 },
+      builder: { role: 'worker', id: 'builder-1', paths: 'src', isolated: '0', last_read_seq: 1 },
     },
   }
+  // 125,000 bytes are 50k tokens. `long.log` is past what the hooks read at once: 40-byte lines, as far as they see.
+  const sizes: Record<string, number | undefined> = {
+    '/project/a.ts': 125_000, '/project/b.ts': 125_000, '/project/c.ts': 125_000, '/project/long.log': 90_000_000,
+    '/project/shot.png': 3_000_000, '/project/tiny.png': 2_000, '/project/tiny.pdf': 2_000, '/project/nosize.ts': undefined,
+  }
+  const { answer, board } = owning(on, {
+    board: () => posts({ agent: 'coordinator', to: ['scout'], text: '@scout BRIEF' }),
+    roster: () => JSON.stringify(state),
+    read: path => path === '/project/long.log' ? `${'x'.repeat(39)}\n`.repeat(4 * 1024 * 1024 / 40) : path === '/project/a.ts' ? `${'x'.repeat(124)}\n`.repeat(1000) : undefined,
+  })
+  on('fs.stat', (_, e) => e.path in sizes ? { value: { size: sizes[e.path], mtimeMs: 1 } as never } : { deny: 'unavailable' })
+  on('process.run', (_, e) => answer(board(e)))
+  idleHost(on, agent('scout-1', 'scout', 'running', 'investigator'), agent('racer-1', 'racer', 'running', 'investigator'), agent('ver-1', 'ver', 'running', 'verifier'), agent('builder-1', 'builder'))
+  let held = 0
+  let during: (() => Promise<unknown>) | undefined
+  on('turn.step', async function* (_, e) {
+    await during?.()
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
+      usage: { model: 'm', input_tokens: 0, output_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: held } }
+  })
+  let index = 0
+  const step = async (agentId: string, holds: number) => {
+    held = holds
+    for await (const _ of $.turn.step({ turnId: agentId, index: index++, model: 'm', messageCount: 1, agentId })) { /* no chunks */ }
+  }
+  const clock = mock.clock(on)
+  await drives($)
+  await clock.advance(2000)
+  const reads = async (agentId: string, ...calls: (readonly [file: string, slice?: { limit?: number; offset?: number; pages?: string; allow_large?: boolean }])[]) =>
+    (await Promise.all(calls.map(([file, slice]) => toolCall($, { tool: 'Read', file_path: `/project/${file}`, ...slice, agentId } as ToolInput)))).map(result => result.deny)
+  const refused = expect.stringContaining('This read does not fit, so nothing was read')
+  const fewerPages = expect.stringMatching(/^This read does not fit.*Read fewer pages with pages, or report with ready/)
+  // a slice of it would be refused the same way, so none is advised
+  const unsized = expect.stringMatching(/^The size of this file could not be read, so nothing was read: (?!.*slice).*Check the path, or report with ready/)
+
+  const rows: { name: string; agentId?: string; holds: number; calls: Parameters<typeof reads>[1][]; expected: unknown[] }[] = [
+    { name: 'the third of a batch crosses the stop: each counts as the 25k page one Read returns', holds: 140_000, calls: [['a.ts'], ['b.ts'], ['c.ts']], expected: [undefined, undefined, refused] },
+    { name: 'the next step\'s usage takes the place of the sum', holds: 100_000, calls: [['a.ts'], ['b.ts']], expected: [undefined, undefined] },
+    { name: 'a huge file whole counts as the page the host returns of it', holds: 30_000, calls: [['long.log']], expected: [undefined] },
+    { name: 'a huge file whole near the stop', holds: 180_000, calls: [['long.log']], expected: [refused] },
+    { name: 'a huge file whole with the host\'s own cap lifted', holds: 30_000, calls: [['long.log', { allow_large: true }]], expected: [refused] },
+    { name: 'a slice of it, near its head and past what the hooks read', holds: 30_000, calls: [['long.log', { limit: 200 }], ['long.log', { offset: 2_000_000, limit: 200 }]], expected: [undefined, undefined] },
+    { name: 'a slice too long to fit', holds: 180_000, calls: [['long.log', { limit: 50_000 }], ['long.log', { offset: 2_000_000, limit: 50_000 }]], expected: [refused, refused] },
+    { name: 'the lines asked for: 125 bytes each, 400 of them 20k tokens', holds: 170_000, calls: [['a.ts', { offset: 601 }], ['a.ts', { limit: 400 }]], expected: [undefined, refused] },
+    { name: 'a limit that is no count reads the whole file', holds: 180_000, calls: [['a.ts', { limit: -1 }]], expected: [refused] },
+    { name: 'an image counts by its own cap, not its bytes', holds: 190_000, calls: [['shot.png']], expected: [undefined] },
+    { name: 'however few its bytes', holds: 196_000, calls: [['tiny.png']], expected: [refused] },
+    { name: 'a PDF counts the pages asked for, not its bytes', holds: 170_000, calls: [['tiny.pdf', { pages: '3-5' }], ['tiny.pdf', { pages: '1-20' }], ['tiny.pdf']], expected: [undefined, fewerPages, fewerPages] },
+    { name: 'pages that cannot be told count as the most one Read returns', holds: 120_000, calls: [['tiny.pdf', { pages: 'x' }], ['tiny.pdf', { pages: '9-2' }], ['tiny.pdf', { pages: '4' }]], expected: [fewerPages, fewerPages, undefined] },
+    { name: 'an unreadable size near the stop', holds: 176_000, calls: [['gone.ts'], ['nosize.ts']], expected: [unsized, unsized] },
+    { name: 'an unreadable size far from it', holds: 100_000, calls: [['gone.ts'], ['nosize.ts']], expected: [undefined, undefined] },
+    { name: 'an unreadable size with the host\'s own cap lifted', holds: 30_000, calls: [['gone.ts', { allow_large: true }]], expected: [unsized] },
+    { name: 'a writer under no cap', agentId: 'builder-1', holds: 190_000, calls: [['a.ts'], ['long.log'], ['gone.ts']], expected: [undefined, undefined, undefined] },
+  ]
+  for (const { name, agentId = 'scout-1', holds, calls, expected } of rows) {
+    await step(agentId, holds)
+    expect([name, await reads(agentId, ...calls)]).toEqual([name, expected])
+  }
+
+  // what is refused says the figures and the way out, a verifier's its own
+  await step('scout-1', 155_000)
+  expect((await reads('scout-1', ['a.ts'], ['b.ts']))[1]).toBe("This read does not fit, so nothing was read: it would add about 25k tokens to the 180k you hold with this step's other reads, past your stop of 200k. Read a slice with limit, or report with ready, listing in uncovered what you did not reach.")
+  await step('ver-1', 290_000)
+  expect((await reads('ver-1', ['a.ts']))[0]).toMatch(/past your stop of 300k\. Read a slice with limit, or give your verdict/)
+  // a read the step makes while it still streams is no part of the usage it reports
+  during = () => reads('racer-1', ['a.ts'])
+  await step('racer-1', 160_000)
+  during = undefined
+  expect(await reads('racer-1', ['b.ts'])).toEqual([refused])
+})
+
+test('CR3-7: tailed board does not filter out unaddressed specialist with depends based on incomplete tail', async ($, on) => {
+  const state = swarmOf({
+    builder: { role: 'worker', id: 'builder-1', last_read_seq: 10 },
+    arch: { role: 'worker', profile: 'architect', depends: 'builder', last_read_seq: 0 },
+    scout: { role: 'worker', profile: 'explorer', id: 'scout-1', last_read_seq: 0 },
+  }, { read: 10 })
   // Tailed board starting at seq 10 (builder's earlier READY at seq 5 was before the tail)
   let tailedBoard = [
-    JSON.stringify({ seq: 10, agent: 'coordinator', to: ['arch', 'scout'], text: '@arch @scout check', time: '2026-11-16T14:03:22+0100' }),
+    JSON.stringify({ seq: 10, agent: 'coordinator', to: ['arch', 'scout'], text: '@arch @scout check', ask: false, time: '2026-11-16T14:03:22+0100' }),
   ].join('\n') + '\n'
   let attentionFailed = true
   let statSize = 5_000_000
@@ -1103,16 +1119,9 @@ test('CR3-7: tailed board does not filter out unaddressed specialist with depend
     }
     return answer(board(e))
   })
-  on('agent.list', () => ({
-    value: [
-      { id: 'builder-1', description: '@builder', type: 'swarm:worker', status: 'completed' },
-      { id: 'scout-1', description: '@scout', type: 'swarm:explorer', status: 'completed' },
-    ] as never,
-  }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('builder-1', 'builder', 'completed'), agent('scout-1', 'scout', 'completed', 'explorer'))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId: 'tail-t' })
   await clock.advance(2000)
 
@@ -1125,7 +1134,7 @@ test('CR3-7: tailed board does not filter out unaddressed specialist with depend
   // Once attention --json recovers on retry with blocked_on: [], arch IS included even on a tailed board
   attentionFailed = false
   statSize += 100
-  tailedBoard += JSON.stringify({ seq: 11, agent: 'coordinator', to: ['arch', 'scout'], text: '@arch @scout update', time: '2026-11-16T14:04:00+0100' }) + '\n'
+  tailedBoard += JSON.stringify({ seq: 11, agent: 'coordinator', to: ['arch', 'scout'], text: '@arch @scout update', ask: false, time: '2026-11-16T14:04:00+0100' }) + '\n'
   await clock.advance(12_000)
   const recoveredPrompt = seen.prompts.findLast(p => p.includes('Delivering board mentions'))
   expect(recoveredPrompt).toBeDefined()
@@ -1167,8 +1176,7 @@ test('P1 delayed member turn.complete across session restart cannot bill new run
   })
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
 
   // Hold old member's turn.complete during $.agent.list(), restart session, and start Run B reusing teammate-addr
@@ -1179,8 +1187,7 @@ test('P1 delayed member turn.complete across session restart cannot bill new run
   holdAgentList = false
   await $.session.end({ reason: 'clear', sessionId: 'fixture-conversation', resume: { id: 'fixture-conversation' } })
   activeRun = RUN_B
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${RUN_B}" read coordinator` })
+  await drives($, RUN_B)
   await clock.advance(2000)
   releaseAgentList()
   await delayed
@@ -1264,8 +1271,7 @@ test('P1 same-session run switch cannot bill new run for uncached member, and st
     for await (const _ of $.turn.step({ turnId, index, model: 'm', messageCount: 1 })) { /* no chunks */ }
   }
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
 
   // Delay uncached member's turn.complete while closing Run A and opening Run B in the SAME session reusing tm-same
@@ -1354,7 +1360,7 @@ test('a delayed retirement read cannot mark a replacement run’s member retired
 
 test('UI audit regressions: compact 12x12 statusDot, Widget !isClosed guard, budget-paused/zombie Needs attention grouping, and disabled Expand @all when !hasBroadcast', async ($, on) => {
   let isClosed = false
-  let board = JSON.stringify({ seq: 1, agent: 'coordinator', to: ['worker'], text: '@worker BRIEF\nStart work.', time: '2026-11-16T14:03:22+0100' }) + '\n'
+  let board = JSON.stringify({ seq: 1, agent: 'coordinator', to: ['worker'], text: '@worker BRIEF\nStart work.', ask: false, brief: 'worker', time: '2026-11-16T14:03:22+0100' }) + '\n'
   const rosterOf = () => JSON.stringify({
     title: 'Audit UI',
     ...(isClosed ? { closed: true } : {}),
@@ -1366,23 +1372,13 @@ test('UI audit regressions: compact 12x12 statusDot, Widget !isClosed guard, bud
       idleMember: { role: 'worker', last_read_seq: 1 },
     },
   })
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
+  projectHost(on)
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('fs.exists', () => ({ value: true }))
   on('fs.read', (_, e) => ({
     value: e.path.endsWith('/current') ? 'audit\n' : e.path.endsWith('/board.jsonl') ? board : rosterOf(),
   }))
-  on('agent.list', () => ({
-    value: [
-      { id: 'w1', description: '@worker', type: 'swarm:worker', status: 'running' },
-      { id: 'p1', description: '@pausedMember', type: 'swarm:worker', status: 'completed' },
-      { id: 'z1', description: '@zombieMember', type: 'swarm:worker', status: 'running' },
-    ] as never,
-  }))
+  on('agent.list', () => ({ value: [agent('w1', 'worker'), agent('p1', 'pausedMember', 'completed'), agent('z1', 'zombieMember')] as never }))
   const clock = mock.clock(on)
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
   await clock.advance(2000)
@@ -1414,7 +1410,7 @@ test('UI audit regressions: compact 12x12 statusDot, Widget !isClosed guard, bud
   await term.unmount()
 
   // Once an @all post arrives, Expand @all becomes an interactive Button
-  board += JSON.stringify({ seq: 2, agent: 'coordinator', to: ['worker'], text: '@all checkpoint', time: '2026-11-16T14:03:25+0100' }) + '\n'
+  board += JSON.stringify({ seq: 2, agent: 'coordinator', to: ['worker'], text: '@all checkpoint', ask: false, time: '2026-11-16T14:03:25+0100' }) + '\n'
   await clock.advance(2000)
   expect(await ui.find({ type: 'Button', key: 'expand-all' })).toBeDefined()
   await ui.unmount()
@@ -1444,15 +1440,11 @@ test('Bugs 3, 4, 10 & UX layout: pane-close, openBoard reopen preserving state, 
     },
   }
   const board = [
-    { seq: 1, agent: 'coordinator', to: ['parser'], text: '@parser BRIEF\nStart.', time: '2026-11-16T14:03:22+0100' },
-    { seq: 2, agent: 'parser', to: ['coordinator'], text: '@coordinator READY\nDone.', time: '2026-11-16T14:03:23+0100' },
+    { seq: 1, agent: 'coordinator', to: ['parser'], text: '@parser BRIEF\nStart.', ask: false, brief: 'parser', time: '2026-11-16T14:03:22+0100' },
+    { seq: 2, agent: 'parser', to: ['coordinator'], text: '@coordinator READY\nDone.', ask: false, kind: 'ready', time: '2026-11-16T14:03:23+0100' },
   ].map(p => JSON.stringify(p)).join('\n') + '\n'
 
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
+  projectHost(on)
   on('session.id', () => ({ value: 'round2-conv' }))
   on('fs.exists', () => ({ value: true }))
   on('fs.read', (_, e) => ({
@@ -1467,9 +1459,7 @@ test('Bugs 3, 4, 10 & UX layout: pane-close, openBoard reopen preserving state, 
       stderr: '', isStdoutTruncated: false, isStderrTruncated: false,
     },
   }))
-  on('agent.list', () => ({
-    value: [{ id: 'p1', description: '@parser', type: 'swarm:worker', status: 'running' }] as never,
-  }))
+  on('agent.list', () => ({ value: [agent('p1', 'parser')] as never }))
   on('ui.panes', () => ({
     value: isOpen ? [{ id: 'swarm', title: 'Swarm Board', isShown: true, isPlaced: true, isFocused: false }] : [],
   }))
@@ -1597,7 +1587,7 @@ test('TS audit regressions (#1, #2, #7, #12, #13, #16, #17, Task 5): board limit
   let advisorSetting: string | undefined = 'opus'
   let activeRun = RUN_A
   let stateA: Record<string, unknown> = {
-    title: 'Run A',
+    title: 'Run A', policy: EVERY_WAKE,
     limits: { budget: '1000000', opus: 'none' },
     usage: { tokens: {}, detail: {} },
     members: {
@@ -1613,28 +1603,24 @@ test('TS audit regressions (#1, #2, #7, #12, #13, #16, #17, Task 5): board limit
     members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, b1: { role: 'worker', id: 'b1', last_read_seq: 0 } },
   }
   let boardA = [
-    { seq: 2, agent: 'coordinator', to: ['w1', 'w2', 'w3'], text: '@w1 @w2 @w3 BRIEF\nWork.', time: '2026-11-25T10:00:00Z' },
-    { seq: 3, agent: 'w3', to: ['coordinator'], text: 'READY\nDone, per @coordinator #1 and `@coordinator`.', time: '2026-11-25T10:00:01Z', revision: 'a'.repeat(40) },
+    { seq: 2, agent: 'coordinator', to: ['w1', 'w2', 'w3'], text: '@w1 @w2 @w3 BRIEF\nWork.', ask: false, brief: 'w1,w2,w3', time: '2026-11-25T10:00:00Z' },
+    { seq: 3, agent: 'w3', to: ['coordinator'], text: 'READY\nDone, per @coordinator #1 and `@coordinator`.', ask: false, kind: 'ready', time: '2026-11-25T10:00:01Z', revision: 'a'.repeat(40) },
   ].map(p => JSON.stringify(p)).join('\n') + '\n'
-  const earlierPostA = JSON.stringify({ seq: 1, agent: 'coordinator', to: ['w3'], text: '@w3 EARLIER BRIEF', time: '2026-11-25T09:59:00Z' })
+  const earlierPostA = JSON.stringify({ seq: 1, agent: 'coordinator', to: ['w3'], text: '@w3 EARLIER BRIEF', ask: false, time: '2026-11-25T09:59:00Z' })
   const boardB = [
-    { seq: 1, agent: 'coordinator', to: ['b1'], text: '@b1 BRIEF\nRun B.', time: '2026-11-25T11:00:00Z' },
+    { seq: 1, agent: 'coordinator', to: ['b1'], text: '@b1 BRIEF\nRun B.', ask: false, brief: 'b1', time: '2026-11-25T11:00:00Z' },
   ].map(p => JSON.stringify(p)).join('\n') + '\n'
   const mdDiff = `diff --git a/README.md b/README.md\n+\`\`\`ts\n+${'const line = 1\n'.repeat(1200)}`
 
   const submitted: string[] = []
   let agents: Record<string, unknown>[] = [
-    { id: 'a1', description: '@w1', type: 'swarm:worker', status: 'completed' },
-    { id: 'a2', description: '@w2', type: 'swarm:worker', status: 'completed' },
+    agent('a1', 'w1', 'completed'),
+    agent('a2', 'w2', 'completed'),
     { id: 'a3', description: '@w3', type: 'swarm:worker', status: 'running', usage: [{ model: 'claude-opus-5-6', input_tokens: advisorInput, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }] },
   ]
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  projectHost(on)
   on('session.end', () => ({ sessionId: 'conv-audit' }))
   on('session.id', () => ({ value: 'conv-audit' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.panes', () => ({ value: [] }))
   on('ui.toast', () => ({ value: undefined }))
@@ -1775,24 +1761,14 @@ test('Board history row shares one line with right-aligned earlier posts, and wi
     time: '2026-11-26T00:00:00+0100',
   }))
   const board = posts.map(p => JSON.stringify(p)).join('\n') + '\n'
-  const state = {
-    title: 'Wide UI Check',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 18 },
-      'worker-a': { role: 'worker', id: 'w1', last_read_seq: 18 },
-    },
-  }
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  const state = swarmOf({ 'worker-a': { role: 'worker', id: 'w1', last_read_seq: 18 } }, { read: 18 })
+  projectHost(on)
   on('session.id', () => ({ value: 'conv-wide-ui' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.panes', () => ({ value: [] }))
   on('ui.scroll', () => ({}))
   on('ui.toast', () => ({ value: undefined }))
-  on('agent.list', () => ({ value: [{ id: 'w1', description: '@worker-a', type: 'swarm:worker', status: 'idle' }] as never }))
+  on('agent.list', () => ({ value: [agent('w1', 'worker-a', 'idle')] as never }))
   on('fs.exists', () => ({ value: true }))
   on('fs.list', () => ({ value: [{ name: 'ui-wide-20261126-100000', kind: 'dir' }] as never }))
   on('fs.read', (_, e) => {
@@ -1824,24 +1800,15 @@ test('Board history row shares one line with right-aligned earlier posts, and wi
 })
 
 test('F01: symlink traversal via relative .. and nested symlinks cannot escape path restrictions', async ($, on) => {
-  const state = {
-    title: 'Symlink Traversal',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', id: 'alice-1', paths: 'allowed/', last_read_seq: 1 },
-      bob: { role: 'worker', id: 'bob-1', paths: 'protected/', last_read_seq: 1 },
-    },
-  }
-  const { answer, board } = owning(on, {
+  const state = swarmOf({
+    alice: { role: 'worker', id: 'alice-1', paths: 'allowed/', last_read_seq: 1 },
+    bob: { role: 'worker', id: 'bob-1', paths: 'protected/', last_read_seq: 1 },
+  })
+  served(on, {
     board: () => posts({ agent: 'coordinator', to: ['alice', 'bob'], text: '@alice @bob BRIEF' }),
     roster: () => JSON.stringify(state),
   })
-  on('process.run', (_, e) => answer(board(e)))
-  on('agent.list', () => ({ value: [
-    { id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' },
-    { id: 'bob-1', description: '@bob', type: 'swarm:worker', status: 'running' },
-  ] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('alice-1', 'alice'), agent('bob-1', 'bob'))
   const realMap: Record<string, string> = {
     '/project': '/project',
     '/project/allowed': '/project/allowed',
@@ -1854,8 +1821,7 @@ test('F01: symlink traversal via relative .. and nested symlinks cannot escape p
   }
   on('fs.stat', (_, e) => realMap[e.path] ? { value: { realPath: realMap[e.path] } as never } : { deny: 'unavailable' })
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
 
   expect((await toolCall($, { tool: 'Edit', file_path: 'allowed/link/../file.txt', old_string: 'a', new_string: 'b', agentId: 'alice-1' })).deny).toContain('claimed by @bob')
@@ -1904,8 +1870,7 @@ test('F02: stale refresh completing after account() pauses the run does not unpa
     }
     return answer(board(e))
   })
-  on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('alice-1', 'alice'))
   on('turn.step', async function* (_, e) {
     return {
       turnId: e.turnId,
@@ -1918,8 +1883,7 @@ test('F02: stale refresh completing after account() pauses the run does not unpa
   })
 
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ turnId: 't-init', answer: '', durationMs: 1, isAborted: false, reason: 'answer', agentId: 'alice-1' })
 
   // Suspend refresh() on reading members.json.
@@ -1976,8 +1940,7 @@ test('a pause the user lifted while the charge was answered pauses nothing and a
     }
     return answer(board(e))
   })
-  on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('alice-1', 'alice'))
   on('turn.step', async function* (_, e) {
     return {
       turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
@@ -1985,8 +1948,7 @@ test('a pause the user lifted while the charge was answered pauses nothing and a
     }
   })
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   const stepped = (async () => { for await (const _ of $.turn.step({ turnId: 't-pause', index: 0, model: 'm', messageCount: 1, agentId: 'alice-1' })) { /* no chunks */ } })()
   await accounted
   // The raise and the resume, as the board saved them, and a poll that reads them.
@@ -2047,8 +2009,7 @@ test('a pause read for a charge while the user lifted it is read again, and paus
     }
     return answer(board(e))
   })
-  on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('alice-1', 'alice'))
   on('turn.step', async function* (_, e) {
     return {
       turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
@@ -2057,8 +2018,7 @@ test('a pause read for a charge while the user lifted it is read again, and paus
   })
   const clock = mock.clock(on)
   const tick = () => new Promise<void>(resolve => { (globalThis as { setTimeout?: (fn: () => void, ms: number) => unknown }).setTimeout?.(resolve, 20) ?? resolve() })
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   const stepped = (async () => { for await (const _ of $.turn.step({ turnId: 't-reread', index: 0, model: 'm', messageCount: 1, agentId: 'alice-1' })) { /* no chunks */ } })()
   await reading
   // The raise and the resume, and a poll that applies them, while that read is still out.
@@ -2105,8 +2065,7 @@ test('a poll that read the run as running does not show it so once a charge has 
     }
     return answer(board(e))
   })
-  on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('alice-1', 'alice'))
   on('turn.step', async function* (_, e) {
     return {
       turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
@@ -2115,8 +2074,7 @@ test('a poll that read the run as running does not show it so once a charge has 
   })
   const clock = mock.clock(on)
   const tick = () => new Promise<void>(resolve => { (globalThis as { setTimeout?: (fn: () => void, ms: number) => unknown }).setTimeout?.(resolve, 20) ?? resolve() })
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await clock.advance(2000)
   expect(JSON.stringify(await ui.drawn())).not.toContain('Paused')
@@ -2175,11 +2133,7 @@ test('a wake whose claim was answered after the run paused is not sent', async (
     }
     return answer(board(e))
   })
-  on('agent.list', () => ({ value: [
-    { id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'completed' },
-    { id: 'bob-1', description: '@bob', type: 'swarm:worker', status: 'running' },
-  ] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('alice-1', 'alice', 'completed'), agent('bob-1', 'bob'))
   on('turn.step', async function* (_, e) {
     return {
       turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
@@ -2190,8 +2144,7 @@ test('a wake whose claim was answered after the run paused is not sent', async (
   on('session.send', (_, e) => { sends.push(e.text); return { isDelivered: true } })
   const clock = mock.clock(on)
   const tick = () => new Promise<void>(resolve => { (globalThis as { setTimeout?: (fn: () => void, ms: number) => unknown }).setTimeout?.(resolve, 20) ?? resolve() })
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   void clock.advance(2000)
   await claimed  // the poll has its claim for @alice's wake on the way
   for await (const _ of $.turn.step({ turnId: 't-pause', index: 0, model: 'm', messageCount: 1, agentId: 'bob-1' })) { /* no chunks */ }
@@ -2221,8 +2174,7 @@ test('a halt guessed from the pane\'s older figures is lifted when the board cou
   on('process.run', (_, e) => e.argv[3] === 'account'
     ? answer(JSON.stringify({ title: 'Estimate', total: 1000, budget: 5000, paused: false }))
     : answer(board(e)))
-  on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('alice-1', 'alice'))
   on('turn.step', async function* (_, e) {
     return {
       turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
@@ -2230,8 +2182,7 @@ test('a halt guessed from the pane\'s older figures is lifted when the board cou
     }
   })
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.ui.mount({ ...PANE, surface: 'desktop' })
   await clock.advance(2000)  // the pane holds 900 of 1,000
   expect((await toolCall($, { tool: 'Read', file_path: '/project/src/a.ts', agentId: 'alice-1' })).deny).toBeUndefined()
@@ -2268,7 +2219,7 @@ test('a roster read before a member was resumed does not pause it again when its
       onListed()
       await listHeld
     }
-    return { value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }
+    return { value: [agent('alice-1', 'alice')] as never }
   })
   on('tool.call', (_, e) => {
     if (e.tool === 'Bash' && String(e.command).includes(' member ')) isHeldNext = true
@@ -2276,8 +2227,7 @@ test('a roster read before a member was resumed does not pause it again when its
   })
   const clock = mock.clock(on)
   const tick = () => new Promise<void>(resolve => { (globalThis as { setTimeout?: (fn: () => void, ms: number) => unknown }).setTimeout?.(resolve, 20) ?? resolve() })
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
   expect((await toolCall($, { tool: 'Read', file_path: '/project/src/a.ts', agentId: 'alice-1' })).deny).toContain('token budget')
   // The sync after a roster command reads @alice as paused and waits for the agents.
@@ -2294,29 +2244,18 @@ test('a roster read before a member was resumed does not pause it again when its
 
 test('F03: cross-run board.py and verify.py commands are refused even when member names match', async ($, on) => {
   const RUN2 = '/project/.swarm/other-20261126-100000'
-  const state = {
-    title: 'Concurrent Runs',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 },
-      iso: { role: 'worker', id: 'iso-1', isolated: '1', last_read_seq: 1 },
-      vera: { role: 'verifier', id: 'vera-1', last_read_seq: 1 },
-    },
-  }
-  const { answer, board } = owning(on, {
+  const state = swarmOf({
+    alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 },
+    iso: { role: 'worker', id: 'iso-1', isolated: '1', last_read_seq: 1 },
+    vera: { role: 'verifier', id: 'vera-1', last_read_seq: 1 },
+  })
+  served(on, {
     board: () => posts({ agent: 'coordinator', to: ['alice', 'vera'], text: '@alice @vera BRIEF' }),
     roster: () => JSON.stringify(state),
   })
-  on('process.run', (_, e) => answer(board(e)))
-  on('agent.list', () => ({ value: [
-    { id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' },
-    { id: 'iso-1', description: '@iso', type: 'swarm:worker', status: 'running' },
-    { id: 'vera-1', description: '@vera', type: 'swarm:verifier', status: 'running' },
-  ] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('alice-1', 'alice'), agent('iso-1', 'iso'), agent('vera-1', 'vera', 'running', 'verifier'))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
 
   // A relative run folder is read from the checkout, where a shared member's shell is; an isolated one's is in its worktree.
@@ -2337,16 +2276,12 @@ test('F03: cross-run board.py and verify.py commands are refused even when membe
 test('F04: a project below its repository root keeps paths= relative to the project folder, and guards its siblings', async ($, on) => {
   const SVC_A = '/repo/services/service-a'
   const MONO_RUN = `${SVC_A}/.swarm/mono-20261126-100000`
-  const state = {
-    title: 'Monorepo',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', id: 'alice-1', paths: 'lib/', last_read_seq: 1 },
-      carol: { role: 'worker', id: 'carol-1', last_read_seq: 1 },
-      dave: { role: 'worker', id: 'dave-1', isolated: '1', paths: 'pkg/', last_read_seq: 1 },
-      vera: { role: 'verifier', id: 'vera-1', last_read_seq: 1 },
-    },
-  }
+  const state = swarmOf({
+    alice: { role: 'worker', id: 'alice-1', paths: 'lib/', last_read_seq: 1 },
+    carol: { role: 'worker', id: 'carol-1', last_read_seq: 1 },
+    dave: { role: 'worker', id: 'dave-1', isolated: '1', paths: 'pkg/', last_read_seq: 1 },
+    vera: { role: 'verifier', id: 'vera-1', last_read_seq: 1 },
+  }, { title: 'Monorepo' })
   const { answer, board } = owning(on, {
     board: () => posts({ agent: 'coordinator', to: ['alice', 'vera'], text: '@alice @vera BRIEF' }),
     roster: () => JSON.stringify(state),
@@ -2364,16 +2299,9 @@ test('F04: a project below its repository root keeps paths= relative to the proj
     }
     return answer(board(e))
   })
-  on('agent.list', () => ({ value: [
-    { id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' },
-    { id: 'carol-1', description: '@carol', type: 'swarm:worker', status: 'running' },
-    { id: 'dave-1', description: '@dave', type: 'swarm:worker', status: 'running' },
-    { id: 'vera-1', description: '@vera', type: 'swarm:verifier', status: 'running' },
-  ] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('alice-1', 'alice'), agent('carol-1', 'carol'), agent('dave-1', 'dave'), agent('vera-1', 'vera', 'running', 'verifier'))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: SVC_A, surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${MONO_RUN}" read coordinator` })
+  await drives($, MONO_RUN, SVC_A)
   await clock.advance(2000)
 
   const edit = async (file_path: string, agentId: string) => [file_path, agentId, (await toolCall($, { tool: 'Edit', file_path, old_string: 'a', new_string: 'b', agentId })).deny]
@@ -2399,40 +2327,33 @@ test('F04: a project below its repository root keeps paths= relative to the proj
   expect((await edit(`${mine}/services/service-a/pkg/x.ts`, 'alice-1'))[2]).toContain('worktree')
 })
 
-test('F04b: an isolated member of a project below its repository root runs Bash in that project folder of its own worktree', async ($, on) => {
-  const SVC_A = '/repo/services/service-a'
-  const MONO_RUN = `${SVC_A}/.swarm/mono-20261126-100000`
-  const state = {
-    title: 'Monorepo',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', id: 'alice-1', paths: 'lib/', last_read_seq: 1 },
-      erin: { role: 'worker', id: 'erin-1', isolated: '1', last_read_seq: 1 },
-    },
-  }
+/** A run in the project folder CWD of a repository whose root is TOP: @alice claims lib/, @erin has a worktree of its own. */
+const monorepo = async ($: Engine, on: On, cwd: string, top: string): Promise<(command: string, agentId?: string) => Promise<string | undefined>> => {
   const { answer, board } = owning(on, {
     board: () => posts({ agent: 'coordinator', to: ['alice', 'erin'], text: '@alice @erin BRIEF' }),
-    roster: () => JSON.stringify(state),
-    cwd: () => SVC_A,
-    read: path => path === `${SVC_A}/.swarm/current` ? 'mono-20261126-100000\n' : undefined,
-    exists: path => path === `${SVC_A}/.swarm/current`,
+    roster: () => JSON.stringify({
+      title: 'Monorepo',
+      members: {
+        coordinator: { role: 'coordinator', last_read_seq: 1 },
+        alice: { role: 'worker', id: 'alice-1', paths: 'lib/', last_read_seq: 1 },
+        erin: { role: 'worker', id: 'erin-1', isolated: '1', last_read_seq: 1 },
+      },
+    }),
+    cwd: () => cwd,
+    read: path => path === `${cwd}/.swarm/current` ? 'mono-20261126-100000\n' : undefined,
+    exists: path => path === `${cwd}/.swarm/current`,
   })
-  on('process.run', (_, e) => {
-    if (e.argv[0] === 'git' && e.argv[2] === SVC_A && e.argv[3] === 'rev-parse') {
-      return { value: { exitCode: 0, stdout: '/repo\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-    }
-    return answer(board(e))
-  })
-  on('agent.list', () => ({ value: [
-    { id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' },
-    { id: 'erin-1', description: '@erin', type: 'swarm:worker', status: 'running' },
-  ] as never }))
-  on('tool.call', () => ({ result: {} }))
+  on('process.run', (_, e) => e.argv[0] === 'git' && e.argv[2] === cwd && e.argv[3] === 'rev-parse' ? answer(`${top}\n`) : answer(board(e)))
+  idleHost(on, agent('alice-1', 'alice'), agent('erin-1', 'erin'))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: SVC_A, surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${MONO_RUN}" read coordinator` })
+  await drives($, `${cwd}/.swarm/mono-20261126-100000`, cwd)
   await clock.advance(2000)
-  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'erin-1', command })).deny
+
+  return async (command, agentId = 'erin-1') => (await toolCall($, { tool: 'Bash', agentId, command })).deny
+}
+
+test('F04b: an isolated member of a project below its repository root runs Bash in that project folder of its own worktree', async ($, on) => {
+  const bash = await monorepo($, on, '/repo/services/service-a', '/repo')
   // The shell is at services/service-a inside /repo/.claude/worktrees/agent-erin-1: its siblings are the member's own.
   expect(await bash('echo x > ../service-b/x.ts')).toBeUndefined()
   expect(await bash('echo x > src/x.ts')).toBeUndefined()
@@ -2441,46 +2362,13 @@ test('F04b: an isolated member of a project below its repository root runs Bash 
 })
 
 test("F04c: a project below the root of the coordinator's own worktree is guarded in the members' worktrees beside it", async ($, on) => {
-  const SVC_A = '/repo/.claude/worktrees/coord/services/service-a'
-  const MONO_RUN = `${SVC_A}/.swarm/mono-20261126-100000`
-  const state = {
-    title: 'Monorepo',
-    members: {
-      coordinator: { role: 'coordinator', last_read_seq: 1 },
-      alice: { role: 'worker', id: 'alice-1', paths: 'lib/', last_read_seq: 1 },
-      erin: { role: 'worker', id: 'erin-1', isolated: '1', last_read_seq: 1 },
-    },
-  }
-  const { answer, board } = owning(on, {
-    board: () => posts({ agent: 'coordinator', to: ['alice', 'erin'], text: '@alice @erin BRIEF' }),
-    roster: () => JSON.stringify(state),
-    cwd: () => SVC_A,
-    read: path => path === `${SVC_A}/.swarm/current` ? 'mono-20261126-100000\n' : undefined,
-    exists: path => path === `${SVC_A}/.swarm/current`,
-  })
-  on('process.run', (_, e) => {
-    if (e.argv[0] === 'git' && e.argv[2] === SVC_A && e.argv[3] === 'rev-parse') {
-      return { value: { exitCode: 0, stdout: '/repo/.claude/worktrees/coord\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-    }
-    return answer(board(e))
-  })
-  on('agent.list', () => ({ value: [
-    { id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' },
-    { id: 'erin-1', description: '@erin', type: 'swarm:worker', status: 'running' },
-  ] as never }))
-  on('tool.call', () => ({ result: {} }))
-  const clock = mock.clock(on)
-  await $.session.start({ cwd: SVC_A, surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${MONO_RUN}" read coordinator` })
-  await clock.advance(2000)
-  const bash = async (command: string) => (await toolCall($, { tool: 'Bash', agentId: 'erin-1', command })).deny
+  const bash = await monorepo($, on, '/repo/.claude/worktrees/coord/services/service-a', '/repo/.claude/worktrees/coord')
   // The members' worktrees lie under /repo, beside the coordinator's: paths= are read from the project folder in each.
   expect(await bash('echo x > src/x.ts')).toBeUndefined()
   expect(await bash('echo x > lib/x.ts')).toContain('claimed by @alice')
   expect(await bash('echo x > .swarm/mono-20261126-100000/board.jsonl')).toContain('.swarm/')
   // A member of the shared checkout writes into no member's worktree, wherever the session's folder is.
-  const shared = (await toolCall($, { tool: 'Bash', agentId: 'alice-1', command: 'echo x > /repo/.claude/worktrees/agent-erin-1/services/service-a/lib/x.ts' })).deny
-  expect(shared).toContain("@erin's worktree")
+  expect(await bash('echo x > /repo/.claude/worktrees/agent-erin-1/services/service-a/lib/x.ts', 'alice-1')).toContain("@erin's worktree")
 })
 
 test('the Members tab renders a coordinator and 12 visible working members within host limits, crowning only the coordinator', async ($, on) => {
@@ -2505,8 +2393,7 @@ test('the Members tab renders a coordinator and 12 visible working members withi
     })) as never,
   }))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await clock.advance(2000)
   await ui.press({ key: 'tab-members' })
@@ -2538,11 +2425,9 @@ test('a paused run keeps an unstarted member "not started" on its card, as its b
   const board = posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' })
   const { answer, board: boardCall } = owning(on, { board: () => board, roster: () => roster })
   on('process.run', (_, e) => answer(boardCall(e)))
-  on('tool.call', () => ({ result: {} }))
-  on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
+  idleHost(on, agent('alice-1', 'alice'))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await clock.advance(2000)
   await ui.press({ key: 'tab-members' })
@@ -2584,11 +2469,9 @@ test('pane visual polish: attention card splits aligned header from body, Run ba
   const board = posts({ agent: 'coordinator', to: ['alice'], text: '@alice BRIEF' })
   const { answer, board: boardCall } = owning(on, { board: () => board, roster: () => roster })
   on('process.run', (_, e) => (e.argv[3] === 'attention' ? answer(JSON.stringify(report)) : answer(boardCall(e))))
-  on('tool.call', () => ({ result: {} }))
-  on('agent.list', () => ({ value: [{ id: 'alice-1', description: '@alice', type: 'swarm:worker', status: 'running' }] as never }))
+  idleHost(on, agent('alice-1', 'alice'))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await clock.advance(2000)
 
@@ -2641,12 +2524,8 @@ test('a wake the coordinator relays is given back unsent when its member is paus
   const state = { members: { coordinator: { role: 'coordinator', last_read_seq: 0 }, scout } }
   const commands: string[] = []
   let sends = 0
-  on('command.register', (_, spec) => ({ value: { command: spec.name } }))
-  on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  projectHost(on)
   on('session.id', () => ({ value: 'fixture-conversation' }))
-  on('session.cwd', () => ({ value: '/project' }))
-  on('session.root', () => ({ value: '/project' }))
   on('fs.read', () => ({ value: JSON.stringify(state) }))
   const result = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
   const token = '0123456789abcdef0123456789abcdef'
@@ -2675,12 +2554,7 @@ test('a wake the coordinator relays is given back unsent when its member is paus
 test('a member paused on its own budget is drawn paused at once, though its agent still runs', async ($, on) => {
   let roster = ROSTER
   demoPane(on, () => BOARD, () => roster)
-  on('agent.list', () => ({
-    value: [
-      { id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' },
-      { id: 'a2', description: '@verifier', type: 'swarm:verifier', status: 'completed' },
-    ] as never,
-  }))
+  on('agent.list', () => ({ value: [agent('a1', 'parser'), agent('a2', 'verifier', 'completed', 'verifier')] as never }))
   const clock = mock.clock(on)
   await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
   await clock.advance(2000)
@@ -2730,7 +2604,7 @@ test('a slow conversation does not open over a tab the person chose while it was
 test('a live step stored while a poll finds a newer post goes on to that post', async ($, on) => {
   let board = BOARD
   demoPane(on, () => board, () => ROSTER)
-  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' }] as never }))
+  on('agent.list', () => ({ value: [agent('a1', 'parser')] as never }))
   // Every live step the pane stores, the one to post 5 held until a poll has found post 6.
   const pulses: unknown[] = []
   const stored = gate()
@@ -2891,10 +2765,7 @@ test('a refusal is in the run\'s debug log with who, which tool and its first li
     if (e.argv[3] === 'event' && e.argv[4] === 'refused') refused.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, string>)
     return answer(board(e))
   })
-  on('agent.list', () => ({ value: [
-    { id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' },
-    { id: 'o1', description: '@old', type: 'swarm:worker', status: 'running' },
-  ] as never }))
+  on('agent.list', () => ({ value: [agent('a1', 'parser'), agent('o1', 'old')] as never }))
   on('agent.spawn', () => ({ model: 'sonnet', agentId: 'started' }))
   on('tool.call', () => ({ result: {} }))
   const clock = mock.clock(on)
@@ -2933,8 +2804,7 @@ test('a debug-log line with a field too long for the board is cut field by field
     if (e.argv[3] === 'event' && e.argv[4] === 'turn-end') details.push(e.argv[5] ?? '')
     return answer(board(e))
   })
-  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('a1', 'parser'))
   const clock = mock.clock(on)
   await settle(clock, $)
   // A sender's address is the envelope's, of any length. Cut as one string, the line was no JSON and the board
@@ -2967,7 +2837,7 @@ test('a poll while the run\'s compaction is under way says nothing more of it', 
 
 test('a long conversation is compacted before any member starts once each has its own brief on the board, and not on a shared one', async ($, on) => {
   // the seam post names @inv1 among others: it is no brief of its own
-  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [{ agent: 'coordinator', to: ['inv1'], text: '@inv1 @inv2 the seam', ask: false, brief: 'inv1,inv2' }]
+  const list: Draft[] = [{ agent: 'coordinator', to: ['inv1'], text: '@inv1 @inv2 the seam', ask: false, brief: 'inv1,inv2' }]
   const { usage, stages } = economyRun(on, () => list)
   on('session.compact', () => ({ messages: [{ role: 'user', text: 'The summary.', toolUses: [] }] as never }))
   const clock = mock.clock(on)
@@ -3039,123 +2909,86 @@ for (const works of [true, false]) test(`a compaction the session's own call can
     .toEqual([3, 1, { stage: 'not-owed', why: 'compaction failed in this session' }, 1])
 })
 
-test('an advisor on the member\'s own model is logged with the reason, and a step that consulted it leaves the conversation\'s size as it was', async ($, on) => {
-  const state = {
-    title: 'Demo swarm', usage: { tokens: {} as Record<string, number> },
-    members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 } },
-  }
-  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }), roster: () => JSON.stringify(state) })
+/** Member @parser (agent a1) of a run whose host names ADVISOR as the advisor's model and reports USAGE for the member:
+ *  `step` runs one of its model steps, on `now.model`, with an advisor call in it while `now.consulted`. */
+const consulting = ($: Engine, on: On, usage?: readonly Record<string, unknown>[]) => {
+  const { answer, board } = owning(on, {
+    board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }),
+    roster: () => JSON.stringify({
+      title: 'Demo swarm', usage: { tokens: {} },
+      members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 } },
+    }),
+  })
+  const now = { advisor: 'opus', model: 'claude-opus-5-6', consulted: false, read: 0 }
   const advisorLines: Record<string, unknown>[] = []
-  const stepDetails: string[] = []
+  const details: string[] = []
   on('process.run', (_, e) => {
     if (e.argv[3] === 'event' && e.argv[4] === 'advisor') advisorLines.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
-    if (e.argv[3] === 'account' && !String(e.argv[7]).startsWith('advisor:')) stepDetails.push(String(e.argv[7]))
-    return e.argv[3] === 'account' ? answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false })) : answer(board(e))
+    if (e.argv[3] !== 'account') return answer(board(e))
+    details.push(String(e.argv[7]))
+
+    return answer(JSON.stringify({ title: 'Demo swarm', total: 0, budget: 0, paused: false }))
   })
-  let advisorModel = 'opus'
-  on('settings.read', () => ({ value: { advisorModel } }))
-  on('agent.list', () => ({ value: [{
-    id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running',
-    usage: [{ model: 'claude-opus-5-6', input_tokens: 100, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }],
-  }] as never }))
-  on('tool.call', () => ({ result: {} }))
-  let consulted = false
-  let read = 60_000
+  on('settings.read', () => ({ value: { advisorModel: now.advisor } }))
+  idleHost(on, { ...agent('a1', 'parser'), ...(usage && { usage }) })
   on('turn.step', async function* (_, e) {
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
-      serverToolUses: consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [],
-      usage: { model: 'claude-opus-5-6', input_tokens: 4, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: read } } as never
+      serverToolUses: now.consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [], usage: spent(now.model, 4, now.read) } as never
   })
   const clock = mock.clock(on)
-  const step = async (index: number) => {
-    for await (const _ of $.turn.step({ turnId: 'member-turn', index, model: 'claude-opus-5-6', messageCount: 1, agentId: 'a1' })) { /* no chunks */ }
+  const step = async (index: number): Promise<void> => {
+    for await (const _ of $.turn.step({ turnId: 'member-turn', index, model: now.model, messageCount: 1, agentId: 'a1' })) { /* no chunks */ }
     await clock.advance(1)
   }
+
+  return { now, advisorLines, details, clock, step }
+}
+const spent = (model: string, input: number, read = 0) =>
+  ({ model, input_tokens: input, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: read })
+const SAME_MODEL = { member: 'parser', model: 'claude-opus-5-6', seconds: 1, reason: 'same model as the member' }
+
+test('an advisor on the member\'s own model is logged with the reason, and a step that consulted it leaves the conversation\'s size as it was', async ($, on) => {
+  const { now, advisorLines, details, clock, step } = consulting($, on, [spent('claude-opus-5-6', 100)])
+  now.read = 60_000
   await settle(clock, $)
   await step(0)
   // Seen live: an Opus member's 41-second Opus advisor call was logged with no charge and no word of why; its step read
   // 121k where the steps around it read 58k and 62k, the advisor's reading in it.
-  consulted = true
-  read = 121_000
+  now.consulted = true
+  now.read = 121_000
   await step(1)
-  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-6', seconds: 1, reason: 'same model as the member' }])
-  expect(stepDetails.map(detail => detail.split(',').at(-1))).toEqual(['60004', '60004'])
+  expect(advisorLines).toEqual([SAME_MODEL])
+  expect(details.filter(one => !one.startsWith('advisor:')).map(one => one.split(',').at(-1))).toEqual(['60004', '60004'])
   // an advisor of another family is read off the agent's own usage, and says nothing of the kind
-  advisorModel = 'sonnet'
+  now.advisor = 'sonnet'
   await step(2)
   expect(advisorLines.at(-1)).toEqual({ member: 'parser', model: 'claude-sonnet-5-6', seconds: 1 })
 })
 
 test('CR4899284427: identical ids say the same-model limitation even when the host reported no usage at all', async ($, on) => {
-  const state = {
-    title: 'Demo swarm', usage: { tokens: {} as Record<string, number> },
-    members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a1', last_read_seq: 1 } },
-  }
-  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }), roster: () => JSON.stringify(state) })
-  const advisorLines: Record<string, unknown>[] = []
-  on('process.run', (_, e) => {
-    if (e.argv[3] === 'event' && e.argv[4] === 'advisor') advisorLines.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
-    return e.argv[3] === 'account' ? answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false })) : answer(board(e))
-  })
-  on('settings.read', () => ({ value: { advisorModel: 'opus' } }))
   // A host older than 2.1.334 reports no per-agent usage: the same model id on both sides is still the reason no
   // program can separate the advisor's tokens, which an upgrade cannot change.
-  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
-  let consulted = false
-  let ownModel = 'claude-opus-5-6'
-  on('turn.step', async function* (_, e) {
-    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
-      serverToolUses: consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [],
-      usage: { model: ownModel, input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
-  })
-  const clock = mock.clock(on)
-  const step = async (index: number, model: string) => {
-    ownModel = model
-    for await (const _ of $.turn.step({ turnId: 'member-turn', index, model, messageCount: 1, agentId: 'a1' })) { /* no chunks */ }
-    await clock.advance(1)
-  }
+  const { now, advisorLines, clock, step } = consulting($, on)
   await settle(clock, $)
-  await step(0, 'claude-opus-5-6')
-  consulted = true
-  await step(1, 'claude-opus-5-6')
-  expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-6', seconds: 1, reason: 'same model as the member' }])
+  await step(0)
+  now.consulted = true
+  await step(1)
+  expect(advisorLines).toEqual([SAME_MODEL])
   // Resumed on another model, the advisor's earlier id is still one the member ran on: the host keeps one entry for
   // both, and nothing an upgrade does can split it, so the same-model reason stands there too.
-  await step(2, 'claude-sonnet-5-6')
-  expect(advisorLines.at(-1)).toEqual({ member: 'parser', model: 'claude-opus-5-6', seconds: 1, reason: 'same model as the member' })
+  now.model = 'claude-sonnet-5-6'
+  await step(2)
+  expect(advisorLines).toEqual([SAME_MODEL, SAME_MODEL])
 })
 
 // A host with no per-agent usage and an advisor on a model the member never ran: nothing of the call can be read, and
 // the reason is the host's own, which an upgrade does fix.
 test('an advisor on a model the member never ran keeps the host\'s reason when it reported no usage', async ($, on) => {
-  const state = {
-    title: 'Demo swarm', usage: { tokens: {} as Record<string, number> },
-    members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a8', last_read_seq: 1 } },
-  }
-  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }), roster: () => JSON.stringify(state) })
-  const advisorLines: Record<string, unknown>[] = []
-  on('process.run', (_, e) => {
-    if (e.argv[3] === 'event' && e.argv[4] === 'advisor') advisorLines.push(JSON.parse(e.argv[5] ?? '{}') as Record<string, unknown>)
-    return e.argv[3] === 'account' ? answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false })) : answer(board(e))
-  })
-  on('settings.read', () => ({ value: { advisorModel: 'opus' } }))
-  on('agent.list', () => ({ value: [{ id: 'a8', description: '@parser', type: 'swarm:worker', status: 'running' }] as never }))
-  on('tool.call', () => ({ result: {} }))
-  let consulted = false
-  on('turn.step', async function* (_, e) {
-    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
-      serverToolUses: consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [],
-      usage: { model: 'claude-sonnet-5-6', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
-  })
-  const clock = mock.clock(on)
-  const step = async (index: number) => {
-    for await (const _ of $.turn.step({ turnId: 'sonnet-turn', index, model: 'claude-sonnet-5-6', messageCount: 1, agentId: 'a8' })) { /* no chunks */ }
-    await clock.advance(1)
-  }
+  const { now, advisorLines, clock, step } = consulting($, on)
+  now.model = 'claude-sonnet-5-6'
   await settle(clock, $)
   await step(0)
-  consulted = true
+  now.consulted = true
   await step(1)
   expect(advisorLines).toEqual([{ member: 'parser', model: 'claude-opus-5-6', seconds: 1, usage: 'not reported', reason: 'host reported none' }])
 })
@@ -3163,45 +2996,15 @@ test('an advisor on a model the member never ran keeps the host\'s reason when i
 // Seen live: a member resumed on another model keeps its earlier id's usage entry, and an advisor of that family charged
 // those member tokens a second time under the new model.
 test('an advisor is not charged the member\'s own tokens from a model id it has since left', async ($, on) => {
-  const state = {
-    title: 'Demo swarm', usage: { tokens: {} as Record<string, number> },
-    members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, parser: { role: 'worker', id: 'a9', last_read_seq: 1 } },
-  }
-  const { answer, board } = owning(on, { board: () => posts({ agent: 'coordinator', to: ['parser'], text: '@parser BRIEF' }), roster: () => JSON.stringify(state) })
-  const advisorDetails: string[] = []
-  on('process.run', (_, e) => {
-    if (e.argv[3] === 'account' && String(e.argv[7]).startsWith('advisor:')) advisorDetails.push(String(e.argv[7]))
-    return e.argv[3] === 'account' ? answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false })) : answer(board(e))
-  })
-  on('settings.read', () => ({ value: { advisorModel: 'opus' } }))
   // The member's own 900 is under the id it left; the advisor's 40 is under another id of that family.
-  on('agent.list', () => ({ value: [{
-    id: 'a9', description: '@parser', type: 'swarm:worker', status: 'running',
-    usage: [
-      { model: 'claude-opus-5-6', input_tokens: 900, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
-      { model: 'claude-opus-5-4', input_tokens: 40, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
-    ],
-  }] as never }))
-  on('tool.call', () => ({ result: {} }))
-  let ownModel = 'claude-opus-5-6'
-  let consulted = false
-  on('turn.step', async function* (_, e) {
-    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
-      serverToolUses: consulted ? [{ name: 'advisor', startedAt: 0, endedAt: 1000 }] : [],
-      usage: { model: ownModel, input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } as never
-  })
-  const clock = mock.clock(on)
-  const step = async (index: number, model: string) => {
-    ownModel = model
-    for await (const _ of $.turn.step({ turnId: 'moved-turn', index, model, messageCount: 1, agentId: 'a9' })) { /* no chunks */ }
-    await clock.advance(1)
-  }
+  const { now, details, clock, step } = consulting($, on, [spent('claude-opus-5-6', 900), spent('claude-opus-5-4', 40)])
   await settle(clock, $)
-  await step(0, 'claude-opus-5-6')
+  await step(0)
   // resumed on another model, it consults the Opus advisor: only that other id's 40 can be the advisor's
-  consulted = true
-  await step(1, 'claude-sonnet-5-6')
-  expect(advisorDetails).toEqual(['advisor:40,0,0,0'])
+  now.consulted = true
+  now.model = 'claude-sonnet-5-6'
+  await step(1)
+  expect(details.filter(one => one.startsWith('advisor:'))).toEqual(['advisor:40,0,0,0'])
 })
 
 test('a turn\'s end charge names the model the host reported, and its retry names it again', async ($, on) => {
@@ -3220,8 +3023,7 @@ test('a turn\'s end charge names the model the host reported, and its retry name
     endModels.push(String(e.argv[8] ?? ''))
     return answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false }))
   })
-  on('tool.call', () => ({ result: {} }))
-  on('agent.list', () => ({ value: [] as never }))
+  idleHost(on)
   const clock = mock.clock(on)
   await settle(clock, $)
   const usage = (model: string, input_tokens: number) => ({ model, input_tokens, output_tokens: 3, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 })
@@ -3249,8 +3051,7 @@ test('a step charge the board lost is settled under the model its first try name
     settled.push(String(e.argv[8] ?? ''))  // no model: the call carries no such argument, which the board reads as none
     return answer(JSON.stringify({ title: state.title, total: 0, budget: 0, paused: false }))
   })
-  on('tool.call', () => ({ result: {} }))
-  on('agent.list', () => ({ value: [] as never }))
+  idleHost(on)
   let ownModel = 'claude-opus-5-6'
   on('turn.step', async function* (_, e) {
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const,
@@ -3311,10 +3112,7 @@ test('a member woken for its mentions, a dropped hand-back, a rate-limit window 
     if (e.argv[3] === 'claim') return answer(claims++ ? '' : 'a'.repeat(32))
     return answer(e.argv[3] === 'attention' ? JSON.stringify({ items: [], members: {} }) : stdout)
   })
-  on('agent.list', () => ({ value: [
-    { id: 'a1', description: '@parser', type: 'swarm:worker', status: 'completed' },
-    { id: 'a2', description: '@lexer', type: 'swarm:worker', status: 'running' },
-  ] as never }))
+  on('agent.list', () => ({ value: [agent('a1', 'parser', 'completed'), agent('a2', 'lexer')] as never }))
   on('session.send', () => ({ isDelivered: true }))
   let claims = 0
   on('session.measure', (_, e) => ({ changed: e.changed }))
@@ -3481,7 +3279,7 @@ test('a wake carries the unread posts and marks them read once its prompt is tak
     inv1: { role: 'worker', profile: 'investigator', id: 'inv1-1', last_read_seq: 1 },
     inv2: { role: 'worker', profile: 'investigator', id: 'inv2-1', last_read_seq: 1 },
   } }
-  const list: ({ agent: string; to: string[]; text: string } & Record<string, unknown>)[] = [{ agent: 'coordinator', to: ['inv1', 'inv2'], text: '@inv1 @inv2 BRIEF' }]
+  const list: Draft[] = [{ agent: 'coordinator', to: ['inv1', 'inv2'], text: '@inv1 @inv2 BRIEF' }]
   // peeks, prompts and marks in the order they happened
   const order: string[] = []
   const { seen, answer, board } = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state), submit: () => {
@@ -3503,14 +3301,9 @@ test('a wake carries the unread posts and marks them read once its prompt is tak
     if (e.argv.some(arg => arg.startsWith('--through='))) order.push(e.argv.slice(3).join(' '))
     return answer(stdout)
   })
-  on('agent.list', () => ({ value: [
-    { id: 'inv1-1', description: '@inv1', type: 'swarm:investigator', status: 'completed' },
-    { id: 'inv2-1', description: '@inv2', type: 'swarm:investigator', status: 'running' },
-  ] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('inv1-1', 'inv1', 'completed', 'investigator'), agent('inv2-1', 'inv2', 'running', 'investigator'))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'c0', reason: 'answer' })
   list.push({ agent: 'inv1', to: ['coordinator'], text: 'which parser file?', ask: true })
   const notices = () => seen.prompts.filter(prompt => prompt.includes('Unread board mentions'))
@@ -3748,7 +3541,7 @@ test('a sync is work: closing words after a report and a sync are heard, and a t
 test('a READY whose file list the host cut short shows no diff as if whole, and says the list is incomplete', async ($, on) => {
   const sha = 'c'.repeat(40)
   const base = 'b'.repeat(40)
-  const lines = `${JSON.stringify({ seq: 1, agent: 'alice', to: ['coordinator'], text: `READY ${sha}\nParser done.`, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha, base })}\n`
+  const lines = `${JSON.stringify({ seq: 1, agent: 'alice', to: ['coordinator'], text: `READY ${sha}\nParser done.`, ask: false, time: '2026-11-16T14:04:22+0100', kind: 'ready', revision: sha, base })}\n`
   const state = { title: 'Team', members: { coordinator: { role: 'coordinator', last_read_seq: 1 }, alice: { role: 'worker', id: 'alice-1', last_read_seq: 1 } } }
   const { seen, answer, board } = owning(on, { board: () => lines, roster: () => JSON.stringify(state) })
   const git: string[] = []
@@ -3758,11 +3551,9 @@ test('a READY whose file list the host cut short shows no diff as if whole, and 
     if (e.argv.includes('--name-only')) return { value: { exitCode: 0, stdout: 'piece.txt\0', stderr: '', isStdoutTruncated: true, isStderrTruncated: false } }
     return answer('commit cccc\n piece.txt | 1 +\n')
   })
-  on('agent.list', () => ({ value: [] }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on)
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'diff-1' })
@@ -3795,11 +3586,9 @@ test('a raise button pressed again while its board calls run adds nothing; press
     if (action === 'limit' && asked !== undefined) state.limits.budget = String(Number(state.limits.budget) + Number(asked.slice(1)))
     return answer(action === 'attention' ? JSON.stringify(report) : stdout)
   })
-  on('agent.list', () => ({ value: [{ id: 'a1', description: '@parser', type: 'swarm:worker', status: 'idle' }] as never }))
-  on('tool.call', () => ({ result: {} }))
+  idleHost(on, agent('a1', 'parser', 'idle'))
   const clock = mock.clock(on)
-  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
-  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await drives($)
   await clock.advance(2000)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'tab-attention' })

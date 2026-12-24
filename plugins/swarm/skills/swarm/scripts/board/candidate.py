@@ -1,17 +1,18 @@
 """The candidate on the table and each member's gate, as the files say they stand. Starts and stops nothing."""
+import contextlib
 import json
 import os
 import re
 import sys
 import time
 
-from common import atomic_write
+from common import atomic_write, git
 
 from .commits import changed_files
 from .journal import COORDINATOR, VERIFICATION_FILE, lock_held
 from .posts import readiness
 from .roster import detached, gate_on, has_pending_milestones, held, landed_commit, planned
-from .text import relative_word
+from .text import relative_word, shown
 
 GATE_FLAG = "--gate="
 
@@ -104,10 +105,10 @@ def resting(d: "str | None", state: dict, posts: "list[dict]") -> bool:
     return all(post.get("approval") or post.get("milestone") for post in posts if post["seq"] > through)
 
 
-def ready_to_accept(d, posts, members, table=None):
+def ready_to_accept(d, posts, table=None):
     """The candidate id on verification.json (TABLE, when the caller already read it) if it is ready to accept right
     now, else None. A pass recorded by `verify.py test` is not yet one to act on: `accept` takes the verifier's VERIFIED
-    post beside it, so POSTS (and MEMBERS, to read an older post's author) must show one. `verify.py`'s own `files_pass`
+    post beside it, so POSTS must show one. `verify.py`'s own `files_pass`
     and `verdict_cutoff` answer that here, so the accept the report recommends is the one the command will take."""
     table = table_of(d) if table is None else table
     if not table or table.get("accepted") or table.get("partial") or not table.get("verified_by"):
@@ -119,8 +120,8 @@ def ready_to_accept(d, posts, members, table=None):
     if not isinstance(cand, str) or stale_pass(d, table) is not None:
         return None
     import verify  # late, as this module takes verify: one matcher for the post an accept takes
-    cutoff = verify.verdict_cutoff({"members": members}, posts, table)
-    if not any(post["seq"] > cutoff and verify.files_pass(post, members, table["verified_by"], table) for post in posts):
+    cutoff = verify.verdict_cutoff(posts, table)
+    if not any(post["seq"] > cutoff and verify.files_pass(post, table["verified_by"], table) for post in posts):
         return None
     return cand
 
@@ -197,6 +198,10 @@ def gate_item(d, state, posts):
     return None
 
 
+TURN_FILES = ".turn-files.json"  # {"at_ns", "names"}: `note_turn_files`' record of the last writer's turn end
+TURN_FILES_TIMEOUT = 10  # seconds for each of its Git calls
+
+
 def table_of(d):
     """verification.json of run D as a dict, or None."""
     try:
@@ -205,6 +210,22 @@ def table_of(d):
     except (OSError, ValueError):
         return None
     return table if isinstance(table, dict) else None
+
+
+def note_turn_files(d: str, at_ns: int) -> None:
+    """A writer's turn ended at AT_NS while the checks of run D's shared candidate run: record the checkout's untracked
+    files, but the output an earlier check is known to have written: these checks may write it anew. One named there may
+    be the writer's, whatever its times say later (`verify.check_output_of`). A listing Git fails leaves the record of an earlier end, which verify reads as none for this one."""
+    table = table_of(d)
+    if not table or table.get("mode") != "shared" or (check_of(table) or {}).get("state") != "running":
+        return
+    import verify  # late
+    with contextlib.suppress(OSError, ValueError):
+        root = os.fsdecode(git(table["path"], "rev-parse", "--show-toplevel", timeout=TURN_FILES_TIMEOUT) or b"").rstrip("\n")
+        listed = git(root, "ls-files", "-z", "--others", "--exclude-standard", timeout=TURN_FILES_TIMEOUT) or b""
+        found = {name for name in listed.split(b"\0") if name}
+        names = sorted(map(os.fsdecode, found - verify.set_aside(root, sorted(found))))
+        atomic_write(os.path.join(d, TURN_FILES), json.dumps({"at_ns": at_ns, "names": names}))
 
 
 def check_of(table):
@@ -420,6 +441,27 @@ def check_view(d, state):
     return {"candidate": table.get("candidate"), **view, "class": failing_class(check)}
 
 
+def paths_said(found):
+    """The paths a check's record names (`verify.capped`), and how many more there are."""
+    more = found["count"] - len(found["paths"])
+    return ", ".join(map(shown, found["paths"])) + (" and %d more" % more if more > 0 else "")
+
+
+def tree_note(check):
+    """What CHECK's record says of the files beside the results, a line each, "" for nothing: the paths a `dirty`
+    candidate differs in, and the files its checks wrote that were set aside."""
+    lines, changed, output = [], check.get("changed"), check.get("output")
+    if changed and check.get("reason") == "dirty":
+        said = "Differs from the candidate as prepared (%d): %s" % (changed["count"], paths_said(changed)) \
+            if changed["count"] else "The candidate could not be matched with the files as they are"
+        lines.append(said + (". Why: %s." % changed["why"] if changed.get("why") else "."))
+    if output:
+        lines.append("The checks wrote new files here (%d): %s. They were left out of the candidate, and neither its commit "
+                     "nor a later candidate takes them. A member whose work one of them is runs `git add` on it and "
+                     "reports READY." % (output["count"], paths_said(output)))
+    return "".join("\n" + line for line in lines)
+
+
 def checks_item(d, state):
     """attention's `checks` item: checks that ended with no result to judge, or that no waiter runs."""
     table = None if d is None or state.get("closed") else table_of(d)
@@ -432,8 +474,8 @@ def checks_item(d, state):
         # As the post of the outcome: `checks` is refused for `dirty`, whose files changed since it was prepared.
         again = ("Run dispatch to prepare it anew from the files as they are now" if check.get("reason") == "dirty"
                  else "Run checks to run them again")
-        text = "The checks of candidate %s ended %s (%s): not a rejection of anyone's work. %s" % (
-            name, now, check.get("reason"), again)
+        text = "The checks of candidate %s ended %s (%s): not a rejection of anyone's work. %s%s" % (
+            name, now, check.get("reason"), again, tree_note(check))
     elif now in LIVE_CHECK and isinstance(queued, (int, float)) and time.time() - queued > QUEUED_STALE_S and not checks_running(d):
         text = ("The checks of candidate %s are %s, but nothing is running them. A board command such as read coordinator "
                 "tries to start them again; if this item stays, tell the user the checks cannot start" % (name, now))
@@ -491,7 +533,7 @@ def stale_pass(d, candidate, closed=False):
     if closed:
         return candidate.get("stale")
     import verify  # late: verify.py imports this module
-    if (retired := verifier_gone(d, candidate)):
+    if (retired := verifier_gone(candidate)):
         return retired
     try:
         verify.check_current(verify.Path(d), candidate)
@@ -500,12 +542,12 @@ def stale_pass(d, candidate, closed=False):
     return None
 
 
-def verifier_gone(d, candidate):
+def verifier_gone(candidate):
     """Why CANDIDATE's pass no longer holds when the verifier that gave it has left, or None: `accept` takes a pass
     only from a verifier active when it gave it (verify.pass_holds), so neither does anything that judges one here."""
     import verify  # late: verify.py imports this module
     by = candidate.get("verified_by")
-    if not by or verify.pass_holds(d, candidate):
+    if not by or verify.pass_holds(candidate):
         return None
     return "@%s, who passed it, is no longer an active verifier, so `accept` takes no pass of its" % by.lstrip("@")
 
@@ -518,7 +560,7 @@ def recent_stale_pass(d, candidate, count):
     while the candidate, its attempt and the number of posts are the same, since it reads every source file.
     shortcut: an edit no post reports shows up to STALE_CHECK_S late here; `accept` and a VERIFIED post always check
     anew. Upgrade to a stat-based fingerprint if that delay is ever felt."""
-    if (retired := verifier_gone(d, candidate)):  # a retirement adds no post, so the kept answer would not see it
+    if (retired := verifier_gone(candidate)):  # a retirement adds no post, so the kept answer would not see it
         return retired
     key, path = [candidate.get("candidate"), candidate.get("attempt"), count], os.path.join(d, ".stale-pass.json")
     try:

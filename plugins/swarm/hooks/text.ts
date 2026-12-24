@@ -146,18 +146,18 @@ export const mentions = (text: string) => new Set(
     // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B-_%5D%29%5B-_%5D%2B%24&flags=gm&testString=worker-_%0Aworker
     .flatMap(name => [name, name.replace(/(?<![-_])[-_]+$/, '')]),
 )
-// The board's QUESTION: a question mark that asks, in a run of them too ("sure??"), and none of `a ?? b`, `a?.b`,
+// A question mark that asks, in a run of them too ("sure??"), and none of `a ?? b`, `a?.b`,
 // `name?: type` or `c ? a : b`.
 const QUESTION_MARK = /(?<![ \t]\?)(?:(?<![ \t])\?|\?(?![ \t][^\n?]*[ \t]:))(?!\?|\.?\w|:)/
-// The board's OPTIONAL: an optional type named in prose ("inferred String? because") asks nothing. Only before a
+// An optional type named in prose ("inferred String? because") asks nothing. Only before a
 // word that carries a statement on: "may I edit ListView? it is outside my paths" still asks.
 const OPTIONAL = /(?<![@A-Za-z0-9_])[A-Z][A-Z0-9_]*[a-z][A-Za-z0-9_]*\?(?=[ \t]+(?:because|since|so|and|but|as|is|was|are|were|in|at|on|by|for|from|to|with|not|nil|null|none)(?![A-Za-z0-9_])|[ \t]+or[ \t]+(?:nil|null|none)(?![A-Za-z0-9_])|[ \t]*(?:[,;\]>=]|->))/g
-// The board's INTERROGATIVE: a clause, past its leading blanks and mentions, opened by a word that asks. In one,
+// A clause, past its leading blanks and mentions, opened by a word that asks. In one,
 // "May I edit ListView? and its tests too." is a question, so its optional type is not masked. Each name and
 // separator run ends where its class does, so a failed word backtracks into nothing: `@xmay` is one mention.
 const INTERROGATIVE = /[ \t]*(?![ \t])(?:@[A-Za-z0-9_-]+(?![A-Za-z0-9_-])[ \t,:]*(?![ \t,:]))*(?:may|can|could|should|shall|will|would|do|does|did|is|are|was|were|has|have|had|which|what|who|whom|whose|where|when|why|how)(?![A-Za-z0-9_])/iy
 export const hasQuestion = (text: string) => {
-  // A question quoted whole on one line is somebody else's, told as part of a report: it asks nothing (board.py SPOKEN).
+  // A question quoted whole on one line is somebody else's, told as part of a report: it asks nothing.
   // Whole spans are taken in order, so a closing quote never opens the next one.
   const plain = unquoted(text).replace(/"[^"\n]*"/g, span => span.includes('?') ? ' ' : span)
   // The clause starts after the last stop before the type. Each stretch is searched once, and a
@@ -166,7 +166,7 @@ export const hasQuestion = (text: string) => {
   let start = 0
   const masked = plain.replace(OPTIONAL, (found: string, at: number) => {
     for (let i = at - 1; i >= scanned; i--) {
-      // The board's clause stop: a `?` or a newline always; `.`, `!`, `;` and `:` only before a space, a tab or a
+      // A clause's stop: a `?` or a newline always; `.`, `!`, `;` and `:` only before a space, a tab or a
       // newline, so not inside `src/a.ts`.
       if (plain[i] === '?' || plain[i] === '\n' || ('.!;:'.includes(plain[i]!) && ' \t\n'.includes(plain[i + 1]!))) {
         start = i + 1
@@ -209,24 +209,15 @@ true satisfies [Cause] extends [(typeof CAUSE_LIST)[number]] ? true : never
 export const CAUSES = Object.freeze(CAUSE_LIST)
 const BRIEF = 'BRIEF'
 
-/**
- * The members a post briefs, comma-joined, '' for none. A post of 0.4.12 on (it has `ask`) by its `brief` field (one name
- * is that member's own brief, several a shared one), or a 0.4.12 post by the `addressed` list it persisted; an older one
- * by its BRIEF heading, addressed to the first @mention of that line, as board.py's briefed reads it. Legacy wording read
- * on purpose (tests/parity.json `brief`).
- */
-export function briefOf(post: Pick<Post, 'text' | 'ask' | 'brief' | 'addressed'>): string {
-  if (post.ask !== undefined) return post.brief !== undefined ? post.brief.split(',').filter(Boolean).join(',') : (post.addressed ?? []).join(',')
-  const head = post.text.split('\n', 1)[0] ?? ''
-  if (kindOf(head)?.label !== BRIEF) return ''
-  return [...head.matchAll(MENTION)][0]?.[1]?.toLowerCase() ?? ''
+/** The members a post briefs by its `brief` field, comma-joined, '' for none: one name is that member's own brief, several a shared one (tests/parity.json `brief`). */
+export function briefOf(post: Pick<Post, 'brief'>): string {
+  return (post.brief ?? '').split(',').filter(Boolean).join(',')
 }
 
-/** A post's chip as its first line labels it, save that only the board's fields (`brief`, or 0.4.12's `addressed`) make a post of 0.4.12 on a brief. */
-export function headingOf(post: Pick<Post, 'text' | 'ask' | 'brief' | 'addressed'>): ReturnType<typeof kindOf> {
+/** A post's chip as its first line labels it, save that only the board's `brief` field makes a brief. */
+export function headingOf(post: Pick<Post, 'text' | 'brief'>): ReturnType<typeof kindOf> {
+  if (post.brief) return kindOf(BRIEF)
   const kind = kindOf(post.text)
-  if (post.ask === undefined) return kind
-  if (post.brief || post.addressed?.length) return kindOf(BRIEF)
   return kind?.label === BRIEF ? undefined : kind
 }
 

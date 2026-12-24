@@ -115,7 +115,7 @@ async function inspectBash($: EngineInterface, command: string, cwd: string, che
   if (isOverlong(command)) return true
   const directoryAfter = (current: string | undefined, path?: string) => {
     // A path the shell expands (`$PWD`, `~`, a glob) leads where this cannot tell: it may be the checkout.
-    if (path === undefined || path === '_' || /[$`~*?[{]/.test(path)) return undefined
+    if (path === undefined || path === '_' || UNRESOLVED_PATH.test(path)) return undefined
     if (!path || path === '.' || path === './') return current
     if (path.startsWith('/')) return normalizePath(path)
     return current && normalizePath(`${current}/${path}`)
@@ -1312,11 +1312,9 @@ function globNames(word: string, file: string): boolean {
 const PWD_REF = /\$\{PWD\}|\$PWD(?![A-Za-z0-9_])/g
 // A `$PWD` part on its own, in either spelling: the one expansion a session can supply, so never what a refusal names.
 const PWD_PART = /^(?:\$\{PWD\}|\$PWD)$/
-// A part of a run folder no reading fills in: a variable, a substitution, a glob, or `~`'s home folder.
+// What no reading fills in where a run folder is typed: a variable, a substitution or backquote, a glob, or `~`'s home
+// folder.
 const UNREADABLE_PART = /[$`*?[\]~]/
-// What the shell expands where a run folder is typed: a variable or substitution outside single quotes, a backquote, an
-// unquoted glob or brace, or a `~` opening the word.
-const EXPANDS = /[$`*?[\]~]/
 // A command that rebinds the shell's own folder before `$PWD` is read: an assignment to it anywhere, or a builtin that
 // sets or unsets it. Over-read on a quoted or inert word, which is the safe way to be wrong.
 const PWD_REBINDS = /(?:^|[\s;&|(])PWD=|(?:^|[\s;&|(])(?:export|unset|readonly|declare|typeset|local)\s+(?:-\S+\s+)*PWD\b/
@@ -1367,15 +1365,13 @@ function shellSyntax(typed: string): string {
   }
   return out
 }
-// A `$PWD`-shaped word in a run folder as typed, for counting the ones beside those the shell expands.
-const ANY_PWD = /\$\{PWD\}|\$PWD(?![A-Za-z0-9_])/g
 /**
  * Whether any `$PWD` a word TYPED names stays literal: inside single quotes, or escaped, the shell leaves it as text,
  * and the folder is then one named `$PWD` rather than the session's own folder. Where that is so the word is refused:
  * filling it in would authorize a path the shell never opens.
  */
 function literalPwd(typed: string): boolean {
-  return (typed.match(ANY_PWD)?.length ?? 0) > (shellSyntax(typed).match(PWD_REF)?.length ?? 0)
+  return (typed.match(PWD_REF)?.length ?? 0) > (shellSyntax(typed).match(PWD_REF)?.length ?? 0)
 }
 /**
  * The first thing a run folder TYPED names that the shell expands, or undefined when every part of it is literal. The
@@ -1384,7 +1380,7 @@ function literalPwd(typed: string): boolean {
  * by the caller, which alone knows the session's own folder.
  */
 function unreadableTyped(typed: string): string | undefined {
-  return shellSyntax(typed).replaceAll(PWD_REF, '').match(EXPANDS)?.[0]
+  return shellSyntax(typed).replaceAll(PWD_REF, '').match(UNREADABLE_PART)?.[0]
 }
 
 /**
@@ -1497,7 +1493,7 @@ function unreadableTyped(typed: string): string | undefined {
     const verify = launches(words, 'verify.py', command)
     if (!verify) continue
     const cleanWords = withoutRedirects(words).words
-    const at = cleanWords.findIndex(word => /(?:^|\/)verify\.py$/.test(word))
+    const at = cleanWords.findIndex(word => VERIFY_PY.test(word))
     // Run some other way (python -c, a module, a program from its input), its words are not the ones it gets.
     if (verify === 'other' || at < 0) return unread('verify')
     const verifyDir = cleanWords[at + 1]
@@ -1846,9 +1842,6 @@ const TMPDIR_HEAD = /^(?:\$TMPDIR|\$\{TMPDIR\})(?=[/"']|$)/
 // Everything up to the last "/": "/usr/bin/rm" → "rm", "a/b/" → ""; "rm" is unchanged.
 // https://regex101.com/?flavor=javascript&regex=%5E.%2A%5C%2F&flags=gm&testString=%2Fusr%2Fbin%2Frm%0Aa%2Fb%2F%0Arm
 const LEADING_FOLDERS = /^.*\//
-// A character the shell expands, so the word is no literal path. Matches "$HOME/x", "~/x", "*.ts", "a{b,c}"; rejects "src/a.ts".
-// https://regex101.com/?flavor=javascript&regex=%5B%24%60~%2A%3F%5B%7B%5D&flags=gm&testString=%24HOME%2Fx%0A~%2Fx%0A%2A.ts%0Aa%7Bb%2Cc%7D%0Asrc%2Fa.ts
-const SHELL_EXPANSION = /[$`~*?[{]/
 // The operator of a redirection that writes, with the blanks after it: ">", "2>>", "&>", ">&", ">|"; rejects "<" and "a>".
 // https://regex101.com/?flavor=javascript&regex=%5E%28%3F%3A%26%3E%3E%3F%7C%5Cd%2A%3E%26%7C%5Cd%2A%3E%3E%3F%5C%7C%3F%29%5Cs%2A&flags=gm&testString=%3E%20out.txt%0A2%3E%3Elog%0A%26%3Eall%0A%3E%26file%0A%3E%7Cx%0A%3Cin%0Aa%3Eb
 const REDIRECT_OPERATOR = /^(?:&>>?|\d*>&|\d*>>?\|?)\s*/
@@ -2177,7 +2170,7 @@ function literalWord(word: string, quotedTmpDir: boolean): { value: string; unre
     const ch = word[i]!
     const quoted = ch === QUOTED_CHAR ? word[++i] : undefined
     if (quoted !== undefined && QUOTED_LITERALS.includes(quoted)) value += quoted
-    else if (ch === QUOTED_CHAR || SHELL_EXPANSION.test(ch)) return { value, unreadable: true }
+    else if (ch === QUOTED_CHAR || UNRESOLVED_PATH.test(ch)) return { value, unreadable: true }
     else value += ch
   }
   return { value, unreadable: head > 0 && quotedTmpDir }
@@ -2239,7 +2232,7 @@ function bare(word: string, i: number): Fragment {
   const n = tmpDirLength(word, i)
   if (n) return { text: TEMP_DIR, next: i + n }
   const ch = word[i]!
-  return SHELL_EXPANSION.test(ch) ? { text: '', next: i + 1, unreadable: true } : { text: ch, next: i + 1 }
+  return UNRESOLVED_PATH.test(ch) ? { text: '', next: i + 1, unreadable: true } : { text: ch, next: i + 1 }
 }
 
 const QUOTED_FRAGMENTS: ReadonlyMap<string, ReadFragment> = new Map([["'", singleQuoted], ['"', doubleQuoted], ['\\', escaped]])

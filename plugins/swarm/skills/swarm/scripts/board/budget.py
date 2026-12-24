@@ -60,10 +60,7 @@ def envelope_note(state: dict) -> str:
 
 def budget_pause(state):
     """Whether the run's pause is its budget's, by the field that says why it paused."""
-    if "paused_by" in state:
-        return state["paused_by"] == "budget"
-    # Legacy: a pause set before 0.4.12 has no `paused_by`; its reason is the board's own `spent` text.
-    return str(state.get("paused", "")).startswith("token budget of ")
+    return state.get("paused_by") == "budget"
 
 
 def spent(budget):
@@ -214,8 +211,8 @@ def cold_wake(member, now):
     cache's TTL, so the whole context it holds is read again at full input price instead of out of the cache.
 
     It reads the member record and nothing else, which is what keeps a wake from depending on the run's debug log.
-    A roster from before 0.8.0 has no `last_step_at`, and a member that never stepped has no cache of its own to
-    lose: neither is a cold wake, so the rule never claims a re-read it cannot price.
+    A member that never stepped has no `last_step_at` and no cache of its own to lose: that is no cold wake, so the
+    rule never claims a re-read it cannot price.
     """
     last = epoch_second(member.get("last_step_at"))
     return last is not None and now - last > CACHE_TTL_SECONDS

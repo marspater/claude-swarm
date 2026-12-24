@@ -625,6 +625,9 @@ export function emblemStateOf(shown: Swarm): EmblemState {
   if (shown.attention.length > 0) return 'attention'
   if (shown.members.some(m => m.status === 'working')) return 'working'
   if (shown.members.some(m => m.status === 'coordinating')) return 'coordinating'
+  // Checks queued or running, or a READY gate open: the run works though no member does (roster.ts isChecking and
+  // isGating, read here off the same fields because roster.ts imports this module through graph.ts).
+  if (shown.check?.state === 'queued' || shown.check?.state === 'running' || shown.gates?.length) return 'working'
   return 'idle'
 }
 

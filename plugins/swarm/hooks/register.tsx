@@ -8,8 +8,8 @@ import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME,
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, acceptPolicy, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isWindingDown, ledger, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
-import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, kindOf, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
+import { CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, UNKNOWN_READ, acceptPolicy, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isPdf, isWindingDown, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type HolderSpot, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
 import { CoordinatorCard, HolderLine, LeaderCard, RETURN_TOASTS, holderOf as holderSpotOf, seenChange, type CoordinatorState as Standing, type LeadWait, type RunStage, type Seen } from './lead'
@@ -379,6 +379,8 @@ let coordinatorTurn: { turn: string; agentId: string | undefined; wake: string; 
 // The spend guards. `heldBy`: the context each member's last step read. `contextTold`: who was told of it, and at
 // which stage. `windingDown`: the run that passed WIND_DOWN of its budget, and `windTold` the members told so.
 const heldBy = new Map<string, number>()
+// The tokens of the reads each member was let make since the step `heldBy` measured: parallel reads arrive one by one.
+const readsBy = new Map<string, number>()
 // The rate-limit windows logged past RATE_LIMIT_NOTE percent, as `run folder, kind@resetsAt`, and the API failures logged: observed, never acted on.
 const RATE_LIMIT_NOTE = 90
 // The status a task notification carries: matches "<status>completed</status>"; rejects "<status>completed".
@@ -413,6 +415,7 @@ const postTold = new Set<string>()
 function forgetSpend(): void {
   postTold.clear()
   heldBy.clear()
+  readsBy.clear()
   coordinatorHeld = 0
   floor = undefined
   awaitingFloor = false
@@ -433,6 +436,9 @@ function windUp(dir: string, used: number, budget: number): void {
 let leadSeen: { dir: string; holder?: Seen<HolderSpot>; kind?: Seen<Standing['kind']>; held?: Seen<number | undefined> } = { dir: '' }
 // The return of a run to its leader that was toasted, by run, coordinators so far and reason: each is said once.
 let returnToasted = ''
+// The check run last said to be running, by its run and token, and how long the run before it took: said once each.
+let checksToasted = ''
+let checksTook: { dir: string; seconds: number } | undefined
 // The cache lifetime the run's log holds for each loop, by run folder and name: `stats` prices a loop's cache writes by it.
 const cacheLifetimes = new Map<string, string>()
 // What is left of a five-minute cache at most: a conversation's that has longer to run is kept an hour.
@@ -448,7 +454,7 @@ function noteCacheLifetime($: EngineInterface, dir: string, name: string, lifeti
 async function noteCacheLifetimes($: EngineInterface, dir: string, name: string, members: Roster, agents: AgentInfo[]): Promise<void> {
   Object.entries(members).forEach(([member, entry]) => noteCacheLifetime($, dir, member, findAgent(agents, entry.id)?.lastRequest?.cacheTtl))
   if (cacheLifetimes.has(`${dir}\n${name}`)) return
-  // Cast: Claude Code 2.1.330, which CI validates against, declares no `promptCache`. A host without it names no cache,
+  // Cast: a host as old as Claude Code 2.1.330 declares no `promptCache`. A host without it names no cache,
   // and no lifetime is logged for this conversation.
   const usage = await $.session.usage().catch(() => undefined)
   const cache = (usage as (typeof usage & { promptCache?: { isWarm?: boolean; expiresAt?: number } }) | undefined)?.promptCache
@@ -512,7 +518,44 @@ function capLanding(member: Roster[string], agentId: string): string {
   return ` Commit only what is consistent, with plain git add and git commit (a message without $, \`, *, ?, [, { or parentheses), then run git rev-parse HEAD and report with ready giving that full commit id (Bash \`ready <name> <id>\`, or the board tool's ready with commit=<id>) and uncovered listing the rest: \`ready HEAD\` is refused while edits are uncommitted. Uncommitted edits stay in your checkout${lostNote}.`
 }
 
-function contextCeiling(agentId: string, tool: string, command?: string): string | undefined {
+/** The most `$.fs.read` answers with. */
+const FS_READ_MAX = 4 * 1024 * 1024
+/** A Read's `limit` or `offset` as the lines it counts, or undefined for none. */
+const lineCount = (value: unknown): number | undefined => Number.isInteger(Number(value)) && Number(value) > 0 ? Number(value) : undefined
+/** The bytes a Read of PATH takes, SIZE long: the lines asked for, not the whole file. */
+async function readBytes($: EngineInterface, path: string, size: number, limit?: number, offset = 1): Promise<number> {
+  if (limit === undefined && offset === 1) return size
+  const lines = (await $.fs.read(path, { length: FS_READ_MAX })).split('\n')
+  const slice = lines.slice(offset - 1, limit === undefined ? undefined : offset - 1 + limit)
+  if (size <= FS_READ_MAX || slice.length === limit) return byteLength(slice.join('\n'))
+  // Lines past what the hooks can read: as long as those before them are on average.
+  return limit === undefined ? size : Math.min(size, limit * FS_READ_MAX / lines.length)
+}
+type ReadCall = { readonly tool: string; readonly file_path?: unknown; readonly limit?: unknown; readonly offset?: unknown; readonly pages?: unknown; readonly allow_large?: unknown }
+/** The tokens a Read is about to add to its member's context (0 for any other tool), and whether the file's size told them. */
+async function readEstimate($: EngineInterface, e: ReadCall): Promise<{ readonly adds: number; readonly isSized: boolean }> {
+  if (e.tool !== 'Read') return { adds: 0, isSized: true }
+  const path = String(e.file_path)
+  const media = mediaRead(path, e.pages)
+  if (media !== undefined) return { adds: media, isSized: true }
+  let bytes: number | undefined
+  try {
+    const { size } = await $.fs.stat(path)
+    bytes = await readBytes($, path, size, lineCount(e.limit), lineCount(e.offset))
+  } catch {
+    // Unknown, as a size the host leaves out is.
+  }
+  const tokens = readTokens(bytes)
+  // `allow_large` lifts the host's own cap on a read, so one of unknown size has no bound.
+  if (tokens === undefined) return { adds: e.allow_large ? Infinity : UNKNOWN_READ, isSized: false }
+  // The host returns at most UNKNOWN_READ tokens of text from one Read unless `allow_large` lifts that: a large file
+  // read whole is refused or cut there, so counting its full size would block the step's other reads for nothing.
+  return { adds: Math.min(e.allow_large ? Infinity : UNKNOWN_READ, tokens), isSized: true }
+}
+const READ_UNCHECKED = 'Swarm could not check whether this read fits in your context, so nothing was read. Try it once more; if it is refused again, report this sentence to the coordinator.'
+
+async function contextCeiling($: EngineInterface, agentId: string, e: ReadCall, command?: string): Promise<string | undefined> {
+  const { tool } = e
   if (tool === BOARD_TOOL) return undefined
   const found = memberOfAgent(agentId)
   if (!found) return undefined
@@ -520,10 +563,22 @@ function contextCeiling(agentId: string, tool: string, command?: string): string
   const kind = found[1].profile || found[1].role || 'worker'
   const stop = contextStop(kind, Number(policy?.context_cap) || undefined)
   if (stop === undefined) return undefined
+  const { adds, isSized } = await readEstimate($, e)
+  // Nothing below waits: of a step's parallel reads, each is judged with those let through before it.
   // The hooks' own measure, or after a restart the board's: a resumed member is stopped at its first call, not its second.
   const held = Math.max(heldBy.get(agentId) ?? 0, Number(found[1].held) || 0)
-  if (held < stop) return undefined
   const isVerifier = found[1].role === 'verifier'
+  if (held < stop) {
+    const reads = readsBy.get(agentId) ?? 0
+    if (adds && held + reads + adds > stop) {
+      const report = isVerifier ? 'give your verdict, saying in text what you did not reach' : 'report with ready, listing in uncovered what you did not reach'
+      const holds = `the ${compact(held + reads)} you hold with this step's other reads, past your stop of ${compact(stop)}`
+      if (!isSized) return `The size of this file could not be read, so nothing was read: it could take you from ${holds}. Check the path, or ${report}.`
+      return `This read does not fit, so nothing was read: it would add about ${compact(adds)} tokens to ${holds}. Read ${isPdf(String(e.file_path)) ? 'fewer pages with pages' : 'a slice with limit'}, or ${report}.`
+    }
+    if (adds) readsBy.set(agentId, reads + adds)
+    return undefined
+  }
   const isReadOnly = isVerifier || SPECIALISTS.includes(found[1].profile ?? '') || found[1].writes === '0'
   if (!isReadOnly && tool === 'Bash' && command !== undefined && capAllows(command, found[0], ownedRoster?.dir, segment => isSafeMemberBoardBash(segment, found[0], found[1]), capCwd(found[1], agentId))) {
     return undefined
@@ -989,6 +1044,19 @@ const NOTICE_HOLD_MS = 10_000
 // How long a notice the host dropped waits before it is submitted again: the session was stopped or refuses prompts, and
 // one the user stopped is theirs to restart. The marks `untell` restored make it owed until then.
 const DROP_RETRY_MS = 60_000
+
+const SECONDS_IN_MINUTE = 60
+/** SECONDS as the person reads a wait: `40 s` under a minute, else whole minutes rounded up. */
+const minutesOf = (seconds: number): string => seconds < SECONDS_IN_MINUTE ? `${Math.max(1, Math.round(seconds))} s` : `${Math.ceil(seconds / SECONDS_IN_MINUTE)} min`
+
+/** What the run in DIR still does, said after ENDED's held-back turn end so that it does not read as the run's end; '' when the pane's snapshot shows nothing. */
+async function goesOn($: EngineInterface, dir: string | undefined, ended: string): Promise<string> {
+  const shown = dir === undefined ? undefined : await read($, swarm).catch(() => undefined)
+  if (!shown || shown.dir !== dir || shown.isClosed) return ''
+  const working = shown.members.filter(member => member.role !== COORDINATOR && member.name !== ended && member.status === 'working').length
+  if (working) return ` The run goes on: ${working} still ${working === 1 ? 'works' : 'work'}.`
+  return isChecking(shown) || isGating(shown) ? ' The run goes on: its checks are running, and the coordinator is woken when they end.' : ''
+}
 // The newest post a dropped notice carried: its pause holds those posts, and a post newer than them is news to send.
 let noticeDroppedThrough = 0
 let noticeHold = 0
@@ -1714,6 +1782,11 @@ async function initNotes($: EngineInterface, dir?: string): Promise<string[]> {
   const link = cwd ? await $.fs.read(`${cwd}/.git`).catch(() => '') : ''
   if (/^gitdir:.*\/worktrees\//.test(link.trim())) {
     notes.push(`Swarm: This conversation runs in a Git worktree of its own (${cwd}). The app can refuse a member's file edits outside that folder, and a member started with isolation: "worktree" works outside it. Before you start a writer with worktree isolation, tell the user: either the writers share this folder with owners that do not overlap, or the run is started from a conversation on the main checkout.`)
+  }
+  // A new run gets a coordinator agent by default: the conversation that made it is told so here too, in case it made
+  // the run without reading how to lead one.
+  if (made.coordinator === 'agent') {
+    notes.push(`Swarm: This run has a coordinator agent (the default; coordinator=session at init keeps the run in this conversation). You lead it: Read ${$.plugin.root}/skills/swarm/references/leading.md now, post the charter and start the coordinator with Agent. Register and brief no member yourself.`)
   }
   // A run an agent coordinates sends the board's traffic there: its leader is woken for the user's own matters, and is not compacted.
   if (made.coordinator !== 'agent' && held >= Math.floor(least * LONG_SHARE)) {
@@ -3128,6 +3201,16 @@ async function refresh($: EngineInterface): Promise<void> {
       returnToasted = returned
       $.ui.toast(RETURN_TOASTS[standing.why])
     }
+    // Checks that run while nobody's turn does are the run still working: said once per check run, at no model turn's
+    // cost. Without it a run waiting on them read as finished (seen 2026-12-23).
+    const check = full.check
+    if (owned && check?.started != null && check.finished != null) checksTook = { dir, seconds: check.finished - check.started }
+    const checking = owned && check && isChecking(full) ? `${dir}\n${check.token}` : ''
+    if (checking && checking !== checksToasted) {
+      checksToasted = checking
+      const before = checksTook?.dir === dir ? ` The last run took ${minutesOf(checksTook.seconds)}.` : ''
+      $.ui.toast(`Swarm: the candidate's checks are running. The run goes on by itself when they end.${before}`)
+    }
     // Between two coordinators: the last one handed over and its successor is on its way, so nobody else is woken. A paused
     // or spent run starts nobody: this conversation hears of that, and the successor comes with the resume.
     const isChanging = owned !== '' && !state.closed && holder === undefined && role?.revoked === ROLLOVER && !state.paused && !isSpent
@@ -3165,19 +3248,17 @@ async function refresh($: EngineInterface): Promise<void> {
     const hasActiveDependent = (sender: string) => Object.entries(state.members).some(([name, m]) =>
       name !== 'coordinator' && !m.killed && (m.depends ?? '').split(',').map(d => d.trim()).includes(sender))
     isOwedRoutine = !full.attentionUnavailable && unread.length > 0 && unread.every(post => {
-      // A post of 0.4.12 on (it has `ask`) is what its `kind` field records; only an older one is read by its first word.
-      const label = post.ask === undefined ? kindOf(post.text)?.label : post.kind && post.kind !== 'grant' && KIND_WORDS[post.kind]
-      // A hand-back Swarm put on the board is a turn's closing words: read with the next wake, as a READY is. Its
-      // `handback` field says so (board.py's `is_handback`); only a post without `ask`, from before 0.4.12, by its heading.
-      const isHandback = post.ask === undefined ? post.text.startsWith(HANDBACK_POST) : post.handback === true
+      // The board's fields alone say what a post is, never its words.
+      const label = post.kind && post.kind !== 'grant' && KIND_WORDS[post.kind]
+      // A hand-back Swarm put on the board is a turn's closing words: read with the next wake, as a READY is.
+      const isHandback = post.handback === true
       const isRoutineKind = isHandback || label === 'READY' || (label === 'FINDING' && !hasActiveDependent(post.agent))
       const sender = state.members[post.agent]
       return isRoutineKind &&
-        // The board's `ask` field decides. Only a post from before it was recorded, which has none, is read for a question.
         // `uncovered` is no reason to wake at once: the gap is planned for when the others stop, in the same turn
         // (seen 2026-12-07: two such READYs cost 94k in turns that did nothing). A member stopped at its ceiling still is.
         sender?.consult !== '1' && !sender?.ceiling && post.owes_prepare !== true &&
-        !(post.ask ?? hasQuestion(post.text)) && (isHandback || !mentions(post.text).has('coordinator')) &&
+        post.ask === false && (isHandback || !mentions(post.text).has('coordinator')) &&
         !full.attention.some(item => item.kind === 'question' && item.seq === post.seq)
     }) &&
       // Detached checks still running are work, as a working member is: their outcome comes as a post of its own.
@@ -3590,7 +3671,7 @@ async function turnEnd($: EngineInterface, e: Delivery): Promise<TurnEnd | undef
   const address = teammates.get(from)
   const found = Object.entries(fresh.members).find(([name, m]) => name !== 'coordinator' && m.id && (m.killed !== '1' || m.handed_over) && (m.id === from || m.id === address))
   if (!found) return undefined
-  return { dir: roster.dir, owner, from, name: found[0], member: found[1], posts: parsePosts(board, fresh.members), readsOnly, turn }
+  return { dir: roster.dir, owner, from, name: found[0], member: found[1], posts: parsePosts(board), readsOnly, turn }
 }
 
 /**
@@ -6174,7 +6255,11 @@ export const register: Register = on => {
       const stopped = await refusal($, memberId, reporting)
       if (stopped) return { deny: stopped }
       const bashCommand = e.tool === 'Bash' ? String(e.command ?? '') : undefined
-      const ceiling = memberId === undefined ? undefined : contextCeiling(memberId, e.tool, bashCommand)
+      // The fallback lets a Read through, so an error here refuses it; any other tool's is the fallback's to answer.
+      const ceiling = memberId === undefined ? undefined : await contextCeiling($, memberId, e, bashCommand).catch((error: unknown) => {
+        if (e.tool !== 'Read') throw error
+        return READ_UNCHECKED
+      })
       if (ceiling) return { deny: ceiling }
       const lookup = actsAsCoordinator(e)
         ? await coordinatorRead($, e.tool, String((e as { file_path?: unknown; path?: unknown }).file_path ?? (e as { path?: unknown }).path ?? ''))
@@ -6993,7 +7078,7 @@ export const register: Register = on => {
         }
         const launchGeneration = generation
         const startupThrough = SPECIALISTS.includes(member.profile ?? '')
-          ? parsePosts(await readBoard($, owned).catch(() => ''), state.members).at(-1)?.seq
+          ? parsePosts(await readBoard($, owned).catch(() => '')).at(-1)?.seq
           : undefined
         // The read can outlast a /swarm:kill, a close or a /clear: the run it was made for is no longer this one's to
         // start anyone in. Refused here, before the agent exists, not noticed after it was launched.
@@ -7140,6 +7225,8 @@ export const register: Register = on => {
         if (owner !== undefined) rememberTurnRun(e.turnId, owner)
       }
     }
+    // This step's usage counts the reads made before it, not one it makes while it still streams.
+    const readsBefore = readsBy.get(e.agentId ?? '') ?? 0
     const response = yield* next(e)
     try {
       if (sEpoch !== sessionEpoch || isEnding) return response
@@ -7156,7 +7243,10 @@ export const register: Register = on => {
             floor = coordinatorHeld
             awaitingFloor = false
           }
-        } else heldBy.set(e.agentId, heldAt(spent))
+        } else {
+          heldBy.set(e.agentId, heldAt(spent))
+          readsBy.set(e.agentId, Math.max(0, (readsBy.get(e.agentId) ?? 0) - readsBefore))
+        }
       }
       const delta = spent ? stepped.charge(e.turnId, spent, e.index, e.agentId, now) : 0
       const turn = delta > 0 ? stepped.of(e.turnId) : undefined
@@ -7617,7 +7707,7 @@ export const register: Register = on => {
       const trigger = wakesCoordinator({ on: 'turn-end', status, handback, policy: turnPolicy })
       if (trigger === null) {
         if (activeDir) logEvent($, activeDir, 'turn-end', { ...handing, outcome: 'dropped: wake_on_turn_end=off', dropped: true, ...(mirrored?.kept && { kept: mirrored.kept }) })
-        return dropped({ drop: "Swarm: a member's turn ended; the board holds what it left." })
+        return dropped({ drop: `Swarm: a member's turn ended; the board holds what it left.${await goesOn($, activeDir, handing.member)}` })
       }
       // `quiet` is the hooks' own finding that others still work and the words ask nothing: they are on the board or
       // in the file, read with the next wake. Passed on, each cost a coordinator turn that did nothing (39k, 2026-12-07).
@@ -8127,7 +8217,7 @@ export const register: Register = on => {
         try {
           const [board, saved] = await Promise.all([readBoard($, shown.dir), $.fs.read(`${shown.dir}/members.json`)])
           const roster = (JSON.parse(saved) as { members: Roster }).members
-          older = parsePosts(board, roster).find(post => post.seq === seq)
+          older = parsePosts(board).find(post => post.seq === seq)
           if (!older) {
             const shownOne = await boardCommand($, shown.dir, ['show', `--post=${seq}`, '--json']).catch(() => undefined)
             const rawOut = shownOne?.exitCode === 0 ? shownOne.stdout.trim() : ''
@@ -8280,7 +8370,7 @@ export const register: Register = on => {
               try {
                 const loaded = await boardCommand($, shown.dir, ['show', `--before=${before}`, '--json']).catch(() => undefined)
                 if ((await shownSwarm($)).dir !== shown.dir || navigation !== boardNavigation) return
-                const posts = loaded?.exitCode === 0 && !loaded.isStdoutTruncated ? parsePosts(loaded.stdout, {}) : []
+                const posts = loaded?.exitCode === 0 && !loaded.isStdoutTruncated ? parsePosts(loaded.stdout) : []
                 if (!posts.length) { $.ui.toast('Could not load earlier board posts.'); return }
                 await update($, history, current => navigation === boardNavigation ? { dir: shown.dir, posts } : current)
                 await update($, expanded, current => navigation === boardNavigation ? 0 : current)

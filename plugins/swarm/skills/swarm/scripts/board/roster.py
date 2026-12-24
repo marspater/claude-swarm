@@ -8,22 +8,16 @@ import sys
 from common import path_covers
 
 from .journal import BIND_KEY, COORDINATOR, LOCK_FILE, REPORT_KINDS, SWARM_DIR, event, is_handback, logged_args
-from .text import MENTION, NAME, REPORT_WORD, mentions
+from .text import NAME, mentions
 
 AGENT_STATE = ("wake_claim", "last_nudged_seq", "told", "delivered", "clipped", "tested", "held", "last_step_at", "room_told")  # what one agent read, was told, holds and last stepped: not its successor's
 ROOM_SHARE = 0.75  # of its context stop and of each budget set: below it an investigator still has room to go on
 
 
 def briefed(post):
-    """The members POST briefs, [] when none (tests/parity.json `brief`, as a comma list). A post with `ask` by its fields:
-    the `brief` `post --brief=NAME[,NAME]` sets, or, written by 0.4.12, the `addressed` its first line assigned. Legacy:
-    a post written before 0.4.12 has no `ask`, so its wording is all there is to read: a first line led by BRIEF briefs
-    its first @mention."""
-    if "ask" in post:
-        return [n for n in post["brief"].split(",") if n] if "brief" in post else list(post.get("addressed", []))
-    head = post["text"].split("\n", 1)[0]
-    word, first = REPORT_WORD.match(head), MENTION.search(head)
-    return [first[1].lower()] if word and word[1] == "BRIEF" and first else []
+    """The members POST briefs, [] when none: its `brief` field, as `post --brief=NAME[,NAME]` sets it
+    (tests/parity.json `brief`, as a comma list)."""
+    return [n for n in post.get("brief", "").split(",") if n]
 
 
 @contextlib.contextmanager
@@ -431,6 +425,11 @@ def writes(entry):
             and entry.get("consult") != "1" and kind_of(entry) not in READ_ONLY)
 
 
+def may_have_written(member: dict) -> bool:
+    """Whether MEMBER, retired since or not, may have written files: anyone but a member that only reads."""
+    return bool(claims(member)) or writes({**member, "killed": None})
+
+
 def off_claims(name, member, members, files):
     """[(name, why)] for each of FILES (from `changed_files`) that NAME may not change, judged as the hooks' Edit guard
     judges an edit: another active writer's claim keeps it out, and with paths= of its own only what they cover is its."""
@@ -662,8 +661,8 @@ def successor(name, members):
 
 
 def member_generation(member):
-    """How many replacements back MEMBER is: 0 for one started under its own name, and for a roster from before 0.8.0
-    that has no `generation` at all (tests/parity.json `generations`). A count written as a whole float is the number
+    """How many replacements back MEMBER is: 0 for one started under its own name, or with no `generation` at all
+    (tests/parity.json `generations`). A count written as a whole float is the number
     it names, as an assignment is; a bool, a fraction, a string or a negative is no count."""
     generation = member.get("generation")
     whole = type(generation) is float and generation.is_integer()
@@ -716,6 +715,12 @@ def own_report(name, posts):
             or next((post for post in reversed(mine) if is_handback(post)), None))
 
 
+def newest_statement(member, own):
+    """The newest of OWN, MEMBER's posts, that states where its current assignment stands, a report or a hand-back, or
+    None. Unlike `own_report`, a hand-back after a report counts: work ran after that report."""
+    return next((post for post in reversed(assigned(member, own)) if post.get("kind") in REPORT_KINDS or is_handback(post)), None)
+
+
 def open_gaps(members, posts):
     """[(name, its newest statement's number or None)] for each member stopped at the context ceiling, live or retired,
     whose scope nobody finished: neither it nor a successor down its `replaced_by` chain has, as its newest statement
@@ -729,9 +734,7 @@ def open_gaps(members, posts):
     for name, member in members.items():
         if not isinstance(member, dict):  # a hand-edited roster: no entry to read, and it holds no scope
             continue
-        own = assigned(member, mine.get(name, []))
-        newest[name] = next((post for post in reversed(own) if post.get("kind") in REPORT_KINDS
-                             or is_handback(post)), None)
+        newest[name] = newest_statement(member, mine.get(name, []))
 
     def covered(name):
         seen = set()

@@ -960,15 +960,8 @@ function verifyAction(text: string): string[] {
   return action ? [action] : []
 }
 
-/**
- * The action of each verify.py command a shell line ran, by the rule of `ranStatements`. Only a statement that runs the
- * script counts; one that reads or copies it does not.
- */
-export function verifyCalls(command: string): string[] {
-  return ranStatements(command).flatMap(verifyAction)
-}
-
-/** The board and verify actions a successful shell line ran, named as a coordinator turn records them (`board read`, `verify accept`): one rule for both. */
+/** The board and verify actions a successful shell line ran, named as a coordinator turn records them (`board read`, `verify accept`). Only a statement
+ * that runs the script counts, by the rule of `ranStatements`; one that reads or copies it does not. */
 export function turnCalls(command: string): string[] {
   return ranStatements(command).flatMap(text => [...boardCalls(text).map(call => `board ${call.action}`), ...verifyAction(text).map(action => `verify ${action}`)])
 }
