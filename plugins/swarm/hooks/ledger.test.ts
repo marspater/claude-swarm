@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { ledger } from './roster'
+import { BEFORE, ledger } from './roster'
 
 const spent = (overrides: Partial<{
   input_tokens: number
@@ -162,4 +162,44 @@ test('what the coordinator\'s turns left in one run is not reported in the next'
   // An agent is one run's from start to end: its own counts stay with it.
   expect(l.charge('t4', spent({ input_tokens: 7 }), 0, 'a1')).toBe(7)
   expect(l.detail(l.of('t4')!, 0)).toBe('7,0,4,0')
+})
+
+test('a turn that binds a run owes its last unsent step as a step, and the ones before it apart', () => {
+  const l = ledger()
+  for (const [index, tokens] of [5000, 7000, 300].entries()) {
+    l.charge('t', spent({ input_tokens: tokens }), index)
+    const turn = l.of('t')!
+    l.named(turn, index, index === 2 ? 'maker' : 'planner')
+    l.landed(turn, 0, index, true)  // no run was bound: never sent
+  }
+  const turn = l.of('t')!
+  l.bound(turn)
+  expect([...turn.pending]).toEqual([[BEFORE, 12_000], [2, 300]])
+  expect([l.detail(turn, BEFORE), l.model(turn, BEFORE), l.model(turn, 2)]).toEqual(['12000,0,0,0', 'planner', 'maker'])
+  // Owed once: a second look at the turn finds nothing more.
+  l.landed(turn, 12_000, BEFORE)
+  l.landed(turn, 300, 2)
+  l.bound(turn)
+  expect([...turn.pending]).toEqual([])
+  expect(l.charge('t', spent({ input_tokens: 12_300 }))).toBe(0)
+  l.tookOutside('t', 12_000)
+  expect(turn.charged - turn.outside).toBe(300)
+})
+
+test('a turn whose first request makes the run spent nothing before it', () => {
+  const l = ledger()
+  l.charge('t', spent({ input_tokens: 300 }), 0)
+  l.landed(l.of('t')!, 0, 0, true)
+  l.bound(l.of('t')!)
+  expect([...l.of('t')!.pending]).toEqual([[0, 300]])
+})
+
+test('a step the board had taken already is not owed again as spent before the run', () => {
+  const l = ledger()
+  for (const index of [0, 1]) {
+    l.charge('t', spent({ input_tokens: 300 }), index)
+    l.landed(l.of('t')!, 0, index)  // its first answer was lost, and the retry was told 0
+  }
+  l.bound(l.of('t')!)
+  expect([...l.of('t')!.pending]).toEqual([])
 })

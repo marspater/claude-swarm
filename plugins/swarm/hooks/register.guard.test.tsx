@@ -497,11 +497,31 @@ test('a member that spends its own token budget is stopped at once, the coordina
   await ui.press({ key: 'tab-attention' })
   for (const label of [/^MEMBER PAUSED$/, /^NO PROGRESS$/, /^CONFLICT$/]) expect(await ui.find({ type: 'Text', text: label })).toBeDefined()
   expect(await ui.find({ key: 'attention-ask-member_paused-alice-0' })).toBeUndefined()
+  // one the advisor limit paused is offered no tokens: the board would take them and refuse the resume
+  const [spentItem, ...others] = report.items
+  report.items = [{ ...spentItem!, paused_by: 'advisor' }, ...others]
+  state.title = 'Team again'  // the report is read again when the roster changes
+  await clock.advance(2000)
+  expect(await ui.find({ key: 'attention-resume-member_paused-alice-0' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^@alice passed the run's limit on advisor calls and is paused/ })).toBeDefined()
+  report.items = [spentItem!, ...others]
+  state.title = 'Team'
+  await clock.advance(2000)
   await ui.press({ key: 'attention-resume-member_paused-alice-0' })
   // an increment the board adds to the budget in force for it, never a figure worked out from the pane's view
   expect(seen.commands.filter(command => /^(member|resume) alice\b/.test(command))).toEqual(['member alice budget=+250000', 'resume alice'])
   // the roster no longer shows it paused: its tools run again
   expect((await toolCall($, { tool: 'Bash', command: 'ls', agentId: 'alice-1' })).deny).toBeUndefined()
+  // what lifts a pause is its own limit: more tokens end none the advisor limit set
+  const started = () => $.agent.spawn({
+    tool_use_id: 'fixture', prompt: 'Use the board.', description: '@bob: once more', subagentType: 'swarm:worker',
+    provider: { plugin: 'swarm', tier: 'core' as const }, parentModel: 'sonnet', background: true, fork: false,
+  })
+  expect((await started()).deny).toContain("raise its budget (the board's member bob budget=+<tokens>)")
+  state.members.bob.paused_by = 'advisor'
+  await clock.advance(2000)
+  const capped = (await started()).deny
+  expect([capped?.includes('limit advisor_calls=<count>'), capped?.includes('budget=')]).toEqual([true, false])
   await ui.unmount()
 })
 

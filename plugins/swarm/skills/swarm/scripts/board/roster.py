@@ -372,7 +372,8 @@ LATEST = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-6", "opus": "c
 READ_ONLY = {"explorer", "investigator", "architect"}
 PROFILES = {*READ_ONLY, "designer"}
 FAMILIES = ("haiku", "sonnet", "opus", "fable")
-LIMITS = {"max_effort", "advisor", "max_workers", "max_members", "budget", "budget_envelope", "member_budget", *FAMILIES}
+LIMITS = {"max_effort", "advisor", "max_workers", "max_members", "budget", "budget_envelope", "member_budget", "advisor_calls",
+          *FAMILIES}
 INHERITED = ("role", "group", "profile", "writes", "depends", "after", "owns", "paths", "model", "effort", "consult", "size", "reviews",
              "after_checks", "milestone")
 MEMBER_FIELDS = {*INHERITED, "id", "killed", "isolated", "budget", "why", "apart"}  # why: the reason it was retired

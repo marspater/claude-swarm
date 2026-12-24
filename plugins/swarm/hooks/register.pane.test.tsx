@@ -2348,6 +2348,51 @@ test('each model step is charged once, a spent budget stops members mid-turn and
   expect(binds()).toBe(2)
 })
 
+test('what a turn spent before it bound its run is reported apart, and the step that bound it as the step it is', async ($, on) => {
+  // Seen live: nine planning requests, 322,897 tokens, fell to the end of the turn that made the run and into its budget.
+  const { seen, board, answer } = owning(on, {
+    board: () => posts({ agent: 'coordinator', to: [], text: 'plan' }),
+    roster: () => JSON.stringify({ title: 'Demo swarm', usage: { tokens: {} }, members: { coordinator: { role: 'coordinator', last_read_seq: 1 } } }),
+  })
+  const clock = mock.clock(on)
+  on('process.run', (_, e) => {
+    const stdout = board(e)
+    if (e.argv[3] !== 'account') return answer(stdout)
+    const isBefore = e.argv.includes('apart=before')
+    return answer(JSON.stringify({ title: 'Demo swarm', total: 0, budget: 0, paused: false, accepted: Number(e.argv[6]), ...(isBefore && { apart: 'before' }) }))
+  })
+  on('tool.call', () => ({ result: {} }))
+  let fresh = 0
+  const used = () => ({ model: 'm', input_tokens: fresh, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 })
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const, usage: used() }
+  })
+  const step = async (index: number, tokens: number) => {
+    fresh = tokens
+    for await (const _ of $.turn.step({ turnId: 't', index, model: 'm', messageCount: 1 })) { /* no chunks */ }
+    await clock.advance(1)
+  }
+  // [actor, tokens, wake, whether it is marked as spent before the run]
+  const charges = () => seen.commands.filter(command => command.startsWith('account')).map(command => command.split(' '))
+    .map(([, , actor, tokens, detail = '', ...rest]) => [actor, tokens, detail.split(':')[0], rest.includes('apart=before')])
+  await $.session.start({ cwd: '/project', surface: 'desktop', isInteractive: true })
+  await $.turn.start({ text: 'plan it', turnId: 't' })
+  await step(0, 5000)
+  await step(1, 7000)
+  await step(2, 300)  // its answer calls the board: this request is the run's first
+  expect(charges()).toEqual([])
+  await toolCall($, { tool: 'Bash', command: `python3 /p/board.py "${OWNED}" read coordinator` })
+  await step(3, 40)
+  fresh = 12_340
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, reason: 'answer', turnId: 't', usage: used() })
+  await clock.advance(1)
+  expect(charges()).toEqual([
+    ['coordinator', '40', 'user', false], ['coordinator', '12000', 'user', true], ['coordinator', '300', 'user', false],
+  ])
+  const turn = seen.commands.filter(command => command.startsWith('event coordinator-turn')).at(-1) ?? ''
+  expect(turn).toContain('"charged":340')
+})
+
 test('a turn\'s end whose write failed is charged in full when it is reported again, under the same report', async ($, on) => {
   const run = await nearBudget($, on)
   const ten = { model: 'm', input_tokens: 10, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }

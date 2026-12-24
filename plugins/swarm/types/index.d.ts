@@ -205,7 +205,8 @@ export type Member = {
 }
 
 /** One thing that needs someone, and the board post (0 for none) that shows it. */
-export type AttentionItem = { kind: string; member: string; seq: number; text: string }
+/** `paused_by` is `advisor` on a `member_paused` whose cause is the run's limit on advisor calls, which no raised budget lifts. */
+export type AttentionItem = { kind: string; member: string; seq: number; text: string; paused_by?: string }
 
 export type Swarm = {
   mood?: 'sleep' | 'forage' | 'inspect' | 'build' | 'verify' | 'relay' | 'paused' | 'attention'

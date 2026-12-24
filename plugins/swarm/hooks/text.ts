@@ -545,6 +545,7 @@ export const formatAttentionKind = (kind: string): string =>
 export function attentionSentence(item: Readonly<AttentionItem>, pause?: string): string {
   const view = attentionView(item.kind)
   if (!view) return item.text
+  if (item.paused_by === 'advisor') return `@${item.member} passed the run's limit on advisor calls and is paused. Name a higher limit in the chat, or ask to lift it.`
   const said = view.say(`@${item.member}`, item.seq)
   return item.kind === 'paused' && pause ? `${said} ${pause}` : said
 }

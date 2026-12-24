@@ -9,19 +9,73 @@ import sys
 from collections import Counter
 
 from .budget import (
-    CACHE_TTL_SECONDS, COLD_BAND, COLD_BANDS, COLD_READ_SHARE, budget_envelope, budget_usage,
-    keys_by_name, read_whole, usage_keys,
+    BEFORE, CACHE_TTL_SECONDS, COLD_BAND, COLD_BANDS, COLD_READ_SHARE, COLD_WRITE_SHARE, LANDED, apart_tokens,
+    budget_envelope, budget_usage, keys_by_name, read_whole, usage_keys,
 )
 from .candidate import LIVE_CHECK
 from .journal import COORDINATOR, LEAD, RUN_NAME, SWARM_DIR, VERIFICATION_FILE, events_of, is_post, load_state
+from .lease import led_by_agent
 from .posts import CAUSES
 from .roster import assigned, detached, kind_of, own_report, policy_of
 
 
-def closeout(state, posts):
-    """The summary's `Run closeout` section: at most three lines, and one for each member whose last report left
-    something out, each only when the run holds its evidence. Read from the posts and the roster as recorded, so an
-    accepted candidate or a resumed run erases none of it."""
+def conversation_of(state: dict) -> str:
+    """The name the user's conversation is charged under: the leader beside a coordinator's agent, else the coordinator."""
+    return LEAD if led_by_agent(state) else COORDINATOR
+
+
+STARTING, DURING = "starting", "during"
+PHASE_WORDS = {BEFORE: "before the run", STARTING: "starting it", DURING: "during it", LANDED: "after it landed"}
+
+
+def conversation_phases(log: list, actor: str, landed: bool) -> "dict[str, int]":
+    """{phase: tokens} of the user's conversation ACTOR, off its steps in LOG: `before` the run was bound, `starting` it
+    (the rest of that turn), `during` it, and once its last candidate `landed`. A step the board counted apart says its
+    phase. A log written before the board did so is read by the marks it has: the first turn's end holds what that turn
+    spent before the run, and a step past the last `accept` or `commit` of a run whose candidate landed came after it."""
+    phases = dict.fromkeys(PHASE_WORDS, 0)
+    marked = any(entry.get("apart") == BEFORE for entry in log)
+    landing = max((at for at, entry in enumerate(log) if landed and entry["kind"] == "command"
+                   and entry.get("tool") == "verify" and entry.get("command") in ("accept", "commit")), default=len(log))
+    phase = STARTING
+    for at, entry in enumerate(log):
+        if entry["kind"] == "coordinator-turn" and entry.get("actor", actor) == actor:
+            phase = DURING  # the turn that made the run is over
+        if entry["kind"] != "step" or entry.get("actor") != actor or type(entry.get("charged")) is not int:
+            continue
+        is_old_end = phase == STARTING and entry.get("end") and not marked
+        phases[entry.get("apart") or (BEFORE if is_old_end else LANDED if at > landing else phase)] += entry["charged"]
+    return phases
+
+
+def conversation_line(state: dict, log: list, landed: bool) -> str:
+    """The closeout's line on when the user's conversation spent its tokens, or '' when it spent none."""
+    actor = conversation_of(state)
+    phases = conversation_phases(log, actor, landed)
+    parts = [f"{count:,} {PHASE_WORDS[phase]}" for phase, count in phases.items() if count]
+    outside = sum(apart_tokens(state, phase, actor) for phase in (BEFORE, LANDED))
+    if not parts:
+        return ""
+    return "- The user's conversation (@%s) spent %s%s." % (
+        actor, ", ".join(parts), f"; {outside:,} of it outside the budget" if outside else "")
+
+
+def advisor_share(state: dict, log: list) -> str:
+    """The closeout's line on what the advisor's answers took of the run, or '' when it was charged for none."""
+    usage = state.get("usage", {})
+    paid = sum(n for took in usage.get("charged", {}).values() for n in [took.get("advisor")] if type(n) is int)
+    total = budget_usage(state)[1]
+    if not paid or not total:
+        return ""
+    answered = sum(1 for entry in log if entry["kind"] == "advisor" and not entry.get("error") and not entry.get("unanswered"))
+    return "- The advisor: %s of %s tokens (%d%%), for %d answered call(s)." % (
+        f"{paid:,}", f"{total:,}", round(100 * paid / total), answered)
+
+
+def closeout(state, posts, log, landed):
+    """The summary's `Run closeout` section: what the run left behind and where its tokens went, and a line for each
+    member whose last report left something out, each only when the run holds its evidence. Read from the posts, the
+    roster and the log as recorded, so an accepted candidate or a resumed run erases none of it."""
     members, lines = state["members"], []
 
     def one_line(text):
@@ -66,32 +120,74 @@ def closeout(state, posts):
             for wake, n in part.items():
                 wakes[wake] = wakes.get(wake, 0) + n if type(n) is int and type(wakes.get(wake, 0)) is int else None
         # Only a member counted this way from its first report: a partial record would name the wrong share.
-        if (parts and wakes and all(type(n) is int for n in wakes.values())
+        # Nor the user's conversation: all its wakes are the user's, and its own line below says when it spent them.
+        if (top != conversation_of(state) and parts and wakes and all(type(n) is int for n in wakes.values())
                 and sum(wakes.values()) == by_name[top]):
             wake = max(wakes, key=wakes.get)
             line += ", most of it on `%s` wakes (%s)" % (wake, f"{wakes[wake]:,}")
         lines.append(line + ".")
+    lines += [line for line in (conversation_line(state, log, landed), advisor_share(state, log)) if line]
     return ["## Run closeout", "", *lines, ""] if lines else []
 
 
-def compaction_lines(log, cell):
-    """The summary's `Compaction` section off the debug log: the coordinator's peak context, each decision, and whether
-    the conversation was ever compacted. Nothing when the log holds no compaction line."""
+# A context only grows from one step to the next until it is compacted. The one other thing that lowers its count is a
+# switch to a model whose tokenizer counts the same text shorter, by about 30% at most between today's: a fall past a
+# third is a compaction.
+COMPACTED_FALL = 1 / 3
+
+
+def held_falls(log: list, actor: str) -> "dict[int, tuple[int, int]]":
+    """{place in LOG: (held before, held after)} where ACTOR's context fell as only a compaction lowers it and no compaction is
+    logged between the two steps: one the host never raised its event for, or in a log older than the `host` line. A run
+    bound anew goes on in another conversation, whose size says nothing of the one before."""
+    falls, before = {}, None
+    for at, entry in enumerate(log):
+        if (entry["kind"] == "compaction" and entry.get("stage") in COMPACTED) or (
+                entry["kind"] == "command" and entry.get("command") == "bind"):
+            before = None
+        elif (entry["kind"] == "step" and entry.get("actor") == actor and entry.get("wake") != "advisor"
+              and entry.get("apart") != BEFORE and type(entry.get("held")) is int):
+            held = entry["held"]
+            if before is not None and held < before * (1 - COMPACTED_FALL):
+                falls[at] = (before, held)
+            before = held
+    return falls
+
+
+COMPACTED = ("done", "host")  # the stages of a compaction that stood: Swarm's own, and one the user or the host ran
+
+
+def compaction_lines(log, cell, actor=COORDINATOR):
+    """The summary's `Compaction` section off the debug log: the peak contexts, each decision of Swarm's, and each
+    compaction of the user's conversation (ACTOR) that was logged or shows in its size. Nothing when there is neither."""
     marks = [entry for entry in log if entry["kind"] == "compaction"]
-    if not marks:
+    falls = held_falls(log, actor)
+    if not marks and not falls:
         return []
-    held = [entry["held"] for entry in log if type(entry.get("held")) is int
-            and (entry["kind"] == "compaction" or (entry["kind"] == "step" and entry.get("actor") == COORDINATOR))]
-    done, failed = (sum(1 for entry in marks if entry.get("stage") == stage) for stage in ("done", "failed"))
     lines = ["## Compaction", ""]
-    if held:
-        lines += ["Peak coordinator context: %s tokens." % f"{max(held):,}", ""]
-    for entry in marks:
-        lines.append("- %s %s%s%s" % (entry["time"][11:19], cell(entry.get("stage") or "?"),
-                                      ": " + cell(entry["why"]) if entry.get("why") else "",
-                                      " (route: %s)" % cell(entry["route"]) if entry.get("route") else ""))
-    return lines + ["", ("The conversation was compacted (%d done)" % done if done else "The conversation was never compacted")
-                    + "; %d attempt(s) failed." % failed, ""]
+    for name, words in dict([(COORDINATOR, "Peak coordinator context"), (actor, "Peak context of the user's conversation")]
+                            if actor != COORDINATOR else [(COORDINATOR, "Peak coordinator context")]).items():
+        held = [entry["held"] for entry in log if type(entry.get("held")) is int
+                and ((entry["kind"] == "compaction" and name == actor)
+                     or (entry["kind"] == "step" and entry.get("actor") == name))]
+        if held:
+            lines += ["%s: %s tokens." % (words, f"{max(held):,}"), ""]
+    for at, entry in enumerate(log):
+        if at in falls:
+            lines.append("- %s seen in its size: %s tokens between two steps" % (
+                entry["time"][11:19], " to ".join(f"{held:,}" for held in falls[at])))
+        if entry["kind"] != "compaction":
+            continue
+        size = [f"{entry[key]:,}" for key in ("before", "after") if type(entry.get(key)) is int]
+        lines.append("- %s %s%s%s%s" % (entry["time"][11:19], cell(entry.get("stage") or "?"),
+                                        ": " + cell(entry["why"]) if entry.get("why") else "",
+                                        " (route: %s)" % cell(entry["route"]) if entry.get("route") else "",
+                                        " (%s, %s tokens)" % (cell(entry.get("trigger")), " to ".join(size)) if size else ""))
+    done, host, failed = (sum(1 for entry in marks if entry.get("stage") == stage) for stage in ("done", "host", "failed"))
+    host += len(falls)
+    seen = ("The user's conversation was compacted %d time(s): %d by Swarm, %d by the user or the host" % (done + host, done, host)
+            if done + host else "No compaction of the user's conversation was seen")
+    return [*lines, "", "%s; %d attempt(s) of Swarm's failed." % (seen, failed), ""]
 
 
 def refusal_lines(log, cell):
@@ -126,11 +222,29 @@ ADVISOR_CELLS = {
 }
 
 
+# Why a call got no answer in its response, by the word the hooks log: no advisor ran for it and nothing was charged, so
+# it is no failure of the host's.
+ADVISOR_UNANSWERED = {
+    "tool": "were made in the same response as another tool: the response ended for that tool, so no advisor ran and "
+            "nothing was charged. A call made alone in its response is answered",
+    "paused": "were still open when the host paused the response, and nothing was charged for them there",
+    "ended": "got no answer before their response ended, and nothing was charged for them",
+}
+# What the hooks wrote for each of these before they told them apart (up to 0.8.0): a constant of theirs, not a host error.
+ADVISOR_OLD_ERROR = "the response ended before the advisor answered"
+
+
+def advisor_unanswered(entry: dict) -> "str | None":
+    """Why the call ENTRY logs got no answer, a key of ADVISOR_UNANSWERED, or None for one answered or failed."""
+    why = "ended" if entry.get("error") == ADVISOR_OLD_ERROR else entry.get("unanswered")
+    return why if isinstance(why, str) and why in ADVISOR_UNANSWERED else None
+
+
 def advisor_gap(entry):
     """Why an advisor CALL carries no charge of its own, by the reason the hooks wrote on it: one of ADVISOR_OWN,
     ADVISOR_HOST, ADVISOR_MODEL or ADVISOR_MEMBER, or None for a call that failed or a record that states none."""
     reason = entry.get("reason")
-    return None if entry.get("error") or not isinstance(reason, str) else ADVISOR_REASONS.get(reason)
+    return None if entry.get("error") or advisor_unanswered(entry) or not isinstance(reason, str) else ADVISOR_REASONS.get(reason)
 
 
 def advisor_total(entries, *fields):
@@ -192,8 +306,8 @@ def advisor_lines(log, members, cell):
     paid = [entry for entry in log if entry["kind"] == "step" and entry.get("wake") == "advisor"]
     if not consulted and not paid:
         return []
-    lines = ["## Advisor", "", "| Member | Calls | Seconds | Failed | Model | Input | Output | Charged |",
-             "| --- " * 8 + "|"]
+    lines = ["## Advisor", "", "| Member | Calls | Seconds | Failed | Not answered | Model | Input | Output | Charged |",
+             "| --- " * 9 + "|"]
     notes = []
     for name in (*members, LEAD):
         calls = [entry for entry in consulted if entry.get("member") == name]
@@ -208,11 +322,14 @@ def advisor_lines(log, members, cell):
         lines.append("| %s |" % " | ".join(cell(v) for v in (
             "@" + name, len(calls), round(sum(entry["seconds"] for entry in calls
                                               if type(entry.get("seconds")) in (int, float) and math.isfinite(entry["seconds"]))),
-            sum(1 for entry in calls if entry.get("error")),
+            sum(1 for entry in calls if entry.get("error") and not advisor_unanswered(entry)),
+            sum(1 for entry in calls if advisor_unanswered(entry)),
             ", ".join(sorted({str(entry["model"]) for entry in calls if entry.get("model")})),
             *counts,
             f"{charged:,}" if charged else ADVISOR_CELLS.get(first, "no charge of their own"))))
         notes += advisor_notes(name, calls, gaps)
+        notes += ["- %d call(s) by @%s %s." % (count, name, ADVISOR_UNANSWERED[why])
+                  for why, count in Counter(filter(None, map(advisor_unanswered, calls))).items()]
     return lines + ["", *notes, ""] if notes else lines + [""]
 
 
@@ -299,6 +416,28 @@ def listed_sets(sets):
             for calls, got in sorted(sets.items(), key=lambda item: (-item[1]["turns"], -item[1]["tokens"], item[0]))]
 
 
+def wake_label(name: str, wake: str) -> str:
+    """What started NAME's turns charged under WAKE, as a table says it. The hooks name every wake they send the
+    coordinator by its trigger, so a bare `wake` there is a turn whose trigger was not recorded, and no kind of wake."""
+    return "(no trigger recorded)" if name == COORDINATOR and wake == "wake" else wake
+
+
+def noop_turns(log: list, conversation: str, led: "dict[str, object]") -> "dict[tuple[str, str], list[int]]":
+    """{(name, wake): [turns, tokens]} of the coordinating turns that decided and relayed nothing, up to the run's close.
+    A turn logged before its event named the `actor` is the CONVERSATION's when only its usage (LED) has such a wake."""
+    found: "dict[tuple[str, str], list[int]]" = {}
+    for entry in log:
+        if entry["kind"] == "transition" and entry.get("what") == "closed":
+            break
+        if entry["kind"] != "coordinator-turn" or entry.get("outcome") != "noop":
+            continue
+        wake = str(entry.get("wake") or "unknown")
+        row = found.setdefault((entry.get("actor") or (conversation if wake in led else COORDINATOR), wake), [0, 0])
+        row[0] += 1
+        row[1] += entry["charged"] if type(entry.get("charged")) is int else 0
+    return found
+
+
 def turn_outcomes(log):
     """What the coordinator's turns did, in all and by the wake that started each: their `coordinator-turn` events.
 
@@ -359,7 +498,7 @@ def compaction_floors(log):
     smaller context, and is never logged for a run's last compaction. A compaction no step followed has no floor."""
     floors, compacted = [], False
     for entry in log:
-        if entry["kind"] == "compaction" and entry.get("stage") == "done":
+        if entry["kind"] == "compaction" and entry.get("stage") in COMPACTED:
             compacted = True
         elif compacted and entry["kind"] == "step" and entry.get("actor") == COORDINATOR and entry.get("wake") != "advisor" \
                 and not entry.get("end") and type(entry.get("held")) is int:
@@ -647,7 +786,8 @@ def peak_held_share(ledger):
 def run_stats(path):
     """One run's figures for `stats`, from its roster, posts and debug log as recorded; raises on an unreadable roster."""
     state = load_state(path)
-    members, usage, log = state["members"], state.get("usage") or {}, events_of(path)
+    members, usage = state["members"], state.get("usage") or {}
+    log = [entry for entry in events_of(path) if not entry.get("apart")]  # the run's own: what is counted apart is in no total
     tokens = {key: n for key, n in (usage.get("tokens") or {}).items() if type(n) is int}
     charged = usage.get("charged") or {}
     total = sum(tokens.values())
@@ -1030,7 +1170,7 @@ def stats(root, args):
                   for row in turn_rows]))
         print("by wake:")
         printed(("wake", "turns", "tokens"),
-                ([[wake, str(got["turns"]), f"{got['tokens']:,}"]
+                ([[wake_label(COORDINATOR, wake), str(got["turns"]), f"{got['tokens']:,}"]
                   for wake, got in sorted(turns["by_wake"].items(), key=lambda item: (-item[1]["tokens"], item[0]))]))
         print("work sets (calls besides board reads):")
         printed(("work set", "turns", "tokens"),

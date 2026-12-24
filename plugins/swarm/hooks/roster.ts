@@ -514,7 +514,11 @@ const weigh = (spent: Spent | undefined) => spent === undefined ? 0
 // `pending` holds unacknowledged charges by step index (END for turn totals), and `landing` waits for their step calls.
 // `raw` is what each pending report spent before weighting and `taken` what the board holds of that, so the usage
 // detail follows the charge through every retry.
-type Turn = { steps: Set<number>; sum: Spent; charged: number; endCharged: number; pending: Map<number, number>; raw: Map<number, Spent>; lent: Map<number, Spent>; unbilled: Spent; taken: Spent; landing: Promise<unknown>; agentId?: string; last: number; models: Map<number, string> }
+type Turn = { steps: Set<number>; sum: Spent; charged: number; endCharged: number; pending: Map<number, number>; raw: Map<number, Spent>; lent: Map<number, Spent>; unbilled: Spent; taken: Spent; landing: Promise<unknown>; agentId?: string; last: number; models: Map<number, string>
+  /** The steps never sent, by index: no run was bound when they answered (see `bound`). */
+  unsent: Map<number, { readonly raw: Spent; readonly model: string }>
+  /** What the board took of `charged` outside the run's budget. */
+  outside: number }
 const KINDS = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens'] as const
 
 /**
@@ -560,7 +564,7 @@ export function owedOf(spent: Spent, took: Spent | undefined): { amount: number;
   return { amount: Math.max(0, weigh(spent) - weigh(took)), detail: `${rest.input_tokens},${rest.cache_creation_input_tokens},${rest.cache_read_input_tokens},${rest.output_tokens}` }
 }
 const none = (): Spent => ({ input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 })
-const fresh = (agentId: string | undefined, last: number): Turn => ({ steps: new Set(), sum: none(), charged: 0, endCharged: 0, pending: new Map(), raw: new Map(), lent: new Map(), unbilled: none(), taken: none(), landing: Promise.resolve(), agentId, last, models: new Map() })
+const fresh = (agentId: string | undefined, last: number): Turn => ({ steps: new Set(), sum: none(), charged: 0, endCharged: 0, pending: new Map(), raw: new Map(), lent: new Map(), unbilled: none(), taken: none(), landing: Promise.resolve(), agentId, last, models: new Map(), unsent: new Map(), outside: 0 })
 /**
  * What each turn's model steps have been charged so far, so its end charges only what the board did not take. A
  * running turn keeps its entry however long it runs or waits between steps, or its end would charge its steps a
@@ -569,6 +573,8 @@ const fresh = (agentId: string | undefined, last: number): Turn => ({ steps: new
  */
 /** The pending entry of a turn's end the board did not take: retried under the turn's own report. */
 export const END = -1
+/** The pending entry of what a turn spent before the run it made was bound: a report of its own, outside the budget. */
+export const BEFORE = -2
 export function ledger(kept = 256, graceMs = 600_000) {
   const running = new Map<string, Turn>()
   const ended = new Map<string, Turn>()
@@ -663,15 +669,16 @@ export function ledger(kept = 256, graceMs = 600_000) {
       return delta
     },
     /**
-     * Settle a pending report for the amount the board took. A report settled twice counts once. One never sent
-     * lands as 0 so its tokens can be charged under the turn's end.
+     * Settle a pending report for the amount the board took. A report settled twice counts once. One never sent, for no
+     * run was bound (`isUnbound`), lands as 0 so its tokens can be charged under the turn's end, or by `bound`.
      */
-    landed(turn: Turn, amount: number, index: number): void {
+    landed(turn: Turn, amount: number, index: number, isUnbound = false): void {
       if (!turn.pending.delete(index)) return
       const raw = turn.raw.get(index)
       turn.raw.delete(index)
       // Never sent, its own tokens go under the turn's end; what it took over from earlier turns is no turn's to find again.
       const lent = turn.lent.get(index)
+      if (raw && isUnbound) turn.unsent.set(index, { raw, model: turn.models.get(index) ?? '' })
       turn.lent.delete(index)
       turn.models.delete(index)
       if (lent && amount <= 0) leave(turn.agentId, lent)
@@ -685,6 +692,29 @@ export function ledger(kept = 256, graceMs = 600_000) {
           if (old !== turn && old.pending.size === 0) ended.delete(id)
         }
       }
+    },
+    /**
+     * Owes what TURN spent while no run was bound, now that it bound one, so the run is charged from there on: the last
+     * step never sent is the one that made or took the run, and is owed as the step it is; those before it are owed as
+     * BEFORE. Seen live: 322,897 tokens of planning fell to the turn's end and paused the run they came before.
+     */
+    bound(turn: Turn): void {
+      const steps = [...turn.unsent].sort(([a], [b]) => a - b)
+      turn.unsent.clear()
+      const making = steps.pop()
+      const before = none()
+      for (const [, { raw }] of steps) for (const kind of KINDS) before[kind] += raw[kind]
+      const owed = [[BEFORE, { raw: before, model: steps.at(-1)?.[1].model ?? '' }] as const, ...(making ? [making] : [])]
+      owed.filter(([, { raw }]) => weigh(raw) > 0).forEach(([index, { raw, model }]) => {
+        turn.pending.set(index, weigh(raw))
+        turn.raw.set(index, raw)
+        if (model) turn.models.set(index, model)
+      })
+    },
+    /** Notes that the board took AMOUNT of a turn's charge outside the run's budget. */
+    tookOutside(turnId: string, amount: number): void {
+      const turn = of(turnId)
+      if (turn) turn.outside += amount
     },
     /** What a pending report spent, as the board's `account` takes it: fresh input, cache writes, cache reads, output. */
     detail(turn: Turn, index: number): string {
@@ -756,6 +786,10 @@ export type Roster = Record<
     /** Its own token budget, and why it was paused once that was spent: its tool calls are refused until `resume NAME`. */
     budget?: string
     paused?: string
+    /** `advisor` when its pause is the run's limit on advisor calls, absent when it is its token budget. */
+    paused_by?: string
+    /** The most advisor calls its requests allow in one turn, fixed when it started (`limit advisor_calls=`). */
+    advisor_calls?: number
     /** The context its last model step read, as the board keeps it across a restart of the hooks. */
     held?: number
     /** How many replacements back it is: 0 for a member started under its own name. */
