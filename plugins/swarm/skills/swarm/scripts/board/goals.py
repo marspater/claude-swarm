@@ -78,12 +78,20 @@ def left_out(member: dict[str, Any], report: dict[str, Any], members: dict[str, 
 
 
 def is_part_awaited(member: dict[str, Any], report: dict[str, Any], members: dict[str, Any], posts: list[dict[str, Any]]) -> bool:
-    """Whether a part REPORT left out is with another member that has not reported since it was given it."""
+    """Whether a part REPORT left out is with another member that has not reported since it was told of it: a report
+    counts once the coordinator or the leader wrote to that member after giving it the part. One sent before that is on
+    its earlier work. A confirmation is no such word: it goes to whoever waits for the finding."""
+    def is_awaited(item: dict[str, Any]) -> bool:
+        holder = successor(str(item.get("to")), members)
+        told = next((post["seq"] for post in posts if post["seq"] > (item.get("at") or 0) and post["agent"] in (COORDINATOR, LEAD)
+                     and post.get("kind") != "ready" and any(successor(name, members) == holder for name in post.get("to", []))), None)
+        return told is None or not any(
+            post["agent"] == holder and post.get("kind") in ("ready", "finding") and post["seq"] > told for post in posts)
+
     kept = member.get("leftover")
     items = kept.get("items") if isinstance(kept, dict) and kept.get("seq") == report.get("seq") else None
-    return any(isinstance(item, dict) and item.get("status") == "assigned" and not any(
-        post["agent"] == successor(str(item.get("to")), members) and post.get("kind") in ("ready", "finding")
-        and post["seq"] > (item.get("at") or 0) for post in posts) for item in (items if isinstance(items, list) else ()))
+    return any(isinstance(item, dict) and item.get("status") == "assigned" and is_awaited(item)
+               for item in (items if isinstance(items, list) else ()))
 
 
 def change_goals(state: dict[str, Any], args: Iterable[str], seq: int) -> None:

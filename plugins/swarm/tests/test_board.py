@@ -11957,6 +11957,10 @@ class TaskGoals(unittest.TestCase):
         assert self._goals(d)["wired"][0] == "work", "the part is @helper's now, which has not reported on it"
         state["members"]["look"]["leftover"]["items"][0]["at"] = len(board_posts(d))
         put_saved(d, state)
+        run(d, "ready", "helper", stdin="my own piece is done")
+        assert self._goals(d)["wired"][0] == "work", "a report sent before @helper was told of the part is not on it"
+        run(d, "post", "coordinator", "--brief=helper", stdin="@helper BRIEF\nWire the OPML path too")
+        assert self._goals(d)["wired"][0] == "work"
         run(d, "ready", "helper", stdin="the path is wired")
         assert self._goals(d)["wired"][0] == "done"
         state = saved(d)
