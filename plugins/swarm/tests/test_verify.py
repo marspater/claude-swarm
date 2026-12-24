@@ -5286,10 +5286,12 @@ class DetachedChecks(Folders):
         self.assertEqual(self._set_aside(board), [])
 
     def test_a_writer_retired_before_the_checks_started_wrote_none_of_it(self):
-        board, post = self._scripted("before", self.WRITES)
+        board, _ = self._run(self.WRITES, name="before")
+        post = [sys.executable, SCRIPTS / "board.py", board]
         run(*post, "member", "x", "role=worker", "id=id-x")
         verify.event(board, "step", actor="x")
         run(*post, "member", "x", "killed=1")
+        self._queue(board)  # last: a retirement starts a waiter for checks already queued
         run(*post, "checks", "--owed")
         self.assertEqual(self._check(board)["state"], "green", self._check(board))
 
