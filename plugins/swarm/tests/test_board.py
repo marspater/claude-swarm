@@ -12504,6 +12504,14 @@ class WhatWasNotCovered(unittest.TestCase):
             assert "no diff was written" in engine.board(d, "diff", "probe", wrong)[2], wrong
         assert "runs git itself" in engine.board(d, "diff", "w", "start")[2]
         assert not os.path.exists(ran)
+        # A link put where the folder goes is not followed out of the run.
+        outside = os.path.join(project, "outside")
+        os.mkdir(outside)
+        os.unlink(path)
+        os.rmdir(os.path.dirname(path))
+        os.symlink(outside, os.path.dirname(path))
+        assert "no diff was written" in engine.board(d, "diff", "probe", "start")[2]
+        assert os.listdir(outside) == []
 
 
 class AgentCoordinator(unittest.TestCase):

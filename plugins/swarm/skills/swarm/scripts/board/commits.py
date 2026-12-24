@@ -8,7 +8,7 @@ import time
 
 from common import atomic_write, clean_env, git, path_covers
 
-from .journal import COMMIT, VERIFICATION_FILE
+from .journal import COMMIT, VERIFICATION_FILE, run_file
 from .roster import READ_ONLY, claims, dependencies, kind_of, landed_commit, successor, writes
 from .text import shown
 
@@ -215,9 +215,11 @@ def write_diff(d, name, base):
                 "--src-prefix=a/", "--dst-prefix=b/", start, "HEAD")
     head = ["Commits since %s (%s), newest first:" % (base, start[:12]), *log.splitlines(), ""]
     lines = head + patch.split("\n")
-    folder = os.path.join(d, "diffs")
+    folder = run_file(d, "diffs")
     os.makedirs(folder, exist_ok=True)
-    path = os.path.join(os.path.abspath(folder), name + ".patch")
+    if os.path.islink(folder):  # members can write in the run folder: a link there would send the file anywhere
+        raise OSError("diffs in the run folder is a link")
+    path = os.path.join(folder, name + ".patch")
     atomic_write(path, "\n".join(lines))
     # A line of a file's text starts with a blank, "+" or "-", so only Git's own header starts so.
     starts = [at for at, line in enumerate(lines, 1) if at > len(head) and line.startswith("diff --git ")]
