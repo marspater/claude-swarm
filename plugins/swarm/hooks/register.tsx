@@ -547,7 +547,9 @@ async function readEstimate($: EngineInterface, e: ReadCall): Promise<{ readonly
   const tokens = readTokens(bytes)
   // `allow_large` lifts the host's own cap on a read, so one of unknown size has no bound.
   if (tokens === undefined) return { adds: e.allow_large ? Infinity : UNKNOWN_READ, isSized: false }
-  return { adds: Math.min(media ?? Infinity, tokens), isSized: true }
+  // The host returns at most UNKNOWN_READ tokens of text from one Read unless `allow_large` lifts that: a large file
+  // read whole is refused or cut there, so counting its full size would block the step's other reads for nothing.
+  return { adds: Math.min(media ?? (e.allow_large ? Infinity : UNKNOWN_READ), tokens), isSized: true }
 }
 const READ_UNCHECKED = 'Swarm could not check whether this read fits in your context, so nothing was read. Try it once more; if it is refused again, report this sentence to the coordinator.'
 

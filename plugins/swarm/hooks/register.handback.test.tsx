@@ -1053,13 +1053,15 @@ test('spend guards: a read that would take a member past its stop is refused bef
   const unsized = expect.stringMatching(/^The size of this file could not be read, so nothing was read: (?!.*slice).*Check the path, or report with ready/)
 
   const rows: { name: string; agentId?: string; holds: number; calls: Parameters<typeof reads>[1][]; expected: unknown[] }[] = [
-    { name: 'the third of a batch crosses the stop', holds: 80_000, calls: [['a.ts'], ['b.ts'], ['c.ts']], expected: [undefined, undefined, refused] },
+    { name: 'the third of a batch crosses the stop: each counts as the 25k page one Read returns', holds: 140_000, calls: [['a.ts'], ['b.ts'], ['c.ts']], expected: [undefined, undefined, refused] },
     { name: 'the next step\'s usage takes the place of the sum', holds: 100_000, calls: [['a.ts'], ['b.ts']], expected: [undefined, undefined] },
-    { name: 'a huge file whole', holds: 30_000, calls: [['long.log']], expected: [refused] },
+    { name: 'a huge file whole counts as the page the host returns of it', holds: 30_000, calls: [['long.log']], expected: [undefined] },
+    { name: 'a huge file whole near the stop', holds: 180_000, calls: [['long.log']], expected: [refused] },
+    { name: 'a huge file whole with the host\'s own cap lifted', holds: 30_000, calls: [['long.log', { allow_large: true }]], expected: [refused] },
     { name: 'a slice of it, near its head and past what the hooks read', holds: 30_000, calls: [['long.log', { limit: 200 }], ['long.log', { offset: 2_000_000, limit: 200 }]], expected: [undefined, undefined] },
-    { name: 'a slice too long to fit', holds: 30_000, calls: [['long.log', { limit: 50_000 }], ['long.log', { offset: 2_000_000, limit: 50_000 }]], expected: [refused, refused] },
+    { name: 'a slice too long to fit', holds: 180_000, calls: [['long.log', { limit: 50_000 }], ['long.log', { offset: 2_000_000, limit: 50_000 }]], expected: [refused, refused] },
     { name: 'the lines asked for: 125 bytes each, 400 of them 20k tokens', holds: 170_000, calls: [['a.ts', { offset: 601 }], ['a.ts', { limit: 400 }]], expected: [undefined, refused] },
-    { name: 'a limit that is no count reads the whole file', holds: 160_000, calls: [['a.ts', { limit: -1 }]], expected: [refused] },
+    { name: 'a limit that is no count reads the whole file', holds: 180_000, calls: [['a.ts', { limit: -1 }]], expected: [refused] },
     { name: 'an image counts by its own cap, not its bytes', holds: 190_000, calls: [['shot.png']], expected: [undefined] },
     { name: 'an unreadable size near the stop', holds: 176_000, calls: [['gone.ts'], ['nosize.ts']], expected: [unsized, unsized] },
     { name: 'an unreadable size far from it', holds: 100_000, calls: [['gone.ts'], ['nosize.ts']], expected: [undefined, undefined] },
@@ -1072,13 +1074,13 @@ test('spend guards: a read that would take a member past its stop is refused bef
   }
 
   // what is refused says the figures and the way out, a verifier's its own
-  await step('scout-1', 120_000)
-  expect((await reads('scout-1', ['a.ts'], ['b.ts']))[1]).toBe("This read does not fit, so nothing was read: it would add about 50k tokens to the 170k you hold with this step's other reads, past your stop of 200k. Read a slice with limit, or report with ready, listing in uncovered what you did not reach.")
+  await step('scout-1', 155_000)
+  expect((await reads('scout-1', ['a.ts'], ['b.ts']))[1]).toBe("This read does not fit, so nothing was read: it would add about 25k tokens to the 180k you hold with this step's other reads, past your stop of 200k. Read a slice with limit, or report with ready, listing in uncovered what you did not reach.")
   await step('ver-1', 290_000)
   expect((await reads('ver-1', ['a.ts']))[0]).toMatch(/past your stop of 300k\. Read a slice with limit, or give your verdict/)
   // a read the step makes while it still streams is no part of the usage it reports
   during = () => reads('racer-1', ['a.ts'])
-  await step('racer-1', 110_000)
+  await step('racer-1', 160_000)
   during = undefined
   expect(await reads('racer-1', ['b.ts'])).toEqual([refused])
 })
