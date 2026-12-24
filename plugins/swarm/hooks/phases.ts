@@ -38,6 +38,8 @@ export type PhaseSignal = {
   /** The run waits, its last candidate landed and nothing posted since. */
   readonly resting?: boolean
   readonly closed: boolean
+  /** The run never had a member that writes, so a report owes no candidate, though it still wakes the coordinator. */
+  readonly isReadOnly?: boolean
 }
 
 const VERIFICATION_ITEMS: ReadonlySet<string> = new Set(['checks', 'dispatch', 'stale'])
@@ -62,7 +64,7 @@ const owesPrepare = (post: Post): boolean => post.owes_prepare === true
  */
 const OPENS: Record<Phase, (signal: PhaseSignal) => boolean> = {
   verification: signal => Boolean(signal.checks) || (signal.gates?.length ?? 0) > 0 ||
-    kindsIn(signal, VERIFICATION_ITEMS) || anyPost(signal, owesPrepare),
+    kindsIn(signal, VERIFICATION_ITEMS) || (signal.isReadOnly !== true && anyPost(signal, owesPrepare)),
   rework: signal => kindsIn(signal, REWORK_ITEMS) || anyPost(signal, asksForRework),
   milestones: signal => Boolean(signal.boundary) || anyPost(signal, startsMilestone),
   finishing: signal => Boolean(signal.readyToAccept) || signal.resting === true || signal.closed ||

@@ -189,10 +189,10 @@ Rendered: <renderer, sizes, appearances, cases>
 Deviations: <each off-token or off-grid value and each optical correction, with its reason>
 Assumptions: <anything decided without being told>
 Open: <what you could not settle or render>
-Needs from others: <@owner: what>
+Needs from others: <owner, what, the post that asks>
 ```
 
-`Needs from others: @owner` on `ready` directly wakes `@owner`; send a separate `BOARD post` for follow-up discussion.
+This block wakes nobody. Before the `ready`, send each need to its `@owner` with `BOARD post`, `--ask` when you wait for the answer. Ask for a file outside your `paths=` with `--ask --needs=<file>` (tool field `needs`).
 
 ## Handover
 

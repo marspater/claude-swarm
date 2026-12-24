@@ -8,15 +8,15 @@ allowed-tools: mcp__swarm__board, Bash(python3 ${CLAUDE_SKILL_DIR}/scripts/board
 
 # Swarm
 
-This conversation is now the **coordinator** of a swarm. The task:
+This conversation runs a swarm. The task:
 
 $ARGUMENTS
 
 If no task is given above, ask the user what the swarm should do and stop. If the task is `resume` or `resume <RUN>`, follow **Resuming a run** below instead of `init`.
 
-The coordinator runs on this conversation's own model, in this turn and every later one (this turn at medium effort); the run's summary names the model each step ran on. If the user named another model or effort for the coordinator, tell them to switch this conversation's model or effort themselves before the team starts, since a skill cannot change either.
+**Your role.** You are the **leader**: you plan with the user, make the run, write its charter, start a coordinator agent and report the result. After `init` that agent takes every step this skill gives the coordinator, and `leading.md` says what stays yours. Only when the user asks to coordinate here (`coordinator=session`) are you the **coordinator**, on this conversation's own model and effort: only the user can switch those.
 
-As coordinator, split the work, brief the workers, prepare the verification candidate, and report the result. Leave implementation and test execution to the workers and verifier. Carry the user's repository instructions into every brief, including any restriction on commit messages and attribution.
+The coordinator splits the work, briefs the workers, prepares the verification candidate and reports the result. Workers and the verifier implement and test. Carry the user's repository instructions into every brief, including any restriction on commit messages and attribution.
 
 ## Voice
 
@@ -35,7 +35,7 @@ These references are yours alone, and each one costs you context, so read one on
 | `messaging.md` | When posts are not reaching members, or for a protocol edge case: `re #N`, `FINDING`, a verdict's or a READY's fields |
 | `team-management.md` | When you add, replace or remove a member, when a member is stuck, after a restart or compaction, and when you close the run |
 | `rlm.md` | Only when a piece means reading, in full, content over about 5,000 lines or 50K tokens: a log, a data export, a long document or a whole codebase |
-| `leading.md` | Before `init`, unless the user asked to coordinate here (`coordinator=session`), and again after a compaction of such a run |
+| `leading.md` | Before `init`, unless the user asked to coordinate here. Hooks bring it back after a compaction |
 
 Never paste these into a member's prompt or brief: a member has all it needs in its own instructions and its brief. Its type's agent file holds its method and is not yours to load.
 

@@ -23,7 +23,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py DIR ready NAME [--ask|--no-ask] [--re=N[,N]] [COMMIT|HEAD] [--answers=JSON] [--declare=KIND:TARGET ...] [--uncovered=JSON]  record readiness and tell the coordinator, the dependents it lets start, and the verifiers once every worker is ready; HEAD is the checkout's own commit. --answers answers each open finding, {"F1": {"status": "fixed"|"disputed", "evidence": TEXT}}; --declare takes rewrite:<path>, reformat:<path>, newline:<path> or removed:<symbol>, as prepare's --allow; --uncovered lists what the report left out (["x"], or [] for nothing), required of a member stopped at the context ceiling and of its successor; a COMMIT may change only files the member's paths= cover and no other writer claims
        board.py DIR sync NAME [--check-only]      from NAME's checkout, merge the READY commits of its dependencies that HEAD lacks; --check-only lists them
        board.py DIR confirm NAME SEQ [assign=N[,N]:MEMBER ...] [accept=N[,N]:REASON ...]  accept an investigator finding and release its dependents. What the finding left uncovered stays open, in attention, until each item, by its number in the report, is given to a member or accepted uncovered with a reason: with the confirm or by the same command later
-       board.py DIR diff NAME BASE                 for a read-only member, which has no shell: write what the project's HEAD changed since it parted from BASE to DIR/diffs/NAME.patch, and print where each file is in it
+       board.py DIR diff NAME BASE                 for a read-only member, which has no shell: write what the project's HEAD changed since it parted from BASE, or what A..B changed, to a file in DIR/diffs, and print where each file is in it. A project folder that only holds repositories takes FOLDER:BASE
        board.py DIR revise NAME --ask|--no-ask [--re=N[,N]] [REASON]  withdraw readiness before starting a fix
        board.py DIR wake                          list pending wakes, including the post sequence
        board.py DIR claim NAME ID SEQ             claim delivery through SEQ and print its token
@@ -2958,7 +2958,7 @@ def main(argv):
             given = None
             if cmd == "verdict":
                 try:
-                    given = verdict_fields(text)
+                    given = verdict_fields(text, policy_of(state)["fresh_verifier"] == "on")
                 except ValueError as error:
                     sys.exit("%s. Nothing was posted" % error)
                 if members[sender].get("role") != "verifier":
@@ -3241,6 +3241,10 @@ def main(argv):
             if still:
                 print("OPEN: %s still open to you; only --re=N closes it, and a post naming nobody wakes nobody: "
                       "post %s --no-ask --re=%d <answer>" % (", ".join("#%d from @%s" % pair for pair in still), sender, still[0][0]))
+            for name in briefs:
+                if writes(members[name]):
+                    print("@%s may edit: %s" % (name, ", ".join(claims(members[name]))) if claims(members[name])
+                          else "@%s has no paths=" % name)
             if current is not None and answer != current:
                 print("note: this verdict is recorded as answering candidate %s, %s, so candidate %s, the one being verified "
                       "now, keeps its test and its pass. If it is about %s, post it again with that id in its first line"
@@ -3803,10 +3807,16 @@ def main(argv):
             member.pop("leftover", None)  # an earlier report's: this one says what is left now
             if entries:
                 member["leftover"] = {"seq": latest["seq"], "items": entries}
+            is_shell_missing = not state.get("no_shell_said") and all(kind_of(entry) in READ_ONLY for entry in team_of(members).values())
+            if is_shell_missing:
+                state["no_shell_said"] = True  # once per run: saved with the post below
             posted = post_message(COORDINATOR, "READY %s\nConfirmed %s's finding #%d. Read it with show --post=%d (or the board tool's show action with seq: %d)."
                                   % (name, name, latest["seq"], latest["seq"], latest["seq"]), recipients, save_roster=True, kind="ready",
                                   subject=name, revision=None)
             posts.append(posted)
+            if is_shell_missing:
+                print("note: no active member has a shell, so nobody can run a check a finding names. Register the author of the "
+                      "report as a worker with writes=0")
             run_plan(COORDINATOR)  # a confirmed finding may be the report that completes the team
             member = members[name]  # the plan lets the lock go, and reads the roster again
             say_open()

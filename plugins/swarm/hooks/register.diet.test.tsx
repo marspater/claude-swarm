@@ -5,7 +5,7 @@ import { gate, OWNED, owning, posts, settle, toolCall, type Draft } from './regi
 // the team, every peek ends with the `next:` line board.py's attention block ends with, and COMPACT stands in for the
 // session's own compaction call.
 function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; window?: number; messages?: () => number | undefined; grown?: () => number; quiet?: boolean; agents?: string; compact?: () => void; usageHold?: () => Promise<void> | undefined } = {}) {
-  const state: { title: string; closed?: boolean; policy?: { compact_at?: string; coordinator?: 'agent' | 'session' }; members: {
+  const state: { title: string; guide?: string; closed?: boolean; policy?: { compact_at?: string; coordinator?: 'agent' | 'session' }; members: {
     coordinator: { role: string; last_read_seq: number }
     inv1: { role: string; profile: string; id: string; last_read_seq: number }
   } } = { title: 'Diet swarm', members: {
@@ -17,7 +17,7 @@ function dietRun(on: Parameters<typeof owning>[0], options: { tokens?: number; w
   // finds none, as on disk. The long-conversation note reads that run's own policy, not the parent's.
   const { seen, answer, board } = owning(on, {
     board: () => posts(...list), roster: () => JSON.stringify(state), exists: path => path.endsWith('/current'),
-    read: path => path.endsWith('/current') ? 'diet' : path === '/project/.swarm/members.json' ? '' : undefined,
+    read: path => path.endsWith('/current') ? 'diet' : path === '/project/.swarm/members.json' ? '' : path.endsWith('/references/leading.md') ? state.guide : undefined,
   })
   const usage = { tokens: options.tokens ?? 10_000 }
   // A read the test holds answers once it lets go: the run can change hands while a host call is in flight.
@@ -252,6 +252,11 @@ test('a run made with a coordinator agent tells its maker to lead it, and one ke
   const led = (await init()).context?.join(' ') ?? ''
   expect(led).toContain('You lead it: Read ')
   expect(led).toContain('/skills/swarm/references/leading.md now')
+  // Its guide comes with the note where the hooks can read it, and once: a conversation that holds it is not sent it again.
+  run.state.guide = '# Leading a run\n\nIts text.'
+  expect((await init()).context?.join(' ')).toContain('You lead it by its guide, leading.md, post the charter')
+  run.state.guide = 'A second copy.'
+  expect((await init()).context?.join(' ')).not.toContain('A second copy.')
   expect(led).not.toContain('already holds about')
   run.state.policy = { coordinator: 'session' }
   expect((await init()).context?.join(' ')).not.toContain('You lead it')

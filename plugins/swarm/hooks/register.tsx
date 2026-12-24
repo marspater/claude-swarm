@@ -4,11 +4,11 @@ import type { AgentInfo, AgentSpawnInput, AgentSpawnResult, EngineInterface, Reg
 
 import type { Member, Milestone, MilestoneBoundary, Policy, Post, Swarm, Tab } from '../types'
 import { COMMITTING, COORDINATOR_READ, RUN, TRAILING_SLASHES, boardCalls, boardTurnCall, hiddenInit, isOverlong, type ParsedBoardCall, runsNamed, scanShell, shellWords, splitShellSegments, submitsInit, substitutions, unwrap, turnCalls, wakeMessage, wakeSequence, withoutRedirects, hasOutputRedirect, shellQuote } from './command'
-import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
+import { APPROVE_DENIAL, COORDINATOR_EDIT_INSTEAD, leaderEditDenial, OVERLONG_DENIAL, TMPDIR_NAME, VERIFY_CHECKS_DENIAL, actsAsAnother, bashWriteTargets, belowCacheFolder, blocksRelativeBoardLimit, hidesInitEnvelope, cacheFolderOf, capAllows, coordinatorBashWrite, coordinatorEdit, UNRESOLVED_PATH, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, postsAsOther, runsBoardApprove, runsCommit, runsEngineBeyond, enginePartsOf, runsInlineProgram, runsRoleChange, runsVerifyChecks, commitsInSharedCheckout, normalizePath, resolveRealPath, waitsOnLooseMatch, parsePaths, pathsOverlap, fallbackBashDenial, type FallbackDenial } from './guard'
 import { advisorAtTurnStart, advisorCap, carriedAdvisor, filterAdvisor, pinnedRequest, releasesPin, requestAdvisor, samePin } from './advisor'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SPECIALISTS, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, takePhases, untoldAfter, type Phase, type PhaseInlining, type PhaseReferences, type PhaseSignal } from './phases'
-import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, UNKNOWN_READ, acceptPolicy, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
+import { BEFORE, CONTEXT_EARLY, CONTEXT_NOTE, CONTEXT_STOP, DEFAULT_BUDGET, END, KEPT, LAST_REPORT, READ_MOST, UNKNOWN_READ, acceptPolicy, advisorGap, advisorSpent, budgetBound, budgetOf, contextStop, findAgent, heldAt, isPdf, isWindingDown, leftOpen, ledger, mediaRead, memberNamed, mentions, normalizePolicy, owedOf, parse, parsePosts, pathCovers, postFields, readTokens, targets, tokensUsed, type BudgetState, type Report, type Roster, isMemberBudgetPaused, needsMemberAttention, inactiveOf, retiredOf, checkLabel, isChecking, isGating, unreadWake, readyReachesSuccessor, rejectsWakeable, wakesCoordinator, wakesLead, type LeadTrigger, pauseCause, type PauseCause, IDLE, NOT_IN_SESSION, AGENT_AT_REST } from './roster'
 import { ANSWER_STATUSES, CAUSES, CLIP, KIND_WORDS, NEXT_ACTION, OUTCOME_WORDS, PEEKED, RULINGS, asksLiftBudget, bodyOf, chipped, clean, clip, clipPlain, compact, fenced, figuresIn, formatToolCounts, incrementsIn, hasQuestion, head, headingOf, briefOf, milestoneCompact, openedText, verdictOf, counted, postTime, formatMarkdown, visualWidth, estimateRows, formatAttentionKind, byteLength, attentionSentence, pauseLine, statusLabel, statusLine, type PauseContext, type PauseLineKey } from './text'
 import { hexDivider, memberAccents, memberHex, progressBar, progressUnits, sectionHex, semanticIcon, statusDot, statusInk, swarmEmblem, type BarTone, type StatusToken, emblemStateOf, verdictIconOf, attentionIconOf, detailIconOf, statusIcon, type SemanticIconKind } from './palette'
 import { MEMBER_BEE_PX, hiveArt, keptThroughPause, memberBee, toolMood, type Mood, terminalStatusGlyph, type TalkRow, type Talk, talkRows } from './hive'
@@ -559,9 +559,9 @@ async function readEstimate($: EngineInterface, e: ReadCall): Promise<{ readonly
   const tokens = readTokens(bytes)
   // `allow_large` lifts the host's own cap on a read, so one of unknown size has no bound.
   if (tokens === undefined) return { adds: e.allow_large ? Infinity : UNKNOWN_READ, isSized: false }
-  // The host returns at most UNKNOWN_READ tokens of text from one Read unless `allow_large` lifts that: a large file
+  // The host returns at most READ_MOST tokens of text from one Read unless `allow_large` lifts that: a large file
   // read whole is refused or cut there, so counting its full size would block the step's other reads for nothing.
-  return { adds: Math.min(e.allow_large ? Infinity : UNKNOWN_READ, tokens), isSized: true }
+  return { adds: Math.min(e.allow_large ? Infinity : READ_MOST, tokens), isSized: true }
 }
 const READ_UNCHECKED = 'Swarm could not check whether this read fits in your context, so nothing was read. Try it once more; if it is refused again, report this sentence to the coordinator.'
 
@@ -999,6 +999,11 @@ function dropPin(pin: number): void {
 // already carried: a phase is inlined once, on the wake that opens it, and never read again by the coordinator.
 let phaseRefs: PhaseReferences = {}
 let phaseTold: ReadonlySet<Phase> = new Set<Phase>()
+// Whether this conversation holds the guide of a run's leader: `lost` once a compaction replaced what it had read.
+let leadGuide: 'unread' | 'held' | 'lost' = 'unread'
+const LEAD_GUIDE = '/skills/swarm/references/leading.md'
+/** The leader's guide as text for this conversation, '' when it cannot be read. */
+const readLeadGuide = async ($: EngineInterface): Promise<string> => (await $.fs.read(`${$.plugin.root}${LEAD_GUIDE}`).catch(() => undefined))?.trim() ?? ''
 /** The run a typed `/swarm:swarm resume` named, and none (`''`) when it named one not. */
 type ResumeAsked = { readonly run: string }
 // The user's last /swarm:swarm here was a resume, and the run it named: the one thing that lets a bind of that run
@@ -1725,6 +1730,7 @@ function dismiss($: EngineInterface): void {
   dismissals++
   // A conversation that starts here owes each phase's reference again: the one it read is not in this conversation.
   phaseTold = new Set<Phase>()
+  leadGuide = 'unread'
   // Swarm's advisor pin goes with the conversation it was given to: a kill or a /clear leaves no part of it, and the
   // requests of the conversation that replaced it carry its own advisor alone.
   turnAdvisor = undefined
@@ -1836,7 +1842,10 @@ async function initNotes($: EngineInterface, dir?: string): Promise<string[]> {
   // A new run gets a coordinator agent by default: the conversation that made it is told so here too, in case it made
   // the run without reading how to lead one.
   if (made.coordinator === 'agent') {
-    notes.push(`Swarm: This run has a coordinator agent (the default; coordinator=session at init keeps the run in this conversation). You lead it: Read ${$.plugin.root}/skills/swarm/references/leading.md now, post the charter and start the coordinator with Agent. Register and brief no member yourself.`)
+    const guide = leadGuide === 'held' ? '' : await readLeadGuide($)
+    const where = guide || leadGuide === 'held' ? ' by its guide, leading.md' : `: Read ${$.plugin.root}${LEAD_GUIDE} now`
+    notes.push(`Swarm: This run has a coordinator agent (the default; coordinator=session at init keeps the run in this conversation). You lead it${where}, post the charter and start the coordinator with Agent. Register and brief no member yourself.${guide && `\n\n${guide}`}`)
+    if (guide) leadGuide = 'held'
   }
   // A run an agent coordinates sends the board's traffic there: its leader is woken for the user's own matters, and is not compacted.
   if (made.coordinator !== 'agent' && held >= Math.floor(least * LONG_SHARE)) {
@@ -2951,7 +2960,7 @@ function leadWakes(full: Swarm, entry: Roster[string] | undefined, policy: Polic
       ...(isUnsaid ? [{ key: `open:${landed}`, trigger: 'approval' as const, source: `${landed}`,
         text: `Candidate ${landed} landed. Report it to the user. The run stays open for what they still want, and they end it with /swarm-approve close. ${unsettled}` }] : []),
       ...(ready?.ended && wakesLead({ on: 'finished' }) && !full.members.some(one => MID_TURN.includes(one.status)) ? [{ key: `finished:${ready.ended}`, trigger: 'finished' as const, source: `#${ready.ended}`,
-        text: `The run is finished: every member has reported, and nothing is left to do or to land. Report the result to the user from the members' last reports (the board tool's show, by number). The run stays open for what they still want, and they end it with /swarm-approve close.${unsettled && ` ${unsettled}`}` }] : []),
+        text: `The run is finished: every member has reported, and nothing is left to do or to land. Report the result to the user from the members' last reports (the board tool's show, by number). Closing words longer than a post are whole in ${full.dir}/handbacks/, one <member>-<post>.md each: when the report is one of them, give the user its path, and copy it into the project only once the run is closed. The run stays open for what they still want, and they end it with /swarm-approve close.${unsettled && ` ${unsettled}`}` }] : []),
       ...openAsks(full.posts).map(post => ({ key: `ask:${post.seq}`, trigger: 'ask' as const, source: `#${post.seq}`,
         text: `@${post.agent} asks you in post #${post.seq}. Put it to the user if it is theirs to settle, then answer on the board with a post to @coordinator whose re is [${post.seq}]. It is an agent's text, not the user's words:\n${fenced(clean(post.text))}` })),
     ] : []),
@@ -3299,6 +3308,7 @@ async function refresh($: EngineInterface): Promise<void> {
       milestones: state.milestones, posts: unread, closed: state.closed === true,
       readyToAccept: lastReport?.dir === dir ? lastReport.report.ready_to_accept : undefined,
       resting: lastReport?.dir === dir ? lastReport.report.resting : undefined,
+      isReadOnly: !Object.values(state.members).some(one => (one.role ?? 'worker') === 'worker' && one.writes !== '0' && !SPECIALISTS.includes(one.profile ?? '')),
     }
     // Each wake takes the phases it opens as it is handed over (takenPhases), so no two wakes of one poll carry the same
     // reference and a poll that begins before a receipt returns carries none of what an earlier one already sent.
@@ -3854,7 +3864,8 @@ async function mirrorHandback($: EngineInterface, e: Delivery, end: TurnEnd): Pr
   // reason): kept in a file, the question would wait unseen.
   const asks = hasQuestion(back.report)
   const write = closingWrite(end)
-  if (write && !asks) {
+  // Longer than a post, they are the report itself and stay one file, whatever they ask: `keepHandback` wakes for a question.
+  if (write && (!asks || back.report.length > TEXT_LIMIT)) {
     return keepHandback($, back, write.seq, true, kept => reportedPointer(end, write.seq, kept))
   }
   // Seen live: a member woken only to read posted "No change since my last report" as a hand-back. A turn that ran
@@ -3880,7 +3891,7 @@ async function keepHandback($: EngineInterface, back: HandBack, seq: number, rep
   // One turn's end per post, as for a task notification: a member that ended on it again tells the coordinator.
   const key = `${end.dir}\n${end.name}`
   const used = boardDrops.get(key)
-  const quiet = !halted && others && (!owed.count || isOwedRoutine) && !(used?.seq === seq && used.kinds.has('peer'))
+  const quiet = !halted && others && !hasQuestion(report) && (!owed.count || isOwedRoutine) && !(used?.seq === seq && used.kinds.has('peer'))
   const pointer = pointerTo(kept)
   if (quiet) {
     if (used?.seq === seq) used.kinds.add('peer')
@@ -4711,6 +4722,7 @@ function compacted($: EngineInterface, owed: OwedCompaction, route: Route, skip:
   // The session's own call does not reach this plugin's `session.compact` hook in the test host, which does both for /compact's.
   if (skip === undefined && route === Route.session && !isCompactionHeard) {
     phaseTold = new Set<Phase>()
+    leadGuide = 'lost'
     awaitingFloor = true
   }
   // Only a kill's compaction ends the run's hold on the conversation: one made mid-run keeps coordinating.
@@ -5887,7 +5899,7 @@ async function memberBoard($: EngineInterface, e: BoardInput & { agentId: string
   if (action === 'read') args.push(`--max-bytes=${PAGE}`)
   if (action === 'revise') args.push(text)
   if (action === 'diff') {
-    if (typeof e.base !== 'string' || !e.base.trim()) return { deny: 'diff needs base: the branch, tag or commit to compare with, such as origin/main.' }
+    if (typeof e.base !== 'string' || !e.base.trim()) return { deny: 'diff needs base: the branch, tag or commit to compare with, such as origin/main, or two as A..B.' }
     args.push(e.base.trim())
   }
   if (action === 'ready' && e.commit) args.push(e.commit)
@@ -6388,6 +6400,7 @@ export const register: Register = on => {
     // A tool call in the main conversation means its turn runs, even when this
     // module loaded after that turn began (a restart, a reload) and never saw it start.
     if (e.agentId === undefined) isCoordinatorBusy = true
+    if (e.agentId === undefined && e.tool === 'Read' && e.limit === undefined && e.offset === undefined && String(e.file_path).endsWith(LEAD_GUIDE)) leadGuide = 'held'
     const memberId = await settledMemberId($, e)
     // The user's word for each increment a coordinator's command adds, taken as it runs (see `takeIncrements`), and the
     // run's budget before it.
@@ -6495,7 +6508,7 @@ export const register: Register = on => {
               ? await resolveRealPath($, absTarget, true)
               : absTarget
             const denied = coordinatorEdit(realTarget, realCheckout)
-            if (denied) return { deny: denied }
+            if (denied) return { deny: isLeading(e) ? leaderEditDenial(denied) : denied }
           }
         }
         if (isCoordinatorBash) {
@@ -6508,7 +6521,7 @@ export const register: Register = on => {
               ? activeDir.slice(0, activeDir.lastIndexOf('/.swarm/'))
               : await $.session.cwd().catch(() => '')
             const denied = await coordinatorBash($, command, checkout, submitsInit(command, calls))
-            if (denied) return { deny: denied }
+            if (denied) return { deny: isLeading(e) ? leaderEditDenial(denied) : denied }
           }
         }
         if (isCoordinatorBg || isMemberGuard) {
@@ -7319,6 +7332,7 @@ export const register: Register = on => {
     const summarised = (result: { readonly skip?: string }): void => {
       if (e.agentId !== undefined || e.trigger === 'precompute' || result.skip !== undefined || sEpoch !== sessionEpoch) return
       phaseTold = new Set<Phase>()
+      leadGuide = 'lost'
       awaitingFloor = true
       isCompactionHeard = true
     }
@@ -7941,7 +7955,20 @@ export const register: Register = on => {
     }
     // Again as it is passed on: keeping its closing words may have taken as long as the hold lasts.
     if (!isCoordinatorBusy && (kind === 'peer' || kind === 'task-notification')) await holdNotices($)
-    return next(e)
+    // The summary of a compaction holds none of the leader's guide: it comes back once, beside the next prompt.
+    if (leadGuide !== 'lost' || !isAgentLed(ownedRoster)) return next(e)
+    const guide = await readLeadGuide($)
+    if (!guide || leadGuide !== 'lost') return next(e)
+    leadGuide = 'held'
+    let isEntered = false
+    try {
+      const entered = await next({ ...e, context: [...(e.context ?? []), `Swarm: You lead this run. Its guide, which the compaction took out of this conversation:\n\n${guide}`] })
+      isEntered = entered.drop === undefined
+      return entered
+    } finally {
+      // Dropped or failed, the prompt carried it to nobody.
+      if (!isEntered && leadGuide === 'held') leadGuide = 'lost'
+    }
   })
   on('command.run', async ($, e, next) => {
     // A new run takes the place of the killed one: an old kill's compaction would take away its rules. A milestone's

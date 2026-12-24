@@ -502,11 +502,12 @@ export const CONTEXT_NOTE = 150_000
 export const CONTEXT_STOP = 200_000
 /** A verifier's own stop, above the four peaks measured in one run (n=4, 268k the highest): board.py VERIFIER_STOP. */
 export const VERIFIER_STOP = 300_000
-/** File bytes to a token: 3.5 English characters on models before Claude 4.7 (the docs' glossary), whose text counts about 30% more since
- *  (the token-counting page), so 2.7, rounded down for code and for the line numbers a Read adds. */
-const BYTES_PER_TOKEN = 2.5
-/** What a read whose size is not known counts as: the most tokens of text one Read returns by default. */
+/** File bytes to a token, the line numbers a Read adds included: measured on the reads of a Swift and C++ audit (2026-12-24). */
+const BYTES_PER_TOKEN = 2
+/** What a read whose size is not known counts as: the host's own cap on one Read, by an estimate of its own. */
 export const UNKNOWN_READ = 25_000
+/** The most one Read counts as by default: under that cap a file of 87,654 characters came back whole, 44k at the rate above. */
+export const READ_MOST = 45_000
 // What a file that is not read as text adds at most, whatever its bytes, which compression makes few: an image's
 // visual-token limit (4,784), and for each page of a PDF up to 3,000 tokens of text and 1,568 of image (the docs' vision
 // and PDF pages). One Read returns at most 20 pages, and a PDF of more than 10 only by its `pages`.

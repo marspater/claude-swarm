@@ -7,7 +7,7 @@ import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneB
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
 import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, boardTurnCall, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { drawGraph, edgesOf, isBroadcast } from './graph'
-import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
+import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, leaderEditDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
 import { DEFAULT_EFFORT, DEFAULT_MODEL, LATEST, SWARM_AGENTS, advisorBarred, familyOf, latestOf, sizedEffort } from './models'
 import { PHASES, inlinePhases, phasesOpen, toldAfter, type Phase, type PhaseReferences, type PhaseSignal } from './phases'
@@ -3204,6 +3204,14 @@ test('an unread approval post wakes the coordinator with its candidate as the so
   expect(unreadWake([{ seq: 5, approval: { what: 'close' } }])).toEqual({ triggers: ['unread'], sources: ['#5'] })
 })
 
+test('a leader is told to post its change to the coordinator, and never to register a worker', () => {
+  for (const denied of [coordinatorEdit('/project/src/a.ts', '/project'), coordinatorBashWrite('/project/src/a.ts', '/project'), coordinatorEdit('', '/project')]) {
+    const told = leaderEditDenial(denied!)
+    expect([told.includes('Post the change to @coordinator'), told.includes('Register a worker'), /the coordinator does/.test(told), told.includes('$TMPDIR')]).toEqual([true, false, false, true])
+  }
+  expect(leaderEditDenial('Another refusal of the coordinator.')).toBe('Another refusal of the coordinator.')
+})
+
 test('coordinatorEdit refuses paths inside the project or unresolvable paths and allows outside ones', () => {
   expect(coordinatorEdit('/project/src/a.ts', '/project')).toContain('Register a worker')
   expect(coordinatorEdit('/project/.swarm/run/notes.md', '/project')).toContain('Register a worker')
@@ -3250,13 +3258,19 @@ test('runsInlineProgram reads the interpreters whose program names files the com
     'perl -e x', 'ruby -e x', 'php -r x', "bash -c \"python3 -c 'x'\"", 'deno eval x', 'bun -e x', 'osascript -e x']) {
     expect([command, runsInlineProgram(command)]).toEqual([command, true])
   }
+  // A program read from the interpreter's input is in no file either, whatever feeds it.
+  for (const command of [`python3 <<'EOF'\nopen("src/a.ts", "w")\nEOF`, `python3 - <<'EOF'\nx\nEOF`, `python3 -B - /project <<'EOF'\nx\nEOF`, 'cat x.py | python3', 'cat x.py | python3 -u -',
+    'python3 < x.py', "python3 <<< 'x'", 'python3 /dev/stdin < x.py', 'cat x.js | node', 'cat x.js | bun run -', 'python3 -- - < x.py', "cat x.py | bash -c 'python3'"]) {
+    expect([command, runsInlineProgram(command)]).toEqual([command, true])
+  }
   // An option's value is no script: \`-c\` is still read past it, whatever the interpreter calls the option.
   for (const command of [`python3 -W ignore -c 'open("src/a.ts", "w").write("x")'`, 'python3 -X dev -c x', 'python3 -W ignore -X dev -c x',
     'python3 --check-hash-based-pycs always -c x', 'node -r ./setup.js -e x', 'node --require ./setup.js --eval x', 'ruby -I lib -e x']) {
     expect([command, runsInlineProgram(command)]).toEqual([command, true])
   }
   for (const command of ['python3 tests/check.py', 'python3 -m unittest tests.test_board', 'python3 script.py -c x', 'python3 --version',
-    'python3 -W ignore script.py -c x', 'node -r ./setup.js script.js -e x', 'python3 -- -c x', 'bun test', 'ls -la', 'echo python3 -c x']) {
+    'python3 -W ignore script.py -c x', 'node -r ./setup.js script.js -e x', 'python3 -- -c x', 'bun test', 'ls -la', 'echo python3 -c x',
+    `python3 script.py <<'EOF'\nx\nEOF`, 'cat a.json | python3 -m json.tool', 'cat a | node script.js -', 'python3 script.py < a', 'node --test', 'python3 -V', 'bun run build', 'cat a | jq .']) {
     expect([command, runsInlineProgram(command)]).toEqual([command, false])
   }
 })
@@ -4489,6 +4503,8 @@ test('each phase opens from the board’s structured fields, and a run with none
   expect(phasesOpen(phaseSignal({ items: [attention('dispatch')] }))).toEqual(['verification'])
   expect(phasesOpen(phaseSignal({ items: [attention('stale')] }))).toEqual(['verification'])
   expect(phasesOpen(phaseSignal({ posts: [reported({ owes_prepare: true })] }))).toEqual(['verification'])
+  // An audit's last report owes no candidate: its wake carries no verification guide.
+  expect(phasesOpen(phaseSignal({ posts: [reported({ owes_prepare: true })], isReadOnly: true }))).toEqual([])
   // Rework: the board's items, and the verdict or REVISE that asks for changes.
   expect(phasesOpen(phaseSignal({ items: [attention('rework')] }))).toEqual(['rework'])
   expect(phasesOpen(phaseSignal({ items: [attention('dispute')] }))).toEqual(['rework'])

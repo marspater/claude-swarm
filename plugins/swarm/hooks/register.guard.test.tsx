@@ -2,7 +2,7 @@ import type { McpToolInputs } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import { actsAsAnother } from './guard'
 import { RESTART_AT } from './lease'
-import { BOARD, EVERY_WAKE, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, ledRun, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, swarmCommand, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
+import { BOARD, EVERY_WAKE, OLD_RUN, OWNED, PANE, REFUSED, ROSTER, agent, drives, idleHost, served, swarmOf, projectHost, auditEngine, framedHandBack, gate, handedBack, killCommand, killable, LEAD_GUIDE, ledRun, lsFiles, owning, plainHandBack, posts, quietRun, settle, sharedWriter, strangerTo, swarmCommand, toolCall, type On, type ToolInput, type Draft } from './register.fixtures'
 
 // The run-folder guard reads the run path as the member typed it: what the shell would expand is refused by name, what a
 // quote or an escape makes literal is the folder's own name, and `$PWD` is the session's own folder only while nothing
@@ -3921,7 +3921,11 @@ test('while an agent coordinates, this conversation posts to it, stops the run a
   expect(held).toContain('Type the board script and the run folder in full')
   expect(held).toContain('`python3 $B $R status`')
   expect((await asked($, { tool: 'Bash', command: `${COORDINATED} status && ${COORDINATED} close` })).deny).toContain('Yours, and allowed when sent without the rest')
-  expect((await asked($, { tool: 'Edit', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' })).deny).toContain('does not edit project files')
+  for (const change of [{ tool: 'Edit', file_path: '/project/src/a.ts', old_string: 'a', new_string: 'b' }, { tool: 'Bash', command: 'echo x > /project/src/a.ts' }]) {
+    const { deny } = await asked($, change)
+    expect([change.tool, deny]).toEqual([change.tool, expect.stringMatching(/the leader does not .*Post the change to @coordinator/)])
+    expect((await asked($, { ...change, agentId: 'c1' })).deny).toContain('Register a worker')
+  }
   expect((await board('limit', { options: ['budget=9000000'] })).deny).toContain('the budget is the user\'s')
   expect([ran, commands()]).toEqual([[], []])
   await $.prompt.submit({ text: 'Raise the budget to 9M', origin: { kind: 'composer' }, wait: false })
@@ -4225,6 +4229,28 @@ for (const { name, policy, happens, lead, agent } of LEAD_CASES) {
   })
 }
 
+test('a compaction takes the leader\'s guide out of its conversation, and the next prompt that enters brings it back once', async ($, on) => {
+  const summary = [{ role: 'user', text: 'The summary.', toolUses: [] }]
+  on('session.compact', () => ({ messages: summary }) as never)
+  const led = await ledRun($, on, { id: 'c1' }, { policy: { coordinator: 'agent', close: 'user' } })
+  const says = async (text: string): Promise<boolean> => {
+    await $.prompt.submit({ text, origin: { kind: 'composer' }, wait: false })
+    return led.seen.contexts.at(-1)!.some(block => block.includes(LEAD_GUIDE))
+  }
+  expect(await says('How far is it?')).toBe(false)
+  await $.session.compact({ trigger: 'auto', agentId: 'a1', messages: summary } as never)
+  expect(await says('And now?')).toBe(false)
+  await $.session.compact({ trigger: 'auto', messages: summary } as never)
+  led.seen.isDropped = true
+  expect(await says('Not taken')).toBe(true)
+  led.seen.isDropped = false
+  expect([await says('First after it'), await says('Second')]).toEqual([true, false])
+  // Read again by hand, it is not sent a second time.
+  await $.session.compact({ trigger: 'auto', messages: summary } as never)
+  await asked($, { tool: 'Read', file_path: '/plugin/skills/swarm/references/leading.md' })
+  expect(await says('After its own read')).toBe(false)
+})
+
 test('the leader hears of a finished run once, when the coordinator\'s own turn is over', async ($, on) => {
   const led = await ledRun($, on, { id: 'c1' }, { policy: { coordinator: 'agent', close: 'user' } })
   await restRole($, led)
@@ -4238,7 +4264,7 @@ test('the leader hears of a finished run once, when the coordinator\'s own turn 
   led.agents[0]!.status = 'completed'
   await endsTurn($, 'c1-last')
   for (let i = 0; i < 8; i++) await led.clock.advance(2000)
-  expect(led.seen.prompts.map(text => text.includes('The run is finished'))).toEqual([true])
+  expect(led.seen.prompts.map(text => text.includes('The run is finished') && text.includes('/handbacks/'))).toEqual([true])
 })
 
 for (const [who, agentId, told] of [['the leader', undefined, 0], ['the coordinator\'s agent', 'c1', 1]] as const) {

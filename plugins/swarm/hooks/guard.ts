@@ -1615,7 +1615,15 @@ export const UNRESOLVED_PATH = /[$`~*?[{]/
  * outside CHECKOUT.
  */
 /** What the coordinator does with a change of its own while a run is open: the run is the user's to end. */
-export const COORDINATOR_EDIT_INSTEAD = 'Register a worker for the change, or post it to the member that owns the file. Write a file of your own outside the project, under $TMPDIR, its path spelled in the command (`cat > "$TMPDIR/notes.md"`). Your own edits are refused until the run is closed.'
+const OWN_FILE_INSTEAD = 'Write a file of your own outside the project, under $TMPDIR, its path spelled in the command (`cat > "$TMPDIR/notes.md"`). Your own edits are refused until the run is closed.'
+export const COORDINATOR_EDIT_INSTEAD = `Register a worker for the change, or post it to the member that owns the file. ${OWN_FILE_INSTEAD}`
+/** The same for the conversation that leads a run an agent coordinates: it registers nobody and posts to no member. */
+export const LEADER_EDIT_INSTEAD = `Post the change to @coordinator, which gives it to a member. ${OWN_FILE_INSTEAD}`
+/** DENIED, a refusal of a coordinator's own change, as the leader of an agent-led run is told it. */
+export function leaderEditDenial(denied: string): string {
+  const at = denied.indexOf(COORDINATOR_EDIT_INSTEAD)
+  return at < 0 ? denied : `${denied.slice(0, at).replaceAll('the coordinator', 'the leader')}${LEADER_EDIT_INSTEAD}`
+}
 
 export function coordinatorEdit(target: string, checkout: string): string | undefined {
   const rawTarget = target.trim()
@@ -1710,39 +1718,60 @@ const INTERPRETER_VALUES: ReadonlyArray<readonly [RegExp, readonly string[]]> = 
 
 /**
  * Whether COMMAND runs an interpreter's inline program (`python3 -c 'open("a","w")'`, `node -e`, `deno eval`), which may
- * write any file its program names. Asked for the coordinator's own Bash alone: a member's writes are checked target by
+ * write any file its program names, or one it reads from its input (`python3 <<'EOF'`, `… | node -`), which names them no
+ * more plainly. Asked for the coordinator's own Bash alone: a member's writes are checked target by
  * target, and refusing its inspection commands would cost more than a program it typed that also writes.
  */
 export function runsInlineProgram(command: string): boolean {
   // Every script the line runs, `bash -c 'python3 -c …'` among them: a program typed into an interpreter is found there.
-  return scriptsRun(command).some(script => script !== UNREAD && scanShell(script).some(stmt => {
+  return scriptsRun(command).some(script => script !== UNREAD && scanShell(script).some((stmt, k, all) => {
     if (stmt.unread) return false
-    const rtk = withoutRtk(shellWords(unwrap(stmt.text).text))
+    const typed = shellWords(unwrap(stmt.text).text)
+    const { words: bare, fed } = withoutRedirects(typed)
+    const rtk = withoutRtk(bare)
     // An rtk form no reader here can place may run an interpreter's inline program among its words: refused as one.
     if (rtk.unknown) return true
     const words = rtk.words
     const at = executableIndex(words)
     const program = words[at] !== undefined ? baseName(words[at]!) : ''
     const found = INLINE_PROGRAMS.find(([name]) => name.test(program))
-    return found !== undefined && reachesInlineOption(found[1], program, words.slice(at + 1))
+    if (found === undefined) return false
+    const isFed = Boolean(stmt.docs?.length) || fed !== undefined || all[k - 1]?.next === '|' || typed.some(word => INPUT_FILE.test(word))
+    return readsProgram(found[1], program, words.slice(at + 1), isFed)
   }))
 }
 
+// A file opened as the input at the start of a word: "<x.py" and "0<x.py"; rejects "<<EOF", "<(ls)", "<&3" and "2<x".
+// https://regex101.com/?flavor=javascript&regex=%5E0%3F%3C%28%3F%21%5B%3C%28%26%3E%5D%29&flags=gm&testString=%3Cx.py%0A0%3Cx.py%0A%3C%3CEOF%0A%3C%28ls%29%0A%3C%263%0A2%3Cx
+const INPUT_FILE = /^0?<(?![<(&>])/
+// The scripts that are an interpreter's own input, and the runners whose `run` comes before the script.
+const INPUT_SCRIPTS: readonly string[] = ['-', '/dev/stdin', '/dev/fd/0']
+const SCRIPT_RUNNERS: readonly string[] = ['bun', 'deno']
+const RUN_WORD = 'run'
+// Python's option that names a module to run, alone or last in a cluster: "-m", "-Bm"; rejects "-c", "--m" and "m".
+// https://regex101.com/?flavor=javascript&regex=%5E-%5BA-Za-z%5D%2Am&flags=gm&testString=-m%0A-Bm%0A-c%0A--m%0Am
+const MODULE_OPTION = /^-[A-Za-z]*m/
+const PYTHON_NAMES: readonly string[] = ['python', 'pypy']
+
 /**
- * Whether OPTION is among the options ARGS leaves for interpreter PROGRAM, read past the values those options take
- * (`python3 -W ignore -c …`). The first word that is no option is the program's script: a `-c` after it is the script's
- * own argument (`python3 script.py -c x`), and so is one after `--`.
+ * Whether interpreter PROGRAM, given ARGS, runs a program no script file holds: one on its inline OPTION, read past the
+ * values its other options take (`python3 -W ignore -c …`), or its input, by name (`-`) or, with no script named, when
+ * something is fed to it (IS_FED) or nothing else is on the line. The first word that is no option is the program's
+ * script: a `-c` after it is the script's own argument (`python3 script.py -c x`), and so is one after `--`.
  */
-function reachesInlineOption(option: RegExp, program: string, args: readonly string[]): boolean {
+function readsProgram(option: RegExp, program: string, args: readonly string[], isFed: boolean): boolean {
   const valued = INTERPRETER_VALUES.find(([name]) => name.test(program))?.[1] ?? []
   for (let k = 0; k < args.length; k++) {
     const word = args[k]!
-    if (option.test(word)) return true
-    if (word === END_OF_OPTIONS || !/^[-+]/.test(word)) return false
+    if (option.test(word) || INPUT_SCRIPTS.includes(word)) return true
+    if (word === END_OF_OPTIONS) return k + 1 < args.length ? INPUT_SCRIPTS.includes(args[k + 1]!) : isFed
+    if (k === 0 && word === RUN_WORD && SCRIPT_RUNNERS.includes(program)) continue
+    if (!/^[-+]/.test(word)) return false
+    if (MODULE_OPTION.test(word) && PYTHON_NAMES.some(name => program.startsWith(name))) return false
     // Its value is the next word, which is no option of its own (`-W ignore`, `-X dev`).
     if (valued.includes(word)) k++
   }
-  return false
+  return isFed || !args.length
 }
 
 /**

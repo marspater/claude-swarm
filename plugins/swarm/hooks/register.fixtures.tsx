@@ -72,7 +72,7 @@ export const ROSTER = JSON.stringify({
 export const OWNED = '/project/.swarm/demo-20261116-101010'
 export type On = Parameters<Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>>[1]
 export function owning(on: On, files: { board: () => string; roster: () => string; session?: () => string; cwd?: () => string; root?: () => string; read?: (path: string) => string | undefined; hold?: (path: string) => Promise<void> | undefined; end?: () => Promise<void>; submit?: () => Promise<void> | undefined; exists?: boolean | ((path: string) => boolean) }) {
-  const seen = { commands: [] as string[], prompts: [] as string[], toasts: [] as string[], isDeaf: false, isDropped: false, restore: '' }
+  const seen = { commands: [] as string[], prompts: [] as string[], contexts: [] as (readonly string[])[], toasts: [] as string[], isDeaf: false, isDropped: false, restore: '' }
   on('command.register', () => ({ value: { command: 'swarm-board' } }))
   on('tool.register', (_, spec) => ({ value: { tool: `mcp__swarm__${spec.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -102,6 +102,7 @@ export function owning(on: On, files: { board: () => string; roster: () => strin
   })
   on('prompt.submit', async (_, e) => {
     seen.prompts.push(e.text)
+    seen.contexts.push(e.context ?? [])
     // A prompt the test holds is answered once it lets go, deaf or not as the test says by then.
     await files.submit?.()
     if (seen.isDeaf) throw new Error('no prompt is taken')
@@ -728,6 +729,8 @@ export async function drivenRun($: Engine, on: On, files: {
 export const ROSTER_STATE = JSON.parse(ROSTER) as Record<string, unknown>
 
 /** An open run made with `coordinator=agent`, its conversation bound to it: @parser (a1) and @lexer (a2) work. The board keeps the lease as `board/lease.py` does. */
+/** The leader's guide as these tests hold it. */
+export const LEAD_GUIDE = '# Leading a run\n\nIts text.'
 export async function ledRun($: Engine, on: On, entry: Record<string, unknown> = { id: 'c1' }, more: Record<string, unknown> = {},
   printed: () => unknown = () => ({ stdout: '' })) {
   const state: { members: Record<string, Record<string, unknown>> } & Record<string, unknown> = {
@@ -745,7 +748,7 @@ export async function ledRun($: Engine, on: On, entry: Record<string, unknown> =
     { id: 'a1', description: '@parser: parser', type: 'swarm:worker', status: 'running' },
     { id: 'a2', description: '@lexer: lexer', type: 'swarm:worker', status: 'running' },
   ]
-  const engine = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state) })
+  const engine = owning(on, { board: () => posts(...list), roster: () => JSON.stringify(state), read: path => path.endsWith('/references/leading.md') ? LEAD_GUIDE : undefined })
   const ran: string[] = []
   const stopped: string[] = []
   const isRefusing = { started: false }

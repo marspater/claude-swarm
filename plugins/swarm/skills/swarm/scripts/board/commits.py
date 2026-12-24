@@ -189,32 +189,60 @@ APART_SCAN = 200  # branch tips work_apart reads at most, the results aside
 
 
 # A ref a member may name as a diff's base: "origin/main", "v1.2", "HEAD~3", "0123abcd". Never an option ("--output=x")
-# or a range ("a..b").
+# or a range ("a..b"), whose halves `write_diff` reads one by one.
 BASE_REF = re.compile(r"(?!.*\.\.)[A-Za-z0-9][\w./@{}^~+-]*")
 # The most files a diff's list names: the rest are found in the file itself.
 DIFF_LISTED = 300
 
 
+def nested_repository(home: str, base: str) -> "tuple[str | None, str]":
+    """(the folder directly in HOME that BASE names as `folder:ref`, the ref), or (None, BASE) when HOME is in a repository
+    itself. Raises ValueError, naming the repositories there are, for a base that names none of them."""
+    import verify  # late: verify.py imports this module
+    if verify.toplevel(home) is not None:
+        return None, base
+    with os.scandir(home) as entries:
+        found = sorted(entry.name for entry in entries
+                       if entry.is_dir(follow_symlinks=False) and os.path.exists(os.path.join(entry.path, ".git")))
+    folder, sep, ref = base.partition(":")
+    if sep and folder in found and verify.checked_out(verify.Path(home, folder)):
+        return folder, ref
+    if not found:
+        raise ValueError("the project folder is no Git repository")
+    raise ValueError("the project folder is no Git repository, but holds some: name one before the base, such as %s:HEAD~1. They are: %s" % (
+        shown(found[0]), ", ".join(map(shown, found))))
+
+
 def write_diff(d, name, base):
-    """Write what the project's HEAD holds since it parted from BASE to a file of its own in the run folder's `diffs`, for a member with
-    no shell to read in ranges, and return the lines that say where each file is in it. Commit against commit: no filter,
-    file monitor or other program a work-tree diff may start, and none for textconv or an external diff. Raises ValueError."""
-    if not BASE_REF.fullmatch(base):
-        raise ValueError("base is one branch, tag or commit, such as origin/main")
+    """Write what the project's HEAD holds since it parted from BASE, or for a BASE of `A..B` what B holds against A, to a
+    file of its own in the run folder's `diffs`, for a member with no shell to read in ranges, and return the lines that
+    say where each file is in it. Commit against commit: no filter, file monitor or other program a work-tree diff may
+    start, and none for textconv or an external diff. Raises ValueError."""
     home = os.path.dirname(os.path.dirname(os.path.abspath(d)))
+    nested, ref = nested_repository(home, base)
+    first_ref, dots, last_ref = ref.partition("..")
+    if not BASE_REF.fullmatch(first_ref) or (dots and not BASE_REF.fullmatch(last_ref)):
+        raise ValueError("base is one branch, tag or commit, such as origin/main, or two as A..B")
+    home, inside = (os.path.join(home, nested), nested + "/") if nested else (home, "")
 
     def ask(*args, optional=False):
         return (git(home, *args, optional=optional) or b"").decode(errors="replace")
-    commit = ask("rev-parse", "--verify", "--quiet", base + "^{commit}", optional=True).strip()
-    tip = ask("rev-parse", "--verify", "--quiet", "HEAD^{commit}", optional=True).strip()
-    since = ask("merge-base", commit, tip, optional=True).split() if commit and tip else []
-    if not since:
-        raise ValueError("%s is no commit this project's HEAD shares history with" % base)
-    start = since[0]
+    commit = ask("rev-parse", "--verify", "--quiet", first_ref + "^{commit}", optional=True).strip()
+    tip = ask("rev-parse", "--verify", "--quiet", (last_ref or "HEAD") + "^{commit}", optional=True).strip()
+    if dots:
+        if not (commit and tip):
+            raise ValueError("%s names no commit here" % (last_ref if commit else first_ref))
+        start = commit
+    else:
+        since = ask("merge-base", commit, tip, optional=True).split() if commit and tip else []
+        if not since:
+            raise ValueError("%s is no commit this project's HEAD shares history with" % base)
+        start = since[0]
     log = ask("log", "--no-color", "--no-show-signature", "--format=%h %s", "%s..%s" % (start, tip))
     patch = ask("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames",
-                "--src-prefix=a/", "--dst-prefix=b/", start, tip)
-    head = ["Commits since %s (%s), newest first:" % (base, start[:12]), *log.splitlines(), ""]
+                "--src-prefix=a/" + inside, "--dst-prefix=b/" + inside, start, tip)
+    since_what = "in" if dots else "since"
+    head = ["Commits %s %s (%s), newest first:" % (since_what, base, start[:12]), *log.splitlines(), ""]
     lines = head + patch.split("\n")
     folder = run_file(d, "diffs")
     os.makedirs(folder, exist_ok=True)
@@ -227,8 +255,8 @@ def write_diff(d, name, base):
     starts = [at for at, line in enumerate(lines, 1) if at > len(head) and line.startswith("diff --git ")]
     ends = [at - 1 for at in starts[1:]] + [len(lines)]
     listed = ["  lines %d-%d  %s" % (first, last, lines[first - 1].rsplit(" b/", 1)[-1]) for first, last in zip(starts, ends)]
-    return ["%s: %d commit(s) and %d file(s) changed since %s, %d lines. Uncommitted edits are not in it." % (
-                path, len(log.splitlines()), len(starts), base, len(lines)),
+    return ["%s: %d commit(s) and %d file(s) changed %s %s, %d lines. Uncommitted edits are not in it." % (
+                path, len(log.splitlines()), len(starts), since_what, base, len(lines)),
             *listed[:DIFF_LISTED],
             *(["  and %d more: Grep the file for ^diff --git" % (len(listed) - DIFF_LISTED)] if len(listed) > DIFF_LISTED else []),
             *(["Read the ranges you need with offset and limit, never the whole file at once."] if starts else [])]

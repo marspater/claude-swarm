@@ -541,10 +541,14 @@ def verdict_findings(given, outcome):
     return raised, ruled
 
 
-def verdict_fields(raw):
+# The causes two workers can share: any other new finding is one worker's, and goes in a verdict that rejects it alone.
+SHARED_CAUSES = ("seam", "integration")
+
+
+def verdict_fields(raw, is_only_verdict=False):
     """The verdict action's input, a JSON object, checked for shape: {"outcome", "candidate", "rejects", "findings",
     "rulings", "unread", "unguarded", "note"}. Raises ValueError with what is wrong. Whether the ids, workers and candidate are this run's is
-    the caller's to check, under the lock."""
+    the caller's to check, under the lock. IS_ONLY_VERDICT: the run retires its verifier after this one, so all it found goes in it."""
     try:
         given = json.loads(raw)
     except ValueError:
@@ -560,6 +564,12 @@ def verdict_fields(raw):
         raise ValueError("candidate is the id `prepare` printed")
     rejects = verdict_rejects(given, outcome)
     raised, ruled = verdict_findings(given, outcome)
+    # Each worker a fail rejects must answer every new finding in it. Seen live: five went to three workers, and two could not report.
+    own = next((entry["cause"] for entry in raised if "id" not in entry and entry["cause"] not in SHARED_CAUSES), None)
+    if own and len(rejects) > 1 and not is_only_verdict:
+        raise ValueError("a new %s finding is one worker's, and this fail rejects %s: only a seam or integration finding goes to "
+                         "several. Give each other finding in a verdict of its own, which rejects its owner alone"
+                         % (own, " and ".join("@" + name for name in rejects)))
     note = given.get("note", "")
     if not isinstance(note, str):
         raise ValueError("note is text")

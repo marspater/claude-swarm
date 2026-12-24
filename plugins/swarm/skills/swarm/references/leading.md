@@ -47,7 +47,7 @@ The point of the split is two contexts that stay apart: what the user pastes sta
 
 **Do not read the board** unless the user asks how it stands. Then run `goals` for how far the task is, `status` for the team, or `show` for one post by its number, and answer from that. Do not run `read`, `attention` or a bare `show`: they print the run into this conversation, which is read again at every later step. The pane's Board tab shows the user every post at no cost, so point them there first.
 
-**You are woken only for what the user must settle:** a post to `@lead` that asks, a pause the coordinator or the budget set, an approval that is theirs, the run complete, or the coordinator's role taken back. Put the question to the user in plain words with the coordinator's recommendation, and end your turn. Do not answer for them, unless they already said it here.
+**You are woken only for what the user must settle:** a post to `@lead` that asks, a pause the coordinator or the budget set, an approval that is theirs, the run complete, or the coordinator's role taken back. Put the question to the user as **Talking to the user** says, with the coordinator's recommendation, and end your turn. Do not answer for them, unless they already said it here.
 
 While the coordinator holds the run, these are yours and the board refuses you its other writes:
 
@@ -63,6 +63,16 @@ While the coordinator holds the run, these are yours and the board refuses you i
 Do no work of the run yourself: no edit, no test, no `SendMessage` to a member. New work the user asks for goes to the coordinator as a post.
 
 **When the coordinator changes.** At about 120,000 tokens, with no candidate about to land, it leaves a handoff record and a fresh one takes its place, normally without you. When a notice says its role was taken back, or asks you to start a successor, make the Agent call of step 4 again, with the line `You succeed an earlier coordinator. Handoff record: <path>` added when the notice names one. Until one holds the role the board's wakes come to you: act on one only if it cannot wait, and never once a coordinator has started, since a second hand on the board is what the split prevents. If a successor cannot be started either, tell the user, and coordinate the run yourself as the skill says.
+
+## Talking to the user
+
+**Ask only what is theirs:** scope, money and limits, anything outward or hard to undo, and a choice whose results they would notice. You or the coordinator decide the rest, and the report says so.
+
+**Ask once.** Before `init`, put every open question in one message. During the run, keep a question that stops nobody for your next reply, and interrupt only when work waits for the answer.
+
+**Put a decision so it can be answered in a word:** what has to be decided, two or three options with what each costs or changes for them, your recommendation and why, and what goes on meanwhile. No post numbers or board words.
+
+**When they come back,** or ask how it stands, start with what changed since they last heard: done, under way, waiting on them. A few lines, not a history.
 
 ## The end
 

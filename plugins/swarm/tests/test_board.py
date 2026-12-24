@@ -4246,6 +4246,23 @@ class BoardRegressions(unittest.TestCase):
         assert saved(d)["members"]["v"]["reviews"] == "b2"
         run(d, "replace", "c", "c2", "reviews=b2", ok=False)  # checked on a replacement as on a member
 
+    def test_a_brief_says_what_each_writer_it_reaches_may_edit(self):
+        d = self.init_run()
+        enroll(d, "w paths=src/a.py,docs", "bare", "probe profile=investigator", "note writes=0 paths=lib", "v role=verifier")
+        said = run(d, "post", "coordinator", "--brief=w,bare,probe,note,v", stdin="Shared: the parser. Ask @w.")
+        assert said.splitlines()[1:] == ["@w may edit: src/a.py, docs", "@bare has no paths="], said
+        assert "may edit" not in run(d, "post", "coordinator", stdin="@w one more thing")
+
+    def test_a_confirm_says_once_that_nobody_can_run_a_check(self):
+        for other, expected in (("arch profile=architect", [True, False]), ("note writes=0", [False, False]), ("v role=verifier", [False, False])):
+            d = self.init_run()
+            enroll(d, "probe profile=investigator", other)
+            said = []
+            for _ in expected:
+                run(d, "ready", "probe", stdin="FINDING the retry runs twice")
+                said.append("has a shell" in run(d, "confirm", str(board_posts(d)[-1]["seq"])))
+            assert said == expected, (other, said)
+
     def test_a_read_only_report_is_kept_as_a_file_for_briefs_to_name(self):
         d = self.init_run()
         enroll(d, "scout profile=explorer", "w")
@@ -5852,6 +5869,32 @@ class FindingLedger(unittest.TestCase):
         assert "rulings field" in self._refused(d, "post", "v", stdin="@w checked\nF1: resolved")
         assert len(board_posts(d)) == 1, board_posts(d)  # every refusal posted nothing
 
+    def test_a_fail_of_several_workers_raises_only_what_they_share(self):
+        d = self._run()
+        enroll(d, "x")
+        run(d, "ready", "x", stdin="done")
+        put_table(d, {"candidate": "c1", "path": d, "mode": "shared", "digest": "0" * 64, "detached": False,
+                      "inputs": {"w": [1, None], "x": [2, None]}})
+        seam, unit = {"evidence": "w drops the key x reads", "cause": "seam"}, {"evidence": "w.py:9 leaks", "cause": "unit"}
+        both = {"outcome": "fail", "candidate": "c1", "rejects": ["w", "x"], "findings": [seam, unit]}
+        assert "a verdict of its own" in self._refused(d, "verdict", "v", stdin=json.dumps(both))
+        assert len(board_posts(d)) == 2, board_posts(d)
+        verdict(d, "v", "fail", candidate="c1", rejects=["w", "x"], findings=[seam, {"evidence": "the build of both", "cause": "integration"}])
+        # As the refusal says: each owner's own in a verdict that rejects it alone, on the same candidate.
+        for name in ("w", "x"):
+            verdict(d, "v", "fail", candidate="c1", rejects=[name], findings=[{"evidence": name + ".py:9 leaks", "cause": "unit"}])
+        assert [(post["rejects"], post["findings"]) for post in board_posts(d)[2:]] == [
+            (["w", "x"], ["F1", "F2"]), (["w"], ["F3"]), (["x"], ["F4"])], board_posts(d)
+        # One raised again is no new finding: its cause was given with it, and its owners stay.
+        verdict(d, "v", "fail", candidate="c1", rejects=["w", "x"], findings=[{"id": "F3", "evidence": "still leaks"}])
+
+    def test_a_verifier_the_run_retires_after_one_fail_gives_every_finding_in_it(self):
+        d = run(os.path.join(engine.folder(self), ".swarm", "one"), "init", "One", "fresh_verifier=on").strip()
+        enroll(d, "w", "x", "v role=verifier")
+        for name in ("w", "x"):
+            run(d, "ready", name, stdin="done")
+        assert "recorded: F1, F2" in fail(d, "v", ["w", "x"], "w.py:9 leaks", "x.py:3 leaks")
+
     def test_a_new_finding_names_its_cause_and_one_raised_again_keeps_it(self):
         d = self._run()
         new = {"outcome": "fail", "rejects": ["w"], "findings": [{"evidence": "x"}]}
@@ -5996,7 +6039,7 @@ class FindingLedger(unittest.TestCase):
         d = self._run()
         run(d, "member", "x")
         run(d, "ready", "x", stdin="done")
-        fail(d, "v", ["w", "x"], "The seam between them drops the key.")
+        verdict(d, "v", "fail", rejects=["w", "x"], findings=[{"evidence": "The seam between them drops the key.", "cause": "seam"}])
         run(d, "ready", "w", answers(F1=("disputed", "w.py:9 passes the key on")), stdin="disputed")
         run(d, "ready", "x", answers(F1=("fixed", "x.py:3 reads it now")), stdin="fixed")
         assert "paused" not in fail(d, "v", ["x"], ("F1", "x.py:3 reads the wrong key."))
@@ -12740,19 +12783,49 @@ class WhatWasNotCovered(unittest.TestCase):
         with open(path, encoding="utf-8") as f:
             assert f.read().split("\n") == lines
         os.unlink(other)
-        # A base that is an option, a range or no commit writes nothing, and a member with a shell runs Git itself.
-        for wrong in ("--output=%s" % ran, "start..HEAD", "nowhere", "", "-p"):
+        # A range gives exactly its commits, whatever HEAD holds.
+        git("add", "b.py")
+        git("commit", "-qm", "Change b")
+        said = run(d, "diff", "probe", "start..HEAD~1")
+        assert "1 commit(s) and 2 file(s) changed in start..HEAD~1" in said and "b.py" not in said and said.split(": ")[0] == path, said
+        assert "1 commit(s) and 1 file(s) changed in HEAD~1..HEAD" in run(d, "diff", "probe", "HEAD~1..HEAD")
+        assert "2 commit(s) and 3 file(s)" in run(d, "diff", "probe", "start..HEAD")
+        # A base that is an option or no commit writes nothing, and a member with a shell runs Git itself.
+        for wrong in ("--output=%s" % ran, "nowhere", "", "-p", "start...HEAD", "start..", "..HEAD", "start..HEAD..HEAD",
+                      "start..--output=%s" % ran, "start..nowhere", "app:start"):
             assert "no diff was written" in engine.board(d, "diff", "probe", wrong)[2], wrong
         assert "runs git itself" in engine.board(d, "diff", "w", "start")[2]
         assert not os.path.exists(ran)
         # A link put where the folder goes is not followed out of the run.
         outside = os.path.join(project, "outside")
         os.mkdir(outside)
-        os.unlink(path)
-        os.rmdir(os.path.dirname(path))
+        shutil.rmtree(os.path.dirname(path))
         os.symlink(outside, os.path.dirname(path))
         assert "no diff was written" in engine.board(d, "diff", "probe", "start")[2]
         assert os.listdir(outside) == []
+
+    def test_a_diff_reads_a_repository_below_a_project_folder_that_is_none(self):
+        project = engine.folder(self)
+        for name in ("app", "deps"):
+            git = engine.repository(os.path.join(project, name), {"a.py": "one\n"})
+            write(os.path.join(project, name, "a.py"), "two\n")
+            git("commit", "-qam", "Change " + name)
+        os.makedirs(os.path.join(project, "docs", "deep"))
+        os.symlink("app", os.path.join(project, "link"))
+        engine.repository(os.path.join(project, "docs", "deep"), {})
+        d = run(os.path.join(project, ".swarm", "two"), "init", "Two").strip()
+        enroll(d, "probe profile=investigator writes=0")
+        said = run(d, "diff", "probe", "app:HEAD~1")
+        assert "1 commit(s) and 1 file(s) changed since app:HEAD~1" in said and re.search(r"lines \d+-\d+  app/a\.py$", said, re.M), said
+        with open(said.split(": ")[0], encoding="utf-8") as f:
+            assert "Change app" in f.read()
+        with open(run(d, "diff", "probe", "deps:HEAD~1..HEAD").split(": ")[0], encoding="utf-8") as f:
+            assert "Change deps" in f.read()
+        for wrong in ("HEAD~1", "link:HEAD~1", "docs:HEAD~1", "docs/deep:HEAD", "./app:HEAD~1", "..:HEAD", ":HEAD~1", "nowhere:HEAD"):
+            err = engine.board(d, "diff", "probe", wrong)[2]
+            assert "such as app:HEAD~1. They are: app, deps" in err, (wrong, err)
+        for wrong in ("app:--output=x", "app:", "app:HEAD~1...HEAD", "app:deps:HEAD"):
+            assert "base is one branch" in engine.board(d, "diff", "probe", wrong)[2], wrong
 
 
 class AgentCoordinator(unittest.TestCase):
