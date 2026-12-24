@@ -363,7 +363,7 @@ test('workers, designers and verifiers use the board tool as themselves, within 
   expect((await as('ver-1', { action: 'verdict', outcome: 'fail', candidate: 'c1', rejects: ['alice'], findings: [{ evidence: 'a.ts:3 drops "x" & $1', cause: 'unit' }], rulings: { F1: 'resolved' }, text: 'see the log' })).deny).toBeUndefined()
   // a verdict names the posts it answers as a post does, and never asks
   expect((await as('ver-1', { action: 'verdict', outcome: 'pass', candidate: 'c1', re: [4, 7] })).deny).toBeUndefined()
-  expect((await as('ver-1', { action: 'verdict', outcome: 'pass', candidate: 'c1', unread: ['tests'] })).deny).toBeUndefined()
+  expect((await as('ver-1', { action: 'verdict', outcome: 'pass', candidate: 'c1', unread: ['tests'], unguarded: ['retry'] })).deny).toBeUndefined()
   // a member with no shell has the engine write a branch's changes to a file it can read
   expect((await as('inv-1', { action: 'diff', base: ' origin/main ' })).deny).toBeUndefined()
   const answered = { F2: { status: 'fixed' as const, evidence: 'a.ts:3, the test passes' } }
@@ -380,7 +380,7 @@ test('workers, designers and verifiers use the board tool as themselves, within 
     { args: `${OWNED} revise des --no-ask fixing the spacing`, stdin: undefined },
     { args: `${OWNED} verdict ver`, stdin: JSON.stringify({ outcome: 'fail', candidate: 'c1', rejects: ['alice'], findings: [{ evidence: 'a.ts:3 drops "x" & $1', cause: 'unit' }], rulings: { F1: 'resolved' }, note: 'see the log' }) },
     { args: `${OWNED} verdict ver --re=4,7`, stdin: JSON.stringify({ outcome: 'pass', candidate: 'c1' }) },
-    { args: `${OWNED} verdict ver`, stdin: JSON.stringify({ outcome: 'pass', candidate: 'c1', unread: ['tests'] }) },
+    { args: `${OWNED} verdict ver`, stdin: JSON.stringify({ outcome: 'pass', candidate: 'c1', unread: ['tests'], unguarded: ['retry'] }) },
     { args: `${OWNED} diff inv origin/main`, stdin: undefined },
     { args: `${OWNED} ready alice --no-ask --answers=${JSON.stringify(answered)} --declare=rewrite:a.ts`, stdin: 'Fixed.' },
     { args: `${OWNED} ready alice --ask --re=3 --uncovered=["the settings sheet"]`, stdin: 'Half done. Which sheet next?' },
@@ -4110,7 +4110,7 @@ const LEAD_CASES: readonly { name: string; policy?: Record<string, string>; happ
   { name: 'a pause on the run\'s budget', happens: led => { Object.assign(led.state, { paused: 'token budget of 3000000 spent', paused_by: 'budget' }) }, lead: 'token budget' },
   { name: 'a pause of the engine\'s own', happens: led => { Object.assign(led.state, { paused: 'checks stuck', paused_by: 'check' }) }, agent: 'checks stuck' },
   { name: 'a pass that accept=user keeps for the user', policy: { accept: 'user' }, happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'user' }); led.state.accepted_seq = 1 }, lead: '/swarm-approve accept' },
-  { name: 'a pass with partial coverage that the user is to accept', policy: { accept: 'user' }, happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'user', left_open: { uncovered: [], unread: ['tests'] } }); led.state.accepted_seq = 1 }, lead: 'The verifier passed it without reading: tests' },
+  { name: 'a pass with partial coverage that the user is to accept', policy: { accept: 'user' }, happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'user', left_open: { uncovered: [], unread: ['tests'], unguarded: ['retry'] } }); led.state.accepted_seq = 1 }, lead: 'The verifier passed it without reading: tests\nThe verifier did not confirm that a test guards: retry' },
   { name: 'a pass the coordinator accepts', happens: led => { Object.assign(led.report, { ready_to_accept: 'c-1', accept: 'coordinator' }); led.state.accepted_seq = 1 } },
   { name: 'a landing that close=user leaves open', policy: { close: 'user' }, happens: led => { led.list.push(LANDED) }, lead: '/swarm-approve close' },
   { name: 'a landing that leaves part of the work uncovered', policy: { close: 'user' }, happens: led => { Object.assign(led.report, { left_open: { uncovered: [{ member: 'parser', seq: 1, items: ['the retry path'] }], unread: ['tests'] } }); led.list.push(LANDED) }, lead: "@parser's report #1 did not cover: the retry path\nThe verifier passed it without reading: tests" },

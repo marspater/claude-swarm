@@ -81,7 +81,7 @@ Cheapest checks first:
 
 1. **Scope.** Did the change stay inside the paths the worker owns?
 2. **Done when.** Does the diff do what the brief's "Done when" says, all of it?
-3. **Tests.** Read the test diff in full, or name what you skipped in the verdict's `unread` (`[]` for nothing). Check that assertions would detect the old regression. Look for weakened assertions, skipped tests, and edits to expected values that could hide a failure.
+3. **Tests.** Read the test diff in full, or name what you skipped in the verdict's `unread` (`[]` for nothing). For each fix a `READY` names, trace that its new test reaches the changed production code, not a helper the test calls itself, and that it builds each changed case; list every fix you could not confirm in the verdict's `unguarded` (`[]` for none). Look for weakened assertions, skipped tests, and edits to expected values that could hide a failure.
 4. **Seams.** Trace the contract through a caller and provider. Compare types, data shapes, ownership, and failure behavior. Check older input or a retry only when those paths are affected.
 5. **Leftovers.** Debug output, commented-out code, secrets, unrelated edits.
 
@@ -107,8 +107,7 @@ The board numbers each new defect (`F1`, `F2`), and the worker's next `READY` an
 ## Review design work
 
 When a `READY` comes from a `swarm:designer`, or a worker built UI from a designer's spec, Read the plugin's `design-verification.md` before you review the piece, and follow it. Skip it otherwise.
-Your BOARD command names `<plugin>/skills/swarm/scripts/board.py`; the file is `<plugin>/skills/swarm/references/design-verification.md`.
-The Apple and glass rules its redline checks are in `<plugin>/skills/swarm/references/apple-design.md` and `<plugin>/skills/swarm/references/liquid-glass.md`. Read them only for a macOS, iOS or iPadOS target.
+Its path, and those of the Apple and glass rules its redline checks, are at the top: read these two only for a macOS, iOS or iPadOS target.
 
 ## Verify the integrated behavior
 

@@ -11957,7 +11957,7 @@ class WhatWasNotCovered(unittest.TestCase):
         _, d = self._run()
         enroll(d, "probe profile=investigator writes=0", "w paths=src", "v role=verifier")
         seq = self._finding(d, "the retry path", "the settings\nsheet", "old data")
-        assert self._items(d) == [] and self._left(d) == {"uncovered": [], "unread": [], "landed": None}  # not confirmed: `review` asks for it
+        assert self._items(d) == [] and self._left(d) == {"uncovered": [], "unread": [], "unguarded": [], "landed": None}  # not confirmed: `review` asks for it
         said = run(d, "confirm", "probe", seq)
         assert "left 3 item(s) uncovered" in said and "  2. the settings sheet\n" in said, said
         assert "`confirm probe %s assign=<n>" % seq in said and "`confirm probe %s accept=<n>" % seq in said, said
@@ -12024,8 +12024,10 @@ class WhatWasNotCovered(unittest.TestCase):
         """Seen live: a pass whose note said "Test diff only skimmed" was accepted like any other."""
         files, change = {"a.py": "1\n", "tests/test_a.py": "1\n"}, {"a.py": "2\n", "tests/test_a.py": "2\n"}
         _, d, _, err = self._passed(files, change, ok=False, note="Test diff only skimmed.")
-        assert "changes test files (tests/test_a.py)" in err and "unread" in err and not any(p.get("outcome") for p in board_posts(d)), err
-        project, d, cand, _ = self._passed(files, change, unread=["the test diff"])
+        assert "changes test files (tests/test_a.py)" in err and "unread, what" in err and "unguarded, each fix" in err and not any(p.get("outcome") for p in board_posts(d)), err
+        err = self._passed(files, change, ok=False, unread=[])[3]
+        assert "gives unguarded, each fix" in err and "unread" not in err, err
+        project, d, cand, _ = self._passed(files, change, unread=["the test diff"], unguarded=[])
         post = last_post(d, outcome="pass")
         assert post["unread"] == ["the test diff"] and "partial" not in post and "Partial coverage, not read: the test diff" in post["text"], post
         assert self._left(d)["unread"] == ["the test diff"]
@@ -12036,19 +12038,32 @@ class WhatWasNotCovered(unittest.TestCase):
         # A shared checkout's commit writes no post: the report's own field says that it landed, and with what unread.
         assert self._left(d)["landed"] is None, "accepted, not committed"
         verified(d, project, "commit", cand, "-m", "Change a and its test")
-        assert self._left(d) == {"uncovered": [], "unread": ["the test diff"], "landed": cand}
+        assert self._left(d) == {"uncovered": [], "unread": ["the test diff"], "unguarded": [], "landed": cand}
         run(d, "read", "coordinator")
         run(d, "close")
         assert self._left(d)["unread"] == ["the test diff"], "the leader's wake at the close carries it"
 
     def test_a_pass_that_read_everything_or_changes_no_test_says_nothing_more(self):
         files = {"a.py": "1\n", "tests/test_a.py": "1\n"}
-        for change, unread in (({"tests/test_a.py": "2\n"}, []), ({"a.py": "2\n"}, None)):
-            project, d, cand, _ = self._passed(files, change, unread=unread)
-            assert last_post(d, outcome="pass").get("unread") == unread, board_posts(d)
+        for change, said in (({"tests/test_a.py": "2\n"}, []), ({"a.py": "2\n"}, None)):
+            project, d, cand, _ = self._passed(files, change, unread=said, unguarded=said)
+            post = last_post(d, outcome="pass")
+            assert post.get("unread") == said == post.get("unguarded") and "guarded" not in post["text"], post
             assert "partial coverage" not in verified(d, project, "accept", cand) and "partial coverage" not in exported(d)
         for wrong in ("tests", [1], [""], ["x" * 201], ["x"] * 21):
-            assert "unread is a list" in self._passed(files, {"a.py": "2\n"}, ok=False, unread=wrong)[3], wrong
+            for field in ("unread", "unguarded"):
+                assert "%s is a list" % field in self._passed(files, {"a.py": "2\n"}, ok=False, **{field: wrong})[3], (field, wrong)
+
+    def test_a_fix_whose_test_was_not_confirmed_to_guard_it_is_told_to_the_acceptor(self):
+        """Seen live: three of five fixes landed with a test that never reached them, one calling the new helper itself."""
+        files, change = {"a.py": "1\n", "tests/test_a.py": "1\n"}, {"a.py": "2\n", "tests/test_a.py": "2\n"}
+        project, d, cand, _ = self._passed(files, change, unread=[], unguarded=["retry: the test calls the helper itself", "sheet"])
+        post, listed = last_post(d, outcome="pass"), "retry: the test calls the helper itself; sheet"
+        assert "Not confirmed guarded by a test: " + listed in post["text"] and "Partial coverage" not in post["text"], post
+        assert self._left(d)["unguarded"] == ["retry: the test calls the helper itself", "sheet"] and self._left(d)["unread"] == []
+        accepted = verified(d, project, "accept", cand)
+        assert "partial coverage: no test was confirmed to guard " + listed in accepted, accepted
+        assert "- Candidate %s passed with fixes @v did not confirm a test guards: %s." % (cand, listed) in exported(d), exported(d)
 
     def test_which_changed_files_are_tests(self):
         from board.candidate import TEST_FILE

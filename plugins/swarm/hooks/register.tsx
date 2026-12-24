@@ -1651,6 +1651,7 @@ async function invoke($: EngineInterface): Promise<void> {
           re: { type: 'array', items: { type: 'integer', minimum: 1 } },
           uncovered: { type: 'array', items: { type: 'string' }, description: 'ready: what it left out; [] if nothing.' },
           unread: { type: 'array', items: { type: 'string' } },
+          unguarded: { type: 'array', items: { type: 'string' } },
           handback: { type: 'boolean' },
           brief: { type: 'string', description: 'post: member(s) it briefs: a,b' },
           title: { type: 'string', description: 'init: run title.' },

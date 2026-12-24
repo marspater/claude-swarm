@@ -18,7 +18,7 @@ usage: board.py DIR init TITLE [detached_checks=on|off] [budget_envelope=<tokens
        board.py DIR read coordinator --peek       print what the read would print and mark nothing, then a last line "peeked through=N new=E remaining=R": the post that read would mark read through, the new posts it showed, those left for the next page
        board.py DIR read coordinator --through=N  the read of the posts up to #N alone, never paged (--max-bytes is ignored): a peek's page marked read as reading it would have marked it (the hooks' wake that carries the posts)
        board.py DIR show [NAME | --post=N [--json]]  print history, optionally for one member or post; marks nothing
-       board.py DIR verdict NAME [--re=N[,N]]     a verifier's verdict, a JSON object on stdin (--re names the posts it answers; a verdict never asks): {"outcome": "pass"|"fail"|"blocked", "candidate": ID, "rejects": [worker...], "findings": [{"id", "revision", "status": "open"|"resolved", "evidence", "cause"}], "rulings": {"F1": "resolved"|"open"}, "unread": [WHAT...], "note": TEXT}; a finding with no id is new, the board numbers it, and it names its root cause: compile, unit, integration, seam, hygiene, spec-miss, design, review or infra (one raised again keeps its own)
+       board.py DIR verdict NAME [--re=N[,N]]     a verifier's verdict, a JSON object on stdin (--re names the posts it answers; a verdict never asks): {"outcome": "pass"|"fail"|"blocked", "candidate": ID, "rejects": [worker...], "findings": [{"id", "revision", "status": "open"|"resolved", "evidence", "cause"}], "rulings": {"F1": "resolved"|"open"}, "unread": [WHAT...], "unguarded": [FIX...], "note": TEXT}; a finding with no id is new, the board numbers it, and it names its root cause: compile, unit, integration, seam, hygiene, spec-miss, design, review or infra (one raised again keeps its own)
        board.py DIR ready NAME [--ask|--no-ask] [--re=N[,N]] [COMMIT|HEAD] [--answers=JSON] [--declare=KIND:TARGET ...] [--uncovered=JSON]  record readiness and tell the coordinator, the dependents it lets start, and the verifiers once every worker is ready; HEAD is the checkout's own commit. --answers answers each open finding, {"F1": {"status": "fixed"|"disputed", "evidence": TEXT}}; --declare takes rewrite:<path>, reformat:<path>, newline:<path> or removed:<symbol>, as prepare's --allow; --uncovered lists what the report left out (["x"], or [] for nothing), required of a member stopped at the context ceiling and of its successor; a COMMIT may change only files the member's paths= cover and no other writer claims
        board.py DIR sync NAME [--check-only]      from NAME's checkout, merge the READY commits of its dependencies that HEAD lacks; --check-only lists them
        board.py DIR confirm NAME SEQ [assign=N[,N]:MEMBER ...] [accept=N[,N]:REASON ...]  accept an investigator finding and release its dependents. What the finding left uncovered stays open, in attention, until each item, by its number in the report, is given to a member or accepted uncovered with a reason: with the confirm or by the same command later
@@ -120,10 +120,10 @@ from .journal import (
 from .lease import FILED, ROLLOVER, UNREACHABLE, ask_record, leads, led_by_agent, revoke, take
 from .metrics import advisor_lines, closeout, compaction_lines, model_lines, refusal_lines, stats
 from .posts import (
-    ANSWERS, BRIEF_FLAG, CAUSES, KIND_WORDS, NEEDS_FLAG, OUTCOMES, REQUEST, SEE_POST, answered, brief_target,
+    ANSWERS, BRIEF_FLAG, CAUSES, COVERAGE, KIND_WORDS, NEEDS_FLAG, OUTCOMES, REQUEST, SEE_POST, answered, brief_target,
     disputers, disputes, evidence, finding_id, gaps_text, in_play, journal_view, latest_reports, ledger,
     question_flags, readiness, rejected, repeated, replies_in, report_label, rulings_in, runnable, show, unanswered,
-    unmet, unread_note, unread_of, verdict_fields, verdict_text, verdict_word,
+    unmet, coverage_note, unread_of, verdict_fields, verdict_text, verdict_word,
 )
 from .roster import (
     ACCEPT_ORDER, AGENT_STATE, CROSSED_MILESTONES, DEFAULTS, EFFORT_LEVELS, FAMILIES, INHERITED, INIT_ONLY_POLICY,
@@ -1105,7 +1105,7 @@ def main(argv):
                 return True
             if policy_of(state)["close"] == "preapproved":
                 return close_run(by="engine")
-            partly = unread_note(posts, cand)
+            partly = coverage_note(posts, cand)
             post = post_message(COORDINATOR, "@coordinator Candidate %s landed. Report it. %s%s" % (cand, (
                                     "The run stays open for the user's follow-ups (close=user): they end it with "
                                     "/swarm-approve close, and you do not ask them to."
@@ -2779,7 +2779,7 @@ def main(argv):
                         print("accepted %s in the shared checkout: the coordinator's commit lands it" % cand)
                     else:
                         print("landed %s: commit %s" % (cand, (landed.get("commit") or "")[:12]))
-                    if partly := unread_note(posts, cand):
+                    if partly := coverage_note(posts, cand):
                         print(partly)
                 else:
                     why = next((p["approval"].get("why") for p in posts if p["seq"] > last
@@ -2943,12 +2943,13 @@ def main(argv):
                 sys.exit("a pass names the candidate `verify.py test` passed for you. Wait for the candidate; report anything "
                          "else as blocked or as a note. A pass a later fail or blocked verdict withdrew is restored only by "
                          "running the test again, or, for detached checks, by posting the pass again.")
-            if passed and given["unread"] is None and (tests := changed_tests(d, passed)):
+            if passed and (unsaid := [field for field in COVERAGE if given[field] is None]) and (tests := changed_tests(d, passed)):
                 # Seen live: a pass whose note said "test diff only skimmed" was accepted as any other, and the tests were
-                # the evidence. The field says it where the acceptor and the closeout read it.
-                sys.exit("candidate %s changes test files (%s), so its pass says what you did not read, in its unread field: "
-                         "[] when you read all of their diff, else what you skimmed or skipped, such as [\"tests\"]. Nothing was "
-                         "posted" % (passed["candidate"], ", ".join(tests[:3]) + (" and %d more" % (len(tests) - 3) if len(tests) > 3 else "")))
+                # the evidence. Three of its five fixes had a test that never reached them. The fields say it where the
+                # acceptor and the closeout read it.
+                sys.exit("candidate %s changes test files (%s), so its pass also gives %s. Nothing was posted" % (
+                    passed["candidate"], ", ".join(tests[:3]) + (" and %d more" % (len(tests) - 3) if len(tests) > 3 else ""),
+                    "; and ".join("%s, %s" % (field, COVERAGE[field][0]) for field in unsaid)))
             if given:
                 text = verdict_text(given, given["candidate"], passed and (passed.get("commit") or passed.get("digest")) or "")
             recipients = [name for name in targets(text, members, sender=sender) if name != sender]
@@ -2984,7 +2985,7 @@ def main(argv):
                                 "it" if len(without) == 1 else "them", next(part for part in order.groups() if part).strip()))
             stuck, verdict = "", {}
             if given:  # read by the board from these fields alone; the text is written from them
-                verdict = {"outcome": given["outcome"], **({"unread": given["unread"]} if given["unread"] is not None else {}), "rulings": {name: ruling for name, (ruling, _) in given["ruled"].items()}}
+                verdict = {"outcome": given["outcome"], **{field: given[field] for field in COVERAGE if given[field] is not None}, "rulings": {name: ruling for name, (ruling, _) in given["ruled"].items()}}
                 if passed:
                     verdict.update(candidate=passed["candidate"], digest=passed.get("commit") or passed.get("digest"))
                     if passed.get("mode"):  # how it lands, read by the wake rules: an isolated acceptance needs no turn

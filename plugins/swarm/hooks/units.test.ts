@@ -3517,7 +3517,8 @@ test('what a landed result does not cover is said by member and post, and nothin
   expect(leftOpen({ left_open: { uncovered: [], unread: [] } })).toBe('')
   const said = leftOpen({ left_open: { uncovered: [{ member: 'wiring', seq: 7, items: ['the retry path', 'the sheet'] }], unread: ['tests'] } })
   expect(said).toContain("@wiring's report #7 did not cover: the retry path; the sheet\nThe verifier passed it without reading: tests")
-  expect(postFields({ unread: ['tests', 3] })).toEqual({ unread: ['tests'] })
+  expect(leftOpen({ left_open: { uncovered: [], unread: [], unguarded: ['retry'] } })).toContain('The verifier did not confirm that a test guards: retry')
+  expect(postFields({ unread: ['tests', 3], unguarded: ['retry', 3] })).toEqual({ unread: ['tests'], unguarded: ['retry'] })
   expect(postFields({ unread: 'tests' })).toEqual({})
 })
 

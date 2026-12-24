@@ -123,6 +123,8 @@ export type Post = {
   uncovered?: string[]
   /** What a verifier did not read of the candidate its verdict names: a pass that lists some has partial coverage. */
   unread?: string[]
+  /** The fixes whose new test it did not confirm reaches the changed code. */
+  unguarded?: string[]
   /** A member's closing report, posted by the member or by the hooks for it (`post --handback`). Other posts have none. */
   handback?: true
   /** The members a coordinator's post briefs, comma-joined (`post --brief`). */
@@ -291,6 +293,8 @@ declare module 'claude-code' {
       uncovered?: string[]
       /** verdict: what the verifier did not read, [] when it read everything. */
       unread?: string[]
+      /** verdict: each fix whose new test was not confirmed to reach the changed code, [] when every one was. */
+      unguarded?: string[]
       title?: string
       name?: string
       newName?: string

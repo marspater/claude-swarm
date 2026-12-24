@@ -27,16 +27,17 @@ export type BoardInput = {
   re?: unknown
   uncovered?: unknown
   unread?: unknown
+  unguarded?: unknown
   handback?: unknown
   brief?: string
   paths?: string
   needs?: unknown
   dead_ends?: unknown
 }
-export const BOARD_FIELDS = ['member', 'seq', 'text', 'commit', 'base', 'title', 'name', 'newName', 'options', 'out', 'outcome', 'candidate', 'rejects', 'findings', 'rulings', 'answers', 'declares', 'ask', 're', 'uncovered', 'unread', 'handback', 'brief', 'paths', 'needs', 'dead_ends'] as const
+export const BOARD_FIELDS = ['member', 'seq', 'text', 'commit', 'base', 'title', 'name', 'newName', 'options', 'out', 'outcome', 'candidate', 'rejects', 'findings', 'rulings', 'answers', 'declares', 'ask', 're', 'uncovered', 'unread', 'unguarded', 'handback', 'brief', 'paths', 'needs', 'dead_ends'] as const
 // A verdict's fields, a READY's and a post's, each to the one action that takes it: the board reads these, never the words of the text.
 export const FIELD_ACTION = {
-  outcome: 'verdict', candidate: 'verdict', rejects: 'verdict', findings: 'verdict', rulings: 'verdict', unread: 'verdict', answers: 'ready', declares: 'ready', uncovered: 'ready',
+  outcome: 'verdict', candidate: 'verdict', rejects: 'verdict', findings: 'verdict', rulings: 'verdict', unread: 'verdict', unguarded: 'verdict', answers: 'ready', declares: 'ready', uncovered: 'ready',
   handback: 'post', needs: 'post', dead_ends: 'handover', base: 'diff',
 } as const satisfies Partial<Record<keyof BoardInput, 'verdict' | 'ready' | 'post' | 'handover' | 'diff'>>
 // The actions that write a post, each of which says whether it asks something: the board reads `ask` and `re`, never the words.

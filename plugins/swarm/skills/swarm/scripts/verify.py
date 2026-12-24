@@ -27,7 +27,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from common import GitTimeout, atomic_write, clean_env, git, path_covers  # noqa: F401,E402  (re-exported: tests patch these names here)
-from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, private, readiness, route_of, save, shown, successor, unread_note, withdrawn_in, writes
+from board import COORDINATOR, EVENTS_FILE, FAILING, LEAD, RUN_NAME, TURN_FILES, accept_policy, claims, close_by_policy, detached, event, land_milestone, verdict_word, dependencies, latest_reports, ledger, load, load_state, may_have_written, planned, private, readiness, route_of, save, shown, successor, coverage_note, withdrawn_in, writes
 
 RUN_CLOSED = "the run is closed"
 PLAN_FILE = "verification-plan.json"  # the `prepare` arguments recorded with --when-ready
@@ -5106,7 +5106,7 @@ def _accept_locked(run, project, identifier):
 def accept(run, project, identifier):
     with board_lock(run):
         candidate, guidance, milestone_note, already_accepted = _accept_locked(run, project, identifier)
-        partly = unread_note(load(run)[1], identifier)
+        partly = coverage_note(load(run)[1], identifier)
     if already_accepted:
         if candidate["mode"] == "isolated":
             close_landed(run)

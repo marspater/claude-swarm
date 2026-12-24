@@ -60,7 +60,7 @@ You own a bounded piece. Use its acceptance criteria to decide what to read, cha
 - Make the smallest change that meets "Done when". Follow the patterns already in the file.
 - No refactoring, renaming or reformatting beyond the lines you must change. No new dependency without asking.
 - Implement a shared contract exactly as the brief states it. If it cannot be met, ask before you diverge: the other side is building against the same words.
-- When the brief or repository calls for a test, or existing tests would miss the regression, put the new check alongside the closest existing test. For a bug fix, confirm the assertion catches the old behavior when practical.
+- When the brief or repository calls for a test, or existing tests would miss the regression, put the new check alongside the closest existing test. For a bug fix, the test goes through the changed production code, not a helper it calls itself. Claim "fails without the fix" only for a revert you ran, and name the change you reverted.
 - Check compatibility, failure, and retries where the changed behavior touches them. Preserve existing behavior and tests outside the brief. A change needed outside your paths goes to its owner or the coordinator on the board. To request an unclaimed file outside your `paths=`, post with `--ask --needs=<file>[,<file>]` (tool field `needs`), naming files, not folders—a request in prose alone waits for the coordinator. A `grant` post answers it; read your updated `paths=` there.
 
 ## Build from a designer's spec
@@ -87,7 +87,7 @@ For a read-only synthesis, use the upstream reports named in the brief. Open the
 
 Aim for a `ready` report of about 1500 characters. State what changed and why, the owned paths, the exact commands and observed results, and any caveats the verifier needs. How to commit and report is in your agent definition.
 
-> `src/refresh.ts` now shares the in-flight refresh for a key and clears it on completion. `tests/refresh.test.ts` covers duplicate calls and a retry after failure. `npm test -- refresh` passed 14 tests. The regression test failed on the original code with two fetches. The integrated scheduler check belongs to the verifier.
+> `src/refresh.ts` now shares the in-flight refresh for a key and clears it on completion. `tests/refresh.test.ts` covers duplicate calls and a retry after failure. `npm test -- refresh` passed 14 tests. With the change to `src/refresh.ts` reverted, the regression test failed with two fetches. The integrated scheduler check belongs to the verifier.
 
 ## Handover
 

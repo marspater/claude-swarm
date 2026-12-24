@@ -16,7 +16,7 @@ from .handover import handover_path
 from .journal import COORDINATOR, LEAD, INFORMATIONAL, VERIFICATION_FILE
 from .posts import (
     SEE_POST, disputers, disputes, idle_complete, latest_reports, ledger, readiness, rejected, repeated, runnable,
-    stronger, unanswered, unmet, unread_of, pass_unread, verdict_word,
+    stronger, unanswered, unmet, unread_of, pass_coverage, verdict_word,
 )
 from .roster import (
     accept_policy, cap, dependencies, effort_of, gate_on, has_pending_milestones, kind_of, landed_commit, model_of, open_leftovers, policy_of, successor,
@@ -312,7 +312,7 @@ def attention(state, posts, d=None):
               "commit_owed": commit_owed,
               # What the run's result does not cover, by field: the leader's wake at the landing carries it, and at the
               # close. `landed` is the candidate that landed: a shared checkout's commit writes no post that says so.
-              "left_open": {"uncovered": leftovers, "unread": pass_unread(posts, last_cand),
+              "left_open": {"uncovered": leftovers, **pass_coverage(posts, last_cand),
                             "landed": last_cand if not closed and landed_commit(last_table) and not has_pending_milestones(state) else None},
               "candidate_mode": (cand_table or {}).get("mode") if rta else None,
               # Whether a shared candidate's commit exists to be made: a project that is no Git repository lands it
