@@ -1361,6 +1361,21 @@ class VerifyRegressions(Folders):
                 landed = g("rev-parse", "HEAD")  # isolated: the candidate's merge commit, fast-forwarded in
                 assert json.loads((Path(board) / "members.json").read_text()).get("start") == landed, mode
 
+    def test_a_landing_recorded_again_keeps_its_first_time(self):
+        proj = self._folder()
+        g = engine.repository(proj, {"app.txt": "ok\n"})
+        board, post, gate = team(proj, "Landed once")
+        (proj / "app.txt").write_text("changed\n")
+        cand = passed(post, gate, "true")
+        run(*gate, "accept", cand)
+        run(*gate, "commit", cand, "-m", "land")
+        path = Path(board) / "verification.json"
+        table = json.loads(path.read_text())
+        assert table["landed"] == g("rev-parse", "HEAD") and table["landed_at"], table
+        path.write_text(json.dumps({**table, "landed_at": 1000}))
+        assert "Nothing to commit" in run(*gate, "commit", cand, "-m", "again")
+        assert json.loads(path.read_text())["landed_at"] == 1000
+
     def test_a_shared_commit_stays_the_runs_start_when_a_prepare_replaces_its_candidate_before_any_ready(self):
         proj = self._folder()
         g = engine.repository(proj, {"app.txt": "ok\n", "other.txt": "o\n"})
@@ -4810,6 +4825,18 @@ class DetachedChecks(Folders):
         self.proj = proj
         flags = [*(arg for check in quick for arg in ("--quick-check", check)), *(arg for check in checks for arg in ("--check", check))]
         return board, json.loads(run(*self.gate, "prepare", "shared", *flags))["candidate"]
+
+    def test_no_check_is_named_as_running_once_the_last_one_ended(self):
+        """What follows can take minutes (a failure run again on the start commit), and the pane named the last check for it."""
+        board, cand = self._run("true")
+        token, seen, judge = self._queue(board), [], verify.judge_tree
+
+        def judged(run, *rest):
+            seen.append(json.loads((run / verify.RUNNING_FILE).read_text())["step"])
+            return judge(run, *rest)
+        with mock.patch.object(verify, "judge_tree", judged), contextlib.redirect_stdout(io.StringIO()):
+            verify.detached_checks(board, self.proj, cand, token)
+        assert seen == [None], seen
 
     @staticmethod
     def _queue(board, **fields):

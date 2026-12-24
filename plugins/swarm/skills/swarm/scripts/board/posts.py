@@ -572,7 +572,7 @@ def coverage_given(field, value):
     if (not isinstance(value, list) or len(value) > COVERAGE_MAX
             or not all(isinstance(one, str) and one.strip() and len(one) <= COVERAGE_CHARS for one in value)):
         raise ValueError("%s is a list of %s: at most %d entries of %d characters" % (field, COVERAGE[field][0], COVERAGE_MAX, COVERAGE_CHARS))
-    return [" ".join(one.split()) for one in value]
+    return [plain(" ".join(one.split()), field, COVERAGE_CHARS) for one in value]
 
 
 def pass_coverage(posts, candidate):

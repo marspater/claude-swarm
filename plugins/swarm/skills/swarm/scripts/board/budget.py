@@ -304,6 +304,15 @@ def advisor_limit(state: dict) -> int:
     return int(state.get("limits", {}).get("advisor_calls") or 0)
 
 
+def cap_advisor(state: dict, member: dict) -> None:
+    """The cap MEMBER's requests carry from its first one on, as it takes a new address: changed later it would edit the
+    tools of a conversation under way, which rewrites its cache and voids its thinking. A later `limit` still pauses it."""
+    if advisor_limit(state):
+        member["advisor_calls"] = advisor_limit(state)
+    else:
+        member.pop("advisor_calls", None)
+
+
 def advisor_answers(state: dict, member: dict) -> int:
     """How many advisor answers MEMBER was charged for, at every address it had. One the host bills no figure of its own
     for (an advisor on the member's own model) is not among them: only the request's own cap holds that one."""
@@ -321,9 +330,9 @@ def member_stop(state: dict, member: dict) -> "dict[str, str]":
     return {}
 
 
-def pause_remedy(name: str, member: dict) -> str:
-    """What lifts the pause MEMBER's own limit set, before the `resume` that ends it."""
-    if member.get("paused_by") == "advisor":
+def pause_remedy(name: str, pause: dict) -> str:
+    """What lifts PAUSE, the fields one of NAME's own limits sets (`member_stop`), before the `resume` that ends it."""
+    if pause.get("paused_by") == "advisor":
         return "Raise the limit with limit advisor_calls=<count>, or lift it with limit advisor_calls=, then resume %s" % name
     return "With the user's word, raise it with member %s budget=+<tokens>, then resume %s" % (name, name)
 

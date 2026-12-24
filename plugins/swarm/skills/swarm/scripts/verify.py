@@ -1730,14 +1730,23 @@ def stands_again(previous, candidate, recorded, landed=False):
                 name: report for name, report in recorded.items() if name in previous["members"]})
 
 
+def awaits_commit(candidate, project):
+    """Whether shared CANDIDATE was accepted in a repository and its commit not made: its work is not in the project."""
+    return bool(candidate.get("accepted") and candidate.get("mode") == "shared" and not candidate.get("landed")
+                and repository(project) is not None)
+
+
 def supersede(run, project, mode, previous, candidate, entries):
     """Record on CANDIDATE the PREVIOUS one it replaces: (the comparison of their source entries, {} when unknown)."""
     earlier = previous.get("superseded") if isinstance(previous.get("superseded"), list) else []
+    if previous.get("accepted") and not awaits_commit(previous, project):  # what was replaced before its commit landed with this one
+        earlier = [{key: value for key, value in one.items() if key != "unlanded"} if isinstance(one, dict) else one for one in earlier]
     # With its commit: `prune` removes a checkout left behind only while it is still on the commit made for it.
     # And where its links are: one whose removal here was interrupted is left to `prune`, which reads them from this.
     kept = {key: previous[key] for key in ("worktree", "path", "project", "symlinks") if previous.get(key)}
     candidate["superseded"] = [*earlier, {"candidate": previous["candidate"], "inputs": previous.get("inputs"),
-                                          "commit": previous.get("commit"), **kept}]
+                                          "commit": previous.get("commit"), **kept,
+                                          **({"unlanded": True} if awaits_commit(previous, project) else {})}]
     old_entries = sources_of(run, previous)
     if (isinstance(old_entries, dict) and previous.get("mode") == mode
             and previous.get("project") == str(project)):
@@ -4206,6 +4215,7 @@ def detached_checks(run, project, identifier, token):
 
     results, _ = run_checks(candidate, logs, number, output_dir, timeout, deadline, on_start, detached=True, on_step=on_step)
     step = None  # what runs from here on compares with the start commit: none of the candidate's own checks
+    mark_running(run, identifier, token, None)
     verdicts = (same_on_base(run, project, candidate, ran_of(results), timeout, deadline, output_dir, on_start=on_start)
                 if candidate.get("baseline") else {})
     settle(results, verdicts, started_failing(run, candidate, project))
@@ -4835,7 +4845,9 @@ def close_landed(run):
 def note_landing(run, candidate, revision):
     """Record REVISION as the commit accepted CANDIDATE landed as, and settle its milestone. Under the board lock."""
     # The commit this candidate landed as: HEAD moving to it is no change to what was accepted (see `stands`).
-    candidate["landed"], candidate["landed_at"] = revision, int(time.time())
+    # Recorded again (a repeated `commit`, a recovered index), it landed when it first did.
+    if candidate.get("landed") != revision or not candidate.get("landed_at"):
+        candidate["landed"], candidate["landed_at"] = revision, int(time.time())
     # The commit is published and its recovery record gone: failing here would hide a landing that happened. The two
     # writes stand apart: a shared candidate without `landed` gives the board's fallback nothing to settle from.
     try:

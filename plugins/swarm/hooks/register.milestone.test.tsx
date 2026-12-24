@@ -1412,6 +1412,8 @@ test('M4: a milestone compaction that failed as temporary is asked again only af
 // Neither the session's call nor /compact compacts: the run stays paused at the boundary, is told once, and --next is never run.
 test('M4: a failed milestone compaction leaves the run paused, with one boundary wake, the toast and the record', async ($, on) => {
   const { seen, state, wakes } = boundaryRun(on, { headless: true, refuseCommand: true })
+  const lines: string[] = []
+  on('ui.status', (_, e) => { if (e.text) lines.push(e.text); return { value: undefined } })
   const clock = mock.clock(on)
   await settle(clock, $)
   for (let tries = 0; tries < 3; tries++) await clock.advance(1000)
@@ -1419,6 +1421,8 @@ test('M4: a failed milestone compaction leaves the run paused, with one boundary
   expect(seen.commands.some(c => c.startsWith('milestone --next'))).toBe(false)
   expect(state.paused_by).toBe('milestone-boundary')
   expect(seen.toasts.filter(t => t.includes('could not be compacted, so milestone b has not started'))).toHaveLength(1)
+  // Nothing on the board says it failed: until then the run goes on by itself, and from then on it waits for the person.
+  expect([lines[0], lines.at(-1)]).toEqual([expect.stringContaining('paused between milestones'), expect.stringContaining('paused: a milestone landed, and the next has not started')])
   expect(wakes()).toEqual([{ member: 'coordinator', trigger: 'milestone', source: 'a' }])
   const told = seen.prompts.filter(p => p.includes('Milestone a accepted'))
   expect(told).toHaveLength(1)

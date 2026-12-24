@@ -732,8 +732,14 @@ export function ledger(kept = 256, graceMs = 600_000) {
       const before = none()
       for (const [, { raw }] of steps) for (const kind of KINDS) before[kind] += raw[kind]
       const owed = [[BEFORE, { raw: before, model: steps.at(-1)?.[1].model ?? '' }] as const, ...(making ? [making] : [])]
-      owed.filter(([, { raw }]) => weigh(raw) > 0).forEach(([index, { raw, model }]) => {
-        turn.pending.set(index, weigh(raw))
+      // Each adds to the weight of those before it, as `charge` weighs a step: rounded alone they come to more than the turn.
+      const sum = none()
+      owed.forEach(([index, { raw, model }]) => {
+        const already = weigh(sum)
+        for (const kind of KINDS) sum[kind] += raw[kind]
+        const amount = weigh(sum) - already
+        if (amount <= 0) return
+        turn.pending.set(index, amount)
         turn.raw.set(index, raw)
         if (model) turn.models.set(index, model)
       })
@@ -1311,6 +1317,8 @@ function standingOfTask(state: { readonly started_at?: unknown }, report: Report
     ...(goals && { goals }),
     ...(report?.landed !== undefined && { landed: landingOf(report.landed) }),
     ...(report?.commit_owed && { isCommitOwed: true as const }),
+    // Counted by the board over its whole journal, of the candidate on the table: the pass may be older than the posts kept here.
+    ...(report?.left_open && { coverage: postFields({ unread: report.left_open.unread, unguarded: report.left_open.unguarded }) }),
     ...(startedAt && { startedAt }),
     readiness: { ready: workers.filter(([, hint]) => hint.ready).length, of: workers.length },
   }

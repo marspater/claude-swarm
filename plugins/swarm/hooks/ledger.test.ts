@@ -186,6 +186,18 @@ test('a turn that binds a run owes its last unsent step as a step, and the ones 
   expect(turn.charged - turn.outside).toBe(300)
 })
 
+test('what a turn owes once it bound a run is what its steps weighed, however each rounds', () => {
+  const l = ledger()
+  const step = spent({ input_tokens: 100, output_tokens: 1, cache_read_input_tokens: 6 })
+  const charged = [0, 1].map(index => {
+    const amount = l.charge('t', step, index)
+    l.landed(l.of('t')!, 0, index, true)
+    return amount
+  })
+  l.bound(l.of('t')!)
+  expect([charged, [...l.of('t')!.pending]]).toEqual([[102, 101], [[BEFORE, 102], [1, 101]]])
+})
+
 test('a turn whose first request makes the run spent nothing before it', () => {
   const l = ledger()
   l.charge('t', spent({ input_tokens: 300 }), 0)

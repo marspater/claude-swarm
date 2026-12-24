@@ -196,7 +196,7 @@ DIFF_LISTED = 300
 
 
 def write_diff(d, name, base):
-    """Write what the project's HEAD holds since it parted from BASE to `diffs/NAME.patch` in the run folder, for a member with
+    """Write what the project's HEAD holds since it parted from BASE to a file of its own in the run folder's `diffs`, for a member with
     no shell to read in ranges, and return the lines that say where each file is in it. Commit against commit: no filter,
     file monitor or other program a work-tree diff may start, and none for textconv or an external diff. Raises ValueError."""
     if not BASE_REF.fullmatch(base):
@@ -206,20 +206,22 @@ def write_diff(d, name, base):
     def ask(*args, optional=False):
         return (git(home, *args, optional=optional) or b"").decode(errors="replace")
     commit = ask("rev-parse", "--verify", "--quiet", base + "^{commit}", optional=True).strip()
-    since = ask("merge-base", commit, "HEAD", optional=True).split() if commit else []
+    tip = ask("rev-parse", "--verify", "--quiet", "HEAD^{commit}", optional=True).strip()
+    since = ask("merge-base", commit, tip, optional=True).split() if commit and tip else []
     if not since:
         raise ValueError("%s is no commit this project's HEAD shares history with" % base)
     start = since[0]
-    log = ask("log", "--no-color", "--no-show-signature", "--format=%h %s", "%s..HEAD" % start)
+    log = ask("log", "--no-color", "--no-show-signature", "--format=%h %s", "%s..%s" % (start, tip))
     patch = ask("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames",
-                "--src-prefix=a/", "--dst-prefix=b/", start, "HEAD")
+                "--src-prefix=a/", "--dst-prefix=b/", start, tip)
     head = ["Commits since %s (%s), newest first:" % (base, start[:12]), *log.splitlines(), ""]
     lines = head + patch.split("\n")
     folder = run_file(d, "diffs")
     os.makedirs(folder, exist_ok=True)
     if os.path.islink(folder):  # members can write in the run folder: a link there would send the file anywhere
         raise OSError("diffs in the run folder is a link")
-    path = os.path.join(folder, name + ".patch")
+    # Named by what it compares: the ranges an earlier answer gave stay right while the member reads by them.
+    path = os.path.join(folder, "%s-%s-%s.patch" % (name, start[:12], tip[:12]))
     atomic_write(path, "\n".join(lines))
     # A line of a file's text starts with a blank, "+" or "-", so only Git's own header starts so.
     starts = [at for at, line in enumerate(lines, 1) if at > len(head) and line.startswith("diff --git ")]

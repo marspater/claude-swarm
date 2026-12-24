@@ -264,6 +264,10 @@ export type Swarm = {
   landed?: Landing | null
   /** A shared candidate was accepted and its commit is still to be made. */
   isCommitOwed?: true
+  /** What the verifier could not vouch for in the candidate on the table, which is the one to accept or that landed. */
+  coverage?: Pick<Post, 'unread' | 'unguarded'>
+  /** The run waits at a milestone's boundary and starts the next one with nobody asked. */
+  isMovingOn?: true
   /** When the run started, in epoch ms. */
   startedAt?: number
   /** Of the workers whose work a candidate waits for, how many stand reported ready. */

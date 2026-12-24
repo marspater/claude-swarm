@@ -1942,7 +1942,7 @@ const EXPANSION = /[$`]/
 const expands = (word: string): boolean => EXPANSION.test(word) || word.includes(UNREAD)
 /**
  * Whether the part of WORD before its first `=` (all of it, when it has none) expands, so the variable it names is built
- * when the line runs: "$G=/x", "${G}", "`n`=1"; not "GIT_DIR=/x", "x=$y" or "-v".
+ * when the line runs: "$G=/x", "${G}", "`n`=1", "-a$G"; not "GIT_DIR=/x", "x=$y" or "-v".
  */
 const isBuiltName = (word: string): boolean => expands(word.split('=', 1)[0] ?? '')
 // The builtins that set the variables their operands name: `export $G=/x`, `declare -x "$G"`, `read $G`.
@@ -1956,7 +1956,7 @@ const PRINTF_VARIABLE = '-v'
  */
 type BuiltVariable = (words: readonly string[], at: number) => boolean
 const BUILT_VARIABLES: readonly BuiltVariable[] = [
-  (words, at) => SETS_NAMED.has(words[at] ?? '') && words.slice(at + 1).some(word => !word.startsWith('-') && isBuiltName(word)),
+  (words, at) => SETS_NAMED.has(words[at] ?? '') && words.slice(at + 1).some(isBuiltName),
   // `printf -v "$G" …` and `printf -v$G …`.
   (words, at) => words[at] === 'printf' && words.some((word, k) => k > at &&
     (word === PRINTF_VARIABLE ? isBuiltName(words[k + 1] ?? '') : word.startsWith(PRINTF_VARIABLE) && isBuiltName(word.slice(PRINTF_VARIABLE.length)))),
@@ -2713,6 +2713,8 @@ const ZSH_NAMES: ReadonlySet<string> = new Set(['argv', 'status', 'pipestatus', 
 // What sets a variable it names in an operand. `printf` and `print` do only with `-v`.
 const VARIABLE_SETTERS: ReadonlySet<string> = new Set(['read', 'mapfile', 'readarray', 'getopts', 'unset', 'export', 'declare', 'typeset', 'local', 'readonly', 'let', 'wait',
   'for', 'foreach', 'select', 'coproc', 'vared', 'zparseopts', 'integer', 'float', 'private', 'zmodload', 'sysread', 'strftime', 'zstat', 'zformat'])
+// Those whose variable no shell takes from an expansion: bash and zsh both refuse `for $x in a`.
+const LOOPS: ReadonlySet<string> = new Set(['for', 'foreach', 'select'])
 const VARIABLE_PRINTERS: ReadonlySet<string> = new Set(['printf', 'print'])
 // An expansion that may assign, by itself or through zsh's flags. Matches "${f:=x}", "${(P)g::=x}", and one that holds
 // another, which it does not follow: "${f[$i]:=x}"; rejects "${f}" and "${f:-x}". A "$" ends each try, so a run of "${" costs linear time.
@@ -2734,9 +2736,9 @@ function mayRebind(stmt: Statement, name: string): boolean {
   const sets = words.some(word => VARIABLE_SETTERS.has(word)) ||
     (words.some(word => VARIABLE_PRINTERS.has(word)) && words.some(word => word.startsWith(PRINTF_VARIABLE)))
   if (sets && words.some(word => named.test(word))) return true
-  // The same under a name built when the line runs (`read $G`, `unset "$G"`), which may be this one.
-  if (words.some((word, at) => SETS_NAMED.has(word) || word === 'unset' || (sets && VARIABLE_PRINTERS.has(word))
-    ? words.slice(at + 1).some(after => !after.startsWith('-') && isBuiltName(after)) : false)) return true
+  // The same under a name built when the line runs (`read $G`, `unset "$G"`, `wait -np"$G"`), which may be this one.
+  if (words.some((word, at) => (VARIABLE_SETTERS.has(word) && !LOOPS.has(word)) || (sets && VARIABLE_PRINTERS.has(word))
+    ? words.slice(at + 1).some(isBuiltName) : false)) return true
   // NAME with no `$` before it, inside arithmetic, which may set it (`((f++))`). Matches "f"; rejects "$f" and "of".
   // https://regex101.com/?flavor=javascript&regex=%28%3F%3C%21%5B%5Cw%24%5D%29f%28%3F%21%5Cw%29&flags=gm&testString=f%0A%24f%0Aof
   return stmt.text.includes(ARITHMETIC) && new RegExp(`(?<![\\w$])${name}(?!\\w)`).test(stmt.text)

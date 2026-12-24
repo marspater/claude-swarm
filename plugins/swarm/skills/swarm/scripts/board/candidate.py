@@ -38,8 +38,9 @@ def candidate_stands(table: "dict | None", ready: dict) -> bool:
 
 def landing_candidate(table: "dict | None", ready: dict, posts: "list[dict]") -> "str | None":
     """The candidate on the way to landing: it stands, its checks run or are green, and no verdict went against it. Its
-    checks, its verdict or its accept is what the run waits for then. None for any other."""
-    if not isinstance(table, dict) or not candidate_stands(table, ready):
+    checks, its verdict or its accept is what the run waits for then. None for any other, a partial one among them: it is
+    never accepted."""
+    if not isinstance(table, dict) or table.get("partial") or not candidate_stands(table, ready):
         return None
     check = check_of(table)
     if check and check.get("state") not in (*LIVE_CHECK, GATE_PASSED):

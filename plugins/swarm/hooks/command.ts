@@ -960,10 +960,16 @@ function verifyAction(text: string): string[] {
   return action ? [action] : []
 }
 
+// What a turn records for the board's `goals` when it only lists them.
+const GOALS_READ = 'goals-read'
+/** CALL as a coordinator turn records it. `goals` changes something only with an `ID=LABEL`, `done=` or `open=` (tests/parity.json `goals_calls`). */
+export const boardTurnCall = ({ action, rest }: Pick<ParsedBoardCall, 'action' | 'rest'>): string =>
+  `board ${action === 'goals' && !rest.includes('=') ? GOALS_READ : action}`
+
 /** The board and verify actions a successful shell line ran, named as a coordinator turn records them (`board read`, `verify accept`). Only a statement
  * that runs the script counts, by the rule of `ranStatements`; one that reads or copies it does not. */
 export function turnCalls(command: string): string[] {
-  return ranStatements(command).flatMap(text => [...boardCalls(text).map(call => `board ${call.action}`), ...verifyAction(text).map(action => `verify ${action}`)])
+  return ranStatements(command).flatMap(text => [...boardCalls(text).map(boardTurnCall), ...verifyAction(text).map(action => `verify ${action}`)])
 }
 
 /** The commands inside a command's substitutions, at any depth: what `R=$(…)` runs and keeps out of the tool result. */

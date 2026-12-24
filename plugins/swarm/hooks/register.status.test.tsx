@@ -20,7 +20,7 @@ function told(on: On): Told {
 
 interface Run { title: string; closed?: boolean; paused?: string; paused_by?: string; started_at: number; limits: Record<string, string>; usage: { tokens: Record<string, number> }; policy: Record<string, string>; members: Record<string, Record<string, unknown>> }
 /** A run an agent coordinates, with one worker, whose attention report the test sets field by field. */
-function ledRun(on: On, options: { coordinator?: 'agent' | 'session' } = {}) {
+function ledRun(on: On, options: { coordinator?: 'agent' | 'session'; atClock?: () => Promise<void> } = {}) {
   const state: Run = {
     title: 'Finish the export', started_at: 1, limits: { budget: '5000000' }, usage: { tokens: { lead: 800_000, coordinator: 400_000, w: 1_700_000 } },
     policy: { coordinator: options.coordinator ?? 'agent', close: 'user' },
@@ -41,7 +41,10 @@ function ledRun(on: On, options: { coordinator?: 'agent' | 'session' } = {}) {
   })
   on('agent.list', () => ({ value: agents as never }))
   on('tool.call', () => ({ result: {} }))
-  const clock = mock.clock(on)
+  // `atClock` runs before each look at the clock is answered. Cast: the wrapper takes the one event the clock names here.
+  const { atClock } = options
+  const clock = mock.clock(!atClock ? on : ((name: string, answer: (...asked: unknown[]) => unknown) =>
+    on(name as 'clock.now', (async (...asked: unknown[]) => { if (name === 'clock.now') await atClock(); return answer(...asked) }) as never)) as On)
   const rest = (): void => { for (const one of agents) one.status = 'completed' }
   /** One change on the board, and the poll that reads it. */
   const next = async (change: () => void): Promise<void> => {
@@ -212,6 +215,28 @@ test('the pane opens on what waits for the person, and its Goals tab lists each 
   await pane.press({ key: 'tab-board' })
   expect((await pane.findAll({ type: 'Text', text: /^(?:Not read by the verifier|No test confirmed)/ })).map(line => line.text))
     .toEqual(['Not read by the verifier: Tests/ExportTests.swift', 'No test confirmed to guard: the retry'])
+})
+
+test('a line drawn for a run this conversation has left is not pinned', async ($, on) => {
+  let calls = 0, heldAt = 0
+  let open = (): void => undefined
+  const run = ledRun(on, { atClock: async () => {
+    calls++
+    if (calls === heldAt) await new Promise<void>(resolve => { open = resolve })
+  } })
+  await opened($, run)
+  const before = calls
+  await run.clock.advance(POLL_MS)
+  const inOnePoll = calls - before
+  expect(inOnePoll).toBeGreaterThan(0)
+  heldAt = calls + inOnePoll  // the poll's last look at the clock is the line's own
+  run.state.usage.tokens.w = 3_700_000
+  await run.clock.advance(POLL_MS)
+  const pinned = run.told.status.length
+  await $.session.start({ cwd: '/elsewhere', surface: 'desktop', isInteractive: true })
+  open()
+  await run.clock.advance(1)
+  expect(run.told.status.slice(pinned).filter(Boolean)).toEqual([])
 })
 
 test('the leader registers the goals and asks how they stand, before an agent coordinates the run and after', async ($, on) => {

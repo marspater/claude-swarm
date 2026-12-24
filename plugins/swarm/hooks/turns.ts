@@ -4,8 +4,8 @@
 /**
  * The actions that act on the run: they change its state, or write a file into its folder (`export` writes the
  * summary). A turn that ran one of them is `decided` (tests/parity.json `decided_actions`). Reading the board
- * (`status`, `read`, `show`, `plan`, `attention`, `tail`, `wake`, `locate`, `restore`, `agent-run`, `stats`) acts on
- * nothing, so a turn that only read is honestly `noop`.
+ * (`status`, `read`, `show`, `plan`, `attention`, `tail`, `wake`, `locate`, `restore`, `agent-run`, `stats`, and
+ * `goals` with nothing to change, named `goals-read`) acts on nothing, so a turn that only read is honestly `noop`.
  */
 export const DECIDED_ACTIONS = Object.freeze({
   board: Object.freeze(['init', 'member', 'limit', 'replace', 'confirm', 'pause', 'resume', 'retry', 'close', 'kill', 'prune', 'bind', 'post', 'grant', 'handover', 'milestone', 'checks', 'export', 'goals']),

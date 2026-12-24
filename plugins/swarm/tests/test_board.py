@@ -3224,6 +3224,18 @@ class BoardRegressions(unittest.TestCase):
         key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
         assert engine.board(d, "account", "%064x" % 9, key, "10", "start:10,0,0,0", "m", "apart=before")[0] != 0  # a member starts in the run
 
+    def test_a_retried_charge_is_answered_as_it_was_booked(self):
+        # The hooks count the turn's own spend by the answer, and a post between the two reports ends the run's rest.
+        d = self.init_run()
+
+        def charge(rests):
+            with engine.patched("owes_only_close", lambda *a: rests):
+                return json.loads(run(d, "account", "%064x" % 1, "coordinator", "500", "user:500,0,0,0", "m"))
+        assert [charge(rests).get("apart") for rests in (True, False)] == ["landed", "landed"]
+        assert saved(d)["usage"]["apart"]["landed"]["tokens"] == {"coordinator": 500}, saved(d)["usage"]
+        inside = [json.loads(run(d, "account", "%064x" % 2, "coordinator", "20", "user:20,0,0,0", "m")) for _ in range(2)]
+        assert [(one.get("apart"), one["total"]) for one in inside] == [(None, 20), (None, 20)], inside
+
     def test_with_an_agent_coordinating_only_the_leader_is_counted_apart_after_landing(self):
         state = {"policy": {"coordinator": "agent"}, "members": {"coordinator": {"role": "coordinator", "last_read_seq": 0}}}
         with engine.patched("table_of", lambda d: {"accepted": True, "landed": "c"}), \
@@ -3363,6 +3375,37 @@ class BoardRegressions(unittest.TestCase):
         run(d, "member", "x")
         run(d, "started", "x", "agent-x", "")
         assert "advisor_calls" not in saved(d)["members"]["x"]
+
+    def test_a_member_past_a_second_limit_hears_what_lifts_that_one(self):
+        d = self.init_run()
+        run(d, "limit", "advisor_calls=1")
+        run(d, "member", "w", "budget=100", "id=agent-w")
+        key = hashlib.sha256(b"swarm-agent:agent-w").hexdigest()
+        run(d, "account", "%064x" % 1, key, "50", "advisor:50,0,0,0", "m")
+        run(d, "account", "%064x" % 2, key, "60", "advisor:60,0,0,0", "m")
+        assert "paused_by" not in saved(d)["members"]["w"]  # its budget paused it first
+        run(d, "member", "w", "budget=+1000")
+        code, _, err = engine.board(d, "resume", "w")
+        assert code and "limit advisor_calls=<count>" in err and "budget=+" not in err, err
+
+    def test_every_way_a_member_gets_its_address_gives_it_the_advisor_cap(self):
+        d = self.init_run()
+        run(d, "limit", "advisor_calls=2")
+        run(d, "member", "w", "id=agent-w")
+
+        def capped(name):
+            return saved(d)["members"][name].get("advisor_calls")
+        assert capped("w") == 2
+        run(d, "limit", "advisor_calls=5")
+        run(d, "member", "w", "id=agent-w")
+        assert capped("w") == 2, "the same conversation goes on, under the cap its requests carry"
+        run(d, "member", "w", "id=agent-w2")
+        assert capped("w") == 5
+        run(d, "replace", "w", "w-2", "id=agent-w3")
+        assert capped("w-2") == 5
+        run(d, "limit", "advisor_calls=")
+        run(d, "replace", "w-2", "w-3", "id=agent-w4")
+        assert capped("w-3") is None
 
     def test_an_end_charge_takes_a_tools_detail_with_the_mark_after_it(self):
         # The retried end report the hooks send carries both: the tools detail, then `end=1` last.
@@ -3943,6 +3986,17 @@ class BoardRegressions(unittest.TestCase):
             run(d, "event", "coordinator-turn", json.dumps({"turn": "s%d" % n, "outcome": "decided", "wake": "user", "charged": 1,
                                                             "actions": {"tool%d" % n: 1}}))
         assert "2 more work sets are in --json" in run(self.swarm, "stats")
+
+    def test_a_compaction_floor_is_read_off_the_conversation_that_was_compacted(self):
+        from board import metrics
+        log = [{"kind": "compaction", "stage": "host"}, {"kind": "step", "actor": "coordinator", "held": 90000},
+               {"kind": "step", "actor": "lead", "held": 40000}]
+        assert [metrics.compaction_floors(log, who) for who in ("lead", "coordinator")] == [[40000], [90000]]
+        d = run(os.path.join(self.swarm, "led"), "init", "Led", "coordinator=agent").strip()
+        run(d, "event", "compaction", json.dumps({"stage": "host"}))
+        for n, (who, held) in enumerate((("coordinator", 90000), ("lead", 40000)), 1):
+            run(d, "account", "%064x" % n, who, "100", "user:10,90,0,0,%d" % held, "m")
+        assert json.loads(run(self.swarm, "stats", "--json"))["runs"][0]["compaction_floors"] == [40000]
 
     def test_stats_compaction_floors_budget_commands_and_first_step_context(self):
         d = self.init_run("figures")
@@ -5071,9 +5125,12 @@ class BoardRegressions(unittest.TestCase):
         assert set(vectors) == {"targets", "quoted", "question", "kind", "actions", "defaults", "effort", "edges", "outcomes", "peeked", "kinds",
                                 "rulings", "answers", "covers", "context", "context_stop", "accept_policy", "latest", "report", "causes", "decided_actions",
                                 "relayed_actions", "brief", "policy", "wakes", "wakes_lead", "tools", "idle_complete", "available",
-                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run"}, sorted(vectors)
+                                "ready", "rejects_ready", "generations", "cold_wakes", "budget_bound", "new_run", "goals_calls"}, sorted(vectors)
         # what a run holds before anyone names a budget: the hooks set a run made with an unnamed raise back to it
         assert board.DEFAULT_BUDGET == vectors["new_run"]["budget"]
+        from board import metrics
+        for case in vectors["goals_calls"]:  # `goals` that only lists them is a read, by the name the hooks log it under
+            assert (case["expect"] in metrics.TURN_READS) == case["read"], case
         for case in vectors["generations"]:  # how many replacements back a member is, read by replace and by the hooks
             assert board.member_generation(case["member"]) == case["expect"], case
         for case in vectors["cold_wakes"]:  # whether a wake found the prompt cache gone, off the roster field alone
@@ -11888,16 +11945,21 @@ class TaskGoals(unittest.TestCase):
     def test_what_a_report_leaves_out_or_a_command_leaves_open_is_said_with_its_reason(self):
         d = self._run()
         run(d, "goals", "wired=Everything is wired", "docs=The docs are right", "push=Pushed")
-        enroll(d, "look profile=investigator goals=wired", "gone paths=a.py goals=docs")
+        enroll(d, "look profile=investigator goals=wired", "gone paths=a.py goals=docs", "helper paths=b.py")
         run(d, "member", "look", "id=l-1")
         run(d, "ready", "look", "--uncovered=" + json.dumps(["the OPML path"]), stdin="traced it")
         assert self._goals(d)["wired"] == ("reported", 1)
         run(d, "confirm", "look", "1")
         # `confirm` keeps the list on the roster: a part given to another member is that member's, one let go says why.
         state = saved(d)
-        state["members"]["look"]["leftover"] = {"seq": 1, "items": [{"text": "the OPML path", "status": "assigned", "to": "gone"}]}
+        state["members"]["look"]["leftover"] = {"seq": 1, "items": [{"text": "the OPML path", "status": "assigned", "to": "helper"}]}
         put_saved(d, state)
+        assert self._goals(d)["wired"][0] == "work", "the part is @helper's now, which has not reported on it"
+        state["members"]["look"]["leftover"]["items"][0]["at"] = len(board_posts(d))
+        put_saved(d, state)
+        run(d, "ready", "helper", stdin="the path is wired")
         assert self._goals(d)["wired"][0] == "done"
+        state = saved(d)
         state["members"]["look"]["leftover"]["items"][0].update(status="accepted", why="rarely used")
         put_saved(d, state)
         assert "not covered: the OPML path (rarely used)" in run(d, "goals")
@@ -11908,7 +11970,7 @@ class TaskGoals(unittest.TestCase):
         state["members"]["look"]["leftover"] = {"seq": 1, "items": [{"text": "the OPML path", "status": "assigned", "to": "gone"}]}
         state["members"]["gone"]["replaced_by"], state["members"]["later"] = "later", {"role": "worker", "last_read_seq": 0}
         put_saved(d, state)
-        assert self._goals(d)["wired"][0] == "done"
+        assert self._goals(d)["wired"][0] == "work", "the successor has the part, and has not reported"
         del state["members"]["gone"]["replaced_by"], state["members"]["later"]
         put_saved(d, state)
         run(d, "goals", "open=push:the remote is down")
@@ -11996,6 +12058,48 @@ class TaskGoals(unittest.TestCase):
         write(os.path.join(self.project, "a.py"), "two\n")
         run(d, "ready", "wa", stdin="the case too")
         assert not final(), "a report that no candidate holds is work ahead"
+
+    def test_a_member_briefed_after_the_landing_and_not_started_holds_it_back(self):
+        d = self._run("close=user")
+        run(d, "goals", "parser=Dates parse")
+        enroll(d, "wa paths=a.py goals=parser id=wa-1", "v role=verifier")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done")
+        cand = self._pass(d)
+        verified(d, self.project, "accept", cand)
+        verified(d, self.project, "commit", cand, "-m", "land it")
+
+        def final():
+            return json.loads(run(d, "attention", "--json"))["landed"]["final"]
+        assert final()
+        enroll(d, "wb paths=b.py")
+        assert final(), "registered alone, it was asked for nothing"
+        run(d, "post", "coordinator", "--brief=wb", stdin="@wb BRIEF\nThe other half")
+        assert not final()
+
+    def test_a_candidate_replaced_before_its_commit_has_not_landed_until_the_next_one_does(self):
+        """An acceptance marks each READY it held, and a new candidate then took the uncommitted one's place on the table."""
+        d = self._run("close=user")
+        run(d, "goals", "a=The first half", "b=The second half")
+        enroll(d, "wa paths=a.py goals=a", "wb paths=b.py goals=b", "v role=verifier")
+        write(os.path.join(self.project, "a.py"), "one\n")
+        run(d, "ready", "wa", stdin="done a")
+        run(d, "ready", "wb", stdin="nothing yet")
+        verified(d, self.project, "accept", self._pass(d))
+        assert self._goals(d)["a"][0] == "verified"
+        write(os.path.join(self.project, "b.py"), "one\n")
+        run(d, "ready", "wb", stdin="done b")
+        verified(d, self.project, "prepare", "shared", "--check", "true")
+        assert [self._goals(d)[k][0] for k in ("a", "b")] == ["reported", "reported"], self._goals(d)
+        cand = self._pass(d)
+        assert [self._goals(d)[k][0] for k in ("a", "b")] == ["verified", "verified"], self._goals(d)
+        verified(d, self.project, "accept", cand)
+        verified(d, self.project, "commit", cand, "-m", "land both")
+        assert [self._goals(d)[k][0] for k in ("a", "b")] == ["landed", "landed"], self._goals(d)
+        write(os.path.join(self.project, "b.py"), "two\n")
+        run(d, "ready", "wb", stdin="more of b")
+        verified(d, self.project, "prepare", "shared", "--check", "true")
+        assert [self._goals(d)[k][0] for k in ("a", "b")] == ["landed", "reported"], self._goals(d)
 
     def test_a_project_with_no_repository_lands_when_its_candidate_is_accepted(self):
         """No commit follows, so the acceptance is the landing: without its time the run's clock never stopped."""
@@ -12417,6 +12521,12 @@ class WhatWasNotCovered(unittest.TestCase):
         assert (code == 0) == ok, (out, err)
         return project, d, cand, err
 
+    def test_coverage_utf8_cannot_carry_is_refused_with_its_field_named(self):
+        # JSON can escape a lone surrogate, which no later write or read of the post could print.
+        for field in ("unread", "unguarded"):
+            err = self._passed({"a.py": "one\n"}, {"a.py": "two\n"}, ok=False, **{"unread": [], field: ["half \ud800"]})[3]
+            assert "%s holds a character UTF-8 cannot carry" % field in err, err
+
     def test_a_pass_of_changed_tests_says_what_was_not_read_and_the_acceptor_hears_it(self):
         """Seen live: a pass whose note said "Test diff only skimmed" was accepted like any other."""
         files, change = {"a.py": "1\n", "tests/test_a.py": "1\n"}, {"a.py": "2\n", "tests/test_a.py": "2\n"}
@@ -12488,7 +12598,8 @@ class WhatWasNotCovered(unittest.TestCase):
         write(os.path.join(project, "b.py"), "uncommitted\n")
         enroll(d, "probe profile=investigator writes=0", "w paths=src")
         said = run(d, "diff", "probe", "start")
-        path = os.path.join(d, "diffs", "probe.patch")
+        path = said.split(": ")[0]
+        assert re.fullmatch(r"probe-[0-9a-f]{12}-[0-9a-f]{12}\.patch", os.path.basename(path)), said
         with open(path, encoding="utf-8") as f:
             lines = f.read().split("\n")
         assert "1 commit(s) and 2 file(s) changed since start" in said and os.path.realpath(path) in os.path.realpath(said.split(":")[0]), said
@@ -12499,6 +12610,12 @@ class WhatWasNotCovered(unittest.TestCase):
             assert found, (name, said)
             first, last = map(int, found.groups())
             assert lines[first - 1] == "diff --git a/%s b/%s" % (name, name) and last <= len(lines), (name, said)
+        # Another comparison leaves the file whose ranges were given as it was; the same one is written again in place.
+        other = run(d, "diff", "probe", "HEAD").split(": ")[0]
+        assert other != path and run(d, "diff", "probe", "start").split(": ")[0] == path
+        with open(path, encoding="utf-8") as f:
+            assert f.read().split("\n") == lines
+        os.unlink(other)
         # A base that is an option, a range or no commit writes nothing, and a member with a shell runs Git itself.
         for wrong in ("--output=%s" % ran, "start..HEAD", "nowhere", "", "-p"):
             assert "no diff was written" in engine.board(d, "diff", "probe", wrong)[2], wrong
@@ -12675,7 +12792,12 @@ class AgentCoordinator(unittest.TestCase):
         assert json.loads(run(d, "attention", "--json"))["landing"] == "c1"
         assert [landing(check={"state": state}) for state in ("queued", "running", "green", "red", "stuck")] == ["c1", "c1", "c1", None, None]
         assert (landing(verified_by="v"), landing(accepted=True)) == ("c1", None)
+        assert landing(partial=True) is None  # never accepted
         assert landing(inputs={"parser": [seq - 1, None]}) is None  # a report it holds counts no more
+        landing(verified_by="v")
+        for why, expected in ((None, "c1"), ("a file changed", None)):  # a pass that no longer holds lands nothing
+            with engine.patched("recent_stale_pass", lambda *a, said=why: said):
+                assert json.loads(run(d, "attention", "--json"))["landing"] == expected, why
         landing()
         verdict(d, "v", "blocked", candidate="c1", note="no simulator")
         assert landing() is None  # the reports stand, and the pass is not coming

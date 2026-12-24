@@ -5,7 +5,7 @@ import { expect, test } from 'claude-code/testing'
 import { keepClosingNow, noteHookPost, reportedPointer } from './handback'
 import type { AttentionItem, CandidateCheck, MemberStatus, Milestone, MilestoneBoundary, Policy, Post, Swarm } from '../types'
 import { advisorAtTurnStart, carriedAdvisor, filterAdvisor, pinnedRequest } from './advisor'
-import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
+import { BOARD_CALL, CASE_PATTERN, COMMAND_CAP, COORDINATOR_READ, RUN, boardCalls, boardTurnCall, turnCalls, closesAfter, launches, makesCommit, scriptIndex, runsHeldInit, runsNamed, scanShell, scriptsRun, shellLaunch, shellWords, splitShellSegments, substitutions, UNREAD, unwrap, wakeMessage, wakeSequence } from './command'
 import { drawGraph, edgesOf, isBroadcast } from './graph'
 import { actsAsAnother, bashWriteTargets, cacheFolderOf, capAllows, commitsInSharedCheckout, coordinatorBashWrite, coordinatorEdit, enginePartsOf, fallbackBashDenial, type FallbackReaders, hasHiddenBoardLimit, hasHiddenBoardMilestone, isCachePath, mayWriteBash, resolveRealPath, runsBoardApprove, runsCommit, runsEngineBeyond, runsInlineProgram, runsVerifyChecks, waitsOnLooseMatch } from './guard'
 import { BOARD_ACTIONS, MEMBER_BEE_PX, hiveArt, memberBee, toolMood, toolSummary } from './hive'
@@ -688,6 +688,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
     generations?: { member: { generation?: unknown }; expect: number }[]
     budget_bound?: { limits: Record<string, string>; expect: number }[]
     new_run?: { budget: number }
+    goals_calls?: { rest: string; expect: string; read: boolean }[]
     cold_wakes?: { member: { last_step_at?: unknown }; now: number; expect: boolean }[]
     idle_complete?: {
       name: string
@@ -705,7 +706,7 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   const parity = await file.json() as Parity
   // A kind of case this test does not read would pass unchecked: it fails instead.
   // the file's keys are the whole expected set: a category missing from it would make its loop below run zero cases
-  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'generations', 'idle_complete', 'kind', 'kinds', 'latest', 'new_run', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes', 'wakes_lead'])
+  expect(Object.keys(parity).sort()).toEqual(['accept_policy', 'actions', 'answers', 'available', 'brief', 'budget_bound', 'causes', 'cold_wakes', 'context', 'context_stop', 'covers', 'decided_actions', 'defaults', 'edges', 'effort', 'generations', 'goals_calls', 'idle_complete', 'kind', 'kinds', 'latest', 'new_run', 'outcomes', 'peeked', 'policy', 'question', 'quoted', 'ready', 'rejects_ready', 'relayed_actions', 'report', 'rulings', 'targets', 'tools', 'wakes', 'wakes_lead'])
   // and none is empty: an empty list or table would run its loop, or compare, over nothing
   expect(Object.entries(parity).filter(([, block]) => !Object.keys(block ?? {}).length).map(([key]) => key)).toEqual([])
   // who a wake for a piece reaches, as the board reads it: the successor registered in its place, else the member itself
@@ -750,6 +751,11 @@ test('the hooks read targets, quoting, questions, kinds, board subcommands and t
   // what a coordinator turn did is read off these lists alone: the hooks' own copies are the parity blocks
   if (parity.decided_actions) expect(DECIDED_ACTIONS).toEqual(parity.decided_actions)
   if (parity.relayed_actions) expect(RELAYED_ACTIONS).toEqual(parity.relayed_actions)
+  // `goals` that only lists them is a read: a turn that ran nothing else decided nothing
+  for (const one of parity.goals_calls ?? []) {
+    const ran = turnCalls(`python3 /p/board.py /project/.swarm/r ${one.rest}`)
+    expect([ran, boardTurnCall({ action: 'goals', rest: one.rest }), turnOutcome(ran)]).toEqual([[one.expect], one.expect, one.read ? 'noop' : 'decided'])
+  }
   // whom a post briefs: its `brief` field alone
   for (const one of parity.brief ?? []) expect([one.post, briefOf(one.post)]).toEqual([one.post, one.expect])
   for (const one of parity.edges ?? []) {
@@ -3474,6 +3480,7 @@ test('bashWriteTargets: a name the command itself sets to a path under $TMPDIR i
   // Seen live: the leader's `f="$TMPDIR/pr.md" && … > "$f"` was refused, and it wrote the file by other means.
   for (const [command, target] of [
     ['f="$TMPDIR/pr.md" && gh pr view 1 > "$f" && gh pr edit 1 --body-file "$f"', '/tmp/T/pr.md'],
+    ['f="$TMPDIR/a"; sleep 1 & wait; for i in "$x" b; do echo $i > "$f"; done', '/tmp/T/a'],
     ['d=${TMPDIR}/x; echo a > ${d}/b.md', '/tmp/T/x/b.md'], ['S=$TMPDIR; echo a >> "$S"/b', '/tmp/T/b'], ['f="$TMPDIR/a" && echo x > "$f.md"', '/tmp/T/a.md'],
   ] as const) expect([command, read(command)]).toEqual([command, { targets: [target], unreadable: false }])
   // The variable moved, the name set again, or a path no reader follows.
@@ -3486,6 +3493,8 @@ test('bashWriteTargets: a name the command itself sets to a path under $TMPDIR i
     'f=$TMPDIR/../project/src/a; echo x > $f', 'f=$TMPDIRX/a; echo x > $f', 'f=/project/src/a; echo x > $f', "f='$TMPDIR/a'; echo x > $f",
     'f=$TMPDIR/a; echo x > src/$f', 'f=$TMPDIR/a; echo x > $fx', 'f=$TMPDIR/a; echo x > $f:h', "f=$TMPDIR/a; echo x > '$f'/b", 'path=$TMPDIR/a; echo x > $path',
     'f=$TMPDIR/a; bash -c \'echo x > "$f"\'',
+    // A name held in another variable, for each builtin that sets one, its option's value attached or not.
+    ...['wait -n -p "$g"', 'wait -np"$g"', 'read -a"$g"', 'printf -v"$g" x', 'vared "$g"', 'integer "$g"', 'zstat -A "$g" x'].map(sets => `f="$TMPDIR/a"; g=f; sleep 1 & ${sets}; echo x > "$f"`),
     // One expansion in another is not followed: read to its end from each opener, a deep one took 9 s at 48 KB.
     'f=$TMPDIR/a; echo "${${${x}}}" > $f',
     // Nor is a path that, spelled at each of its uses, outgrows the longest command.
@@ -4332,7 +4341,7 @@ test('bashWriteTargets: a git pathspec with a quoted glob or an escape writes th
     // Bash runs the word after `+=` or an array element too, which no reader takes for the command: unread, so refused.
     'X+=1 rm -r src', 'A[0]=1 rm -r src',
     // A variable set under a name built when the line runs, or a file the shell reads first, may be a Git one.
-    'G=GIT_DIR; export $G=/o/.git; git rm a', 'declare -x "$G=/x"; git rm a', 'printf -v "$G" /x; git rm a', 'eval "$SETUP"; git rm a',
+    'G=GIT_DIR; export $G=/o/.git; git rm a', 'read -a"$G" <<< /o/.git; git rm a', 'declare -x "$G=/x"; git rm a', 'printf -v "$G" /x; git rm a', 'eval "$SETUP"; git rm a',
     'source ./env.sh; git rm a', '. ./env.sh && git rm a', "BASH_ENV=./env.sh bash -c 'git rm a'",
     "bash --rcfile ./env.sh -c 'git rm a'", "bash --init-file=./env.sh -c 'git rm a'",
     // A sourced file may `cd` or redefine the command, so no write beside it is known, git's or another's (found in review).
@@ -4651,7 +4660,8 @@ test('the run line names each state of a run from its fields, and counts goals, 
     [{ landed, policy: { close: 'user' }, members: [{ name: 'coordinator', role: 'coordinator', status: 'coordinating' }] }, 'landed, finishing up · 6k of 10k tokens · 2m'],
     [{ landed, policy: { close: 'user' }, members: [worker] }, `1 member working, 1 of 3 ready${tail}`],
     [{ isPaused: true, pauseCause: 'milestone-budget' }, `needs you: a milestone's token budget is spent${tail}`],
-    [{ isPaused: true, pauseCause: 'boundary', policy: { milestone_compact: 'on' } }, `paused between milestones${tail}`],
+    [{ isPaused: true, pauseCause: 'boundary', isMovingOn: true }, `paused between milestones${tail}`],
+    [{ isPaused: true, pauseCause: 'boundary', policy: { milestone_compact: 'on' } }, `paused: a milestone landed, and the next has not started${tail}`],
     [{ isPaused: true, pauseCause: 'boundary' }, `paused: a milestone landed, and the next has not started${tail}`],
     [{ isPaused: true, pauseCause: 'other', pauseReason: 'the user paused it from the pane' }, `paused: the user paused it from the pane${tail}`],
     [{ goals: { registered: true, items: [{ state: 'landed' }, { state: 'done' }, { state: 'open' }] } }, `waiting, 1 of 3 ready · 2 of 3 goals done${tail}`],
@@ -4665,10 +4675,12 @@ test('the run line names each state of a run from its fields, and counts goals, 
 })
 
 test('an approval and a landing name what they settle, what they do not, and what the pass could not vouch for', () => {
-  const posts = [{ seq: 3, agent: 'v', to: [], outcome: 'pass', candidate: 'c1', unread: ['b.py', 'c.py'], unguarded: ['the retry'] }]
+  // The board says it of the candidate on the table: the pass itself may be older than the posts the snapshot keeps.
+  const { coverage } = parse('/r', '', JSON.stringify({ title: 'T', members: {} }), [], 300,
+    { items: [], members: {}, left_open: { uncovered: [], unread: ['b.py', 'c.py'], unguarded: ['the retry'] } })
   // Cast: a wait reads only these fields of a snapshot.
-  const details = (fields: object): string[] => userWaits({ dir: '/r', members: [], posts, ...fields } as unknown as Swarm).map(wait => wait.detail)
-  expect(details({ readyToAccept: 'c1', policy: { accept: 'user' } })).toEqual(['Candidate c1. Not read by the verifier: b.py; c.py. No test confirmed to guard: the retry'])
+  const details = (fields: object): string[] => userWaits({ dir: '/r', members: [], posts: [], ...fields } as unknown as Swarm).map(wait => wait.detail)
+  expect(details({ readyToAccept: 'c1', policy: { accept: 'user' }, coverage })).toEqual(['Candidate c1. Not read by the verifier: b.py; c.py. No test confirmed to guard: the retry'])
   expect(details({ readyToAccept: 'c2', policy: { accept: 'user' } })).toEqual(['Candidate c2'])
   // Before the landing no goal is done yet: an approval counts what the candidate verified, a landing what is in the project.
   const goals = { registered: true, items: [{ label: 'Dates parse', state: 'verified' }, { label: 'Pushed', state: 'todo' }] }
@@ -4677,7 +4689,7 @@ test('an approval and a landing name what they settle, what they do not, and wha
   // A run may hold twenty goals: a notice names three and counts the rest.
   const many = { registered: true, items: ['A', 'B', 'C', 'D', 'E'].map(label => ({ label, state: 'verified' })) }
   expect(details({ landed: { candidate: 'c2', commit: null, at: null, final: true }, policy: { close: 'user' }, goals: many })).toEqual(['0 of 5 goals done. Not done: A, B, C and 2 more'])
-  expect(details({ landed: { candidate: 'c1', commit: null, at: null, final: true }, policy: { close: 'user' } })).toEqual(['Not read by the verifier: b.py; c.py. No test confirmed to guard: the retry'])
+  expect(details({ landed: { candidate: 'c1', commit: null, at: null, final: true }, policy: { close: 'user' }, coverage })).toEqual(['Not read by the verifier: b.py; c.py. No test confirmed to guard: the retry'])
 })
 
 test('the snapshot carries the words of a pause somebody made, what refused a coordinator\'s start and a candidate about to land', () => {

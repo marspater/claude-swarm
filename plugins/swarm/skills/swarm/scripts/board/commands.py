@@ -95,7 +95,7 @@ from common import atomic_write, path_covers
 
 from .budget import (
     BEFORE, BEFORE_CHARGE, DEFAULT_BUDGET, DETAIL_COLUMNS, END_CHARGE, LANDED, TURNS_KEPT, USAGE_DETAIL, advisor_answers,
-    advisor_limit, allocation, apart_tokens, budget_bound, budget_envelope, budget_line, budget_pause, budget_usage,
+    advisor_limit, allocation, apart_tokens, budget_bound, budget_envelope, budget_line, budget_pause, budget_usage, cap_advisor,
     charged_member, cold_wake, envelope_note, heavy, keys_by_name, member_budget, member_stop, outgrown,
     parse_tools_detail, pause_over_budget, pause_remedy, progress, raise_to_envelope, read_whole, readdressed, room_left,
     spent, usage_key, usage_keys, used_by,
@@ -254,13 +254,17 @@ def account(d, args):
         print(json.dumps({**budget_report(state), "paused": False}))
         return
     usage = state.setdefault("usage", {})
-    apart = BEFORE if before else LANDED if owes_only_close(d, state, actor) else ""
-    # What is outside the run has books of its own, in the same shape, which no total or budget reads.
-    book = usage.setdefault("apart", {}).setdefault(apart, {}) if apart else usage
-    tokens = book.setdefault("tokens", {})
     turns = usage.setdefault("turns", {})
     recorded = turn not in turns
+    # A retried report is answered as it was booked: what the run owed then may have changed since.
+    apart = ((usage.get("turns_apart") or {}).get(turn, "") if not recorded
+             else BEFORE if before else LANDED if owes_only_close(d, state, actor) else "")
     if recorded:
+        # What is outside the run has books of its own, in the same shape, which no total or budget reads.
+        book = usage.setdefault("apart", {}).setdefault(apart, {}) if apart else usage
+        tokens = book.setdefault("tokens", {})
+        if apart:
+            usage.setdefault("turns_apart", {})[turn] = apart
         turns[turn] = int(count)
         tokens[actor] = tokens.get(actor, 0) + turns[turn]
         steps = book.setdefault("steps", {})
@@ -320,6 +324,7 @@ def account(d, args):
         # Only a retried report repeats a turn, and it does so at once: the oldest entries are never asked about again.
         for old in list(turns)[:-TURNS_KEPT]:
             del turns[old]
+            usage.get("turns_apart", {}).pop(old, None)
     rose_from = raise_to_envelope(state)
     budget, total = budget_usage(state)
     paused = bool(budget and total >= budget and not state.get("paused"))
@@ -1857,6 +1862,7 @@ def main(argv):
                 entry.pop("reviews", None)
             if given.get("id"):  # started as it is registered, as in `member`
                 started_as(entry)
+                cap_advisor(state, entry)
             if given.get("group") in {"", "-"}:
                 entry.pop("group", None)
             if "depends" in given:
@@ -2079,12 +2085,7 @@ def main(argv):
             readdressed(state, member)
             member["id"] = address
             started_as(member)
-            # The cap its requests carry from the first one on: changed later it would edit the tools of a conversation
-            # under way, which rewrites its cache and voids its thinking. A later `limit` still pauses it.
-            if advisor_limit(state):
-                member["advisor_calls"] = advisor_limit(state)
-            else:
-                member.pop("advisor_calls", None)
+            cap_advisor(state, member)
             if isolated is not None:
                 member["isolated"] = isolated
             else:
@@ -2181,6 +2182,8 @@ def main(argv):
                 sys.exit(held_refusal(state, name, member))
             if changes.get("id"):  # after validation, which takes any effort= as named: one left empty comes from the size
                 started_as(member)
+                if changes["id"] != previous.get("id"):
+                    cap_advisor(state, member)
             if changes.get("group") in {"", "-"}:
                 member.pop("group", None)
             if "role" in changes or "consult" in changes:
@@ -4152,9 +4155,10 @@ def main(argv):
             if own and used >= own:
                 sys.exit("@%s has used %s of its %s tokens. With the user's word, raise it first: member %s budget=+<tokens>"
                          % (name, f"{used:,}", f"{own:,}", name))
-            if member_stop(state, member):
+            stop = member_stop(state, member)
+            if stop:  # what stops it now, which may be another limit than the one that paused it
                 sys.exit("@%s has had %d advisor answers, over the %d each member may have. %s"
-                         % (name, advisor_answers(state, member), advisor_limit(state), pause_remedy(name, member)))
+                         % (name, advisor_answers(state, member), advisor_limit(state), pause_remedy(name, stop)))
             del member["paused"]
             member.pop("paused_by", None)
             # Its tool calls were refused, so it stopped mid-work with nothing unread to wake it for.

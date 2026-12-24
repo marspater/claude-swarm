@@ -173,7 +173,7 @@ def attention(state, posts, d=None):
         return verdict_word(post) == "VERIFIED" and not post.get("partial")
 
     verified = [p for p in posts if passed(p)]
-    candidate = None
+    candidate, outdated = None, None
     if d is not None:
         try:
             with open(os.path.join(d, VERIFICATION_FILE), encoding="utf-8") as f:
@@ -184,10 +184,10 @@ def attention(state, posts, d=None):
             and not candidate.get("partial") and not state.get("closed")):
         # A pass on the table is judged as acceptance judges it, not by the posts after it. Seen in an audit: a
         # follow-up worker's READY that changed no file was called stale, and a file edited with no report was not.
-        why = recent_stale_pass(d, candidate, len(posts))
-        if why:
+        outdated = recent_stale_pass(d, candidate, len(posts))
+        if outdated:
             items.append({"kind": "stale", "member": candidate["verified_by"], "seq": verified[-1]["seq"] if verified else 0,
-                          "text": "The pass of candidate %s no longer holds: %s" % (candidate.get("candidate"), why)})
+                          "text": "The pass of candidate %s no longer holds: %s" % (candidate.get("candidate"), outdated)})
     elif verified and verified[-1]["seq"] > state.get("accepted_seq", 0):
         changed = [p for p in posts if p["seq"] > verified[-1]["seq"] and p.get("kind") in {"ready", "revise"}
                    and members.get(p.get("subject", p["agent"]), {}).get("consult") != "1"]
@@ -316,14 +316,14 @@ def attention(state, posts, d=None):
               "approved": dict(state.get("approved") or {}), "closed_by": state.get("closed_by"),
               "accept": wake_policy["accept"],
               "commit_owed": commit_owed,
-              # The candidate whose checks, verdict, accept or commit is due: a coordinator is not replaced meanwhile.
-              "landing": commit_owed or (None if closed else landing_candidate(cand_table, ready, posts)),
+              # The candidate whose checks, verdict, accept or commit is due: a coordinator is not replaced meanwhile. None once its pass no longer holds.
+              "landing": commit_owed or (None if closed or outdated else landing_candidate(cand_table, ready, posts)),
               # What the run's result does not cover, by field: the leader's wake at the landing carries it, and at the
               # close. `landed` is the candidate that landed: a shared checkout's commit writes no post that says so.
               "left_open": {"uncovered": leftovers, **pass_coverage(posts, last_cand),
                             "landed": last_cand if not closed and landed_commit(last_table) and not has_pending_milestones(state) else None},
               # Where the task stands, for the person: each goal's state, and the work that is in the project.
-              "goals": goals, "landed": landed_view(state, posts, candidate, is_landed, has_pending_milestones(state)),
+              "goals": goals, "landed": landed_view(state, posts, candidate, is_landed, has_pending_milestones(state), startable),
               "candidate_mode": (cand_table or {}).get("mode") if rta else None,
               # Whether a shared candidate's commit exists to be made: a project that is no Git repository lands it
               # another way, so the step below must not promise one.

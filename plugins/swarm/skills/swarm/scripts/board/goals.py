@@ -7,11 +7,11 @@ goal a member owns refuses."""
 from __future__ import annotations
 
 import re
-from typing import Any, Iterable
+from typing import Any, Container, Iterable
 
 from .journal import COORDINATOR, LEAD
 from .posts import latest_reports, verdict_word
-from .roster import assigned, landed_commit, own_report, successor, writes
+from .roster import assigned, briefed, landed_commit, own_report, successor, writes
 from .text import plain
 from .wakes import can_receive_turn, unwoken_of
 
@@ -77,6 +77,15 @@ def left_out(member: dict[str, Any], report: dict[str, Any], members: dict[str, 
     return [str(text) for text in found] if isinstance(found, list) else []
 
 
+def is_part_awaited(member: dict[str, Any], report: dict[str, Any], members: dict[str, Any], posts: list[dict[str, Any]]) -> bool:
+    """Whether a part REPORT left out is with another member that has not reported since it was given it."""
+    kept = member.get("leftover")
+    items = kept.get("items") if isinstance(kept, dict) and kept.get("seq") == report.get("seq") else None
+    return any(isinstance(item, dict) and item.get("status") == "assigned" and not any(
+        post["agent"] == successor(str(item.get("to")), members) and post.get("kind") in ("ready", "finding")
+        and post["seq"] > (item.get("at") or 0) for post in posts) for item in (items if isinstance(items, list) else ()))
+
+
 def change_goals(state: dict[str, Any], args: Iterable[str], seq: int) -> None:
     """Apply `goals ID=LABEL … [done=ID:EVIDENCE] [open=ID:REASON]` to STATE at post SEQ; ValueError changes nothing."""
     goals = [dict(goal) for goal in goals_of(state)]
@@ -118,6 +127,13 @@ def change_goals(state: dict[str, Any], args: Iterable[str], seq: int) -> None:
     state["goals"] = list(by_id.values())
 
 
+def ready_seqs(candidate: dict[str, Any]) -> dict[str, Any]:
+    """The number of each worker's READY that CANDIDATE holds."""
+    inputs = candidate.get("inputs")
+    return {name: value[0] if isinstance(value, list) and value else value
+            for name, value in (inputs if isinstance(inputs, dict) else {}).items()}
+
+
 class Board:
     """What the goals are read from, worked out once: the reports, the candidate on the table and its pass."""
 
@@ -129,9 +145,11 @@ class Board:
         self.closed, self.latest = bool(state.get("closed")), latest_reports(posts)
         candidate = candidate if isinstance(candidate, dict) else {}
         self.is_owed = bool(candidate.get("accepted")) and not is_landed
-        inputs = candidate.get("inputs")
-        self.inputs = {name: value[0] if isinstance(value, list) and value else value
-                       for name, value in (inputs if isinstance(inputs, dict) else {}).items()}
+        self.inputs = ready_seqs(candidate)
+        # What an accepted candidate held that was replaced before its commit was made: in the project only with this one.
+        replaced = candidate.get("superseded")
+        self.unlanded = {} if is_landed else {name: seq for one in (replaced if isinstance(replaced, list) else ())
+                                              if isinstance(one, dict) and one.get("unlanded") for name, seq in ready_seqs(one).items()}
         passes = [post["seq"] for post in posts if post.get("candidate") == candidate.get("candidate") and verdict_word(post) == "VERIFIED"]
         self.passed = passes[-1] if passes and candidate.get("verified_by") and holds else 0
         verdict = next((post for post in posts if post["seq"] == self.passed), {})
@@ -157,10 +175,12 @@ class Board:
         left = left_out(member, own, self.members, self.posts) if own else []
         if left:
             return "open", seq, "not covered: " + "; ".join(left)
+        if own and is_part_awaited(member, own, self.members, self.posts):
+            return "work", 0, ""
         if not writes({**member, "killed": None}):
             return "done", seq, ""  # nothing of its to land: the report the coordinator took is the result
         in_candidate = self.inputs.get(name) == report["seq"]
-        if member.get("last_landed_seq") == report["seq"]:
+        if member.get("last_landed_seq") == report["seq"] != self.unlanded.get(name):
             # A later candidate still holds this READY; only an accepted one can owe the commit that puts it in the project.
             return ("verified" if in_candidate and self.is_owed else "landed"), (self.passed if in_candidate else 0) or seq, self.caveat if in_candidate else ""
         if in_candidate and self.passed:
@@ -206,9 +226,9 @@ def goals_view(state: dict[str, Any], posts: list[dict[str, Any]], ready: dict[s
     return {"registered": False, "items": [board.view(name, str(members[name].get("owns") or "@" + name), [name]) for name in workers]}
 
 
-def is_followed_up(members: dict[str, Any], posts: list[dict[str, Any]], through: int) -> bool:
+def is_followed_up(members: dict[str, Any], posts: list[dict[str, Any]], through: int, startable: Container[str]) -> bool:
     """Whether work asked for since the landing at post THROUGH is still ahead: the coordinator or the leader put a post
-    to a member that can be woken and was not yet, or a report since waits for a candidate or a confirmation. A member
+    to a member that can be woken and was not yet, or to one that can be started (STARTABLE) on a brief it has not read, or a report since waits for a candidate or a confirmation. A member
     that was woken shows by its agent, which the board does not see. A member's own note or closing report asks for
     nothing, nor does a word to one that is woken no more: either would keep the landing from the user for good."""
     asked = {post["seq"] for post in posts if post["seq"] > through and post["agent"] in (COORDINATOR, LEAD)
@@ -216,8 +236,9 @@ def is_followed_up(members: dict[str, Any], posts: list[dict[str, Any]], through
     latest = latest_reports(posts)
 
     def is_due(name: str, member: dict[str, Any]) -> bool:
-        report = latest.get(name)
-        return (can_receive_turn(member) and not asked.isdisjoint(unwoken_of(name, members, posts))) or bool(
+        report, owed = latest.get(name), set(unwoken_of(name, members, posts))
+        has_brief = any(name in briefed(post) for post in posts if post["seq"] in owed)
+        return (can_receive_turn(member, name, startable if has_brief else ()) and not asked.isdisjoint(owed)) or bool(
             report and report["seq"] > through and (report["kind"] != "ready" or writes(member)))
 
     return any(is_due(name, member) for name, member in members.items()
@@ -225,13 +246,13 @@ def is_followed_up(members: dict[str, Any], posts: list[dict[str, Any]], through
 
 
 def landed_view(state: dict[str, Any], posts: list[dict[str, Any]], candidate: Any, is_landed: bool,
-                pending: bool) -> dict[str, Any] | None:
+                pending: bool, startable: Container[str]) -> dict[str, Any] | None:
     """attention --json's `landed`: the last candidate, once its work is in the project, or None. `final` is false while
     more is asked for (`is_followed_up`) or a milestone is PENDING. Read off the candidate's own record: a shared one
     landed by `commit` puts no post on the board (seen 2026-12-24)."""
     if not is_landed or not isinstance(candidate, dict) or not candidate.get("accepted"):
         return None
-    follow_up = is_followed_up(state["members"], posts, state.get("accepted_seq", 0))
+    follow_up = is_followed_up(state["members"], posts, state.get("accepted_seq", 0), startable)
     return {"candidate": candidate.get("candidate"), "commit": landed_commit(candidate) or None,
             "at": candidate.get("landed_at"), "final": not follow_up and not pending}
 

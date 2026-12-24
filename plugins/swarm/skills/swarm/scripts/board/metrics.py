@@ -404,7 +404,7 @@ def model_lines(log, members, keys, ran, cell):
 TURN_OUTCOMES = ("decided", "relayed", "noop")  # a `coordinator-turn` event's, as the hooks decide it from its tool calls
 # Board calls that only read the run: a turn's `work_sets` leave them out.
 TURN_READS = frozenset("board " + action for action in (
-    "read", "show", "status", "attention", "plan", "tail", "wake", "locate", "restore", "agent-run", "stats"))
+    "read", "show", "status", "attention", "plan", "tail", "wake", "locate", "restore", "agent-run", "stats", "goals-read"))
 WORK_SETS_SHOWN = 12  # the work sets `stats` prints, of the most turns; --json lists them all
 
 
@@ -509,15 +509,16 @@ def first_step_context(members, log):
             for kind, values in sorted(by_kind.items())]
 
 
-def compaction_floors(log):
-    """What the coordinator held at its first step after each compaction, in log order: the floor the hooks keep. The
+def compaction_floors(log: list, conversation: str) -> "list[int]":
+    """What the user's CONVERSATION, the one a logged compaction is of, held at its first step after each, in log order:
+    the floor the hooks keep. The
     `floor` they log with a decision is not read: it stands there again at every later decision, moves down with a
     smaller context, and is never logged for a run's last compaction. A compaction no step followed has no floor."""
     floors, compacted = [], False
     for entry in log:
         if entry["kind"] == "compaction" and entry.get("stage") in COMPACTED:
             compacted = True
-        elif compacted and entry["kind"] == "step" and entry.get("actor") == COORDINATOR and entry.get("wake") != "advisor" \
+        elif compacted and entry["kind"] == "step" and entry.get("actor") == conversation and entry.get("wake") != "advisor" \
                 and not entry.get("end") and type(entry.get("held")) is int:
             floors.append(entry["held"])
             compacted = False
@@ -870,7 +871,7 @@ def run_stats(path):
                   for e in log if e["kind"] in {"step", "wake"}],
         "causes": finding_causes(posts), "turns": turn_outcomes(log), "candidates": candidate_count(path),
         "verifier_starts": verifier_starts(members), "ready_to_verdict_seconds": ready_waits(posts),
-        "first_step_context": first_step_context(members, log), "compaction_floors": compaction_floors(log),
+        "first_step_context": first_step_context(members, log), "compaction_floors": compaction_floors(log, conversation_of(state)),
         "budget_commands": budget_commands(log),
         "budget": budget_usage(state)[0], "budget_envelope": budget_envelope(state),
         "budget_raises": sum(1 for e in log if e["kind"] == "budget-auto"),

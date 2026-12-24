@@ -96,11 +96,8 @@ export const coverageLines = (verdict: Pick<Post, 'unread' | 'unguarded'>): read
   ...(verdict.unread?.length ? [`Not read by the verifier: ${verdict.unread.join('; ')}`] : []),
   ...(verdict.unguarded?.length ? [`No test confirmed to guard: ${verdict.unguarded.join('; ')}`] : []),
 ]
-/** `coverageLines` of the pass of CANDIDATE, for whoever decides on that work; '' for nothing. */
-function coverageText(posts: Swarm['posts'], candidate: string | null | undefined): string {
-  const pass = posts.findLast(post => post.outcome === 'pass' && post.candidate === candidate)
-  return pass ? coverageLines(pass).map(line => clip(line, COVERAGE_SHOWN)).join('. ') : ''
-}
+/** `coverageLines` of the pass of the candidate on the table, for whoever decides on that work; '' for nothing. */
+const coverageText = (coverage: Swarm['coverage']): string => coverageLines(coverage ?? {}).map(line => clip(line, COVERAGE_SHOWN)).join('. ')
 
 /** What waits on the person in SHOWN, the first thing to do first; none in a closed run. */
 export function userWaits(shown: Swarm): readonly UserWait[] {
@@ -113,14 +110,13 @@ export function userWaits(shown: Swarm): readonly UserWait[] {
   const isClose = landed?.final && shown.policy?.close === 'user' && !shown.isPaused && !isAnyWorking(shown) && !isChecking(shown) && !isGating(shown)
   const paused = shown.isPaused ? PAUSED_WAITS[shown.pauseCause ?? 'other'] : undefined
   return [
-    // A boundary Swarm compacts at moves on by itself.
-    ...(paused && !(shown.pauseCause === 'boundary' && shown.policy?.milestone_compact === 'on')
+    ...(paused && !(shown.pauseCause === 'boundary' && shown.isMovingOn)
       ? [{ ...paused, key: `${PAUSE_KEY}${shown.pauseCause ?? 'other'}:${shown.milestoneBoundary?.accepted ?? ''}`, seq: 0, detail: shown.pauseReason ?? '' }] : []),
-    ...(isAccept ? [{ kind: 'accept' as const, key: `accept:${shown.readyToAccept}`, seq: 0, detail: [`Candidate ${shown.readyToAccept}`, tally(shown.goals, VERIFIED, 'verified'), coverageText(shown.posts, shown.readyToAccept)].filter(Boolean).join('. '), what: 'the work is verified and waits for approval', step: '/swarm-approve accept' }] : []),
+    ...(isAccept ? [{ kind: 'accept' as const, key: `accept:${shown.readyToAccept}`, seq: 0, detail: [`Candidate ${shown.readyToAccept}`, tally(shown.goals, VERIFIED, 'verified'), coverageText(shown.coverage)].filter(Boolean).join('. '), what: 'the work is verified and waits for approval', step: '/swarm-approve accept' }] : []),
     ...(standing?.kind === 'returned' ? [{ kind: 'returned' as const, key: `returned:${shown.lead?.former ?? 0}:${standing.why}`, seq: 0,
       what: RETURNED_WHAT[standing.why], detail: shown.lead?.refusal ? `What refused the start: ${shown.lead.refusal}` : '', step: 'ask in the chat for a new coordinator' }] : []),
     ...(isClose ? [{ kind: 'close' as const, key: `close:${landed.candidate}`, seq: 0,
-      what: `the work landed${landed.commit ? ` as ${landed.commit.slice(0, COMMIT_SHOWN)}` : ''}`, detail: [tally(shown.goals, SETTLED, 'done'), coverageText(shown.posts, landed.candidate)].filter(Boolean).join('. '), step: '/swarm-approve close, or ask for more' }] : []),
+      what: `the work landed${landed.commit ? ` as ${landed.commit.slice(0, COMMIT_SHOWN)}` : ''}`, detail: [tally(shown.goals, SETTLED, 'done'), coverageText(shown.coverage)].filter(Boolean).join('. '), step: '/swarm-approve close, or ask for more' }] : []),
     ...(shown.lead ? openAsks(shown.posts).map(post => ({ kind: 'question' as const, key: `question:${post.seq}`, seq: post.seq,
       what: `@${post.agent} asks a question (#${post.seq})`, detail: '', step: 'answer in the chat' })) : []),
   ]

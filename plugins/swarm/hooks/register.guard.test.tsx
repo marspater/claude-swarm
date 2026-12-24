@@ -4429,6 +4429,18 @@ test('a changed limit rides on the coordinator\'s next wake, once, and wakes nob
   expect([next.includes('Unread board mentions'), next.includes('limits changed')]).toEqual([true, false])
 })
 
+for (const [cause, happens] of [
+  ['a milestone boundary', { milestone_boundary: { accepted: 'M1', next: 'M2', record: 'handovers/M1.json', landed: 'abc' }, paused: 'milestone M1 accepted', paused_by: 'milestone-boundary' }],
+  ['a pause', { paused: 'the checks could not run', paused_by: 'check' }],
+] as const) test(`a changed limit rides on the coordinator's wake for ${cause}`, async ($, on) => {
+  const led = await ledRun($, on)
+  await restRole($, led)
+  await led.clock.advance(4000)
+  Object.assign(led.state, happens, { limits: { budget: '5000000' } })
+  for (let i = 0; i < 10 && !led.sends.length; i++) await led.clock.advance(2000)
+  expect(led.sends.map(send => send.text.split('The run\'s limits changed: budget=5000000.').length - 1)).toEqual([1])
+})
+
 test('hooks reloaded between two coordinators start the successor the roster says is due', async ($, on) => {
   const started = successors(on)
   const led = await ledRun($, on, { former: ['c1'], revoked: 'rollover', handing: 'filed' })
